@@ -57,6 +57,27 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
         }
     }
 
+    public func dismissNotifications(ids: [String]) async throws -> InboxDismissResult {
+        try await profileStore.executeIsolated { context in
+            guard context.profile.scope != .readonly else {
+                throw DomainError.serverRefused(
+                    code: "mobile_readonly",
+                    message: "보기 전용으로 연결된 기기에서는 알림을 치울 수 없습니다."
+                )
+            }
+            let response: DismissInboxResponseDTO = try await apiClient.post(
+                baseURL: context.profile.baseURL,
+                path: "/api/inbox/dismiss",
+                body: DismissInboxRequestDTO(ids: ids),
+                bearerToken: context.token
+            )
+            return InboxDismissResult(
+                updated: response.updated ?? 0,
+                skippedAfIds: response.skippedAfIds ?? []
+            )
+        }
+    }
+
     public func fetchUsage(now: Date) async throws -> UsageOverview {
         try await profileStore.executeIsolated { context in
             let formatter = DateFormatter()
@@ -106,7 +127,8 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
             let afState: AfStateDTO = try await apiClient.get(baseURL: context.profile.baseURL, path: "/api/af/state", bearerToken: context.token)
             try await profileStore.verifyContextActive(context)
             let allRuns = (afState.projects ?? []).flatMap { $0.runs ?? [] } + (afState.runs ?? [])
-            let actions = SurfaceMapper.actions(from: allRuns.first { $0.run == run })
+            let current = allRuns.first { $0.run == run }
+            let actions = RunActionMapper.map(current?.actions ?? [])
 
             var diffFiles: [DiffFile] = []
             let snapshot: SnapshotSessionsDTO = try await apiClient.get(baseURL: context.profile.baseURL, path: "/api/snapshot", bearerToken: context.token)
@@ -149,7 +171,7 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
                 runId: run,
                 projectId: project,
                 title: title,
-                cardState: state,
+                cardState: current.map { CardState(rawValue: $0.cardState.uppercased()) ?? .idle } ?? state,
                 diffFiles: diffFiles,
                 visualItems: visual,
                 pullRequest: pullRequests.first { $0.run == run },
@@ -158,16 +180,11 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
         }
     }
 
-    public func performAction(project: String, run: String, action: RunAction) async throws -> ActionResult {
-        try await profileStore.executeIsolated { context in
-            let result: AfOperationResultDTO = try await apiClient.post(
-                baseURL: context.profile.baseURL,
-                path: "/api/af/act",
-                body: AfActRequestDTO(project: project, run: run, op: action.op, index: action.index),
-                bearerToken: context.token
-            )
-            return ActionResult(exitCode: result.code, stderr: result.stderr ?? "")
-        }
+    public func performAction(
+        project: String, run: String, action: RunAction, answer: RunActionAnswer
+    ) async throws -> ActionResult {
+        try await RunActionClient(api: apiClient, profiles: profileStore)
+            .perform(project: project, run: run, action: action, answer: answer)
     }
 
     public func fetchDevices() async throws -> DeviceDirectory {

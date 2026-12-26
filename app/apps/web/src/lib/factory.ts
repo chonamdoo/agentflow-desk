@@ -198,6 +198,8 @@ const MODE_ERRORS: Record<string, string> = {
   vision_required: "Write and save the vision file first.",
   limits_required: "Set the factory limits first.",
   budget_required: "Set a daily budget (dollars or tokens).",
+  owner_required: "Only the Nara owner can change post-merge watch settings.",
+  capability_unavailable: "Post-merge watch is currently turned off on this server.",
 };
 
 /** A readable reason for a refused mode switch. */

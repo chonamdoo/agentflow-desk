@@ -235,6 +235,8 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     orchestratorSessionId = snapBody.roleSessions?.orchestrator,
                     hostMode = HostMode.fromWire(snapBody.hostMode),
                     projects = DeskMappers.mapRegisteredProjects(snapBody.projects, snapBody.sessions, snapBody.af),
+                    followupsEnabled = snapBody.settings?.followups?.enabled ?: true,
+                    followupsSendOnClick = snapBody.settings?.followups?.sendOnClick ?: false,
                     approvalFeedState = approvalFeedState,
                     parallelReviewAvailable = parallelReviewAvailable,
                     projectMaterialsAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
@@ -735,7 +737,10 @@ class ApprovalRepositoryImpl @Inject constructor(
         private const val MAX_REASON_CHARS = 2000
         private val TERMINAL_CONFLICT_CODES = setOf(
             "approval_not_pending",
+            "approval_not_pending_or_expired",
             "approval_already_consumed",
+            "approval_already_consumed_or_mismatched",
+            "approval_epoch_mismatch",
             "ticket_already_consumed",
             "approval_expired",
             "approval_not_found",

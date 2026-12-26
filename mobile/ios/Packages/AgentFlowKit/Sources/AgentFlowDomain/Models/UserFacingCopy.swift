@@ -160,6 +160,14 @@ public enum UserFacingCopy {
             return "충돌"
         case "spec_approval":
             return "계획 확인"
+        case "triage":
+            return "분류 확인"
+        case "setup_change":
+            return "설정 변경"
+        case "handover":
+            return "넘겨받기"
+        case "escalated":
+            return "상위 확인"
         case "info":
             return "안내"
         default:
@@ -167,10 +175,53 @@ public enum UserFacingCopy {
         }
     }
 
+    public static func sessionAutonomyLabelKo(_ raw: String?) -> String? {
+        guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return nil
+        }
+        switch normalized {
+        case "read_only", "readonly":
+            return "읽기 전용"
+        case "supervised":
+            return "승인 후 실행"
+        case "auto":
+            return "자동"
+        case "full":
+            return "전체 허용"
+        default:
+            return nil
+        }
+    }
+
+    public static func sessionAutonomyDescriptionKo(_ raw: String?) -> String? {
+        guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return nil
+        }
+        switch normalized {
+        case "read_only", "readonly":
+            return "파일을 읽기만 해요. 고치거나 커밋하지 않아요."
+        case "supervised":
+            return "파일을 고치거나 명령을 실행하기 전에 물어봐요. 묻는 기능이 없는 프로바이더는 묻는 대신 파일을 고치지 않아요."
+        case "auto":
+            return "보통 작업은 묻지 않고 진행해요."
+        case "full":
+            return "묻지 않고 모두 실행해요."
+        default:
+            return nil
+        }
+    }
+
+    public static let runApprovalNeedsRunScreen = "이 작업은 여기서 승인하거나 거절할 수 없어요. 작업 화면에서 상태를 확인해 주세요."
+    public static let runApprovalHasNoReject = "작업 승인에는 거절 명령이 없어요. 그만두려면 작업 화면에서 작업을 끝내 주세요."
+
     public static func refusalMessageKo(code: String, fallback: String) -> String {
         switch code {
         case "desktop_owner_required", "owner_approval_required":
             return "이 요청은 데스크톱에서 직접 확인해야 합니다."
+        case "action_unavailable":
+            return "작업 상태가 바뀌어 실행하지 않았어요. 새 상태를 확인해 주세요."
         case "biometric_verification_required":
             return "모바일에서 승인하려면 Face ID 확인이 필요합니다."
         case "mobile_readonly", "mobile_scope_denied":

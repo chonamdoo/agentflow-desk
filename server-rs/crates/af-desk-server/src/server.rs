@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::{DeskDb, InboxItemRecord};
 use bytes::{Buf, Bytes};
-use futures_util::{FutureExt, StreamExt};
 use http::header::{
     AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN, SET_COOKIE,
     TRANSFER_ENCODING,
@@ -563,6 +562,7 @@ impl ServerState {
                     );
                     crate::work_items::cleanup_stale_session_work_items_mcp_files(dir);
                     crate::lsp_manager::bridge::cleanup_stale_lsp_bridge_mcp_files(dir);
+                    crate::inline_report_mcp::cleanup_stale_inline_report_mcp_files(dir);
                     crate::mcp_marketplace_runtime::cleanup_stale_external_mcp_files(dir);
                     if config.host_mode == HostMode::Normal
                         && let Err(err) =
@@ -779,8 +779,13 @@ impl ServerState {
         session.server_token = Some(auth.token.clone());
         session.active_account_turns = Arc::clone(&active_account_turns);
         session.logging_out_accounts = Arc::clone(&logging_out_accounts);
+        let work_board_epoch = match &db {
+            Some(db) if config.legacy_upstream.is_none() => db.advance_work_board_epoch()?,
+            _ => 0,
+        };
         let batch3_state = Arc::new(Batch3State {
             personal_workflow_server,
+            work_board_epoch,
             auth_checks: Arc::clone(&auth_checks),
             usage_cache: Arc::clone(&usage_cache),
             ..Batch3State::assemble(Arc::new(session))
@@ -794,6 +799,15 @@ impl ServerState {
         batch2_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_live_browser(live_browser.clone());
+        let live_surfaces_revoke = Arc::clone(&batch3_state.live_surfaces);
+        batch2_state.set_mobile_revoke_hook(Arc::new(move |change| match change {
+            crate::batch2_state::MobileSessionChange::Revoked(device_id) => {
+                live_surfaces_revoke.revoke_mobile_session(device_id);
+            }
+            crate::batch2_state::MobileSessionChange::ScopeChanged(device_id) => {
+                live_surfaces_revoke.revoke_tickets_for_mobile_session(Some(device_id));
+            }
+        }));
         batch3_state.set_lsp_manager(Some(Arc::clone(&lsp_manager)));
         if config.legacy_upstream.is_none() {
             power_gate.refresh().await;
@@ -2750,6 +2764,7 @@ where
     if let Some(manager) = &state.live_browser {
         manager.shutdown().await;
     }
+    state.batch3_state.live_surfaces.shutdown().await;
     state.batch3_state.work_tasks().stopped().await;
     state.lsp_manager.shutdown().await;
     state.batch4_state.pty_sessions.shutdown_all().await;
@@ -3840,6 +3855,58 @@ async fn handle_http_request(
 
     let ingress_mode = ctx.ingress_mode;
     let ticket_subscription = std::sync::OnceLock::new();
+    let live_surface_ticket = std::sync::OnceLock::new();
+    let live_surface_ticket_check = |ticket: &str,
+                                     surface_id: &str,
+                                     request_host: Option<&str>,
+                                     request_origin: Option<&str>|
+     -> Option<String> {
+        let expected_binding = match &ingress_mode {
+            IngressMode::Local => crate::live_surface_sessions::TicketBinding::Local,
+            IngressMode::TailscaleServe { host } => {
+                crate::live_surface_sessions::TicketBinding::TailscaleServe {
+                    bound_host: host.clone(),
+                }
+            }
+            IngressMode::SshAttach { .. } => {
+                crate::live_surface_sessions::TicketBinding::SshAttach {
+                    bound_origin: request_origin?.to_owned(),
+                }
+            }
+        };
+        let verified = state.batch3_state.live_surfaces.take_ticket_for_ingress(
+            ticket,
+            surface_id,
+            &expected_binding,
+            request_host,
+            |candidate| {
+                if candidate.actor.starts_with("mobile:") {
+                    let Some(mobile_sid) = candidate.mobile_session_id.as_deref() else {
+                        return false;
+                    };
+                    if state
+                        .batch2_state
+                        .verified_mobile_session_by_id(mobile_sid)
+                        .is_none()
+                    {
+                        return false;
+                    }
+                }
+                if let Some(attach_sid) = candidate.actor.strip_prefix("ssh_attach:")
+                    && state
+                        .ssh_attach
+                        .session_subscription(attach_sid)
+                        .is_none_or(|sub| !sub.is_active())
+                {
+                    return false;
+                }
+                true
+            },
+        )?;
+        let actor = verified.actor.clone();
+        live_surface_ticket.set(verified).ok()?;
+        Some(actor)
+    };
     let ticket_check = |ticket: &str| match &ingress_mode {
         IngressMode::TailscaleServe { host } => state
             .batch2_state
@@ -3865,12 +3932,14 @@ async fn handle_http_request(
     let verifiers = if state.upstream.is_none() && state.db.is_some() {
         AuthVerifiers {
             ws_ticket: Some(&ticket_check),
+            live_surface_ticket: Some(&live_surface_ticket_check),
             cds_bearer: Some(&cds_check),
             attach_cookie: Some(&attach_check),
         }
     } else if state.upstream.is_none() {
         AuthVerifiers {
             ws_ticket: None,
+            live_surface_ticket: None,
             cds_bearer: None,
             attach_cookie: Some(&attach_check),
         }
@@ -3941,7 +4010,10 @@ async fn handle_http_request(
                 drain_early_body(&parts.headers, body).await;
                 ctx.chunk_watch.prune_before(req_id + 1);
                 if is_ws_upgrade {
-                    if resp.status() == StatusCode::FORBIDDEN {
+                    if resp.status() == StatusCode::FORBIDDEN
+                        || (resp.status() == StatusCode::UNAUTHORIZED
+                            && decoded_path == af_protocol::live_surface::LIVE_SURFACE_WS_PATH)
+                    {
                         return Ok(ws_capability_rejected_response(
                             boxed_response(resp),
                             is_head,
@@ -4273,9 +4345,39 @@ async fn handle_http_request(
             }
             return Ok(resp);
         }
+        let live_surface_verified = live_surface_ticket.into_inner();
         let mobile_ticket = ticket_subscription.get().map(|(id, _)| id.clone());
-        let mobile_bearer = auth_parts.actor.starts_with("mobile:");
-        let ws_subscription = if mobile_bearer {
+        let mobile_bearer =
+            live_surface_verified.is_none() && auth_parts.actor.starts_with("mobile:");
+        let ws_subscription = if let Some(ref ls_ticket) = live_surface_verified {
+            if let Some(mobile_sid) = ls_ticket.mobile_session_id.as_deref() {
+                let Some(session) = state
+                    .batch2_state
+                    .mobile_subscription_by_id(mobile_sid)
+                    .filter(crate::auth::SessionSubscription::is_active)
+                else {
+                    return Ok(ws_rejected_response(
+                        empty_status_response(StatusCode::UNAUTHORIZED),
+                        is_head,
+                    ));
+                };
+                Some(session)
+            } else if let Some(attach_sid) = ls_ticket.actor.strip_prefix("ssh_attach:") {
+                let Some(session) = state
+                    .ssh_attach
+                    .session_subscription(attach_sid)
+                    .filter(crate::auth::SessionSubscription::is_active)
+                else {
+                    return Ok(ws_rejected_response(
+                        empty_status_response(StatusCode::UNAUTHORIZED),
+                        is_head,
+                    ));
+                };
+                Some(session)
+            } else {
+                None
+            }
+        } else if mobile_bearer {
             let Some(session) = bearer_token(&parts)
                 .and_then(|token| state.batch2_state.mobile_subscription(token))
                 .filter(crate::auth::SessionSubscription::is_active)
@@ -4314,7 +4416,20 @@ async fn handle_http_request(
                 None => None,
             }
         };
-        let ws_project_scope = if let Some(session_id) = mobile_ticket.as_deref() {
+        let ws_project_scope = if let Some(ref ls_ticket) = live_surface_verified {
+            if let Some(mobile_sid) = ls_ticket.mobile_session_id.as_deref() {
+                let Some(verified) = state.batch2_state.verified_mobile_session_by_id(mobile_sid)
+                else {
+                    return Ok(ws_rejected_response(
+                        empty_status_response(StatusCode::UNAUTHORIZED),
+                        is_head,
+                    ));
+                };
+                verified.project_scope()
+            } else {
+                crate::approved_recall::RecallProjectScope::Unrestricted
+            }
+        } else if let Some(session_id) = mobile_ticket.as_deref() {
             let Some(verified) = state.batch2_state.verified_mobile_session_by_id(session_id)
             else {
                 return Ok(ws_rejected_response(
@@ -4322,9 +4437,7 @@ async fn handle_http_request(
                     is_head,
                 ));
             };
-            crate::approved_recall::RecallProjectScope::from_allowed(Some(
-                verified.allowed_project_ids,
-            ))
+            verified.project_scope()
         } else {
             match crate::mobile_project_guard::mobile_session_scope(
                 &auth_parts.actor,
@@ -4353,8 +4466,11 @@ async fn handle_http_request(
             let resp = boxed_response(attach_cookie(resp, auth_parts.set_cookie));
             return Ok(ws_capability_rejected_response(resp, is_head));
         }
+        let is_live_surface = live_surface_verified.is_some();
+        let live_surface_subscription = is_live_surface.then(|| ws_subscription.clone()).flatten();
         if let Some(db) = state.db.as_ref()
             && let Some((resp, fut_opt)) = try_handle_batch4_ws(Batch4WsParams {
+                session: (!is_live_surface).then_some(ws_subscription).flatten(),
                 personal: (auth_parts.decoded_path == "/ws")
                     .then(|| {
                         crate::personal_access::PersonalSocket::register(
@@ -4388,20 +4504,23 @@ async fn handle_http_request(
                 db,
                 realtime: &state.batch4_state,
                 live_browser: state.live_browser.as_ref(),
+                live_surfaces: &state.batch3_state.live_surfaces,
+                live_surface_subscription,
+                live_surface_allowed_projects: (live_surface_verified.is_some()).then(|| {
+                    let b2 = Arc::clone(&state.batch2_state);
+                    Arc::new(move |mobile_sid: &str| {
+                        b2.verified_mobile_session_by_id(mobile_sid)
+                            .map(|verified| verified.project_scope())
+                    })
+                        as crate::routes_batch4::live_surface_ws::AllowedProjectsResolver
+                }),
+                live_surface_ticket: live_surface_verified,
                 data_dir: state.data_dir.as_deref(),
                 server_version: &state.config.version,
                 on_upgrade,
             })
         {
             if let Some(fut) = fut_opt {
-                let fut: NativeWsFuture = match ws_subscription {
-                    Some(session) => Box::pin(async move {
-                        let guarded = session.guard(fut.into_stream());
-                        tokio::pin!(guarded);
-                        let _ = guarded.next().await;
-                    }),
-                    None => fut,
-                };
                 let _ = ctx.native_ws_tx.send(fut);
                 return Ok(resp);
             }
@@ -4643,6 +4762,8 @@ async fn dispatch_authenticated(
             let missing = authorized
                 .missing_answer(args.csp_host.as_deref(), args.skip_csp)
                 .map(|answer| attach_cookie(answer, args.set_cookie.clone()));
+            let revalidation = (args.parts.method == Method::GET)
+                .then(|| crate::features::read_api::etag::presented(&args.parts.headers));
             let response = crate::mobile_project_guard::with_request_scope(
                 authorized.scope.clone(),
                 Box::pin(dispatch_in_request_scope(args, state)),
@@ -4653,15 +4774,22 @@ async fn dispatch_authenticated(
             if let Some(missing) = missing.filter(|_| is_refused) {
                 return Ok(finalize_local_response(missing, false));
             }
-            if !authorized.strip_foreign_items {
-                return Ok(response);
+            let response = if authorized.strip_foreign_items {
+                crate::mobile_project_guard::strip_foreign_items(
+                    state.db.as_ref(),
+                    authorized.scope,
+                    response,
+                )
+                .await?
+            } else {
+                response
+            };
+            match revalidation {
+                Some(presented) => {
+                    crate::features::read_api::etag::revalidate(&presented, response).await
+                }
+                None => Ok(response),
             }
-            crate::mobile_project_guard::strip_foreign_items(
-                state.db.as_ref(),
-                authorized.scope,
-                response,
-            )
-            .await
         }
         Err(denial) => Ok(finalize_local_response(
             attach_cookie(*denial, args.set_cookie),

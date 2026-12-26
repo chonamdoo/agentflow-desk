@@ -367,6 +367,7 @@ async fn every_provider_injects_default_and_project_instructions() {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -406,6 +407,7 @@ async fn every_provider_injects_default_and_project_instructions() {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -820,6 +822,7 @@ fn permission_matrix_matches_adr_0012_option1() {
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -850,6 +853,7 @@ fn permission_matrix_matches_adr_0012_option1() {
                     readonly_mcp: None,
                     session_work_items_mcp: None,
                     lsp_bridge_mcp: None,
+                    inline_report_mcp: None,
                     skill_mcp: None,
                     external_mcp: None,
                     attachments: &[],
@@ -895,6 +899,7 @@ fn permission_matrix_matches_adr_0012_option1() {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -942,6 +947,7 @@ fn permission_matrix_matches_adr_0012_option1() {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -1054,6 +1060,7 @@ fn unattended_non_full_never_prompts() {
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -1572,6 +1579,7 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
             ("historyHide", desc.capabilities.history_hide),
             ("hooks", desc.capabilities.hooks),
             ("skillSwitches", desc.capabilities.skill_switches),
+            ("mcpSse", desc.capabilities.mcp_sse),
         ] {
             assert_eq!(
                 dto["capabilities"][field],
@@ -1580,6 +1588,14 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
                 provider.id()
             );
         }
+        assert_eq!(
+            dto["botBindingHarness"],
+            provider.provider_id().registration().bot_binding_harness
+        );
+        assert_eq!(dto["skillsDir"], json!(desc.skills.user_dir));
+        assert_eq!(dto["projectSkillsDir"], json!(desc.skills.project_dir));
+        assert_eq!(dto["subagentDir"], json!(desc.skills.subagent_dir));
+        assert_eq!(dto["subagentFormat"], json!(desc.skills.subagent_format));
         assert_eq!(
             dto["capabilities"]["visualDecision"],
             json!(desc.models.visual_decision)
@@ -1639,6 +1655,7 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
                 LoginVerification::DeferredToSession => true,
             }
         );
+        assert_eq!(check["sdkRequired"], desc.setup.sdk_required);
     }
 
     let (af_agy_st, af_agy_body) = http_req(
@@ -1734,6 +1751,7 @@ fn session_work_items_mcp_respects_no_tools_and_unattended_reject_across_provide
                 readonly_mcp: None,
                 session_work_items_mcp: Some(attachment.clone()),
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -1800,6 +1818,7 @@ fn session_work_items_mcp_respects_no_tools_and_unattended_reject_across_provide
             readonly_mcp: None,
             session_work_items_mcp: Some(attachment.clone()),
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -1872,6 +1891,7 @@ fn claude_readonly_session_work_items_allowed_tools_use_underscores() {
         readonly_mcp: None,
         session_work_items_mcp: Some(attachment),
         lsp_bridge_mcp: None,
+        inline_report_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &[],
@@ -1975,6 +1995,7 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         readonly_mcp: None,
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
+        inline_report_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &attachments,
@@ -2035,6 +2056,7 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         readonly_mcp: None,
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
+        inline_report_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &attachments,
@@ -2074,6 +2096,7 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         readonly_mcp: None,
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
+        inline_report_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &attachments,
@@ -2136,6 +2159,7 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         readonly_mcp: None,
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
+        inline_report_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &attachments,
@@ -2190,6 +2214,7 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         readonly_mcp: None,
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
+        inline_report_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &[],
@@ -2253,6 +2278,7 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         readonly_mcp: None,
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
+        inline_report_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &[],
@@ -2286,6 +2312,7 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         readonly_mcp: None,
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
+        inline_report_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &[],
@@ -2313,6 +2340,7 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         readonly_mcp: None,
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
+        inline_report_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &[],
@@ -2351,6 +2379,7 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         readonly_mcp: None,
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
+        inline_report_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &[],

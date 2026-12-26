@@ -69,8 +69,8 @@ final class SurfaceMapperTests: XCTestCase {
         XCTAssertEqual(snapshot.pullRequests, [RunPullRequest(run: "run_a", sha: "9f2a18c4d1", url: "https://x/pr/142", merged: false)])
 
         // Only server-listed approve-style actions become `af act` buttons; argv is never built here.
-        let actions = SurfaceMapper.actions(from: state.projects?.first?.runs?.first)
-        XCTAssertEqual(actions.map(\.label), ["병합 승인"])
+        let actions = RunActionMapper.map(state.projects?.first?.runs?.first?.actions ?? [])
+        XCTAssertEqual(actions.map(\.label), ["병합 승인", "decide"])
         XCTAssertEqual(actions.first?.index, 0)
         XCTAssertEqual(actions.first?.op, "approve")
     }
@@ -112,11 +112,30 @@ final class SurfaceMapperTests: XCTestCase {
         XCTAssertEqual(stalled.kind.cardState, .needsYou)
         XCTAssertEqual(stalled.kind.cardState.tone, .needs)
         XCTAssertFalse(stalled.isError)
-        XCTAssertNil(stalled.rawKind)
+        XCTAssertEqual(stalled.rawKind, "attach_stalled")
+        XCTAssertTrue(stalled.isProtectedForSift)
 
         let label = UserFacingCopy.boardKindLabelKo("attach_stalled")
         XCTAssertEqual(label, "워커 연결 멈춤")
         XCTAssertFalse((label ?? "").isEmpty)
+
+        for protectedKind in ["approval", "question", "triage", "setup_change", "conflict", "handover", "escalated", "spec_approval", "attach_stalled"] {
+            let itemDto = try decode(
+                InboxItemDTO.self,
+                #"{"id":"inb-\#(protectedKind)","kind":"\#(protectedKind)","status":"open","title":"보호","createdAt":1000}"#
+            )
+            let mapped = SurfaceMapper.notification(itemDto)
+            XCTAssertEqual(mapped.rawKind, protectedKind)
+            XCTAssertTrue(mapped.isProtectedForSift, protectedKind)
+        }
+
+        let infoDto = try decode(
+            InboxItemDTO.self,
+            #"{"id":"inb-info","kind":"info","status":"open","title":"안내","createdAt":1000}"#
+        )
+        let info = SurfaceMapper.notification(infoDto)
+        XCTAssertEqual(info.rawKind, "info")
+        XCTAssertFalse(info.isProtectedForSift)
 
         let unknownDto = try decode(
             InboxItemDTO.self,
@@ -126,7 +145,14 @@ final class SurfaceMapperTests: XCTestCase {
         XCTAssertEqual(unknown.kind, .info)
         XCTAssertFalse(unknown.isError)
         XCTAssertEqual(unknown.rawKind, "future_unknown_kind")
+        XCTAssertFalse(unknown.isProtectedForSift)
         XCTAssertNil(UserFacingCopy.boardKindLabelKo("future_unknown_kind"))
+
+        let afInfoDto = try decode(
+            InboxItemDTO.self,
+            #"{"id":"af:p1:card-1:info","kind":"info","status":"open","title":"자동 안내","createdAt":1000}"#
+        )
+        XCTAssertTrue(SurfaceMapper.notification(afInfoDto).isProtectedForSift)
     }
 
     func testUsageResponsesMapToOverviewWithoutInventingNumbers() throws {

@@ -361,16 +361,20 @@ package struct WorkspaceClient: Sendable {
         }
     }
 
-    package func addAccount(_ provider: AccountFailoverProvider, label: String) async throws {
+    package func addAccount(_ provider: ProviderId, label: String) async throws {
         try await execute(write: true) { context in
-            let body: [String: JsonValue] = ["providerKind": .string(provider.rawValue), "label": .string(label), "authMode": .string("subscription_cli"), "profileIsolation": .string("isolated_dir"), "enabled": .bool(false)]
+            let body: [String: JsonValue] = ["providerKind": .string(provider.wire), "label": .string(label), "authMode": .string("subscription_cli"), "profileIsolation": .string("isolated_dir"), "enabled": .bool(false)]
             let receipt: ProviderAccountEnvelopeDTO = try await api.post(baseURL: context.profile.baseURL, path: "/api/provider-accounts", body: body, bearerToken: context.token)
-            guard let account = receipt.account, account.providerKind == provider.rawValue, account.label == label, account.enabled == false else { throw Self.mismatch }
+            guard let account = receipt.account, account.providerKind == provider.wire, account.label == label, account.enabled == false else { throw Self.mismatch }
         }
     }
 
     package func workItemsRepository() -> LiveSessionWorkItemsRepository {
         LiveSessionWorkItemsRepository(api: api, profileStore: profiles, boundHost: host)
+    }
+
+    package func liveSurfaceClient() -> LiveSurfaceClient {
+        LiveSurfaceClient(api: api, profileStore: profiles, boundHost: host)
     }
 
     package func botDashboardMemoryClient() -> LiveBotDashboardMemoryClient {

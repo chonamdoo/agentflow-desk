@@ -567,28 +567,72 @@ public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatabl
     }
 }
 
+public struct QueuedSessionMessage: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let sessionId: String
+    public let text: String
+    public let sender: String?
+    public let createdAt: Date?
+    public let editable: Bool?
+    public let attachmentCount: Int
+
+    public init(
+        id: String,
+        sessionId: String,
+        text: String,
+        sender: String? = nil,
+        createdAt: Date? = nil,
+        editable: Bool? = nil,
+        attachmentCount: Int = 0
+    ) {
+        self.id = id
+        self.sessionId = sessionId
+        self.text = text
+        self.sender = sender
+        self.createdAt = createdAt
+        self.editable = editable
+        self.attachmentCount = attachmentCount
+    }
+}
+
+public enum SessionAccessState: Sendable, Equatable {
+    case accessible
+    case unavailable(statusCode: Int?, code: String?)
+
+    public var isUnavailable: Bool {
+        if case .unavailable = self { return true }
+        return false
+    }
+}
+
 public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
     public let session: ProjectSessionSummary
     public let messages: [ProjectSessionMessage]
     public let hasResolvedCardState: Bool
     public let reportedTodoLists: [SessionReportedTodoList]
+    public let activeTodoPlan: ActiveTodoPlan?
     public let observedSubagents: [SessionObservedSubagent]
     public let userQuestions: [SessionUserQuestion]
+    public let queuedMessages: [QueuedSessionMessage]
 
     public init(
         session: ProjectSessionSummary,
         messages: [ProjectSessionMessage] = [],
         hasResolvedCardState: Bool = false,
         reportedTodoLists: [SessionReportedTodoList] = [],
+        activeTodoPlan: ActiveTodoPlan? = nil,
         observedSubagents: [SessionObservedSubagent] = [],
-        userQuestions: [SessionUserQuestion] = []
+        userQuestions: [SessionUserQuestion] = [],
+        queuedMessages: [QueuedSessionMessage] = []
     ) {
         self.session = session
         self.messages = messages
         self.hasResolvedCardState = hasResolvedCardState
         self.reportedTodoLists = reportedTodoLists
+        self.activeTodoPlan = activeTodoPlan
         self.observedSubagents = observedSubagents
         self.userQuestions = userQuestions
+        self.queuedMessages = queuedMessages
     }
 }
 

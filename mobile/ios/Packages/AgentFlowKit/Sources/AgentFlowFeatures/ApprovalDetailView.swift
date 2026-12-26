@@ -3,23 +3,65 @@ import AgentFlowDomain
 import SwiftUI
 
 extension ApprovalRequest {
-    var requesterName: String {
-        source == .sessionTool ? ComposerModelFormatters.providerDisplayName(botName) : botName
+    func requesterName(providers: ProviderDirectory) -> String {
+        source == .sessionTool ? ComposerModelFormatters.providerDisplayName(botName, providers: providers) : botName
     }
 }
 
 public struct ApprovalDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.locale) private var locale
+    @Environment(\.providerDirectory) private var providers
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     private let linkedApprovalId: String
     private let inbox: InboxStore
     private let sessionScope: MobileScope?
     private let estopActive: Bool
     private let hostMode: HostMode?
+    private let onOpenApproval: (String) -> Void
     @State private var confirmation: ApprovalRequest?
+    @State private var activeConfirmationSheetId: String?
     @State private var requestedId: String?
     @State private var denial: ApprovalRequest?
+    @State private var activeDenialSheetId: String?
     @FocusState private var reasonFocused: Bool
+
+    private func confirmationSheetId(_ id: String) -> String { "approval-confirm-\(id)" }
+    private func denialSheetId(_ id: String) -> String { "approval-deny-\(id)" }
+
+    private func presentConfirmation(_ approval: ApprovalRequest) {
+        let sheetId = confirmationSheetId(approval.id)
+        guard let coordinator = sheetCoordinator,
+              coordinator.presentSheet(id: sheetId) else { return }
+        activeConfirmationSheetId = sheetId
+        confirmation = approval
+    }
+
+    private func dismissConfirmation() {
+        let sheetId = activeConfirmationSheetId ?? confirmation.map { confirmationSheetId($0.id) }
+        confirmation = nil
+        activeConfirmationSheetId = nil
+        if let sheetId {
+            sheetCoordinator?.dismissSheet(id: sheetId)
+        }
+    }
+
+    private func presentDenial(_ approval: ApprovalRequest) {
+        let sheetId = denialSheetId(approval.id)
+        guard let coordinator = sheetCoordinator,
+              coordinator.presentSheet(id: sheetId) else { return }
+        activeDenialSheetId = sheetId
+        denial = approval
+    }
+
+    private func dismissDenial() {
+        let sheetId = activeDenialSheetId ?? denial.map { denialSheetId($0.id) }
+        denial = nil
+        activeDenialSheetId = nil
+        if let sheetId {
+            sheetCoordinator?.dismissSheet(id: sheetId)
+        }
+    }
 
     private var english: Bool {
         if locale != .current { return locale.language.languageCode == "en" }
@@ -31,13 +73,15 @@ public struct ApprovalDetailView: View {
         inbox: InboxStore,
         sessionScope: MobileScope? = .standard,
         estopActive: Bool = false,
-        hostMode: HostMode? = nil
+        hostMode: HostMode? = nil,
+        onOpenApproval: @escaping (String) -> Void = { _ in }
     ) {
         self.linkedApprovalId = approvalId
         self.inbox = inbox
         self.sessionScope = sessionScope
         self.estopActive = estopActive
         self.hostMode = hostMode
+        self.onOpenApproval = onOpenApproval
     }
 
     private var approvalId: String { inbox.state.canonicalApprovalId(linkedApprovalId) }
@@ -45,7 +89,7 @@ public struct ApprovalDetailView: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = inbox.state
-        let current = state.approvals.first(where: { $0.id == approvalId })
+        let current = OutboundSendStatus.approval(approvalId, in: state)
         let actionable = state.acceptedMessages[approvalId] == nil ? current : nil
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
@@ -53,24 +97,28 @@ public struct ApprovalDetailView: View {
                     content(approval, state: state, palette: palette)
                 } else if let message = state.settledMessage(for: approvalId) {
                     let denied = state.settledDecision(for: approvalId) == .deny
-                    InlineNotice(
-                        tone: denied ? .idle : .done,
-                        icon: denied ? "xmark.circle" : "checkmark",
-                        title: denied ? "거절됨" : "접수됨",
-                        detail: message
+                    NaraNote(
+                        message: denied ? "거절됨" : "접수됨",
+                        reason: message,
+                        tone: .neutral
                     )
                 } else if state.isLoading || requestedId != approvalId {
                     ProgressView()
                 } else {
                     if let message = state.errorMessage {
-                        InlineNotice(tone: .failed, icon: "exclamationmark.triangle", title: "요청을 불러오지 못했습니다", detail: message)
+                        NaraNote(
+                            message: "요청을 불러오지 못했어요",
+                            reason: message,
+                            tone: .failed,
+                            actionTitle: NaraCopy.retryAction,
+                            onAction: { inbox.send(.load) }
+                        )
                     } else {
-                        EmptyStateCard(title: "요청을 찾을 수 없습니다", detail: "현재 확인 목록에 이 요청이 없습니다.")
+                        EmptyStateCard(title: "요청을 찾을 수 없어요", detail: "현재 확인 목록에 이 요청이 없어요.")
                     }
-                    Button("다시 불러오기") { inbox.send(.load) }
                 }
                 if let message = state.decisionErrors[approvalId] {
-                    InlineNotice(tone: .failed, icon: "exclamationmark.triangle", title: "처리 상태를 확인하세요", detail: message)
+                    NaraNote(message: "처리 상태를 확인하세요", reason: message, tone: .failed)
                 }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
@@ -82,22 +130,26 @@ public struct ApprovalDetailView: View {
             if current == nil, !state.isLoading { inbox.send(.load) }
             requestedId = approvalId
         }
+        .onDisappear {
+            dismissConfirmation()
+            dismissDenial()
+        }
         .onChange(of: actionable) { _, next in
-            if denial != next { denial = nil }
+            if denial != next { dismissDenial() }
         }
         .onChange(of: confirmation.map { shown in actionable.map(shown.isIdentical) ?? false } ?? true) { _, current in
-            if !current { confirmation = nil }
+            if !current { dismissConfirmation() }
         }
         #if os(iOS)
-        .fullScreenCover(item: $confirmation) { original in
+        .fullScreenCover(item: $confirmation, onDismiss: dismissConfirmation) { original in
             confirmationSheet(original)
         }
         #else
-        .sheet(item: $confirmation) { original in
+        .sheet(item: $confirmation, onDismiss: dismissConfirmation) { original in
             confirmationSheet(original)
         }
         #endif
-        .sheet(item: $denial) { original in
+        .sheet(item: $denial, onDismiss: dismissDenial) { original in
             denialSheet(original)
         }
         .navigationTitle(UserFacingCopy.confirmationsTitle)
@@ -107,19 +159,20 @@ public struct ApprovalDetailView: View {
     }
 
     @ViewBuilder
-    private func content(_ approval: ApprovalRequest, state: InboxState, palette: AgentFlowPalette) -> some View {
+    func content(_ approval: ApprovalRequest, state: InboxState, palette: AgentFlowPalette) -> some View {
+        let send = OutboundSendStatus(approval: approval, card: state.outboundSends[approval.id])
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             HStack(alignment: .top) {
                 Text(approval.title)
                     .font(AgentFlowFont.h2)
                     .foregroundStyle(palette.fg)
                 Spacer(minLength: AgentFlowSpace.u2)
-                CardStateBadge(state: .needsYou)
+                if !send.isFinished { CardStateBadge(state: .needsYou) }
             }
             HStack(spacing: AgentFlowSpace.u3) {
                 BotCharacterView(seed: approval.botId, state: .needsYou, size: 38, groundColor: palette.s1)
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                    Text(approval.requesterName)
+                    Text(approval.requesterName(providers: providers))
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
                     Text("\(approval.sessionTool == nil ? approval.actionClass.localizedLabelKo : approval.authorityTool) · \(Self.waitLabel(since: approval.createdAt))")
@@ -127,7 +180,7 @@ public struct ApprovalDetailView: View {
                         .foregroundStyle(palette.fg3)
                 }
                 Spacer(minLength: 0)
-                if approval.source != .decisionInbox {
+                if approval.source != .decisionInbox, !send.isFinished {
                     let ttlTone = approval.requiresBiometric ? palette.failed : palette.needs
                     let ttlTextColor = palette.badgeTextColor(
                         for: approval.requiresBiometric ? .failed : .needs,
@@ -198,10 +251,10 @@ public struct ApprovalDetailView: View {
                     InlineNotice(tone: .needs, icon: "lock", title: "호스트 재개 대기 중", detail: "호스트가 재개되면 승인할 수 있습니다.")
                 }
             } else {
-                BotProseCard(agentName: approval.requesterName, text: approval.botExplanation)
+                BotProseCard(agentName: approval.requesterName(providers: providers), text: approval.botExplanation)
             }
 
-            if approval.requiresBiometric {
+            if approval.requiresBiometric, !send.replacesDecision {
                 InlineNotice(
                     tone: .needs,
                     icon: "faceid",
@@ -210,7 +263,7 @@ public struct ApprovalDetailView: View {
                 )
             }
 
-            if approval.sendPreview != nil && !MobileBotActionGate.canApproveOutboundSend(scope: sessionScope, estopActive: estopActive, hostMode: hostMode) {
+            if send.showsSendGate(scope: sessionScope, estopActive: estopActive, hostMode: hostMode) {
                 InlineNotice(
                     tone: estopActive ? .failed : .needs,
                     icon: "lock.fill",
@@ -221,7 +274,16 @@ public struct ApprovalDetailView: View {
             }
 
             let phase = Self.phase(for: approval, state: state)
-            if case .accepted = phase {
+            if send.replacesDecision {
+                OutboundSendStatusView(
+                    status: send,
+                    canAct: MobileBotActionGate.canApproveOutboundSend(scope: sessionScope, estopActive: estopActive, hostMode: hostMode),
+                    canCheck: OutboundSendStatus.canCheck(scope: sessionScope),
+                    onSend: { inbox.send(.decide(approvalId: approval.id, decision: .approve)) },
+                    onCheck: { inbox.send(.checkSend(approvalId: approval.id)) },
+                    onOpenApproval: onOpenApproval
+                )
+            } else if case .accepted = phase {
                 let denied = state.settledDecision(for: approval.id) == .deny
                 InlineNotice(
                     tone: denied ? .idle : .done,
@@ -232,18 +294,31 @@ public struct ApprovalDetailView: View {
                 ResultButton(title: denied ? "거절" : "승인", phase: .awaitingSnapshot) {}
             } else {
                 if case .refused(let code) = phase, let refusal = state.refusals[approval.id] {
-                    RefusalNoticeBanner(
-                        title: "요청이 처리되지 않았습니다",
-                        detail: UserFacingCopy.refusalMessageKo(code: code, fallback: refusal.message)
-                    )
+                    if code == "remote_unreachable" {
+                        InlineNotice(
+                            tone: .needs,
+                            icon: "clock",
+                            title: "결과를 확인하고 있어요",
+                            detail: UserFacingCopy.refusalMessageKo(code: code, fallback: refusal.message)
+                        )
+                    } else {
+                        RefusalNoticeBanner(
+                            title: "요청이 처리되지 않았습니다",
+                            detail: UserFacingCopy.refusalMessageKo(code: code, fallback: refusal.message)
+                        )
+                    }
                 }
+                let buttonPhase: ResultButtonPhase = {
+                    if case .refused("remote_unreachable") = phase { return .idle }
+                    return phase
+                }()
                 ForEach([ApprovalResolution.approve, .deny].filter { approval.orderedActionButtons.contains($0) }, id: \.self) { resolution in
-                    button(resolution, approval: approval, phase: phase, palette: palette)
+                    button(resolution, approval: approval, phase: buttonPhase, palette: palette)
                 }
             }
         }
         .padding(AgentFlowSpace.u4)
-        .agentFlowCard(elevation: .lift2, borderColor: palette.needs.opacity(0.42))
+        .agentFlowCard(elevation: .lift2, borderColor: palette.line)
     }
 
     @ViewBuilder
@@ -264,21 +339,27 @@ public struct ApprovalDetailView: View {
                     } else if approval.isExpired(at: Date()) {
                         inbox.send(.load)
                     } else {
-                        confirmation = approval
+                        presentConfirmation(approval)
                     }
                 }
             )
-            .disabled(sendGateBlocked || approveBlocked)
+            .disabled(sendGateBlocked || approveBlocked || approval.needsRunScreen)
+            .accessibilityIdentifier("approve-once")
         case .deny:
             Button {
-                denial = approval
+                presentDenial(approval)
             } label: {
                 Label(english ? "Reject with a reason" : "거절하고 이유 적기", systemImage: "xmark")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(DangerButtonStyle())
-            .disabled(isWorking(phase) || readonlyBlocked || (approval.sessionTool == nil && estopActive))
+            .disabled(isWorking(phase) || readonlyBlocked || approval.runAction != nil || approval.needsRunScreen || (approval.sessionTool == nil && estopActive))
             .accessibilityIdentifier("deny-open")
+            if approval.runAction != nil || approval.needsRunScreen {
+                Text(approval.needsRunScreen ? UserFacingCopy.runApprovalNeedsRunScreen : UserFacingCopy.runApprovalHasNoReject)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+            }
         }
     }
 
@@ -314,14 +395,14 @@ public struct ApprovalDetailView: View {
             input: original.botExplanation,
             canConfirm: canConfirm(original),
             onApprove: {
-                confirmation = nil
+                dismissConfirmation()
                 guard canConfirm(original) else {
                     inbox.send(.load)
                     return
                 }
                 inbox.send(.decide(approvalId: original.id, decision: .approve))
             },
-            onCancel: { confirmation = nil }
+            onCancel: { dismissConfirmation() }
         )
         .presentationBackground(.clear)
     }
@@ -371,7 +452,7 @@ public struct ApprovalDetailView: View {
                     ToolbarItem(placement: .cancellationAction) {
                         Button(english ? "Cancel" : "취소") {
                             reason.wrappedValue = ""
-                            denial = nil
+                            dismissDenial()
                         }
                             .disabled(working)
                             .accessibilityIdentifier("deny-cancel")

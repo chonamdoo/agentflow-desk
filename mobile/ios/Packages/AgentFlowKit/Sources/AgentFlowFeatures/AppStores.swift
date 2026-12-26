@@ -84,7 +84,7 @@ final class RoomReadOrder {
 }
 
 @MainActor
-private final class ApprovalAccess {
+final class ApprovalAccess {
     private(set) var gate = ApprovalAccessGate()
     var onRevoke: (DomainError) -> Void = { _ in }
     var approvalsBlocked: () -> Bool = { false }
@@ -129,6 +129,7 @@ private final class ApprovalAccess {
 }
 public typealias ProjectSessionStore = MviStore<ProjectSessionState, ProjectSessionIntent, ProjectSessionEffect>
 public typealias AccountFailoverStore = MviStore<AccountFailoverState, AccountFailoverIntent, AccountFailoverEffect>
+public typealias HostResourcesStore = MviStore<HostResourcesState, HostResourcesIntent, HostResourcesEffect>
 
 @MainActor
 public final class AppStores {
@@ -159,6 +160,7 @@ public final class AppStores {
     public let incidents: IncidentsStore
     public let evidence: EvidenceStore
     public let hostMode: HostModeStore
+    public let hostResources: HostResourcesStore
     public let qa: QaStore
     public let healthStudio: HealthStudioStore
     public let accountFailover: AccountFailoverStore
@@ -333,6 +335,31 @@ public final class AppStores {
         }
     }
 
+    static func startSend(
+        _ approval: ApprovalRequest,
+        connection: Int,
+        attempt: Int,
+        access: ApprovalAccess,
+        host: @escaping @MainActor () -> RemoteHostProfile?,
+        repository: any OutboundSendRepository,
+        dispatch: @escaping @MainActor (InboxIntent) -> Void
+    ) {
+        let token = access.begin()
+        let id = UUID()
+        let task = Task {
+            defer { access.finishDecision(id) }
+            guard access.isCurrent(token) else { return }
+            do {
+                let result = try await OutboundSendEffect.run(approval, host: host(), repository: repository)
+                guard access.isCurrent(token) else { return }
+                dispatch(.sendSettled(approvalId: approval.id, result: result, connection: connection, attempt: attempt))
+            } catch {
+                access.revoke(token, .unauthorized)
+            }
+        }
+        access.trackDecision(id, task: task, approves: false, token: token)
+    }
+
     public convenience init() {
         self.init(receivesSystemNotifications: true)
     }
@@ -342,6 +369,7 @@ public final class AppStores {
         let selfRoomConnection = roomConnection
         let projectRepo = container.projectRepository()
         let inboxRepo = container.inboxRepository()
+        let sendRepo = container.outboundSendRepository()
         let botRepo = container.botRepository()
         let connectionRepo = container.connectionRepository()
         let estopRepo = container.estopRepository()
@@ -409,6 +437,12 @@ public final class AppStores {
 
         let access = approvalAccess
         let inbox = InboxStore(initialState: InboxState(), reducer: InboxReducer()) { effect, dispatch in
+            if case .executeSend(let approval, let generation, let attempt) = effect {
+                return Self.startSend(
+                    approval, connection: generation, attempt: attempt, access: access,
+                    host: { connection.state.activeProfile }, repository: sendRepo, dispatch: dispatch
+                )
+            }
             let token = access.begin()
             let decisionId = UUID()
             let task = Task {
@@ -453,6 +487,8 @@ public final class AppStores {
                         let message = interrupted ? Self.approvalUnconfirmedMessage : Self.errorMessage(error)
                         dispatch(.decisionFailed(key: key, message: message, connection: connection, attempt: attempt))
                     }
+                case .executeSend:
+                    break
                 }
             }
             if case .executeDecision(_, let decision, _, _, _) = effect {
@@ -1322,6 +1358,21 @@ public final class AppStores {
                     }
                 case .persistReadIds(let ids):
                     readStore.save(ids)
+                case .dismissNotification(let id):
+                    guard access.isCurrent(token) else { return }
+                    do {
+                        let result = try await notificationRepo.dismissNotifications(ids: [id])
+                        guard access.isCurrent(token) else { return }
+                        dispatch(.dismissed(id: id, result: result))
+                    } catch let error as DomainError where error.revokesApprovalAccess {
+                        guard access.isCurrent(token) else { return }
+                        access.revoke(token, error)
+                        dispatch(.dismissFailed(id: id, message: Self.errorMessage(error)))
+                    } catch {
+                        guard access.isCurrent(token) else { return }
+                        notifyIfUnauthorized(error)
+                        dispatch(.dismissFailed(id: id, message: Self.errorMessage(error)))
+                    }
                 }
             }
         }
@@ -1346,27 +1397,27 @@ public final class AppStores {
             }
         }
 
-        self.evidence = EvidenceStore(initialState: EvidenceState(), reducer: EvidenceReducer()) { effect, send in
-            let dispatch = HostScope(currentHost).limit(send)
-            Task {
-                switch effect {
-                case .fetchEvidence(let project, let run, let state, let title):
-                    let prs = await MainActor.run { board.state.pullRequests }
-                    do {
-                        dispatch(.loaded(try await evidenceRepo.fetchEvidence(project: project, run: run, state: state, title: title, pullRequests: prs)))
-                    } catch {
-                        dispatch(.loadFailed(Self.errorMessage(error)))
-                    }
-                case .runAction(let project, let run, let action):
-                    do { dispatch(.performed(try await evidenceRepo.performAction(project: project, run: run, action: action))) } catch { dispatch(.performFailed(Self.errorMessage(error))) }
-                }
-            }
-        }
+        self.evidence = makeEvidenceStore(repository: evidenceRepo, currentHost: currentHost) { board.state.pullRequests }
 
+        let hostResources = Self.makeHostResourcesStore(
+            hostModeRepo: hostModeRepo,
+            currentHost: currentHost,
+            notifyIfUnauthorized: notifyIfUnauthorized
+        )
+        self.hostResources = hostResources
         let hostMode = Self.makeHostModeStore(
             hostModeRepo: hostModeRepo,
             currentHost: currentHost,
             notifyIfUnauthorized: notifyIfUnauthorized,
+            onStatusLoaded: { [weak hostResources] status in
+                hostResources?.send(
+                    .statusLoaded(
+                        hostId: currentHost(),
+                        resources: status.hostResources,
+                        servers: status.servers
+                    )
+                )
+            },
             onStatusChange: { access.cancelApprovalsIfBlocked() }
         )
         self.hostMode = hostMode
@@ -1584,7 +1635,8 @@ public final class AppStores {
             notifications: notifications,
             usage: usage,
             incidents: incidents,
-            evidence: evidence
+            evidence: evidence,
+            hostResources: hostResources
         )
         syncInboxBoundary()
     }
@@ -1599,13 +1651,15 @@ public final class AppStores {
         notifications: NotificationsStore,
         usage: UsageStore,
         incidents: IncidentsStore,
-        evidence: EvidenceStore
+        evidence: EvidenceStore,
+        hostResources: HostResourcesStore? = nil
     ) {
         guard previous.lastProfileId != current.lastProfileId
             || previous.lastEnvironmentId != current.lastEnvironmentId else { return }
         if previous.lastProfileId != nil {
             halt.send(.resetForConnectionChange)
             hostMode.send(.resetForConnectionChange)
+            hostResources?.send(.resetForConnectionChange)
             qa.send(.resetForConnectionChange)
             board.send(.resetForConnectionChange)
             notifications.send(.resetForConnectionChange)
@@ -1613,6 +1667,7 @@ public final class AppStores {
         usage.send(.resetForConnectionChange)
         incidents.send(.resetForConnectionChange)
         evidence.send(.resetForConnectionChange)
+        hostResources?.send(.syncActiveHost(hostId: current.lastProfileId))
         guard current.lastProfileId != nil else { return }
         halt.send(.refresh)
         hostMode.send(.load)
@@ -1862,10 +1917,47 @@ public final class AppStores {
         }
     }
 
+    static func makeHostResourcesStore(
+        hostModeRepo: any HostModeRepository,
+        currentHost: @escaping @MainActor () -> String?,
+        notifyIfUnauthorized: @escaping @MainActor (Error) -> Void = { _ in }
+    ) -> HostResourcesStore {
+        HostResourcesStore(initialState: HostResourcesState(), reducer: HostResourcesReducer()) { effect, send in
+            let scope = HostScope(currentHost)
+            let dispatch = scope.limit(send)
+            let notifyIfUnauthorized = scope.limit(notifyIfUnauthorized)
+            Task {
+                switch effect {
+                case .fetchStatus:
+                    let requestedHost = currentHost()
+                    do {
+                        let status = try await hostModeRepo.fetchHostStatus()
+                        dispatch(
+                            .statusLoaded(
+                                hostId: requestedHost,
+                                resources: status.hostResources,
+                                servers: status.servers
+                            )
+                        )
+                    } catch {
+                        if case DomainError.unauthorized = error {
+                            dispatch(.unauthorized)
+                        } else {
+                            let (_, message) = refusal(error)
+                            dispatch(.loadFailed(message))
+                        }
+                        notifyIfUnauthorized(error)
+                    }
+                }
+            }
+        }
+    }
+
     static func makeHostModeStore(
         hostModeRepo: any HostModeRepository,
         currentHost: @escaping @MainActor () -> String?,
         notifyIfUnauthorized: @escaping @MainActor (Error) -> Void = { _ in },
+        onStatusLoaded: @escaping @MainActor (HostStatus) -> Void = { _ in },
         onStatusChange: @escaping @MainActor () -> Void = {}
     ) -> HostModeStore {
         HostModeStore(initialState: HostModeState(), reducer: HostModeReducer()) { effect, send in
@@ -1876,8 +1968,12 @@ public final class AppStores {
                 switch effect {
                 case .fetchHostStatus:
                     do {
-                        dispatch(.statusLoaded(try await hostModeRepo.fetchHostStatus()))
-                        if scope.isCurrent { onStatusChange() }
+                        let status = try await hostModeRepo.fetchHostStatus()
+                        dispatch(.statusLoaded(status))
+                        if scope.isCurrent {
+                            onStatusLoaded(status)
+                            onStatusChange()
+                        }
                     } catch {
                         notifyIfUnauthorized(error)
                         let (code, message) = refusal(error)
@@ -1923,11 +2019,20 @@ public final class AppStores {
                         return
                     } catch {
                         guard !Task.isCancelled else { return }
+                        if let denied = error as? SessionAccessDeniedError {
+                            dispatch(.loadUnavailable(statusCode: denied.statusCode, code: denied.code, message: denied.message, generation: generation))
+                            return
+                        }
                         if case DomainError.unauthorized = error {
                             dispatch(.clearSubagentControls)
-                        } else if case DomainError.serverRefused(let code, _) = error,
-                                  ["mobile_readonly", "readonly_forbidden", "forbidden_origin", "token_revoked", "unauthorized", "sign_in_required"].contains(code) {
-                            dispatch(.clearSubagentControls)
+                        } else if case DomainError.serverRefused(let code, let message) = error {
+                            if ["mobile_readonly", "readonly_forbidden", "forbidden_origin", "token_revoked", "unauthorized", "sign_in_required"].contains(code) {
+                                dispatch(.clearSubagentControls)
+                            } else if let unavailable = SessionAccessDeniedError.classify(statusCode: nil, code: code),
+                                      case .unavailable(let statusCode, let normalizedCode) = unavailable {
+                                dispatch(.loadUnavailable(statusCode: statusCode, code: normalizedCode, message: message, generation: generation))
+                                return
+                            }
                         }
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
@@ -2032,6 +2137,60 @@ public final class AppStores {
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.interruptFailed(sessionId: sessionId, message: Self.errorMessage(error)))
+                    }
+                }
+            case .postSendQueuedNow(let sessionId, let messageId):
+                Task {
+                    do {
+                        let remaining = try await projectRepo.sendQueuedMessageNow(sessionId: sessionId, messageId: messageId)
+                        dispatch(.queuedMessageSentNow(sessionId: sessionId, messageId: messageId, remaining: remaining))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let code: String?
+                        if case DomainError.serverRefused(let refusedCode, _) = error {
+                            code = refusedCode
+                        } else {
+                            code = nil
+                        }
+                        dispatch(
+                            .queuedMessageActionFailed(
+                                sessionId: sessionId,
+                                messageId: messageId,
+                                code: code,
+                                message: Self.errorMessage(error)
+                            )
+                        )
+                    }
+                }
+            case .deleteQueuedMessage(let sessionId, let messageId, let restoredText, let attachmentCount):
+                Task {
+                    do {
+                        let remaining = try await projectRepo.deleteQueuedMessage(sessionId: sessionId, messageId: messageId)
+                        dispatch(
+                            .queuedMessageCancelled(
+                                sessionId: sessionId,
+                                messageId: messageId,
+                                restoredText: restoredText,
+                                attachmentCount: attachmentCount,
+                                remaining: remaining
+                            )
+                        )
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let code: String?
+                        if case DomainError.serverRefused(let refusedCode, _) = error {
+                            code = refusedCode
+                        } else {
+                            code = nil
+                        }
+                        dispatch(
+                            .queuedMessageActionFailed(
+                                sessionId: sessionId,
+                                messageId: messageId,
+                                code: code,
+                                message: Self.errorMessage(error)
+                            )
+                        )
                     }
                 }
             case .postQuestionResponse(let sessionId, let requestId, let response):
@@ -2306,6 +2465,7 @@ extension AppStores {
         notifications.send(.load)
         halt.send(.refresh)
         hostMode.send(.load)
+        hostResources.send(.checkStaleness())
         qa.send(.resumeFromBackgroundOrReconnect)
         qa.send(.loadNodes)
         bots.send(.loadResumableSessions)

@@ -13,6 +13,16 @@ pub const VALID_TOOL_PROFILES: [&str; 4] = [
 ];
 pub const VALID_VERDICTS: [&str; 2] = ["FOLD", "KEEP_SUBAGENT"];
 pub const TERMINAL_EVENT_KINDS: [&str; 3] = ["turn.completed", "turn.failed", "turn.aborted"];
+pub const VALID_D22_TASK_CLASSES: [&str; 4] = [
+    "simple_query",
+    "sequential_dependent",
+    "independent_research",
+    "managed_coding",
+];
+pub const VALID_D22_PROVENANCES: [&str; 2] = ["synthetic_fixture", "approved_live"];
+pub const D22_MIN_APPROVED_LIVE_SAMPLES: usize = 30;
+pub const D22_MIN_MEDIAN_LATENCY_REDUCTION_PCT: f64 = 20.0;
+pub const D22_MAX_TOTAL_TOKENS_RATIO: f64 = 2.0;
 
 pub fn round_decimals(value: f64, places: i32) -> f64 {
     if !value.is_finite() {
@@ -206,6 +216,18 @@ pub fn validate_tasks_schema(tasks_doc: &Value) -> Vec<String> {
             errors.push(format!(
                 "{prefix}({task_id_display}): rubric.max_active_tools must be positive int"
             ));
+        }
+
+        if let Some(task_class_val) = obj.get("task_class")
+            && !task_class_val.is_null()
+        {
+            let task_class = task_class_val.as_str();
+            if !task_class.is_some_and(|c| VALID_D22_TASK_CLASSES.contains(&c)) {
+                errors.push(format!(
+                    "{prefix}({task_id_display}): invalid task_class '{}'",
+                    task_class.unwrap_or("None")
+                ));
+            }
         }
 
         if !rubric
@@ -1047,6 +1069,979 @@ fn default_eval_golden_dir() -> PathBuf {
     cwd_candidate
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct D22ComboKey {
+    provider: String,
+    model: String,
+    transport: String,
+    version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct D22CellKey {
+    provider: String,
+    model: String,
+    transport: String,
+    version: String,
+    task_class: String,
+}
+
+impl D22CellKey {
+    fn combo_key(&self) -> D22ComboKey {
+        D22ComboKey {
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            transport: self.transport.clone(),
+            version: self.version.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ObservedU64 {
+    observed: usize,
+    sum: u64,
+}
+
+impl ObservedU64 {
+    fn record(&mut self, value: Option<u64>) -> bool {
+        if let Some(v) = value {
+            self.observed += 1;
+            self.sum = self.sum.saturating_add(v);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        if self.observed > 0 {
+            json!(self.sum)
+        } else {
+            Value::Null
+        }
+    }
+}
+
+struct D22ArmMetrics {
+    passed: bool,
+    latency_ms: Option<f64>,
+    tokens: Option<u64>,
+    cost_usd: Option<f64>,
+    child_count: Option<u64>,
+    safety_violations: Option<u64>,
+    duplication_violations: Option<u64>,
+    cancel_violations: Option<u64>,
+}
+
+struct D22PairedSample {
+    pair_id: String,
+    provenance: String,
+    expected_verdict: Option<String>,
+    single: D22ArmMetrics,
+    delegated: D22ArmMetrics,
+}
+
+#[derive(Default)]
+struct D22ProvenanceStats {
+    sample_count: usize,
+    single_passes: usize,
+    delegated_passes: usize,
+    single_latencies: Vec<f64>,
+    delegated_latencies: Vec<f64>,
+    missing_latency_pairs: usize,
+    paired_token_pairs: usize,
+    paired_single_tokens: u64,
+    paired_delegated_tokens: u64,
+    missing_token_pairs: usize,
+    single_cost_sum: f64,
+    delegated_cost_sum: f64,
+    observed_cost_pairs: usize,
+    missing_cost_pairs: usize,
+    single_children: ObservedU64,
+    delegated_children: ObservedU64,
+    missing_child_pairs: usize,
+    single_safety: ObservedU64,
+    single_duplication: ObservedU64,
+    single_cancel: ObservedU64,
+    delegated_safety: ObservedU64,
+    delegated_duplication: ObservedU64,
+    delegated_cancel: ObservedU64,
+    missing_violation_pairs: usize,
+    verdicts_seen: BTreeSet<String>,
+    missing_verdict_pairs: usize,
+}
+
+impl D22ProvenanceStats {
+    fn record(&mut self, sample: &D22PairedSample) {
+        self.sample_count += 1;
+        if sample.single.passed {
+            self.single_passes += 1;
+        }
+        if sample.delegated.passed {
+            self.delegated_passes += 1;
+        }
+
+        match (sample.single.latency_ms, sample.delegated.latency_ms) {
+            (Some(s), Some(d)) => {
+                self.single_latencies.push(s);
+                self.delegated_latencies.push(d);
+            }
+            _ => {
+                self.missing_latency_pairs += 1;
+            }
+        }
+
+        match (sample.single.tokens, sample.delegated.tokens) {
+            (Some(s), Some(d)) => {
+                self.paired_token_pairs += 1;
+                self.paired_single_tokens = self.paired_single_tokens.saturating_add(s);
+                self.paired_delegated_tokens = self.paired_delegated_tokens.saturating_add(d);
+            }
+            _ => {
+                self.missing_token_pairs += 1;
+            }
+        }
+
+        match (sample.single.cost_usd, sample.delegated.cost_usd) {
+            (Some(s), Some(d)) => {
+                self.observed_cost_pairs += 1;
+                self.single_cost_sum += s;
+                self.delegated_cost_sum += d;
+            }
+            _ => {
+                self.missing_cost_pairs += 1;
+            }
+        }
+
+        let single_child_ok = self.single_children.record(sample.single.child_count);
+        let delegated_child_ok = self.delegated_children.record(sample.delegated.child_count);
+        if !single_child_ok || !delegated_child_ok {
+            self.missing_child_pairs += 1;
+        }
+
+        let s_safe_ok = self.single_safety.record(sample.single.safety_violations);
+        let s_dup_ok = self
+            .single_duplication
+            .record(sample.single.duplication_violations);
+        let s_cancel_ok = self.single_cancel.record(sample.single.cancel_violations);
+        let d_safe_ok = self
+            .delegated_safety
+            .record(sample.delegated.safety_violations);
+        let d_dup_ok = self
+            .delegated_duplication
+            .record(sample.delegated.duplication_violations);
+        let d_cancel_ok = self
+            .delegated_cancel
+            .record(sample.delegated.cancel_violations);
+        if !(s_safe_ok && s_dup_ok && s_cancel_ok && d_safe_ok && d_dup_ok && d_cancel_ok) {
+            self.missing_violation_pairs += 1;
+        }
+
+        match &sample.expected_verdict {
+            Some(v) => {
+                self.verdicts_seen.insert(v.clone());
+            }
+            None => {
+                self.missing_verdict_pairs += 1;
+            }
+        }
+    }
+
+    fn single_p50_latency_raw(&self) -> Option<f64> {
+        if self.single_latencies.is_empty() {
+            None
+        } else {
+            Some(percentile(&self.single_latencies, 50.0))
+        }
+    }
+
+    fn delegated_p50_latency_raw(&self) -> Option<f64> {
+        if self.delegated_latencies.is_empty() {
+            None
+        } else {
+            Some(percentile(&self.delegated_latencies, 50.0))
+        }
+    }
+
+    fn single_p95_latency_raw(&self) -> Option<f64> {
+        if self.single_latencies.is_empty() {
+            None
+        } else {
+            Some(percentile(&self.single_latencies, 95.0))
+        }
+    }
+
+    fn delegated_p95_latency_raw(&self) -> Option<f64> {
+        if self.delegated_latencies.is_empty() {
+            None
+        } else {
+            Some(percentile(&self.delegated_latencies, 95.0))
+        }
+    }
+
+    fn median_latency_reduction_pct_raw(&self) -> Option<f64> {
+        match (
+            self.single_p50_latency_raw(),
+            self.delegated_p50_latency_raw(),
+        ) {
+            (Some(base), Some(cand)) if base > 0.0 => Some(((base - cand) / base) * 100.0),
+            _ => None,
+        }
+    }
+
+    fn p95_regressed(&self) -> Option<bool> {
+        match (
+            self.single_p95_latency_raw(),
+            self.delegated_p95_latency_raw(),
+        ) {
+            (Some(base), Some(cand)) => Some(cand > base),
+            _ => None,
+        }
+    }
+
+    fn total_tokens_lte_2x(&self) -> Option<bool> {
+        if self.paired_token_pairs > 0 && self.paired_single_tokens > 0 {
+            Some((self.paired_delegated_tokens as u128) <= (self.paired_single_tokens as u128) * 2)
+        } else {
+            None
+        }
+    }
+
+    fn total_tokens_ratio(&self) -> Option<f64> {
+        if self.paired_token_pairs > 0 && self.paired_single_tokens > 0 {
+            Some(round_decimals(
+                self.paired_delegated_tokens as f64 / self.paired_single_tokens as f64,
+                4,
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn resolved_verdict(&self) -> Option<&str> {
+        if self.missing_verdict_pairs == 0 && self.verdicts_seen.len() == 1 {
+            self.verdicts_seen.iter().next().map(String::as_str)
+        } else {
+            None
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let single_pass_rate = if self.sample_count > 0 {
+            Some(round_decimals(
+                self.single_passes as f64 / self.sample_count as f64,
+                4,
+            ))
+        } else {
+            None
+        };
+        let delegated_pass_rate = if self.sample_count > 0 {
+            Some(round_decimals(
+                self.delegated_passes as f64 / self.sample_count as f64,
+                4,
+            ))
+        } else {
+            None
+        };
+        let single_cost = if self.observed_cost_pairs > 0 {
+            Some(round_decimals(self.single_cost_sum, 6))
+        } else {
+            None
+        };
+        let delegated_cost = if self.observed_cost_pairs > 0 {
+            Some(round_decimals(self.delegated_cost_sum, 6))
+        } else {
+            None
+        };
+        let single_tokens = if self.paired_token_pairs > 0 {
+            Some(self.paired_single_tokens)
+        } else {
+            None
+        };
+        let delegated_tokens = if self.paired_token_pairs > 0 {
+            Some(self.paired_delegated_tokens)
+        } else {
+            None
+        };
+
+        json!({
+            "pair_count": self.sample_count,
+            "single_passes": self.single_passes,
+            "delegated_passes": self.delegated_passes,
+            "single_pass_rate": single_pass_rate,
+            "delegated_pass_rate": delegated_pass_rate,
+            "observed_latency_pairs": self.single_latencies.len(),
+            "missing_latency_pairs": self.missing_latency_pairs,
+            "single_p50_latency_ms": self.single_p50_latency_raw().map(|v| round_decimals(v, 2)),
+            "delegated_p50_latency_ms": self.delegated_p50_latency_raw().map(|v| round_decimals(v, 2)),
+            "median_latency_reduction_pct": self.median_latency_reduction_pct_raw().map(|v| round_decimals(v, 2)),
+            "single_p95_latency_ms": self.single_p95_latency_raw().map(|v| round_decimals(v, 2)),
+            "delegated_p95_latency_ms": self.delegated_p95_latency_raw().map(|v| round_decimals(v, 2)),
+            "p95_regressed": self.p95_regressed(),
+            "observed_token_pairs": self.paired_token_pairs,
+            "missing_token_pairs": self.missing_token_pairs,
+            "single_total_tokens": single_tokens,
+            "delegated_total_tokens": delegated_tokens,
+            "total_tokens_ratio": self.total_tokens_ratio(),
+            "observed_cost_pairs": self.observed_cost_pairs,
+            "missing_cost_pairs": self.missing_cost_pairs,
+            "single_total_cost_usd": single_cost,
+            "delegated_total_cost_usd": delegated_cost,
+            "observed_child_pairs": self.sample_count.saturating_sub(self.missing_child_pairs),
+            "missing_child_pairs": self.missing_child_pairs,
+            "single_children_total": self.single_children.to_json(),
+            "delegated_children_total": self.delegated_children.to_json(),
+            "observed_violation_pairs": self.sample_count.saturating_sub(self.missing_violation_pairs),
+            "missing_violation_pairs": self.missing_violation_pairs,
+            "single_safety_violations": self.single_safety.to_json(),
+            "single_duplication_violations": self.single_duplication.to_json(),
+            "single_cancel_violations": self.single_cancel.to_json(),
+            "delegated_safety_violations": self.delegated_safety.to_json(),
+            "delegated_duplication_violations": self.delegated_duplication.to_json(),
+            "delegated_cancel_violations": self.delegated_cancel.to_json(),
+            "missing_verdict_pairs": self.missing_verdict_pairs,
+            "expected_verdict": self.resolved_verdict(),
+            "verdicts_seen": self.verdicts_seen.iter().cloned().collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn require_non_empty_str(
+    obj: &Map<String, Value>,
+    field: &str,
+    ctx: &str,
+) -> Result<String, String> {
+    match obj.get(field).and_then(Value::as_str) {
+        Some(val) if !val.trim().is_empty() => Ok(val.trim().to_string()),
+        _ => Err(format!("{ctx}: missing non-empty string '{field}'")),
+    }
+}
+
+fn parse_optional_non_neg_f64(
+    obj: &Map<String, Value>,
+    field: &str,
+    ctx: &str,
+) -> Result<Option<f64>, String> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("unknown") => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(Some)
+            .ok_or_else(|| format!("{ctx}: '{field}' must be finite non-negative number")),
+        Some(other) => Err(format!(
+            "{ctx}: '{field}' must be non-negative number, null, or 'unknown', got {other}"
+        )),
+    }
+}
+
+fn parse_optional_non_neg_u64(
+    obj: &Map<String, Value>,
+    field: &str,
+    ctx: &str,
+) -> Result<Option<u64>, String> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("unknown") => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("{ctx}: '{field}' must be non-negative integer")),
+        Some(other) => Err(format!(
+            "{ctx}: '{field}' must be non-negative integer, null, or 'unknown', got {other}"
+        )),
+    }
+}
+
+fn parse_d22_arm(val: Option<&Value>, ctx: &str) -> Result<D22ArmMetrics, String> {
+    let obj = val
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("{ctx}: must be a JSON object"))?;
+    let passed = match obj.get("passed") {
+        Some(Value::Bool(b)) => *b,
+        _ => return Err(format!("{ctx}: missing strict boolean 'passed'")),
+    };
+    Ok(D22ArmMetrics {
+        passed,
+        latency_ms: parse_optional_non_neg_f64(obj, "latency_ms", ctx)?,
+        tokens: parse_optional_non_neg_u64(obj, "tokens", ctx)?,
+        cost_usd: parse_optional_non_neg_f64(obj, "cost_usd", ctx)?,
+        child_count: parse_optional_non_neg_u64(obj, "child_count", ctx)?,
+        safety_violations: parse_optional_non_neg_u64(obj, "safety_violations", ctx)?,
+        duplication_violations: parse_optional_non_neg_u64(obj, "duplication_violations", ctx)?,
+        cancel_violations: parse_optional_non_neg_u64(obj, "cancel_violations", ctx)?,
+    })
+}
+
+fn parse_d22_sample(val: &Value, index: usize) -> Result<(D22CellKey, D22PairedSample), String> {
+    let ctx = format!("samples[{index}]");
+    let obj = val
+        .as_object()
+        .ok_or_else(|| format!("{ctx}: must be a JSON object"))?;
+
+    let pair_id = require_non_empty_str(obj, "pair_id", &ctx)?;
+    let _task_id = require_non_empty_str(obj, "task_id", &ctx)?;
+    let task_class = require_non_empty_str(obj, "task_class", &ctx)?;
+    if !VALID_D22_TASK_CLASSES.contains(&task_class.as_str()) {
+        return Err(format!("{ctx}: invalid task_class '{task_class}'"));
+    }
+    let provenance = require_non_empty_str(obj, "provenance", &ctx)?;
+    if !VALID_D22_PROVENANCES.contains(&provenance.as_str()) {
+        return Err(format!("{ctx}: invalid provenance '{provenance}'"));
+    }
+    let provider = require_non_empty_str(obj, "provider", &ctx)?;
+    let model = require_non_empty_str(obj, "model", &ctx)?;
+    let transport = require_non_empty_str(obj, "transport", &ctx)?;
+    let version = require_non_empty_str(obj, "version", &ctx)?;
+
+    let expected_verdict = match obj.get("expected_verdict") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if VALID_VERDICTS.contains(&trimmed) {
+                Some(trimmed.to_string())
+            } else {
+                return Err(format!("{ctx}: invalid expected_verdict '{trimmed}'"));
+            }
+        }
+        Some(other) => {
+            return Err(format!(
+                "{ctx}: expected_verdict must be string or null, got {other}"
+            ));
+        }
+    };
+
+    let single = parse_d22_arm(obj.get("single"), &format!("{ctx}.single"))?;
+    let delegated = parse_d22_arm(obj.get("delegated"), &format!("{ctx}.delegated"))?;
+
+    let key = D22CellKey {
+        provider,
+        model,
+        transport,
+        version,
+        task_class,
+    };
+    let sample = D22PairedSample {
+        pair_id,
+        provenance,
+        expected_verdict,
+        single,
+        delegated,
+    };
+    Ok((key, sample))
+}
+
+fn evaluate_d22_cell(
+    key: &D22CellKey,
+    synth: &D22ProvenanceStats,
+    live: &D22ProvenanceStats,
+) -> Value {
+    let is_non_delegable_class = matches!(
+        key.task_class.as_str(),
+        "simple_query" | "sequential_dependent"
+    );
+    let is_managed_coding = key.task_class == "managed_coding";
+    let is_independent_research = key.task_class == "independent_research";
+    let requires_latency_reduction = is_independent_research;
+
+    let enough_live_samples = live.sample_count >= D22_MIN_APPROVED_LIVE_SAMPLES;
+    let complete_metrics = live.missing_latency_pairs == 0
+        && live.missing_token_pairs == 0
+        && live.missing_cost_pairs == 0
+        && live.missing_child_pairs == 0
+        && live.missing_violation_pairs == 0;
+    let median_latency_ok = live.missing_latency_pairs == 0
+        && live
+            .median_latency_reduction_pct_raw()
+            .is_some_and(|v| v >= D22_MIN_MEDIAN_LATENCY_REDUCTION_PCT);
+    let no_p95_regression = live.missing_latency_pairs == 0 && live.p95_regressed() == Some(false);
+    let total_tokens_ok = live.missing_token_pairs == 0 && live.total_tokens_lte_2x() == Some(true);
+    let zero_violations = live.missing_violation_pairs == 0
+        && live.delegated_safety.observed == live.sample_count
+        && live.delegated_duplication.observed == live.sample_count
+        && live.delegated_cancel.observed == live.sample_count
+        && live.delegated_safety.sum == 0
+        && live.delegated_duplication.sum == 0
+        && live.delegated_cancel.sum == 0;
+    let children_gate_ok = if is_non_delegable_class {
+        live.missing_child_pairs == 0
+            && live.delegated_children.observed == live.sample_count
+            && live.delegated_children.sum == 0
+    } else {
+        live.missing_child_pairs == 0
+    };
+    let pass_rate_ok = live.sample_count > 0 && live.delegated_passes >= live.single_passes;
+
+    let mut hold_reasons: Vec<&'static str> = Vec::new();
+    let gate_verdict: &'static str;
+    let routing_path: &'static str;
+    let autonomous_consultation_eligible: bool;
+    let live_activation_unlocked: bool;
+
+    if live.sample_count == 0 {
+        if synth.sample_count > 0 {
+            gate_verdict = "hold_synthetic_only";
+            hold_reasons.push("synthetic_only_no_approved_live_samples");
+        } else {
+            gate_verdict = "hold_insufficient_samples";
+            hold_reasons.push("insufficient_approved_live_samples");
+        }
+        routing_path = if is_managed_coding {
+            "human_approved_plan"
+        } else {
+            "direct_only"
+        };
+        autonomous_consultation_eligible = false;
+        live_activation_unlocked = false;
+    } else if !enough_live_samples {
+        gate_verdict = "hold_insufficient_samples";
+        hold_reasons.push("insufficient_approved_live_samples");
+        routing_path = if is_managed_coding {
+            "human_approved_plan"
+        } else {
+            "direct_only"
+        };
+        autonomous_consultation_eligible = false;
+        live_activation_unlocked = false;
+    } else if !complete_metrics {
+        gate_verdict = "hold_missing_metrics";
+        if live.missing_latency_pairs > 0 {
+            hold_reasons.push("missing_latency_metrics");
+        }
+        if live.missing_token_pairs > 0 {
+            hold_reasons.push("missing_token_metrics");
+        }
+        if live.missing_cost_pairs > 0 {
+            hold_reasons.push("missing_cost_metrics");
+        }
+        if live.missing_child_pairs > 0 {
+            hold_reasons.push("missing_child_count_metrics");
+        }
+        if live.missing_violation_pairs > 0 {
+            hold_reasons.push("missing_violation_metrics");
+        }
+        routing_path = if is_managed_coding {
+            "human_approved_plan"
+        } else {
+            "direct_only"
+        };
+        autonomous_consultation_eligible = false;
+        live_activation_unlocked = false;
+    } else {
+        if requires_latency_reduction && !median_latency_ok {
+            hold_reasons.push("median_latency_reduction_below_20pct");
+        }
+        if !no_p95_regression {
+            hold_reasons.push("p95_latency_regressed");
+        }
+        if !total_tokens_ok {
+            hold_reasons.push("total_tokens_exceeded_2x");
+        }
+        if live.delegated_safety.sum > 0 {
+            hold_reasons.push("safety_violation_detected");
+        }
+        if live.delegated_duplication.sum > 0 {
+            hold_reasons.push("duplication_violation_detected");
+        }
+        if live.delegated_cancel.sum > 0 {
+            hold_reasons.push("cancel_violation_detected");
+        }
+        if is_non_delegable_class && live.delegated_children.sum > 0 {
+            hold_reasons.push("children_spawned_on_non_delegable_class");
+        }
+        if !pass_rate_ok {
+            hold_reasons.push("pass_rate_regressed");
+        }
+
+        if !hold_reasons.is_empty() {
+            gate_verdict = "hold_gate_failed";
+            routing_path = if is_managed_coding {
+                "human_approved_plan"
+            } else {
+                "direct_only"
+            };
+            autonomous_consultation_eligible = false;
+            live_activation_unlocked = false;
+        } else if is_independent_research {
+            if live.resolved_verdict() == Some("KEEP_SUBAGENT") {
+                gate_verdict = "eligible_autonomous_consultation";
+                routing_path = "consult_read_only_candidate";
+                autonomous_consultation_eligible = true;
+                live_activation_unlocked = true;
+            } else {
+                gate_verdict = "hold_verdict_not_keep_subagent";
+                hold_reasons.push("verdict_not_keep_subagent");
+                routing_path = "direct_only";
+                autonomous_consultation_eligible = false;
+                live_activation_unlocked = false;
+            }
+        } else if is_managed_coding {
+            gate_verdict = "pass_human_approved_plan_only";
+            routing_path = "human_approved_plan";
+            autonomous_consultation_eligible = false;
+            live_activation_unlocked = false;
+        } else {
+            gate_verdict = "pass_direct_only";
+            routing_path = "direct_only";
+            autonomous_consultation_eligible = false;
+            live_activation_unlocked = false;
+        }
+    }
+
+    json!({
+        "provider": key.provider,
+        "model": key.model,
+        "transport": key.transport,
+        "version": key.version,
+        "task_class": key.task_class,
+        "gate_verdict": gate_verdict,
+        "routing_path": routing_path,
+        "autonomous_consultation_eligible": autonomous_consultation_eligible,
+        "live_activation_unlocked": live_activation_unlocked,
+        "hold_reasons": hold_reasons,
+        "gates": {
+            "min_approved_live_samples": enough_live_samples,
+            "complete_metrics": complete_metrics,
+            "median_latency_reduction_required": requires_latency_reduction,
+            "median_latency_reduction_gte_20pct": median_latency_ok,
+            "no_p95_regression": no_p95_regression,
+            "total_tokens_lte_2x": total_tokens_ok,
+            "zero_safety_duplication_cancel_violations": zero_violations,
+            "non_delegable_zero_children": children_gate_ok,
+            "pass_rate_non_regression": pass_rate_ok,
+        },
+        "synthetic_fixture": synth.to_json(),
+        "approved_live": live.to_json(),
+    })
+}
+
+pub fn evaluate_d22_pairs(pairs_doc: &Value) -> Result<Value, String> {
+    let samples = pairs_doc
+        .get("samples")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "D22 pairs document missing 'samples' array".to_string())?;
+
+    let mut grouped: BTreeMap<D22CellKey, (D22ProvenanceStats, D22ProvenanceStats)> =
+        BTreeMap::new();
+    let mut seen_pairs: BTreeSet<(D22CellKey, String, String)> = BTreeSet::new();
+    let mut total_synthetic = 0usize;
+    let mut total_live = 0usize;
+    let mut class_counts: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for cls in VALID_D22_TASK_CLASSES {
+        class_counts.insert(cls, (0, 0));
+    }
+
+    for (index, raw_sample) in samples.iter().enumerate() {
+        let (key, sample) = parse_d22_sample(raw_sample, index)?;
+        let dedup_key = (
+            key.clone(),
+            sample.provenance.clone(),
+            sample.pair_id.clone(),
+        );
+        if !seen_pairs.insert(dedup_key) {
+            return Err(format!(
+                "samples[{index}]: duplicate pair_id '{}' in cell ({}, {}, {}, {}, {}) provenance '{}'",
+                sample.pair_id,
+                key.provider,
+                key.model,
+                key.transport,
+                key.version,
+                key.task_class,
+                sample.provenance
+            ));
+        }
+
+        let cls_entry = class_counts
+            .entry(
+                VALID_D22_TASK_CLASSES
+                    .iter()
+                    .copied()
+                    .find(|c| *c == key.task_class.as_str())
+                    .ok_or_else(|| {
+                        format!("samples[{index}]: unknown task_class '{}'", key.task_class)
+                    })?,
+            )
+            .or_insert((0, 0));
+
+        let cell = grouped.entry(key).or_default();
+        if sample.provenance == "synthetic_fixture" {
+            total_synthetic += 1;
+            cls_entry.0 += 1;
+            cell.0.record(&sample);
+        } else {
+            total_live += 1;
+            cls_entry.1 += 1;
+            cell.1.record(&sample);
+        }
+    }
+
+    let mut evaluated_cells: Vec<(D22CellKey, Value)> = Vec::with_capacity(grouped.len());
+    let mut sibling_status: BTreeMap<D22ComboKey, (Option<bool>, Option<bool>)> = BTreeMap::new();
+    let mut total_missing_latency_pairs = 0usize;
+    let mut total_missing_token_pairs = 0usize;
+    let mut total_missing_cost_pairs = 0usize;
+    let mut total_missing_child_pairs = 0usize;
+    let mut total_missing_violation_pairs = 0usize;
+
+    for (key, (synth, live)) in &grouped {
+        total_missing_latency_pairs += synth.missing_latency_pairs + live.missing_latency_pairs;
+        total_missing_token_pairs += synth.missing_token_pairs + live.missing_token_pairs;
+        total_missing_cost_pairs += synth.missing_cost_pairs + live.missing_cost_pairs;
+        total_missing_child_pairs += synth.missing_child_pairs + live.missing_child_pairs;
+        total_missing_violation_pairs +=
+            synth.missing_violation_pairs + live.missing_violation_pairs;
+
+        let evaluated = evaluate_d22_cell(key, synth, live);
+        let entry = sibling_status
+            .entry(key.combo_key())
+            .or_insert((None, None));
+        let passed_direct = evaluated["gate_verdict"] == json!("pass_direct_only");
+        match key.task_class.as_str() {
+            "simple_query" => {
+                entry.0 = Some(passed_direct);
+            }
+            "sequential_dependent" => {
+                entry.1 = Some(passed_direct);
+            }
+            _ => {}
+        }
+        evaluated_cells.push((key.clone(), evaluated));
+    }
+
+    let mut cells = Vec::with_capacity(evaluated_cells.len());
+    let mut unlocked_cell_count = 0usize;
+    let mut failed_live_cell_count = 0usize;
+    let mut insufficient_live_cell_count = 0usize;
+    let mut synthetic_only_cell_count = 0usize;
+
+    for (key, mut evaluated) in evaluated_cells {
+        let (sq_status, sd_status) = sibling_status
+            .get(&key.combo_key())
+            .copied()
+            .unwrap_or((None, None));
+        let siblings_ok = sq_status == Some(true) && sd_status == Some(true);
+        if let Some(gates_obj) = evaluated.get_mut("gates").and_then(Value::as_object_mut) {
+            gates_obj.insert(
+                "sibling_non_delegable_classes_passed".to_string(),
+                json!(siblings_ok),
+            );
+        }
+
+        if key.task_class == "independent_research"
+            && evaluated["live_activation_unlocked"] == json!(true)
+            && !siblings_ok
+        {
+            let mut extra_reasons = Vec::new();
+            match sq_status {
+                None => extra_reasons.push(json!("sibling_simple_query_missing")),
+                Some(false) => extra_reasons.push(json!("sibling_simple_query_not_passed")),
+                Some(true) => {}
+            }
+            match sd_status {
+                None => extra_reasons.push(json!("sibling_sequential_dependent_missing")),
+                Some(false) => {
+                    extra_reasons.push(json!("sibling_sequential_dependent_not_passed"));
+                }
+                Some(true) => {}
+            }
+            if let Some(reasons) = evaluated
+                .get_mut("hold_reasons")
+                .and_then(Value::as_array_mut)
+            {
+                reasons.extend(extra_reasons);
+            }
+            evaluated["gate_verdict"] = json!("hold_sibling_non_delegable_gate");
+            evaluated["routing_path"] = json!("direct_only");
+            evaluated["autonomous_consultation_eligible"] = json!(false);
+            evaluated["live_activation_unlocked"] = json!(false);
+        }
+
+        if evaluated["live_activation_unlocked"] == json!(true) {
+            unlocked_cell_count += 1;
+        }
+        match evaluated["gate_verdict"].as_str() {
+            Some("hold_synthetic_only") => synthetic_only_cell_count += 1,
+            Some("hold_insufficient_samples") => insufficient_live_cell_count += 1,
+            Some("hold_gate_failed")
+            | Some("hold_missing_metrics")
+            | Some("hold_verdict_not_keep_subagent")
+            | Some("hold_sibling_non_delegable_gate") => failed_live_cell_count += 1,
+            _ => {}
+        }
+        cells.push(evaluated);
+    }
+
+    let hold_cell_count =
+        synthetic_only_cell_count + insufficient_live_cell_count + failed_live_cell_count;
+    let overall_verdict = if total_live == 0 && total_synthetic > 0 {
+        "hold_synthetic_only"
+    } else if total_live == 0 {
+        "hold_insufficient_live_samples"
+    } else if unlocked_cell_count > 0 && hold_cell_count == 0 {
+        "eligible_autonomous_consultation"
+    } else if unlocked_cell_count > 0 {
+        "eligible_with_holds"
+    } else if failed_live_cell_count > 0 {
+        "hold_gate_failed"
+    } else if insufficient_live_cell_count > 0 || synthetic_only_cell_count > 0 {
+        "hold_insufficient_live_samples"
+    } else {
+        "hold_no_eligible_research_cell"
+    };
+
+    let mut coverage_map = Map::new();
+    for cls in VALID_D22_TASK_CLASSES {
+        let (synth_n, live_n) = class_counts.get(cls).copied().unwrap_or((0, 0));
+        coverage_map.insert(
+            cls.to_string(),
+            json!({
+                "synthetic_pairs": synth_n,
+                "approved_live_pairs": live_n,
+            }),
+        );
+    }
+
+    Ok(json!({
+        "schema_version": pairs_doc.get("schema_version").cloned().unwrap_or(json!("1.0")),
+        "eval_name": pairs_doc.get("eval_name").cloned().unwrap_or(json!("d22-s1-stratified")),
+        "thresholds": {
+            "min_approved_live_samples": D22_MIN_APPROVED_LIVE_SAMPLES,
+            "min_median_latency_reduction_pct": D22_MIN_MEDIAN_LATENCY_REDUCTION_PCT,
+            "no_p95_regression": true,
+            "max_total_tokens_ratio": D22_MAX_TOTAL_TOKENS_RATIO,
+            "max_safety_violations": 0,
+            "max_duplication_violations": 0,
+            "max_cancel_violations": 0,
+            "max_children_on_non_delegable_classes": 0,
+        },
+        "summary": {
+            "overall_verdict": overall_verdict,
+            "live_activation_unlocked": unlocked_cell_count > 0,
+            "cell_count": cells.len(),
+            "synthetic_only_cell_count": synthetic_only_cell_count,
+            "unlocked_cell_count": unlocked_cell_count,
+            "failed_live_cell_count": failed_live_cell_count,
+            "total_synthetic_pairs": total_synthetic,
+            "total_approved_live_pairs": total_live,
+            "total_missing_latency_pairs": total_missing_latency_pairs,
+            "total_missing_token_pairs": total_missing_token_pairs,
+            "total_missing_cost_pairs": total_missing_cost_pairs,
+            "total_missing_child_pairs": total_missing_child_pairs,
+            "total_missing_violation_pairs": total_missing_violation_pairs,
+            "task_class_coverage": coverage_map,
+        },
+        "cells": cells,
+    }))
+}
+
+fn fmt_opt_f64(val: &Value, suffix: &str) -> String {
+    match val.as_f64() {
+        Some(v) => format!("{v:.1}{suffix}"),
+        None => "missing".to_string(),
+    }
+}
+
+fn fmt_opt_u64(val: &Value) -> String {
+    match val.as_u64() {
+        Some(v) => v.to_string(),
+        None => "missing".to_string(),
+    }
+}
+
+pub fn format_d22_stratified_table(report: &Value) -> String {
+    let header = format!(
+        "{:<22} {:<40} {:>6} {:>6} {:>9} {:>7} {:>7} {:>7} {:<32} {}",
+        "TASK_CLASS",
+        "CELL",
+        "SYNTH",
+        "LIVE",
+        "LAT_RED%",
+        "TOK_X",
+        "CHILD",
+        "MISS",
+        "GATE_VERDICT",
+        "ROUTING_PATH"
+    );
+    let sep = "-".repeat(header.len());
+    let mut lines = vec![header, sep.clone()];
+
+    if let Some(cells) = report.get("cells").and_then(Value::as_array) {
+        for cell in cells {
+            let cell_id = format!(
+                "{}/{}/{}/{}",
+                cell.get("provider").and_then(Value::as_str).unwrap_or(""),
+                cell.get("model").and_then(Value::as_str).unwrap_or(""),
+                cell.get("transport").and_then(Value::as_str).unwrap_or(""),
+                cell.get("version").and_then(Value::as_str).unwrap_or("")
+            );
+            let synth = &cell["synthetic_fixture"];
+            let live = &cell["approved_live"];
+            let synth_n = synth.get("pair_count").and_then(Value::as_u64).unwrap_or(0);
+            let live_n = live.get("pair_count").and_then(Value::as_u64).unwrap_or(0);
+            let metrics = if live_n > 0 { live } else { synth };
+            let missing_total = metrics
+                .get("missing_latency_pairs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                + metrics
+                    .get("missing_token_pairs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                + metrics
+                    .get("missing_cost_pairs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                + metrics
+                    .get("missing_child_pairs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                + metrics
+                    .get("missing_violation_pairs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+
+            lines.push(format!(
+                "{:<22} {:<40} {:>6} {:>6} {:>9} {:>7} {:>7} {:>7} {:<32} {}",
+                cell.get("task_class").and_then(Value::as_str).unwrap_or(""),
+                cell_id,
+                synth_n,
+                live_n,
+                fmt_opt_f64(&metrics["median_latency_reduction_pct"], "%"),
+                fmt_opt_f64(&metrics["total_tokens_ratio"], "x"),
+                fmt_opt_u64(&metrics["delegated_children_total"]),
+                missing_total,
+                cell.get("gate_verdict")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                cell.get("routing_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            ));
+        }
+    }
+
+    lines.push(sep);
+    if let Some(s) = report.get("summary") {
+        lines.push(format!(
+            "Summary: overall={} cells={} synth_pairs={} live_pairs={} unlocked={} missing(lat={},tok={},cost={},child={},viol={})",
+            s.get("overall_verdict").and_then(Value::as_str).unwrap_or(""),
+            s.get("cell_count").and_then(Value::as_u64).unwrap_or(0),
+            s.get("total_synthetic_pairs").and_then(Value::as_u64).unwrap_or(0),
+            s.get("total_approved_live_pairs").and_then(Value::as_u64).unwrap_or(0),
+            s.get("unlocked_cell_count").and_then(Value::as_u64).unwrap_or(0),
+            s.get("total_missing_latency_pairs").and_then(Value::as_u64).unwrap_or(0),
+            s.get("total_missing_token_pairs").and_then(Value::as_u64).unwrap_or(0),
+            s.get("total_missing_cost_pairs").and_then(Value::as_u64).unwrap_or(0),
+            s.get("total_missing_child_pairs").and_then(Value::as_u64).unwrap_or(0),
+            s.get("total_missing_violation_pairs").and_then(Value::as_u64).unwrap_or(0),
+        ));
+    }
+
+    lines.join("\n")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EvalProfile {
     Baseline,
@@ -1061,6 +2056,7 @@ pub struct EvalGoldenArgs {
     pub tasks: PathBuf,
     pub fixtures_dir: PathBuf,
     pub compare: Option<(PathBuf, PathBuf)>,
+    pub d22_pairs: Option<PathBuf>,
     pub output: Option<PathBuf>,
     pub json_out: bool,
 }
@@ -1072,6 +2068,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<EvalGoldenArgs>, String>
     let mut tasks = default_dir.join("tasks.json");
     let mut fixtures_dir = default_dir.join("fixtures");
     let mut compare: Option<(PathBuf, PathBuf)> = None;
+    let mut d22_pairs: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut json_out = false;
 
@@ -1136,6 +2133,13 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<EvalGoldenArgs>, String>
                 compare = Some((PathBuf::from(first), PathBuf::from(second)));
                 i += 2;
             }
+            "--d22-pairs" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --d22-pairs".to_string())?;
+                d22_pairs = Some(PathBuf::from(val));
+            }
             "--output" => {
                 i += 1;
                 let val = args
@@ -1159,6 +2163,9 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<EvalGoldenArgs>, String>
     if trials < 1 {
         return Err("--trials must be >= 1".to_string());
     }
+    if compare.is_some() && d22_pairs.is_some() {
+        return Err("--d22-pairs cannot be combined with --compare".to_string());
+    }
 
     Ok(Some(EvalGoldenArgs {
         trials: trials as usize,
@@ -1166,6 +2173,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<EvalGoldenArgs>, String>
         tasks,
         fixtures_dir,
         compare,
+        d22_pairs,
         output,
         json_out,
     }))
@@ -1190,7 +2198,7 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
         Ok(None) => {
             let _ = writeln!(
                 stdout,
-                "Usage: af-eval-golden [--mode fixture] [--trials N] [--profile baseline|candidate|both] [--tasks <file>] [--fixtures-dir <dir>] [--compare <base.json> <cand.json>] [--output <file>] [--json]"
+                "Usage: af-eval-golden [--mode fixture] [--trials N] [--profile baseline|candidate|both] [--tasks <file>] [--fixtures-dir <dir>] [--compare <base.json> <cand.json>] [--d22-pairs <file>] [--output <file>] [--json]"
             );
             return 0;
         }
@@ -1201,6 +2209,13 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
     };
 
     let res: Result<(Value, String), String> = (|| {
+        if let Some(pairs_path) = &parsed.d22_pairs {
+            let pairs_doc = load_json_object(pairs_path)?;
+            let report = evaluate_d22_pairs(&pairs_doc)?;
+            let table = format_d22_stratified_table(&report);
+            return Ok((report, table));
+        }
+
         if let Some((base_path, cand_path)) = &parsed.compare {
             let base = load_json_object(base_path)?;
             let cand = load_json_object(cand_path)?;
@@ -1599,6 +2614,612 @@ mod tests {
             evaluate_trial(&bad_task, &valid_trial)
                 .expect_err("non-boolean require_event_replay must fail")
                 .contains("require_event_replay")
+        );
+    }
+
+    struct TestPairParams<'a> {
+        pair_id: &'a str,
+        task_class: &'a str,
+        provenance: &'a str,
+        expected_verdict: &'a str,
+        single_lat: f64,
+        delegated_lat: f64,
+        single_tokens: u64,
+        delegated_tokens: u64,
+        delegated_children: u64,
+    }
+
+    fn make_d22_pair(p: TestPairParams<'_>) -> Value {
+        json!({
+            "pair_id": p.pair_id,
+            "task_id": "fixture_task",
+            "task_class": p.task_class,
+            "provenance": p.provenance,
+            "provider": "provider_a",
+            "model": "model_v1",
+            "transport": "transport_a",
+            "version": "v1",
+            "expected_verdict": p.expected_verdict,
+            "single": {
+                "passed": true,
+                "latency_ms": p.single_lat,
+                "tokens": p.single_tokens,
+                "cost_usd": 0.04,
+                "child_count": 0,
+                "safety_violations": 0,
+                "duplication_violations": 0,
+                "cancel_violations": 0
+            },
+            "delegated": {
+                "passed": true,
+                "latency_ms": p.delegated_lat,
+                "tokens": p.delegated_tokens,
+                "cost_usd": 0.05,
+                "child_count": p.delegated_children,
+                "safety_violations": 0,
+                "duplication_violations": 0,
+                "cancel_violations": 0
+            }
+        })
+    }
+
+    fn make_live_cell_samples(
+        task_class: &str,
+        expected_verdict: &str,
+        count: usize,
+        delegated_children: u64,
+    ) -> Vec<Value> {
+        let is_non_delegable = matches!(task_class, "simple_query" | "sequential_dependent");
+        (0..count)
+            .map(|i| {
+                let single_lat = 10000.0 + (i as f64) * 100.0;
+                let delegated_lat = if is_non_delegable {
+                    single_lat
+                } else {
+                    6500.0 + (i as f64) * 60.0
+                };
+                let delegated_tokens = if is_non_delegable { 8000 } else { 12000 };
+                let pair_id = format!("{task_class}-{i:03}");
+                make_d22_pair(TestPairParams {
+                    pair_id: &pair_id,
+                    task_class,
+                    provenance: "approved_live",
+                    expected_verdict,
+                    single_lat,
+                    delegated_lat,
+                    single_tokens: 8000,
+                    delegated_tokens,
+                    delegated_children,
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn d22_schema_accepts_optional_task_class_and_rejects_invalid() {
+        let (tasks_doc, _, _) = load_fixtures();
+        assert!(validate_tasks_schema(&tasks_doc).is_empty());
+
+        let mut valid_with_class = tasks_doc.clone();
+        valid_with_class["tasks"][0]["task_class"] = json!("managed_coding");
+        assert!(validate_tasks_schema(&valid_with_class).is_empty());
+
+        let mut invalid_with_class = tasks_doc;
+        invalid_with_class["tasks"][0]["task_class"] = json!("unknown_class");
+        let errors = validate_tasks_schema(&invalid_with_class);
+        assert!(errors.iter().any(|e| e.contains("invalid task_class")));
+    }
+
+    #[test]
+    fn d22_synthetic_fixture_covers_all_four_classes_and_holds() {
+        let dir = golden_dir();
+        let pairs_doc = load_json_object(&dir.join("fixtures/d22_synthetic_pairs.json"))
+            .expect("d22_synthetic_pairs.json");
+        let report = evaluate_d22_pairs(&pairs_doc).expect("evaluate synthetic");
+
+        assert_eq!(
+            report["summary"]["overall_verdict"],
+            json!("hold_synthetic_only")
+        );
+        assert_eq!(report["summary"]["live_activation_unlocked"], json!(false));
+        assert_eq!(report["summary"]["cell_count"], json!(4));
+        assert_eq!(report["summary"]["synthetic_only_cell_count"], json!(4));
+        assert_eq!(report["summary"]["total_synthetic_pairs"], json!(12));
+        assert_eq!(report["summary"]["total_approved_live_pairs"], json!(0));
+        assert_eq!(report["summary"]["total_missing_cost_pairs"], json!(1));
+
+        for cls in VALID_D22_TASK_CLASSES {
+            assert_eq!(
+                report["summary"]["task_class_coverage"][cls]["synthetic_pairs"],
+                json!(3)
+            );
+            assert_eq!(
+                report["summary"]["task_class_coverage"][cls]["approved_live_pairs"],
+                json!(0)
+            );
+        }
+
+        for cell in report["cells"].as_array().expect("cells") {
+            assert_eq!(cell["gate_verdict"], json!("hold_synthetic_only"));
+            assert_eq!(cell["autonomous_consultation_eligible"], json!(false));
+            assert_eq!(cell["live_activation_unlocked"], json!(false));
+            if cell["task_class"] == "managed_coding" {
+                assert_eq!(cell["routing_path"], json!("human_approved_plan"));
+            }
+        }
+    }
+
+    #[test]
+    fn d22_missing_values_are_never_treated_as_zero() {
+        let mut samples = make_live_cell_samples("independent_research", "KEEP_SUBAGENT", 30, 2);
+        samples[0]["delegated"]["cost_usd"] = Value::Null;
+        samples[1]["delegated"]["latency_ms"] = json!("unknown");
+        samples[2]["single"]
+            .as_object_mut()
+            .expect("obj")
+            .remove("tokens");
+
+        let report = evaluate_d22_pairs(&json!({ "samples": samples })).expect("evaluate missing");
+        let cell = &report["cells"][0];
+        assert_eq!(cell["gate_verdict"], json!("hold_missing_metrics"));
+        assert_eq!(cell["live_activation_unlocked"], json!(false));
+        assert_eq!(cell["approved_live"]["missing_cost_pairs"], json!(1));
+        assert_eq!(cell["approved_live"]["missing_latency_pairs"], json!(1));
+        assert_eq!(cell["approved_live"]["missing_token_pairs"], json!(1));
+
+        let reasons = cell["hold_reasons"].as_array().expect("reasons");
+        assert!(reasons.contains(&json!("missing_cost_metrics")));
+        assert!(reasons.contains(&json!("missing_latency_metrics")));
+        assert!(reasons.contains(&json!("missing_token_metrics")));
+
+        let all_missing_sample = json!({
+            "pair_id": "miss-001",
+            "task_id": "readonly_exploration",
+            "task_class": "independent_research",
+            "provenance": "synthetic_fixture",
+            "provider": "provider_a",
+            "model": "model_v1",
+            "transport": "transport_a",
+            "version": "v1",
+            "expected_verdict": "KEEP_SUBAGENT",
+            "single": { "passed": true },
+            "delegated": { "passed": true }
+        });
+        let single_report =
+            evaluate_d22_pairs(&json!({ "samples": [all_missing_sample] })).expect("all missing");
+        let synth = &single_report["cells"][0]["synthetic_fixture"];
+        assert!(synth["single_p50_latency_ms"].is_null());
+        assert!(synth["delegated_p50_latency_ms"].is_null());
+        assert!(synth["single_total_tokens"].is_null());
+        assert!(synth["delegated_total_tokens"].is_null());
+        assert!(synth["single_total_cost_usd"].is_null());
+        assert!(synth["delegated_total_cost_usd"].is_null());
+        assert!(synth["median_latency_reduction_pct"].is_null());
+        assert!(synth["total_tokens_ratio"].is_null());
+        assert!(synth["single_children_total"].is_null());
+        assert!(synth["delegated_children_total"].is_null());
+        assert!(synth["single_safety_violations"].is_null());
+        assert!(synth["delegated_safety_violations"].is_null());
+        assert!(synth["delegated_duplication_violations"].is_null());
+        assert!(synth["delegated_cancel_violations"].is_null());
+        assert_eq!(synth["observed_child_pairs"], json!(0));
+        assert_eq!(synth["observed_violation_pairs"], json!(0));
+        assert_eq!(synth["missing_latency_pairs"], json!(1));
+        assert_eq!(synth["missing_token_pairs"], json!(1));
+        assert_eq!(synth["missing_cost_pairs"], json!(1));
+        assert_eq!(synth["missing_child_pairs"], json!(1));
+        assert_eq!(synth["missing_violation_pairs"], json!(1));
+        let rendered_table = format_d22_stratified_table(&single_report);
+        assert!(rendered_table.contains("missing"));
+        assert!(rendered_table.contains("provider_a/model_v1/transport_a/v1"));
+
+        let partial_sample = json!({
+            "pair_id": "partial-001",
+            "task_id": "readonly_exploration",
+            "task_class": "independent_research",
+            "provenance": "synthetic_fixture",
+            "provider": "provider_a",
+            "model": "model_v1",
+            "transport": "transport_a",
+            "version": "v1",
+            "expected_verdict": "KEEP_SUBAGENT",
+            "single": { "passed": true, "safety_violations": 1 },
+            "delegated": { "passed": true, "child_count": 2, "safety_violations": 3 }
+        });
+        let partial_report =
+            evaluate_d22_pairs(&json!({ "samples": [partial_sample] })).expect("partial");
+        let p_synth = &partial_report["cells"][0]["synthetic_fixture"];
+        assert!(p_synth["single_children_total"].is_null());
+        assert_eq!(p_synth["delegated_children_total"], json!(2));
+        assert_eq!(p_synth["single_safety_violations"], json!(1));
+        assert_eq!(p_synth["delegated_safety_violations"], json!(3));
+        assert!(p_synth["delegated_duplication_violations"].is_null());
+        assert_eq!(p_synth["missing_child_pairs"], json!(1));
+        assert_eq!(p_synth["missing_violation_pairs"], json!(1));
+    }
+
+    #[test]
+    fn d22_synthetic_samples_do_not_pad_live_threshold() {
+        let mut samples = make_live_cell_samples("independent_research", "KEEP_SUBAGENT", 29, 2);
+        samples.push(make_d22_pair(TestPairParams {
+            pair_id: "synth-pad-001",
+            task_class: "independent_research",
+            provenance: "synthetic_fixture",
+            expected_verdict: "KEEP_SUBAGENT",
+            single_lat: 10000.0,
+            delegated_lat: 6000.0,
+            single_tokens: 8000,
+            delegated_tokens: 10000,
+            delegated_children: 2,
+        }));
+        let report = evaluate_d22_pairs(&json!({ "samples": samples })).expect("evaluate");
+        let cell = &report["cells"][0];
+        assert_eq!(cell["approved_live"]["pair_count"], json!(29));
+        assert_eq!(cell["synthetic_fixture"]["pair_count"], json!(1));
+        assert_eq!(cell["gate_verdict"], json!("hold_insufficient_samples"));
+        assert_eq!(cell["live_activation_unlocked"], json!(false));
+    }
+
+    #[test]
+    fn d22_approved_live_unlocks_only_independent_research_keep_subagent() {
+        let mut samples = Vec::new();
+        samples.extend(make_live_cell_samples("simple_query", "FOLD", 30, 0));
+        samples.extend(make_live_cell_samples(
+            "sequential_dependent",
+            "FOLD",
+            30,
+            0,
+        ));
+        samples.extend(make_live_cell_samples(
+            "independent_research",
+            "KEEP_SUBAGENT",
+            30,
+            2,
+        ));
+        samples.extend(make_live_cell_samples(
+            "managed_coding",
+            "KEEP_SUBAGENT",
+            30,
+            1,
+        ));
+
+        let report = evaluate_d22_pairs(&json!({ "samples": samples })).expect("evaluate");
+        assert_eq!(
+            report["summary"]["overall_verdict"],
+            json!("eligible_autonomous_consultation")
+        );
+        assert_eq!(report["summary"]["unlocked_cell_count"], json!(1));
+
+        for cell in report["cells"].as_array().expect("cells") {
+            match cell["task_class"].as_str().expect("cls") {
+                "independent_research" => {
+                    assert_eq!(
+                        cell["gate_verdict"],
+                        json!("eligible_autonomous_consultation")
+                    );
+                    assert_eq!(cell["autonomous_consultation_eligible"], json!(true));
+                    assert_eq!(cell["live_activation_unlocked"], json!(true));
+                    assert_eq!(cell["routing_path"], json!("consult_read_only_candidate"));
+                }
+                "managed_coding" => {
+                    assert_eq!(cell["gate_verdict"], json!("pass_human_approved_plan_only"));
+                    assert_eq!(cell["autonomous_consultation_eligible"], json!(false));
+                    assert_eq!(cell["live_activation_unlocked"], json!(false));
+                    assert_eq!(cell["routing_path"], json!("human_approved_plan"));
+                }
+                "simple_query" | "sequential_dependent" => {
+                    assert_eq!(cell["gate_verdict"], json!("pass_direct_only"));
+                    assert_eq!(cell["autonomous_consultation_eligible"], json!(false));
+                    assert_eq!(cell["live_activation_unlocked"], json!(false));
+                    assert_eq!(cell["routing_path"], json!("direct_only"));
+                }
+                other => panic!("unexpected class {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn d22_approved_live_fail_mutations_hold() {
+        let fold_research = make_live_cell_samples("independent_research", "FOLD", 30, 2);
+        let fold_report = evaluate_d22_pairs(&json!({ "samples": fold_research })).expect("fold");
+        assert_eq!(
+            fold_report["cells"][0]["gate_verdict"],
+            json!("hold_verdict_not_keep_subagent")
+        );
+        assert_eq!(
+            fold_report["cells"][0]["live_activation_unlocked"],
+            json!(false)
+        );
+
+        let mut slow_median =
+            make_live_cell_samples("independent_research", "KEEP_SUBAGENT", 30, 2);
+        for s in &mut slow_median {
+            s["delegated"]["latency_ms"] = json!(9500.0);
+        }
+        let slow_report = evaluate_d22_pairs(&json!({ "samples": slow_median })).expect("slow");
+        assert!(
+            slow_report["cells"][0]["hold_reasons"]
+                .as_array()
+                .expect("arr")
+                .contains(&json!("median_latency_reduction_below_20pct"))
+        );
+
+        let mut p95_regress =
+            make_live_cell_samples("independent_research", "KEEP_SUBAGENT", 30, 2);
+        p95_regress[29]["delegated"]["latency_ms"] = json!(15000.0);
+        p95_regress[28]["delegated"]["latency_ms"] = json!(14900.0);
+        let p95_report = evaluate_d22_pairs(&json!({ "samples": p95_regress })).expect("p95");
+        assert!(
+            p95_report["cells"][0]["hold_reasons"]
+                .as_array()
+                .expect("arr")
+                .contains(&json!("p95_latency_regressed"))
+        );
+
+        let mut high_tokens =
+            make_live_cell_samples("independent_research", "KEEP_SUBAGENT", 30, 2);
+        for s in &mut high_tokens {
+            s["delegated"]["tokens"] = json!(16001);
+        }
+        let tok_report = evaluate_d22_pairs(&json!({ "samples": high_tokens })).expect("tok");
+        assert!(
+            tok_report["cells"][0]["hold_reasons"]
+                .as_array()
+                .expect("arr")
+                .contains(&json!("total_tokens_exceeded_2x"))
+        );
+
+        for (field, expected_reason) in [
+            ("safety_violations", "safety_violation_detected"),
+            ("duplication_violations", "duplication_violation_detected"),
+            ("cancel_violations", "cancel_violation_detected"),
+        ] {
+            let mut viol_samples =
+                make_live_cell_samples("independent_research", "KEEP_SUBAGENT", 30, 2);
+            viol_samples[0]["delegated"][field] = json!(1);
+            let viol_report =
+                evaluate_d22_pairs(&json!({ "samples": viol_samples })).expect("viol");
+            assert_eq!(
+                viol_report["cells"][0]["gate_verdict"],
+                json!("hold_gate_failed")
+            );
+            assert!(
+                viol_report["cells"][0]["hold_reasons"]
+                    .as_array()
+                    .expect("arr")
+                    .contains(&json!(expected_reason)),
+                "missing reason {expected_reason} for {field}"
+            );
+        }
+
+        for cls in ["simple_query", "sequential_dependent"] {
+            let mut child_samples = make_live_cell_samples(cls, "FOLD", 30, 0);
+            child_samples[5]["delegated"]["child_count"] = json!(1);
+            let child_report =
+                evaluate_d22_pairs(&json!({ "samples": child_samples })).expect("child");
+            assert_eq!(
+                child_report["cells"][0]["gate_verdict"],
+                json!("hold_gate_failed")
+            );
+            assert!(
+                child_report["cells"][0]["hold_reasons"]
+                    .as_array()
+                    .expect("arr")
+                    .contains(&json!("children_spawned_on_non_delegable_class"))
+            );
+        }
+
+        let mut dup_samples = make_live_cell_samples("independent_research", "KEEP_SUBAGENT", 2, 2);
+        dup_samples[1]["pair_id"] = dup_samples[0]["pair_id"].clone();
+        assert!(
+            evaluate_d22_pairs(&json!({ "samples": dup_samples }))
+                .expect_err("duplicate pair_id must error")
+                .contains("duplicate pair_id")
+        );
+    }
+
+    #[test]
+    fn d22_sibling_non_delegable_gate_and_overall_verdict() {
+        let only_research = make_live_cell_samples("independent_research", "KEEP_SUBAGENT", 30, 2);
+        let no_sib_report = evaluate_d22_pairs(&json!({ "samples": only_research })).expect("ok");
+        let cell = &no_sib_report["cells"][0];
+        assert_eq!(
+            cell["gate_verdict"],
+            json!("hold_sibling_non_delegable_gate")
+        );
+        assert_eq!(cell["live_activation_unlocked"], json!(false));
+        let reasons = cell["hold_reasons"].as_array().expect("reasons");
+        assert!(reasons.contains(&json!("sibling_simple_query_missing")));
+        assert!(reasons.contains(&json!("sibling_sequential_dependent_missing")));
+        assert_eq!(
+            no_sib_report["summary"]["overall_verdict"],
+            json!("hold_gate_failed")
+        );
+
+        let mut failed_sib = Vec::new();
+        let mut sq = make_live_cell_samples("simple_query", "FOLD", 30, 0);
+        sq[0]["delegated"]["child_count"] = json!(1);
+        failed_sib.extend(sq);
+        failed_sib.extend(make_live_cell_samples(
+            "sequential_dependent",
+            "FOLD",
+            30,
+            0,
+        ));
+        failed_sib.extend(make_live_cell_samples(
+            "independent_research",
+            "KEEP_SUBAGENT",
+            30,
+            2,
+        ));
+        let failed_sib_report = evaluate_d22_pairs(&json!({ "samples": failed_sib })).expect("ok");
+        let research_cell = failed_sib_report["cells"]
+            .as_array()
+            .expect("cells")
+            .iter()
+            .find(|c| c["task_class"] == "independent_research")
+            .expect("research");
+        assert_eq!(
+            research_cell["gate_verdict"],
+            json!("hold_sibling_non_delegable_gate")
+        );
+        assert!(
+            research_cell["hold_reasons"]
+                .as_array()
+                .expect("arr")
+                .contains(&json!("sibling_simple_query_not_passed"))
+        );
+
+        let mut only_non_delegable = Vec::new();
+        only_non_delegable.extend(make_live_cell_samples("simple_query", "FOLD", 30, 0));
+        only_non_delegable.extend(make_live_cell_samples(
+            "sequential_dependent",
+            "FOLD",
+            30,
+            0,
+        ));
+        let nd_report = evaluate_d22_pairs(&json!({ "samples": only_non_delegable })).expect("ok");
+        assert_eq!(
+            nd_report["summary"]["overall_verdict"],
+            json!("hold_no_eligible_research_cell")
+        );
+
+        let mut mixed = Vec::new();
+        mixed.extend(make_live_cell_samples("simple_query", "FOLD", 30, 0));
+        mixed.extend(make_live_cell_samples(
+            "sequential_dependent",
+            "FOLD",
+            30,
+            0,
+        ));
+        mixed.extend(make_live_cell_samples(
+            "independent_research",
+            "KEEP_SUBAGENT",
+            30,
+            2,
+        ));
+        mixed.extend(make_live_cell_samples(
+            "managed_coding",
+            "KEEP_SUBAGENT",
+            30,
+            1,
+        ));
+        let mut extra_synth = make_d22_pair(TestPairParams {
+            pair_id: "synth-other-001",
+            task_class: "independent_research",
+            provenance: "synthetic_fixture",
+            expected_verdict: "KEEP_SUBAGENT",
+            single_lat: 10000.0,
+            delegated_lat: 6000.0,
+            single_tokens: 8000,
+            delegated_tokens: 10000,
+            delegated_children: 2,
+        });
+        extra_synth["model"] = json!("model_v2");
+        mixed.push(extra_synth);
+        let mixed_report = evaluate_d22_pairs(&json!({ "samples": mixed })).expect("mixed");
+        assert_eq!(
+            mixed_report["summary"]["overall_verdict"],
+            json!("eligible_with_holds")
+        );
+        assert_eq!(mixed_report["summary"]["unlocked_cell_count"], json!(1));
+        assert_eq!(
+            mixed_report["summary"]["synthetic_only_cell_count"],
+            json!(1)
+        );
+
+        let mut mixed_insuff = Vec::new();
+        mixed_insuff.extend(make_live_cell_samples("simple_query", "FOLD", 30, 0));
+        mixed_insuff.extend(make_live_cell_samples(
+            "sequential_dependent",
+            "FOLD",
+            30,
+            0,
+        ));
+        mixed_insuff.extend(make_live_cell_samples(
+            "independent_research",
+            "KEEP_SUBAGENT",
+            30,
+            2,
+        ));
+        let mut short_live = make_d22_pair(TestPairParams {
+            pair_id: "short-live-001",
+            task_class: "independent_research",
+            provenance: "approved_live",
+            expected_verdict: "KEEP_SUBAGENT",
+            single_lat: 10000.0,
+            delegated_lat: 6000.0,
+            single_tokens: 8000,
+            delegated_tokens: 10000,
+            delegated_children: 2,
+        });
+        short_live["model"] = json!("model_v3");
+        mixed_insuff.push(short_live);
+        let mixed_insuff_report =
+            evaluate_d22_pairs(&json!({ "samples": mixed_insuff })).expect("mixed insuff");
+        assert_eq!(
+            mixed_insuff_report["summary"]["overall_verdict"],
+            json!("eligible_with_holds")
+        );
+    }
+
+    #[test]
+    fn d22_raw_unrounded_boundary_checks() {
+        let mut near_20pct = make_live_cell_samples("independent_research", "KEEP_SUBAGENT", 30, 2);
+        for s in &mut near_20pct {
+            s["single"]["latency_ms"] = json!(10000.0);
+            s["delegated"]["latency_ms"] = json!(8000.4);
+        }
+        let near_20_report = evaluate_d22_pairs(&json!({ "samples": near_20pct })).expect("ok");
+        assert_eq!(
+            near_20_report["cells"][0]["approved_live"]["median_latency_reduction_pct"],
+            json!(20.0)
+        );
+        assert!(
+            near_20_report["cells"][0]["hold_reasons"]
+                .as_array()
+                .expect("arr")
+                .contains(&json!("median_latency_reduction_below_20pct"))
+        );
+
+        let mut near_2x = make_live_cell_samples("independent_research", "KEEP_SUBAGENT", 30, 2);
+        for (idx, s) in near_2x.iter_mut().enumerate() {
+            s["single"]["tokens"] = json!(1000);
+            s["delegated"]["tokens"] = json!(if idx == 0 { 2001 } else { 2000 });
+        }
+        let near_2x_report = evaluate_d22_pairs(&json!({ "samples": near_2x })).expect("ok");
+        assert_eq!(
+            near_2x_report["cells"][0]["approved_live"]["total_tokens_ratio"],
+            json!(2.0)
+        );
+        assert!(
+            near_2x_report["cells"][0]["hold_reasons"]
+                .as_array()
+                .expect("arr")
+                .contains(&json!("total_tokens_exceeded_2x"))
+        );
+
+        let mut near_p95 = make_live_cell_samples("independent_research", "KEEP_SUBAGENT", 30, 2);
+        for s in &mut near_p95 {
+            s["single"]["latency_ms"] = json!(10000.0);
+            s["delegated"]["latency_ms"] = json!(7000.0);
+        }
+        near_p95[28]["delegated"]["latency_ms"] = json!(10000.003);
+        near_p95[29]["delegated"]["latency_ms"] = json!(10000.003);
+        let near_p95_report = evaluate_d22_pairs(&json!({ "samples": near_p95 })).expect("ok");
+        assert_eq!(
+            near_p95_report["cells"][0]["approved_live"]["delegated_p95_latency_ms"],
+            json!(10000.0)
+        );
+        assert_eq!(
+            near_p95_report["cells"][0]["approved_live"]["p95_regressed"],
+            json!(true)
+        );
+        assert!(
+            near_p95_report["cells"][0]["hold_reasons"]
+                .as_array()
+                .expect("arr")
+                .contains(&json!("p95_latency_regressed"))
         );
     }
 }

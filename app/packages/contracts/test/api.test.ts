@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { type InboxItem, type InboxItemKind, inboxWaitsOnYou } from "../src";
+import {
+  ImageTestRequest,
+  ImageTestResponse,
+  type InboxItem,
+  type InboxItemKind,
+  inboxWaitsOnYou,
+} from "../src";
 import { sampleInboxItem } from "./fixtures";
 
 describe("api schemas", () => {
@@ -38,5 +44,22 @@ describe("api schemas", () => {
     // High priority but the factory's own activity, or low priority for a person: notices.
     expect(inboxWaitsOnYou(item("message", { priority: "high", notify: "factory" }))).toBe(false);
     expect(inboxWaitsOnYou(item("message", { priority: "low", notify: "needs_you" }))).toBe(false);
+  });
+
+  it("accepts dynamic provider slugs in ImageTestRequest and ImageTestResponse", () => {
+    expect(ImageTestRequest.parse({ engine: "brand-new-cli", generate: false }).engine).toBe(
+      "brand-new-cli",
+    );
+    expect(ImageTestRequest.parse({ engine: "auto" }).engine).toBe("auto");
+    expect(ImageTestRequest.parse({ engine: "codex" }).engine).toBe("codex");
+    expect(ImageTestRequest.safeParse({ engine: "" }).success).toBe(false);
+    expect(
+      ImageTestResponse.parse({
+        ok: true,
+        engine: "brand-new-cli",
+        model: "brand-new-img-1",
+        durationMs: 120,
+      }).engine,
+    ).toBe("brand-new-cli");
   });
 });

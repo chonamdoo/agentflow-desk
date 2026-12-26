@@ -113,6 +113,7 @@ fn minimal_acp_plan(
         readonly_mcp: None,
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
+        inline_report_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: Vec::new(),
