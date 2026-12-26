@@ -15,9 +15,9 @@ public enum TransportKind: String, Codable, Sendable, Equatable, Hashable {
         switch self {
         case .tailscaleMagicDNS: return "Tailscale MagicDNS"
         case .tailscaleCGNAT: return "Tailscale VPN (100.64/10)"
-        case .lan: return "Local Network"
-        case .loopback: return "Loopback"
-        case .external: return "Custom Host"
+        case .lan: return "같은 네트워크(LAN)"
+        case .loopback: return "이 컴퓨터(로컬)"
+        case .external: return "직접 입력한 주소"
         }
     }
 }
@@ -288,11 +288,11 @@ public enum PairingParseError: Error, Sendable, Equatable, LocalizedError {
         case .missingHost:
             return "Pairing URI is missing a host."
         case .invalidHostURL(let host):
-            return "Invalid Desk host URL: \(host)."
+            return "Invalid Nara host URL: \(host)."
         case .externalHostNotAllowed(let host):
-            return "Public external host is not allowed for Desk pairing: \(host)."
+            return "Public external host is not allowed for Nara pairing: \(host)."
         case .insecureSchemeRequiredHTTPS(let host):
-            return "HTTPS is required for this Desk host: \(host)."
+            return "HTTPS is required for this Nara host: \(host)."
         case .invalidEndpointComponents(let host):
             return "Base host URL must not contain userinfo, query, or fragment: \(host)."
         case .invalidAgUiTemplate(let template):

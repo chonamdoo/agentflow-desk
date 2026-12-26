@@ -61,7 +61,7 @@ export function EmptyView({
                 key={item.prompt}
                 type="button"
                 onClick={item.onSelect}
-                className="flex cursor-pointer items-center gap-[11px] rounded-[var(--r-lg)] border-0 bg-s2 px-[17px] py-[15px] text-left text-fg shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)] transition-all duration-[var(--dur-1)] hover:-translate-y-px hover:bg-s3 hover:shadow-[inset_0_1px_0_var(--hl-2),inset_0_0_0_1px_var(--line-2),var(--lift-2)]"
+                className="nara-focus-inset flex cursor-pointer items-center gap-[var(--s3u)] rounded-[var(--r-lg)] border-0 bg-[var(--s2)] px-[var(--s4u)] py-[var(--s4u)] text-left text-[var(--fg)] transition-colors duration-[var(--dur-1)] hover:bg-[var(--s3)]"
               >
                 {item.icon && (
                   <span className="shrink-0 text-ember">
@@ -93,7 +93,7 @@ export function RowSkeleton({ count = 3, className }: { count?: number; classNam
       {slots.map((slotKey) => (
         <div
           key={slotKey}
-          className="flex items-start gap-[var(--s3u)] rounded-[var(--r-lg)] bg-s1 p-[var(--s3u)] shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]"
+          className="flex items-start gap-[var(--s3u)] rounded-[var(--r-lg)] bg-[var(--s2)] p-[var(--s3u)]"
         >
           <span className="sk size-8 shrink-0 rounded-full" />
           <span className="grid min-w-0 flex-1 gap-[var(--s2u)]">

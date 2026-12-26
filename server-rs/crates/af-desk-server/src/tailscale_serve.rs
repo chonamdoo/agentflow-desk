@@ -1,5 +1,5 @@
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::fs;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -19,7 +19,11 @@ use url::Url;
 
 use crate::auth::IngressMode;
 use crate::config::HostMode;
+#[cfg(test)]
+use crate::durable_json::ATOMIC_TMP_SEQ;
 use crate::server::{MAX_CONCURRENT_CONNECTIONS, ServerState, serve_ingress_listener};
+
+pub use crate::durable_json::write_json_atomic_durable;
 
 pub const DEFAULT_TAILSCALE_SERVE_PORT: u16 = 443;
 pub const DEFAULT_RESTORE_RETRY_DELAYS: &[Duration] = &[
@@ -38,7 +42,6 @@ const TAILSCALE_OWNER_FILE: &str = "tailscale-serve-owner.json";
 pub const TAILSCALE_DESIRED_FILE: &str = "tailscale-serve-desired.json";
 const DEFAULT_SERVE_PATH: &str = "/";
 const MAX_FOREGROUND_DEPTH: usize = 8;
-static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_GENERATION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize)]
@@ -98,7 +101,7 @@ pub struct TailscaleServeError {
 }
 
 impl TailscaleServeError {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
             code,
@@ -1741,62 +1744,6 @@ fn is_transient_restore_error(code: &str) -> bool {
             | "tailscale_status_invalid"
             | "tailscale_serve_failed"
     )
-}
-
-pub(crate) fn write_json_atomic_durable<T: Serialize>(
-    path: &Path,
-    val: &T,
-    private_mode: bool,
-) -> std::io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let encoded =
-        serde_json::to_vec_pretty(val).map_err(|err| std::io::Error::other(err.to_string()))?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| std::io::Error::other("invalid target file name"))?;
-    let pid = std::process::id();
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_file_name(format!("{file_name}.tmp-{pid}-{seq}"));
-
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(if private_mode { 0o600 } else { 0o644 });
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-
-    let mut file = options.open(&tmp_path)?;
-    let write_res = (|| -> std::io::Result<()> {
-        file.write_all(&encoded)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    #[cfg(unix)]
-    {
-        let sync_dir = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
-        let dir_file = fs::File::open(sync_dir)?;
-        dir_file.sync_all()?;
-    }
-    Ok(())
 }
 
 async fn remove_serve_route_at_path(

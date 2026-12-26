@@ -628,7 +628,7 @@ export function AfStartDialog({
             {startTargetCard && (
               <span className="chip t-3xs py-0.5 font-mono">{startTargetCard.key}</span>
             )}
-            <span>{startTargetCard ? "작업 시작" : "새 AgentFlow 작업 시작"}</span>
+            <span>{startTargetCard ? "작업 시작" : "새 Nara 작업 시작"}</span>
           </DialogTitle>
           <DialogDescription className="text-[var(--fg3)]">
             실행 위치·작업 흐름·모델·권한을 확인한 뒤 시작합니다. 보내는 순간 값이 고정됩니다.

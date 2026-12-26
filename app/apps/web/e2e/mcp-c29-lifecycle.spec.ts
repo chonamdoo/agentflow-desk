@@ -317,7 +317,7 @@ test("C29-2: real server manual MCP tab isolates 3 providers, user vs project sc
     await dialog.getByLabel("URL").fill("https://mcp.example.com/agy");
     await expect(dialog.getByTestId("mcp-duplicate-server-warning")).toBeVisible();
     await expect(dialog.getByRole("button", { name: "Review & save" })).toBeDisabled();
-    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await dialog.getByRole("button", { name: /^(Cancel|취소)$/ }).click();
 
     await page.getByRole("button", { name: "Test agy-global" }).click();
     await expect(page.getByTestId("mcp-test-result")).toContainText(

@@ -81,8 +81,33 @@ TOOLCHAINS = {
 }
 
 VOLATILE_ENV = {"PWD", "OLDPWD", "SHLVL", "_", "COLUMNS", "LINES", "WINDOWID", "AF_DESK_CHECK_ACTIVE",
-                "CARGO_INCREMENTAL"}
-VOLATILE_ENV_PREFIXES = ("TERM", "SSH_", "TMUX")
+                "CARGO_INCREMENTAL", "CARGO_BUILD_JOBS", "CARGO_TARGET_DIR",
+                "CARGO_PROFILE_DEV_CODEGEN_UNITS", "CARGO_PROFILE_TEST_CODEGEN_UNITS",
+                "CARGO_PROFILE_DEV_INCREMENTAL", "CARGO_PROFILE_TEST_INCREMENTAL",
+                "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "CLAUDE_CODE_MESSAGING_SOCKET",
+                "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SESSION_ID",
+                "SCCACHE_DIR", "SCCACHE_CACHE_SIZE", "SCCACHE_IDLE_TIMEOUT",
+                "SCCACHE_LOG", "SCCACHE_ERROR_LOG", "SCCACHE_SERVER_PORT"}
+VOLATILE_ENV_PREFIXES = ("TERM", "SSH_", "TMUX", "T3_", "T3CODE_", "OTEL_", "VSCODE_", "ITERM_", "XPC_")
+GIT_SHIM = "/usr/bin/git"
+XCRUN_BIN = "/usr/bin/xcrun"
+_DIRECT_GIT_UNSET = object()
+_DIRECT_GIT = _DIRECT_GIT_UNSET
+
+SCCACHE_TASKS = ("server", "server-check", "gpui", "build")
+LEAF_INCREMENTAL_TASKS = ("server", "server-check", "gpui")
+LEAF_PACKAGE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+NIGHTLY_TASKS = ("server", "server-check", "gpui")
+NIGHTLY_THREADS_CAP = 8
+NIGHTLY_TOOLCHAIN_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+NIGHTLY_DATE_SUFFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:-|$)")
+CLASS_B_ENV = "AFDESK_B_OFF"
+CLASS_B_ALT_ENV = "AF_B_OFF"
+UNSHIP_TRIGGER = (
+    "Remove sccache wrapper, leaf incremental config, and nightly -Zthreads opt-in "
+    "when Cargo natively shares non-incremental external crate artifacts across worktrees "
+    "and stabilizes parallel frontend threads."
+)
 
 STATE_TASKS = ("server", "gpui")
 
@@ -132,6 +157,27 @@ def client_scope_lock_path(folder, scope):
     root, platform = scope
     digest = hashlib.sha256(f"{os.path.realpath(root)}\0{platform}".encode()).hexdigest()[:16]
     return folder / f"af-desk-{os.getuid()}-client-{platform}-{digest}.lock"
+
+
+def rust_target_scope(task, env=None):
+    if TASKS[task][0] != "rust":
+        return None
+    directory = TASKS[task][1]
+    base = ROOT / directory if directory else ROOT
+    source = os.environ if env is None else env
+    explicit = source.get("CARGO_TARGET_DIR", "").strip()
+    target = Path(explicit) if explicit else base / "target"
+    if not target.is_absolute():
+        target = base / target
+    return os.path.realpath(target), "rust-target"
+
+
+def scope_lock_path(folder, lane, scope):
+    if lane == "client":
+        return client_scope_lock_path(folder, scope)
+    target, label = scope
+    digest = hashlib.sha256(os.path.realpath(target).encode()).hexdigest()[:16]
+    return folder / f"af-desk-{os.getuid()}-{label}-{digest}.lock"
 
 
 def pressure():
@@ -194,10 +240,11 @@ def acquire_any(handles, reason, deadline):
 
 def admit(stack, folder, lane, parallel, deadline, scope=None):
     prefix = folder / f"af-desk-{os.getuid()}"
-    if lane == "client" and scope is not None:
-        _, platform = scope
-        scope_handle = stack.enter_context(lock_file(client_scope_lock_path(folder, scope)))
-        acquire_blocking(scope_handle, fcntl.LOCK_EX, f"client-{platform}", deadline)
+    if scope is not None:
+        _, label = scope
+        reason = f"client-{label}" if lane == "client" else label
+        scope_handle = stack.enter_context(lock_file(scope_lock_path(folder, lane, scope)))
+        acquire_blocking(scope_handle, fcntl.LOCK_EX, reason, deadline)
     legacy = stack.enter_context(lock_file(folder / "af-heavy.lock"))
     slots = LANE_SLOTS.get(lane, 1) if parallel else 1
     names = [f"{prefix}-{lane}.lock"] + [f"{prefix}-{lane}-{n}.lock" for n in range(2, slots + 1)]
@@ -215,14 +262,302 @@ def admit(stack, folder, lane, parallel, deadline, scope=None):
         return level, False
 
 
+def cargo_build_jobs(parallel, cpus=None, slots=None):
+    if not parallel:
+        return "6"
+    total_cpus = os.cpu_count() or 1 if cpus is None else cpus
+    slot_count = LANE_SLOTS.get("rust", 1) if slots is None else slots
+    return str(min(6, max(2, total_cpus // max(1, slot_count))))
+
+
+def has_glob(value):
+    return any(ch in value for ch in "*?[")
+
+
+def android_exclusive_arg(arg):
+    lower = arg.lower()
+    if any(token in lower for token in ("connected", "devicecheck", "alldevicescheck", "install", "uninstall")):
+        return True
+    return lower == "cat" or lower.endswith(":cat")
+
+
+def parallel_eligible(task, args, in_changed=False):
+    lane = TASKS[task][0]
+    if lane == "client":
+        if task == "android":
+            it = iter(args)
+            for arg in it:
+                if arg == "--tests":
+                    next(it, None)
+                    continue
+                if not arg.startswith("-") and android_exclusive_arg(arg):
+                    return False
+        return True
+    flags = args[:args.index("--")] if "--" in args else args
+    if {"--workspace", "--all", "--all-targets"}.intersection(flags):
+        return False
+    skip_values = {"-p", "--package", "--exclude", "--manifest-path", "--bin", "--example", "--bench",
+                   "--features", "--target", "--profile"}
+    if task in ("server", "gpui"):
+        if {"--tests", "--bins", "--examples", "--benches"}.intersection(flags):
+            return False
+        has_lib = False
+        test_names = []
+        it = iter(flags)
+        for flag in it:
+            if flag == "--lib":
+                has_lib = True
+            elif flag == "--test":
+                value = next(it, "")
+                if not value or has_glob(value):
+                    return False
+                test_names.append(value)
+            elif flag.startswith("--test="):
+                value = flag.split("=", 1)[1]
+                if not value or has_glob(value):
+                    return False
+                test_names.append(value)
+            elif flag in skip_values:
+                next(it, None)
+        if in_changed and task == "server" and test_names:
+            return False
+        return has_lib or bool(test_names)
+    if task == "server-check":
+        packages = []
+        it = iter(flags)
+        for flag in it:
+            if flag in ("-p", "--package"):
+                value = next(it, "")
+                if not value or has_glob(value):
+                    return False
+                packages.append(value)
+            elif flag.startswith("--package="):
+                value = flag.split("=", 1)[1]
+                if not value or has_glob(value):
+                    return False
+                packages.append(value)
+            elif flag.startswith("-p") and len(flag) > 2:
+                value = flag[2:]
+                if has_glob(value):
+                    return False
+                packages.append(value)
+            elif flag in skip_values:
+                next(it, None)
+        return bool(packages)
+    return False
+
+
+def is_volatile_env(name):
+    return name in VOLATILE_ENV or name.startswith(VOLATILE_ENV_PREFIXES)
+
+
+def resolve_git():
+    global _DIRECT_GIT
+    if shutil.which("git") != GIT_SHIM or sys.platform != "darwin":
+        return "git"
+    if _DIRECT_GIT is _DIRECT_GIT_UNSET:
+        resolved = None
+        if os.access(XCRUN_BIN, os.X_OK):
+            try:
+                done = subprocess.run([XCRUN_BIN, "-f", "git"], stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                      timeout=5, text=True)
+                candidate = done.stdout.strip()
+                if (done.returncode == 0 and candidate and candidate != GIT_SHIM
+                        and os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
+                    resolved = candidate
+            except (OSError, subprocess.SubprocessError):
+                resolved = None
+        _DIRECT_GIT = resolved
+    return _DIRECT_GIT or "git"
+
+
 def git(*args, feed=b""):
     try:
-        done = subprocess.run(["git", "-C", str(ROOT), "--no-optional-locks", "-c", "core.quotepath=off",
+        done = subprocess.run([resolve_git(), "-C", str(ROOT), "--no-optional-locks", "-c", "core.quotepath=off",
                                "-c", "core.fileMode=true", *args],
                               input=feed, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
         return 127, b""
     return done.returncode, done.stdout
+
+
+def class_b_disabled(env, flag):
+    return env.get(flag) == "1" or env.get(CLASS_B_ENV) == "1" or env.get(CLASS_B_ALT_ENV) == "1"
+
+
+def configure_sccache(task, env):
+    if task not in SCCACHE_TASKS:
+        return False
+    if class_b_disabled(env, "AF_SCCACHE_OFF"):
+        if "RUSTC_WRAPPER" not in env:
+            env["RUSTC_WRAPPER"] = ""
+        return False
+    if "RUSTC_WRAPPER" in env:
+        return False
+    wrapper = shutil.which("sccache", path=env.get("PATH"))
+    if not wrapper:
+        return False
+    env["RUSTC_WRAPPER"] = wrapper
+    env.pop("CARGO_BUILD_INCREMENTAL", None)
+    env.setdefault("CARGO_PROFILE_DEV_INCREMENTAL", "false")
+    env.setdefault("CARGO_PROFILE_TEST_INCREMENTAL", "false")
+    env.setdefault("CARGO_PROFILE_DEV_CODEGEN_UNITS", "256")
+    env.setdefault("CARGO_PROFILE_TEST_CODEGEN_UNITS", "256")
+    return True
+
+
+def extract_leaf_packages(args):
+    flags = args[:args.index("--")] if "--" in args else args
+    skip_values = {
+        "--exclude", "--manifest-path", "--bin", "--example", "--bench",
+        "--test", "--features", "--target", "--profile", "--config",
+    }
+    packages = []
+    seen = set()
+    it = iter(flags)
+    for flag in it:
+        raw = None
+        if flag in ("-p", "--package"):
+            raw = next(it, "")
+        elif flag.startswith("--package="):
+            raw = flag.split("=", 1)[1]
+        elif flag.startswith("-p") and len(flag) > 2:
+            raw = flag[3:] if flag.startswith("-p=") else flag[2:]
+        elif flag in skip_values:
+            next(it, None)
+            continue
+        if raw is None or "://" in raw:
+            continue
+        name = raw.split("@", 1)[0].split(":", 1)[0]
+        if LEAF_PACKAGE_RE.fullmatch(name) and name not in seen:
+            seen.add(name)
+            packages.append(name)
+    return packages
+
+
+def leaf_incremental_args(task, args, env):
+    if task not in LEAF_INCREMENTAL_TASKS or env.get("AF_LEAF_INCREMENTAL") != "1":
+        return []
+    packages = extract_leaf_packages(args)
+    if not packages:
+        return []
+    env.pop("CARGO_INCREMENTAL", None)
+    env.pop("CARGO_BUILD_INCREMENTAL", None)
+    env["CARGO_PROFILE_DEV_INCREMENTAL"] = "false"
+    env["CARGO_PROFILE_TEST_INCREMENTAL"] = "false"
+    extra = []
+    for pkg in packages:
+        extra.extend([
+            "--config", f'profile.dev.package."{pkg}".incremental=true',
+            "--config", f'profile.test.package."{pkg}".incremental=true',
+        ])
+    return extra
+
+
+def release_profile_requested(args):
+    flags = args[:args.index("--")] if "--" in args else args
+    it = iter(flags)
+    for flag in it:
+        if flag in ("--release", "-r"):
+            return True
+        if flag == "--profile":
+            if next(it, "") in ("release", "dist"):
+                return True
+        elif flag.startswith("--profile=") and flag.split("=", 1)[1] in ("release", "dist"):
+            return True
+    return False
+
+
+def has_explicit_toolchain(command, args):
+    flags = args[:args.index("--")] if "--" in args else args
+    return (len(command) > 1 and command[1].startswith("+")) or any(arg.startswith("+") for arg in flags)
+
+
+def has_zthreads(tokens):
+    for idx, tok in enumerate(tokens):
+        if tok == "-Zthreads" or tok.startswith("-Zthreads="):
+            return True
+        if tok == "-Z" and idx + 1 < len(tokens) and (
+            tokens[idx + 1] == "threads" or tokens[idx + 1].startswith("threads=")
+        ):
+            return True
+    return False
+
+
+def rustc_host(env):
+    try:
+        done = subprocess.run(
+            ["rustc", "-vV"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, env=env, text=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    for line in done.stdout.splitlines():
+        if line.startswith("host:"):
+            return line.split(":", 1)[1].strip() or None
+    return None
+
+
+def nightly_toolchain_available(tc, env):
+    try:
+        done = subprocess.run(
+            ["rustup", "toolchain", "list"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL, env=env, text=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if done.returncode != 0:
+        return False
+    host = rustc_host(env)
+    installed = [line.split()[0] for line in done.stdout.splitlines() if line.strip()]
+    for name in installed:
+        if name == tc:
+            return True
+        if not name.startswith(tc + "-"):
+            continue
+        suffix = name[len(tc) + 1:]
+        if NIGHTLY_DATE_SUFFIX_RE.match(suffix):
+            continue
+        if host is not None and suffix == host:
+            return True
+    return False
+
+
+def configure_nightly(task, command, args, env):
+    if task not in NIGHTLY_TASKS or env.get("AF_RUST_NIGHTLY") != "1" or release_profile_requested(args):
+        return list(command)
+    if has_explicit_toolchain(command, args):
+        raise ValueError("AF_RUST_NIGHTLY=1 cannot be combined with explicit +toolchain")
+    if env.get("RUSTUP_TOOLCHAIN"):
+        raise ValueError("AF_RUST_NIGHTLY=1 cannot be combined with RUSTUP_TOOLCHAIN")
+    tc = env.get("AF_RUST_NIGHTLY_TOOLCHAIN", "").strip() or "nightly"
+    if not NIGHTLY_TOOLCHAIN_RE.fullmatch(tc):
+        raise ValueError(f"invalid AF_RUST_NIGHTLY_TOOLCHAIN: {tc}")
+    if not nightly_toolchain_available(tc, env):
+        raise ValueError(
+            f"AF_RUST_NIGHTLY=1 requires rustup toolchain '{tc}'; "
+            f"install it with: rustup toolchain install {tc}"
+        )
+    jobs = env.get("CARGO_BUILD_JOBS", "")
+    try:
+        parsed_jobs = int(jobs)
+    except ValueError:
+        parsed_jobs = 1
+    threads = max(1, min(parsed_jobs, NIGHTLY_THREADS_CAP))
+    thread_flag = f"-Zthreads={threads}"
+    if "CARGO_ENCODED_RUSTFLAGS" in env:
+        encoded = env["CARGO_ENCODED_RUSTFLAGS"]
+        tokens = encoded.split("\x1f") if encoded else []
+        if not has_zthreads(tokens):
+            env["CARGO_ENCODED_RUSTFLAGS"] = f"{encoded}\x1f{thread_flag}" if encoded else thread_flag
+    else:
+        existing_flags = env.get("RUSTFLAGS", "").strip()
+        if not has_zthreads(existing_flags.split()):
+            env["RUSTFLAGS"] = f"{existing_flags} {thread_flag}".strip()
+    return [command[0], f"+{tc}", *command[1:]]
 
 
 def linked_worktrees():
@@ -234,7 +569,7 @@ def linked_worktrees():
 
 def cache_profiles(root):
     root = Path(os.path.realpath(root))
-    folders = [root / name / profile for name in RUST_TARGETS for profile in ("debug", "release")]
+    folders = [root / name / profile for name in RUST_TARGETS for profile in ("debug", "release", "dist")]
     return [folder for folder in folders
             if os.path.realpath(folder) == str(folder) and (folder / ".cargo-lock").is_file()]
 
@@ -426,9 +761,10 @@ def file_cfg_features(path, base=()):
     return combine_cfg_features(exprs, base)
 
 
-def mod_decls(src):
+def mod_decls(src, is_root=None):
     text = src.read_text(errors="ignore")
-    is_root = src.name in ("lib.rs", "main.rs", "mod.rs") or src.parent.name == "tests"
+    if is_root is None:
+        is_root = src.name in ("lib.rs", "main.rs", "mod.rs") or src.parent.name == "tests"
     bases = [src.parent] if is_root else [src.with_suffix("")]
     if src.parent.name == "tests" and src.name != "mod.rs":
         bases.append(src.with_suffix(""))
@@ -563,6 +899,87 @@ def parse_src_mods(crate_dir):
     return resolved
 
 
+INLINE_MOD_TOKEN_RE = re.compile(
+    r'(?P<attrs>(?:^[ \t]*#\[[^\]]+\]\s*)*)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?P<name>[A-Za-z0-9_]+)\s*(?P<delim>[;{])|[{}]',
+    re.MULTILINE,
+)
+
+
+def parse_lib_tree_mods(lib_path):
+    if not lib_path.is_file():
+        return {}
+    owned = {}
+    root_key = os.path.normpath(lib_path)
+
+    def walk(cur, prefix, cur_feats, is_root=False, seen=None):
+        seen = set() if seen is None else seen
+        key = os.path.normpath(cur)
+        if key in seen or not cur.is_file():
+            return
+        seen.add(key)
+        text = cur.read_text(errors="ignore")
+        base = cur.parent if (is_root or cur.name in ("lib.rs", "main.rs", "mod.rs")) else cur.with_suffix("")
+        stack = [(0, base, prefix, cur_feats)]
+        depth = 0
+        for match in INLINE_MOD_TOKEN_RE.finditer(text):
+            token = match.group(0)
+            if token == "{":
+                depth += 1
+                continue
+            if token == "}":
+                while len(stack) > 1 and depth == stack[-1][0]:
+                    stack.pop()
+                depth = max(0, depth - 1)
+                continue
+            rel_path, cfgs = None, []
+            for raw in ATTR_RE.findall(match.group("attrs")):
+                body = raw.strip()
+                path_match = ATTR_PATH_RE.fullmatch(body)
+                if path_match:
+                    rel_path = path_match.group(1)
+                elif body.startswith("cfg(") and body.endswith(")"):
+                    cfgs.append(body[4:-1])
+            mod_name = match.group("name")
+            delim = match.group("delim")
+            _, cur_base, cur_prefix, parent_feats = stack[-1]
+            mod_feats = combine_cfg_features(cfgs, parent_feats)
+            next_prefix = (*cur_prefix, mod_name)
+            if delim == "{":
+                depth += 1
+                next_base = Path(os.path.normpath(cur_base / rel_path)) if rel_path is not None else (cur_base / mod_name)
+                stack.append((depth, next_base, next_prefix, mod_feats))
+                continue
+            target = None
+            if rel_path is not None:
+                cand = Path(os.path.normpath(cur_base / rel_path))
+                if not cand.is_file():
+                    alt = Path(os.path.normpath(cur.parent / rel_path))
+                    if alt.is_file():
+                        cand = alt
+                if cand.is_file():
+                    target = cand
+            else:
+                for cand in (cur_base / f"{mod_name}.rs", cur_base / mod_name / "mod.rs"):
+                    if cand.is_file():
+                        target = cand
+                        break
+            if target is None or os.path.normpath(target) == root_key:
+                continue
+            try:
+                rel_from_root = Path(os.path.normpath(target)).relative_to(os.path.realpath(ROOT)).as_posix()
+            except ValueError:
+                try:
+                    rel_from_root = Path(os.path.normpath(target)).relative_to(ROOT).as_posix()
+                except ValueError:
+                    continue
+            child_feats = file_cfg_features(target, mod_feats)
+            owned[rel_from_root] = (next_prefix, child_feats)
+            walk(target, next_prefix, child_feats, is_root=False, seen=seen)
+
+    walk(lib_path, (), file_cfg_features(lib_path, ()), is_root=True)
+    return owned
+
+
 def local_path_deps(manifest, crate_dir, dir_to_name):
     deps = set()
     sections = [manifest.get(key, {}) for key in ("dependencies", "dev-dependencies", "build-dependencies")]
@@ -615,7 +1032,7 @@ def server_workspace():
             else:
                 standalone[rel] = (target_name, req_feats)
         suite_mods = parse_suite_mods(crate_dir, suite_feats)
-        if (crate_dir / "tests").is_dir():
+        if data.get("package", {}).get("autotests", True) and (crate_dir / "tests").is_dir():
             for path in sorted((crate_dir / "tests").glob("*.rs")):
                 rel = path.relative_to(crate_dir).as_posix()
                 if rel not in suite_mods and rel not in standalone:
@@ -677,12 +1094,31 @@ def server_workspace():
                 for sub in sorted((crate_dir / rel).parent.rglob("*.rs")):
                     standalone.setdefault(sub.relative_to(crate_dir).as_posix(), target)
         deps = local_path_deps(data, crate_dir, dir_to_name) - {name}
+        raw_lib = data.get("lib", {}).get("path")
+        if raw_lib:
+            lib_path = Path(os.path.normpath(crate_dir / raw_lib))
+        else:
+            lib_path = crate_dir / "src" / "lib.rs"
+        has_lib = lib_path.is_file()
+        lib_root_rel = None
+        if has_lib:
+            try:
+                lib_root_rel = lib_path.relative_to(ROOT).as_posix()
+            except ValueError:
+                try:
+                    lib_root_rel = Path(os.path.realpath(lib_path)).relative_to(os.path.realpath(ROOT)).as_posix()
+                except ValueError:
+                    lib_root_rel = None
         crates[name] = {
             "dir": crate_dir,
             "rel": crate_dir.relative_to(ROOT).as_posix(),
             "deps": deps,
             "rev_deps": set(),
-            "has_lib": (crate_dir / "src" / "lib.rs").is_file(),
+            "has_lib": has_lib,
+            "lib_path": lib_path if has_lib else None,
+            "lib_root_rel": lib_root_rel,
+            "is_custom_lib": bool(raw_lib),
+            "owned_files": parse_lib_tree_mods(lib_path) if has_lib else {},
             "suite_target": suite_target,
             "suite_mods": suite_mods,
             "src_mods": parse_src_mods(crate_dir),
@@ -731,6 +1167,14 @@ def select_server_steps(files):
         return {"steps": [], "check_only": False, "unmatched": [], "full_reasons": []}
     crates = server_workspace()
     by_rel = sorted(((info["rel"], name) for name, info in crates.items()), key=lambda item: -len(item[0]))
+    root_to_crate = {}
+    file_to_owner = {}
+    for name, info in sorted(crates.items(), key=lambda item: (not item[1]["is_custom_lib"], item[0])):
+        root_rel = info.get("lib_root_rel")
+        if root_rel and info["is_custom_lib"]:
+            root_to_crate[root_rel] = name
+        for owned_rel, (parts, req_feats) in info.get("owned_files", {}).items():
+            file_to_owner.setdefault(owned_rel, (name, parts, req_feats))
     direct = set()
     check_all = False
     full_reasons = []
@@ -740,6 +1184,30 @@ def select_server_steps(files):
     standalone = set()
     src_stems = []
     for path in server_files:
+        if path in root_to_crate:
+            direct.add(root_to_crate[path])
+            full_reasons.append(path)
+            continue
+        if path in file_to_owner:
+            name, parts, req_feats = file_to_owner[path]
+            direct.add(name)
+            if not parts:
+                full_reasons.append(path)
+                continue
+            if req_feats is None:
+                unmatched.append(path)
+                full_reasons.append(path)
+                continue
+            matched_unit = False
+            if parts[0] != "bin" and crates[name]["has_lib"]:
+                source = ROOT / path
+                if has_rust_tests(source, req_feats):
+                    lib_filters.setdefault((name, req_feats), set()).add("::".join(parts) + "::")
+                    matched_unit = True
+            file_path = Path(path)
+            stem = file_path.parent.name if file_path.name == "mod.rs" else file_path.stem
+            src_stems.append((path, name, stem, matched_unit))
+            continue
         owner = next(((rel, name) for rel, name in by_rel if path.startswith(rel + "/")), None)
         if owner is None:
             check_all = True
@@ -931,12 +1399,18 @@ def cacheable(task, args):
     return True
 
 
-def toolchain(task):
+def toolchain(task, env=None, args=()):
     directory = ROOT / TASKS[task][1] if TASKS[task][1] else ROOT
+    source = os.environ if env is None else env
+    commands = TOOLCHAINS.get(task, [])
+    if task in NIGHTLY_TASKS and source.get("AF_RUST_NIGHTLY") == "1" and not release_profile_requested(args):
+        tc = source.get("AF_RUST_NIGHTLY_TOOLCHAIN", "").strip() or "nightly"
+        if NIGHTLY_TOOLCHAIN_RE.fullmatch(tc):
+            commands = [["rustc", f"+{tc}", "-vV"], ["cargo", f"+{tc}", "-V"]]
     found = []
-    for command in TOOLCHAINS.get(task, []):
+    for command in commands:
         try:
-            done = subprocess.run(command, cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            done = subprocess.run(command, cwd=directory, env=source, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   stdin=subprocess.DEVNULL, timeout=30)
             found.append(done.stdout.decode(errors="replace"))
         except (OSError, subprocess.SubprocessError) as exc:
@@ -998,8 +1472,7 @@ def binary_path(folder, value):
 
 
 def surroundings(task):
-    variables = sorted((name, value) for name, value in os.environ.items()
-                       if name not in VOLATILE_ENV and not name.startswith(VOLATILE_ENV_PREFIXES))
+    variables = sorted((name, value) for name, value in os.environ.items() if not is_volatile_env(name))
     folder = ROOT / TASKS[task][1] if TASKS[task][1] else ROOT
     binaries = [[name, shape(binary_path(folder, value))]
                 for name, value in variables if name.endswith("_BIN") and value]
@@ -1183,7 +1656,7 @@ def fingerprint(task, args, tools=None, require_passed=False):
     except OSError:
         return None
     observe = gpui_observe_inputs() if gpui_observe_required(task, args) else None
-    material = [task, TASKS[task][2] + list(args), toolchain(task) if tools is None else tools,
+    material = [task, TASKS[task][2] + list(args), toolchain(task, args=args) if tools is None else tools,
                 surroundings(task), head.decode().strip(), hashlib.sha256(index).hexdigest()]
     if observe is not None:
         material.append(observe)
@@ -1391,11 +1864,16 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
         raise ValueError("nested dev-check is not supported")
     lane, directory, command = TASKS[task]
     env = dict(os.environ, AF_DESK_CHECK_ACTIVE=lane)
+    sccache_enabled = False
+    leaf_args = []
     if lane == "rust":
-        env.setdefault("CARGO_BUILD_JOBS", "6")
+        env.setdefault("CARGO_BUILD_JOBS", cargo_build_jobs(parallel))
         env.pop("CARGO_INCREMENTAL", None)
+        sccache_enabled = configure_sccache(task, env)
+        leaf_args = leaf_incremental_args(task, args, env)
+        command = configure_nightly(task, command, args, env)
     start = time.monotonic()
-    tools = toolchain(task) if cacheable(task, args) else None
+    tools = toolchain(task, env, args) if cacheable(task, args) else None
     with ExitStack() as stack:
         try:
             record, key = reserve(stack, folder, task, args, tools, start + wait, require_passed=require_passed)
@@ -1412,7 +1890,8 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                 observe_dest = gpui_observe_dest()
                 lock = stack.enter_context(lock_file(observe_dest.with_name(f"{observe_dest.name}.lock")))
                 acquire_blocking(lock, fcntl.LOCK_EX, "gpui-observe", start + wait)
-            level, shared = admit(stack, folder, lane, parallel, start + wait, scope=client_scope(task))
+            scope = client_scope(task) if lane == "client" else rust_target_scope(task, env)
+            level, shared = admit(stack, folder, lane, parallel, start + wait, scope=scope)
         except TimeoutError as exc:
             report(task=task, waiting_for=str(exc), wait_s=round(time.monotonic() - start, 3), exit=75)
             return 75
@@ -1422,7 +1901,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
         if record and fingerprint(task, args, tools, require_passed=require_passed) != key:
             record = None
         extra = gpui_observe_args(observe_dest, env) if observe_dest is not None else server_test_features(task, args)
-        code, rss, cpu, out = execute(command + extra + args, ROOT / directory if directory else None, env,
+        code, rss, cpu, out = execute(command + extra + leaf_args + args, ROOT / directory if directory else None, env,
                                       capture_stdout=require_passed)
         if require_passed and code == 0:
             missing = missing_passed_filters(out, args)
@@ -1437,9 +1916,10 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                 code = 1
         if record and code == 0 and fingerprint(task, args, tools, require_passed=require_passed) == key:
             mark(record)
+    extra_report = {"sccache": sccache_enabled} if lane == "rust" else {}
     report(task=task, lane=lane, cached=False, shared=shared, pressure=level, exit=code,
            wait_s=round(admitted - start, 3), run_s=round(time.monotonic() - admitted, 3),
-           cpu_s=cpu, max_rss_bytes=rss)
+           cpu_s=cpu, max_rss_bytes=rss, **extra_report)
     if lane == "rust":
         start_sweep()
     return code
@@ -1465,7 +1945,6 @@ def run_changed(args, wait, force):
         "tool_tests": server["tool_tests"],
         "merge_command": MERGE_COMMAND,
     }), file=sys.stderr, flush=True)
-    client_only = bool(steps) and all(TASKS[task][0] == "client" for task, _ in steps)
     if files and not steps and not all(is_doc_file(path) for path in files):
         print(f"dev-check: no checks ran for changed files (확인한 것이 없음); run {MERGE_COMMAND}",
               file=sys.stderr, flush=True)
@@ -1473,7 +1952,8 @@ def run_changed(args, wait, force):
     spent = []
     for task, step_args in steps:
         extra = {"require_passed": True} if task == "server" else {}
-        code = run(task, step_args, max(0, wait - sum(spent)), client_only, force=force, spent=spent, **extra)
+        parallel = parallel_eligible(task, step_args, in_changed=True)
+        code = run(task, step_args, max(0, wait - sum(spent)), parallel, force=force, spent=spent, **extra)
         if code:
             return code
     return 0
@@ -1530,11 +2010,15 @@ def main():
         except (OSError, ValueError) as exc:
             print(f"dev-check: {exc}", file=sys.stderr)
             return 1
-    flags = args[:args.index("--")] if "--" in args else args
-    if opts.parallel and task in ("server", "gpui"):
-        scoped = any(flag in ("--test", "--lib") or flag.startswith("--test=") for flag in flags)
-        if not scoped or {"--workspace", "--all", "--all-targets"}.intersection(flags):
-            parser.error("parallel Rust tests require --test or --lib without --workspace, --all or --all-targets")
+    if opts.parallel and not parallel_eligible(task, args):
+        if task in ("server", "gpui"):
+            parser.error(
+                "parallel Rust tests require --test or --lib without --workspace, --all, --all-targets, "
+                "--tests, --bins, --examples, --benches, or glob --test patterns"
+            )
+        if task == "server-check":
+            parser.error("parallel server-check requires explicit -p/--package without globs, --workspace, --all, or --all-targets")
+        parser.error(f"{task} cannot run with --parallel for these arguments")
     try:
         return run(task, args, opts.wait, opts.parallel, force=opts.force)
     except (OSError, ValueError) as exc:

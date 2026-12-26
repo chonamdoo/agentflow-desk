@@ -24,22 +24,25 @@ use crate::agy_routing::{
 use crate::chat_attachments::{
     MAX_SINGLE_ATTACHMENT_BYTES, SavedChatAttachment, collect_attachment_parent_dirs, encode_base64,
 };
+use crate::cli_output::{
+    MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL,
+    format_auth_required_message, format_usage_limit_message, push_activity_event,
+    summarize_tool_input, text_indicates_rate_limit,
+};
+use crate::cli_turn_types::{
+    CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ParsedCliOutput,
+    ProviderCliOutput, ToolProfile, TurnPermissionPolicy, UsageSnapshotSink,
+    pgid_reap_grace_duration, turn_timeout_duration,
+};
 use crate::providers::acp_todos::AcpTodoReader;
 use crate::providers::acp_tool_calls::AcpToolCallReader;
 use crate::providers::agy_usage_probe::AgyProvenanceUsageCache;
-use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
+pub use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
+use crate::providers::drivers::{append_capped_chunk, finalize_capped_stream_bytes};
 use crate::providers::login_dirs::LoginDirs;
 use crate::providers::{
     ExternalMcpAttachment, ProviderError, ReadOnlyMcpAttachment, SessionWorkItemsMcpAttachment,
     SkillMcpAttachment, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
-};
-use crate::session_runner::{
-    CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, MAX_CLI_STDERR_BYTES,
-    MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL, ParsedCliOutput, ProviderCliOutput,
-    ToolProfile, TurnPermissionPolicy, UsageSnapshotSink, append_capped_chunk,
-    finalize_capped_stream_bytes, format_auth_required_message, format_usage_limit_message,
-    pgid_reap_grace_duration, push_activity_event, summarize_tool_input, text_indicates_rate_limit,
-    turn_timeout_duration,
 };
 
 /// Arguments that start the agy agent as an ACP v1 stdio JSON-RPC server with one process per session.
@@ -57,7 +60,7 @@ pub const ACP_PROTOCOL_VERSION: u64 = 1;
 
 const ACP_PROVIDER: &str = SupportedProvider::Agy.id();
 pub(crate) const ACP_CLIENT_NAME: &str = "agentflow-desk";
-pub(crate) const ACP_CLIENT_TITLE: &str = "AgentFlow Desk";
+pub(crate) const ACP_CLIENT_TITLE: &str = "Nara";
 pub(crate) const ACP_CLIENT_VERSION: &str = "0.7.14";
 pub(crate) const MAX_ACP_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_ACP_ERROR_CHARS: usize = 2000;
@@ -578,7 +581,7 @@ pub fn classify_acp_error_code(raw: &str) -> &'static str {
     classify_acp_error_text(raw).code
 }
 
-pub(crate) fn classify_acp_error_text(raw: &str) -> CliTurnError {
+pub fn classify_acp_error_text(raw: &str) -> CliTurnError {
     let redacted = redact_sensitive_text_untruncated(raw.trim());
     let reason = truncate_utf8_chars(&redacted, MAX_ACP_ERROR_CHARS).to_string();
     let reason = if reason.is_empty() {
@@ -1972,7 +1975,7 @@ struct RoutingAttachment {
 }
 
 impl RoutingAttachment {
-    fn new(server: &RoutingMcpServer) -> Self {
+    pub fn new(server: &RoutingMcpServer) -> Self {
         Self {
             server_entry: server.acp_server_entry(),
             control_tools: server.control_tool_names(),
@@ -2055,7 +2058,7 @@ struct TurnState<F> {
 }
 
 impl<F: FnMut(CliProgressSignal)> TurnState<F> {
-    fn new(
+    pub fn new(
         tool_profile: ToolProfile,
         sink: UsageSnapshotSink,
         heartbeat_interval: Duration,
@@ -2908,7 +2911,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         error
     }
 
-    fn finish(self, stop_reason: &str) -> Result<ProviderCliOutput, CliTurnError> {
+    pub fn finish(self, stop_reason: &str) -> Result<ProviderCliOutput, CliTurnError> {
         match stop_reason {
             "refusal" => Err(self.attach_usage(CliTurnError::new(
                 "refusal",
@@ -3052,7 +3055,7 @@ struct AcpConnection<W, R> {
 }
 
 impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
-    fn new(writer: W, reader: R, heartbeat_interval: Duration) -> Self {
+    pub fn new(writer: W, reader: R, heartbeat_interval: Duration) -> Self {
         let effective = heartbeat_interval.max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
         let mut heartbeat =
             tokio::time::interval_at(tokio::time::Instant::now() + effective, effective);
@@ -3107,7 +3110,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         state: &mut TurnState<F>,
         on_match: impl FnOnce(&mut TurnState<F>),
     ) -> Result<Value, AcpFailure> {
-        let inactivity_limit = crate::session_runner::inactivity_timeout_duration();
+        let inactivity_limit = crate::cli_output::inactivity_timeout_duration();
         let mut last_activity = tokio::time::Instant::now();
         loop {
             let remaining = inactivity_limit.saturating_sub(last_activity.elapsed());
@@ -5229,7 +5232,7 @@ mod tests {
     #[test]
     fn client_info_identifies_honestly_as_agentflow_desk() {
         assert_eq!(ACP_CLIENT_NAME, "agentflow-desk");
-        assert_eq!(ACP_CLIENT_TITLE, "AgentFlow Desk");
+        assert_eq!(ACP_CLIENT_TITLE, "Nara");
         assert!(!ACP_CLIENT_VERSION.trim().is_empty());
 
         let init = acp_initialize_params();
@@ -5241,7 +5244,7 @@ mod tests {
             .as_str()
             .expect("clientInfo.title must be a string");
         assert_eq!(name, "agentflow-desk");
-        assert_eq!(title, "AgentFlow Desk");
+        assert_eq!(title, "Nara");
         assert_eq!(client_info["version"].as_str(), Some(ACP_CLIENT_VERSION));
 
         let lower_name = name.to_ascii_lowercase();
@@ -8477,7 +8480,7 @@ done
 
         let fresh_with_turn_context = crate::providers::drivers::frame_prompt(
             resumed_turn_context,
-            Some("You are the AgentFlow Home Orchestrator."),
+            Some("You are the Nara Home Orchestrator."),
             None,
         );
         assert_eq!(
@@ -9239,9 +9242,9 @@ done
         let attachment = SessionWorkItemsMcpAttachment {
             url: "http://127.0.0.1:45123/mcp".to_string(),
             token: "unit-test-token".to_string(),
-            server_name: crate::work_items::SESSION_WORK_ITEMS_MCP_SERVER_NAME.to_string(),
-            token_env_var: crate::work_items::SESSION_WORK_ITEMS_TOKEN_ENV_VAR.to_string(),
-            allowed_tool_names: crate::work_items::SESSION_WORK_ITEMS_MCP_TOOLS
+            server_name: crate::mcp_contract::SESSION_WORK_ITEMS_MCP_SERVER_NAME.to_string(),
+            token_env_var: crate::mcp_contract::SESSION_WORK_ITEMS_TOKEN_ENV_VAR.to_string(),
+            allowed_tool_names: crate::mcp_contract::SESSION_WORK_ITEMS_MCP_TOOLS
                 .iter()
                 .map(|tool| (*tool).to_string())
                 .collect(),
@@ -9276,11 +9279,14 @@ done
         readonly_state.capture_updates = true;
         readonly_state.session_work_items_mcp = Some(attachment.clone());
 
-        for tool in crate::work_items::SESSION_WORK_ITEMS_MCP_TOOLS {
+        for tool in crate::mcp_contract::SESSION_WORK_ITEMS_MCP_TOOLS {
             let reply: Value = serde_json::from_str(&readonly_state.answer_request(
                 &json!(1),
                 "session/request_permission",
-                &make_perm_req(crate::work_items::SESSION_WORK_ITEMS_MCP_SERVER_NAME, tool),
+                &make_perm_req(
+                    crate::mcp_contract::SESSION_WORK_ITEMS_MCP_SERVER_NAME,
+                    tool,
+                ),
             ))
             .expect("json reply");
             assert_eq!(
@@ -9294,7 +9300,7 @@ done
             &json!(2),
             "session/request_permission",
             &make_perm_req(
-                crate::work_items::SESSION_WORK_ITEMS_MCP_SERVER_NAME,
+                crate::mcp_contract::SESSION_WORK_ITEMS_MCP_SERVER_NAME,
                 "desk.bots.estop",
             ),
         ))
@@ -9310,7 +9316,7 @@ done
             "session/request_permission",
             &make_perm_req(
                 "other_mcp_server",
-                crate::work_items::MCP_TOOL_WORK_ITEMS_LIST,
+                crate::mcp_contract::MCP_TOOL_WORK_ITEMS_LIST,
             ),
         ))
         .expect("json reply");
@@ -9360,11 +9366,14 @@ done
             restricted.capture_updates = true;
             restricted.session_work_items_mcp = Some(attachment.clone());
 
-            for tool in crate::work_items::SESSION_WORK_ITEMS_MCP_TOOLS {
+            for tool in crate::mcp_contract::SESSION_WORK_ITEMS_MCP_TOOLS {
                 let reply: Value = serde_json::from_str(&restricted.answer_request(
                     &json!(4),
                     "session/request_permission",
-                    &make_perm_req(crate::work_items::SESSION_WORK_ITEMS_MCP_SERVER_NAME, tool),
+                    &make_perm_req(
+                        crate::mcp_contract::SESSION_WORK_ITEMS_MCP_SERVER_NAME,
+                        tool,
+                    ),
                 ))
                 .expect("json reply");
                 assert_eq!(
@@ -10864,7 +10873,7 @@ done
         assert_eq!(ev.usage.input_tokens, 0);
         assert_eq!(ev.usage.output_tokens, 0);
         assert!(ev.is_side_effect_free());
-        assert!(crate::bot_chat_runner::should_retry_bot_session_not_found(
+        assert!(crate::providers::should_retry_bot_session_not_found(
             &ev,
             &ProviderError::SessionNotFound {
                 provider: ACP_PROVIDER,
@@ -11076,7 +11085,7 @@ done
                 "case {session_id}"
             );
             assert_eq!(
-                crate::bot_chat_runner::should_retry_bot_session_not_found(
+                crate::providers::should_retry_bot_session_not_found(
                     &ev,
                     &ProviderError::SessionNotFound {
                         provider: ACP_PROVIDER,

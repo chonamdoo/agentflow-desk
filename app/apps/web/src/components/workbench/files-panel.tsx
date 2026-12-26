@@ -25,6 +25,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import type { FileNode } from "@/lib/api/types";
 import { buildFileTree } from "@/lib/file-tree";
+import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useProject, useProjectArchived, useSession } from "@/lib/queries";
 import { isNotGitRepo } from "@/lib/session-workspace";
 import { cn } from "@/lib/utils";
@@ -330,6 +331,8 @@ function matchingLines(content: string, query: string) {
 }
 
 export function FilesPanel({ sessionId }: { sessionId: string }) {
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
   const client = useClient();
   const theme = useResolvedTheme();
   const session = useSession(sessionId);
@@ -549,14 +552,22 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     "저장소";
   const branchLabel = git.data?.branch ?? session?.branch ?? null;
   const worktreeSubtitle = session?.worktreePath
-    ? "worktree에서 작업 중"
-    : "worktree 없이 저장소에서 바로 작업 중";
+    ? isKo
+      ? "worktree에서 작업 중"
+      : "Working in a worktree"
+    : isKo
+      ? "worktree 없이 저장소에서 바로 작업 중"
+      : "Working directly in the repository";
   const topChanged = changedFiles.slice(0, 5);
   const extraChangedCount = Math.max(0, changedFiles.length - 5);
   const showMarkdownPreview = isMarkdownPath(selected) && mdMode === "preview";
 
   return (
-    <div className="flex h-full flex-col bg-[var(--s1,var(--panel))]">
+    <div
+      data-part="view"
+      data-view-kind="code"
+      className="flex h-full flex-col bg-[var(--s1,var(--panel))]"
+    >
       <div className="flex shrink-0 flex-col gap-1 border-b border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]/70 px-3 py-2">
         <div className="flex min-w-0 items-center gap-1.5">
           <FolderGit2 className="size-3.5 shrink-0 text-[var(--fg3,var(--muted-foreground))]" />

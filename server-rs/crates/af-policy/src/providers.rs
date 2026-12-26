@@ -300,6 +300,17 @@ impl ProviderId {
     }
 }
 
+pub fn provider_display_name(raw: &str) -> &str {
+    let key = raw.trim();
+    if let Some(provider) = ProviderId::resolve(key) {
+        return provider.registration().display_name;
+    }
+    RETIRED_PROVIDERS
+        .iter()
+        .find(|retired| retired.id.eq_ignore_ascii_case(key))
+        .map_or(key, |retired| retired.display_name)
+}
+
 /// Replaces a registered alias with its canonical id and leaves every other value trimmed but unchanged.
 pub fn canonical_provider_id(raw: &str) -> &str {
     let key = raw.trim();
@@ -400,6 +411,7 @@ pub fn canonical_window_id(window_id: &str) -> Option<&'static str> {
 
 struct RetiredProvider {
     id: &'static str,
+    display_name: &'static str,
     transit: bool,
     usage_tokens: UsageTokenOverlap,
 }
@@ -407,11 +419,13 @@ struct RetiredProvider {
 const RETIRED_PROVIDERS: &[RetiredProvider] = &[
     RetiredProvider {
         id: "cursor",
+        display_name: "Cursor",
         transit: true,
         usage_tokens: UsageTokenOverlap::NONE,
     },
     RetiredProvider {
         id: "gemini",
+        display_name: "Gemini",
         transit: false,
         usage_tokens: UsageTokenOverlap {
             input_includes_cache_writes: false,
@@ -652,6 +666,11 @@ mod tests {
                 assert_eq!(owners, 1, "{raw}");
                 assert_eq!(ProviderId::resolve(raw), Some(provider), "{raw}");
                 assert_eq!(canonical_provider_id(raw), registration.id, "{raw}");
+                assert_eq!(
+                    provider_display_name(raw),
+                    registration.display_name,
+                    "{raw}"
+                );
                 assert_eq!(crate::normalize_provider_key(raw), registration.id, "{raw}");
             }
             let harness = registration.bot_binding_harness;
@@ -664,8 +683,10 @@ mod tests {
         }
         for retired in RETIRED_PROVIDERS {
             assert_eq!(ProviderId::resolve(retired.id), None);
+            assert_eq!(provider_display_name(retired.id), retired.display_name);
         }
         assert_eq!(ProviderId::resolve(""), None);
+        assert_eq!(provider_display_name(" newcli "), "newcli");
         assert_eq!(canonical_provider_id(" Unlisted "), "Unlisted");
     }
 

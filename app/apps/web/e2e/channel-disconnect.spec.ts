@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
-test("S-06: disconnect only the reviewed connector after explicit confirmation", async ({
+test("S-06: disconnect only the reviewed connector after explicit confirmation, then pair a sender with the shown code", async ({
   page,
 }) => {
   const server = await startE2eServer({ pinPath: true });
@@ -81,6 +81,19 @@ test("S-06: disconnect only the reviewed connector after explicit confirmation",
       "/api/channels/connectors/slack?connectorId=slack",
     ]);
     expect(await list()).toEqual([]);
+
+    await page.goto(`${server.url}/channels`);
+    await page.getByTestId("channels-tab-pairings").click();
+    await page.getByTestId("pairing-sender-input").fill("tg_user_42");
+    await page.getByTestId("pairing-display-name-input").fill("Operator phone");
+    await page.getByTestId("pairing-request-submit").click();
+    const issued = page.getByTestId("pairing-confirmation-code-banner");
+    await expect(issued).toBeVisible();
+    const code = ((await issued.locator("code").textContent()) ?? "").trim();
+    await page.getByTestId(/^confirm-code-input-/).fill(code);
+    await page.getByTestId(/^confirm-pairing-btn-/).click();
+    await expect(page.getByTestId(/^paired-record-/)).toContainText("Operator phone");
+    await expect(issued).toHaveCount(0);
   } finally {
     await server.stop();
   }

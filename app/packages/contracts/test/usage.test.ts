@@ -292,7 +292,9 @@ describe("usage contracts", () => {
       },
     });
     expect(SessionUsage.parse(withIdle(idleWire)).contextUsage?.compaction.idle).toEqual(idleWire);
-    expect(SessionUsage.safeParse(withIdle({ ...idleWire, minUsedPercent: 39 })).success).toBe(false);
+    expect(SessionUsage.safeParse(withIdle({ ...idleWire, minUsedPercent: 39 })).success).toBe(
+      false,
+    );
 
     const botDeskWindowWire = {
       ...observedPositiveWire,

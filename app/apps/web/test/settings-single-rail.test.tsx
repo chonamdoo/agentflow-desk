@@ -8,13 +8,18 @@ import {
 } from "@tanstack/react-router";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NotificationSettings } from "@/components/settings/sections-media";
+import { NotificationsRow } from "@/components/setup/notifications-row";
 import { AppShell } from "@/components/shell/app-shell";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
+import { t } from "@/lib/i18n";
+import { platform } from "@/lib/platform";
 import { SettingsPage } from "@/routes/settings";
 import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
+import { renderWithClient } from "./utils";
 
 function mockDesktopViewport(width = 1280) {
   Object.defineProperty(window, "innerWidth", {
@@ -147,6 +152,15 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     expect(screen.getByTestId("ambient-footer")).toBeTruthy();
   });
 
+  it("keeps backup in the system group", async () => {
+    mockDesktopViewport(1280);
+    await renderSettingsInShell(["/inbox", "/settings/backup"]);
+
+    expect(await screen.findByTestId("settings-bot-backups")).toBeTruthy();
+    expect(screen.getByTestId("settings-breadcrumb").textContent).toBe("설정 / 시스템");
+    expect(screen.getByTestId("settings-section-heading").textContent).toBe("백업");
+  });
+
   it("exits /settings/* directly after multiple mobile section switches", async () => {
     mockDesktopViewport(360);
     await renderSettingsInShell(["/inbox", "/settings/general"]);
@@ -203,5 +217,67 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     expect(deepRail.querySelector('[data-section="updates"]')?.getAttribute("aria-current")).toBe(
       "page",
     );
+  });
+});
+
+describe("notification settings patch and permission persistence", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("sends only the toggled category key and persists browser:true only when permission is granted", async () => {
+    const client = createMockClient();
+    const updateSpy = vi.spyOn(client, "updateSettings");
+    vi.spyOn(platform, "notificationPermission").mockReturnValue("default");
+    const requestSpy = vi
+      .spyOn(platform, "requestNotificationPermission")
+      .mockResolvedValue("granted");
+
+    const view = renderWithClient(<NotificationSettings />, client);
+    const failureSwitch = await screen.findByRole("switch", {
+      name: t("settings.notifications.catFailure"),
+    });
+    fireEvent.click(failureSwitch);
+    await waitFor(() =>
+      expect(updateSpy).toHaveBeenCalledWith({ notifications: { categories: { failure: false } } }),
+    );
+
+    updateSpy.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: t("settings.notifications.allow") }));
+    await waitFor(() =>
+      expect(updateSpy).toHaveBeenCalledWith({ notifications: { browser: true } }),
+    );
+    view.unmount();
+
+    updateSpy.mockClear();
+    requestSpy.mockResolvedValueOnce("denied");
+    const setupDenied = renderWithClient(<NotificationsRow />, client);
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(screen.getByText("Blocked")).toBeTruthy());
+    expect(updateSpy).not.toHaveBeenCalled();
+    setupDenied.unmount();
+
+    updateSpy.mockClear();
+    requestSpy.mockResolvedValueOnce("granted");
+    renderWithClient(<NotificationsRow />, client);
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    await waitFor(() =>
+      expect(updateSpy).toHaveBeenCalledWith({ notifications: { browser: true } }),
+    );
+  });
+
+  it("saves browser:true when Check again sees a previously blocked permission become granted", async () => {
+    const client = createMockClient();
+    const updateSpy = vi.spyOn(client, "updateSettings");
+    const permSpy = vi.spyOn(platform, "notificationPermission").mockReturnValue("denied");
+
+    renderWithClient(<NotificationsRow />, client);
+    const checkBtn = await screen.findByRole("button", { name: "Check again" });
+    permSpy.mockReturnValue("granted");
+    fireEvent.click(checkBtn);
+    await waitFor(() =>
+      expect(updateSpy).toHaveBeenCalledWith({ notifications: { browser: true } }),
+    );
+    expect(await screen.findByText("Allowed")).toBeTruthy();
   });
 });

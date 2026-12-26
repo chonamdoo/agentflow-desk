@@ -26,22 +26,38 @@ import {
   useLiveSessionUsage,
 } from "@/components/usage/session-cost";
 import { useClient } from "@/lib/api";
-import { COMPACTION_SETTINGS_ANCHOR, useCompactSession } from "@/lib/compact-session";
+import {
+  COMPACTION_SETTINGS_ANCHOR,
+  COMPACTION_THRESHOLD_MAX,
+  COMPACTION_THRESHOLD_MIN,
+  formatCompactionThresholdError,
+  parseCompactionPercent,
+  useCompactSession,
+} from "@/lib/compact-session";
 import { compact } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { ComposerToolsMenu, type ComposerToolsOverflow } from "./composer-frame";
 
 function CompactNow({ session }: { session: Session }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const isKo = lang === "ko";
   const [open, setOpen] = useState(false);
   const reasonId = useId();
   const action = useCompactSession(session);
   if (!action.supported) return null;
-  const info = isKo
-    ? "다음 답변부터 대화 문맥을 다시 구성합니다. 필요한 세부 내용은 다시 알려 주세요."
-    : "Rebuild the conversation context for the next reply. You may need to repeat details from the original messages.";
+  const info =
+    session.status === "running"
+      ? isKo
+        ? "실행 중인 답변을 멈추고 문맥을 압축해요. 대기 중인 메시지는 지우지 않고 압축이 끝나면 차례로 보내요."
+        : "Stop the running turn and compact the conversation. Waiting messages stay queued and go out in order after compaction."
+      : session.status === "queued"
+        ? isKo
+          ? "대기 중인 메시지는 지우지 않고 그대로 둬요. 압축을 마쳐도 바로 보내지 않아요."
+          : "Compact the conversation while keeping waiting messages as they are. Compaction does not send them."
+        : isKo
+          ? "다음 답변부터 대화 문맥을 다시 구성합니다. 필요한 세부 내용은 다시 알려 주세요."
+          : "Rebuild the conversation context for the next reply. You may need to repeat details from the original messages.";
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
@@ -79,7 +95,7 @@ function CompactNow({ session }: { session: Session }) {
         {action.blocked && <p role="status">{action.blocked}</p>}
         <DialogFooter>
           <Button type="button" variant="outline" onClick={() => setOpen(false)}>
-            {isKo ? "취소" : "Cancel"}
+            {t("ambient.cancel")}
           </Button>
           <Button
             type="button"
@@ -111,11 +127,11 @@ function compactionSourceLabel(compaction: SessionCompactionPolicy, isKo: boolea
     case "desk_bot_window": {
       const keep = compaction.recentMessagesWindow ?? 20;
       return isKo
-        ? `Desk 직접 요약 (최근 ${keep}개 유지)`
-        : `Desk direct summary (last ${keep} messages)`;
+        ? `Nara 직접 요약 (최근 ${keep}개 유지)`
+        : `Nara direct summary (last ${keep} messages)`;
     }
     case "desk_bot_threshold":
-      return isKo ? "Desk 봇 문맥 임계값" : "Desk bot context threshold";
+      return isKo ? "Nara 봇 문맥 임계값" : "Nara bot context threshold";
   }
 }
 
@@ -131,20 +147,12 @@ function compactionCountsText(compaction: SessionCompactionPolicy, isKo: boolean
     const partialSuffix =
       compaction.countStatus === "partial" ? (isKo ? " · 이전 미기록" : " · prior unrecorded") : "";
     return isKo
-      ? `압축 횟수 · Desk ${deskCount} · 프로바이더 ${providerCount} · 합계 ${compaction.totalCompactCount}${partialSuffix}`
-      : `Compactions · Desk ${deskCount} · Provider ${providerCount} · Total ${compaction.totalCompactCount}${partialSuffix}`;
+      ? `압축 횟수 · Nara ${deskCount} · 프로바이더 ${providerCount} · 합계 ${compaction.totalCompactCount}${partialSuffix}`
+      : `Compactions · Nara ${deskCount} · Provider ${providerCount} · Total ${compaction.totalCompactCount}${partialSuffix}`;
   }
   return isKo
     ? `압축 횟수 · 자동 ${compaction.autoCompactCount} · 수동 ${compaction.manualCompactCount} · 합계 ${compaction.totalCompactCount}`
     : `Compactions · Auto ${compaction.autoCompactCount} · Manual ${compaction.manualCompactCount} · Total ${compaction.totalCompactCount}`;
-}
-
-function parseCompactionThresholdPercent(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) return null;
-  const value = Number(trimmed);
-  if (!Number.isSafeInteger(value) || value < 1 || value > 100) return null;
-  return value;
 }
 
 function SessionCompactionControls({
@@ -176,12 +184,18 @@ function SessionCompactionControls({
     },
     onError: (err) => {
       toast.error(isKo ? "압축 정책을 저장하지 못했습니다" : "Could not update compaction policy", {
-        description: err instanceof Error ? err.message : String(err),
+        description:
+          formatCompactionThresholdError(err, lang) ??
+          (err instanceof Error ? err.message : String(err)),
       });
     },
   });
 
-  const parsedPct = parseCompactionThresholdPercent(draftPct);
+  const parsedPct = parseCompactionPercent(
+    draftPct,
+    COMPACTION_THRESHOLD_MIN,
+    COMPACTION_THRESHOLD_MAX,
+  );
   const validPct = parsedPct !== null;
   const hasSessionOverride =
     compaction.source === "session_override" || compaction.source === "session_provider_delegation";
@@ -193,8 +207,8 @@ function SessionCompactionControls({
     >
       <Input
         type="number"
-        min={1}
-        max={100}
+        min={COMPACTION_THRESHOLD_MIN}
+        max={COMPACTION_THRESHOLD_MAX}
         step={1}
         aria-label={isKo ? "세션 자동 압축 임계값(%)" : "Session auto-compact threshold (%)"}
         data-testid="compaction-threshold-input"
@@ -396,7 +410,7 @@ export function ComposerContextToolsButton({
                 />
               ),
               content: <ContextPanel usage={usage} />,
-              onOpen: !usage.session ? () => void usage.refetch() : undefined,
+              onOpen: () => void usage.refetch(),
             }
           : undefined
       }
@@ -561,7 +575,7 @@ function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }
             <details key={session.id} className="group pt-(--s0_5u)">
               <summary
                 data-testid="session-compaction-toggle"
-                className="inline-flex cursor-pointer list-none items-center gap-(--s1u) rounded-[var(--r-sm)] text-2xs font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 pointer-coarse:min-h-[var(--sz-control-lg)] [&::-webkit-details-marker]:hidden"
+                className="nara-focus-inset inline-flex cursor-pointer list-none items-center gap-(--s1u) rounded-[var(--r-sm)] text-2xs font-medium text-[var(--fg3)] outline-none hover:text-[var(--fg)] pointer-coarse:min-h-[var(--sz-control-lg)] [&::-webkit-details-marker]:hidden"
               >
                 <ChevronDown
                   aria-hidden="true"

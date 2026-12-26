@@ -113,7 +113,7 @@ class BotDod894RealServerE2eTest {
 
             waitForText("모델  $expectedModel", 15_000L)
             composeRule.onNodeWithText("모델  $expectedModel").assertIsDisplayed()
-            composeRule.onNodeWithText("조기 압축 주체  Desk 직접 관리").assertIsDisplayed()
+            composeRule.onNodeWithText("조기 압축 주체  Nara 직접 관리").assertIsDisplayed()
             composeRule.onNodeWithText("사용한 토큰", substring = true).assertIsDisplayed()
 
             Espresso.pressBack()

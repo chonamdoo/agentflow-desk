@@ -27,7 +27,7 @@ pub async fn handle(
     let b1 = ctx.as_batch1();
 
     if path == "/projects" && *method == Method::POST {
-        if let Some(refusal) = access::refuse_new_project(ctx).await {
+        if let Some(refusal) = access::refuse_new_project(&ctx.as_af()).await {
             return Some(refusal);
         }
         let body = match parse_json_body(ctx.body, ctx) {
@@ -39,7 +39,7 @@ pub async fn handle(
                 return Some(json_error_opts(
                     StatusCode::FORBIDDEN,
                     "owner_required",
-                    "Only the Desk owner can modify project autonomy settings.",
+                    "Only the Nara owner can modify project autonomy settings.",
                     ctx.csp_host,
                     ctx.skip_csp,
                 ));
@@ -129,7 +129,7 @@ pub async fn handle(
     }
 
     if path == "/projects/clone" && *method == Method::POST {
-        if let Some(refusal) = access::refuse_new_project(ctx).await {
+        if let Some(refusal) = access::refuse_new_project(&ctx.as_af()).await {
             return Some(refusal);
         }
         let body = match parse_json_body(ctx.body, ctx) {
@@ -315,7 +315,7 @@ pub async fn handle(
                             return Some(json_error_opts(
                                 StatusCode::FORBIDDEN,
                                 "owner_required",
-                                "Only the Desk owner can modify project autonomy settings.",
+                                "Only the Nara owner can modify project autonomy settings.",
                                 ctx.csp_host,
                                 ctx.skip_csp,
                             ));
@@ -340,7 +340,7 @@ pub async fn handle(
                         return Some(json_error_opts(
                             StatusCode::FORBIDDEN,
                             "owner_required",
-                            "Only the Desk owner can modify project default accounts.",
+                            "Only the Nara owner can modify project default accounts.",
                             ctx.csp_host,
                             ctx.skip_csp,
                         ));
@@ -400,7 +400,7 @@ pub async fn handle(
                     {
                         crate::completion_checks::abort_running_checks_if_stopped(
                             ctx.db,
-                            &srv.batch3_state,
+                            &srv.batch3_state.session,
                         )
                         .await;
                         crate::event_hub::sync_db_events_and_notify(ctx.db, &srv.batch4_state)
@@ -595,7 +595,7 @@ pub async fn handle(
             return Some(json_error_opts(
                 StatusCode::FORBIDDEN,
                 "owner_required",
-                "Only the Desk owner can modify provider or autonomy policy settings.",
+                "Only the Nara owner can modify provider or autonomy policy settings.",
                 ctx.csp_host,
                 ctx.skip_csp,
             ));
@@ -695,7 +695,7 @@ pub async fn handle(
                 if let Some(ref srv) = ctx.server_state {
                     crate::completion_checks::abort_running_checks_if_stopped(
                         ctx.db,
-                        &srv.batch3_state,
+                        &srv.batch3_state.session,
                     )
                     .await;
                     crate::event_hub::sync_db_events_and_notify(ctx.db, &srv.batch4_state).await;

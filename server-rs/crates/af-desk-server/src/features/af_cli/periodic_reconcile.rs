@@ -16,7 +16,14 @@ const RECONCILE_ARGV: [&str; 4] = ["reconcile", "--all", "--timeout", "5"];
 const EXIT_NOTHING_LEFT: i32 = 0;
 const EXIT_WORK_REMAINS: i32 = 4;
 
-pub(crate) struct PeriodicReconcile {
+#[cfg(any(test, feature = "test-support"))]
+fn test_reconcile_interval_from_env() -> Option<Duration> {
+    let raw = std::env::var("AFDESK_TEST_RECONCILE_INTERVAL_MS").ok()?;
+    let ms = raw.trim().parse::<u64>().ok()?;
+    Some(Duration::from_millis(ms.max(20)))
+}
+
+pub struct PeriodicReconcile {
     data_dir: PathBuf,
     publish_credential: Option<Arc<PublishCredentialHandle>>,
     interval: Duration,
@@ -24,19 +31,23 @@ pub(crate) struct PeriodicReconcile {
 }
 
 impl PeriodicReconcile {
-    pub(crate) fn new(
+    pub fn new(
         data_dir: PathBuf,
         publish_credential: Option<Arc<PublishCredentialHandle>>,
     ) -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        let interval = test_reconcile_interval_from_env().unwrap_or(RECONCILE_INTERVAL);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let interval = RECONCILE_INTERVAL;
         Self {
             data_dir,
             publish_credential,
-            interval: RECONCILE_INTERVAL,
+            interval,
             reported: BTreeSet::new(),
         }
     }
 
-    pub(crate) fn spawn(self, shutdown_rx: watch::Receiver<bool>) -> JoinHandle<()> {
+    pub fn spawn(self, shutdown_rx: watch::Receiver<bool>) -> JoinHandle<()> {
         tokio::spawn(self.run(shutdown_rx))
     }
 
@@ -111,7 +122,7 @@ mod tests {
     }
 
     impl FakeAf {
-        fn new(tag: &str, reconcile_body: &str) -> Self {
+        pub fn new(tag: &str, reconcile_body: &str) -> Self {
             let dir =
                 std::env::temp_dir().join(format!("af-reconcile-{tag}-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&dir).expect("mkdir");

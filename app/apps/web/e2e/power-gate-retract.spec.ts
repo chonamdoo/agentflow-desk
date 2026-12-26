@@ -207,7 +207,7 @@ test.describe("power-gate deferred turn retraction in open web transcript", () =
     );
     expect(seedRes.status()).toBeLessThan(300);
 
-    await page.goto(`${server.url}/bots`);
+    await page.goto(`${server.url}/bots/${encodeURIComponent(botId)}`);
     await expect(page.getByTestId("bot-workspace")).toBeVisible();
     const botBtn = page
       .getByTestId("sidebar-group-bots")

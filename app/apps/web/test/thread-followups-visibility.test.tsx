@@ -199,7 +199,9 @@ describe("ThreadView follow-up visibility", () => {
     fireEvent.click(immediate);
     fireEvent.click(immediate);
     await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
-    expect(sendMessage).toHaveBeenCalledWith(session.id, { text: PROMPT }, "send");
+    expect(sendMessage).toHaveBeenCalledWith(session.id, { text: PROMPT }, "send", {
+      clientMessageId: expect.any(String),
+    });
     expect(composer.value).toBe("");
   });
 });

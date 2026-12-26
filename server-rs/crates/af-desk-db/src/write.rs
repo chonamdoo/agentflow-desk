@@ -7,8 +7,6 @@ use af_redact::redact_sensitive_text_untruncated;
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{AutomationRecord, AutomationRunRecord, PROJECT_SLUG_LIMIT, ProjectRecord};
@@ -88,17 +86,10 @@ pub struct QaArtifactInput<'a> {
     pub bytes: i64,
 }
 
-pub fn now_iso() -> String {
-    Utc::now().to_rfc3339()
-}
-
-pub fn now_millis() -> i64 {
-    Utc::now().timestamp_millis()
-}
-
-pub fn new_uuid() -> String {
-    Uuid::new_v4().to_string()
-}
+pub use af_desk_db_core::{
+    append_event_on_conn, append_serialized_event_on_conn, new_uuid, now_iso, now_millis,
+    sha256_lower_hex, with_write_tx,
+};
 
 pub fn slugify(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -118,41 +109,6 @@ pub fn slugify(input: &str) -> String {
     } else {
         trimmed
     }
-}
-
-pub fn append_event_on_conn(
-    conn: &Connection,
-    session_id: Option<&str>,
-    event_type: &str,
-    payload: &Value,
-) -> Result<i64, DbError> {
-    append_serialized_event_on_conn(conn, session_id, event_type, payload)
-}
-
-fn append_serialized_event_on_conn(
-    conn: &Connection,
-    session_id: Option<&str>,
-    event_type: &str,
-    payload: &impl serde::Serialize,
-) -> Result<i64, DbError> {
-    let payload_str = serde_json::to_string(payload)?;
-    let ts = now_iso();
-    conn.execute(
-        "INSERT INTO events (session_id, type, payload, ts) VALUES (?1, ?2, ?3, ?4)",
-        params![session_id, event_type, payload_str, ts],
-    )?;
-    let seq = conn.last_insert_rowid();
-    if let Some(sid) = session_id {
-        conn.execute(
-            "INSERT INTO session_event_head (session_id, seq, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(session_id) DO UPDATE SET
-               seq = MAX(session_event_head.seq, excluded.seq),
-               updated_at = excluded.updated_at",
-            params![sid, seq, now_millis()],
-        )?;
-    }
-    Ok(seq)
 }
 
 pub fn write_json_atomic(path: &Path, val: &Value) -> Result<(), DbError> {
@@ -188,29 +144,6 @@ fn write_atomic_json_file(path: &Path, val: &Value, durable: bool) -> Result<(),
         let _ = fs::remove_file(tmp);
     }
     result
-}
-
-pub fn sha256_lower_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
-}
-
-pub(crate) fn with_write_tx<T>(
-    conn: &Connection,
-    f: impl FnOnce(&Connection) -> Result<T, DbError>,
-) -> Result<T, DbError> {
-    conn.execute_batch("BEGIN IMMEDIATE;")?;
-    match f(conn) {
-        Ok(val) => {
-            conn.execute_batch("COMMIT;")?;
-            Ok(val)
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(err)
-        }
-    }
 }
 
 fn unique_project_slug(conn: &Connection, base_slug: &str) -> Result<String, DbError> {
@@ -740,7 +673,7 @@ impl DeskDb {
         {
             return Err(DbError::Forbidden {
                 code: "owner_required",
-                message: "Only the local Desk owner can modify LSP or bot memory restore settings."
+                message: "Only the local Nara owner can modify LSP or bot memory restore settings."
                     .into(),
             });
         }
@@ -753,7 +686,7 @@ impl DeskDb {
         {
             return Err(DbError::Forbidden {
                 code: "owner_required",
-                message: "Only the Desk owner can modify policy or opt-in settings.".into(),
+                message: "Only the Nara owner can modify policy or opt-in settings.".into(),
             });
         }
         crate::settings::validate_settings_patch(patch)?;
@@ -1439,7 +1372,7 @@ impl DeskDb {
                             return Err(DbError::Forbidden {
                                 code: "owner_required",
                                 message:
-                                    "Only the Desk owner can manage direct API provider accounts."
+                                    "Only the Nara owner can manage direct API provider accounts."
                                         .to_string(),
                             });
                         }
@@ -2157,10 +2090,6 @@ impl DeskDb {
         })
     }
 
-    pub fn prune_orphaned_home_bound_turns(&self) -> Result<usize, DbError> {
-        self.with_conn(prune_orphaned_home_bound_turns_on_conn)
-    }
-
     pub fn set_automation_schedule_flag(
         &self,
         automation_id: &str,
@@ -2363,10 +2292,13 @@ impl DeskDb {
         let err_json = error.map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()));
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                tx.execute(
-                    "UPDATE automation_runs SET status = ?1, session_id = COALESCE(?2, session_id), error = COALESCE(?3, error), finished_at = COALESCE(?4, finished_at) WHERE id = ?5",
+                let changed = tx.execute(
+                    "UPDATE automation_runs SET status = ?1, session_id = COALESCE(?2, session_id), error = COALESCE(?3, error), finished_at = COALESCE(?4, finished_at) WHERE id = ?5 AND (?1 <> 'cancelled' OR status IN ('queued', 'running'))",
                     params![status, session_id, err_json, finished_at, run_id],
                 )?;
+                if changed == 0 {
+                    return Ok(());
+                }
                 let ev = match status {
                     "completed" => "automation.run.completed",
                     "failed" => "automation.run.failed",
@@ -3129,15 +3061,30 @@ impl DeskDb {
     }
 
     pub fn list_qa_requests(&self) -> Result<Vec<Value>, DbError> {
+        self.list_qa_requests_matching(|_| true)
+    }
+
+    pub fn list_qa_requests_matching(
+        &self,
+        mut keep: impl FnMut(&Value) -> bool,
+    ) -> Result<Vec<Value>, DbError> {
         let mono = now_mono_ms();
         self.with_conn(|conn| {
             sweep_expired_qa_leases_on_conn(conn, mono)?;
             let sql = format!("SELECT {QA_REQUEST_COLS} FROM qa_requests ORDER BY created_at DESC");
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], row_to_qa_request_json)?;
+            let mut node_online_cache = HashMap::new();
             let mut out = Vec::new();
             for row in rows {
-                out.push(hydrate_qa_request_on_conn(conn, row?)?);
+                let req = row?;
+                if keep(&req) {
+                    out.push(hydrate_qa_request_on_conn(
+                        conn,
+                        req,
+                        Some(&mut node_online_cache),
+                    )?);
+                }
             }
             Ok(out)
         })
@@ -4354,7 +4301,11 @@ fn row_to_qa_attempt_json(
     }))
 }
 
-fn hydrate_qa_request_on_conn(conn: &Connection, mut req: Value) -> Result<Value, DbError> {
+fn hydrate_qa_request_on_conn(
+    conn: &Connection,
+    mut req: Value,
+    node_online_cache: Option<&mut HashMap<(String, Vec<String>), bool>>,
+) -> Result<Value, DbError> {
     let request_id = req
         .get("requestId")
         .and_then(Value::as_str)
@@ -4380,7 +4331,17 @@ fn hydrate_qa_request_on_conn(conn: &Connection, mut req: Value) -> Result<Value
                 .collect()
         })
         .unwrap_or_default();
-    let node_online = is_any_qa_node_online_for_request(conn, &project_id, &required_platforms)?;
+    let node_online = match node_online_cache {
+        Some(cache) => match cache.entry((project_id, required_platforms)) {
+            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let online =
+                    is_any_qa_node_online_for_request(conn, &entry.key().0, &entry.key().1)?;
+                *entry.insert(online)
+            }
+        },
+        None => is_any_qa_node_online_for_request(conn, &project_id, &required_platforms)?,
+    };
     let mut artifacts_by_attempt = load_qa_artifacts_grouped(conn, &request_id, None)?;
     let sql = format!(
         "SELECT {QA_ATTEMPT_COLS} FROM qa_attempts WHERE request_id = ?1 ORDER BY platform ASC, attempt DESC"
@@ -4414,7 +4375,7 @@ fn get_qa_request_on_conn(conn: &Connection, request_id: &str) -> Result<Value, 
             code: "qa_request_not_found",
             message: format!("No QA request {request_id}"),
         })?;
-    hydrate_qa_request_on_conn(conn, req)
+    hydrate_qa_request_on_conn(conn, req, None)
 }
 
 pub(crate) fn list_qa_requests_for_room_on_conn(
@@ -4428,9 +4389,21 @@ pub(crate) fn list_qa_requests_for_room_on_conn(
     let rows = stmt.query_map([room_id], row_to_qa_request_json)?;
     let mut out = Vec::new();
     for row in rows {
-        out.push(hydrate_qa_request_on_conn(conn, row?)?);
+        out.push(hydrate_qa_request_on_conn(conn, row?, None)?);
     }
     Ok(out)
+}
+
+pub(crate) fn count_qa_requests_for_room_on_conn(
+    conn: &Connection,
+    room_id: &str,
+) -> Result<usize, DbError> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM qa_requests WHERE room_id = ?1",
+        [room_id],
+        |r| r.get(0),
+    )?;
+    Ok(usize::try_from(count.max(0)).unwrap_or(usize::MAX))
 }
 
 pub(crate) fn get_qa_attempt_on_conn(
@@ -5120,6 +5093,7 @@ fn apply_settings_patch_on_conn_with_reply_style(
     let prev_disabled = disabled_providers_from_settings(&base);
     crate::idle_compaction::settle_idle_compaction_fields(&mut base, patch);
     merge_settings_value(&mut base, patch);
+    crate::settings_contract::mark_chosen_image_quality(&mut base, patch);
     crate::settings::sync_patch_touched_aliases(&mut base, patch);
     crate::settings::validate_merged_settings(&base)?;
     crate::settings_contract::normalize_validated_settings_fields_in_place(&mut base);

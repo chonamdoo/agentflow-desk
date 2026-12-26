@@ -201,7 +201,7 @@ pub(crate) fn check_estop_on_conn(conn: &Connection) -> Result<(), DbError> {
     if matches!(val.as_deref(), Some("1") | Some("true") | Some("on")) {
         return Err(DbError::Forbidden {
             code: "estop_active",
-            message: "Desk emergency stop is active".to_string(),
+            message: "Nara emergency stop is active".to_string(),
         });
     }
     Ok(())

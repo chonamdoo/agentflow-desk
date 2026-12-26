@@ -1,6 +1,6 @@
 # experiments/desk-gpui/: Mac GPUI 데스크톱 클라이언트 작업 안내
 
-> 저장소 공통 불변식(`run.done`, `af` 단일 코어, 리뷰 최대 3라운드, `lint-diff`)은 루트 [`../../AGENTS.md`](../../AGENTS.md)를 먼저 따른다. 이 파일은 `experiments/desk-gpui/` 아래 `desk-protocol`과 `desk-gpui` 크레이트를 다룰 때만 본다.
+> 저장소 공통 불변식(`run.done`, `af` 단일 코어, 리뷰 최대 3라운드, `lint-diff`)은 루트 [`../../AGENTS.md`](../../AGENTS.md)를 먼저 따른다. 이 파일은 `experiments/desk-gpui/` 아래 `desk-protocol`, `desk-ui-kit`, `desk-pane-chat`, `desk-pane-bots`, `desk-pane-ops`, `desk-gpui` 크레이트를 다룰 때만 본다.
 
 ## 범위와 정본 `§` 포인터
 
@@ -14,7 +14,7 @@
 |---|---|
 | 포맷 검사 (`edition = "2024"`) | `rustfmt --edition 2024 --check <변경된_.rs_파일>` |
 | `desk-protocol` 린트 | `cargo clippy --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-protocol --tests -- -D warnings` |
-| `desk-protocol` · `desk-gpui` 시험 | `cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-protocol` · `cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpui` |
+| 워크스페이스 전체 시험 | `cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-protocol -p desk-ui-kit -p desk-pane-chat -p desk-pane-bots -p desk-pane-ops -p desk-gpui` |
 | 화면 갤러리·레이아웃 게이트 | `sh tools/gallery-gate.sh` |
 | 커밋 전 diff 린트 | `sh tools/lint-diff.sh --staged` |
 

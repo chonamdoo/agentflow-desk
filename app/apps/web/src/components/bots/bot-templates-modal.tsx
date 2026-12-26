@@ -1,6 +1,6 @@
 import type { BotTemplateListingV1 } from "@codeden/contracts";
 import { useState } from "react";
-import { BotCharacter, deriveBotCharacterState } from "./bot-character";
+import { BotAvatar, BotCharacter, deriveBotCharacterState } from "./bot-character";
 import {
   AF_BTN_ACTION,
   AF_BTN_SECONDARY,
@@ -312,8 +312,8 @@ export function BotTemplatesModal({
                             : "border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] hover:border-[var(--line-2,var(--border))]"
                         }`}
                       >
-                        <BotCharacter
-                          seed={`${bot.botId}:${bot.name}`}
+                        <BotAvatar
+                          bot={bot}
                           state={deriveBotCharacterState(bot.status, bot.computerState)}
                           size={28}
                           ground="var(--s2, var(--secondary))"
@@ -424,8 +424,8 @@ export function BotTemplatesModal({
                 return (
                   <div data-testid="picker-my-bot-detail" className="flex flex-col gap-3">
                     <div className="flex items-center gap-3">
-                      <BotCharacter
-                        seed={`${myBot.botId}:${myBot.name}`}
+                      <BotAvatar
+                        bot={myBot}
                         state={deriveBotCharacterState(myBot.status, myBot.computerState)}
                         size={40}
                         ground="var(--s2, var(--secondary))"
@@ -574,7 +574,7 @@ export function BotTemplatesModal({
                             {activeTemplate.titleKo}
                           </h3>
                           <p className="mt-0.5 text-[11px] text-muted-foreground">
-                            {categoryLabel} · AgentFlow 제공
+                            {categoryLabel} · Nara 제공
                           </p>
                           <p className="mt-1.5 text-[11.5px] text-muted-foreground">
                             {activeTemplate.summaryKo}

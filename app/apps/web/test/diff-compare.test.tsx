@@ -69,7 +69,9 @@ function renderFork(opts: { identical?: boolean } = {}) {
 }
 
 async function compareWithSource() {
-  fireEvent.keyDown(await screen.findByRole("button", { name: /All changes/ }), { key: "Enter" });
+  fireEvent.keyDown(await screen.findByRole("button", { name: /All changes|모든 변경/ }), {
+    key: "Enter",
+  });
   const item = await screen.findByRole("menuitem", { name: /Cart totals\s*source/ });
   fireEvent.click(item);
 }
@@ -78,28 +80,40 @@ describe("Compare with a related session", () => {
   it("compares the fork with its source, read-only, and goes back to its own changes", async () => {
     const { scopes } = renderFork();
     expect((await screen.findByTestId("patch")).dataset.comments).toBe("true");
-    expect(screen.getByRole("button", { name: `Restore ${path}` })).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: new RegExp(`Restore ${path}|${path} 되돌리기`) }),
+    ).toBeTruthy();
     expect(screen.getByRole("button", { name: `Comment on lines of ${path}` })).toBeTruthy();
 
     await compareWithSource();
 
     await waitFor(() => expect(scopes.at(-1)).toEqual({ kind: "compare", sessionId: "s-source" }));
-    expect(await screen.findByRole("button", { name: /vs Cart totals/ })).toBeTruthy();
+    expect(
+      await screen.findByRole("button", { name: /vs Cart totals|Cart totals와 비교/ }),
+    ).toBeTruthy();
     const legend = await screen.findByTestId("compare-legend");
     expect(within(legend).getByRole("link", { name: "Cart totals" })).toBeTruthy();
     expect(legend.textContent).toContain("as of its last turn");
     expect(legend.textContent).toContain("this session, now");
     // No restoring another session's code, and no comments on it.
     await waitFor(() => expect(screen.getByTestId("patch").dataset.comments).toBe("false"));
-    expect(screen.queryByRole("button", { name: /Restore/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Restore|되돌리기/ })).toBeNull();
     expect(screen.queryByRole("button", { name: `Comment on lines of ${path}` })).toBeNull();
 
-    fireEvent.keyDown(screen.getByRole("button", { name: /vs Cart totals/ }), { key: "Enter" });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "All changes in this session" }));
+    fireEvent.keyDown(screen.getByRole("button", { name: /vs Cart totals|Cart totals와 비교/ }), {
+      key: "Enter",
+    });
+    fireEvent.click(
+      await screen.findByRole("menuitem", {
+        name: /^(All changes in this session|이 세션의 모든 변경)$/,
+      }),
+    );
 
     await waitFor(() => expect(screen.getByTestId("patch").dataset.comments).toBe("true"));
     expect(screen.queryByTestId("compare-legend")).toBeNull();
-    expect(screen.getByRole("button", { name: `Restore ${path}` })).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: new RegExp(`Restore ${path}|${path} 되돌리기`) }),
+    ).toBeTruthy();
     expect(screen.getByRole("button", { name: `Comment on lines of ${path}` })).toBeTruthy();
   });
 });

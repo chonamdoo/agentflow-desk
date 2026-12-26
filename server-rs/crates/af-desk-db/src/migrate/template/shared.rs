@@ -1,8 +1,8 @@
 use std::fs;
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use super::{DbError, Image, Migration, PrivateDir, build};
 
@@ -59,20 +59,11 @@ fn load(path: &Path) -> Option<Image> {
     file.read_to_end(&mut bytes).ok()?;
     let (image, copy) = bytes.split_at(bytes.len() / 2);
     (image == copy && image.starts_with(SQLITE_MAGIC)).then(|| Image {
-        len: image.len(),
-        file: Mutex::new(file),
+        bytes: image.into(),
     })
 }
 
 fn publish(folder: &Path, path: &Path, image: &Image) -> io::Result<()> {
-    let mut bytes = Vec::new();
-    let mut source = image
-        .file
-        .lock()
-        .map_err(|_| io::Error::other("poisoned migration template"))?;
-    source.rewind()?;
-    source.read_to_end(&mut bytes)?;
-    drop(source);
     let staged = folder.join(uuid::Uuid::new_v4().to_string());
     let published = fs::OpenOptions::new()
         .write(true)
@@ -80,8 +71,8 @@ fn publish(folder: &Path, path: &Path, image: &Image) -> io::Result<()> {
         .mode(0o600)
         .open(&staged)
         .and_then(|mut target| {
-            target.write_all(&bytes)?;
-            target.write_all(&bytes)
+            target.write_all(&image.bytes)?;
+            target.write_all(&image.bytes)
         })
         .and_then(|()| fs::rename(&staged, path));
     if published.is_err() {

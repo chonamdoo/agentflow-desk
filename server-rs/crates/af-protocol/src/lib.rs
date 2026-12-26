@@ -7,6 +7,7 @@ pub mod capabilities;
 pub mod delegation;
 pub mod factory;
 pub mod feature_discovery;
+pub mod file_guard;
 pub mod host_mode;
 pub mod lsp_document;
 pub mod policy;
@@ -60,8 +61,11 @@ pub use feature_discovery::{
     FEATURE_STATUS_SCHEMA, FeatureSettingReason, FeatureSettingSource, FeatureSettingStatus,
     FeatureStatusResponse, LspInstallMode, LspServerAvailability, LspUnavailableCode,
 };
+pub use file_guard::{EXECUTABLE_EXTENSIONS, is_executable_file, is_executable_name_and_mode};
 pub use host_mode::{
-    HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse, ParseHostModeError,
+    HostLocalServer, HostMode, HostModeChangedPayload, HostPressureKind,
+    HostResourcesChangedPayload, HostResourcesSnapshot, HostResumeResponse, HostServerSource,
+    HostStatusResponse, ParseHostModeError,
 };
 pub use policy::{
     AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,

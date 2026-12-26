@@ -9,8 +9,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type ReactNode, useRef } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { usageKeys } from "@/components/usage/api";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
+import { formatCompactionThresholdError } from "@/lib/compact-session";
 import { t } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
@@ -31,6 +33,10 @@ export function useFeatureStatus(opts: { enabled?: boolean } = {}) {
 }
 
 function formatSettingsSaveError(e: unknown): string {
+  const compactionError = formatCompactionThresholdError(e);
+  if (compactionError !== null) {
+    return compactionError;
+  }
   if (
     e instanceof ApiRequestError &&
     e.code === "capability_unavailable" &&
@@ -97,6 +103,7 @@ export function useSettings(): {
         queryClient.refetchQueries({ queryKey: snapshotKey }),
         queryClient.refetchQueries({ queryKey: featureStatusKey }),
         queryClient.invalidateQueries({ queryKey: ["lsp-status"] }),
+        queryClient.invalidateQueries({ queryKey: usageKeys.sessions }),
       ]);
     },
     onError: async (e) => {
@@ -155,10 +162,11 @@ export function SettingsSection({
         <p className="t-2xs ink3 mt-[var(--s1u)] max-w-[76ch] leading-relaxed">{description}</p>
       )}
       <div
+        data-part="form"
         className={
           rows
             ? "set-rows"
-            : "card ds-lift-1 ds-card-enter mt-3.5 divide-y divide-[var(--line,var(--border))] overflow-hidden"
+            : "mt-3.5 divide-y divide-[var(--line)] overflow-hidden rounded-[var(--r-lg)] bg-[var(--card)] shadow-[var(--lift-1)]"
         }
       >
         {children}
@@ -181,16 +189,18 @@ export function SettingRow({
   return (
     <div
       className={cn(
-        "set-option gap-[var(--s3u)] px-[var(--s4u)] py-[var(--s3_5u)] sm:gap-[var(--s5u)]",
+        "set-option min-h-11 gap-[var(--s3u)] px-[var(--s4u)] py-[var(--s3u)] sm:gap-[var(--s5u)]",
         stacked
           ? "space-y-[var(--s3u)]"
           : "flex flex-wrap items-center justify-between sm:flex-nowrap",
       )}
     >
       <div className="min-w-0">
-        <div className="set-label t-ui font-medium text-foreground">{label}</div>
+        <div className="set-label text-[length:var(--t-body)] font-medium text-[var(--fg)]">
+          {label}
+        </div>
         {help && (
-          <div className="set-help t-2xs ink3 mt-[var(--s1u)] max-w-[68ch] leading-relaxed">
+          <div className="set-help mt-[var(--s1u)] max-w-[68ch] text-[length:var(--t-2xs)] leading-relaxed text-[var(--fg3)]">
             {help}
           </div>
         )}
@@ -228,7 +238,7 @@ export function Segmented<T extends string>({
           disabled={o.disabled}
           title={o.title}
           onClick={() => onChange(o.value)}
-          className="ds-press hover:text-foreground disabled:cursor-not-allowed disabled:opacity-[var(--op-muted)] disabled:hover:text-muted-foreground"
+          className="nara-focus-inset ds-press hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:cursor-not-allowed disabled:opacity-[var(--op-muted)] disabled:hover:text-[var(--fg3)]"
         >
           {o.label}
         </Button>

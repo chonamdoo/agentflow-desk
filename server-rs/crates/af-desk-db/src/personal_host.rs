@@ -328,27 +328,6 @@ impl DeskDb {
         })
     }
 
-    pub fn get_personal_scheduled_read(
-        &self,
-        owner: &str,
-        job_id: &str,
-    ) -> Result<Option<PersonalScheduledReadRow>, DbError> {
-        self.with_conn(|conn| {
-            let binding = owner_binding(conn, owner)?;
-            conn.query_row(
-                "SELECT job_id, bot_id, workflow_id, connection_id, operation, interval_secs,
-                        missed_run_policy, enabled, paused_reason, last_slot_key, last_host_id,
-                        last_host_epoch, last_run_at_ms
-                 FROM personal_scheduled_reads
-                 WHERE job_id = ?1 AND owner = ?2 AND owner_binding = ?3",
-                params![job_id, owner, binding],
-                map_job,
-            )
-            .optional()
-            .map_err(DbError::from)
-        })
-    }
-
     pub fn claim_personal_host(
         &self,
         owner: &str,

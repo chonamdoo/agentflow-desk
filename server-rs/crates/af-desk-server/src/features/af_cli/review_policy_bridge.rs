@@ -13,8 +13,8 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Map, Value, json};
 
+use crate::features::af_cli::context::AfHttpContext;
 use crate::providers::SupportedProvider;
-use crate::routes_batch2::Batch2Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 use super::cli::AfInvokeResult;
@@ -266,7 +266,7 @@ fn first_non_empty_line(raw: &str) -> Option<&str> {
 pub fn map_af_write_failure(
     out: &AfInvokeResult,
     default_code: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     if out.timed_out {
         return Some(json_error_opts(
@@ -347,7 +347,7 @@ pub fn map_af_write_failure(
 
 pub fn review_policy_error_response(
     err: &ReviewPolicyError,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Response<Full<Bytes>> {
     let status = StatusCode::from_u16(err.code.http_status()).unwrap_or(StatusCode::BAD_REQUEST);
     let mut error_obj = Map::new();
