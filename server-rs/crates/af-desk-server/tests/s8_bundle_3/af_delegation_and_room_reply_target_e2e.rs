@@ -360,7 +360,8 @@ case "$cmd" in
     exit 0
     ;;
   state-root)
-    exit 1
+    printf '{{"resolved":"%s/state-root","source":"env"}}\n' "$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
+    exit 0
     ;;
   start)
     printf '%s\n' '{{"requested":"req-fake","origin":"room:r","run":"{run_id}"}}'
@@ -695,7 +696,7 @@ async fn direct_bot_and_room_delegate_af_support_callback_and_graceful_fallback(
     assert_eq!(missing_af_fb["prefill"]["defaultBranch"], "main");
 
     fixture.install_fake_af(
-        "#!/bin/sh\nset -eu\nif [ \"${1:-}\" = \"state-root\" ]; then exit 1; fi\nif [ \"${1:-}\" = \"host\" ]; then echo 0190a1b2-c3d4-7e5f-8a9b-00000000f00d; exit 0; fi\nprintf '%s\\n' '{\"refused\":\"dirty_leader\"}' >&2\nexit 2\n",
+        "#!/bin/sh\nset -eu\nif [ \"${1:-}\" = \"state-root\" ]; then printf '{\"resolved\":\"%s/state-root\",\"source\":\"env\"}\\n' \"$(CDPATH= cd -- \"$(dirname \"$0\")\" && pwd)\"; exit 0; fi\nif [ \"${1:-}\" = \"host\" ]; then echo 0190a1b2-c3d4-7e5f-8a9b-00000000f00d; exit 0; fi\nprintf '%s\\n' '{\"refused\":\"dirty_leader\"}' >&2\nexit 2\n",
     );
     let (st, declined_fb) = fixture
         .request(
@@ -970,7 +971,8 @@ case "$cmd" in
     exit 0
     ;;
   state-root)
-    exit 1
+    printf '{{"resolved":"%s/state-root","source":"env"}}\n' "$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
+    exit 0
     ;;
   start)
     sleep 0.25
@@ -1563,7 +1565,8 @@ case "$cmd" in
     exit 0
     ;;
   state-root)
-    exit 1
+    printf '{{"resolved":"%s/state-root","source":"env"}}\n' "$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
+    exit 0
     ;;
   start)
     printf '%s\n' '{{"requested":"req-unv","origin":"bot:b","run":"{run_id}"}}'
@@ -1758,7 +1761,8 @@ case "$cmd" in
     exit 0
     ;;
   state-root)
-    exit 1
+    printf '{{"resolved":"%s/state-root","source":"env"}}\n' "$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
+    exit 0
     ;;
   start)
     sleep 0.35
@@ -1971,7 +1975,8 @@ case "$cmd" in
     exit 0
     ;;
   state-root)
-    exit 1
+    printf '{{"resolved":"%s/state-root","source":"env"}}\n' "$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
+    exit 0
     ;;
   start)
     rid=""

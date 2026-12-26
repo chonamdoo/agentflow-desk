@@ -1046,7 +1046,7 @@ async fn af_cli_probe_timeout() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    let hanging = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{LOG}'\nif [ \"$1\" = \"--version\" ]; then\n  echo 'af 2.5.0'\n  exit 0\nfi\nif [ \"$1\" = \"capabilities\" ]; then\n  sleep 5\n  exit 0\nfi\nexit 0\n";
+    let hanging = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{LOG}'\nif [ \"$1\" = \"state-root\" ]; then\n  printf '{\"resolved\":\"%s/state-root\",\"source\":\"env\"}\\n' \"$(CDPATH= cd -- \"$(dirname \"$0\")\" && pwd)\"\n  exit 0\nfi\nif [ \"$1\" = \"--version\" ]; then\n  echo 'af 2.5.0'\n  exit 0\nfi\nif [ \"$1\" = \"capabilities\" ]; then\n  sleep 5\n  exit 0\nfi\nexit 0\n";
     h.replace_af(hanging);
     h.clear_log();
     let (st, resp) = http_req(

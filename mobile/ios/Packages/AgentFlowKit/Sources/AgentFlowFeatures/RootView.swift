@@ -495,6 +495,7 @@ public struct RootView: View {
                 stores.projects.send(.load)
             }
             stores.syncConnectionBoundary()
+            stores.syncPushRegistration()
             if nextProfileId != nil, previousProfileId != nextProfileId {
                 stores.orchestrator.send(.load)
                 stores.bots.send(.load)
@@ -561,7 +562,15 @@ public struct RootView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active, stores.shouldPoll { stores.refreshData() }
+            if phase == .active, stores.shouldPoll {
+                stores.refreshData()
+                stores.syncPushRegistration()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
+            if stores.shouldPoll {
+                stores.syncPushRegistration()
+            }
         }
         .onChange(of: stores.bots.state.acceptedSubmissions) { _, _ in
             stores.refreshData()
@@ -1085,6 +1094,7 @@ public struct RootView: View {
                 estopActive: stores.halt.state.estop.active,
                 onOpenQa: { router.push(.qaList) },
                 onOpenHealthStudio: { router.push(.healthStudio) },
+                onQuietHoursChanged: { stores.syncPushRegistration() },
                 onOpenUsage: { router.push(.usage) },
                 onOpenIncidents: { router.push(.incidents) },
                 onOpenCapabilities: { router.push(.capabilities) },

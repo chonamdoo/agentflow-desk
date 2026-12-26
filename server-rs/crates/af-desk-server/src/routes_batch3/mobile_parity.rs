@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
-use af_desk_db::mobile_push::MobilePushTokenRecord;
+use af_desk_db::mobile_push::{MobilePushQuietHours, MobilePushTokenRecord};
 use af_desk_db::personal_connections::actions::{
     PERSONAL_APPROVAL_ID_PREFIX, PersonalActionActor, PersonalActionActorKind, device_scope_allows,
 };
@@ -514,6 +514,57 @@ impl Default for PushDispatcher {
     fn default() -> Self {
         Self::new(Arc::new(CurlPushHttpClient))
     }
+}
+
+fn parse_strict_hhmm(raw: Option<&Value>, field: &str) -> Result<String, String> {
+    let err = || format!("quietHours.{field} must be HH:MM");
+    let s = raw.and_then(Value::as_str).ok_or_else(err)?;
+    let b = s.as_bytes();
+    if b.len() != 5 || b[2] != b':' {
+        return Err(err());
+    }
+    if !b[0].is_ascii_digit()
+        || !b[1].is_ascii_digit()
+        || !b[3].is_ascii_digit()
+        || !b[4].is_ascii_digit()
+    {
+        return Err(err());
+    }
+    let hour = (b[0] - b'0') * 10 + (b[1] - b'0');
+    let minute = (b[3] - b'0') * 10 + (b[4] - b'0');
+    if hour > 23 || minute > 59 {
+        return Err(err());
+    }
+    Ok(s.to_string())
+}
+
+fn parse_push_quiet_hours(body: &Value) -> Result<Option<MobilePushQuietHours>, String> {
+    let Some(quiet) = body.get("quietHours").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let obj = quiet
+        .as_object()
+        .ok_or_else(|| "quietHours must be an object or null".to_string())?;
+    let enabled = obj
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "quietHours.enabled must be a boolean".to_string())?;
+    let start = parse_strict_hhmm(obj.get("start"), "start")?;
+    let end = parse_strict_hhmm(obj.get("end"), "end")?;
+    crate::schedule::validate_quiet_hours_config(quiet)?;
+    let timezone = obj
+        .get("timezone")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "quietHours.timezone must be a non-empty IANA string".to_string())?
+        .to_string();
+    Ok(Some(MobilePushQuietHours {
+        enabled,
+        start,
+        end,
+        timezone,
+    }))
 }
 
 impl PushDispatcher {
@@ -1051,11 +1102,18 @@ async fn handle_mobile_push_token(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
+            let quiet_hours = match parse_push_quiet_hours(&body) {
+                Ok(q) => q,
+                Err(msg) => return ctx.err(StatusCode::BAD_REQUEST, "invalid_quiet_hours", &msg),
+            };
             let did = device_id;
             let plat = platform.to_string();
             let tok = token.to_string();
-            let res = run_db(ctx.db, move |db| {
-                db.upsert_mobile_push_token(&did, &plat, &tok)
+            let res = run_db(ctx.db, move |db| match quiet_hours {
+                Some(qh) => {
+                    db.upsert_mobile_push_token_with_quiet_hours(&did, &plat, &tok, Some(qh))
+                }
+                None => db.upsert_mobile_push_token(&did, &plat, &tok),
             })
             .await;
             match res {
@@ -1773,5 +1831,68 @@ mod tests {
         assert_eq!(remaining_keys.len(), 2, "{remaining:?}");
         assert!(remaining_keys.contains(&("device-a", "fcm", "shared-tok")));
         assert!(remaining_keys.contains(&("device-c", "apns", "shared-tok")));
+    }
+
+    #[test]
+    fn parse_push_quiet_hours_enforces_strict_hhmm_and_timezone() {
+        assert_eq!(
+            parse_push_quiet_hours(&json!({
+                "quietHours": {
+                    "enabled": true,
+                    "start": "22:00",
+                    "end": "07:00",
+                    "timezone": "Asia/Seoul",
+                }
+            }))
+            .expect("valid midnight range"),
+            Some(MobilePushQuietHours {
+                enabled: true,
+                start: "22:00".to_string(),
+                end: "07:00".to_string(),
+                timezone: "Asia/Seoul".to_string(),
+            })
+        );
+        assert!(
+            parse_push_quiet_hours(&json!({
+                "quietHours": {
+                    "enabled": true,
+                    "start": "22:00",
+                    "end": "22:00",
+                    "timezone": "Asia/Seoul",
+                }
+            }))
+            .expect("valid empty range")
+            .is_some()
+        );
+        assert!(
+            parse_push_quiet_hours(&json!({ "quietHours": null }))
+                .expect("null clears")
+                .is_none()
+        );
+        assert!(
+            parse_push_quiet_hours(&json!({}))
+                .expect("missing clears")
+                .is_none()
+        );
+        for bad in [
+            json!("night"),
+            json!({ "start": "22:00", "end": "07:00", "timezone": "Asia/Seoul" }),
+            json!({ "enabled": "yes", "start": "22:00", "end": "07:00", "timezone": "Asia/Seoul" }),
+            json!({ "enabled": true, "start": "22:00", "end": "07:00", "timezone": "No/Such_Zone" }),
+            json!({ "enabled": true, "start": "22:00", "end": "07:00", "timezone": "   " }),
+            json!({ "enabled": true, "start": "22:00", "end": "07:00" }),
+            json!({ "enabled": true, "start": "24:00", "end": "07:00", "timezone": "Asia/Seoul" }),
+            json!({ "enabled": true, "start": "7:5", "end": "07:00", "timezone": "Asia/Seoul" }),
+            json!({ "enabled": true, "start": "07 : 05", "end": "07:00", "timezone": "Asia/Seoul" }),
+            json!({ "enabled": true, "start": "007:005", "end": "07:00", "timezone": "Asia/Seoul" }),
+            json!({ "enabled": true, "start": "+09:+05", "end": "07:00", "timezone": "Asia/Seoul" }),
+            json!({ "enabled": true, "start": "22:00", "end": "07:60", "timezone": "Asia/Seoul" }),
+            json!({ "enabled": true, "start": "night", "end": "07:00", "timezone": "Asia/Seoul" }),
+        ] {
+            assert!(
+                parse_push_quiet_hours(&json!({ "quietHours": bad })).is_err(),
+                "expected reject for {bad}"
+            );
+        }
     }
 }

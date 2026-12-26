@@ -8240,8 +8240,9 @@ impl RunningDesk {
         std::fs::write(
             &af,
             format!(
-                "#!/bin/sh\n[ \"$1\" = reconcile ] || exit 1\necho \"$*\" >> '{}'\nexit 3\n",
-                home.join("reconcile-calls").display()
+                "#!/bin/sh\nif [ \"$1\" = state-root ]; then\n  printf '{{\"resolved\":\"{state_root}\",\"source\":\"env\"}}\\n'\n  exit 0\nfi\n[ \"$1\" = reconcile ] || exit 1\necho \"$*\" >> '{log}'\nexit 3\n",
+                state_root = home.join("state-root").display(),
+                log = home.join("reconcile-calls").display()
             ),
         )
         .expect("write fake af");
