@@ -3108,3 +3108,191 @@ async fn session_effective_autonomy_exposed_across_http_without_mutating_stored_
 
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn mobile_send_now_of_queued_owner_turn_reports_supervised_while_running() {
+    let fx = AutonomyPolicyFx::start().await;
+    fs::write(
+        fx.root.join("data/settings.json"),
+        serde_json::to_string(&json!({
+            "autonomy": { "ownerCap": "full" }
+        }))
+        .expect("encode settings"),
+    )
+    .expect("write settings");
+
+    let (st, proj) = fx
+        .req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "Send Now Effective Autonomy Project",
+                "path": fx.repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .or_else(|| proj["id"].as_str())
+        .expect("project id")
+        .to_string();
+
+    let mobile_token = fx.pair_mobile_standard().await;
+
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "title": "Send Now Effective Autonomy Session",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+
+    let turn1_started = fx.root.join("r3-turn1.started");
+    let turn2_started = fx.root.join("r3-turn2.started");
+    let turn2_release = fx.root.join("r3-turn2.release");
+    let cli = fx.root.join("fake-r3-send-now.sh");
+    let script = format!(
+        r#"#!/bin/sh
+trap 'exit 0' TERM INT
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
+USER_FRAME=
+case " $* " in
+  *'--input-format stream-json'*) IFS= read -r USER_FRAME ;;
+esac
+ARGS_FLAT=$(printf '%s %s' "$*" "$USER_FRAME" | tr '\n' ' ')
+printf 'ARGS=%s\n' "$ARGS_FLAT" >> '{log}'
+case "$ARGS_FLAT" in
+  *R3_TURN_ONE_HOLD*)
+    touch '{t1}'
+    while true; do sleep 0.05; done
+    ;;
+  *R3_TURN_TWO_QUEUED*)
+    touch '{t2}'
+    while [ ! -f '{rel}' ]; do sleep 0.05; done
+    ;;
+esac
+printf '{{"type":"system","subtype":"init","session_id":"claude-r3-sid"}}\n'
+printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"ok"}}]}}}}\n'
+printf '{{"type":"result","subtype":"success","session_id":"claude-r3-sid","result":"ok"}}\n'
+"#,
+        log = fx.invoke_log.display(),
+        t1 = turn1_started.display(),
+        t2 = turn2_started.display(),
+        rel = turn2_release.display(),
+    );
+    write_executable(&cli, &script);
+    fx.srv
+        .as_ref()
+        .expect("srv")
+        .set_test_provider_bin(Some(cli));
+
+    let (st, m1) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "input": { "text": "R3_TURN_ONE_HOLD" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{m1}");
+    let deadline = Instant::now() + POLL_TIMEOUT;
+    while !turn1_started.exists() {
+        assert!(Instant::now() < deadline, "turn1 did not start");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let (st, detail_t1) = fx
+        .req(Method::GET, &format!("/api/sessions/{sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detail_t1}");
+    assert_eq!(detail_t1["session"]["effectiveAutonomy"], "full");
+
+    let (st, m2) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "input": { "text": "R3_TURN_TWO_QUEUED" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{m2}");
+    let (st_q, qresp) = fx
+        .req(Method::GET, &format!("/api/sessions/{sid}/queue"), None)
+        .await;
+    assert_eq!(st_q, StatusCode::OK, "{qresp}");
+    let queued_mid = qresp["messages"][0]["id"]
+        .as_str()
+        .expect("queued message id")
+        .to_string();
+
+    let (st, send_now) = fx
+        .req_with_token(
+            Method::POST,
+            &format!("/api/sessions/{sid}/queue/{queued_mid}/send-now"),
+            Some(json!({})),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{send_now}");
+
+    let deadline = Instant::now() + POLL_TIMEOUT;
+    while !turn2_started.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "turn2 did not start after send-now"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let (st, detail_t2) = fx
+        .req(Method::GET, &format!("/api/sessions/{sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detail_t2}");
+    assert_eq!(detail_t2["session"]["autonomy"], "full", "{detail_t2}");
+    assert_eq!(
+        detail_t2["session"]["effectiveAutonomy"], "supervised",
+        "queued owner turn started by mobile send-now must report supervised while running: {detail_t2}"
+    );
+
+    let (st, list_t2) = fx
+        .req(
+            Method::GET,
+            &format!("/api/sessions?projectId={project_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{list_t2}");
+    let listed = list_t2
+        .as_array()
+        .expect("sessions array")
+        .iter()
+        .find(|s| s["id"] == sid)
+        .expect("session in list");
+    assert_eq!(
+        listed["effectiveAutonomy"], "supervised",
+        "batch session list must also report supervised while send-now turn runs: {listed}"
+    );
+
+    let t2_line = fx
+        .invocation_lines()
+        .into_iter()
+        .find(|l| l.contains("R3_TURN_TWO_QUEUED"))
+        .expect("turn2 invocation line");
+    assert!(
+        !t2_line.contains("--dangerously-skip-permissions"),
+        "mobile send-now must not run turn2 with bypass permissions: {t2_line}"
+    );
+
+    fs::write(&turn2_release, "release").expect("release turn2");
+    fx.shutdown().await;
+}

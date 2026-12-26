@@ -235,6 +235,7 @@ pub(super) async fn send_now(
         let queued = db.list_queued_messages(&sid_db)?;
         let (thread_id, turn_id, prompt, files) =
             db.put_queued_owner_turn_first(&sid_db, &tid_db)?;
+        crate::policy_shadow::record_last_turn_provenance_db(db, &sid_db, provenance)?;
         let attachments = rehydrate_saved_attachments(&files, &data_dir, Some(db));
         let (sent, waiting): (Vec<_>, Vec<_>) =
             queued.into_iter().partition(|message| message.id == mid_db);

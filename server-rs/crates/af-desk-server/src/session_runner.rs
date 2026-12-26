@@ -8986,7 +8986,14 @@ pub fn spawn_session_turn_with_provenance(
                     } else {
                         d.start_queued_session_turn(&sid, &tid, &trid)?
                     };
-                    crate::policy_shadow::take_queued_turn_provenance_db(d, &sid, &trid);
+                    let taken =
+                        crate::policy_shadow::take_queued_turn_provenance_db(d, &sid, &trid);
+                    if started {
+                        let effective = taken.map_or(provenance, |stored| {
+                            crate::policy_shadow::narrow_turn_provenance(stored, provenance)
+                        });
+                        crate::policy_shadow::record_last_turn_provenance_db(d, &sid, effective)?;
+                    }
                     Ok(started)
                 })
                 .await;

@@ -3960,6 +3960,7 @@ pub async fn handle(
                             stored_queued,
                             rec_provenance,
                         );
+                        crate::policy_shadow::record_last_turn_provenance_db(db, &sid_c, eff_prov)?;
                         let session = db.get_session(&sid_c)?;
                         let attachments = rehydrate_saved_attachments(
                             &raw_attachments,
