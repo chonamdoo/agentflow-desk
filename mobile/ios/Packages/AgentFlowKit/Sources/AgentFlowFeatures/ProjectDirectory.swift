@@ -269,38 +269,40 @@ struct NaraConversationFilterCapsules: View {
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: scheme)
-        AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
-            ForEach(ProjectConversationFilter.allCases) { filter in
-                let isSelected = selected == filter
-                let count = counts.count(for: filter)
-                Button {
-                    selected = filter
-                } label: {
-                    HStack(spacing: AgentFlowSpace.u1) {
-                        Text(filter.label)
-                            .font(AgentFlowFont.xxs.weight(isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? palette.fg : palette.fg2)
-                            .lineLimit(1)
-                        Text("\(count)")
-                            .font(AgentFlowFont.xxxs)
-                            .foregroundStyle(isSelected ? palette.fg2 : palette.fg3)
-                            .lineLimit(1)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: AgentFlowSpace.u1_5) {
+                ForEach(ProjectConversationFilter.allCases) { filter in
+                    let isSelected = selected == filter
+                    let count = counts.count(for: filter)
+                    Button {
+                        selected = filter
+                    } label: {
+                        HStack(spacing: AgentFlowSpace.u1) {
+                            Text(filter.label)
+                                .font(AgentFlowFont.xxs.weight(isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? palette.fg : palette.fg2)
+                                .lineLimit(1)
+                            Text("\(count)")
+                                .font(AgentFlowFont.xxxs)
+                                .foregroundStyle(isSelected ? palette.fg2 : palette.fg3)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, AgentFlowSpace.u2_5)
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(isSelected ? palette.sel : palette.s1)
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(palette.line, lineWidth: isSelected ? 0 : AgentFlowBorder.hairline)
+                        )
+                        .contentShape(Capsule(style: .continuous))
                     }
-                    .padding(.horizontal, AgentFlowSpace.u3)
-                    .frame(minHeight: AgentFlowComponentSize.controlMd)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(isSelected ? palette.sel : palette.s1)
-                    )
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(palette.line, lineWidth: isSelected ? 0 : AgentFlowBorder.hairline)
-                    )
-                    .contentShape(Capsule(style: .continuous))
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    .accessibilityIdentifier("project-filter-\(filter.rawValue)")
                 }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(isSelected ? .isSelected : [])
-                .accessibilityIdentifier("project-filter-\(filter.rawValue)")
             }
         }
         .accessibilityElement(children: .contain)

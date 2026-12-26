@@ -151,25 +151,30 @@ struct WorkspaceDrawer: ViewModifier {
                         }
                     ) {
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                            let hasActiveFilter = recentFilter != .all || !recentQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             NaraConversationFilterCapsules(
                                 selected: $recentFilter,
                                 counts: projection.counts
                             )
                             WorkspaceSearchField(text: $recentQuery, prompt: "대화 또는 승인 제목 검색") {}
-                            NaraPrioritySessionGroupsView(
-                                projection: projection,
-                                needsYouExpanded: $recentNeedsExpanded,
-                                runningExpanded: $recentRunningExpanded,
-                                onOpen: { session, project in
-                                    sheetCoordinator?.dismissSheet(id: "drawer-recent")
-                                    showingRecent = false
-                                    onOpenProjectSession(project.id, project.name, session.id)
-                                },
-                                onResetFilter: {
-                                    recentFilter = .all
-                                    recentQuery = ""
-                                }
-                            )
+                            if projection.items.isEmpty && !hasActiveFilter {
+                                NaraNote(message: "최근 대화가 없어요.", tone: .neutral)
+                            } else {
+                                NaraPrioritySessionGroupsView(
+                                    projection: projection,
+                                    needsYouExpanded: $recentNeedsExpanded,
+                                    runningExpanded: $recentRunningExpanded,
+                                    onOpen: { session, project in
+                                        sheetCoordinator?.dismissSheet(id: "drawer-recent")
+                                        showingRecent = false
+                                        onOpenProjectSession(project.id, project.name, session.id)
+                                    },
+                                    onResetFilter: hasActiveFilter ? {
+                                        recentFilter = .all
+                                        recentQuery = ""
+                                    } : nil
+                                )
+                            }
                             let regularItems = projection.items.filter { !$0.needsYou && !$0.isRunning }
                             if !regularItems.isEmpty {
                                 ForEach(regularItems) { entry in

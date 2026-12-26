@@ -231,31 +231,6 @@ public struct ThreadsView: View {
             if onBack != nil, let onOpenHealthStudio {
                 list.append(NaraHeadAction(id: "bots-health-studio-head", systemImage: "slider.horizontal.3", label: "봇·스킬 운영 점검", action: onOpenHealthStudio))
             }
-            if canCreateRoom || estopActive {
-                list.append(
-                    NaraHeadAction(
-                        id: "bots-create-room-head",
-                        systemImage: "plus",
-                        label: UserFacingCopy.createRoomTitle,
-                        action: {
-                            if estopActive {
-                                let alert = NaraAlertModel(
-                                    id: "threads-estop-blocked",
-                                    title: "\(UserFacingCopy.globalHaltLabel) 적용 중",
-                                    message: "전체 정지가 해제될 때까지 새 그룹 대화나 봇 실행을 시작할 수 없어요.",
-                                    primaryLabel: NaraCopy.confirmFallback
-                                )
-                                guard sheetCoordinator?.presentAlert(alert) ?? true else { return }
-                                estopAlertPresented = true
-                            } else if canCreateRoom {
-                                guard sheetCoordinator?.presentSheet(id: "threads-create-room") ?? true else { return }
-                                bots.send(.clearRoomCreationNotice)
-                                createRoomPresented = true
-                            }
-                        }
-                    )
-                )
-            }
             return list
         }()
 
@@ -281,8 +256,21 @@ public struct ThreadsView: View {
                                 NaraNote(
                                     message: "\(UserFacingCopy.globalHaltLabel) 적용 중",
                                     reason: "전체 정지 중에는 새 그룹 대화와 봇 실행·삭제가 비활성화돼요.",
-                                    tone: .failed
+                                    tone: .failed,
+                                    actionTitle: "자세히",
+                                    actionIdentifier: "threads-estop-detail-button",
+                                    onAction: {
+                                        let alert = NaraAlertModel(
+                                            id: "threads-estop-blocked",
+                                            title: "\(UserFacingCopy.globalHaltLabel) 적용 중",
+                                            message: "전체 정지가 해제될 때까지 새 그룹 대화나 봇 실행을 시작할 수 없어요.",
+                                            primaryLabel: NaraCopy.confirmFallback
+                                        )
+                                        guard sheetCoordinator?.presentAlert(alert) ?? true else { return }
+                                        estopAlertPresented = true
+                                    }
                                 )
+                                .accessibilityElement(children: .contain)
                                 .accessibilityIdentifier("threads-estop-note")
                             }
 
@@ -604,6 +592,13 @@ public struct ThreadsView: View {
         .onAppear {
             if connection.state.activeProfile != nil {
                 bots.send(.loadResumableSessions)
+            }
+        }
+        .onDisappear {
+            if estopAlertPresented || pendingDeleteBot != nil {
+                sheetCoordinator?.dismissAlert()
+                estopAlertPresented = false
+                pendingDeleteBot = nil
             }
         }
     }
@@ -2592,7 +2587,7 @@ public enum WorkingCardMapper {
             id: sessionState.activeRunId ?? botId,
             isPlain: isPlain,
             botName: isPlain ? nil : botName,
-            botIdentity: isPlain ? nil : NaraBotFaceMapper.identity(for: botId),
+            botIdentity: isPlain ? nil : (botIdentity ?? NaraBotFaceMapper.identity(for: botId)),
             stage: stage,
             state: cardState,
             elapsedSeconds: elapsedSeconds,

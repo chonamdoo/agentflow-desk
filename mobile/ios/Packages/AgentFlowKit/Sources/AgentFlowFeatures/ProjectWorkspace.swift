@@ -170,9 +170,10 @@ struct ProjectWorkspace: View {
                     } : nil
                 )
                 let hasActiveSessionFilter = conversationFilter != .all || !sessionQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                let regularItems = hasActiveSessionFilter
-                    ? projection.items.filter { !$0.needsYou && !$0.isRunning }
-                    : []
+                let regularItems = projection.items.filter { !$0.needsYou && !$0.isRunning }
+                if project.sessions.isEmpty && !hasActiveSessionFilter {
+                    NaraNote(message: "아직 시작된 대화나 작업이 없어요.", tone: .neutral)
+                }
                 if !regularItems.isEmpty {
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                         Text("일반 대화")
@@ -191,6 +192,9 @@ struct ProjectWorkspace: View {
                                     .foregroundStyle(palette.fg3)
                             }
                             .accessibilityIdentifier("project-regular-session-\(entry.session.id)")
+                            SessionActions(session: entry.session, connection: connection) {
+                                store.send(.load)
+                            }
                         }
                     }
                 }

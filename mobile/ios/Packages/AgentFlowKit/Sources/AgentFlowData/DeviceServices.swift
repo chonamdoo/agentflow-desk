@@ -373,30 +373,45 @@ public final class ForegroundAlertDelegate: NSObject, UNUserNotificationCenterDe
 public struct ReadNotificationStore: Sendable {
     private let key = "agentflow.notifications.readIds.v1"
     private let lastReadKey = "agentflow.notifications.lastReadEpochMs.v1"
+    private let suiteName: String?
 
-    public init() {}
+    public init(suiteName: String? = nil) {
+        self.suiteName = suiteName
+    }
+
+    private var defaults: UserDefaults {
+        suiteName.flatMap(UserDefaults.init(suiteName:)) ?? .standard
+    }
 
     public func load() -> Set<String> {
-        Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+        Set(defaults.stringArray(forKey: key) ?? [])
     }
 
     public func save(_ ids: Set<String>) {
-        UserDefaults.standard.set(Array(ids).sorted(), forKey: key)
+        defaults.set(Array(ids).sorted(), forKey: key)
     }
 
-    public func loadLastRead() -> Date? {
-        guard UserDefaults.standard.object(forKey: lastReadKey) != nil else { return nil }
-        let millis = UserDefaults.standard.double(forKey: lastReadKey)
+    private func lastReadStorageKey(for hostId: String?) -> String {
+        let normalized = hostId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !normalized.isEmpty else { return lastReadKey }
+        return "\(lastReadKey).\(normalized)"
+    }
+
+    public func loadLastRead(hostId: String? = nil) -> Date? {
+        let storageKey = lastReadStorageKey(for: hostId)
+        guard defaults.object(forKey: storageKey) != nil else { return nil }
+        let millis = defaults.double(forKey: storageKey)
         guard millis > 0 else { return nil }
         return Date(timeIntervalSince1970: millis / 1000.0)
     }
 
-    public func saveLastRead(_ date: Date?) {
+    public func saveLastRead(_ date: Date?, hostId: String? = nil) {
+        let storageKey = lastReadStorageKey(for: hostId)
         guard let date else {
-            UserDefaults.standard.removeObject(forKey: lastReadKey)
+            defaults.removeObject(forKey: storageKey)
             return
         }
-        UserDefaults.standard.set(date.timeIntervalSince1970 * 1000.0, forKey: lastReadKey)
+        defaults.set(date.timeIntervalSince1970 * 1000.0, forKey: storageKey)
     }
 }
 

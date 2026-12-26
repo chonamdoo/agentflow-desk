@@ -235,6 +235,16 @@ public struct BotCatalogView: View {
                 bots.send(.loadTemplates(botId: nil))
             }
         }
+        .onDisappear {
+            if pendingDeleteBot != nil {
+                sheetCoordinator?.dismissAlert()
+                pendingDeleteBot = nil
+            }
+            if let id = activeTemplateSheetId {
+                sheetCoordinator?.dismissSheet(id: id)
+                activeTemplateSheetId = nil
+            }
+        }
         .sheet(
             item: $selectedTemplate,
             onDismiss: {

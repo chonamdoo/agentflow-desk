@@ -1301,11 +1301,13 @@ public final class AppStores {
 
         self.notifications = NotificationsStore(initialState: NotificationsState(), reducer: NotificationsReducer()) { effect, dispatch in
             let token = access.begin()
+            let hostId = currentHost()
             Task {
                 switch effect {
                 case .restoreReadIds:
+                    guard access.isCurrent(token) else { return }
                     dispatch(.readIdsRestored(readStore.load()))
-                    dispatch(.lastReadRestored(readStore.loadLastRead()))
+                    dispatch(.lastReadRestored(readStore.loadLastRead(hostId: hostId)))
                 case .fetchNotifications(let generation):
                     guard access.isCurrent(token) else { return dispatch(.loadDiscarded(generation: generation)) }
                     do {
@@ -1324,7 +1326,7 @@ public final class AppStores {
                 case .persistReadIds(let ids):
                     readStore.save(ids)
                 case .persistLastRead(let date):
-                    readStore.saveLastRead(date)
+                    readStore.saveLastRead(date, hostId: hostId)
                 }
             }
         }

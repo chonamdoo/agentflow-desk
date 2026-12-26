@@ -1,3 +1,4 @@
+import AgentFlowAGUI
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import Foundation
@@ -748,5 +749,146 @@ final class WorkspaceNavigationTests: XCTestCase {
         defer { readonlyThreads.close() }
         XCTAssertNil(readonlyThreads.element("bots-create-room-head"))
         #endif
+    }
+
+    @MainActor
+    func testEvidenceProjectsRootShowsPriorityGroupsAndFiltersWithoutDuplicates() {
+        #if os(macOS)
+        let now = Date(timeIntervalSince1970: 8_000)
+        let sNeed = ProjectSessionSummary(id: "need-1", projectId: "p1", title: "승인 대기 대화", status: "idle", updatedAt: now)
+        let sRun = ProjectSessionSummary(id: "run-1", projectId: "p1", title: "실행 중 대화", status: "running", updatedAt: now.addingTimeInterval(-10))
+        let sIdle = ProjectSessionSummary(id: "idle-1", projectId: "p1", title: "쉬는 일반 대화", status: "idle", updatedAt: now.addingTimeInterval(-20))
+        let project = ProjectSummary(id: "p1", name: "Nara", path: "/p1", activeSessions: 1, needsYouCount: 1, cardState: .needsYou, sessions: [sNeed, sRun, sIdle])
+        let needNote = NotificationItem(id: "n-1", title: "배포 승인", kind: .needsYou, isError: false, createdAt: now, sessionId: "need-1", projectId: "p1", isOpen: true)
+        let projects = ProjectsStore(initialState: ProjectsState(projects: [project]), reducer: ProjectsReducer()) { _, _ in }
+        let board = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { _, _ in }
+        let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
+        let profile = RemoteHostProfile(id: "h1", label: "Desk", baseURL: URL(string: "http://127.0.0.1:4317")!)
+        connection.send(.pairingSucceeded(profile, attemptId: 0))
+
+        let rootScreen = HostedScreen(
+            EvidenceListView(
+                board: board,
+                selectedProjectId: .constant(nil),
+                projects: projects,
+                connection: connection,
+                workspaceContextOverride: ProjectWorkspaceContext(notifications: [needNote]),
+                onOpen: { _ in },
+                onOpenSession: { _, _ in },
+                onPair: {}
+            ),
+            width: 390,
+            height: 900
+        )
+        defer { rootScreen.close() }
+        XCTAssertNotNil(rootScreen.element("project-priority-session-need-1"))
+        XCTAssertNotNil(rootScreen.element("project-priority-session-run-1"))
+        XCTAssertTrue(rootScreen.press("project-filter-running"))
+        XCTAssertNotNil(rootScreen.element("project-priority-session-run-1"))
+        XCTAssertNil(rootScreen.element("project-priority-session-need-1"))
+        XCTAssertNil(rootScreen.element("project-root-regular-session-idle-1"))
+
+        let detailScreen = HostedScreen(
+            EvidenceListView(
+                board: board,
+                selectedProjectId: .constant("p1"),
+                projects: projects,
+                connection: connection,
+                workspaceContextOverride: ProjectWorkspaceContext(notifications: [needNote]),
+                onOpen: { _ in },
+                onOpenSession: { _, _ in },
+                onPair: {}
+            ),
+            width: 390,
+            height: 1200
+        )
+        defer { detailScreen.close() }
+        let ids = detailScreen.identifiers()
+        XCTAssertEqual(ids.filter { $0 == "project-priority-session-need-1" }.count, 1)
+        XCTAssertEqual(ids.filter { $0 == "project-priority-session-run-1" }.count, 1)
+        XCTAssertEqual(ids.filter { $0 == "project-regular-session-idle-1" }.count, 1)
+        #endif
+    }
+
+    func testLastReadAtIsIsolatedPerHost() throws {
+        let suite = "nara.test.lastRead.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ReadNotificationStore(suiteName: suite)
+        let hostATime = Date(timeIntervalSince1970: 10_000)
+        store.saveLastRead(hostATime, hostId: "host-a")
+        XCTAssertEqual(store.loadLastRead(hostId: "host-a")?.timeIntervalSince1970 ?? 0, 10_000, accuracy: 0.001)
+        XCTAssertNil(store.loadLastRead(hostId: "host-b"))
+
+        let sessionB = ProjectSessionSummary(id: "sb-1", projectId: "pb", title: "B 대화", status: "idle")
+        let projectB = ProjectSummary(id: "pb", name: "B", path: "/pb", activeSessions: 0, needsYouCount: 1, cardState: .needsYou, sessions: [sessionB])
+        let noteB = NotificationItem(id: "nb-1", title: "B 알림", kind: .needsYou, isError: false, createdAt: Date(timeIntervalSince1970: 9_000), sessionId: "sb-1", projectId: "pb", isOpen: true)
+        let projectionB = ProjectSessionProjection.build(
+            projects: [projectB],
+            notifications: [noteB],
+            filter: .unread,
+            readNotificationIds: [],
+            lastReadAt: store.loadLastRead(hostId: "host-b")
+        )
+        XCTAssertEqual(projectionB.counts.unread, 1)
+    }
+
+    @MainActor
+    func testThreadsEstopAlertReleasesCoordinatorSlotOnDisappear() {
+        #if os(macOS)
+        final class VisibilityModel: ObservableObject {
+            @Published var visible = true
+        }
+        struct HostWrapper: View {
+            @ObservedObject var visibility: VisibilityModel
+            let coordinator: NaraSheetCoordinator
+            let bots: BotsStore
+            let connection: ConnectionStore
+            var body: some View {
+                VStack {
+                    if visibility.visible {
+                        ThreadsView(bots: bots, connection: connection, estopActive: true, onOpenBot: { _ in }, onPair: {})
+                    } else {
+                        Text("숨김")
+                    }
+                    Button("숨기기") { visibility.visible = false }
+                        .accessibilityIdentifier("test-hide-threads")
+                }
+                .environment(\.naraSheetCoordinator, coordinator)
+            }
+        }
+        let coordinator = NaraSheetCoordinator()
+        let visibility = VisibilityModel()
+        let bots = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { _, _ in }
+        let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
+        let profile = RemoteHostProfile(id: "h1", label: "Desk", baseURL: URL(string: "http://127.0.0.1:4317")!)
+        connection.send(.pairingSucceeded(profile, attemptId: 0))
+        let screen = HostedScreen(
+            HostWrapper(visibility: visibility, coordinator: coordinator, bots: bots, connection: connection),
+            width: 390,
+            height: 760
+        )
+        defer { screen.close() }
+        XCTAssertTrue(screen.press("threads-estop-detail-button"))
+        XCTAssertEqual(coordinator.activeAlert?.id, "threads-estop-blocked")
+        XCTAssertTrue(screen.press("test-hide-threads"))
+        screen.settle()
+        XCTAssertNil(coordinator.activeAlert)
+        XCTAssertTrue(coordinator.presentAlert(NaraAlertModel(id: "next", title: "T", message: "M", primaryLabel: "OK")))
+        #endif
+    }
+
+    func testWorkingCardMapperPreservesExplicitBotIdentity() {
+        var session = AgUiSessionState()
+        session.isRunning = true
+        let custom = BotVisualIdentity(silhouette: .cloud, hueIndex: 4)
+        let model = WorkingCardMapper.from(
+            sessionState: session,
+            botId: "some-bot-id",
+            botName: "도우미",
+            botIdentity: custom,
+            elapsedSeconds: 3
+        )
+        XCTAssertEqual(model?.botIdentity, custom)
     }
 }
