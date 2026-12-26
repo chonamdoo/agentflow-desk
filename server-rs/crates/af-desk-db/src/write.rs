@@ -78,7 +78,7 @@ pub enum CreateQaRequestOutcome {
 
 pub(crate) use af_desk_db_core::{
     QA_ATTEMPT_COLS, get_qa_attempt_on_conn, is_valid_sha256_hex, load_qa_artifacts_grouped,
-    normalize_qa_verdict, row_to_qa_attempt_json, validate_qa_attempt_number, validate_qa_platform,
+    row_to_qa_attempt_json, validate_qa_attempt_number, validate_qa_platform,
 };
 pub use af_desk_db_core::{
     QaArtifactInput, append_event_on_conn, append_serialized_event_on_conn, is_valid_qa_commit_sha,

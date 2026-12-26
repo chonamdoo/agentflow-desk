@@ -539,8 +539,7 @@ impl crate::AccessDb<'_> {
         })
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn verify_channel_pairing_token_hash(
+    pub fn paired_channel_by_token_hash(
         &self,
         token_hash: &str,
     ) -> Result<Option<PairedChannelRecord>, DbError> {

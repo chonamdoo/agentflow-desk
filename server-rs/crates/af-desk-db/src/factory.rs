@@ -192,13 +192,12 @@ impl DeskDb {
         DeliveryDb(&self.handle).upsert_factory_review_gate_report(input)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn list_factory_review_gate_reports(
         &self,
         project_id: &str,
         item_id: &str,
     ) -> Result<Vec<Value>, crate::DbError> {
-        DeliveryDb(&self.handle).list_factory_review_gate_reports(project_id, item_id)
+        DeliveryDb(&self.handle).factory_review_gate_reports_for_item(project_id, item_id)
     }
 
     pub fn raise_factory_inbox_notice(

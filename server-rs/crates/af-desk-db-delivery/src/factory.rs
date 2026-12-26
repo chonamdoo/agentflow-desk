@@ -1762,8 +1762,7 @@ impl crate::DeliveryDb<'_> {
         })
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn list_factory_review_gate_reports(
+    pub fn factory_review_gate_reports_for_item(
         &self,
         project_id: &str,
         item_id: &str,

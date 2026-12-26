@@ -30,11 +30,10 @@ impl DeskDb {
         AccessDb(&self.handle).revoke_channel_pairing(id)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn verify_channel_pairing_token_hash(
         &self,
         token_hash: &str,
     ) -> Result<Option<PairedChannelRecord>, crate::DbError> {
-        AccessDb(&self.handle).verify_channel_pairing_token_hash(token_hash)
+        AccessDb(&self.handle).paired_channel_by_token_hash(token_hash)
     }
 }
