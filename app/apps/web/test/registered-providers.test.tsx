@@ -365,13 +365,55 @@ describe("screens follow the server's provider list", () => {
       auroraClient,
     );
     expect(await screen.findByRole("button", { name: "SSE" })).toBeTruthy();
-    const auroraRow = await screen.findByTestId("setup-checklist");
-    expect(auroraRow.querySelector('[data-check="aurora"]')).not.toBeNull();
+    const checklist = await screen.findByTestId("setup-checklist");
+    const auroraRow = checklist.querySelector('[data-check="aurora"]');
+    const claudeRow = checklist.querySelector('[data-check="claude"]');
+    expect(auroraRow).not.toBeNull();
+    expect(claudeRow).not.toBeNull();
+    await waitFor(() => {
+      expect(checklist.querySelectorAll('[data-check="claude-sdk"]')).toHaveLength(1);
+    });
+    expect(auroraRow?.nextElementSibling?.getAttribute("data-check")).toBe("claude-sdk");
+    expect(claudeRow?.nextElementSibling?.getAttribute("data-check")).not.toBe("claude-sdk");
     fireEvent.click(await screen.findByTestId("catalog-mcp-preset-btn-remote-sse"));
     const sseSelect = (await screen.findByTestId(
       "catalog-mcp-provider-select",
     )) as HTMLSelectElement;
     expect(Array.from(sseSelect.options).map((opt) => opt.value)).toEqual(["aurora"]);
+  });
+
+  it("disables SSE save and explains why when no provider supports mcpSse", async () => {
+    const base = await registryClient();
+    const snapshot = await base.getSnapshot();
+    const upsertMcp = vi.spyOn(base.agentConfig, "upsertMcp");
+    const client = {
+      ...base,
+      getSnapshot: async () => ({
+        ...snapshot,
+        providers: [
+          {
+            id: "aurora",
+            displayName: "Aurora",
+            loginCommand: "aurora login",
+            capabilities: { readOnly: true, mcpSse: false },
+          },
+        ],
+      }),
+    };
+
+    renderWithClient(<ConnectorCatalog />, client);
+    fireEvent.click(await screen.findByTestId("catalog-mcp-preset-btn-remote-sse"));
+    const notice = await screen.findByTestId("catalog-mcp-sse-unsupported");
+    expect(notice.textContent).toMatch(/SSE/);
+    const sseSelect = (await screen.findByTestId(
+      "catalog-mcp-provider-select",
+    )) as HTMLSelectElement;
+    expect(sseSelect.disabled).toBe(true);
+    expect(Array.from(sseSelect.options)).toHaveLength(0);
+    const saveBtn = (await screen.findByTestId("catalog-mcp-save-btn")) as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(true);
+    fireEvent.click(saveBtn);
+    expect(upsertMcp).not.toHaveBeenCalled();
   });
 
   it("renders server provider display names dynamically in McpInstallDrawer", async () => {
