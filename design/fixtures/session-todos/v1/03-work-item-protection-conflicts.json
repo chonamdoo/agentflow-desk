@@ -1,0 +1,223 @@
+{
+  "schema": 1,
+  "maxRows": 200,
+  "autoCopyAiPlanToWorkItems": false,
+  "conflictCodes": [
+    "work_item_revision_conflict",
+    "work_item_human_protected",
+    "work_item_terminal_locked",
+    "work_item_idempotency_mismatch",
+    "work_item_dependency_incomplete",
+    "work_item_limit_exceeded"
+  ],
+  "mutationCases": [
+    {
+      "name": "caller_chosen_create_expected_revision_zero",
+      "policy": {
+        "pinned": false,
+        "humanProtected": false,
+        "lastEditor": "agent",
+        "revision": 0,
+        "terminalLocked": false
+      },
+      "actor": "agent",
+      "expectedRevision": 0,
+      "isCallerChosenCreate": true,
+      "targetStatus": "open",
+      "forgeUserConfirmed": false,
+      "expectedError": null
+    },
+    {
+      "name": "caller_chosen_create_nonzero_revision_rejected",
+      "policy": {
+        "pinned": false,
+        "humanProtected": false,
+        "lastEditor": "agent",
+        "revision": 0,
+        "terminalLocked": false
+      },
+      "actor": "agent",
+      "expectedRevision": 1,
+      "isCallerChosenCreate": true,
+      "targetStatus": "open",
+      "forgeUserConfirmed": false,
+      "expectedError": "work_item_revision_conflict"
+    },
+    {
+      "name": "caller_chosen_create_existing_row_rejected",
+      "policy": {
+        "pinned": false,
+        "humanProtected": false,
+        "lastEditor": "agent",
+        "revision": 3,
+        "terminalLocked": false
+      },
+      "actor": "agent",
+      "expectedRevision": 0,
+      "isCallerChosenCreate": true,
+      "targetStatus": "open",
+      "forgeUserConfirmed": false,
+      "expectedError": "work_item_revision_conflict"
+    },
+    {
+      "name": "stale_revision_rejected",
+      "policy": {
+        "pinned": false,
+        "humanProtected": false,
+        "lastEditor": "human",
+        "revision": 5,
+        "terminalLocked": false
+      },
+      "actor": "human",
+      "expectedRevision": 4,
+      "isCallerChosenCreate": false,
+      "targetStatus": "open",
+      "forgeUserConfirmed": false,
+      "expectedError": "work_item_revision_conflict"
+    },
+    {
+      "name": "missing_revision_rejected",
+      "policy": {
+        "pinned": false,
+        "humanProtected": false,
+        "lastEditor": "agent",
+        "revision": 2,
+        "terminalLocked": false
+      },
+      "actor": "agent",
+      "expectedRevision": null,
+      "isCallerChosenCreate": false,
+      "targetStatus": "in_progress",
+      "forgeUserConfirmed": false,
+      "expectedError": "work_item_revision_conflict"
+    },
+    {
+      "name": "agent_blocked_on_pinned_item",
+      "policy": {
+        "pinned": true,
+        "humanProtected": false,
+        "lastEditor": "agent",
+        "revision": 3,
+        "terminalLocked": false
+      },
+      "actor": "agent",
+      "expectedRevision": 3,
+      "isCallerChosenCreate": false,
+      "targetStatus": "in_progress",
+      "forgeUserConfirmed": false,
+      "expectedError": "work_item_human_protected"
+    },
+    {
+      "name": "agent_blocked_on_human_protected_item",
+      "policy": {
+        "pinned": false,
+        "humanProtected": true,
+        "lastEditor": "system",
+        "revision": 2,
+        "terminalLocked": false
+      },
+      "actor": "agent",
+      "expectedRevision": 2,
+      "isCallerChosenCreate": false,
+      "targetStatus": "in_progress",
+      "forgeUserConfirmed": false,
+      "expectedError": "work_item_human_protected"
+    },
+    {
+      "name": "agent_blocked_on_human_last_editor",
+      "policy": {
+        "pinned": false,
+        "humanProtected": false,
+        "lastEditor": "human",
+        "revision": 4,
+        "terminalLocked": false
+      },
+      "actor": "agent",
+      "expectedRevision": 4,
+      "isCallerChosenCreate": false,
+      "targetStatus": "in_progress",
+      "forgeUserConfirmed": false,
+      "expectedError": "work_item_human_protected"
+    },
+    {
+      "name": "agent_cannot_forge_user_confirmed",
+      "policy": {
+        "pinned": false,
+        "humanProtected": false,
+        "lastEditor": "agent",
+        "revision": 1,
+        "terminalLocked": false
+      },
+      "actor": "agent",
+      "expectedRevision": 1,
+      "isCallerChosenCreate": false,
+      "targetStatus": "open",
+      "forgeUserConfirmed": true,
+      "expectedError": "work_item_human_protected"
+    },
+    {
+      "name": "agent_cannot_self_transition_verified_done",
+      "policy": {
+        "pinned": false,
+        "humanProtected": false,
+        "lastEditor": "agent",
+        "revision": 1,
+        "terminalLocked": false
+      },
+      "actor": "agent",
+      "expectedRevision": 1,
+      "isCallerChosenCreate": false,
+      "targetStatus": "verified_done",
+      "forgeUserConfirmed": false,
+      "expectedError": "work_item_terminal_locked"
+    },
+    {
+      "name": "agent_cannot_self_transition_dropped_by_user",
+      "policy": {
+        "pinned": false,
+        "humanProtected": false,
+        "lastEditor": "agent",
+        "revision": 1,
+        "terminalLocked": false
+      },
+      "actor": "agent",
+      "expectedRevision": 1,
+      "isCallerChosenCreate": false,
+      "targetStatus": "dropped_by_user",
+      "forgeUserConfirmed": false,
+      "expectedError": "work_item_terminal_locked"
+    },
+    {
+      "name": "agent_blocked_on_terminal_locked",
+      "policy": {
+        "pinned": false,
+        "humanProtected": false,
+        "lastEditor": "agent",
+        "revision": 6,
+        "terminalLocked": true
+      },
+      "actor": "agent",
+      "expectedRevision": 6,
+      "isCallerChosenCreate": false,
+      "targetStatus": "open",
+      "forgeUserConfirmed": false,
+      "expectedError": "work_item_terminal_locked"
+    },
+    {
+      "name": "human_allowed_with_matching_revision",
+      "policy": {
+        "pinned": true,
+        "humanProtected": true,
+        "lastEditor": "human",
+        "revision": 7,
+        "terminalLocked": false
+      },
+      "actor": "human",
+      "expectedRevision": 7,
+      "isCallerChosenCreate": false,
+      "targetStatus": "verified_done",
+      "forgeUserConfirmed": false,
+      "expectedError": null
+    }
+  ]
+}

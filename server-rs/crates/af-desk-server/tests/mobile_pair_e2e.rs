@@ -2112,7 +2112,20 @@ async fn c35_mobile_ws_pty_runner_mcp_and_ticket_scope_boundaries_enforce_403_wi
     )
     .await
     .expect("owner terminal");
-    assert_eq!(read_frame(&mut owner_shell).await["type"], "pty.ready");
+    let ready = tokio::time::timeout(Duration::from_secs(5), owner_shell.next())
+        .await
+        .expect("ready timeout")
+        .expect("ready frame")
+        .expect("ready message");
+    let ready: Value = serde_json::from_str(
+        ready
+            .to_text()
+            .expect("ready text")
+            .strip_prefix('\u{0000}')
+            .expect("ready control prefix"),
+    )
+    .expect("ready json");
+    assert_eq!(ready["type"], "pty.ready");
     let opened = tokio::time::timeout(Duration::from_secs(5), owner_shell.next())
         .await
         .expect("opened timeout")
