@@ -2418,9 +2418,81 @@ async fn run_connected_journey(
         ));
     }
 
+    let usage_query = app
+        .update(cx, |a, cx| {
+            let reports = a.reports_pane.clone();
+            reports.update(cx, |pane, cx| {
+                pane.reload_all(cx);
+                pane.usage_query()
+            })
+        })
+        .map_err(|e| format!("trigger real-server reload for reports_pane: {e}"))?;
+
+    wait_for(
+        cx,
+        "reports_pane real-server load",
+        Duration::from_secs(10),
+        |cx| {
+            app.read_with(cx, |a, cx| {
+                let r = a.reports_pane.read(cx);
+                !r.is_report_loading()
+                    && r.stored_report_summary().is_some()
+                    && r.limits_window_count().is_some()
+            })
+            .unwrap_or(false)
+        },
+        |cx| {
+            app.read_with(cx, |a, cx| {
+                let r = a.reports_pane.read(cx);
+                format!(
+                    "report_loading={}, summary={:?}, limits={:?}",
+                    r.is_report_loading(),
+                    r.stored_report_summary(),
+                    r.limits_window_count()
+                )
+            })
+            .unwrap_or_else(|e| format!("read error: {e}"))
+        },
+    )
+    .await?;
+
+    let real_usage_report = rt
+        .block_on(client.get_usage_report(&usage_query))
+        .map_err(|e| format!("GET /api/usage/report: {e}"))?;
+    let real_rate_limits = rt
+        .block_on(client.get_usage_rate_limits())
+        .map_err(|e| format!("GET /api/usage/rate-limits: {e}"))?;
+
+    let expected_report_summary = (
+        real_usage_report.totals.turns,
+        real_usage_report.totals.total_tokens,
+    );
+    let expected_limits_count = real_rate_limits.windows.len();
+
+    app.update(cx, |a, cx| {
+        let reports = a.reports_pane.read(cx);
+        if reports.stored_report_summary() != Some(expected_report_summary) {
+            return Err(format!(
+                "reports_pane summary mismatch: expected {:?}, got {:?}",
+                Some(expected_report_summary),
+                reports.stored_report_summary()
+            ));
+        }
+        if reports.limits_window_count() != Some(expected_limits_count) {
+            return Err(format!(
+                "reports_pane limits count mismatch: expected {:?}, got {:?}",
+                Some(expected_limits_count),
+                reports.limits_window_count()
+            ));
+        }
+        cx.notify();
+        Ok::<(), String>(())
+    })
+    .map_err(|e| format!("verify nara usage real-server wiring: {e}"))??;
+
     rt.block_on(realtime.shutdown());
     println!(
-        "auth_required_real_server_journey: PASSED (connected BackendController, ambiguous 401 auth_check_delayed retryable=true non-expiry, explicit auth_required -> account/provider isolation, stale epoch ignored, real ProbeAccount+ProviderAccountsLoaded recovery, historical ThreadLoaded non-replay, auto-session deferred resolution, real SetupStatusLoaded recovery, probe & setup recovery scoped per provider/account, inbox GET /api/inbox?status=resolved survives GET /api/snapshot, stale gen/seq rejected, sift eligibility/revalidation/defer, live-vs-deleted session verify gating, Sift true -> Sent false question keyboard)"
+        "auth_required_real_server_journey: PASSED (connected BackendController, ambiguous 401 auth_check_delayed retryable=true non-expiry, explicit auth_required -> account/provider isolation, stale epoch ignored, real ProbeAccount+ProviderAccountsLoaded recovery, historical ThreadLoaded non-replay, auto-session deferred resolution, real SetupStatusLoaded recovery, probe & setup recovery scoped per provider/account, inbox GET /api/inbox?status=resolved survives GET /api/snapshot, stale gen/seq rejected, sift eligibility/revalidation/defer, live-vs-deleted session verify gating, Sift true -> Sent false question keyboard, real-server usage/limits)"
     );
     Ok(())
 }

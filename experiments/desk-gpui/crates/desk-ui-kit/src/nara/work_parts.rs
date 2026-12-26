@@ -311,35 +311,45 @@ pub struct NaraHistRow {
 }
 
 pub fn nara_hist(hist: NaraHistRow, palette: &ThemePalette) -> Div {
+    nara_hist_with_actions(hist, false, None, palette)
+}
+
+pub fn nara_hist_with_actions(
+    hist: NaraHistRow,
+    focused: bool,
+    trailing_slot: Option<AnyElement>,
+    palette: &ThemePalette,
+) -> Div {
     if hist.state == PartState::Loading {
         return div()
             .w_full()
+            .min_w(px(nara_layout::ZERO_PX))
             .px(px(space::S2_5U))
             .py(px(space::S2U))
             .child(render_skeleton_bar(palette));
     }
-    let trailing = if hist.revertable {
-        render_action_button(
-            hist.lang.text("되돌리기", "Undo"),
-            false,
-            hist.state == PartState::Offline,
-            palette,
-        )
+    let row_state = if focused {
+        RowState::Focused
     } else {
-        render_part_label(
+        RowState::Normal
+    };
+    let reason_label = (!hist.revertable)
+        .then(|| {
             hist.non_revert_reason
                 .as_deref()
-                .unwrap_or(hist.lang.text("되돌릴 수 없음", "Cannot undo")),
-            palette,
-        )
-    };
-    div()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| hist.lang.text("되돌릴 수 없음", "Cannot undo"))
+        })
+        .map(str::to_string);
+    let mut row = div()
         .w_full()
+        .min_w(px(nara_layout::ZERO_PX))
         .px(px(space::S2_5U))
         .py(px(space::S2U))
         .rounded(px(radius::SM))
-        .bg(rgba(palette.hov))
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(space::S3U))
@@ -352,6 +362,7 @@ pub fn nara_hist(hist: NaraHistRow, palette: &ThemePalette) -> Div {
                 .gap(px(space::S0_5U))
                 .child(
                     div()
+                        .truncate()
                         .text_size(px(type_scale::UI))
                         .line_height(px(type_scale::LH_UI))
                         .font_weight(FontWeight::MEDIUM)
@@ -360,13 +371,46 @@ pub fn nara_hist(hist: NaraHistRow, palette: &ThemePalette) -> Div {
                 )
                 .child(
                     div()
+                        .truncate()
                         .text_size(px(type_scale::XS2))
                         .line_height(px(type_scale::LH_XS2))
                         .text_color(rgb(palette.fg3))
                         .child(format!("{} · {}", hist.timestamp, hist.actor)),
                 ),
-        )
-        .child(trailing)
+        );
+    match (trailing_slot, reason_label) {
+        (Some(slot), Some(reason)) => {
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .child(render_part_label(&reason, palette))
+                    .child(slot),
+            );
+        }
+        (Some(slot), None) => {
+            row = row.child(div().flex_shrink_0().child(slot));
+        }
+        (None, Some(reason)) => {
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .child(render_part_label(&reason, palette)),
+            );
+        }
+        (None, None) => {
+            row = row.child(div().flex_shrink_0().child(render_action_button(
+                hist.lang.text("되돌리기", "Undo"),
+                false,
+                hist.state == PartState::Offline,
+                palette,
+            )));
+        }
+    }
+    apply_nara_row_style(row, row_state, palette).bg(rgba(palette.hov))
 }
 
 pub struct NaraNumCard {
@@ -381,24 +425,49 @@ pub struct NaraNumCard {
 }
 
 pub fn nara_num(num: NaraNumCard, palette: &ThemePalette) -> Div {
+    nara_num_with_body(num, false, None, palette)
+}
+
+pub(crate) fn format_nara_num_value(
+    state: PartState,
+    value: Option<&str>,
+    unit: &str,
+    lang: NaraDisplayLang,
+) -> String {
+    match (state, value) {
+        (PartState::Failed, _) => lang.text("불러오지 못함", "Failed to load").to_string(),
+        (_, Some(v)) if unit.trim().is_empty() => v.to_string(),
+        (_, Some(v)) => format!("{v} {unit}"),
+        (_, None) => lang.text("값 없음", "No value").to_string(),
+    }
+}
+
+pub fn nara_num_with_body(
+    num: NaraNumCard,
+    focused: bool,
+    body_slot: Option<AnyElement>,
+    palette: &ThemePalette,
+) -> Div {
     if num.state == PartState::Loading {
-        return render_card_shell(palette, false)
+        return render_card_shell(palette, focused)
             .child(render_part_label(&num.label, palette))
             .child(render_skeleton_bar(palette));
     }
-    let value_text = match (num.state, num.value) {
-        (PartState::Failed, _) => num.lang.text("불러오지 못함", "Failed to load").to_string(),
-        (_, Some(v)) => format!("{v} {}", num.unit),
-        (_, None) => num.lang.text("값 없음", "No value").to_string(),
-    };
-    let mut card = render_card_shell(palette, false)
-        .child(render_part_label(&num.label, palette))
+    let mut card =
+        render_card_shell(palette, focused).child(render_part_label(&num.label, palette));
+    if let Some(body) = body_slot {
+        return card.child(body);
+    }
+    let value_text = format_nara_num_value(num.state, num.value.as_deref(), &num.unit, num.lang);
+    card = card
         .child(
             div()
                 .text_size(px(type_scale::H2))
                 .line_height(px(type_scale::LH_H2))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(palette.fg))
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .child(value_text),
         )
         .child(
@@ -406,6 +475,8 @@ pub fn nara_num(num: NaraNumCard, palette: &ThemePalette) -> Div {
                 .text_size(px(type_scale::XS2))
                 .line_height(px(type_scale::LH_XS2))
                 .text_color(rgb(palette.fg3))
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .child(num.comparison),
         );
     if let Some(ratio) = num.limit_ratio {
@@ -693,4 +764,71 @@ pub fn nara_stop(stop: NaraStopControl, palette: &ThemePalette) -> Div {
         wrap = wrap.child(render_part_label(&summary, palette));
     }
     wrap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{DARK_PALETTE, LIGHT_PALETTE};
+
+    #[test]
+    fn format_nara_num_value_preserves_missing_failed_and_zero_distinction() {
+        assert_eq!(
+            format_nara_num_value(PartState::Empty, None, "", NaraDisplayLang::Ko),
+            "값 없음"
+        );
+        assert_eq!(
+            format_nara_num_value(PartState::Failed, None, "", NaraDisplayLang::Ko),
+            "불러오지 못함"
+        );
+        assert_eq!(
+            format_nara_num_value(PartState::Idle, Some("0"), "", NaraDisplayLang::Ko),
+            "0"
+        );
+        assert_eq!(
+            format_nara_num_value(PartState::Idle, Some("64"), "%", NaraDisplayLang::Ko),
+            "64 %"
+        );
+        assert_eq!(
+            format_nara_num_value(PartState::Empty, None, "", NaraDisplayLang::En),
+            "No value"
+        );
+        assert_eq!(
+            format_nara_num_value(PartState::Failed, None, "", NaraDisplayLang::En),
+            "Failed to load"
+        );
+    }
+
+    #[test]
+    fn nara_usage_parts_build_across_modes_without_coercing_missing_num() {
+        for palette in [&DARK_PALETTE, &LIGHT_PALETTE] {
+            let _ = nara_num(
+                NaraNumCard {
+                    label: "토큰".into(),
+                    value: None,
+                    unit: String::new(),
+                    comparison: "기간 내 집계".into(),
+                    limit_ratio: None,
+                    measured_at: None,
+                    state: PartState::Failed,
+                    lang: NaraDisplayLang::Ko,
+                },
+                palette,
+            );
+            let _ = nara_hist_with_actions(
+                NaraHistRow {
+                    timestamp: "14:00".into(),
+                    summary: "run-1".into(),
+                    actor: "3턴".into(),
+                    revertable: false,
+                    non_revert_reason: Some("감시 기록".into()),
+                    state: PartState::Done,
+                    lang: NaraDisplayLang::Ko,
+                },
+                true,
+                None,
+                palette,
+            );
+        }
+    }
 }

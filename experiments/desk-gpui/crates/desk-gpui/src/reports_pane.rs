@@ -32,6 +32,10 @@ use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, is_primary_shortcut_modifier,
     neutral_chip, primary_action_style, radius, space, status_pill, type_scale,
 };
+use crate::ui_components::nara::{
+    NaraDisplayLang, NaraHistRow, NaraNumCard, PartState, nara_hist_with_actions,
+    nara_num_with_body,
+};
 use crate::ui_components::{
     format_provider_display_name, quota_period_name, quota_reading, quota_reset_label,
     quota_reset_passed, render_block_scroll_viewport, render_quota_meter, truncate_utf8_preview,
@@ -853,6 +857,28 @@ impl ReportsPane {
         cx.notify();
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn is_report_loading(&self) -> bool {
+        self.report_loading
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn usage_query(&self) -> UsageReportQuery {
+        self.current_query()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn stored_report_summary(&self) -> Option<(i64, i64)> {
+        self.report
+            .as_ref()
+            .map(|r| (r.totals.turns, r.totals.total_tokens))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn limits_window_count(&self) -> Option<usize> {
+        self.limits.as_ref().map(|l| l.windows.len())
+    }
+
     /// Applies a completed `GET /api/usage/report` response.
     pub fn apply_report_result(
         &mut self,
@@ -1597,45 +1623,28 @@ fn render_kpi_tile(
     sub: String,
     palette: &'static ThemePalette,
 ) -> Div {
-    div()
-        .flex_1()
-        .min_w(px(dim::legacy::D150))
-        .p(px(space::S3_5U))
-        .rounded(px(radius::XL))
-        .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line))
-        .shadow(palette.lift_1())
-        .flex()
-        .flex_col()
-        .gap(px(space::S1U))
-        .child(
-            div()
-                .text_size(px(type_scale::XS2))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(palette.fg3))
-                .whitespace_nowrap()
-                .child(label),
-        )
-        .child(
-            div()
-                .font_family(MONO_FONT_FAMILY)
-                .text_size(px(type_scale::legacy::T20))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(palette.fg))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(value),
-        )
-        .child(
-            div()
-                .font_family(MONO_FONT_FAMILY)
-                .text_size(px(type_scale::legacy::T10_5))
-                .text_color(rgb(palette.fg4))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(sub),
-        )
+    let missing = value.trim().is_empty() || value.trim() == "—";
+    nara_num_with_body(
+        NaraNumCard {
+            label: label.to_string(),
+            value: (!missing).then_some(value),
+            unit: String::new(),
+            comparison: sub,
+            limit_ratio: None,
+            measured_at: None,
+            state: if missing {
+                PartState::Empty
+            } else {
+                PartState::Idle
+            },
+            lang: NaraDisplayLang::Ko,
+        },
+        false,
+        None,
+        palette,
+    )
+    .flex_1()
+    .min_w(px(dim::legacy::D150))
 }
 
 fn render_kpi_row(
@@ -2081,43 +2090,49 @@ fn render_af_run_usage_section(
             };
             let cost_text =
                 format_nullable_cost_ko(row.cost_usd, row.known_cost_usd, row.unpriced_turns);
-            list = list.child(
-                render_sunk_chip_bar(palette)
-                    .child(
-                        div()
-                            .min_w(px(space::S9U + space::S9U))
-                            .flex_1()
-                            .truncate()
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::legacy::T11_5))
-                            .text_color(rgb(palette.fg))
-                            .child(truncate_utf8_preview(
-                                &if row.af_run.is_empty() {
-                                    row.af_task.clone()
-                                } else {
-                                    format!("{} ({})", row.af_task, row.af_run)
-                                },
-                                34,
-                                "…",
-                            )),
-                    )
-                    .child(status_pill(palette, "•", badge_label, badge_tone))
-                    .child(render_mono_label_strong(palette).child(cost_text))
-                    .child(
-                        div()
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg3))
-                            .whitespace_nowrap()
-                            .child(format!(
-                                "{} · {}/{}실행 · {}턴",
-                                format_tokens_compact(row.total_tokens),
-                                row.completed_runs,
-                                row.runs,
-                                row.turns
-                            )),
-                    ),
+            let title = truncate_utf8_preview(
+                &if row.af_run.is_empty() {
+                    row.af_task.clone()
+                } else {
+                    format!("{} ({})", row.af_task, row.af_run)
+                },
+                34,
+                "…",
             );
+            let trailing = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S2U))
+                .child(status_pill(palette, "•", badge_label, badge_tone))
+                .child(render_mono_label_strong(palette).child(cost_text))
+                .child(
+                    div()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .whitespace_nowrap()
+                        .child(format_tokens_compact(row.total_tokens)),
+                )
+                .into_any_element();
+            list = list.child(nara_hist_with_actions(
+                NaraHistRow {
+                    timestamp: format!("{}/{}실행", row.completed_runs, row.runs),
+                    summary: title,
+                    actor: format!("{}턴", row.turns),
+                    revertable: false,
+                    non_revert_reason: Some("감시 기록".to_string()),
+                    state: if row.completed {
+                        PartState::Done
+                    } else {
+                        PartState::Running
+                    },
+                    lang: NaraDisplayLang::Ko,
+                },
+                false,
+                Some(trailing),
+                palette,
+            ));
         }
     } else {
         if af_runs.is_empty() {
@@ -2144,34 +2159,40 @@ fn render_af_run_usage_section(
             };
             let cost_text =
                 format_nullable_cost_ko(row.cost_usd, row.known_cost_usd, row.unpriced_turns);
-            list = list.child(
-                render_sunk_chip_bar(palette)
-                    .child(
-                        div()
-                            .min_w(px(space::S9U + space::S9U))
-                            .flex_1()
-                            .truncate()
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::legacy::T11_5))
-                            .text_color(rgb(palette.fg))
-                            .child(truncate_utf8_preview(&label, 34, "…")),
-                    )
-                    .child(status_pill(palette, "•", badge_label, badge_tone))
-                    .child(render_mono_label_strong(palette).child(cost_text))
-                    .child(
-                        div()
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg3))
-                            .whitespace_nowrap()
-                            .child(format!(
-                                "{} · {}턴 · {}세션",
-                                format_tokens_compact(row.total_tokens),
-                                row.turns,
-                                row.sessions
-                            )),
-                    ),
-            );
+            let trailing = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S2U))
+                .child(status_pill(palette, "•", badge_label, badge_tone))
+                .child(render_mono_label_strong(palette).child(cost_text))
+                .child(
+                    div()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .whitespace_nowrap()
+                        .child(format_tokens_compact(row.total_tokens)),
+                )
+                .into_any_element();
+            list = list.child(nara_hist_with_actions(
+                NaraHistRow {
+                    timestamp: format!("{}세션", row.sessions),
+                    summary: truncate_utf8_preview(&label, 34, "…"),
+                    actor: format!("{}턴", row.turns),
+                    revertable: false,
+                    non_revert_reason: Some("감시 기록".to_string()),
+                    state: if row.completed {
+                        PartState::Done
+                    } else {
+                        PartState::Running
+                    },
+                    lang: NaraDisplayLang::Ko,
+                },
+                false,
+                Some(trailing),
+                palette,
+            ));
         }
     }
     card = card.child(list);
@@ -2336,33 +2357,13 @@ pub(crate) fn render_quota_grid(
             None if id.is_empty() || id.starts_with("default:") => display,
             None => format!("{display} · {id}"),
         };
-        let mut p_card = div()
-            .w(px(space::S9U + space::S9U + space::S9U + space::S6U))
-            .min_w_0()
-            .max_w_full()
-            .flex_grow()
-            .p(px(space::S3U))
-            .rounded(px(radius::LG))
-            .bg(rgb(palette.sunk))
-            .border_1()
-            .border_color(rgba(palette.line))
-            .flex()
-            .flex_col()
-            .gap(px(space::S2U))
-            .child(
-                div()
-                    .text_size(px(type_scale::UI))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg))
-                    .child(title),
-            );
-
+        let mut body = div().w_full().flex().flex_col().gap(px(space::S2U));
         if account.is_some_and(|a| a.subscribed)
             && items
                 .first()
                 .is_none_or(|w| quota_period_name(&w.window_id).0 != 0)
         {
-            p_card = p_card.child(
+            body = body.child(
                 div()
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
@@ -2383,7 +2384,7 @@ pub(crate) fn render_quota_grid(
                 .as_deref()
                 .and_then(|raw| quota_reset_label(raw, None));
             let bar_hex = palette.tone_hex(tone);
-            p_card = p_card.child(
+            body = body.child(
                 div()
                     .w_full()
                     .flex()
@@ -2416,6 +2417,25 @@ pub(crate) fn render_quota_grid(
                     }),
             );
         }
+        let p_card = nara_num_with_body(
+            NaraNumCard {
+                label: title,
+                value: None,
+                unit: String::new(),
+                comparison: String::new(),
+                limit_ratio: None,
+                measured_at: None,
+                state: PartState::Idle,
+                lang: NaraDisplayLang::Ko,
+            },
+            false,
+            Some(body.into_any_element()),
+            palette,
+        )
+        .w(px(space::S9U + space::S9U + space::S9U + space::S6U))
+        .min_w_0()
+        .max_w_full()
+        .flex_grow();
         grid = grid.child(p_card);
     }
 
@@ -3698,9 +3718,9 @@ impl Render for ReportsPane {
             .min_w(px(dim::legacy::D90))
             .rounded(px(radius::SM))
             .bg(rgb(palette.s2))
-            .border_1()
+            .border(px(border::FOCUS))
             .border_color(if self.active_input == BudgetInputField::LimitUsd {
-                palette.active_border()
+                rgb(palette.ring)
             } else {
                 rgba(palette.line2)
             })
@@ -3735,9 +3755,9 @@ impl Render for ReportsPane {
             .min_w(px(dim::legacy::D80))
             .rounded(px(radius::SM))
             .bg(rgb(palette.s2))
-            .border_1()
+            .border(px(border::FOCUS))
             .border_color(if self.active_input == BudgetInputField::WarnPercent {
-                palette.active_border()
+                rgb(palette.ring)
             } else {
                 rgba(palette.line2)
             })
@@ -3771,10 +3791,10 @@ impl Render for ReportsPane {
             .w(px(space::S9U))
             .rounded(px(radius::SM))
             .bg(rgb(palette.s2))
-            .border_1()
+            .border(px(border::FOCUS))
             .border_color(
                 if self.active_input == BudgetInputField::RateLimitWarnPercent {
-                    palette.active_border()
+                    rgb(palette.ring)
                 } else {
                     rgba(palette.line2)
                 },
