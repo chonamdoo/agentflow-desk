@@ -2043,7 +2043,7 @@ public final class AppStores {
                         dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
                     }
                 }
-            case .postMessage(let sessionId, let text, let sendToken, let model, let attachments):
+            case .postMessage(let sessionId, let text, let sendToken, let model, let attachments, let clientMessageId):
                 Task {
                     do {
                         _ = try await projectRepo.sendSessionMessage(
@@ -2051,7 +2051,10 @@ public final class AppStores {
                             text: text,
                             model: model,
                             attachments: attachments,
-                            materialRef: nil
+                            materialRef: nil,
+                            quoteRefs: [],
+                            excludeMemoryIds: [],
+                            clientMessageId: clientMessageId
                         )
                         dispatch(.messageSent(sessionId: sessionId, sentText: text, sendToken: sendToken))
                     } catch {
@@ -2061,12 +2064,13 @@ public final class AppStores {
                                 sessionId: sessionId,
                                 message: Self.errorMessage(error),
                                 sendToken: sendToken,
-                                refusal: MaterialSendRefusalKind.parse(error: error)
+                                refusal: MaterialSendRefusalKind.parse(error: error),
+                                preserveClientMessageId: SessionClientMessageIdPolicy.shouldPreserve(after: error)
                             )
                         )
                     }
                 }
-            case .postMessageWithMaterial(let sessionId, let text, let sendToken, let model, let attachments, let materialRef):
+            case .postMessageWithMaterial(let sessionId, let text, let sendToken, let model, let attachments, let materialRef, let clientMessageId):
                 Task {
                     do {
                         _ = try await projectRepo.sendSessionMessage(
@@ -2074,7 +2078,10 @@ public final class AppStores {
                             text: text,
                             model: model,
                             attachments: attachments,
-                            materialRef: materialRef
+                            materialRef: materialRef,
+                            quoteRefs: [],
+                            excludeMemoryIds: [],
+                            clientMessageId: clientMessageId
                         )
                         dispatch(.messageSent(sessionId: sessionId, sentText: text, sendToken: sendToken))
                     } catch {
@@ -2084,7 +2091,8 @@ public final class AppStores {
                                 sessionId: sessionId,
                                 message: Self.errorMessage(error),
                                 sendToken: sendToken,
-                                refusal: MaterialSendRefusalKind.parse(error: error)
+                                refusal: MaterialSendRefusalKind.parse(error: error),
+                                preserveClientMessageId: SessionClientMessageIdPolicy.shouldPreserve(after: error)
                             )
                         )
                     }
@@ -2129,7 +2137,8 @@ public final class AppStores {
                                 message: displayMessage,
                                 sendToken: sendToken,
                                 refusal: MaterialSendRefusalKind.parse(error: error),
-                                recallRefusal: recallRefusal
+                                recallRefusal: recallRefusal,
+                                preserveClientMessageId: SessionClientMessageIdPolicy.shouldPreserve(after: error)
                             )
                         )
                     }

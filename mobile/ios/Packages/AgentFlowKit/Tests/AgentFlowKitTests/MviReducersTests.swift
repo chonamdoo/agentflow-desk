@@ -476,7 +476,16 @@ final class MviReducersTests: XCTestCase {
         let sending = reducer.reduce(state: edited.state, intent: .sendMessage)
         XCTAssertTrue(sending.state.isSending)
         XCTAssertEqual(sending.state.activeSendToken, 1)
-        XCTAssertEqual(sending.effects, [.postMessage(sessionId: "sess-1", text: "다음 작업", sendToken: 1)])
+        guard sending.effects.count == 1,
+              case .postMessage(let sendSessionId, let sendText, let sendToken, let sendModel, let sendAttachments, let sendClientMessageId)? = sending.effects.first else {
+            return XCTFail("Expected single postMessage effect")
+        }
+        XCTAssertEqual(sendSessionId, "sess-1")
+        XCTAssertEqual(sendText, "다음 작업")
+        XCTAssertEqual(sendToken, 1)
+        XCTAssertNil(sendModel)
+        XCTAssertTrue(sendAttachments.isEmpty)
+        XCTAssertFalse(sendClientMessageId.isEmpty)
 
         let sent = reducer.reduce(state: sending.state, intent: .messageSent(sessionId: "sess-1", sentText: "다음 작업", sendToken: 1))
         XCTAssertFalse(sent.state.isSending)
@@ -660,6 +669,160 @@ final class MviReducersTests: XCTestCase {
         XCTAssertFalse(appliedFresh.state.isFetching)
         XCTAssertFalse(appliedFresh.state.isLoading)
         XCTAssertEqual(appliedFresh.state.messages.map(\.id), ["m1", "m2"])
+    }
+
+    func testProjectSessionReusesClientMessageIdOnRetryAndRotatesOnEditOrSuccess() {
+        let reducer = ProjectSessionReducer()
+        let sessionA = ProjectSessionSummary(id: "sess-a", projectId: "proj", title: "A", status: "idle")
+        let sessionB = ProjectSessionSummary(id: "sess-b", projectId: "proj", title: "B", status: "idle")
+        var state = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: "sess-a", projectName: "proj", cachedSession: sessionA)
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .loaded(
+                ProjectSessionDetail(
+                    session: sessionA,
+                    messages: [ProjectSessionMessage(id: "m1", role: .assistant, content: "선택해 주세요")]
+                ),
+                generation: state.loadGeneration
+            )
+        ).state
+
+        state = reducer.reduce(state: state, intent: .updateComposer("hello")).state
+        let firstSend = reducer.reduce(state: state, intent: .sendMessage)
+        guard case .postMessage(_, _, let token1, _, _, let id1)? = firstSend.effects.first else {
+            return XCTFail("Expected first postMessage effect")
+        }
+        XCTAssertFalse(id1.isEmpty)
+        XCTAssertTrue(reducer.reduce(state: firstSend.state, intent: .sendMessage).effects.isEmpty)
+
+        state = reducer.reduce(
+            state: firstSend.state,
+            intent: .sendFailed(sessionId: "sess-a", message: "lost", sendToken: token1, preserveClientMessageId: true)
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .open(sessionId: "sess-b", projectName: "proj", cachedSession: sessionB)
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .open(sessionId: "sess-a", projectName: "proj", cachedSession: sessionA)
+        ).state
+        let retrySend = reducer.reduce(state: state, intent: .sendMessage)
+        guard case .postMessage(_, _, let token2, _, _, let id2)? = retrySend.effects.first else {
+            return XCTFail("Expected retry postMessage effect")
+        }
+        XCTAssertEqual(id2, id1)
+
+        state = reducer.reduce(
+            state: retrySend.state,
+            intent: .sendFailed(sessionId: "sess-a", message: "conflict", sendToken: token2, preserveClientMessageId: false)
+        ).state
+        let afterConflictSend = reducer.reduce(state: state, intent: .sendMessage)
+        guard case .postMessage(_, _, let token3, _, _, let id3)? = afterConflictSend.effects.first else {
+            return XCTFail("Expected postMessage after conflict")
+        }
+        XCTAssertNotEqual(id3, id1)
+
+        state = reducer.reduce(
+            state: afterConflictSend.state,
+            intent: .sendFailed(sessionId: "sess-a", message: "lost", sendToken: token3)
+        ).state
+        state = reducer.reduce(state: state, intent: .updateComposer("edited")).state
+        state = reducer.reduce(state: state, intent: .updateComposer("hello")).state
+        let afterEditSend = reducer.reduce(state: state, intent: .sendMessage)
+        guard case .postMessage(_, _, let token4, _, _, let id4)? = afterEditSend.effects.first else {
+            return XCTFail("Expected postMessage after edit")
+        }
+        XCTAssertNotEqual(id4, id3)
+
+        let attachment = ChatAttachmentDraft(name: "a.png", mimeType: "image/png", dataBase64: "AA==", sizeBytes: 1)
+        state = reducer.reduce(
+            state: afterEditSend.state,
+            intent: .sendFailed(sessionId: "sess-a", message: "lost", sendToken: token4)
+        ).state
+        state = reducer.reduce(state: state, intent: .updateAttachments([attachment])).state
+        let withAttachmentSend = reducer.reduce(state: state, intent: .sendMessage)
+        guard case .postMessage(_, _, let token5, _, _, let id5)? = withAttachmentSend.effects.first else {
+            return XCTFail("Expected postMessage with attachment")
+        }
+        XCTAssertNotEqual(id5, id4)
+
+        state = reducer.reduce(
+            state: withAttachmentSend.state,
+            intent: .messageSent(sessionId: "sess-a", sentText: "hello", sendToken: token5)
+        ).state
+        state = reducer.reduce(state: state, intent: .updateComposer("hello")).state
+        state = reducer.reduce(state: state, intent: .updateAttachments([attachment])).state
+        let intentionalResend = reducer.reduce(state: state, intent: .sendMessage)
+        guard case .postMessage(_, _, let token6, _, _, let id6)? = intentionalResend.effects.first else {
+            return XCTFail("Expected intentional resend postMessage")
+        }
+        XCTAssertNotEqual(id6, id5)
+        state = reducer.reduce(
+            state: intentionalResend.state,
+            intent: .messageSent(sessionId: "sess-a", sentText: "hello", sendToken: token6)
+        ).state
+        for _ in 0..<ProjectSessionState.maxAwaitingReplyIdlePolls {
+            state = reducer.reduce(
+                state: state,
+                intent: .loaded(
+                    ProjectSessionDetail(
+                        session: sessionA,
+                        messages: [ProjectSessionMessage(id: "m1", role: .assistant, content: "선택해 주세요")]
+                    ),
+                    generation: state.loadGeneration
+                )
+            ).state
+        }
+
+        let choice1 = reducer.reduce(state: state, intent: .submitChoice("옵션 A"))
+        guard case .postMessage(_, _, let choiceToken1, _, _, let choiceId1)? = choice1.effects.first else {
+            return XCTFail("Expected first choice postMessage")
+        }
+        let choiceFailed = reducer.reduce(
+            state: choice1.state,
+            intent: .sendFailed(sessionId: "sess-a", message: "lost", sendToken: choiceToken1)
+        ).state
+        let choice2 = reducer.reduce(state: choiceFailed, intent: .submitChoice("옵션 A"))
+        guard case .postMessage(_, _, let choiceToken2, _, _, let choiceId2)? = choice2.effects.first else {
+            return XCTFail("Expected retry choice postMessage")
+        }
+        XCTAssertEqual(choiceId2, choiceId1)
+        var choiceLoaded = reducer.reduce(
+            state: choice2.state,
+            intent: .messageSent(sessionId: "sess-a", sentText: "옵션 A", sendToken: choiceToken2)
+        ).state
+        for _ in 0..<ProjectSessionState.maxAwaitingReplyIdlePolls {
+            choiceLoaded = reducer.reduce(
+                state: choiceLoaded,
+                intent: .loaded(
+                    ProjectSessionDetail(
+                        session: sessionA,
+                        messages: [ProjectSessionMessage(id: "m1", role: .assistant, content: "선택해 주세요")]
+                    ),
+                    generation: choiceLoaded.loadGeneration
+                )
+            ).state
+        }
+        let choice3 = reducer.reduce(state: choiceLoaded, intent: .submitChoice("옵션 A"))
+        guard case .postMessage(_, _, _, _, _, let choiceId3)? = choice3.effects.first else {
+            return XCTFail("Expected post-success choice postMessage")
+        }
+        XCTAssertNotEqual(choiceId3, choiceId1)
+
+        XCTAssertEqual(SessionClientMessageIdPolicy.resolve("  cmid-1  "), "cmid-1")
+        XCTAssertFalse(SessionClientMessageIdPolicy.resolve("   ").isEmpty)
+        XCTAssertFalse(SessionClientMessageIdPolicy.resolve(String(repeating: "a", count: 257)).isEmpty)
+        XCTAssertTrue(SessionClientMessageIdPolicy.shouldPreserve(after: DomainError.transportFailure(.connectionLost, "lost")))
+        XCTAssertTrue(SessionClientMessageIdPolicy.shouldPreserve(after: DomainError.serverRefused(code: "http_500", message: "err")))
+        XCTAssertFalse(SessionClientMessageIdPolicy.shouldPreserve(after: DomainError.unauthorized))
+        XCTAssertFalse(SessionClientMessageIdPolicy.shouldPreserve(after: DomainError.serverRefused(code: "idempotency_key_conflict", message: "conflict")))
+        XCTAssertFalse(SessionClientMessageIdPolicy.shouldPreserve(after: DomainError.serverRefused(code: "invalid_client_message_id", message: "bad")))
+        XCTAssertFalse(SessionClientMessageIdPolicy.shouldPreserve(after: ConversationRecallApiError(statusCode: 409, code: "idempotency_key_conflict", message: "conflict")))
+        XCTAssertFalse(SessionClientMessageIdPolicy.shouldPreserve(after: ConversationRecallApiError(statusCode: 401, code: "http_401", message: "auth")))
     }
 }
 
