@@ -6914,7 +6914,7 @@ async fn run_gated_session_turn_attempt(
                 }),
                 subagent_control: subagent_control_rx,
                 chat_id: Some(ctx.session_id.to_string()),
-                cli_process_tracker: Some(crate::session_cli_process::CliProcessTracker::new(
+                cli_process_tracker: Some(crate::session_cli_process::tracker(
                     Arc::clone(ctx.db),
                     ctx.session_id.to_string(),
                     ctx.turn_id.to_string(),
@@ -11760,7 +11760,7 @@ async fn execute_session_failover_attempt(
                     }),
                     subagent_control: fo_subagent_control_rx,
                     chat_id: Some(attempt_session.id.clone()),
-                    cli_process_tracker: Some(crate::session_cli_process::CliProcessTracker::new(
+                    cli_process_tracker: Some(crate::session_cli_process::tracker(
                         Arc::clone(ctx.db),
                         attempt_session.id.clone(),
                         ctx.turn_id.to_string(),

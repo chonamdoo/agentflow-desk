@@ -19,21 +19,16 @@ const CLEAR_REAP_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const CLEAR_REAP_POLL_WINDOW: Duration = Duration::from_millis(250);
 const BOOT_WAIT_INTERVAL: Duration = Duration::from_secs(1);
 
-#[derive(Clone)]
-pub(crate) struct CliProcessTracker;
-
-impl CliProcessTracker {
-    pub(crate) fn new(
-        db: Arc<DeskDb>,
-        session_id: String,
-        turn_id: String,
-    ) -> crate::providers::drivers::CliProcessTracker {
-        crate::providers::drivers::CliProcessTracker::new(Arc::new(SessionCliProcessRecorder {
-            db,
-            session_id,
-            turn_id,
-        }))
-    }
+pub(crate) fn tracker(
+    db: Arc<DeskDb>,
+    session_id: String,
+    turn_id: String,
+) -> crate::providers::drivers::CliProcessTracker {
+    crate::providers::drivers::CliProcessTracker::new(Arc::new(SessionCliProcessRecorder {
+        db,
+        session_id,
+        turn_id,
+    }))
 }
 
 #[derive(Clone)]
