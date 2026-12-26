@@ -88,8 +88,8 @@ impl fmt::Display for UnknownDatabaseRefused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "이 버전의 Desk가 모르는 데이터베이스라 열지 않았습니다. 데이터는 바뀌지 않았습니다. \
-             데이터베이스를 만든 버전의 Desk를 다시 설치하거나 이 버전에서 만든 백업을 복원하세요.\n{}",
+            "이 버전의 Nara가 모르는 데이터베이스라 열지 않았습니다. 데이터는 바뀌지 않았습니다. \
+             데이터베이스를 만든 버전의 Nara를 다시 설치하거나 이 버전에서 만든 백업을 복원하세요.\n{}",
             self.detail
         )
     }

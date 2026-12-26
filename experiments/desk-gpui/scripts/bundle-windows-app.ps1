@@ -257,6 +257,7 @@ if (-not $SkipInstaller) {
         $SetupBase = "$BundleName-$Version-setup"
         $IssContent = @"
 [Setup]
+AppId=AgentFlow Desk GPUI
 AppName=Nara
 AppVersion=$Version
 DefaultDirName={localappdata}\AgentFlow Desk GPUI
