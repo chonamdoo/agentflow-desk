@@ -2383,9 +2383,13 @@ public final class AppStores {
                     }
                 case .removeProfile(let id):
                     do {
+                        let previousActiveId = await connectionRepo.activeProfile()?.id
                         try await connectionRepo.deleteProfile(id: id)
-                        resolvedPushSync.reset()
-                        dispatch(.profileDeleted(id, activeId: await connectionRepo.activeProfile()?.id))
+                        let nextActiveId = await connectionRepo.activeProfile()?.id
+                        if id == previousActiveId || nextActiveId != previousActiveId {
+                            resolvedPushSync.reset()
+                        }
+                        dispatch(.profileDeleted(id, activeId: nextActiveId))
                     } catch {
                         dispatch(.profileActionFailed("컴퓨터를 삭제하지 못했습니다: \(Self.errorMessage(error))"))
                     }
