@@ -219,8 +219,11 @@ export function StudioSessionView({
     deliverables.find((item) => item.id === selectedArtifactId) ?? deliverables[0] ?? null;
   const selectedEvidence = evidence.find((item) => item.id === selectedEvidenceId) ?? null;
 
+  const isNotExecuted = session.status === "not_executed";
   const clampedContextPct =
-    typeof session.contextUsedPct === "number" && Number.isFinite(session.contextUsedPct)
+    !isNotExecuted &&
+    typeof session.contextUsedPct === "number" &&
+    Number.isFinite(session.contextUsedPct)
       ? Math.max(0, Math.min(100, Math.round(session.contextUsedPct)))
       : null;
   const contextToneClass =
@@ -292,9 +295,10 @@ export function StudioSessionView({
     }
   };
 
-  const hasSelectedModel = selectedModel.trim().length > 0;
-  const modelChoices =
-    !hasSelectedModel || availableModels.some((item) => item.id === selectedModel)
+  const hasSelectedModel = !isNotExecuted && selectedModel.trim().length > 0;
+  const modelChoices = isNotExecuted
+    ? []
+    : !hasSelectedModel || availableModels.some((item) => item.id === selectedModel)
       ? availableModels
       : [
           { id: selectedModel, label: selectedModel, provider: session.provider },
@@ -710,51 +714,53 @@ export function StudioSessionView({
               disabled={!canAttach}
               onClick={() => fileInputRef.current?.click()}
             />
-            <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
-              {modelChoices.length > 0 && (
+            {!isNotExecuted && (
+              <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
+                {modelChoices.length > 0 && (
+                  <select
+                    aria-label="모델 선택"
+                    value={selectedModel}
+                    disabled={!canSend}
+                    onChange={(e) => setSelectedModel(e.target.value)}
+                    className="h-7 max-w-full rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
+                  >
+                    {modelChoices.map((option) => (
+                      <option key={option.id} value={option.id}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
                 <select
-                  aria-label="모델 선택"
-                  value={selectedModel}
+                  aria-label="추론 강도"
+                  value={selectedEffort}
                   disabled={!canSend}
-                  onChange={(e) => setSelectedModel(e.target.value)}
+                  onChange={(e) => setSelectedEffort(e.target.value as StudioEffortLevel)}
                   className="h-7 max-w-full rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
                 >
-                  {modelChoices.map((option) => (
-                    <option key={option.id} value={option.id}>
-                      {option.label}
+                  {(Object.keys(EFFORT_LABELS) as StudioEffortLevel[]).map((level) => (
+                    <option key={level} value={level}>
+                      {EFFORT_LABELS[level]}
                     </option>
                   ))}
                 </select>
-              )}
 
-              <select
-                aria-label="추론 강도"
-                value={selectedEffort}
-                disabled={!canSend}
-                onChange={(e) => setSelectedEffort(e.target.value as StudioEffortLevel)}
-                className="h-7 max-w-full rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
-              >
-                {(Object.keys(EFFORT_LABELS) as StudioEffortLevel[]).map((level) => (
-                  <option key={level} value={level}>
-                    {EFFORT_LABELS[level]}
-                  </option>
-                ))}
-              </select>
+                {clampedContextPct !== null && (
+                  <span
+                    data-testid="context-window-pill"
+                    className={cn(
+                      "inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium",
+                      contextToneClass,
+                    )}
+                  >
+                    문맥 {clampedContextPct}%
+                  </span>
+                )}
+              </div>
+            )}
 
-              {clampedContextPct !== null && (
-                <span
-                  data-testid="context-window-pill"
-                  className={cn(
-                    "inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium",
-                    contextToneClass,
-                  )}
-                >
-                  문맥 {clampedContextPct}%
-                </span>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2">
+            <div className={cn("flex items-center gap-2", isNotExecuted && "ml-auto")}>
               {session.status === "running" && (
                 <Button
                   type="button"
