@@ -917,21 +917,27 @@ export function AfWorkflowDialog({
                       data-testid={`af-workflow-item-${item.id}`}
                       onClick={() => selectExistingItem(item)}
                       className={cn(
-                        "flex w-full items-center justify-between gap-2 rounded-[var(--r-md)] px-2.5 py-1.5 text-left text-xs transition-colors",
+                        "flex w-full flex-col gap-1 rounded-[var(--r-md)] px-2.5 py-1.5 text-left text-xs transition-colors",
                         selected
                           ? "bg-[var(--s2)] font-medium text-[var(--fg)] ring-1 ring-[var(--line-2)]"
                           : "text-[var(--fg2)] hover:bg-[var(--s2)]/60",
                       )}
                     >
-                      <span className="truncate">{item.label}</span>
-                      <span className="flex shrink-0 items-center gap-1">
-                        {stageModelsAvailable && modelBadge && (
-                          <Badge tone="done" data-testid={`af-workflow-item-model-${item.id}`}>
-                            {modelBadge}
-                          </Badge>
-                        )}
-                        <span className="chip t-3xs py-0 text-[var(--fg4)]">읽기 전용</span>
+                      <span className="flex w-full min-w-0 items-center justify-between gap-2">
+                        <span className="min-w-0 truncate">{item.label}</span>
+                        <span className="chip t-3xs shrink-0 py-0 text-[var(--fg4)]">
+                          읽기 전용
+                        </span>
                       </span>
+                      {stageModelsAvailable && modelBadge && (
+                        <Badge
+                          tone="done"
+                          data-testid={`af-workflow-item-model-${item.id}`}
+                          className="max-w-full self-start break-all whitespace-normal"
+                        >
+                          {modelBadge}
+                        </Badge>
+                      )}
                     </button>
                   );
                 })}
@@ -960,23 +966,27 @@ export function AfWorkflowDialog({
                         data-testid={`af-workflow-item-${item.id}`}
                         onClick={() => selectExistingItem(item)}
                         className={cn(
-                          "flex w-full items-center justify-between gap-2 rounded-[var(--r-md)] px-2.5 py-1.5 text-left text-xs transition-colors",
+                          "flex w-full flex-col gap-1 rounded-[var(--r-md)] px-2.5 py-1.5 text-left text-xs transition-colors",
                           selected
                             ? "bg-[var(--s2)] font-medium text-[var(--fg)] ring-1 ring-[var(--line-2)]"
                             : "text-[var(--fg2)] hover:bg-[var(--s2)]/60",
                         )}
                       >
-                        <span className="truncate font-mono">{item.id}</span>
-                        <span className="flex shrink-0 items-center gap-1">
-                          {stageModelsAvailable && modelBadge && (
-                            <Badge tone="done" data-testid={`af-workflow-item-model-${item.id}`}>
-                              {modelBadge}
-                            </Badge>
-                          )}
-                          <Badge tone={item.valid ? "done" : "failed"}>
+                        <span className="flex w-full min-w-0 items-center justify-between gap-2">
+                          <span className="min-w-0 truncate font-mono">{item.id}</span>
+                          <Badge tone={item.valid ? "done" : "failed"} className="shrink-0">
                             {item.valid ? "유효" : "오류"}
                           </Badge>
                         </span>
+                        {stageModelsAvailable && modelBadge && (
+                          <Badge
+                            tone="done"
+                            data-testid={`af-workflow-item-model-${item.id}`}
+                            className="max-w-full self-start break-all whitespace-normal"
+                          >
+                            {modelBadge}
+                          </Badge>
+                        )}
                       </button>
                     );
                   })
