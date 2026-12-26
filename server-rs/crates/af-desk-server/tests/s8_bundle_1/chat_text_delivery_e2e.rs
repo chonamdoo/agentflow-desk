@@ -356,7 +356,11 @@ async fn first_turn_attachment_persists_and_rolls_back_on_turn_error() {
         .or_else(|| created["session"]["id"].as_str())
         .expect("session id")
         .to_string();
-    let att_dir = fx.root.join("data/chat-attachments/sessions").join(&sid);
+    let sid_hash = af_desk_db::write::sha256_lower_hex(sid.as_bytes());
+    let att_dir = fx
+        .root
+        .join("data/chat-attachments/sessions-v2")
+        .join(&sid_hash);
     let saved_file = fs::read_dir(&att_dir)
         .expect("session attachment dir")
         .filter_map(Result::ok)
@@ -401,7 +405,7 @@ async fn first_turn_attachment_persists_and_rolls_back_on_turn_error() {
         Some("invalid_client_message_id"),
         "{bad_body}"
     );
-    let sessions_root = fx.root.join("data/chat-attachments/sessions");
+    let sessions_root = fx.root.join("data/chat-attachments/sessions-v2");
     let published_dirs: Vec<_> = fs::read_dir(&sessions_root)
         .expect("sessions root")
         .filter_map(Result::ok)

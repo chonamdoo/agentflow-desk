@@ -124,18 +124,10 @@ fn session_attachments_segments(raw: &str) -> Option<(&'static str, String)> {
     if raw.is_empty() {
         return None;
     }
-    let is_legacy_safe = raw.len() <= 128
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    if is_legacy_safe {
-        Some(("sessions", raw.to_string()))
-    } else {
-        Some((
-            "sessions-v2",
-            af_desk_db::write::sha256_lower_hex(raw.as_bytes()),
-        ))
-    }
+    Some((
+        "sessions-v2",
+        af_desk_db::write::sha256_lower_hex(raw.as_bytes()),
+    ))
 }
 
 fn attachments_dir_if_exists_segments_raw(data_dir: &Path, segments: &[&str]) -> Option<PathBuf> {
@@ -153,9 +145,7 @@ fn attachments_dir_if_exists_segments_raw(data_dir: &Path, segments: &[&str]) ->
         return None;
     }
     let canon_target = fs::canonicalize(&candidate).ok()?;
-    canon_target
-        .starts_with(canon_data.join("chat-attachments"))
-        .then_some(canon_target)
+    (canon_target == candidate).then_some(canon_target)
 }
 
 fn attachments_dir_if_exists_segments(data_dir: &Path, segments: &[&str]) -> Option<PathBuf> {
@@ -182,9 +172,7 @@ pub fn ensure_session_attachments_dir(data_dir: &Path, session_id: &str) -> Opti
         .join(safe_session_id);
     check_attachment_directory(&canon_data, &candidate, true).ok()?;
     let canon_target = fs::canonicalize(&candidate).ok()?;
-    canon_target
-        .starts_with(canon_data.join("chat-attachments"))
-        .then_some(canon_target)
+    (canon_target == candidate).then_some(canon_target)
 }
 
 pub fn is_vision_safe_image_mime(mime: &str) -> bool {
@@ -1651,6 +1639,7 @@ pub struct PendingUploads {
     staged_manifest: Option<StagedRequestManifest>,
     committed: bool,
     published: usize,
+    published_identities: Vec<Option<(u64, u64)>>,
 }
 
 impl PendingUploads {
@@ -1852,10 +1841,56 @@ impl PendingUploads {
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
+            options.custom_flags(libc::O_NOFOLLOW);
         }
         for (dest, bytes) in self.files.iter().zip(&self.contents) {
+            if dest.path.parent() != Some(self.directory.as_path())
+                || dest
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_none_or(|name| !is_single_safe_component(name))
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "attachment destination escapes session directory",
+                ));
+            }
+            check_attachment_directory(&self.data_dir, &self.directory, false)
+                .map_err(|err| std::io::Error::other(err.message))?;
             let mut file = options.open(&dest.path)?;
+            #[cfg(unix)]
+            let file_id = {
+                let meta = file.metadata()?;
+                if !meta.file_type().is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "published attachment is not a regular file",
+                    ));
+                }
+                let id = file_dev_ino(&meta);
+                let link_meta = fs::symlink_metadata(&dest.path)?;
+                if link_meta.file_type().is_symlink()
+                    || !link_meta.file_type().is_file()
+                    || file_dev_ino(&link_meta) != id
+                {
+                    remove_published_file_if_exact(
+                        &self.data_dir,
+                        &self.directory,
+                        &dest.path,
+                        Some(id),
+                    );
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "attachment path changed during publish",
+                    ));
+                }
+                Some(id)
+            };
+            #[cfg(not(unix))]
+            let file_id = None;
             self.published += 1;
+            self.published_identities.push(file_id);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -1872,8 +1907,45 @@ impl PendingUploads {
             return Vec::new();
         }
         self.published = 0;
+        self.published_identities.clear();
         std::mem::take(&mut self.files)
     }
+}
+
+fn remove_published_file_if_exact(
+    data_dir: &Path,
+    directory: &Path,
+    path: &Path,
+    expected_identity: Option<(u64, u64)>,
+) {
+    if check_attachment_directory(data_dir, directory, false).is_err() {
+        return;
+    }
+    if path.parent() != Some(directory) {
+        return;
+    }
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_none_or(|name| !is_single_safe_component(name))
+    {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return;
+    }
+    #[cfg(unix)]
+    if let Some(expected) = expected_identity
+        && file_dev_ino(&meta) != expected
+    {
+        return;
+    }
+    #[cfg(not(unix))]
+    let _ = expected_identity;
+    let _ = fs::remove_file(path);
 }
 
 impl Drop for PendingUploads {
@@ -1886,8 +1958,9 @@ impl Drop for PendingUploads {
             }
             return;
         }
-        for saved in self.files.iter().take(self.published) {
-            let _ = fs::remove_file(&saved.path);
+        for (idx, saved) in self.files.iter().take(self.published).enumerate() {
+            let expected = self.published_identities.get(idx).copied().flatten();
+            remove_published_file_if_exact(&self.data_dir, &self.directory, &saved.path, expected);
         }
     }
 }
@@ -1962,6 +2035,7 @@ fn stage_chat_attachments(
         staged_manifest: None,
         committed: false,
         published: 0,
+        published_identities: Vec::new(),
     };
     let mut metadata_values = Vec::with_capacity(prepared.len());
     for entry in prepared {
@@ -2949,12 +3023,15 @@ fn check_attachment_directory(
     directory: &Path,
     create: bool,
 ) -> Result<(), AttachmentError> {
+    let canon_data = fs::canonicalize(data_dir).map_err(storage_error)?;
     let mut cur = data_dir.to_path_buf();
+    let mut expected_canon = canon_data;
     for seg in directory
         .strip_prefix(data_dir)
         .expect("attachment under data directory")
     {
         cur.push(seg);
+        expected_canon.push(seg);
         let meta = match fs::symlink_metadata(&cur) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 if !create {
@@ -2977,18 +3054,22 @@ fn check_attachment_directory(
                 "Attachment storage directory is invalid",
             ));
         }
+        if fs::canonicalize(&cur).map_err(storage_error)? != expected_canon {
+            return Err(AttachmentError::new(
+                StatusCode::FORBIDDEN,
+                "attachment_path_escape",
+                "Attachment path escapes expected directory",
+            ));
+        }
         if create {
             set_attachment_dir_mode(&cur);
         }
     }
-    if !fs::canonicalize(&cur)
-        .map_err(storage_error)?
-        .starts_with(data_dir)
-    {
+    if fs::canonicalize(&cur).map_err(storage_error)? != expected_canon {
         return Err(AttachmentError::new(
             StatusCode::FORBIDDEN,
             "attachment_path_escape",
-            "Attachment path escapes desk data directory",
+            "Attachment path escapes expected directory",
         ));
     }
     Ok(())
@@ -3092,7 +3173,15 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let created = ensure_session_attachments_dir(&root, "s-first-turn").expect("created dir");
         assert!(created.is_dir());
-        assert!(created.ends_with(Path::new("chat-attachments/sessions/s-first-turn")));
+        assert!(
+            created
+                .parent()
+                .is_some_and(|p| p.ends_with("chat-attachments/sessions-v2"))
+        );
+        assert_eq!(
+            created.file_name().and_then(|s| s.to_str()),
+            Some(af_desk_db::write::sha256_lower_hex(b"s-first-turn").as_str())
+        );
 
         let ids = ["a.b", "ab", "a_b", "a-b", "Ab", "a__b"];
         let mut dirs = std::collections::BTreeSet::new();
@@ -3100,10 +3189,18 @@ mod tests {
             let ensured = ensure_session_attachments_dir(&root, sid).expect("ensured dir");
             let looked_up = session_attachments_dir_if_exists(&root, sid).expect("lookup dir");
             assert_eq!(ensured, looked_up, "mismatch for {sid}");
+            assert!(
+                ensured
+                    .parent()
+                    .is_some_and(|p| p.ends_with("chat-attachments/sessions-v2"))
+            );
             assert!(dirs.insert(ensured), "collision for {sid}");
         }
         assert_eq!(dirs.len(), ids.len());
 
+        let legacy_ab = root.join("chat-attachments").join("sessions").join("ab");
+        fs::create_dir_all(&legacy_ab).unwrap();
+        fs::write(legacy_ab.join("secret.txt"), b"legacy-a-dot-b").unwrap();
         let legacy_double = root.join("chat-attachments").join("sessions").join("a__b");
         fs::create_dir_all(&legacy_double).unwrap();
         fs::write(legacy_double.join("legacy.txt"), b"legacy-only").unwrap();
@@ -3115,6 +3212,22 @@ mod tests {
         );
         assert!(!dir_underscore.join("legacy.txt").exists());
         assert_ne!(dir_underscore, fs::canonicalize(&legacy_double).unwrap());
+
+        let ab_hash = af_desk_db::write::sha256_lower_hex(b"ab");
+        let ab_fresh_root = std::env::temp_dir().join(format!("af-chat-legacy-ab-{}", new_uuid()));
+        let ab_legacy = ab_fresh_root
+            .join("chat-attachments")
+            .join("sessions")
+            .join("ab");
+        fs::create_dir_all(&ab_legacy).unwrap();
+        fs::write(ab_legacy.join("secret.txt"), b"legacy-a-dot-b").unwrap();
+        assert!(session_attachments_dir_if_exists(&ab_fresh_root, "ab").is_none());
+        let ab_ensured = ensure_session_attachments_dir(&ab_fresh_root, "ab").expect("ab v2");
+        assert!(ab_ensured.ends_with(Path::new(&format!(
+            "chat-attachments/sessions-v2/{ab_hash}"
+        ))));
+        assert!(!ab_ensured.join("secret.txt").exists());
+        assert_ne!(ab_ensured, fs::canonicalize(&ab_legacy).unwrap());
 
         let upper_body = json!({
             "attachments": [{
@@ -3130,6 +3243,18 @@ mod tests {
                 "dataBase64": "bG93ZXI="
             }]
         });
+        let (_, ab_saved) =
+            ingest_chat_attachments(&ab_fresh_root, "sessions", "ab", &lower_body).unwrap();
+        assert_eq!(ab_saved[0].path.parent(), Some(ab_ensured.as_path()));
+        let looked_up_ab = session_attachments_dir_if_exists(&ab_fresh_root, "ab").unwrap();
+        assert_eq!(looked_up_ab, ab_ensured);
+        fs::remove_dir_all(&looked_up_ab).unwrap();
+        assert_eq!(
+            fs::read(ab_legacy.join("secret.txt")).unwrap(),
+            b"legacy-a-dot-b"
+        );
+        fs::remove_dir_all(&ab_fresh_root).unwrap();
+
         let (_, saved_upper) =
             ingest_chat_attachments(&root, "sessions", "Ab", &upper_body).unwrap();
         let (_, saved_lower) =
@@ -3145,6 +3270,10 @@ mod tests {
         assert_ne!(saved_upper[0].path.parent(), saved_lower[0].path.parent());
         assert_eq!(fs::read(&saved_upper[0].path).unwrap(), b"upper");
         assert_eq!(fs::read(&saved_lower[0].path).unwrap(), b"lower");
+        assert_eq!(
+            fs::read(legacy_ab.join("secret.txt")).unwrap(),
+            b"legacy-a-dot-b"
+        );
 
         let (_, saved_dot) =
             ingest_chat_attachments(&root, "sessions", "a.b", &upper_body).unwrap();
@@ -3211,6 +3340,53 @@ mod tests {
             assert!(session_attachments_dir_if_exists(&cross, "Ab").is_none());
             assert!(ensure_session_attachments_dir(&cross, "Ab").is_none());
             fs::remove_dir_all(&cross).unwrap();
+
+            let swap_root = std::env::temp_dir().join(format!("af-chat-swap-{}", new_uuid()));
+            fs::create_dir_all(&swap_root).unwrap();
+            let dir_b = ensure_session_attachments_dir(&swap_root, "beta").expect("beta dir");
+            let beta_secret = dir_b.join("secret.txt");
+            fs::write(&beta_secret, b"beta-secret").unwrap();
+            let hash_a = af_desk_db::write::sha256_lower_hex(b"alpha");
+            let v2_root = swap_root.join("chat-attachments/sessions-v2");
+            let (_, mut pending_pub) =
+                stage_session_uploads(&swap_root, "alpha", &lower_body).expect("stage alpha");
+            std::os::unix::fs::symlink(&dir_b, v2_root.join(&hash_a))
+                .expect("symlink alpha to beta");
+            assert!(session_attachments_dir_if_exists(&swap_root, "alpha").is_none());
+            assert!(ensure_session_attachments_dir(&swap_root, "alpha").is_none());
+            assert!(pending_pub.publish().is_err());
+            drop(pending_pub);
+            assert_eq!(fs::read(&beta_secret).unwrap(), b"beta-secret");
+            assert_eq!(fs::read_dir(&dir_b).unwrap().count(), 1);
+            fs::remove_file(v2_root.join(&hash_a)).unwrap();
+
+            let (_, mut pending_drop) =
+                stage_session_uploads(&swap_root, "alpha", &lower_body).expect("stage alpha drop");
+            pending_drop.publish().expect("publish alpha");
+            let alpha_file = pending_drop.files()[0].path.clone();
+            let alpha_file_name = alpha_file.file_name().unwrap().to_owned();
+            let backup_a = swap_root.join("alpha-backup");
+            fs::rename(v2_root.join(&hash_a), &backup_a).unwrap();
+            let beta_decoy = dir_b.join(&alpha_file_name);
+            fs::write(&beta_decoy, b"beta-decoy").unwrap();
+            std::os::unix::fs::symlink(&dir_b, v2_root.join(&hash_a))
+                .expect("swap alpha to beta before drop");
+            drop(pending_drop);
+            assert_eq!(fs::read(&beta_decoy).unwrap(), b"beta-decoy");
+            fs::remove_file(v2_root.join(&hash_a)).unwrap();
+            fs::rename(&backup_a, v2_root.join(&hash_a)).unwrap();
+
+            let (_, mut pending_ino) =
+                stage_session_uploads(&swap_root, "alpha", &lower_body).expect("stage alpha inode");
+            pending_ino.publish().expect("publish alpha inode");
+            let published_path = pending_ino.files()[0].path.clone();
+            let replacement = published_path.with_extension("replacement");
+            fs::write(&replacement, b"replacement-owner").unwrap();
+            fs::rename(&replacement, &published_path).unwrap();
+            drop(pending_ino);
+            assert_eq!(fs::read(&published_path).unwrap(), b"replacement-owner");
+
+            fs::remove_dir_all(&swap_root).unwrap();
             fs::remove_dir_all(&outside).unwrap();
         }
         fs::remove_dir_all(&root).unwrap();
