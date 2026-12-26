@@ -1170,35 +1170,24 @@ private fun HomeIdleCanvas(
             val initialMaterial = remember(activeHost, projectId, canLoad) {
                 if (canLoad) onCachedMaterial(activeHost!!, projectId!!) else null
             }
-            val recent = remember(activeHost, projectId) {
+            val recent = remember(activeHost, projectId, canLoad) {
                 mutableStateOf(initialMaterial)
             }
-            var hasLoadedMaterial by remember(activeHost, projectId) {
-                mutableStateOf(initialMaterial != null)
-            }
-            var awaitingMaterial by remember(activeHost, projectId) {
+            var awaitingMaterial by remember(recent, snapshotTime) {
                 mutableStateOf(canLoad && initialMaterial == null)
             }
             val latestOnReadMaterial by rememberUpdatedState(onReadMaterial)
             val latestOnCachedMaterial by rememberUpdatedState(onCachedMaterial)
-            LaunchedEffect(activeHost, projectId, canLoad, snapshotTime) {
+            LaunchedEffect(recent, snapshotTime) {
                 if (activeHost != null && projectId != null && canReadMaterials) {
                     val cached = latestOnCachedMaterial(activeHost, projectId)
                     if (recent.value == null && cached != null) {
                         recent.value = cached
-                        hasLoadedMaterial = true
-                    }
-                    if (recent.value == null && !hasLoadedMaterial) {
-                        awaitingMaterial = true
+                        awaitingMaterial = false
                     }
                     val material = latestOnReadMaterial(activeHost, projectId)
                     ensureActive()
                     recent.value = material
-                    hasLoadedMaterial = true
-                    awaitingMaterial = false
-                } else if (activeHost == null || projectId == null) {
-                    recent.value = null
-                    hasLoadedMaterial = false
                     awaitingMaterial = false
                 }
             }
