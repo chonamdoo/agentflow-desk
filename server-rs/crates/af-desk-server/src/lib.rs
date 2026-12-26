@@ -94,6 +94,7 @@ pub use af_desk_routes::qa_mcp;
 pub(crate) use af_desk_routes::quota_summary;
 pub use af_desk_routes::readonly_brief_mcp;
 pub(crate) mod report_mcp;
+pub(crate) use af_desk_routes::restart_resume;
 pub use af_desk_routes::room_runner;
 pub use af_desk_routes::root_instruction_fallback;
 pub mod routes_batch1;

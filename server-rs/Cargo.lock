@@ -73,7 +73,6 @@ dependencies = [
  "af-desk-qa-browser",
  "af-protocol",
  "af-redact",
- "af-skill-bundle",
  "bytes",
  "chrono",
  "chrono-tz",
@@ -83,7 +82,6 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "sha2",
  "tokio",
  "url",
  "uuid",
@@ -125,6 +123,8 @@ name = "af-desk-db"
 version = "0.1.0"
 dependencies = [
  "af-desk-db",
+ "af-desk-db-core",
+ "af-desk-db-usage",
  "af-factory-core",
  "af-protocol",
  "af-redact",
@@ -136,6 +136,33 @@ dependencies = [
  "sha2",
  "thiserror",
  "uuid",
+]
+
+[[package]]
+name = "af-desk-db-core"
+version = "0.1.0"
+dependencies = [
+ "af-protocol",
+ "af-redact",
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "af-desk-db-usage"
+version = "0.1.0"
+dependencies = [
+ "af-desk-db-core",
+ "af-protocol",
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -304,7 +331,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "icu_properties",
- "idna",
  "libc",
  "mime_guess",
  "pty-process",
@@ -447,7 +473,6 @@ dependencies = [
  "hyper-util",
  "serde",
  "serde_json",
- "sha2",
  "thiserror",
  "tokio",
  "url",
@@ -458,7 +483,6 @@ dependencies = [
 name = "af-redact"
 version = "0.1.0"
 dependencies = [
- "bytes",
  "http",
  "serde_json",
  "sha2",

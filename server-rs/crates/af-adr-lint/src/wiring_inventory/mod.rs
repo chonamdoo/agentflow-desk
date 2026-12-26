@@ -28,16 +28,50 @@ pub struct ClientHttpCall {
     pub line: usize,
 }
 
+const GPUI_CRATES_DIR: &str = "experiments/desk-gpui/crates";
+
+pub(crate) fn collect_gpui_src_roots(repo_root: &Path) -> Result<Vec<String>, String> {
+    let crates_dir = repo_root.join(GPUI_CRATES_DIR);
+    let meta = fs::symlink_metadata(&crates_dir)
+        .map_err(|err| format!("missing scan root {GPUI_CRATES_DIR}: {err}"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "scan root {GPUI_CRATES_DIR} is not a real directory"
+        ));
+    }
+    let entries = fs::read_dir(&crates_dir)
+        .map_err(|err| format!("failed to list {GPUI_CRATES_DIR}: {err}"))?;
+    let mut roots = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("dir entry error in {GPUI_CRATES_DIR}: {err}"))?;
+        let path = entry.path();
+        let entry_meta = fs::symlink_metadata(&path)
+            .map_err(|err| format!("failed to stat {}: {err}", path.display()))?;
+        if entry_meta.file_type().is_symlink() || !entry_meta.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let src_dir = path.join("src");
+        let Ok(src_meta) = fs::symlink_metadata(&src_dir) else {
+            continue;
+        };
+        if !src_meta.file_type().is_symlink() && src_meta.is_dir() {
+            roots.push(format!("{GPUI_CRATES_DIR}/{name}/src"));
+        }
+    }
+    roots.sort();
+    if roots.is_empty() {
+        return Err(format!("no crate src roots under {GPUI_CRATES_DIR}"));
+    }
+    Ok(roots)
+}
+
 pub fn collect_rust_repo_calls(repo_root: &Path) -> Result<Vec<ClientHttpCall>, String> {
-    let files = collect_repo_sources(
-        repo_root,
-        &[
-            "experiments/desk-gpui/crates/desk-protocol/src",
-            "experiments/desk-gpui/crates/desk-gpui/src",
-        ],
-        &["rs"],
-        is_skipped_rust_path,
-    )?;
+    let roots = collect_gpui_src_roots(repo_root)?;
+    let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+    let files = collect_repo_sources(repo_root, &root_refs, &["rs"], is_skipped_rust_path)?;
     let mut calls = Vec::new();
     for (rel, src) in files {
         calls.extend(extract_rust_calls(&src, &rel)?);

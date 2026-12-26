@@ -5,10 +5,8 @@ use std::path::Path;
 
 use af_redact::redact_sensitive_text_untruncated;
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{AutomationRecord, AutomationRunRecord, PROJECT_SLUG_LIMIT, ProjectRecord};
@@ -88,17 +86,10 @@ pub struct QaArtifactInput<'a> {
     pub bytes: i64,
 }
 
-pub fn now_iso() -> String {
-    Utc::now().to_rfc3339()
-}
-
-pub fn now_millis() -> i64 {
-    Utc::now().timestamp_millis()
-}
-
-pub fn new_uuid() -> String {
-    Uuid::new_v4().to_string()
-}
+pub use af_desk_db_core::{
+    append_event_on_conn, append_serialized_event_on_conn, new_uuid, now_iso, now_millis,
+    sha256_lower_hex, with_write_tx,
+};
 
 pub fn slugify(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -118,41 +109,6 @@ pub fn slugify(input: &str) -> String {
     } else {
         trimmed
     }
-}
-
-pub fn append_event_on_conn(
-    conn: &Connection,
-    session_id: Option<&str>,
-    event_type: &str,
-    payload: &Value,
-) -> Result<i64, DbError> {
-    append_serialized_event_on_conn(conn, session_id, event_type, payload)
-}
-
-fn append_serialized_event_on_conn(
-    conn: &Connection,
-    session_id: Option<&str>,
-    event_type: &str,
-    payload: &impl serde::Serialize,
-) -> Result<i64, DbError> {
-    let payload_str = serde_json::to_string(payload)?;
-    let ts = now_iso();
-    conn.execute(
-        "INSERT INTO events (session_id, type, payload, ts) VALUES (?1, ?2, ?3, ?4)",
-        params![session_id, event_type, payload_str, ts],
-    )?;
-    let seq = conn.last_insert_rowid();
-    if let Some(sid) = session_id {
-        conn.execute(
-            "INSERT INTO session_event_head (session_id, seq, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(session_id) DO UPDATE SET
-               seq = MAX(session_event_head.seq, excluded.seq),
-               updated_at = excluded.updated_at",
-            params![sid, seq, now_millis()],
-        )?;
-    }
-    Ok(seq)
 }
 
 pub fn write_json_atomic(path: &Path, val: &Value) -> Result<(), DbError> {
@@ -188,22 +144,6 @@ fn write_atomic_json_file(path: &Path, val: &Value, durable: bool) -> Result<(),
         let _ = fs::remove_file(tmp);
     }
     result
-}
-
-pub fn sha256_lower_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
-}
-
-pub fn with_write_tx<T>(
-    conn: &Connection,
-    f: impl FnOnce(&Connection) -> Result<T, DbError>,
-) -> Result<T, DbError> {
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let val = f(&tx)?;
-    tx.commit()?;
-    Ok(val)
 }
 
 fn unique_project_slug(conn: &Connection, base_slug: &str) -> Result<String, DbError> {

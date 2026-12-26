@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.FilterPill
 import com.agentflow.mobile.core.designsystem.components.HeaderActionButton
 import com.agentflow.mobile.core.designsystem.components.MonoTag
@@ -188,13 +189,9 @@ fun BoardScreen(
 
         if (state.authExpired) {
             item {
-                EmptyStateCard(
-                    title = "다시 연결이 필요합니다",
-                    body = state.errorMessage ?: "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
-                    actionLabel = "기기 다시 연결",
-                    onAction = onOpenPairing,
-                    secondaryActionLabel = "다시 시도",
-                    onSecondaryAction = onRetry,
+                NaraReconnectionNote(
+                    draftCleared = false,
+                    onReconnect = onOpenPairing,
                 )
             }
             return@ScreenList

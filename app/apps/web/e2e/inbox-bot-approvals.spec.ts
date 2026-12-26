@@ -82,7 +82,7 @@ test("the confirm list shows every waiting bot approval its count includes", asy
     await page.goto(server.launchUrl);
     for (const theme of ["dark", "light"]) {
       await api("PATCH", "/settings", { appearance: { theme } });
-      for (const width of [390, 1440]) {
+      for (const width of [320, 390, 1440]) {
         await page.setViewportSize({ width, height: 900 });
         await page.goto(`${server.url}/inbox`);
         await expect(page.locator("html")).toHaveClass(theme === "dark" ? /dark/ : /^(?!.*dark)/);
@@ -90,7 +90,11 @@ test("the confirm list shows every waiting bot approval its count includes", asy
         const count = width < 768 ? "mobile-tab-inbox-count" : "sidebar-inbox-total-badge";
         await expect(page.getByTestId(count)).toHaveText("4");
         const name = `inbox-ko-${theme}-${width}.png`;
-        await page.screenshot({ path: info.outputPath(name), fullPage: true });
+        await page.screenshot({
+          path: info.outputPath(name),
+          fullPage: true,
+          animations: "disabled",
+        });
       }
     }
 
@@ -130,6 +134,14 @@ test("the confirm list shows every waiting bot approval its count includes", asy
     await expect(page.getByTestId("mobile-tab-inbox-count")).toHaveText("2");
     await expect(cards).toBeVisible();
     expect(await cards.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+
+    const scrollArea = page.getByTestId("inbox-scroll");
+    for (const width of [320, 390, 768, 1024, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await expect(scrollArea).toBeVisible();
+      const overflow = await scrollArea.evaluate((el) => el.scrollWidth - el.clientWidth);
+      expect(overflow, `inbox-scroll overflow at ${width}px`).toBeLessThanOrEqual(1);
+    }
   } finally {
     await server.stop();
   }
@@ -151,7 +163,7 @@ test("a run stopped by a move can only be cancelled", async ({ page }, info) => 
     ] as const) {
       for (const theme of ["dark", "light"]) {
         await api("PATCH", "/settings", { appearance: { language, theme } });
-        for (const width of [390, 1440]) {
+        for (const width of [320, 390, 1440]) {
           await page.setViewportSize({ width, height: 900 });
           await page.goto(`${server.url}/inbox`);
           await expect(cards).toHaveCount(1);
@@ -159,7 +171,11 @@ test("a run stopped by a move can only be cancelled", async ({ page }, info) => 
           await expect(cards.getByRole("button")).toHaveText([label]);
           expect(await cards.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
           const name = `stopped-run-${language}-${theme}-${width}.png`;
-          await page.screenshot({ path: info.outputPath(name), fullPage: true });
+          await page.screenshot({
+            path: info.outputPath(name),
+            fullPage: true,
+            animations: "disabled",
+          });
         }
       }
     }

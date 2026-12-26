@@ -14,6 +14,7 @@ use syn::{
 use crate::Violation;
 use crate::diff::{DiffSource, FileDiff, FileStatus, HunkLine, validate_git_ref_arg};
 use crate::lexer::{Language, lex_source};
+use crate::w7b1_ratchets::is_desk_db_src_path;
 
 pub const UNSHIP_TRIGGER: &str = "Remove server-rs/crates/af-adr-lint/src/dead_write.rs, its CLI flags in af-adr-lint, tools/dead-write-baseline.json, and its check-adr-ci.sh hook once settings keys are generated from a single schema so unread keys fail at compile time (ADR-0035 §6.6).";
 pub const DEAD_WRITE_RULE: &str = "ADR-0035-DEAD-WRITE";
@@ -910,7 +911,7 @@ fn collect_test_only_pub_fns(files: &[ParsedRustFile], findings: &mut Vec<DeadWr
 
     for file in files {
         let is_target_crate = (file.rel.starts_with("server-rs/crates/af-desk-server/src/")
-            || file.rel.starts_with("server-rs/crates/af-desk-db/src/"))
+            || is_desk_db_src_path(&file.rel))
             && !file.is_test_file;
         let mut part = AstPartitioner::new(&file.rel, is_target_crate);
         part.visit_items(&file.ast.items, file.is_test_file);
@@ -967,7 +968,7 @@ fn collect_dead_db_columns(
         part.visit_items(&file.ast.items, false);
         for (line, lit) in part.prod.string_literals {
             let expanded = expand_local_str_consts(&lit, &local_consts);
-            if file.rel.starts_with("server-rs/crates/af-desk-db/src/") {
+            if is_desk_db_src_path(&file.rel) {
                 parse_sql_schema(&expanded, &mut tables);
             }
             prod_sql_literals.push((file.rel.clone(), line, expanded));
@@ -1661,7 +1662,7 @@ fn collect_dead_setting_keys(
             continue;
         }
         if file.rel.starts_with("server-rs/crates/af-desk-server/src/")
-            || file.rel.starts_with("server-rs/crates/af-desk-db/src/")
+            || is_desk_db_src_path(&file.rel)
         {
             let mut part = AstPartitioner::new(&file.rel, false);
             part.visit_items(&file.ast.items, false);

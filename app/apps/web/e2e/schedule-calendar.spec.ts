@@ -46,6 +46,7 @@ for (const [zone, local, calendarDate] of [
         await page.goto(server.launchUrl);
         await page.goto(`${server.url}/schedules`);
         const calendar = page.getByTestId("schedule-calendar");
+        await expect(calendar).toHaveAttribute("data-part", "cal");
         await expect(calendar.getByText("Local midnight", { exact: true })).toBeVisible();
         const event = calendar.locator('time[datetime="2026-12-31T15:30:00Z"]');
         await expect(event).toHaveText(local);

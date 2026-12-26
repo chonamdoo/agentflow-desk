@@ -1,0 +1,36 @@
+const FLT=[['','전체'],['run','진행 중'],['wait','답 기다림'],['new','안 읽음']],CVS=['J21','J30','J16','J05','J06','J17'],CRUN=['J16','J06'],CNEW=['J30','J16']
+const logH=()=>{const x=sx('chat');return x?.log?x.log():jj().add[S.mo]()}
+const busy=()=>/class="run (run|team going) /.test(logH())
+const cst=(k,f)=>f=='run'?!S.halt&&(k==S.job?busy():CRUN.includes(k)):f=='wait'?!!nneed(k):f=='new'?CNEW.includes(k)&&k!=S.job&&!S.rd?.[k]:true
+const fcap=()=>sh('pick','거르기 캡슐',FLT.map(([f,t])=>`<button data-a="flt:${f}" aria-pressed="${(S.flt||'')==f}"><span>${t}</span><em class="num">${CVS.filter(k=>cst(k,f)).length}</em></button>`).join(''),'flt','div','role="group" aria-label="대화 거르기"')
+const cmk=(k,n)=>n?`<em class="n1">${n}</em>`:cst(k,'run')?SPN:cst(k,'new')?'<i class="nwd" role="img" aria-label="안 읽음"></i>':''
+
+const WQO=['글자 크기도 봐 줘','끝나면 PR 만들어 줘'],wqM=()=>S.wq?.[S.job]||[]
+const WQL=()=>[...(S.wqo===0?[]:WQO),...wqM().slice(0,-1).map(x=>x.t)]
+const wqB=(x,n)=>sh('msg','대기 말',`<p class="me">${x.t}</p><div class="wqa"><span role="status">${x.h?'답이 끝나면 보내요':'대기 중'}</span><button class="lk" data-a="wqn:${n}" aria-describedby="wqd${n}">지금 보내기</button><button class="lk" data-a="wqh:${n}" aria-pressed="${!!x.h}">끝난 뒤</button>${LK('wqx:'+n,'취소')}</div><p class="wqd" id="wqd${n}">지금 보내면 하던 답을 멈춰요</p>`,'wq')
+const wqS=()=>{const L=wqM();return busy()?L.slice(-1).map(x=>wqB(x,L.length-1)).join(''):L.map(x=>C.me(x.t)).join('')}
+const snw=()=>(S.said[S.job]||[]).some(x=>x.t&&x.mo===S.mo)
+const stpH=h=>snw()?h.replace(/class="run (run|team going) ([\s\S]*?)<i class="ld run"><i class="spin"[^>]*><\/i><\/i>([\s\S]*?<time class="num">)/g,(_,k,a,b)=>`class="run ${k=='run'?'stop':'team'} ${a}<i class="ld ok">${i('stop',16)}</i>${b}멈춤 · `):h
+const sdS=()=>(S.said[S.job]||[]).map(x=>x.t?C.me(x.t)+sh('msg','작은 글','하던 답을 멈추고 보냈어요','wqd mt1','p'):C.me(x)).join('')+(snw()?C.run(jj().w,'보낸 말에 답하는 중','방금','run'):'')
+const wqT=n=>S.wq[S.job].splice(+n,1)[0]
+
+const turn=(w,n,time,L)=>C.run(w,`완료 · 도구 ${n}회`,time,'done',L.map(x=>`<div class="sh"><span>${x[0]}</span><b class="num">${x[1]}</b></div>`).join(''))
+const EXE=/\.(sh|app|command)$/i
+const fileR=([n,s,ic])=>{const x=EXE.test(n),a=!x?'pan:out':ph()?al('이 파일은 여기서 실행하지 않아요',`${n} 파일은 컴퓨터에서 명령을 실행할 수 있어요. 여기서는 내용만 볼 수 있어요.`,'내용 보기','','pan:out'):al('이 파일은 바로 실행하지 않아요',`${n} 파일은 이 컴퓨터에서 명령을 실행할 수 있어요. 위치를 연 다음 내용을 먼저 확인해 주세요.`,'Finder에서 보기','Finder에서 파일 위치를 열었어요');return`<div class="srv ofr">${pt('row',`<i class="ofi">${i(x?'shield':ic,20)}</i><span class="tx"><b>${n}</b><small>${s}</small></span>${x?'':i('r',16)}`,'rw','button',`data-shape="파일 줄" data-a="${a}"`)}${x&&!ph()?LK('toast:Finder에서 파일 위치를 열었어요','Finder에서 보기'):''}</div>`}
+const fileG=L=>sh('out','파일 묶음',`<div class="ofh">${i('folder',16)}<b>파일 ${L.length}개 만듦</b></div>${L.map(fileR).join('')}${L.some(x=>EXE.test(x[0]))?`<p class="ofn">실행할 수 있는 파일은 앱에서 바로 실행하지 않아요.${ph()?' 컴퓨터에서 확인해 주세요.':''}</p>`:''}`,'ofl')
+
+const TDX={J05:'걸음 수 기록 바로잡기',J06:'고칠 테스트 98개',J17:'막내에게 다시 묻기',J16:'자막 확인'}
+const runT=()=>(stpH(logH())+sdS()).match(/class="run (?:run|team going)[^>]*>[\s\S]*?<span class="rt">([^<]+)[\s\S]*?<time class="num">([^<]*)/)
+const dkL=()=>{const L=[],h=hostR(),k=hkind(h),j=jj();if(S.cd=='off')return L
+if(k){const[t,,n]=HTX[k](h);L.push(['note','자원 부족 한 줄',i('warn',20),t,(k=='disk'?n.slice(0,1):n).filter(Boolean).join(' · '),'sheet:pan'])}
+if(S.cd||nd())return L
+if(DRV()&&!S.pan)L.push(['view','화면 한 줄',i('globe',20),`${lvD()[1]} 화면을 다루는 중`,lvD()[2],'go:x_live'])
+const r=runT();if(r&&j.flow.length)L.push(['run','진행 카드',SPN,r[1],`${j.flow[j.cur[S.mo]][0]} ${j.cur[S.mo]+1}/${j.flow.length} · ${r[2]}`,'pan:flow'])
+if(L.length&&on('todo'))L.push(['todo','할 일 카드',i('todo',20),`할 일 ${j.rows.todo[0]}`,`다음: ${TDX[S.job]}`,'pan:todo'])
+return L}
+const dkC=([p,s,ic,t,v,a],more)=>pt(p=='todo'?'row':p,`<i class="ld">${ic}</i><span class="tx"><b title="${esq(t)}">${t}</b>${v?`<small class="num" title="${esq(v)}">${v}</small>`:''}</span>${more?`<em class="num">외 ${more}</em>${i('d',16)}`:i('r',16)}`,'rw ovi dkc','button',`data-shape="${s}" data-a="${more?'open:dk':a}"${more?' aria-expanded="false"':''}`)
+const dkV=(L,op)=>!L.length?'':L.length<2?`<div class="dks">${dkC(L[0])}</div>`:op?`<div class="dks op"><button class="dkh" data-part="row" data-shape="펼치는 줄" data-a="open:dk" aria-expanded="true"><b>지금 ${L.length}</b><span class="grow"></span><span>접기</span>${i('d',16)}</button><div class="dkl">${L.map(x=>dkC(x)).join('')}</div></div>`:`<div class="dks cl n${Math.min(L.length,3)}">${dkC(L[0],L.length-1)}</div>`
+const dks=()=>dkV(dkL(),!!S.open.dk)
+
+const land=()=>ph()&&(innerHeight<480||!!S.ls&&innerWidth>700)
+const uxk=()=>{const x=S.sx!=null&&S.sx!==''?SIT[S.sx]:null;if(x?.nav&&ph())S.sheet='nav'}

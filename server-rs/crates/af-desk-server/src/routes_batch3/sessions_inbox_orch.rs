@@ -3680,8 +3680,14 @@ pub async fn handle(
                     let raw = crate::session_runner::resolve_raw_session_autonomy_on_db(
                         db, &settings, &current,
                     );
-                    let (last_prompt, last_attachments, last_sender) =
-                        find_last_user_prompt(db, &sid_c, &data_dir_for_rec);
+                    let ((last_prompt, last_attachments, last_sender), recovery_source) =
+                        crate::restart_resume::input_after_restart(
+                            db,
+                            &sid_c,
+                            &data_dir_for_rec,
+                            find_last_user_prompt(db, &sid_c, &data_dir_for_rec),
+                            extract_prompt_text,
+                        )?;
                     let preview_stored_prov = if let Some((_, ref q_tid, _, _)) =
                         db.next_queued_session_turn_with_attachments(&sid_c)?
                     {
@@ -3763,7 +3769,14 @@ pub async fn handle(
                         &current.role,
                         current.project_id.as_deref(),
                     )?;
-                    let val = db.resume_session_recovery(&sid_c)?;
+                    let val = match recovery_source {
+                        crate::restart_resume::RecoverySource::Unchanged => {
+                            db.resume_session_recovery(&sid_c)?
+                        }
+                        crate::restart_resume::RecoverySource::Turn(source_turn_id) => {
+                            db.resume_session_recovery_for_turn(&sid_c, source_turn_id.as_deref())?
+                        }
+                    };
                     if has_live_runner {
                         return Ok((val, None));
                     }

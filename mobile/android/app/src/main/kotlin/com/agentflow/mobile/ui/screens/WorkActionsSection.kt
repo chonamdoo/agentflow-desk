@@ -31,7 +31,7 @@ import com.agentflow.mobile.domain.mvi.WorkActionAttempt
 import com.agentflow.mobile.domain.mvi.WorkActionWait
 
 internal fun workActionsBlockedReason(scope: String, offline: Boolean, authExpired: Boolean = false): String? = when {
-    authExpired -> "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요."
+    authExpired -> ""
     offline -> "연결이 끊겨 지금은 실행할 수 없어요. 다시 연결되면 할 수 있어요."
     !MobileScope.isMobileOwner(scope) -> "이 기기는 보기만 할 수 있어요. 실행하려면 승인·검토 권한으로 다시 연결해 주세요."
     else -> null
@@ -60,11 +60,18 @@ internal fun LazyListScope.workActions(
                 )
                 SecondaryActionButton("다시 확인", onReread, Modifier.fillMaxWidth().testTag("work-action-reread"))
             }
-            Text(
-                blockedReason ?: "모바일은 데스크톱이 허용한 조치만 그대로 실행합니다.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = tokens.fg3,
-            )
+            val footerText = when {
+                blockedReason == null -> "모바일은 데스크톱이 허용한 조치만 그대로 실행합니다."
+                blockedReason.isNotBlank() -> blockedReason
+                else -> null
+            }
+            if (footerText != null) {
+                Text(
+                    footerText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg3,
+                )
+            }
         }
     }
 }

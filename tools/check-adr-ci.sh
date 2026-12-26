@@ -296,32 +296,16 @@ MODEL_MANIFEST_REL="design/model/Cargo.toml"
 MODEL_MANIFEST="$REPO_ROOT/$MODEL_MANIFEST_REL"
 
 SERVER_TEST_TARGETS=(
-  "provider_conformance"
-  "bot_resume_reseed_e2e"
-  "fix_rust_sessions_audit"
-  "mcp_codemode_contract_e2e"
-  "pm_swarm_mcp_e2e"
-  "pm_work_tasks_e2e"
-  "room_skill_mcp_e2e"
   "agy_pm_sandbox_e2e"
-  "dc4_decision_metrics_e2e"
-  "qa_node_report_evidence_real_node_e2e"
-  "projection_hot_journal_e2e"
-  "response_style_redelivery_e2e"
   "git_dir_isolation"
   "af_op_permissions_e2e"
-  "pr_merge_permissions_e2e"
-  "multi_account_session_retention_e2e"
-  "c48_project_agents_hooks_compaction_e2e"
   "lsp_manager_ls2_e2e"
   "lsp_swarm_advisory_ls8_e2e"
-  "bot_dashboard_n01_e2e"
-  "personal_connector_read"
-  "personal_imap_read"
-  "personal_host_recovery"
   "s8_bundle_1"
   "s8_bundle_2"
   "s8_bundle_3"
+  "s8_bundle_4"
+  "s8_bundle_5"
 )
 
 SERVER_LIB_TEST_FILTERS=(
@@ -356,6 +340,8 @@ STAGE10_CARGO_TEST_SPECS=(
   "af-desk-factory|--lib"
   "af-desk-bots|--lib"
   "af-desk-routes|--lib"
+  "af-desk-db-core|--lib"
+  "af-desk-db-usage|--lib"
   "af-desk-db|--lib --test all"
   "af-vault|--test keychain_file --test vault_opt_a"
   "af-tamper-verdict|"
@@ -1183,8 +1169,8 @@ run_stage_10() {
   fi
 
   if [ "$run_all" -eq 1 ] || stage10_substep_is_selected gallery_tokens; then
-    if ! node "$REPO_ROOT/docs/design/agentflow-1215/generate-tokens.mjs" --check; then
-      echo "check-adr-ci.sh: Stage 10 failed (run node docs/design/agentflow-1215/generate-tokens.mjs)" >&2
+    if ! node "$REPO_ROOT/tools/generate-mobile-tokens.mjs" --check; then
+      echo "check-adr-ci.sh: Stage 10 failed (run node tools/generate-mobile-tokens.mjs)" >&2
       exit 1
     fi
   else

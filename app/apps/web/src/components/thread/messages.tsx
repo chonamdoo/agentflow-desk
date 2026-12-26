@@ -2,6 +2,7 @@ import { type Attachment, type ItemOf, splitSender } from "@codeden/contracts";
 import { AlertTriangle, Copy, FileArchive, FileText, Film, Music, RotateCcw } from "lucide-react";
 import { useMemo, useState } from "react";
 import { ImageGallery, ImageThumbnail } from "@/components/common/image-viewer";
+import { NaraMsg } from "@/components/nara";
 import { useClient } from "@/lib/api";
 import {
   attachmentFallbackLabel,
@@ -315,16 +316,23 @@ export function UserMessage({
       ) : (
         <>
           {text && (
-            <div className="max-w-[80%] rounded-2xl rounded-br-md bg-message px-3.5 py-2 text-[length:var(--t-message)] leading-[var(--lh-message)] whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-foreground">
-              {text}
-            </div>
+            <NaraMsg
+              sender="user"
+              author=""
+              state="done"
+              content={
+                <span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                  {text}
+                </span>
+              }
+            />
           )}
           {formatted && timestamp && (
             <time
               dateTime={timestamp}
               title={new Date(timestamp).toLocaleString()}
               data-testid="message-timestamp"
-              className="px-1 text-3xs text-muted-foreground/70 tabular-nums"
+              className="px-1 text-3xs text-[var(--fg3)] tabular-nums"
             >
               {formatted}
             </time>
@@ -359,7 +367,12 @@ export function AssistantMessage({
   );
   const shown = stripRenderedA2UiFences(item.text, rendered);
   return (
-    <div className="group relative">
+    <div
+      data-part="msg"
+      data-sender="assistant"
+      data-state={streaming ? "streaming" : "done"}
+      className="group relative"
+    >
       <Markdown streaming={streaming}>{shown}</Markdown>
       {sessionId && rendered.length > 0 && (
         <SessionDecisionSurfaces

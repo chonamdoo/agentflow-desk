@@ -9,16 +9,10 @@ use crate::migrate::{DbError, DeskDb};
 use crate::read::get_session_on_conn;
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 
-/// Open work-item status indicating pending work not yet started.
-pub const WORK_ITEM_STATUS_OPEN: &str = "open";
-/// In-progress work-item status indicating active execution.
-pub const WORK_ITEM_STATUS_IN_PROGRESS: &str = "in_progress";
-/// Blocked work-item status indicating execution is halted on an external dependency or issue.
-pub const WORK_ITEM_STATUS_BLOCKED: &str = "blocked";
-/// Terminal verified-completion status; requires a non-empty `evidence_ref`.
-pub const WORK_ITEM_STATUS_VERIFIED_DONE: &str = "verified_done";
-/// Terminal user-excluded status for items intentionally dropped by the user.
-pub const WORK_ITEM_STATUS_DROPPED_BY_USER: &str = "dropped_by_user";
+pub use af_desk_db_core::{
+    SessionWorkItemRecord, WORK_ITEM_STATUS_BLOCKED, WORK_ITEM_STATUS_DROPPED_BY_USER,
+    WORK_ITEM_STATUS_IN_PROGRESS, WORK_ITEM_STATUS_OPEN, WORK_ITEM_STATUS_VERIFIED_DONE,
+};
 /// Canonical `evidence_ref` recorded when a user confirms completion from the UI.
 pub const WORK_ITEM_USER_CONFIRMED_EVIDENCE: &str = "user_confirmed";
 /// Maximum number of work items allowed per session to prevent unbounded ledger growth.
@@ -87,10 +81,6 @@ const MAX_EVIDENCE_REF_CHARS: usize = 1_000;
 const MAX_WORK_ITEM_ID_CHARS: usize = 128;
 const MAX_IDEMPOTENCY_KEY_CHARS: usize = 128;
 
-fn default_work_item_revision() -> i64 {
-    1
-}
-
 /// Caller authority governing work-item policy enforcement between human REST/UI calls and agent MCP calls.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WorkItemActor {
@@ -107,28 +97,6 @@ impl WorkItemActor {
             Self::AgentMcp => "agent_mcp",
         }
     }
-}
-
-/// Persistent Class A work-item ledger entry anchored to a session and origin turn sequence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionWorkItemRecord {
-    pub id: String,
-    pub session_id: String,
-    pub project_id: Option<String>,
-    pub origin_turn_seq: i64,
-    pub title: String,
-    #[serde(default)]
-    pub assignee: Option<String>,
-    #[serde(default)]
-    pub depends_on: Vec<String>,
-    pub verbatim_constraint: Option<String>,
-    pub status: String,
-    pub evidence_ref: Option<String>,
-    #[serde(default = "default_work_item_revision")]
-    pub revision: i64,
-    pub created_at: String,
-    pub updated_at: String,
 }
 
 /// Persistent audit history entry recorded atomically on every session work-item creation, update, or transition.
@@ -151,21 +119,6 @@ pub struct SessionWorkItemHistoryEntry {
     pub evidence_ref: Option<String>,
     pub idempotency_key: Option<String>,
     pub created_at: String,
-}
-
-impl SessionWorkItemRecord {
-    /// Returns true when the work item remains unfinished and eligible for compaction-resilient reinjection.
-    pub fn is_open_for_reinjection(&self) -> bool {
-        matches!(
-            self.status.as_str(),
-            WORK_ITEM_STATUS_OPEN | WORK_ITEM_STATUS_IN_PROGRESS | WORK_ITEM_STATUS_BLOCKED
-        )
-    }
-
-    /// Returns true when the work item is in a terminal state (`verified_done` or `dropped_by_user`).
-    pub fn is_terminal(&self) -> bool {
-        is_terminal_status(&self.status)
-    }
 }
 
 /// Input payload for creating or updating a session work item.

@@ -9,10 +9,12 @@ autotests = false
 workspace = true
 
 [features]
-synthetic-provider = ["af-protocol/synthetic-provider"]
-test-support = ["rusqlite/functions"]
+synthetic-provider = ["af-protocol/synthetic-provider", "af-desk-db-core/synthetic-provider", "af-desk-db-usage/synthetic-provider"]
+test-support = ["rusqlite/functions", "af-desk-db-core/test-support", "af-desk-db-usage/test-support"]
 
 [dependencies]
+af-desk-db-core = { path = "../af-desk-db-core" }
+af-desk-db-usage = { path = "../af-desk-db-usage" }
 af-factory-core = { path = "../af-factory-core" }
 af-protocol = { path = "../af-protocol" }
 af-redact = { path = "../af-redact" }

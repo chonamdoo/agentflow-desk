@@ -84,14 +84,9 @@ pub(crate) fn bot_routine_compact_counts_key(bot_id: &str, conversation_id: &str
     )
 }
 
-pub(crate) fn table_exists_on_conn(conn: &Connection, table: &str) -> Result<bool, DbError> {
-    let hit: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        [table],
-        |r| r.get(0),
-    )?;
-    Ok(hit)
-}
+pub use af_desk_db_core::{
+    BOT_TURN_LOGIN_PREFIX, normalize_started_by_value, table_exists_on_conn,
+};
 
 pub(crate) fn canonical_bot_id_on_conn(conn: &Connection, bot_id: &str) -> Result<String, DbError> {
     let trimmed = bot_id.trim();
@@ -1067,8 +1062,6 @@ fn session_login_key(session_id: &str, provider: &str) -> String {
 
 const UNKNOWN_SESSION_LOGIN: &str = "null";
 
-pub(crate) const BOT_TURN_LOGIN_PREFIX: &str = "bot_turn_login:";
-
 fn write_bot_turn_login_on_conn(
     conn: &Connection,
     session_id: &str,
@@ -1668,6 +1661,9 @@ pub(crate) fn finalize_aborted_subagents_on_conn(
     cancel_open_tool_calls_on_conn(conn, session_id, now)
 }
 
+const SERVER_RESTARTED_ERROR: &str =
+    r#"{"code":"server_restarted","message":"The server stopped before this turn finished."}"#;
+
 /// Transitions orphaned `'running'`/`'starting'` turns to `'interrupted'` and active sessions to `'idle'` on startup.
 pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize, DbError> {
     let has_stop_reason = {
@@ -1679,19 +1675,22 @@ pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize,
     };
     let tx = conn.unchecked_transaction()?;
     let now = now_iso();
-    let turns_changed = if has_stop_reason {
-        tx.execute(
-            "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?1), stop_reason = ?2 \
+    let turns_changed =
+        if has_stop_reason {
+            tx.execute(
+            "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?1), \
+             error = COALESCE(error, ?2), stop_reason = ?3 \
              WHERE status IN ('running', 'starting')",
-            params![&now, TURN_STOP_REASON_SERVER_RESTART],
+            params![&now, SERVER_RESTARTED_ERROR, TURN_STOP_REASON_SERVER_RESTART],
         )?
-    } else {
-        tx.execute(
-            "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?1) \
+        } else {
+            tx.execute(
+            "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?1), \
+             error = COALESCE(error, ?2) \
              WHERE status IN ('running', 'starting')",
-            [&now],
+            params![&now, SERVER_RESTARTED_ERROR],
         )?
-    };
+        };
     let sessions_changed = tx.execute(
         "UPDATE sessions SET \
          status = CASE \
@@ -1877,43 +1876,6 @@ fn find_turn_by_client_message_id_on_conn(
     )
     .optional()
     .map_err(DbError::from)
-}
-
-fn canonical_started_by_kind(raw: &str) -> &'static str {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("human")
-        || trimmed.eq_ignore_ascii_case("user")
-    {
-        "user"
-    } else if trimmed.eq_ignore_ascii_case("orchestrator") {
-        "orchestrator"
-    } else if trimmed.eq_ignore_ascii_case("pm") {
-        "pm"
-    } else {
-        "automation"
-    }
-}
-
-pub(crate) fn normalize_started_by_value(raw: &Value) -> Value {
-    match raw {
-        Value::Object(obj) => {
-            let mut normalized = obj.clone();
-            let raw_kind = obj
-                .get("kind")
-                .or_else(|| obj.get("type"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let kind = canonical_started_by_kind(raw_kind);
-            if !obj.contains_key("kind") {
-                normalized.remove("type");
-            }
-            normalized.insert("kind".to_string(), Value::String(kind.to_string()));
-            Value::Object(normalized)
-        }
-        Value::String(s) => json!({ "kind": canonical_started_by_kind(s) }),
-        _ => json!({ "kind": "user" }),
-    }
 }
 
 pub fn normalize_forked_from_value(raw: &Value) -> Option<Value> {
@@ -5261,6 +5223,22 @@ impl DeskDb {
     }
 
     pub fn resume_session_recovery(&self, session_id: &str) -> Result<Value, DbError> {
+        self.resume_session_recovery_inner(session_id, None)
+    }
+
+    pub fn resume_session_recovery_for_turn(
+        &self,
+        session_id: &str,
+        source_turn_id: Option<&str>,
+    ) -> Result<Value, DbError> {
+        self.resume_session_recovery_inner(session_id, Some(source_turn_id))
+    }
+
+    fn resume_session_recovery_inner(
+        &self,
+        session_id: &str,
+        source_turn: Option<Option<&str>>,
+    ) -> Result<Value, DbError> {
         let sid = session_id.to_string();
         let now = now_iso();
         self.with_conn(|conn| {
@@ -5304,6 +5282,14 @@ impl DeskDb {
                      VALUES (?1, ?2, ?3, 'queued', ?4, 'resume_recovery')",
                     params![sid, turn_id, thread_id, now],
                 )?;
+                if let Some(source_turn_id) = source_turn {
+                    crate::material_refs::save_recovery_source_tx(
+                        tx,
+                        &sid,
+                        &turn_id,
+                        source_turn_id,
+                    )?;
+                }
                 tx.execute(
                     "UPDATE sessions SET status = 'queued', updated_at = ?2 WHERE id = ?1",
                     params![sid, now],
@@ -6685,7 +6671,7 @@ mod tests {
                 })
             ));
         }
-        let resumable = db.list_resumable_sessions(None).unwrap();
+        let resumable = db.list_resumable_sessions(None, true).unwrap();
         assert!(
             resumable
                 .iter()

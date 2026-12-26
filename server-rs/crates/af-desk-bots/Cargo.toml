@@ -22,7 +22,6 @@ af-desk-qa-browser = { path = "../af-desk-qa-browser" }
 af-desk-db = { path = "../af-desk-db" }
 af-protocol = { path = "../af-protocol" }
 af-redact = { path = "../af-redact" }
-af-skill-bundle = { path = "../af-skill-bundle" }
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 http = "1"
@@ -31,13 +30,12 @@ hyper = { version = "1", features = ["client", "server", "http1"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
-sha2 = "0.10"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 url = "2"
-uuid = { version = "1", features = ["v4", "v5"] }
 chrono-tz = "0.10"
 
 [dev-dependencies]
 af-desk-factory = { path = "../af-desk-factory", features = ["test-support"] }
 af-desk-db = { path = "../af-desk-db", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }
+uuid = { version = "1", features = ["v4", "v5"] }

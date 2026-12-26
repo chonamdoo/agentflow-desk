@@ -287,7 +287,12 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   }
 
   return (
-    <div className="flex h-full flex-col" data-testid="diff-panel">
+    <div
+      className="flex h-full flex-col"
+      data-part="view"
+      data-view-kind="diff"
+      data-testid="diff-panel"
+    >
       <GitBar sessionId={sessionId} title={session?.title ?? session?.purpose ?? "Update"} />
       <div className="flex h-10 shrink-0 items-center gap-1.5 overflow-x-auto border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/70 px-2 whitespace-nowrap scroll-thin pointer-coarse:h-auto pointer-coarse:min-h-12">
         <DropdownMenu>

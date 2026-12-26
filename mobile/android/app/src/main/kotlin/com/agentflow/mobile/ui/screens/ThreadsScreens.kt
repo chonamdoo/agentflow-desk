@@ -72,6 +72,7 @@ import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.DsSwitch
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.GenUiFormFields
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
@@ -245,13 +246,9 @@ fun ThreadsScreen(
         }
         if (authExpired) {
             item(key = "auth-expired", contentType = "empty") {
-                EmptyStateCard(
-                    title = "다시 연결이 필요합니다",
-                    body = errorMessage ?: "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
-                    actionLabel = "기기 다시 연결",
-                    onAction = onOpenPairing,
-                    secondaryActionLabel = "다시 시도",
-                    onSecondaryAction = onRetry,
+                NaraReconnectionNote(
+                    draftCleared = false,
+                    onReconnect = onOpenPairing,
                 )
             }
             return@ScreenList

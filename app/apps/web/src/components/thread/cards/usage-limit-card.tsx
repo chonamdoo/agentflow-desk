@@ -233,7 +233,13 @@ export function UsageLimitCard({
   };
 
   return (
-    <div role="status" className="auth-recovery" data-testid="usage-limit-card">
+    <div
+      role="status"
+      data-part="note"
+      data-tone="failed"
+      className="auth-recovery"
+      data-testid="usage-limit-card"
+    >
       <span>
         <Hourglass aria-hidden="true" className="size-4.5" />
       </span>
@@ -261,7 +267,7 @@ export function UsageLimitCard({
                     aria-pressed={entry === target}
                     disabled={busy}
                     onClick={() => setPicked(entry.account.id)}
-                    className="grid min-h-11 min-w-0 gap-[var(--s1u)] rounded-[var(--r-md)] border border-border px-[var(--s3u)] py-[var(--s2u)] text-left text-sm outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring aria-pressed:border-primary aria-pressed:bg-primary/8"
+                    className="nara-focus-inset grid min-h-11 min-w-0 gap-[var(--s1u)] rounded-[var(--r-md)] bg-[var(--s2)] px-[var(--s3u)] py-[var(--s2u)] text-left text-sm text-[var(--fg2)] outline-none hover:bg-[var(--hov)] hover:text-[var(--fg)] aria-pressed:bg-[var(--sel)] aria-pressed:text-[var(--fg)]"
                   >
                     <b className="truncate font-medium">{nameOf(entry)}</b>
                     <span className="text-2xs text-muted-foreground">

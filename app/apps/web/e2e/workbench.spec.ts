@@ -85,6 +85,7 @@ test("the Files panel finds names and opened text, and attaches once without sen
     await page.keyboard.press("Alt+2");
     const search = page.getByRole("textbox", { name: "파일 찾기" });
     await expect(search).toBeVisible();
+    await expect(page.locator('[data-part="view"][data-view-kind="code"]')).toBeVisible();
     expect((await chunk).ok()).toBeTruthy();
     await search.fill("package.json");
     const tree = page.getByTestId("files-tree");

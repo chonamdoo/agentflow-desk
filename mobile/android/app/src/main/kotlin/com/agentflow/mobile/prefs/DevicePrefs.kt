@@ -83,6 +83,17 @@ class DevicePrefs @Inject constructor(@ApplicationContext context: Context) {
         prefs.edit().putStringSet("notified_approvals", ids).apply()
     }
 
+    fun lastConversation(hostId: String): Pair<String, String>? {
+        val raw = prefs.getString("last_conversation:$hostId", null) ?: return null
+        val sep = raw.indexOf('\t')
+        if (sep <= 0 || sep >= raw.lastIndex) return null
+        return raw.substring(0, sep) to raw.substring(sep + 1)
+    }
+
+    fun setLastConversation(hostId: String, projectId: String, sessionId: String) {
+        prefs.edit().putString("last_conversation:$hostId", "$projectId\t$sessionId").apply()
+    }
+
     private fun update(key: String, value: Boolean, transform: (DevicePrefsState) -> DevicePrefsState) {
         prefs.edit().putBoolean(key, value).apply()
         mutable.value = transform(mutable.value)

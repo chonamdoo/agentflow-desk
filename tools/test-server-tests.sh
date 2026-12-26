@@ -38,7 +38,7 @@ NESTED_BINARIES=(
 HELPER_BINS=(
   "af-skills-mcp desk-skills AFDESK_DESK_SKILLS_BIN af-skills-sync/tests/common/mod.rs"
   "af-journey-runner af-journey-runner AFDESK_JOURNEY_RUNNER_BIN af-desk-server/tests/qa_codemode_mcp_e2e.rs"
-  "af-qa-node qa-node AFDESK_QA_NODE_BIN af-desk-server/tests/qa_node_report_evidence_real_node_e2e.rs"
+  "af-qa-node qa-node AFDESK_QA_NODE_BIN af-desk-server/tests/s8_bundle_5/qa_node_report_evidence_real_node_e2e.rs"
 )
 for entry in "${HELPER_BINS[@]}"; do
   read -r pkg binary variable helper <<< "$entry"

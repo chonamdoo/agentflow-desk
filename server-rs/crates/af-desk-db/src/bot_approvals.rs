@@ -1138,7 +1138,7 @@ impl DeskDb {
         let item_id = format!("item-uq-{}", new_uuid());
         let inbox_id = format!("inb-uq-{}", new_uuid());
 
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -1294,7 +1294,7 @@ impl DeskDb {
         let item_id = validate_request_identifier(input.item_id, "item_id")?;
         let now = now_iso();
 
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -1412,7 +1412,7 @@ impl DeskDb {
             return Ok(Vec::new());
         }
 
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -1467,7 +1467,7 @@ impl DeskDb {
         &self,
         reason: &str,
     ) -> Result<Vec<String>, DbError> {
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 

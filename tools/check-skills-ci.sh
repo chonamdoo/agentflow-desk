@@ -134,14 +134,19 @@ if [[ "${SKIP_CARGO_TESTS}" -eq 0 ]]; then
   E2E_ARGS=(
     --manifest-path "${CARGO_MANIFEST}"
     -p af-desk-server --features test-support
-    --test skill_mcp_bridge_e2e --test room_skill_mcp_e2e --test skills_auto_loader_e2e
-    --test bot_resume_reseed_e2e --test history_paging
-    --test response_style_redelivery_e2e
+    --test skill_mcp_bridge_e2e --test skills_auto_loader_e2e --test history_paging
+  )
+  BUNDLE_E2E_ARGS=(
+    --manifest-path "${CARGO_MANIFEST}"
+    -p af-desk-server --features test-support
+    --test s8_bundle_4 -- room_skill_mcp_e2e:: bot_resume_reseed_e2e:: response_style_redelivery_e2e::
   )
   if [[ "${AF_NO_NEXTEST:-0}" != "1" ]] && command -v cargo-nextest >/dev/null 2>&1; then
     cargo nextest run --locked --config-file "${REPO_ROOT}/server-rs/.config/nextest.toml" "${E2E_ARGS[@]}"
+    cargo nextest run --locked --config-file "${REPO_ROOT}/server-rs/.config/nextest.toml" "${BUNDLE_E2E_ARGS[@]}"
   else
     cargo test --locked "${E2E_ARGS[@]}"
+    cargo test --locked "${BUNDLE_E2E_ARGS[@]}"
   fi
 fi
 cargo build --locked --manifest-path "${CARGO_MANIFEST}" \

@@ -575,7 +575,7 @@ function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }
             <details key={session.id} className="group pt-(--s0_5u)">
               <summary
                 data-testid="session-compaction-toggle"
-                className="inline-flex cursor-pointer list-none items-center gap-(--s1u) rounded-[var(--r-sm)] text-2xs font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 pointer-coarse:min-h-[var(--sz-control-lg)] [&::-webkit-details-marker]:hidden"
+                className="nara-focus-inset inline-flex cursor-pointer list-none items-center gap-(--s1u) rounded-[var(--r-sm)] text-2xs font-medium text-[var(--fg3)] outline-none hover:text-[var(--fg)] pointer-coarse:min-h-[var(--sz-control-lg)] [&::-webkit-details-marker]:hidden"
               >
                 <ChevronDown
                   aria-hidden="true"

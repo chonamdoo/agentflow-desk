@@ -732,11 +732,18 @@ impl DeskDb {
     pub fn list_resumable_sessions(
         &self,
         allowed_project_ids: Option<&[String]>,
+        include_restart_cut: bool,
     ) -> Result<Vec<ResumableSessionItem>, DbError> {
         self.with_conn(|conn| {
             let in_projects = in_allowed_projects("project_id", 1);
+            let restart_cut = if include_restart_cut {
+                crate::restart_cut::CUT_BY_RESTART_SQL
+            } else {
+                "0"
+            };
             let sql = format!(
-                "SELECT id, project_id, title, role, status, provider, account_id, updated_at
+                "SELECT id, project_id, title, role, status, provider, account_id, updated_at,
+                        {restart_cut} AS cut_by_restart
                  FROM sessions
                  WHERE archived_at IS NULL
                    AND status != 'archived'
@@ -752,13 +759,19 @@ impl DeskDb {
                                  AND turns.status IN ('running', 'starting', 'queued')
                            )
                        )
+                       OR cut_by_restart
                    )
                  ORDER BY updated_at DESC, created_at DESC
                  LIMIT 200"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([allowed_projects_param(allowed_project_ids)], |r| {
-                let status: String = r.get(4)?;
+                let cut_by_restart: bool = r.get(8)?;
+                let status: String = if cut_by_restart {
+                    "interrupted".to_string()
+                } else {
+                    r.get(4)?
+                };
                 let reason = if status == "interrupted" {
                     "interrupted".to_string()
                 } else {
