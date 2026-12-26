@@ -2,16 +2,17 @@
 @testable import AgentFlowData
 import AgentFlowDomain
 @testable import AgentFlowFeatures
+import AppKit
+import os
 import SwiftUI
 import XCTest
 
-private final class FollowClock: @unchecked Sendable {
-    private let lock = NSLock()
-    private var elapsed: TimeInterval = 0
+private final class FollowClock: Sendable {
+    private let elapsed = OSAllocatedUnfairLock<TimeInterval>(initialState: 0)
     private let started = Date()
 
-    func advance(_ seconds: TimeInterval) { lock.withLock { elapsed += seconds } }
-    func now() -> Date { lock.withLock { started.addingTimeInterval(elapsed) } }
+    func advance(_ seconds: TimeInterval) { elapsed.withLock { $0 += seconds } }
+    func now() -> Date { elapsed.withLock { started.addingTimeInterval($0) } }
 }
 
 private struct FollowCalendars: PersonalCalendarBusyProviding {
@@ -415,6 +416,63 @@ final class PersonalQueryFollowTests: XCTestCase {
         await readOnce(store)
         XCTAssertTrue(desk.server.requests(presence).isEmpty)
         XCTAssertTrue(desk.server.requests(pending).isEmpty)
+    }
+
+    func testEndedAndPendingQueriesRenderAndFitAt320pt() async throws {
+        let desk = try await ScreenActionDesk()
+        let store = makeStore(desk)
+        await store.setPresenceOnline(true)
+        ask(desk, ["ask-ended", "ask-open"])
+        await readOnce(store)
+        ask(desk, ["ask-open"])
+        await readOnce(store)
+        XCTAssertEqual(store.endedQueries.map(\.requestId), ["ask-ended"])
+        XCTAssertEqual(store.pendingQueries.map(\.requestId), ["ask-open"])
+
+        let screen = HostedScreen(PersonalDeviceHubView(store: store))
+        defer { screen.close() }
+        XCTAssertNotNil(screen.element("personal-query-ended-ask-ended"))
+        XCTAssertNotNil(screen.element("personal-query-deny-ask-open"))
+        XCTAssertNil(screen.element("personal-query-deny-ask-ended"))
+
+        let captureDir = ProcessInfo.processInfo.environment["AF_CAPTURE_PERSONAL_QUERY_DIR"]
+            .flatMap { $0.isEmpty ? nil : $0 }
+        if let captureDir {
+            try FileManager.default.createDirectory(atPath: captureDir, withIntermediateDirectories: true)
+        }
+        for (name, scheme, width) in [
+            ("personal-query-light-320.png", ColorScheme.light, CGFloat(320)),
+            ("personal-query-dark-320.png", ColorScheme.dark, CGFloat(320)),
+            ("personal-query-light-375.png", ColorScheme.light, CGFloat(375)),
+            ("personal-query-dark-375.png", ColorScheme.dark, CGFloat(375))
+        ] {
+            let height: CGFloat = width == 320 ? 1160 : 1040
+            let root = PersonalDeviceHubView(store: store)
+                .frame(width: width, height: height)
+                .environment(\.colorScheme, scheme)
+            let host = NSHostingView(rootView: root)
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+            window.contentView = host
+            host.frame = NSRect(x: 0, y: 0, width: width, height: height)
+            host.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            XCTAssertGreaterThan(host.fittingSize.height, 0)
+            XCTAssertLessThanOrEqual(host.fittingSize.width, width)
+            if let captureDir,
+               let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                host.cacheDisplay(in: host.bounds, to: rep)
+                let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                XCTAssertGreaterThan(png.count, 0)
+                try png.write(to: URL(fileURLWithPath: "\(captureDir)/\(name)"))
+            }
+            window.orderOut(nil)
+        }
     }
 }
 #endif
