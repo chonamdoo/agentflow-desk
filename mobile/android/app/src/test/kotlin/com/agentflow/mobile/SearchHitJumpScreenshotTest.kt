@@ -82,7 +82,6 @@ class SearchHitJumpScreenshotTest {
                 }
             }
         }
-        compose.onNodeWithText("찾은 메시지와 최근 대화만 불러왔어요.").assertIsDisplayed()
         compose.onNodeWithText("찾을바늘 첫 지시").assertIsDisplayed()
         compose.onNodeWithText("중간 대화는 생략했어요").assertIsDisplayed()
 
@@ -105,6 +104,30 @@ class SearchHitJumpScreenshotTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun topBannerShowsWhenWindowHasEarlierTurns() {
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Surface(color = AgentFlowTokens.colors.bg) {
+                    ProjectSessionScreen(
+                        state = baseState().copy(messages = persistentListOf()),
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        onEditInput = {},
+                        onSendMessage = {},
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        onRetry = {},
+                        onBack = {},
+                        focusItemId = null,
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText("찾은 메시지와 최근 대화만 불러왔어요.").assertIsDisplayed()
     }
 
     @Test
