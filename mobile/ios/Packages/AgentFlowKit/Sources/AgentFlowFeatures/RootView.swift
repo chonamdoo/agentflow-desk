@@ -713,7 +713,8 @@ public struct RootView: View {
                 projectsStore: stores.projects,
                 connectionStore: stores.connection,
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
-                hostResourcesStore: stores.hostResources
+                hostResourcesStore: stores.hostResources,
+                liveSurfaceClient: stores.connection.state.workspace?.liveSurfaceClient()
             )
         case .newProjectSession(let projectId, let projectName):
             NewProjectSessionView(

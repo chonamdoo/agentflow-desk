@@ -1,4 +1,5 @@
 import AgentFlowAGUI
+import AgentFlowData
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
@@ -25,6 +26,7 @@ public struct ProjectSessionView: View {
     private let connectionStore: ConnectionStore?
     private let recallClient: (any ConversationRecallClientProtocol)?
     private let hostResourcesStore: HostResourcesStore?
+    private let liveSurfaceClient: LiveSurfaceClient?
     @FocusState private var composerFocused: Bool
 
     public init(
@@ -45,7 +47,8 @@ public struct ProjectSessionView: View {
         projectsStore: ProjectsStore? = nil,
         connectionStore: ConnectionStore? = nil,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
-        hostResourcesStore: HostResourcesStore? = nil
+        hostResourcesStore: HostResourcesStore? = nil,
+        liveSurfaceClient: LiveSurfaceClient? = nil
     ) {
         self.sessionId = sessionId
         self.projectName = projectName
@@ -65,6 +68,7 @@ public struct ProjectSessionView: View {
         self.connectionStore = connectionStore
         self.recallClient = recallClient
         self.hostResourcesStore = hostResourcesStore
+        self.liveSurfaceClient = liveSurfaceClient
     }
 
     @State private var submittedChoiceBlockIds: Set<String> = []
@@ -78,6 +82,7 @@ public struct ProjectSessionView: View {
     @State private var cardDeckExpanded = false
     @State private var earlierQueueExpanded = false
     @State private var showStopConfirm = false
+    @State private var liveSurfaceModel = LiveSurfaceMirrorViewModel()
 
     private static let stopConfirmAlertId = "session-stop-confirm"
     private static let recallSearchSheetId = "session-recall-search"
@@ -323,9 +328,46 @@ public struct ProjectSessionView: View {
             VStack(spacing: AgentFlowSpace.u2) {
                 cardDeckSection(state: state, isTurnInFlight: isTurnInFlight, disconnected: disconnected, palette: palette)
                 queuedMessagesSection(state: state, disconnected: disconnected, palette: palette)
+                if liveSurfaceModel.canDisplayChip {
+                    HStack {
+                        LiveSurfaceMirrorChip(
+                            text: liveSurfaceModel.chipText,
+                            iconName: liveSurfaceModel.activeSurface?.kind.systemIconName ?? "iphone",
+                            action: { liveSurfaceModel.openOverlay(client: liveSurfaceClient) }
+                        )
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                }
                 composerBar(state: state, palette: palette)
             }
         }
+        .task(id: "\(sessionId)-\(hostId ?? "offline")-\(sessionScope?.rawValue ?? "none")") {
+            await liveSurfaceModel.load(
+                sessionId: sessionId,
+                scope: sessionScope,
+                client: liveSurfaceClient
+            )
+        }
+        #if os(iOS)
+        .fullScreenCover(
+            isPresented: Binding(
+                get: { liveSurfaceModel.isShowingOverlay },
+                set: { if !$0 { liveSurfaceModel.closeOverlay() } }
+            )
+        ) {
+            LiveSurfaceMirrorView(viewModel: liveSurfaceModel, client: liveSurfaceClient)
+        }
+        #else
+        .sheet(
+            isPresented: Binding(
+                get: { liveSurfaceModel.isShowingOverlay },
+                set: { if !$0 { liveSurfaceModel.closeOverlay() } }
+            )
+        ) {
+            LiveSurfaceMirrorView(viewModel: liveSurfaceModel, client: liveSurfaceClient)
+        }
+        #endif
         .overlay {
             if showStopConfirm, let alert = sheetCoordinator?.activeAlert, alert.id == Self.stopConfirmAlertId {
                 ZStack {
@@ -351,6 +393,7 @@ public struct ProjectSessionView: View {
             store.send(.open(sessionId: sessionId, projectName: projectName, cachedSession: cachedSession))
         }
         .onDisappear {
+            liveSurfaceModel.disconnect()
             dismissStopConfirmation()
             closeRecallSearch()
             closeMaterialPicker()
