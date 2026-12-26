@@ -576,7 +576,7 @@ function OrchestratorEmpty({
               <section
                 data-testid="home-pending-approvals"
                 aria-label="확인이 필요한 요청"
-                className="mb-4 rounded-[var(--r-xl)] border border-[var(--needs,var(--border))]/40 bg-[var(--s1,var(--card))] p-[var(--s4u)]"
+                className="mb-4 rounded-[var(--r-xl)] border border-border bg-[var(--s1,var(--card))] p-[var(--s4u)]"
               >
                 <div className="mb-[var(--s2u)] flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs font-semibold text-[var(--fg,var(--foreground))]">

@@ -1,5 +1,6 @@
 package com.agentflow.mobile
 
+import android.Manifest
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.material3.SnackbarHostState
@@ -120,6 +121,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -349,7 +351,9 @@ class UpdatesSettingsViewModelAndUiTest {
 
     @Test
     fun theAlertSettingSaysNothingArrivesWhileTheAppIsClosed() {
-        val workspaceVm = WorkspaceViewModel(FakeWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+        val app = RuntimeEnvironment.getApplication()
+        Shadows.shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val workspaceVm = WorkspaceViewModel(FakeWorkspace(), DevicePrefs(app))
         composeRule.setContent {
             AgentFlowTheme {
                 SettingsScreen(

@@ -1016,7 +1016,7 @@ export function ProviderAccountsSettings({
                 >
                   연결 문제 확인
                   {uniqueRecoveryIssues.length > 0 && (
-                    <span className="ml-[var(--s1u)] rounded-full bg-[var(--needs)]/15 px-[var(--s1_5u)] text-2xs font-semibold text-[var(--needs)]">
+                    <span className="ml-[var(--s1u)] rounded-full border border-border bg-[var(--s2)] px-[var(--s1_5u)] text-2xs font-semibold text-[var(--needs)] tabular-nums">
                       {uniqueRecoveryIssues.length}
                     </span>
                   )}
@@ -1409,7 +1409,7 @@ export function ProviderAccountsSettings({
                   if (!recovery) return null;
                   return (
                     <div
-                      className="rounded-md border border-[var(--needs)]/40 bg-[var(--needs)]/10 p-[var(--s3u)]"
+                      className="rounded-md border border-border bg-[var(--s2)] p-[var(--s3u)]"
                       data-testid="account-detail-recovery"
                     >
                       <div className="flex items-center gap-[var(--s1_5u)] font-medium text-foreground">
