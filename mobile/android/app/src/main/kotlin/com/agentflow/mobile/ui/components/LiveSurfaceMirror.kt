@@ -31,8 +31,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,8 +64,15 @@ import com.agentflow.mobile.core.model.LiveSurfaceControlOwner
 import com.agentflow.mobile.core.model.LiveSurfaceKey
 import com.agentflow.mobile.core.model.formatLiveSurfaceTime
 import com.agentflow.mobile.viewmodel.LiveSurfaceUiState
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+
+private class DecodedLiveSurfaceFrame(
+    val generation: Long,
+    val frameSeq: Long,
+    val bitmap: Bitmap?,
+)
 
 @Composable
 internal fun LiveSurfaceChip(
@@ -133,6 +140,7 @@ internal fun LiveSurfaceMirrorOverlay(
     onSubmitText: (isComposing: Boolean) -> Unit,
     onCaptureScreenshot: () -> Unit,
     onFrameRendered: (generation: Long, frameSeq: Long) -> Unit = { _, _ -> },
+    decodeDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     if (!state.isOpen || state.activeSurface == null) return
 
@@ -177,6 +185,7 @@ internal fun LiveSurfaceMirrorContent(
     onSubmitText: (isComposing: Boolean) -> Unit,
     onCaptureScreenshot: () -> Unit,
     onFrameRendered: (generation: Long, frameSeq: Long) -> Unit = { _, _ -> },
+    decodeDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     val active = state.activeSurface ?: return
     val tokens = AgentFlowTokens.colors
@@ -198,21 +207,35 @@ internal fun LiveSurfaceMirrorContent(
     val showBack = canInteract && active.actions.back
     val canCapture = frameBytes != null && frameBytes.isNotEmpty() &&
         !state.sensitiveRedacted && !state.isDisconnected && !state.isReconnecting
-    val bitmap by produceState<Bitmap?>(initialValue = null, key1 = frameBytes) {
-        value = if (frameBytes != null && frameBytes.isNotEmpty()) {
-            withContext(Dispatchers.Default) {
-                runCatching { BitmapFactory.decodeByteArray(frameBytes, 0, frameBytes.size) }.getOrNull()
-            }
-        } else {
-            null
-        }
-    }
     val header = state.latestFrameHeader
-    LaunchedEffect(bitmap, header?.generation, header?.frameSeq) {
-        if (bitmap != null && header != null) {
-            onFrameRendered(header.generation, header.frameSeq)
+    val frameGen = header?.generation
+    val frameSeq = header?.frameSeq
+    val hasBytes = frameBytes != null && frameBytes.isNotEmpty()
+    val currentOnFrameRendered by rememberUpdatedState(onFrameRendered)
+    var lastAckedFrame by remember(active.surfaceId) { mutableStateOf<Pair<Long, Long>?>(null) }
+    var decodedFrame by remember(active.surfaceId) { mutableStateOf<DecodedLiveSurfaceFrame?>(null) }
+    LaunchedEffect(frameGen, frameSeq, hasBytes, frameBytes) {
+        if (frameGen == null || frameSeq == null || !hasBytes || frameBytes == null) {
+            decodedFrame = null
+            return@LaunchedEffect
+        }
+        val decoded = withContext(decodeDispatcher) {
+            runCatching { BitmapFactory.decodeByteArray(frameBytes, 0, frameBytes.size) }.getOrNull()
+        }
+        decodedFrame = DecodedLiveSurfaceFrame(
+            generation = frameGen,
+            frameSeq = frameSeq,
+            bitmap = decoded,
+        )
+        val id = frameGen to frameSeq
+        if (lastAckedFrame != id) {
+            lastAckedFrame = id
+            currentOnFrameRendered(frameGen, frameSeq)
         }
     }
+    val bitmap = decodedFrame?.takeIf {
+        header != null && it.generation == header.generation && it.frameSeq == header.frameSeq
+    }?.bitmap
     Surface(
             modifier = Modifier.fillMaxSize().testTag("live-surface-overlay"),
             color = tokens.bg,

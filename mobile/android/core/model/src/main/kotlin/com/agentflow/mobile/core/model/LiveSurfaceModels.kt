@@ -12,6 +12,7 @@ object LiveSurfaceConstants {
     const val CAPABILITY_SURFACE: String = "live.surface"
     const val ERROR_SENSITIVE_SCREEN: String = "sensitive_screen_redacted"
     const val ERROR_STALE_CONTROL_EPOCH: String = "stale_control_epoch"
+    const val ERROR_CONTROL_NOT_HELD: String = "control_not_held"
     const val ERROR_DEVICE_LOCKED: String = "device_locked"
     const val ERROR_FORBIDDEN: String = "forbidden"
 }

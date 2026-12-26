@@ -15,9 +15,14 @@ import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.realtime.LiveSurfaceWsClient
 import com.agentflow.mobile.data.repository.LiveSurfaceRepositoryImpl
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.ui.components.LiveSurfaceChip
 import com.agentflow.mobile.viewmodel.LiveSurfaceConnectionStatus
 import com.agentflow.mobile.viewmodel.LiveSurfaceViewModel
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -29,13 +34,17 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
 class LiveSurfaceServerTest : WiringServerCase() {
-    private fun createLiveSurfaceViewModel(token: String, hostId: String): LiveSurfaceViewModel {
+    private fun createLiveSurfaceRepo(
+        token: String,
+        hostId: String,
+        scope: String = MobileScope.MOBILE_STANDARD.wire,
+    ): LiveSurfaceRepositoryImpl {
         val baseUrl = desks.first().baseUrl
         val host = HostProfile(
             id = hostId,
             displayName = "Live Desk",
             baseUrl = baseUrl,
-            scope = MobileScope.MOBILE_STANDARD.wire,
+            scope = scope,
             transportKind = TailscaleTransportKind.LAN_FALLBACK,
             isActive = true,
             pairedAtEpochMs = System.currentTimeMillis(),
@@ -44,12 +53,22 @@ class LiveSurfaceServerTest : WiringServerCase() {
         val registry = ActiveHostRegistry().apply { update(baseUrl, token, host.id, host.pairedAtEpochMs) }
         val http = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
         val retrofit = NetworkModule.provideRetrofit(http, json)
-        val repo = LiveSurfaceRepositoryImpl(
+        return LiveSurfaceRepositoryImpl(
             hostRepository = hosts,
             api = NetworkModule.provideLiveSurfaceApi(retrofit),
             wsClient = LiveSurfaceWsClient(http),
         )
-        return LiveSurfaceViewModel(repo)
+    }
+
+    private fun createLiveSurfaceViewModel(token: String, hostId: String): LiveSurfaceViewModel =
+        LiveSurfaceViewModel(createLiveSurfaceRepo(token, hostId))
+
+    private fun rawHttpStatus(method: String, path: String, token: String?, body: String? = null): Int {
+        val request = Request.Builder()
+            .url(desks.first().baseUrl.trimEnd('/') + path)
+            .method(method, body?.toRequestBody("application/json".toMediaType()))
+        token?.let { request.header("Authorization", "Bearer $it") }
+        return OkHttpClient().newCall(request.build()).execute().use { it.code }
     }
 
     private fun createLiveSurface(sessionId: String): String = call(
@@ -214,5 +233,55 @@ class LiveSurfaceServerTest : WiringServerCase() {
         } finally {
             compose.runOnIdle { vm.detachSession() }
         }
+    }
+
+    @Test
+    fun readonlyAndUnauthenticatedDevicesAreRefusedAndCannotControl() {
+        val sessionId = createSession("실시간 화면 권한 거부")
+        val surfaceId = createLiveSurface(sessionId)
+        val readonlyToken = pairedToken(MobileScope.MOBILE_READONLY)
+        val invalidRepo = createLiveSurfaceRepo("invalid-token-401", "live-invalid-401")
+        val readonlyRepo = createLiveSurfaceRepo(
+            readonlyToken,
+            "live-readonly-403",
+            scope = MobileScope.MOBILE_READONLY.wire,
+        )
+
+        val unauthList = kotlinx.coroutines.runBlocking { invalidRepo.listSurfaces(sessionId) }
+        assertTrue(unauthList.exceptionOrNull() is UnauthorizedSessionException)
+        val unauthTicket = kotlinx.coroutines.runBlocking { invalidRepo.issueTicket(surfaceId) }
+        assertTrue(unauthTicket.exceptionOrNull() is UnauthorizedSessionException)
+
+        assertEquals(
+            403,
+            rawHttpStatus(
+                method = "POST",
+                path = "/api/sessions/$sessionId/live-surfaces",
+                token = readonlyToken,
+                body = """{"kind":"chrome","viewerMode":"mobile_single","maxFps":10}""",
+            ),
+        )
+        assertEquals(
+            403,
+            rawHttpStatus(
+                method = "DELETE",
+                path = "/api/live-surfaces/$surfaceId",
+                token = readonlyToken,
+            ),
+        )
+        assertEquals(
+            401,
+            rawHttpStatus(
+                method = "POST",
+                path = "/api/sessions/$sessionId/live-surfaces",
+                token = "invalid-token-401",
+                body = """{"kind":"chrome","viewerMode":"mobile_single","maxFps":10}""",
+            ),
+        )
+
+        val readonlyList = kotlinx.coroutines.runBlocking { readonlyRepo.listSurfaces(sessionId).getOrThrow() }
+        assertTrue(readonlyList.single { it.surfaceId == surfaceId }.canControl.not())
+        val readonlyTicket = kotlinx.coroutines.runBlocking { readonlyRepo.issueTicket(surfaceId).getOrThrow() }
+        assertFalse(readonlyTicket.canControl)
     }
 }
