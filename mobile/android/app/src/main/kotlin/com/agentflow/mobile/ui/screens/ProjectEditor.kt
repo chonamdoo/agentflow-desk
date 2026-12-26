@@ -165,7 +165,7 @@ internal fun ProjectEditor(
                             if (revalidation.valid && revalidation.status == StarterIssueRevalidationStatus.OK) {
                                 submit(buildStartEdit(revalidation.item ?: chosenIssue))
                             } else {
-                                issueError = ProjectSessionStarterCopy.sendBlockedMessage(
+                                issueError = ProjectSessionStarterCopy.startSheetBlockedMessage(
                                     status = revalidation.status,
                                     conflictKind = revalidation.conflictKind,
                                     forbiddenKind = revalidation.forbiddenKind,
@@ -312,7 +312,7 @@ internal fun ProjectEditor(
                             )
                         } else if (onLoadStarterIssues != null) {
                             Text(
-                                "연결할 이슈 (선택)",
+                                ProjectSessionStarterCopy.START_SHEET_ISSUES_HEADING,
                                 style = MaterialTheme.typography.labelLarge,
                                 color = tokens.fg2,
                             )
@@ -402,13 +402,13 @@ internal fun ProjectEditor(
                                         )
                                     }
                                     else -> {
-                                        val (message, tone) = ProjectSessionStarterCopy.listStatusNotice(
+                                        val (message, tone) = ProjectSessionStarterCopy.startSheetListStatusNotice(
                                             status = result.status,
                                             forbiddenKind = result.forbiddenKind,
                                             conflictKind = result.conflictKind,
                                         )
                                         NoticeBox(
-                                            title = ProjectSessionStarterCopy.ISSUES_HEADING,
+                                            title = ProjectSessionStarterCopy.START_SHEET_ISSUES_HEADING,
                                             body = message,
                                             tone = tone,
                                             modifier = Modifier.testTag("start-issue-status"),

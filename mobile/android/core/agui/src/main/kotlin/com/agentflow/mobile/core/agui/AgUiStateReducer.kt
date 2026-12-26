@@ -17,6 +17,7 @@ import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 enum class AgUiConnectionStatus {
     IDLE,
@@ -462,9 +463,16 @@ object AgUiStateReducer {
                         }.getOrDefault(state.browserActivity)
                         BotBrowserEventMapper.EVENT_WALL_RESOLVED -> runCatching {
                             if (obj.containsKey("botId")) {
+                                val botId = (obj["botId"] as? JsonPrimitive)
+                                    ?.takeIf { it.isString }
+                                    ?.content
+                                    ?.trim()
+                                    ?.takeIf { it.isNotEmpty() }
+                                    ?: return@runCatching state.browserActivity
                                 BotBrowserActivityReducer.reduceWallResolved(
                                     state.browserActivity,
-                                    BotBrowserEventMapper.parseWallResolved(obj, event.timestamp),
+                                    BotBrowserEventMapper.parseWallResolved(obj, event.timestamp)
+                                        .copy(botId = botId),
                                 )
                             } else {
                                 BotBrowserActivityReducer.reduceWallResolved(

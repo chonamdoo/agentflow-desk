@@ -11,6 +11,7 @@ import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.QaArtifact
 import com.agentflow.mobile.core.model.QaAttempt
 import com.agentflow.mobile.core.model.QaJobState
+import com.agentflow.mobile.core.model.QaNode
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaRequest
 import com.agentflow.mobile.core.model.QaRequestState
@@ -24,6 +25,7 @@ import com.agentflow.mobile.domain.repository.QaRepository
 import com.agentflow.mobile.domain.repository.QaResumeStore
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import com.agentflow.mobile.viewmodel.QaAndHostViewModel
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -327,5 +329,131 @@ class QaAndHostViewModelTest {
         hostRepo.activeProfile.value = hostB
         runCurrent()
         assertTrue(vm.state.value.artifactImages.isEmpty())
+    }
+
+    @Test
+    fun staleResponsesDoNotOverwriteNewerGenerationOrSwitchedHost() = runTest(mainDispatcher) {
+        val hostA = hostProfile("mobile:standard")
+        val hostB = hostA.copy(id = "pair-desk-b", baseUrl = "https://other.tail.ts.net")
+        val hostRepo = object : HostConnectionRepository {
+            override val profiles = MutableStateFlow(listOf(hostA, hostB))
+            override val activeProfile = MutableStateFlow<HostProfile?>(hostA)
+            override val vpnState = MutableStateFlow(VpnTransportState())
+            override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) = Unit
+            override suspend fun switchActiveHost(profileId: String): HostProfile? = activeProfile.value
+            override suspend fun removeProfile(profileId: String) = Unit
+            override suspend fun pairFromPayload(payload: PairingPayload, deviceLabel: String) =
+                Result.failure<HostProfile>(UnsupportedOperationException())
+            override suspend fun probeHost(baseUrl: String, bearerToken: String?) = HostProbeResult(true)
+            override suspend fun activeBearerToken(): String = "tok"
+            override suspend fun signOutActiveDevice() = Result.success(Unit)
+            override suspend fun previewHost(baseUrl: String) = HostPreview()
+        }
+
+        val firstStatus = CompletableDeferred<Result<HostStatus>>()
+        val secondStatus = CompletableDeferred<Result<HostStatus>>()
+        var statusCall = 0
+        val hostModeRepo = object : HostModeRepository {
+            override suspend fun fetchStatus(): Result<HostStatus> {
+                statusCall += 1
+                return when (statusCall) {
+                    1 -> firstStatus.await()
+                    2 -> secondStatus.await()
+                    else -> Result.success(HostStatus(HostMode.NORMAL, true, false, "b"))
+                }
+            }
+            override suspend fun resume(): Result<HostResumeResult> = Result.success(
+                HostResumeResult(ok = true, mode = HostMode.NORMAL, restarting = false),
+            )
+        }
+
+        val firstRequests = CompletableDeferred<Result<List<QaRequest>>>()
+        val secondRequests = CompletableDeferred<Result<List<QaRequest>>>()
+        val thirdRequests = CompletableDeferred<Result<List<QaRequest>>>()
+        var listCall = 0
+
+        val firstNodes = CompletableDeferred<Result<List<QaNode>>>()
+        val secondNodes = CompletableDeferred<Result<List<QaNode>>>()
+        var nodesCall = 0
+
+        val firstDetail = CompletableDeferred<Result<QaRequest>>()
+        val secondDetail = CompletableDeferred<Result<QaRequest>>()
+        var detailCall = 0
+
+        val qaRepo = object : QaRepository {
+            override suspend fun listRequests(projectId: String?, afRun: String?): Result<List<QaRequest>> {
+                listCall += 1
+                return when (listCall) {
+                    1 -> firstRequests.await()
+                    2 -> secondRequests.await()
+                    else -> thirdRequests.await()
+                }
+            }
+            override suspend fun listNodes(): Result<List<QaNode>> {
+                nodesCall += 1
+                return when (nodesCall) {
+                    2 -> firstNodes.await()
+                    3 -> secondNodes.await()
+                    else -> Result.success(emptyList())
+                }
+            }
+            override suspend fun getRequest(requestId: String): Result<QaRequest> {
+                detailCall += 1
+                return when (detailCall) {
+                    1 -> firstDetail.await()
+                    else -> secondDetail.await()
+                }
+            }
+            override suspend fun approveRequest(requestId: String, expectedPayloadSha256: String) =
+                Result.success(sampleRequest())
+            override suspend fun discardRequest(requestId: String) = Result.success(sampleRequest())
+            override suspend fun cancelAttempt(requestId: String, platform: QaPlatform, attempt: Int) =
+                Result.success(QaAttempt(requestId, platform, attempt, QaJobState.CANCELLED))
+            override suspend fun rerunPlatform(requestId: String, platform: QaPlatform) =
+                Result.success(QaAttempt(requestId, platform, 2, QaJobState.QUEUED))
+            override suspend fun downloadArtifact(
+                requestId: String,
+                platform: QaPlatform,
+                attempt: Int,
+                artifact: QaArtifact,
+            ) = Result.failure<EvidenceImage>(UnsupportedOperationException())
+        }
+        val resumeStore = object : QaResumeStore {
+            override val current = MutableStateFlow<QaResumeAnchor?>(null)
+            override fun save(anchor: QaResumeAnchor) { current.value = anchor }
+            override fun clear() { current.value = null }
+        }
+
+        val vm = QaAndHostViewModel(hostRepo, hostModeRepo, qaRepo, resumeStore)
+        runCurrent()
+
+        vm.refreshHostStatus()
+        vm.loadRequests()
+        vm.openDetail("run_old", "req-old", attempt = 1, platform = QaPlatform.ANDROID)
+        vm.openDetail("run_new", "req-new", attempt = 2, platform = QaPlatform.IOS)
+        runCurrent()
+
+        secondStatus.complete(Result.success(HostStatus(HostMode.BOOT_HOLD, true, true, "new")))
+        secondNodes.complete(Result.success(listOf(QaNode(nodeId = "n-new", label = "New", online = true))))
+        secondRequests.complete(Result.success(listOf(sampleRequest().copy(requestId = "req-new"))))
+        secondDetail.complete(Result.success(sampleRequest().copy(requestId = "req-new", afRun = "run_new")))
+        runCurrent()
+
+        firstStatus.complete(Result.success(HostStatus(HostMode.QUARANTINE, true, false, "old")))
+        firstNodes.complete(Result.success(listOf(QaNode(nodeId = "n-old", label = "Old", online = false))))
+        firstRequests.complete(Result.success(listOf(sampleRequest().copy(requestId = "req-old"))))
+        firstDetail.complete(Result.success(sampleRequest().copy(requestId = "req-old", afRun = "run_old")))
+        runCurrent()
+
+        assertEquals(HostMode.BOOT_HOLD, vm.state.value.hostStatus?.mode)
+        assertEquals(listOf("n-new"), vm.state.value.nodes.map { it.nodeId })
+        assertEquals(listOf("req-new"), (vm.state.value.requests as Loadable.Loaded).value.map { it.requestId })
+        assertEquals("req-new", (vm.state.value.detail as Loadable.Loaded).value.requestId)
+
+        hostRepo.activeProfile.value = hostB
+        runCurrent()
+        thirdRequests.complete(Result.success(listOf(sampleRequest().copy(requestId = "req-host-b"))))
+        runCurrent()
+        assertEquals(listOf("req-host-b"), (vm.state.value.requests as Loadable.Loaded).value.map { it.requestId })
     }
 }
