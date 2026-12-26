@@ -57,6 +57,7 @@ import { useI18n } from "@/lib/i18n";
 import { useProject, useSession } from "@/lib/queries";
 import { runnerStatusText } from "@/lib/runner-status";
 import { EXPORT_HINT, useSessionActions } from "@/lib/session-actions";
+import { isWorkSession } from "@/lib/session-filter";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { useToggleRightPanel } from "@/lib/side-chat";
@@ -211,7 +212,7 @@ export function ThreadHeader({
       )}
     >
       <MobileNavButton className="ml-0" />
-      {session.role === "agent" ? (
+      {isWorkSession(session) ? (
         <StatusDot status={session.status} />
       ) : (
         <RoleBadge role={session.role} short />

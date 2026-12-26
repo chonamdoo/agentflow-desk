@@ -44,6 +44,7 @@ import { ago } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useSnapshot } from "@/lib/queries";
 import { canMakeAutomation, useSessionActions } from "@/lib/session-actions";
+import { isWorkSession } from "@/lib/session-filter";
 import { formatCombo, type ShortcutId, shortcut } from "@/lib/shortcuts";
 import { useToggleRightPanel } from "@/lib/side-chat";
 import { useLayoutStore } from "@/stores/layout";
@@ -371,21 +372,19 @@ function CommandPaletteContent({
             ))}
         </CommandGroup>
         <CommandGroup heading={t("palette.groupSessions")}>
-          {data?.sessions
-            .filter((s) => s.role === "agent")
-            .map((s) => (
-              <Row
-                key={s.id}
-                value={`${s.title ?? s.purpose} ${s.workKey} ${projectName(s.projectId) ?? ""}${s.archivedAt ? " archived" : ""}`}
-                icon={<StatusDot status={s.status} />}
-                label={s.title ?? s.purpose}
-                hint={projectName(s.projectId)}
-                badge={s.archivedAt ? t("palette.archived") : undefined}
-                onSelect={run(() =>
-                  navigate({ to: "/sessions/$sessionId", params: { sessionId: s.id } }),
-                )}
-              />
-            ))}
+          {data?.sessions.filter(isWorkSession).map((s) => (
+            <Row
+              key={s.id}
+              value={`${s.title ?? s.purpose} ${s.workKey} ${projectName(s.projectId) ?? ""}${s.archivedAt ? " archived" : ""}`}
+              icon={<StatusDot status={s.status} />}
+              label={s.title ?? s.purpose}
+              hint={projectName(s.projectId)}
+              badge={s.archivedAt ? t("palette.archived") : undefined}
+              onSelect={run(() =>
+                navigate({ to: "/sessions/$sessionId", params: { sessionId: s.id } }),
+              )}
+            />
+          ))}
         </CommandGroup>
         <PaletteTranscripts search={search} close={closeForAction} />
         <CommandSeparator />
