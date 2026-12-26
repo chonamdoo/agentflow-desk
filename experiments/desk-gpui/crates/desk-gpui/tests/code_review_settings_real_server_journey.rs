@@ -1293,11 +1293,12 @@ fn verify_idle_compaction_real_server_journey(cx: &mut App) -> Result<(), String
         start_isolated_desk_server(&root, &data_dir, &fake_home, &empty_bin, token);
     let cfg = DeskConfig::new(&url, token).map_err(|e| format!("config: {e}"))?;
     let client = DeskClient::new(cfg).map_err(|e| format!("client: {e}"))?;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("rt: {e}"))?;
-
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("rt: {e}"))?,
+    );
     let initial = rt
         .block_on(client.get_settings_document())
         .map_err(|e| format!("initial GET /api/settings: {e}"))?;
@@ -1305,27 +1306,55 @@ fn verify_idle_compaction_real_server_journey(cx: &mut App) -> Result<(), String
         return Err("real server must expose compaction.idleCompactEnabled".to_string());
     }
 
+    let dispatched: Arc<Mutex<Vec<(Value, Result<desk_protocol::SettingsDocument, DeskError>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let dispatched_cb = Arc::clone(&dispatched);
+    let client_cb = client.clone();
+    let rt_cb = Arc::clone(&rt);
     let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
     let pane = cx.new(|cx| {
-        let mut p = SettingsPane::new(cx, factory_stop, SettingsPaneCallbacks::default());
+        let mut p = SettingsPane::new(
+            cx,
+            factory_stop,
+            SettingsPaneCallbacks {
+                on_patch_settings: Arc::new(move |patch| {
+                    let result = rt_cb.block_on(client_cb.patch_settings_document(&patch));
+                    if let Ok(mut guard) = dispatched_cb.lock() {
+                        guard.push((patch, result));
+                    }
+                    true
+                }),
+                ..SettingsPaneCallbacks::default()
+            },
+        );
         p.apply_settings_document(initial.clone(), false, cx);
         p
     });
 
-    let updated = rt
-        .block_on(client.patch_settings_document(&json!({
-            "compaction": {
-                "idleCompactEnabled": true,
-                "idleCompactMinUsedPercent": 70
-            }
-        })))
-        .map_err(|e| format!("valid PATCH /api/settings: {e}"))?;
-    if updated.effective_idle_compaction_enabled() != Some(true)
-        || updated.effective_idle_compaction_min_used_percent() != Some(70)
-    {
-        return Err(format!("unexpected PATCH result: {:?}", updated.compaction));
+    pane.update(cx, |p, cx| p.apply_idle_compaction_enabled(true, cx));
+    let (enable_patch, enable_res) = dispatched.lock().expect("dispatched").remove(0);
+    if enable_patch != json!({ "compaction": { "idleCompactEnabled": true } }) {
+        return Err(format!(
+            "expected only idleCompactEnabled patch, got {enable_patch}"
+        ));
     }
-    pane.update(cx, |p, cx| p.apply_settings_document(updated, true, cx));
+    let enable_doc = enable_res.map_err(|e| format!("PATCH idleCompactEnabled failed: {e}"))?;
+    pane.update(cx, |p, cx| p.apply_settings_document(enable_doc, true, cx));
+
+    pane.update(cx, |p, cx| {
+        let mut buf = crate::composer::ComposerBuffer::new();
+        buf.replace_text_in_range(None, "70");
+        p.idle_compaction_min_used_input = buf;
+        p.submit_idle_compaction_min_used(cx);
+    });
+    let (pct_patch, pct_res) = dispatched.lock().expect("dispatched").remove(0);
+    if pct_patch != json!({ "compaction": { "idleCompactMinUsedPercent": 70 } }) {
+        return Err(format!(
+            "expected only idleCompactMinUsedPercent patch, got {pct_patch}"
+        ));
+    }
+    let pct_doc = pct_res.map_err(|e| format!("PATCH idleCompactMinUsedPercent failed: {e}"))?;
+    pane.update(cx, |p, cx| p.apply_settings_document(pct_doc, true, cx));
 
     let refetched = rt
         .block_on(client.get_settings_document())
@@ -1339,13 +1368,24 @@ fn verify_idle_compaction_real_server_journey(cx: &mut App) -> Result<(), String
         ));
     }
 
-    pane.update(cx, |p, cx| p.apply_idle_compaction_min_used(90, cx));
     let err = match rt.block_on(client.patch_settings_document(&json!({
         "compaction": { "idleCompactMinUsedPercent": 91 }
     }))) {
         Ok(_) => return Err("server must reject idleCompactMinUsedPercent=91".to_string()),
-        Err(e) => e.to_string(),
+        Err(DeskError::HttpStatus { status, message }) => {
+            if status != 400 || !message.contains("invalid_compaction_threshold") {
+                return Err(format!(
+                    "expected HTTP 400 invalid_compaction_threshold, got status={status} message={message}"
+                ));
+            }
+            message
+        }
+        Err(other) => {
+            return Err(format!("expected HTTP 400 rejection for 91, got {other:?}"));
+        }
     };
+    pane.update(cx, |p, cx| p.apply_idle_compaction_min_used(85, cx));
+    let _ = dispatched.lock().expect("dispatched").drain(..);
     pane.update(cx, |p, cx| p.apply_settings_error(err, true, cx));
     {
         let p = pane.read(cx);

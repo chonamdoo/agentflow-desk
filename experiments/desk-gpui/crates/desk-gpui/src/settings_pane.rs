@@ -5,7 +5,7 @@ use crate::ui_components::{
     render_wrap_row_between_tight_clamped, render_wrap_row_tight_clamped,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -828,7 +828,7 @@ pub struct SettingsPane {
     pub global_compaction_threshold_input: ComposerBuffer,
     pub idle_compaction_min_used_input: ComposerBuffer,
     pub idle_compaction_error: Option<String>,
-    idle_compaction_pending_patch: bool,
+    pending_patch_is_idle_compaction: VecDeque<bool>,
     pub custom_model_id: ComposerBuffer,
     pub custom_model_label: ComposerBuffer,
     pub http_host_input: ComposerBuffer,
@@ -915,7 +915,7 @@ impl SettingsPane {
                 buf
             },
             idle_compaction_error: None,
-            idle_compaction_pending_patch: false,
+            pending_patch_is_idle_compaction: VecDeque::new(),
             custom_model_id: ComposerBuffer::default(),
             custom_model_label: ComposerBuffer::default(),
             http_host_input: ComposerBuffer::default(),
@@ -1056,15 +1056,22 @@ impl SettingsPane {
     }
 
     fn dispatch_settings_patch(&mut self, patch: Value) -> bool {
+        self.dispatch_settings_patch_kind(patch, false)
+    }
+
+    fn dispatch_settings_patch_kind(&mut self, patch: Value, is_idle_compaction: bool) -> bool {
         let dispatched = (self.callbacks.on_patch_settings)(patch);
         let accepted = self
             .settings_sync
             .apply_patch_dispatch(&mut self.settings, dispatched);
-        if !accepted {
+        if accepted {
+            self.pending_patch_is_idle_compaction
+                .push_back(is_idle_compaction);
+        } else {
             self.response_style_ui
                 .apply_settings_error(&mut self.settings.response_style);
             self.sync_compaction_input();
-            self.sync_idle_compaction_input(true);
+            self.sync_idle_compaction_input(self.settings_sync.pending_patches == 0);
             self.busy = false;
             self.notice = Some((
                 "설정을 불러오는 중입니다. 잠시 후 다시 시도해 주세요.".to_string(),
@@ -1249,22 +1256,24 @@ impl SettingsPane {
         } else {
             false
         };
-        let was_idle_pending = if from_patch || self.settings_sync.pending_patches == 0 {
-            let pending = self.idle_compaction_pending_patch;
-            if from_patch || self.settings_sync.pending_patches == 0 {
-                self.idle_compaction_pending_patch = false;
-                self.idle_compaction_error = None;
-            }
+        let popped_idle = from_patch
+            && self
+                .pending_patch_is_idle_compaction
+                .pop_front()
+                .unwrap_or(false);
+        let any_idle_remaining = self.pending_patch_is_idle_compaction.iter().any(|&v| v);
+        let settled = self.settings_sync.pending_patches == 0;
+        if popped_idle && !any_idle_remaining {
+            self.idle_compaction_error = None;
+        }
+        if from_patch || settled {
             self.sync_compaction_input();
-            self.sync_idle_compaction_input(pending);
+            self.sync_idle_compaction_input(popped_idle && settled);
             self.busy = false;
-            pending
-        } else {
-            false
-        };
+        }
         if from_patch && saved_style {
             self.notice = Some(("응답 말투를 저장했습니다.".to_string(), false));
-        } else if from_patch && was_idle_pending {
+        } else if popped_idle && !any_idle_remaining {
             self.notice = Some(("유휴 압축 설정을 저장했습니다.".to_string(), false));
         }
         cx.notify();
@@ -1278,10 +1287,14 @@ impl SettingsPane {
                 .apply_settings_error(&mut self.settings, true);
             self.response_style_ui
                 .apply_settings_error(&mut self.settings.response_style);
-            let rolled_back_idle = self.idle_compaction_pending_patch;
-            self.idle_compaction_pending_patch = false;
+            let rolled_back_idle = self
+                .pending_patch_is_idle_compaction
+                .pop_front()
+                .unwrap_or(false);
             self.sync_compaction_input();
-            self.sync_idle_compaction_input(rolled_back_idle);
+            self.sync_idle_compaction_input(
+                rolled_back_idle && self.settings_sync.pending_patches == 0,
+            );
             if rolled_back_idle {
                 self.idle_compaction_error = Some(err.clone());
             }
@@ -2540,22 +2553,15 @@ impl SettingsPane {
         if !self.has_idle_compaction_support() {
             return;
         }
-        let min_used = self
-            .settings
-            .effective_idle_compaction_min_used_percent()
-            .unwrap_or(IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT);
         self.settings.compaction.idle_compact_enabled = Some(enabled);
-        self.settings.compaction.idle_compact_min_used_percent = Some(min_used);
         self.idle_compaction_error = None;
-        self.idle_compaction_pending_patch = true;
         self.notice = None;
-        if !self.dispatch_settings_patch(json!({
-            "compaction": {
-                "idleCompactEnabled": enabled,
-                "idleCompactMinUsedPercent": min_used
-            }
-        })) {
-            self.idle_compaction_pending_patch = false;
+        if !self.dispatch_settings_patch_kind(
+            json!({
+                "compaction": { "idleCompactEnabled": enabled }
+            }),
+            true,
+        ) {
             self.idle_compaction_error =
                 Some("설정을 불러오는 중입니다. 잠시 후 다시 시도해 주세요.".to_string());
         }
@@ -2574,26 +2580,19 @@ impl SettingsPane {
             cx.notify();
             return;
         }
-        let enabled = self
-            .settings
-            .effective_idle_compaction_enabled()
-            .unwrap_or(false);
-        self.settings.compaction.idle_compact_enabled = Some(enabled);
         self.settings.compaction.idle_compact_min_used_percent = Some(pct);
         let mut next = ComposerBuffer::new();
         next.replace_text_in_range(None, &pct.to_string());
         self.idle_compaction_min_used_input = next;
         self.active_field = None;
         self.idle_compaction_error = None;
-        self.idle_compaction_pending_patch = true;
         self.notice = None;
-        if !self.dispatch_settings_patch(json!({
-            "compaction": {
-                "idleCompactEnabled": enabled,
-                "idleCompactMinUsedPercent": pct
-            }
-        })) {
-            self.idle_compaction_pending_patch = false;
+        if !self.dispatch_settings_patch_kind(
+            json!({
+                "compaction": { "idleCompactMinUsedPercent": pct }
+            }),
+            true,
+        ) {
             self.idle_compaction_error =
                 Some("설정을 불러오는 중입니다. 잠시 후 다시 시도해 주세요.".to_string());
         }

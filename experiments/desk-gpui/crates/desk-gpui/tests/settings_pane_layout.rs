@@ -2467,8 +2467,7 @@ fn verify_idle_compaction_layout_and_flows(
     {
         let patches = recorded_patches.lock().expect("patches");
         if patches.len() != 1
-            || patches[0]["compaction"]["idleCompactEnabled"] != json!(true)
-            || patches[0]["compaction"]["idleCompactMinUsedPercent"] != json!(50)
+            || patches[0] != json!({ "compaction": { "idleCompactEnabled": true } })
         {
             return Err(format!("unexpected idle enable patch: {:?}", *patches));
         }
@@ -2488,6 +2487,47 @@ fn verify_idle_compaction_layout_and_flows(
     }
 
     pane.update(cx, |p, cx| {
+        p.apply_global_compaction_threshold(60, cx);
+        let mut buf75 = crate::composer::ComposerBuffer::new();
+        buf75.replace_text_in_range(None, "75");
+        p.idle_compaction_min_used_input = buf75;
+        p.submit_idle_compaction_min_used(cx);
+    });
+    pane.update(cx, |p, cx| {
+        p.apply_settings_error("global threshold rejected".to_string(), true, cx);
+    });
+    {
+        let p = pane.read(cx);
+        if p.idle_compaction_error.is_some() {
+            return Err("non-idle PATCH error must not set idle_compaction_error".to_string());
+        }
+    }
+    let doc_75: desk_protocol::SettingsDocument = serde_json::from_value(json!({
+        "compaction": {
+            "idleCompactEnabled": false,
+            "idleCompactMinUsedPercent": 75
+        }
+    }))
+    .map_err(|e| format!("parse doc_75: {e}"))?;
+    pane.update(cx, |p, cx| {
+        p.apply_settings_document(doc_75, true, cx);
+    });
+    {
+        let p = pane.read(cx);
+        if p.settings.effective_idle_compaction_min_used_percent() != Some(75)
+            || p.idle_compaction_min_used_input.text() != "75"
+            || p.idle_compaction_error.is_some()
+            || p.notice
+                .as_ref()
+                .map(|(msg, is_err)| (msg.as_str(), *is_err))
+                != Some(("유휴 압축 설정을 저장했습니다.", false))
+        {
+            return Err("idle PATCH after non-idle failure did not settle cleanly".to_string());
+        }
+    }
+
+    recorded_patches.lock().expect("patches").clear();
+    pane.update(cx, |p, cx| {
         let mut buf = crate::composer::ComposerBuffer::new();
         buf.replace_text_in_range(None, "40");
         p.idle_compaction_min_used_input = buf;
@@ -2499,25 +2539,54 @@ fn verify_idle_compaction_layout_and_flows(
     });
     {
         let patches = recorded_patches.lock().expect("patches");
-        if patches.len() != 3
-            || patches[1]["compaction"]["idleCompactMinUsedPercent"] != json!(40)
-            || patches[2]["compaction"]["idleCompactMinUsedPercent"] != json!(90)
+        if patches.len() != 2
+            || patches[0] != json!({ "compaction": { "idleCompactMinUsedPercent": 40 } })
+            || patches[1] != json!({ "compaction": { "idleCompactMinUsedPercent": 90 } })
         {
-            return Err(format!("expected 40/90 patches, got {:?}", *patches));
+            return Err(format!(
+                "expected 40/90 single-field patches, got {:?}",
+                *patches
+            ));
         }
     }
-
-    let doc: desk_protocol::SettingsDocument = serde_json::from_value(json!({
+    let doc_40: desk_protocol::SettingsDocument = serde_json::from_value(json!({
         "compaction": {
-            "idleCompactEnabled": true,
-            "idleCompactMinUsedPercent": 70
+            "idleCompactEnabled": false,
+            "idleCompactMinUsedPercent": 40
         }
     }))
-    .map_err(|e| format!("parse doc: {e}"))?;
+    .map_err(|e| format!("parse doc_40: {e}"))?;
     pane.update(cx, |p, cx| {
-        p.apply_settings_document(doc, true, cx);
-        p.idle_compaction_error = Some("40부터 90까지의 정수를 넣어 주세요.".to_string());
+        p.apply_settings_document(doc_40, true, cx);
     });
+    {
+        let p = pane.read(cx);
+        if p.notice
+            .as_ref()
+            .is_some_and(|(msg, _)| msg == "유휴 압축 설정을 저장했습니다.")
+        {
+            return Err(
+                "premature success toast while second idle PATCH is still pending".to_string(),
+            );
+        }
+    }
+    pane.update(cx, |p, cx| {
+        p.apply_settings_error("server rejected 90".to_string(), true, cx);
+    });
+    {
+        let p = pane.read(cx);
+        if p.settings.effective_idle_compaction_min_used_percent() != Some(40)
+            || p.idle_compaction_min_used_input.text() != "40"
+            || p.idle_compaction_error.as_deref() != Some("server rejected 90")
+        {
+            return Err(format!(
+                "sequential PATCH rollback failed: pct={:?} buf={} err={:?}",
+                p.settings.effective_idle_compaction_min_used_percent(),
+                p.idle_compaction_min_used_input.text(),
+                p.idle_compaction_error
+            ));
+        }
+    }
 
     for mode in [ThemeMode::Light, ThemeMode::Dark] {
         for width in [360.0_f32, 900.0_f32, 1280.0_f32] {
