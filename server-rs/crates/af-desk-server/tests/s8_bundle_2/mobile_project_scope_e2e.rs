@@ -3249,6 +3249,123 @@ async fn nonstandard_bearer_bytes_cannot_drop_the_project_limit() {
 }
 
 #[tokio::test]
+async fn session_lookup_by_ids_returns_only_asked_sessions_inside_the_phone_project_limit() {
+    let fx = start_scope_fixture("session-ids").await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    db.set_session_archived(&fx.alpha_session, true)
+        .expect("archive alpha");
+    let alpha = fx.alpha_session.as_str();
+    let bravo = fx.bravo_session.as_str();
+    let path = format!("/api/sessions?ids={alpha},{bravo},missing-3140");
+    let dup_path = format!("/api/sessions?ids={alpha},{alpha},{bravo}");
+    let answered = |body: &Value| -> BTreeSet<String> {
+        body.as_array()
+            .expect("session list")
+            .iter()
+            .map(|session| session["id"].as_str().expect("session id").to_string())
+            .collect()
+    };
+
+    let (status, body, raw) = fx.get(TEST_TOKEN, "/api/sessions").await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert!(!answered(&body).contains(alpha), "{raw}");
+    assert!(answered(&body).contains(bravo), "{raw}");
+
+    let (status, body, raw) = fx.get(TEST_TOKEN, &path).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(
+        answered(&body),
+        BTreeSet::from([alpha.to_string(), bravo.to_string()]),
+        "{raw}"
+    );
+
+    let (status, body, raw) = fx.get(TEST_TOKEN, &dup_path).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(body.as_array().expect("session list").len(), 2, "{raw}");
+    assert_eq!(
+        answered(&body),
+        BTreeSet::from([alpha.to_string(), bravo.to_string()]),
+        "{raw}"
+    );
+
+    let (status, body, raw) = fx.get(NEIGHBOUR_PHONE.0, &path).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(
+        answered(&body),
+        BTreeSet::from([bravo.to_string()]),
+        "{raw}"
+    );
+
+    for (token, scope, projects) in restricted_phones() {
+        let context = format!("{scope} {projects:?} {path}");
+        let (status, body, raw) = fx.get(token, &path).await;
+        assert_eq!(status, StatusCode::OK, "{context}: {raw}");
+        fx.assert_no_foreign_data(&context, &raw);
+        assert_eq!(
+            answered(&body),
+            BTreeSet::from([alpha.to_string()]),
+            "{context}: {raw}"
+        );
+        assert_eq!(body[0]["projectId"], "pub-alpha", "{context}: {raw}");
+
+        let cross_project = format!("{path}&projectId=pub-bravosecret");
+        let (status, body, raw) = fx.get(token, &cross_project).await;
+        assert_eq!(status, StatusCode::OK, "{context} cross: {raw}");
+        fx.assert_no_foreign_data(&context, &raw);
+        assert!(answered(&body).is_empty(), "{context} cross: {raw}");
+    }
+
+    db.set_session_archived(&fx.bravo_session, true)
+        .expect("archive bravo");
+    let (status, body, raw) = fx.get(TEST_TOKEN, "/api/sessions").await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert!(!answered(&body).contains(alpha), "{raw}");
+    assert!(!answered(&body).contains(bravo), "{raw}");
+    let (status, body, raw) = fx.get(TEST_TOKEN, &path).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(
+        answered(&body),
+        BTreeSet::from([alpha.to_string(), bravo.to_string()]),
+        "{raw}"
+    );
+    for (token, scope, projects) in restricted_phones() {
+        let context = format!("{scope} {projects:?} archived {path}");
+        let (status, body, raw) = fx.get(token, &path).await;
+        assert_eq!(status, StatusCode::OK, "{context}: {raw}");
+        fx.assert_no_foreign_data(&context, &raw);
+        assert_eq!(
+            answered(&body),
+            BTreeSet::from([alpha.to_string()]),
+            "{context}: {raw}"
+        );
+    }
+
+    for ids in [
+        String::new(),
+        format!("{alpha},"),
+        format!("{alpha},,{bravo}"),
+        "%20".to_string(),
+        vec![alpha; 101].join(","),
+        "a".repeat(201),
+    ] {
+        let (status, body, raw) = fx
+            .get(TEST_TOKEN, &format!("/api/sessions?ids={ids}"))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{ids}: {raw}");
+        assert_eq!(body["error"]["code"], "invalid_query", "{ids}: {raw}");
+    }
+
+    for ids in ["a".repeat(200), format!("{alpha}'%20OR%201=1%20--")] {
+        let (status, body, raw) = fx
+            .get(TEST_TOKEN, &format!("/api/sessions?ids={ids}"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{ids}: {raw}");
+        assert!(answered(&body).is_empty(), "{ids}: {raw}");
+    }
+    fx.stop().await;
+}
+
+#[tokio::test]
 async fn scoped_phone_writes_and_encoded_ids_cannot_reach_foreign_resources() {
     let fx = start_scope_fixture("writes").await;
     let db = Arc::clone(fx.state.db.as_ref().expect("db"));
