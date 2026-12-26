@@ -99,6 +99,41 @@ fn ensure_runner_checkpoint_schema(conn: &Connection) -> Result<(), DbError> {
 
 pub(crate) use af_desk_db_core::is_estop_on_conn as read_estop_flag_on_conn;
 
+pub fn list_events_page_on_conn(
+    conn: &Connection,
+    after_seq: i64,
+    up_to_seq: i64,
+    limit: i64,
+) -> Result<Vec<EventRecord>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT seq, session_id, type, payload, ts FROM events \
+         WHERE seq > ?1 AND seq <= ?2 ORDER BY seq ASC LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![after_seq, up_to_seq, limit], |row| {
+        let raw_payload: String = row.get(3)?;
+        let mut payload = serde_json::from_str::<Value>(&raw_payload).unwrap_or_else(|_| json!({}));
+        let event_type: String = row.get(2)?;
+        if matches!(event_type.as_str(), "project.created" | "project.updated")
+            && let Some(Value::String(slug)) = payload.pointer_mut("/project/slug")
+            && let std::borrow::Cow::Owned(alias) = af_desk_db_core::models::wire_slug(slug)
+        {
+            *slug = alias;
+        }
+        Ok(EventRecord {
+            seq: row.get(0)?,
+            session_id: row.get(1)?,
+            event_type,
+            payload,
+            ts: row.get(4)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 impl BaseDb<'_> {
     pub fn upsert_runner(
         &self,
@@ -380,36 +415,7 @@ impl BaseDb<'_> {
             return Ok(Vec::new());
         }
         let cap = limit.clamp(1, 2000) as i64;
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT seq, session_id, type, payload, ts FROM events \
-                 WHERE seq > ?1 AND seq <= ?2 ORDER BY seq ASC LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![after_seq, up_to_seq, cap], |row| {
-                let raw_payload: String = row.get(3)?;
-                let mut payload =
-                    serde_json::from_str::<Value>(&raw_payload).unwrap_or_else(|_| json!({}));
-                let event_type: String = row.get(2)?;
-                if matches!(event_type.as_str(), "project.created" | "project.updated")
-                    && let Some(Value::String(slug)) = payload.pointer_mut("/project/slug")
-                    && let std::borrow::Cow::Owned(alias) = af_desk_db_core::models::wire_slug(slug)
-                {
-                    *slug = alias;
-                }
-                Ok(EventRecord {
-                    seq: row.get(0)?,
-                    session_id: row.get(1)?,
-                    event_type,
-                    payload,
-                    ts: row.get(4)?,
-                })
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
-        })
+        self.with_conn(|conn| list_events_page_on_conn(conn, after_seq, up_to_seq, cap))
     }
 
     /// Returns the lowest retained `events.seq` currently present in SQLite, if any.
