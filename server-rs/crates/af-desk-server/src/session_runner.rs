@@ -10154,6 +10154,19 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
+        let mut turn_results =
+            crate::turn_results::start_turn(crate::turn_results::TurnResultsStart {
+                db: &db,
+                realtime: &realtime,
+                disk_guard: &state.disk_guard,
+                data_dir: &data_dir,
+                session_id: &session.id,
+                thread_id: &thread_id,
+                turn_id: &turn_id,
+                cwd: &cli.cwd,
+                can_write: permission.is_workspace_writable(),
+            })
+            .await;
         let (login_sid, login_turn) = (session.id.clone(), turn_id.clone());
         let login_used = resolved_account_id.clone();
         let _ = run_db(&db, move |d| {
@@ -10252,19 +10265,27 @@ pub fn spawn_session_turn_with_provenance(
                 if let Some(active_mcp) = session_work_items_mcp {
                     active_mcp.close().await;
                 }
-                let session_lock = state.session_lock(&session.id);
-                let _session_guard = session_lock.lock().await;
-                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    fail_turn_and_notify(
-                        &db,
-                        &realtime,
-                        &turn,
-                        err.code(),
-                        &err.message(),
-                        None,
-                        None,
-                    )
-                    .await;
+                let should_drain = {
+                    let session_lock = state.session_lock(&session.id);
+                    let _session_guard = session_lock.lock().await;
+                    if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                        fail_turn_and_notify(
+                            &db,
+                            &realtime,
+                            &turn,
+                            err.code(),
+                            &err.message(),
+                            None,
+                            None,
+                        )
+                        .await;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                turn_results.finish().await;
+                if should_drain {
                     drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                 }
                 return;
@@ -11762,6 +11783,7 @@ pub fn spawn_session_turn_with_provenance(
                 sync_db_events_and_notify(&db, &realtime).await;
             }
         }
+        turn_results.finish().await;
         drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
     });
 }

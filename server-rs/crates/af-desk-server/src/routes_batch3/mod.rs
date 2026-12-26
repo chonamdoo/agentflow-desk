@@ -140,6 +140,7 @@ impl Batch3State {
             .set(Arc::clone(&work_tasks) as Arc<dyn crate::session_state::WorkTasksHost>);
         let limit_resume_notify = Arc::clone(&session.limit_resume_notify);
         let completion_checks = Arc::clone(&session.completion_checks);
+        let disk_guard = Arc::clone(&session.disk_guard);
         Self {
             env: Arc::clone(&session.env),
             bot: Arc::clone(&session.bot),
@@ -174,7 +175,7 @@ impl Batch3State {
             live_browser: Default::default(),
             live_surfaces: Default::default(),
             storage_gate: Default::default(),
-            disk_guard: Default::default(),
+            disk_guard,
             voice_state: Default::default(),
             mobile_parity: Default::default(),
             work_tasks,

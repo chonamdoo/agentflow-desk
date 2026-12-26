@@ -13,4 +13,5 @@ mod restart_cut_tests;
 mod session_todos_db;
 mod session_work_key_conflicts;
 mod subagent_stop_tests;
+mod turn_results_db;
 mod work_items_protection_db;
