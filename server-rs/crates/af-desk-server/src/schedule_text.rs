@@ -519,6 +519,22 @@ const fn one_date(month_day: Option<(u32, u32)>, bound: bool, every: bool) -> Ma
 }
 
 fn dated(words: &Words, start: usize) -> Option<(usize, Mark)> {
+    if matches!(
+        words.at(start),
+        "until" | "till" | "from" | "starting" | "through"
+    ) {
+        if let Some((used, Mark::Date { month_day, .. })) = dated_body(words, start + 1) {
+            return Some((used + 1, one_date(month_day, true, false)));
+        }
+        if english_day(words.at(start + 1)).is_some() {
+            return Some((2, Mark::Bound));
+        }
+        return None;
+    }
+    dated_body(words, start)
+}
+
+fn dated_body(words: &Words, start: usize) -> Option<(usize, Mark)> {
     let word = words.at(start);
     let next = words.at(start + 1);
     let (base, suffix) = strip_particle(word, &["부터", "까지", "에는", "에", "은", "도"]);
@@ -614,14 +630,6 @@ fn dated(words: &Words, start: usize) -> Option<(usize, Mark)> {
     {
         return Some((2, one_date(Some((month, day)), false, false)));
     }
-    if matches!(word, "until" | "till" | "from" | "starting" | "through") {
-        if let Some((used, Mark::Date { month_day, .. })) = dated(words, start + 1) {
-            return Some((used + 1, one_date(month_day, true, false)));
-        }
-        if english_day(next).is_some() {
-            return Some((2, Mark::Bound));
-        }
-    }
     None
 }
 
@@ -650,7 +658,12 @@ fn refusal(words: &Words, start: usize) -> Option<(usize, Mark)> {
     let third = words.at(start + 2);
     let base = strip_particle(word, &PARTICLES).0;
     let (number, rest) = digits(word);
-    let refuse = |used, reason| Some((used, Mark::Refuse(reason)));
+    let refuse = |used: usize, reason| {
+        Some((
+            used.min(words.len().saturating_sub(start)),
+            Mark::Refuse(reason),
+        ))
+    };
     let weekdays_only = || Mark::Days {
         days: WEEKDAYS.to_vec(),
         listed: true,
@@ -881,7 +894,12 @@ fn month_days(word: &str) -> Option<Vec<u32>> {
                 return None;
             }
             match opened.take() {
-                Some(first) => days.extend(first..=value),
+                Some(first) => {
+                    if first > value {
+                        return None;
+                    }
+                    days.extend(first..=value);
+                }
                 None => days.push(value),
             }
             number.clear();
@@ -892,7 +910,19 @@ fn month_days(word: &str) -> Option<Vec<u32>> {
             return None;
         }
     }
-    (!days.is_empty()).then_some(days)
+    (!days.is_empty() && opened.is_none()).then_some(days)
+}
+
+fn looks_like_month_range(word: &str) -> bool {
+    let core = ["마다", "에는", "에", "과", "와"]
+        .iter()
+        .find_map(|particle| word.strip_suffix(particle))
+        .unwrap_or(word);
+    core.starts_with(|c: char| c.is_ascii_digit())
+        && core.contains(['~', '-'])
+        && core.chars().all(|c| {
+            c.is_ascii_digit() || matches!(c, '~' | '-' | '일' | ',' | '·' | 'ㆍ' | '/' | '&' | '+')
+        })
 }
 
 fn monthly_unit(words: &Words, start: usize, after: usize) -> Unit {
@@ -912,14 +942,29 @@ fn monthly_unit(words: &Words, start: usize, after: usize) -> Unit {
             continue;
         }
         let Some(found) = month_days(word) else {
+            if looks_like_month_range(word) {
+                return (
+                    at + 1 - start,
+                    vec![Mark::Refuse(Unreadable::MonthPosition)],
+                );
+            }
             break;
         };
         if ranged && let (Some(&first), Some(&last)) = (days.last(), found.first()) {
+            if first > last {
+                return (
+                    at + 1 - start,
+                    vec![Mark::Refuse(Unreadable::MonthPosition)],
+                );
+            }
             days.extend(first..=last);
             ranged = false;
         }
         days.extend(found);
         at += 1;
+    }
+    if ranged {
+        return (at - start, vec![Mark::Refuse(Unreadable::MonthPosition)]);
     }
     let mut marks = vec![Mark::Month];
     if !days.is_empty() {
@@ -977,14 +1022,18 @@ fn cycle(words: &Words, start: usize) -> Option<Unit> {
 }
 
 fn clock_at(words: &Words, start: usize) -> Option<(usize, &str)> {
-    let word = words.at(start);
-    let next = words.at(start + 1);
-    if word == "at" {
-        if let Some((used, tail)) = clock_at(words, start + 1) {
+    if words.at(start) == "at" {
+        if let Some((used, tail)) = clock_body(words, start + 1) {
             return Some((used + 1, tail));
         }
-        return matches!(digits(next), (Some(0..=23), "")).then_some((2, ""));
+        return matches!(digits(words.at(start + 1)), (Some(0..=23), "")).then_some((2, ""));
     }
+    clock_body(words, start)
+}
+
+fn clock_body(words: &Words, start: usize) -> Option<(usize, &str)> {
+    let word = words.at(start);
+    let next = words.at(start + 1);
     if matches!(
         strip_particle(word, &PARTICLES).0,
         "정오" | "자정" | "noon" | "midnight"
@@ -1026,16 +1075,25 @@ fn clock_at(words: &Words, start: usize) -> Option<(usize, &str)> {
     let half = matches!(next, "am" | "pm");
     if let Some(after) = rest.strip_prefix(':') {
         let (minute, mark) = digits(after);
-        minute?;
-        if matches!(mark, "am" | "pm") {
-            return Some((1, ""));
+        let minute = minute?;
+        if number > 23 || minute > 59 {
+            return None;
         }
-        return Some((1 + usize::from(half), mark));
+        if matches!(mark, "am" | "pm") {
+            return (1..=12).contains(&number).then_some((1, ""));
+        }
+        if !CLOCK_TAILS.contains(&mark) {
+            return None;
+        }
+        if half && mark.is_empty() {
+            return (1..=12).contains(&number).then_some((2, ""));
+        }
+        return Some((1, mark));
     }
     if matches!(rest, "am" | "pm") {
-        return Some((1, ""));
+        return (1..=12).contains(&number).then_some((1, ""));
     }
-    (rest.is_empty() && half).then_some((2, ""))
+    (rest.is_empty() && half && (1..=12).contains(&number)).then_some((2, ""))
 }
 
 fn clock_unit(words: &Words, start: usize) -> Option<Unit> {
@@ -1112,16 +1170,48 @@ fn scan(words: &Words, start: usize) -> (usize, Vec<Mark>) {
     (at, marks)
 }
 
+fn scan_to_end(words: &Words, start: usize, failed: &mut [[bool; 2]]) -> Option<Vec<Mark>> {
+    let mut marks = Vec::new();
+    let mut path: Vec<(usize, usize)> = Vec::new();
+    let mut at = start;
+    let mut closed = false;
+    while at < words.len() {
+        let slot = usize::from(closed);
+        if failed[at][slot] {
+            for (state_at, state_slot) in path {
+                failed[state_at][state_slot] = true;
+            }
+            return None;
+        }
+        path.push((at, slot));
+        let step = if closed {
+            after_clock_unit(words, at)
+        } else {
+            unit(words, at)
+        };
+        let Some((used, found)) = step.filter(|(used, _)| *used > 0 && at + *used <= words.len())
+        else {
+            for (state_at, state_slot) in path {
+                failed[state_at][state_slot] = true;
+            }
+            return None;
+        };
+        at += used;
+        closed = closed || found.contains(&Mark::Clock);
+        marks.extend(found);
+    }
+    (at == words.len()).then_some(marks)
+}
+
 fn edge_phrases(words: &Words) -> (usize, Vec<Vec<Mark>>) {
     let (front_end, front) = scan(words, 0);
     let mut found = Vec::new();
     if front_end > 0 {
         found.push(front);
     }
-    let back = (front_end..words.len())
-        .map(|start| scan(words, start))
-        .find(|(end, _)| *end == words.len());
-    found.extend(back.map(|(_, marks)| marks));
+    let mut failed = vec![[false; 2]; words.len() + 1];
+    let back = (front_end..words.len()).find_map(|start| scan_to_end(words, start, &mut failed));
+    found.extend(back);
     (front_end, found)
 }
 
@@ -1204,7 +1294,10 @@ fn names_every_unit(words: &Words) -> bool {
         if let (Some(number), rest) = digits(word)
             && let Some(unit) = rest.strip_suffix("마다")
             && EVERY_UNITS.contains(&unit)
-            && !matches!((number, unit), (24, "시간") | (1, "일"))
+            && !matches!(
+                (number, unit),
+                (24, "시간") | (1, "일") | (1, "주") | (1, "주일") | (1, "개월") | (1, "달")
+            )
         {
             return true;
         }
@@ -1229,7 +1322,10 @@ fn names_every_unit(words: &Words) -> bool {
                 unit,
                 "minute" | "min" | "hour" | "hr" | "day" | "week" | "month"
             )
-            && !(number == Some(24) && unit == "hour")
+            && !matches!(
+                (number, unit),
+                (Some(24), "hour") | (Some(1), "day") | (Some(1), "week") | (Some(1), "month")
+            )
     })
 }
 
@@ -1238,6 +1334,7 @@ fn decide(
     phrases: &[Vec<Mark>],
     found_clock: bool,
     fell_back: bool,
+    already_monthly: bool,
 ) -> Result<Option<Change>, Unreadable> {
     let marks = governing_marks(phrases);
     if let Some(reason) = marks.iter().find_map(|mark| match mark {
@@ -1300,6 +1397,9 @@ fn decide(
     if days.is_empty() && marks.contains(&Mark::Week) {
         return Ok(Some(Change::Weekly(vec![1])));
     }
+    if dates.is_empty() && marks.contains(&Mark::Month) {
+        return Ok((!already_monthly).then(|| Change::Monthly(vec![1])));
+    }
     if fell_back && names_every_unit(words) {
         return Err(Unreadable::Interval);
     }
@@ -1310,13 +1410,14 @@ pub(crate) fn revise(
     text: &str,
     found_clock: bool,
     fell_back: bool,
+    already_monthly: bool,
 ) -> Result<Option<Revision>, Unreadable> {
     let words = Words::read(text);
     if repeats_after_task(&words) {
         return Ok(None);
     }
     let (front_end, phrases) = edge_phrases(&words);
-    let Some(change) = decide(&words, &phrases, found_clock, fell_back)? else {
+    let Some(change) = decide(&words, &phrases, found_clock, fell_back, already_monthly)? else {
         return Ok(None);
     };
     let task_from = front_end
@@ -1329,4 +1430,17 @@ pub(crate) fn revise(
         .collect::<Vec<_>>()
         .join(" ");
     Ok(Some(Revision { change, task }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_at_rejects_out_of_range_and_trailing_garbage() {
+        for raw in ["1:100", "99:99", "12:34abc", "99am"] {
+            let words = Words::read(raw);
+            assert!(clock_at(&words, 0).is_none(), "{raw}");
+        }
+    }
 }

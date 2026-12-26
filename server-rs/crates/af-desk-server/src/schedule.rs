@@ -1455,7 +1455,8 @@ fn revise_from_edge_words(text: &str, parsed: &mut Value) -> Result<(), String> 
     let lower = text.to_ascii_lowercase();
     let clock = extract_clock_time(text, &lower);
     let fell_back = clock.is_none() && parsed["scheduleMode"] == "daily";
-    let Some(revision) = schedule_text::revise(text, clock.is_some(), fell_back)
+    let already_monthly = parsed["scheduleMode"] == "monthly";
+    let Some(revision) = schedule_text::revise(text, clock.is_some(), fell_back, already_monthly)
         .map_err(|reason| reason.message().to_string())?
     else {
         return Ok(());
@@ -5984,6 +5985,51 @@ mod tests {
             wrong.len(),
             wrong.join("\n")
         );
+    }
+
+    #[test]
+    fn parse_natural_language_schedule_round1_review_hardening() {
+        let now = ts_ms("2026-12-04T00:10:00+09:00");
+
+        for pathological in [
+            "at ".repeat(1365),
+            "from ".repeat(819),
+            format!("a {}z", "on ".repeat(1363)),
+        ] {
+            let _ = parse_natural_language_schedule(&pathological, 540, now);
+        }
+
+        for (text, mode, cron) in [
+            ("every month at 9am check", "monthly", "0 9 1 * *"),
+            ("every 1 month at 9am check", "monthly", "0 9 1 * *"),
+            ("1개월마다 9시 점검", "monthly", "0 9 1 * *"),
+            ("1개월마다 점검", "monthly", "0 9 1 * *"),
+            ("1달마다 점검", "monthly", "0 9 1 * *"),
+            ("every 1 month check", "monthly", "0 9 1 * *"),
+            ("every 1 day check", "daily", "0 9 * * *"),
+            ("1:100 check", "daily", "0 9 * * *"),
+            ("99:99 check", "daily", "0 9 * * *"),
+            ("99am check", "daily", "0 9 * * *"),
+        ] {
+            let parsed = parse_natural_language_schedule(text, 540, now)
+                .unwrap_or_else(|err| panic!("{text}: {err}"));
+            assert_eq!(parsed["scheduleMode"], mode, "{text}");
+            assert_eq!(parsed["cron"], cron, "{text}");
+        }
+
+        for (text, reason) in [
+            ("점검 every other", "격주"),
+            ("점검 이틀에 한", "격주"),
+            ("매월 5~1일 9시 정산", "매월 며칠"),
+            ("매월 5~ 9시 정산", "매월 며칠"),
+            ("매월 5 ~ 1일 9시 정산", "매월 며칠"),
+            ("매월 5 ~ 9시 정산", "매월 며칠"),
+        ] {
+            match parse_natural_language_schedule(text, 540, now) {
+                Ok(parsed) => panic!("{text}: accepted as {}", parsed["cron"]),
+                Err(err) => assert!(err.contains(reason), "{text}: {err}"),
+            }
+        }
     }
 
     #[tokio::test]
