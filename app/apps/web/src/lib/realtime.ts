@@ -31,6 +31,7 @@ import {
   sessionWorkItemsKey,
 } from "@/components/workbench/work-items-api";
 import { invalidateGithubQueries } from "@/lib/github-checks";
+import { pmWorkTasksKeys, type WorkTaskListResponse } from "@/lib/pm-work-tasks";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import { purgePersistedComposerDrafts } from "@/stores/composer";
 import {
@@ -944,6 +945,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           if (shouldRefetch) {
             void queryClient.invalidateQueries({ queryKey: ["session"] });
             void queryClient.invalidateQueries({ queryKey: ["host", "status"] });
+            void queryClient.invalidateQueries({ queryKey: ["pm-work-tasks"] });
           }
           break;
         }
@@ -964,6 +966,15 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           const event = dispatchBotEvent(msg.event);
           if (event?.type === "bot.estop_changed") {
             invalidateLimitResumeSessions(queryClient);
+          }
+          break;
+        }
+        case "work_tasks": {
+          const cached = queryClient.getQueryData<WorkTaskListResponse>(
+            pmWorkTasksKeys.list(msg.sessionId),
+          );
+          if (!cached || cached.revision !== msg.revision) {
+            void queryClient.invalidateQueries({ queryKey: pmWorkTasksKeys.all(msg.sessionId) });
           }
           break;
         }

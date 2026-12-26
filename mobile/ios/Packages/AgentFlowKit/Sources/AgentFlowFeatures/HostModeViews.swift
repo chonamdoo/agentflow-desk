@@ -73,6 +73,7 @@ public struct HostModeBannerView: View {
 /// Remote status card when only the Mac desktop tunnel is disconnected (`m-remote-alive`).
 public struct RemoteAliveCardView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.providerDirectory) private var providers
     private let qaNodeOnline: Bool
     private let pendingApprovals: [ApprovalRequest]
     private let onOpenApproval: ((String) -> Void)?
@@ -159,7 +160,7 @@ public struct RemoteAliveCardView: View {
                                     Text(approval.title)
                                         .font(AgentFlowFont.ui.weight(.semibold))
                                         .foregroundStyle(palette.fg)
-                                    Text(approval.requesterName)
+                                    Text(approval.requesterName(providers: providers))
                                         .font(AgentFlowFont.xxxs)
                                         .foregroundStyle(palette.fg3)
                                 }

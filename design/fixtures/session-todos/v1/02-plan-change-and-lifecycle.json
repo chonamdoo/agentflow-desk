@@ -1,0 +1,421 @@
+{
+  "schema": 1,
+  "snapshots": {
+    "neverEmitted": null,
+    "explicitClear": {
+      "planId": "plan-clear-1",
+      "rootThreadId": "thr-1",
+      "generation": 2,
+      "planRevision": 5,
+      "active": false,
+      "source": "fallback_mcp",
+      "turnId": "turn-9",
+      "lastSeq": 42,
+      "entries": []
+    },
+    "activePlan": {
+      "planId": "plan-active-1",
+      "rootThreadId": "thr-1",
+      "generation": 2,
+      "planRevision": 4,
+      "active": true,
+      "source": "native_tool",
+      "turnId": "turn-8",
+      "lastSeq": 39,
+      "entries": [
+        {
+          "entryId": "e1",
+          "nativeId": "nat-1",
+          "position": 0,
+          "entryRevision": 2,
+          "text": "Read existing contracts",
+          "status": "completed",
+          "source": "native_tool"
+        },
+        {
+          "entryId": "e2",
+          "position": 1,
+          "entryRevision": 1,
+          "text": "Write shared fixture cases",
+          "status": "in_progress",
+          "source": "native_tool"
+        }
+      ]
+    }
+  },
+  "validEnvelopes": [
+    {
+      "name": "replace_complete_full_plan",
+      "envelope": {
+        "sessionId": "sess-1",
+        "rootThreadId": "thr-1",
+        "turnId": "turn-1",
+        "attemptId": "att-1",
+        "generation": 1,
+        "planId": "plan-1",
+        "source": "native_tool",
+        "sourceCursor": "seq-10",
+        "operationId": "op-replace-1",
+        "baseRevision": 0,
+        "semantics": "replace_complete",
+        "entries": [
+          {
+            "entryId": "e1",
+            "nativeId": "n1",
+            "position": 0,
+            "entryRevision": 1,
+            "text": "Inspect protocol crate",
+            "status": "completed",
+            "source": "native_tool"
+          },
+          {
+            "entryId": "e2",
+            "position": 1,
+            "entryRevision": 1,
+            "text": "Add schema validators",
+            "status": "in_progress",
+            "source": "native_tool"
+          }
+        ],
+        "remove": [],
+        "completeInput": true,
+        "confirmed": true,
+        "correlationId": "corr-1"
+      }
+    },
+    {
+      "name": "patch_with_explicit_id",
+      "envelope": {
+        "sessionId": "sess-1",
+        "rootThreadId": "thr-1",
+        "turnId": "turn-2",
+        "attemptId": "att-1",
+        "generation": 1,
+        "planId": "plan-1",
+        "source": "fallback_mcp",
+        "operationId": "op-patch-1",
+        "baseRevision": 1,
+        "semantics": "patch",
+        "entries": [
+          {
+            "entryId": "e2",
+            "position": 1,
+            "entryRevision": 2,
+            "text": "Add schema validators and tests",
+            "status": "completed",
+            "source": "fallback_mcp"
+          }
+        ],
+        "remove": [],
+        "completeInput": false,
+        "confirmed": true,
+        "correlationId": "corr-2"
+      }
+    },
+    {
+      "name": "split_with_supersedes_id",
+      "envelope": {
+        "sessionId": "sess-1",
+        "rootThreadId": "thr-1",
+        "turnId": "turn-3",
+        "attemptId": "att-1",
+        "generation": 1,
+        "planId": "plan-1",
+        "source": "fallback_mcp",
+        "operationId": "op-split-1",
+        "baseRevision": 2,
+        "semantics": "split",
+        "entries": [
+          {
+            "entryId": "e2a",
+            "position": 1,
+            "entryRevision": 1,
+            "text": "Implement validators",
+            "status": "in_progress",
+            "source": "fallback_mcp",
+            "supersedesId": "e2"
+          },
+          {
+            "entryId": "e2b",
+            "position": 2,
+            "entryRevision": 1,
+            "text": "Run unit tests",
+            "status": "pending",
+            "source": "fallback_mcp",
+            "supersedesId": "e2"
+          }
+        ],
+        "remove": [],
+        "completeInput": false,
+        "confirmed": true,
+        "correlationId": "corr-3"
+      }
+    },
+    {
+      "name": "explicit_clear",
+      "envelope": {
+        "sessionId": "sess-1",
+        "rootThreadId": "thr-1",
+        "turnId": "turn-4",
+        "attemptId": "att-1",
+        "generation": 1,
+        "planId": "plan-1",
+        "source": "fallback_mcp",
+        "operationId": "op-clear-1",
+        "baseRevision": 3,
+        "semantics": "clear",
+        "entries": [],
+        "remove": [],
+        "completeInput": true,
+        "confirmed": true,
+        "correlationId": "corr-4"
+      }
+    }
+  ],
+  "rejectedEnvelopes": [
+    {
+      "name": "incomplete_replace_forbidden",
+      "expectedError": "incomplete_replace_forbidden",
+      "envelope": {
+        "sessionId": "sess-1",
+        "rootThreadId": "thr-1",
+        "turnId": "turn-1",
+        "attemptId": "att-1",
+        "generation": 1,
+        "planId": "plan-1",
+        "source": "native_tool",
+        "operationId": "op-1",
+        "baseRevision": 1,
+        "semantics": "replace_complete",
+        "entries": [],
+        "remove": [],
+        "completeInput": false,
+        "confirmed": true,
+        "correlationId": "corr-1"
+      }
+    },
+    {
+      "name": "unconfirmed_write",
+      "expectedError": "unconfirmed_write",
+      "envelope": {
+        "sessionId": "sess-1",
+        "rootThreadId": "thr-1",
+        "turnId": "turn-1",
+        "attemptId": "att-1",
+        "generation": 1,
+        "planId": "plan-1",
+        "source": "observed_provisional",
+        "operationId": "op-2",
+        "baseRevision": 1,
+        "semantics": "patch",
+        "entries": [
+          {
+            "entryId": "e1",
+            "position": 0,
+            "entryRevision": 1,
+            "text": "Unconfirmed step",
+            "status": "pending",
+            "source": "observed_provisional"
+          }
+        ],
+        "remove": [],
+        "completeInput": false,
+        "confirmed": false,
+        "correlationId": "corr-2"
+      }
+    },
+    {
+      "name": "patch_missing_entry_id",
+      "expectedError": "missing_entry_id",
+      "envelope": {
+        "sessionId": "sess-1",
+        "rootThreadId": "thr-1",
+        "turnId": "turn-1",
+        "attemptId": "att-1",
+        "generation": 1,
+        "planId": "plan-1",
+        "source": "fallback_mcp",
+        "operationId": "op-3",
+        "baseRevision": 1,
+        "semantics": "patch",
+        "entries": [
+          {
+            "position": 0,
+            "entryRevision": 1,
+            "text": "ID-less partial edit",
+            "status": "completed",
+            "source": "fallback_mcp"
+          }
+        ],
+        "remove": [],
+        "completeInput": false,
+        "confirmed": true,
+        "correlationId": "corr-3"
+      }
+    },
+    {
+      "name": "split_single_child",
+      "expectedError": "split_requires_multiple_children",
+      "envelope": {
+        "sessionId": "sess-1",
+        "rootThreadId": "thr-1",
+        "turnId": "turn-1",
+        "attemptId": "att-1",
+        "generation": 1,
+        "planId": "plan-1",
+        "source": "fallback_mcp",
+        "operationId": "op-4",
+        "baseRevision": 1,
+        "semantics": "split",
+        "entries": [
+          {
+            "entryId": "e1a",
+            "position": 0,
+            "entryRevision": 1,
+            "text": "Only one child",
+            "status": "pending",
+            "source": "fallback_mcp",
+            "supersedesId": "e1"
+          }
+        ],
+        "remove": [],
+        "completeInput": false,
+        "confirmed": true,
+        "correlationId": "corr-4"
+      }
+    },
+    {
+      "name": "split_missing_supersedes_id",
+      "expectedError": "split_missing_supersedes_id",
+      "envelope": {
+        "sessionId": "sess-1",
+        "rootThreadId": "thr-1",
+        "turnId": "turn-1",
+        "attemptId": "att-1",
+        "generation": 1,
+        "planId": "plan-1",
+        "source": "fallback_mcp",
+        "operationId": "op-5",
+        "baseRevision": 1,
+        "semantics": "split",
+        "entries": [
+          {
+            "entryId": "e1a",
+            "position": 0,
+            "entryRevision": 1,
+            "text": "First child",
+            "status": "pending",
+            "source": "fallback_mcp"
+          },
+          {
+            "entryId": "e1b",
+            "position": 1,
+            "entryRevision": 1,
+            "text": "Second child",
+            "status": "pending",
+            "source": "fallback_mcp"
+          }
+        ],
+        "remove": [],
+        "completeInput": false,
+        "confirmed": true,
+        "correlationId": "corr-5"
+      }
+    },
+    {
+      "name": "clear_non_empty",
+      "expectedError": "clear_must_be_empty",
+      "envelope": {
+        "sessionId": "sess-1",
+        "rootThreadId": "thr-1",
+        "turnId": "turn-1",
+        "attemptId": "att-1",
+        "generation": 1,
+        "planId": "plan-1",
+        "source": "fallback_mcp",
+        "operationId": "op-6",
+        "baseRevision": 1,
+        "semantics": "clear",
+        "entries": [
+          {
+            "entryId": "e1",
+            "position": 0,
+            "entryRevision": 1,
+            "text": "Should be empty",
+            "status": "pending",
+            "source": "fallback_mcp"
+          }
+        ],
+        "remove": [],
+        "completeInput": true,
+        "confirmed": true,
+        "correlationId": "corr-6"
+      }
+    },
+    {
+      "name": "duplicate_entry_id",
+      "expectedError": "duplicate_entry_id",
+      "envelope": {
+        "sessionId": "sess-1",
+        "rootThreadId": "thr-1",
+        "turnId": "turn-1",
+        "attemptId": "att-1",
+        "generation": 1,
+        "planId": "plan-1",
+        "source": "native_tool",
+        "operationId": "op-7",
+        "baseRevision": 1,
+        "semantics": "replace_complete",
+        "entries": [
+          {
+            "entryId": "e1",
+            "position": 0,
+            "entryRevision": 1,
+            "text": "First",
+            "status": "pending",
+            "source": "native_tool"
+          },
+          {
+            "entryId": "e1",
+            "position": 1,
+            "entryRevision": 1,
+            "text": "Second duplicate",
+            "status": "pending",
+            "source": "native_tool"
+          }
+        ],
+        "remove": [],
+        "completeInput": true,
+        "confirmed": true,
+        "correlationId": "corr-7"
+      }
+    },
+    {
+      "name": "unknown_field_rejected",
+      "expectedError": "unknown_field",
+      "envelope": {
+        "sessionId": "sess-1",
+        "rootThreadId": "thr-1",
+        "turnId": "turn-1",
+        "attemptId": "att-1",
+        "generation": 1,
+        "planId": "plan-1",
+        "source": "native_tool",
+        "operationId": "op-8",
+        "baseRevision": 1,
+        "semantics": "clear",
+        "entries": [],
+        "remove": [],
+        "completeInput": true,
+        "confirmed": true,
+        "correlationId": "corr-8",
+        "markRunDone": true
+      }
+    }
+  ],
+  "turnCloseSemantics": {
+    "outerCardClosesWithoutCompletingInnerSteps": true,
+    "outerCardTerminalStates": ["completed", "interrupted"],
+    "synthesizesRunDone": false
+  }
+}
