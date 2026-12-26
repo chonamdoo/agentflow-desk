@@ -491,7 +491,7 @@ export function CollapsibleWorkBoard({
         <div
           id="work-board-collapsible-body"
           data-testid="work-board-collapsible-body"
-          className="max-h-[50dvh] overflow-y-auto overscroll-contain scroll-thin"
+          className="max-h-[min(32dvh,280px)] overflow-y-auto overscroll-contain scroll-thin"
         >
           <WorkBoardPanel {...panelProps} />
         </div>

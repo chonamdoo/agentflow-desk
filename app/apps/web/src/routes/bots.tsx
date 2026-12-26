@@ -2424,6 +2424,22 @@ function ScopedBotsPage({
     onRefreshWorkspace: triggerRefresh,
   };
 
+  const collapsibleWorkBoard = (
+    <div className="shrink-0 border-b border-line px-[var(--s4u)] py-[var(--s2u)] short-viewport:border-b-0 short-viewport:py-0">
+      <CollapsibleWorkBoard
+        projection={workBoard.projection}
+        filter={workBoard.filter}
+        filterReady={workBoard.filterReady}
+        onFilterChange={workBoard.setFilter}
+        loading={workBoard.loading}
+        error={workBoard.error}
+        onRetry={() => void workBoard.retry()}
+        onLoadMore={() => void workBoard.loadMore()}
+        onSelectBot={openBotDetail}
+      />
+    </div>
+  );
+
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-clip bg-bg" data-testid="bots-page">
       {activeView === "bot" ? (
@@ -2464,6 +2480,7 @@ function ScopedBotsPage({
                 onBackToList={handleBackToList}
               />
               {dispatchErrorBanner}
+              {collapsibleWorkBoard}
               <div
                 className={
                   inspectorOpen && inspector
@@ -2522,19 +2539,7 @@ function ScopedBotsPage({
             onBackToList={handleBackToList}
           />
           {dispatchErrorBanner}
-          <div className="shrink-0 border-b border-line px-[var(--s4u)] py-[var(--s2u)] short-viewport:border-b-0 short-viewport:py-0">
-            <CollapsibleWorkBoard
-              projection={workBoard.projection}
-              filter={workBoard.filter}
-              filterReady={workBoard.filterReady}
-              onFilterChange={workBoard.setFilter}
-              loading={workBoard.loading}
-              error={workBoard.error}
-              onRetry={() => void workBoard.retry()}
-              onLoadMore={() => void workBoard.loadMore()}
-              onSelectBot={openBotDetail}
-            />
-          </div>
+          {collapsibleWorkBoard}
           <div
             ref={pageScrollRef}
             className={`flex min-h-0 flex-1 flex-col gap-[var(--s5u)] overflow-y-auto scroll-pb-[calc(var(--s8u)+var(--s2u))] scroll-thin *:shrink-0 ${selectedRoomId ? "px-[var(--s3_5u)] pt-[var(--s3_5u)] pb-[var(--s3u)] md:pb-0" : "p-[var(--s4u)] pb-[calc(var(--s8u)+var(--s2u))]"}`}

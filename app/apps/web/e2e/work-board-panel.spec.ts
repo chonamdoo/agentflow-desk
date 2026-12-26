@@ -66,7 +66,8 @@ test("work board collapsible panel shows a created bot run and persists after re
   expect(Array.isArray(defaultJson.items)).toBe(true);
   expect(Array.isArray(defaultJson.bots)).toBe(true);
   expect(Array.isArray(defaultJson.approvals)).toBe(true);
-  expect("rows" in defaultJson).toBe(false);
+  expect(Array.isArray(defaultJson.rows)).toBe(true);
+  expect(typeof defaultJson.epoch).toBe("number");
 
   const unauthSnapRes = await fetch(`${server.url}/api/bots/board?view=snapshot`);
   expect(unauthSnapRes.status).toBe(401);
