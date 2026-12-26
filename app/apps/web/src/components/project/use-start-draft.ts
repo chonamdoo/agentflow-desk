@@ -51,7 +51,7 @@ import {
   toMaterialDraftRef,
   toWireMaterialRef,
 } from "@/lib/project-materials";
-import { snapshotKey, useSnapshot } from "@/lib/queries";
+import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import {
   getRecallCopy,
   invalidateRecallQueries,
@@ -141,11 +141,15 @@ export function useStartDraft(
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const { data: snapshot } = useSnapshot();
-  const project = snapshot?.projects.find((item) => item.id === projectId);
-  const starterIssuesSupported =
-    !!client.starterIssues &&
-    isCapabilityAvailable(snapshot?.capabilities, "sessions.starter_issues");
+  const project = useSnapshotData(
+    (s) => s.projects.find((item) => item.id === projectId),
+    undefined,
+  );
+  const hasStarterIssuesCap = useSnapshotData(
+    (s) => isCapabilityAvailable(s.capabilities, "sessions.starter_issues"),
+    false,
+  );
+  const starterIssuesSupported = !!client.starterIssues && hasStarterIssuesCap;
   const draftKey = newSessionDraftKey(projectId);
   const draft = useComposerStore((s) => getDraft(s, draftKey));
   const options = useNewSessionStore((s) => getNewSessionDraft(s, projectId));
@@ -483,6 +487,7 @@ export function useStartDraft(
         linkedMaterial ? toWireMaterialRef(linkedMaterial) : null,
         recall,
         replaced ? null : attempt.origin.headroomSelection,
+        queryClient.getQueryData<Snapshot>(snapshotKey)?.providers,
       );
       recallSent(submitted, request);
       const result = await client.startSession(
@@ -741,7 +746,14 @@ export function useStartDraft(
         toast.error("Couldn't start the session", { description: offlineActionErrorMessage() });
         return;
       }
-      if (visit.headroomSelection && isHeadroomSelectionExpired(visit.headroomSelection)) {
+      if (
+        visit.headroomSelection &&
+        isHeadroomSelectionExpired(
+          visit.headroomSelection,
+          undefined,
+          queryClient.getQueryData<Snapshot>(snapshotKey)?.providers,
+        )
+      ) {
         headroom.onInvalidated?.();
         setRawStartNotice({
           projectId,

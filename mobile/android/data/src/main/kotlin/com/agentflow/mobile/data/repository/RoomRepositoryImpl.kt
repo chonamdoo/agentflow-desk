@@ -431,7 +431,7 @@ class RoomRepositoryImpl @Inject constructor(
         requireMutableScope()
         val deliveryState = checkHeldExecution(context, pending.id, resumeToken = null)
             .getOrElse { error ->
-                if (error is UnauthorizedSessionException) throw error
+                if (error is UnauthorizedSessionException) throw RoomDeliveryDeferred(pending, error)
                 HeldExecutionState.Unknown
             }
         when (deliveryState) {
@@ -448,7 +448,7 @@ class RoomRepositoryImpl @Inject constructor(
             is HeldExecutionState.Resumable -> {
                 val resumed = checkHeldExecution(context, pending.id, resumeToken = deliveryState.token)
                     .getOrElse { error ->
-                        if (error is UnauthorizedSessionException) throw error
+                        if (error is UnauthorizedSessionException) throw RoomDeliveryDeferred(pending, error)
                         HeldExecutionState.Unknown
                     }
                 when (resumed) {

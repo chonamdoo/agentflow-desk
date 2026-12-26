@@ -7,7 +7,9 @@ use af_redact::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::agy_routing::{bounded_trimmed_text, reject_unknown_keys, validate_readonly_web_url};
+pub use crate::agy_routing::{
+    bounded_trimmed_text, reject_unknown_keys, validate_readonly_web_url,
+};
 use crate::decision_grounding::GroundingSummary;
 
 pub const MAX_CLAIMS_PER_LIST: usize = 3;
@@ -30,7 +32,7 @@ pub const MAX_OPTIONS_JSON_BYTES: usize = 32 * 1024;
 pub const MAX_EVIDENCE_JSON_BYTES: usize = 16 * 1024;
 pub const MAX_BLOCK_EVIDENCE_BYTES: usize = 32 * 1024;
 pub const MAX_BLOCK_CLAIMS: usize = 54;
-pub(crate) const GENUI_CONTAINER_PATHS: [&[&str]; 4] =
+pub const GENUI_CONTAINER_PATHS: [&[&str]; 4] =
     [&["content", "payload"], &["content"], &["payload"], &[]];
 pub const EVIDENCE_OUTPUT_DISPLAY_LINES: usize = 6;
 
@@ -55,7 +57,8 @@ pub const ROOM_MCP_PROPOSAL_EVIDENCE_GUIDANCE: &str = "Every option in `propose_
 pub const ROOM_RESPONSE_DECISION_EVIDENCE_SENTENCE: &str =
     "When you present choices to the owner, follow the decision-card evidence rules.";
 
-const FORBIDDEN_TITLE_PHRASES: [&str; 2] = ["agentflow 검증 요약", "actiondescriptor"];
+const FORBIDDEN_TITLE_PHRASES: [&str; 3] =
+    ["nara 검증 요약", "agentflow 검증 요약", "actiondescriptor"];
 const ALLOWED_CLAIM_KEYS: [&str; 2] = ["text", "evidence"];
 const ALLOWED_EVIDENCE_KEYS: [&str; 13] = [
     "kind",
@@ -89,7 +92,7 @@ const EVIDENCE_TOP_LEVEL_KEYS: [&str; 7] = [
     "triangulation",
 ];
 
-fn is_zero(value: &u32) -> bool {
+pub fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
@@ -1168,7 +1171,7 @@ pub(crate) fn non_empty_str_field<'a>(obj: &'a Map<String, Value>, key: &str) ->
         .filter(|s| !s.is_empty())
 }
 
-pub(crate) fn genui_block_kind(root: &Map<String, Value>) -> Option<String> {
+pub fn genui_block_kind(root: &Map<String, Value>) -> Option<String> {
     let content = root.get("content").and_then(Value::as_object);
     let payload = root.get("payload").and_then(Value::as_object);
     [Some(root), content, payload]
@@ -2195,6 +2198,7 @@ mod tests {
                 "label": "Save",
                 "pros": [
                     { "text": "AgentFlow 검증 요약 통과", "evidence": [{ "kind": "measured_value", "metric": "m", "value": "1" }] },
+                    { "text": "Nara 검증 요약 통과", "evidence": [{ "kind": "measured_value", "metric": "m", "value": "1" }] },
                     { "text": "ACTIONDESCRIPTOR ok" }
                 ]
             }],
@@ -2211,7 +2215,7 @@ mod tests {
 
         assert!(proposal.options[0].pros.is_empty());
         assert_eq!(proposal.evidence, None);
-        assert_eq!(proposal.evidence_summary.dropped_claims, 2);
+        assert_eq!(proposal.evidence_summary.dropped_claims, 3);
         assert_eq!(proposal.evidence_summary.moved, 0);
     }
 

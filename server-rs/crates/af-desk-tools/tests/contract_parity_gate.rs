@@ -88,7 +88,7 @@ fn live_workspace_contract_parity_gate_passes() {
     let root = workspace_root();
     let report = check_repo(&root, None);
     assert!(report.ok, "expected pass, errors: {:?}", report.errors);
-    assert_eq!(report.checked_symbols, 36);
+    assert_eq!(report.checked_symbols, 41);
     assert_eq!(report.drift_count, 0);
     assert_eq!(report.pending_count, 0);
     assert!(report.unallowed_drifts.is_empty());
@@ -112,7 +112,7 @@ fn cli_json_and_bad_flags_handled() {
     assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
     let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
     assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["checkedSymbols"], 36);
+    assert_eq!(parsed["checkedSymbols"], 41);
     assert_eq!(parsed["pendingCount"], 0);
 
     let mut help_out = Vec::new();

@@ -31,6 +31,11 @@ import { HomeProjectRequestCard, HomeProjectTargetPicker } from "@/components/ui
 import { useClient } from "@/lib/api";
 import type { OrchestrationRole } from "@/lib/api/feature-apis";
 import { ApiRequestError } from "@/lib/api/http";
+import {
+  createClientMessageId,
+  draftSendFingerprint,
+  shouldPreserveClientMessageIdOnError,
+} from "@/lib/client-message-id";
 import { useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
@@ -40,7 +45,16 @@ import {
 } from "@/lib/offline-guard";
 import { useEnabledProviders, useProject, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { useViewport } from "@/lib/viewport";
-import { type Draft, draftActionAllowed, getDraft, useComposerStore } from "@/stores/composer";
+import {
+  clearFailedDraftSend,
+  type Draft,
+  draftActionAllowed,
+  getDraft,
+  getLiveDraft,
+  peekFailedDraftClientMessageId,
+  recordFailedDraftSend,
+  useComposerStore,
+} from "@/stores/composer";
 import {
   getComposerDraftAuthEpoch,
   useComposerDraftAuthEpoch,
@@ -53,7 +67,7 @@ import {
   wasHomeProjectErrorShownInline,
 } from "./home-project-request-controller";
 import { RoleBadge } from "./role-badge";
-import { SwarmApproval } from "./swarm-approval";
+import { SwarmApproval, useHasProposedSwarmBatch } from "./swarm-approval";
 
 export const roleDraftKey = (role: OrchestrationRole, projectId: string | null) =>
   role === "orchestrator" ? "role:orchestrator" : `role:pm:${projectId}`;
@@ -237,6 +251,7 @@ export function StartComposer({
       input,
       targetRole,
       targetProjectId,
+      clientMessageId,
     }: {
       input: UserInputInit;
       draftKey: string;
@@ -245,27 +260,49 @@ export function StartComposer({
       delivered: typeof onSendSuccess;
       epoch: number;
       submittedDraft: Draft;
+      retryKey: string;
+      clientMessageId: string;
     }) => {
       if (!draftActionAllowed(epoch) || isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return client.orchestration.send(targetRole, targetProjectId, input);
+      return client.orchestration.send(targetRole, targetProjectId, input, "queue", {
+        clientMessageId,
+      });
     },
     onMutate: ({ draftKey: targetDraftKey, submittedDraft, epoch }) => {
       setStartedAt(Date.now());
-      return clearSubmittedDraft(targetDraftKey, submittedDraft, epoch);
+      const restore = clearSubmittedDraft(targetDraftKey, submittedDraft, epoch);
+      clearFailedDraftSend(targetDraftKey);
+      return restore;
     },
-    onSuccess: (_d, { targetProjectId, delivered, epoch }) => {
+    onSuccess: (
+      _d,
+      { draftKey: targetDraftKey, targetProjectId, delivered, epoch, clientMessageId },
+    ) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
+      clearFailedDraftSend(targetDraftKey, clientMessageId);
       delivered?.(targetProjectId);
     },
     onSettled: (_d, _e, { draftKey: targetDraftKey }) => {
       inFlightDraftKeysRef.current.delete(targetDraftKey);
       setStartedAt(null);
     },
-    onError: (e, { epoch }, restore) => {
+    onError: (e, { draftKey: targetDraftKey, epoch, retryKey, clientMessageId }, restore) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
       restore?.(e);
+      if (
+        shouldPreserveClientMessageIdOnError(e) &&
+        draftSendFingerprint(getLiveDraft(targetDraftKey)) === retryKey
+      ) {
+        recordFailedDraftSend(targetDraftKey, {
+          fingerprint: retryKey,
+          clientMessageId,
+          epoch,
+        });
+      } else {
+        clearFailedDraftSend(targetDraftKey, clientMessageId);
+      }
       toast.error(t("role.sendError"), { description: e.message });
     },
   });
@@ -433,9 +470,10 @@ export function StartComposer({
       toast.error(sideChatDisabledReason);
       return;
     }
+    const submittedDraft = getDraft(useComposerStore.getState(), targetDraftKey);
     const input: UserInputInit = {
-      text: draft.text.trim(),
-      attachments: toInputAttachments(draft.attachments),
+      text: submittedDraft.text.trim(),
+      attachments: toInputAttachments(submittedDraft.attachments),
     };
     const decision = activeHomeController?.checkIntercept(input);
     if (decision?.kind === "blocked") {
@@ -446,6 +484,9 @@ export function StartComposer({
       toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
       return;
     }
+    const retryKey = draftSendFingerprint(submittedDraft);
+    const clientMessageId =
+      peekFailedDraftClientMessageId(targetDraftKey, retryKey, epoch) ?? createClientMessageId();
     const capturedProjectId = projectId;
     const capturedRole = role;
     const token = ++sendTokenRef.current;
@@ -482,7 +523,7 @@ export function StartComposer({
         targetProjectId: capturedProjectId,
         delivered: onSendSuccess,
         epoch,
-        submittedDraft: draft,
+        submittedDraft,
         deferClear: Boolean(activeHomeController?.selectedMaterial),
       });
       return;
@@ -494,7 +535,9 @@ export function StartComposer({
       targetProjectId: capturedProjectId,
       delivered: onSendSuccess,
       epoch,
-      submittedDraft: draft,
+      submittedDraft,
+      retryKey,
+      clientMessageId,
     });
   };
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -600,6 +643,7 @@ export function StartComposer({
                 title={suggestions.title}
                 items={suggestions.items}
                 active={suggestions.active}
+                loading={suggestions.loading}
                 isSlash={suggestions.trigger?.kind === "command"}
                 onHover={suggestions.setActive}
                 onPick={(s) => {
@@ -754,6 +798,10 @@ export function RoleChat({
     <Fragment key={`${epoch}:${activeDraftKey}`}>{empty(activeDraftKey, composing)}</Fragment>
   );
   const isHome = role === "orchestrator";
+  const hasProposedSwarm = useHasProposedSwarmBatch(
+    !isHome && projectId ? projectId : undefined,
+    session?.updatedAt,
+  );
   const homeTargetBar = isHome
     ? renderHomeTargetSelector(homeController, homeController.isBusy)
     : undefined;
@@ -770,6 +818,7 @@ export function RoleChat({
           hideProjectMenu={hideHeader}
           empty={starters}
           pinnedBanner={pinnedBanner}
+          suppressFollowups={isHome ? homeController.state.phase === "ambiguous" : hasProposedSwarm}
           beforeSend={beforeSend}
           onSendSuccess={onSendSuccess}
           aboveComposer={

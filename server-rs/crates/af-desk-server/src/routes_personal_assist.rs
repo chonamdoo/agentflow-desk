@@ -10,9 +10,9 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::capability::{Capability, ProbeCtx, State, capability_state, unavailable_response};
+pub use crate::capability::{Capability, ProbeCtx, State, capability_state, unavailable_response};
+use crate::http_primitives::run_db;
 use crate::personal_access::{PersonalAssistContext, PersonalAssistGrant};
-use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -31,7 +31,7 @@ pub fn reply_style_state() -> State {
     capability_state(Capability::PersonalAssistReplyStyle, &ProbeCtx::default())
 }
 
-pub(crate) fn reply_style_state_for(db: &DeskDb, b2: &crate::routes_batch2::Batch2State) -> State {
+pub(crate) fn reply_style_state_for(db: &DeskDb, b2: &crate::batch2_state::Batch2State) -> State {
     b2.personal.reply_style_state(db, b2)
 }
 
@@ -195,7 +195,7 @@ fn required_query(
     req: &PersonalAssistRequest<'_>,
     key: &str,
 ) -> Result<String, Box<Response<Full<Bytes>>>> {
-    crate::routes_batch1::parse_query_map(req.raw_query)
+    crate::http_primitives::parse_query_map(req.raw_query)
         .get(key)
         .cloned()
         .ok_or_else(|| {
@@ -306,7 +306,7 @@ async fn change_style<T: Send + 'static>(
 }
 
 pub(crate) fn retired_signal(actor: &str, host: Option<&str>, skip: bool) -> Response<Full<Bytes>> {
-    let (status, code) = if crate::oncall_repro::is_owner_approval_actor(actor) {
+    let (status, code) = if crate::http_primitives::is_owner_approval_actor(actor) {
         (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
     } else {
         (StatusCode::FORBIDDEN, "owner_required")
@@ -320,7 +320,7 @@ pub(crate) fn retired_signal(actor: &str, host: Option<&str>, skip: bool) -> Res
     response
 }
 
-pub(crate) fn before_body(
+pub fn before_body(
     method: &Method,
     trimmed_path: &str,
     req: &PersonalAssistRequest<'_>,
@@ -527,137 +527,15 @@ pub(crate) async fn handle_with_state<A: Access>(
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use http_body_util::BodyExt;
+#[cfg(any(test, feature = "test-support"))]
+pub mod real_router_test_helpers {
+    use af_desk_db::DeskDb;
+    use bytes::Bytes;
+    use http::{Method, StatusCode};
+    use http_body_util::{BodyExt, Full};
+    use serde_json::{Value, json};
 
-    use super::*;
-    use crate::capability::Reason;
-
-    const OWNER: &str = "desktop_owner:test";
-
-    fn test_db() -> Arc<DeskDb> {
-        Arc::new(
-            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
-                .expect("open db"),
-        )
-    }
-
-    #[derive(Clone)]
-    struct TestAccess(PersonalAssistContext);
-
-    impl Access for TestAccess {
-        fn context(&self) -> &PersonalAssistContext {
-            &self.0
-        }
-        fn checked<T>(&self, f: impl FnOnce() -> Result<T, DbError>) -> Result<T, DbError> {
-            f()
-        }
-        fn changed_locked(&self) {}
-    }
-
-    async fn call_as(
-        db: &Arc<DeskDb>,
-        actor: &str,
-        state: State,
-        method: Method,
-        path: &str,
-        query: Option<&str>,
-        body: Value,
-    ) -> (StatusCode, Value) {
-        call_for(
-            db,
-            (actor, "acct-a", "dev-1"),
-            state,
-            method,
-            path,
-            query,
-            body,
-        )
-        .await
-    }
-
-    async fn call_for(
-        db: &Arc<DeskDb>,
-        identity: (&str, &str, &str),
-        state: State,
-        method: Method,
-        path: &str,
-        query: Option<&str>,
-        body: Value,
-    ) -> (StatusCode, Value) {
-        let (actor, account, device) = identity;
-        let grant = crate::oncall_repro::is_owner_approval_actor(actor).then(|| {
-            Ok(TestAccess(PersonalAssistContext {
-                account_id: account.into(),
-                device_id: device.into(),
-            }))
-        });
-        let raw = if body.is_null() {
-            Vec::new()
-        } else {
-            serde_json::to_vec(&body).expect("encode")
-        };
-        let req = PersonalAssistRequest {
-            db,
-            actor,
-            raw_query: query,
-            body: &raw,
-            csp_host: None,
-            skip_csp: true,
-        };
-        let resp = handle_with_state(&method, path, &req, state, grant)
-            .await
-            .expect("handled");
-        let status = resp.status();
-        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
-        let value = if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes).expect("json")
-        };
-        (status, value)
-    }
-
-    async fn call(
-        db: &Arc<DeskDb>,
-        method: Method,
-        path: &str,
-        query: Option<&str>,
-        body: Value,
-    ) -> (StatusCode, Value) {
-        call_as(db, OWNER, State::Available, method, path, query, body).await
-    }
-
-    use crate::personal_drafts::tests::success as record_success;
-
-    async fn evaluate(db: &Arc<DeskDb>, account: &str, device: &str, request: &str) -> Value {
-        let (status, body) = call_for(
-            db,
-            (OWNER, account, device),
-            State::Available,
-            Method::POST,
-            "/personal-assist/suggestions/evaluate",
-            None,
-            json!({ "accountId": account, "deviceId": device, "requestId": request }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        body
-    }
-
-    fn row_count(db: &DeskDb, table: &str, account: &str) -> i64 {
-        db.with_conn(|conn| {
-            Ok(conn.query_row(
-                &format!("SELECT COUNT(*) FROM {table} WHERE account_id = ?1"),
-                [account],
-                |r| r.get(0),
-            )?)
-        })
-        .expect("count")
-    }
-
-    const TABLES: [&str; 6] = [
+    pub const TABLES: [&str; 6] = [
         "personal_reply_drafts",
         "personal_assist_server_receipts",
         "personal_assist_signals",
@@ -666,7 +544,7 @@ mod tests {
         "personal_assist_style_examples",
     ];
 
-    fn total_rows(db: &DeskDb) -> i64 {
+    pub fn total_rows(db: &DeskDb) -> i64 {
         TABLES
             .iter()
             .map(|table| {
@@ -682,7 +560,7 @@ mod tests {
             .sum()
     }
 
-    fn every_route() -> Vec<(Method, &'static str, Option<&'static str>, Value)> {
+    pub fn every_route() -> Vec<(Method, &'static str, Option<&'static str>, Value)> {
         vec![
             (
                 Method::POST,
@@ -764,7 +642,7 @@ mod tests {
         ]
     }
 
-    struct TempRoot(std::path::PathBuf);
+    pub struct TempRoot(pub std::path::PathBuf);
 
     impl Drop for TempRoot {
         fn drop(&mut self) {
@@ -772,7 +650,7 @@ mod tests {
         }
     }
 
-    async fn real_request(
+    pub async fn real_request(
         port: u16,
         method: &Method,
         path: &str,
@@ -810,7 +688,139 @@ mod tests {
         )
     }
 
-    const REAL_TOKEN: &str = "personal-assist-1082-router-token-0123456789abcdef";
+    pub const REAL_TOKEN: &str = "personal-assist-1082-router-token-0123456789abcdef";
+}
+
+#[cfg(test)]
+mod tests {
+    use http_body_util::BodyExt;
+
+    use super::real_router_test_helpers::{every_route, total_rows};
+    use super::*;
+    use crate::capability::Reason;
+
+    const OWNER: &str = "desktop_owner:test";
+
+    fn test_db() -> Arc<DeskDb> {
+        Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        )
+    }
+
+    #[derive(Clone)]
+    struct TestAccess(PersonalAssistContext);
+
+    impl Access for TestAccess {
+        fn context(&self) -> &PersonalAssistContext {
+            &self.0
+        }
+        fn checked<T>(&self, f: impl FnOnce() -> Result<T, DbError>) -> Result<T, DbError> {
+            f()
+        }
+        fn changed_locked(&self) {}
+    }
+
+    async fn call_as(
+        db: &Arc<DeskDb>,
+        actor: &str,
+        state: State,
+        method: Method,
+        path: &str,
+        query: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        call_for(
+            db,
+            (actor, "acct-a", "dev-1"),
+            state,
+            method,
+            path,
+            query,
+            body,
+        )
+        .await
+    }
+
+    async fn call_for(
+        db: &Arc<DeskDb>,
+        identity: (&str, &str, &str),
+        state: State,
+        method: Method,
+        path: &str,
+        query: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let (actor, account, device) = identity;
+        let grant = crate::http_primitives::is_owner_approval_actor(actor).then(|| {
+            Ok(TestAccess(PersonalAssistContext {
+                account_id: account.into(),
+                device_id: device.into(),
+            }))
+        });
+        let raw = if body.is_null() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&body).expect("encode")
+        };
+        let req = PersonalAssistRequest {
+            db,
+            actor,
+            raw_query: query,
+            body: &raw,
+            csp_host: None,
+            skip_csp: true,
+        };
+        let resp = handle_with_state(&method, path, &req, state, grant)
+            .await
+            .expect("handled");
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("json")
+        };
+        (status, value)
+    }
+
+    async fn call(
+        db: &Arc<DeskDb>,
+        method: Method,
+        path: &str,
+        query: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        call_as(db, OWNER, State::Available, method, path, query, body).await
+    }
+
+    use crate::personal_drafts::tests::success as record_success;
+
+    async fn evaluate(db: &Arc<DeskDb>, account: &str, device: &str, request: &str) -> Value {
+        let (status, body) = call_for(
+            db,
+            (OWNER, account, device),
+            State::Available,
+            Method::POST,
+            "/personal-assist/suggestions/evaluate",
+            None,
+            json!({ "accountId": account, "deviceId": device, "requestId": request }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    fn row_count(db: &DeskDb, table: &str, account: &str) -> i64 {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE account_id = ?1"),
+                [account],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("count")
+    }
 
     #[test]
     fn capability_is_registered_disabled_by_default() {
@@ -1231,78 +1241,6 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["error"]["code"], "style_example_not_found");
-    }
-
-    #[tokio::test]
-    async fn real_http_router_returns_503_by_default_without_writing() {
-        let root = TempRoot(std::env::temp_dir().join(format!(
-            "af-pa-1082-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        )));
-        let data_dir = root.0.join("data");
-        for dir in ["home", "data", "discovery-home", "discovery-bin"] {
-            std::fs::create_dir_all(root.0.join(dir)).expect("mkdir");
-        }
-        let config = crate::config::Config {
-            port: 0,
-            host: "127.0.0.1".to_string(),
-            token: REAL_TOKEN.to_string(),
-            allowed_origins: Vec::new(),
-            legacy_upstream: None,
-            shadow_log: None,
-            lock_home: root.0.join("home"),
-            data_dir: Some(data_dir.clone()),
-            web_dir: None,
-            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
-            version: "0.0.0-test".to_string(),
-            instance_id: "pa-1082-inst".to_string(),
-            attach_port: None,
-            headless_host: true,
-            host_mode: crate::config::HostMode::Normal,
-            resume_cmd: None,
-        };
-        let server = crate::server::spawn_server_with_isolated_discovery(
-            config,
-            root.0.join("discovery-home"),
-            root.0.join("discovery-bin"),
-            true,
-        )
-        .await
-        .expect("spawn server");
-        let port = server.local_addr.port();
-        let (status, snapshot) =
-            real_request(port, &Method::GET, "/api/snapshot", &Value::Null).await;
-        assert_eq!(status, StatusCode::OK, "{snapshot}");
-        assert_eq!(
-            snapshot["capabilities"]["items"]["personal_assist.reply_style"],
-            json!({ "state": "unavailable", "reason": "disabled" })
-        );
-        for (method, path, query, body) in every_route() {
-            let uri = match query {
-                Some(q) => format!("/api{path}?{q}"),
-                None => format!("/api{path}"),
-            };
-            let (status, resp) = real_request(port, &method, &uri, &body).await;
-            assert_eq!(
-                status,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "{method} {uri}: {resp}"
-            );
-            assert_eq!(resp["error"]["code"], "capability_unavailable", "{uri}");
-            assert_eq!(
-                resp["error"]["capability"], "personal_assist.reply_style",
-                "{uri}"
-            );
-            assert_eq!(resp["error"]["reason"], "disabled", "{uri}");
-        }
-        server.shutdown().await;
-        let db = DeskDb::open(
-            &data_dir.join("agentflow.db"),
-            Some(&af_desk_db::test_support::migrations_dir()),
-        )
-        .expect("reopen db");
-        assert_eq!(total_rows(&db), 0);
     }
 
     #[tokio::test]

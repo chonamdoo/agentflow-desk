@@ -13,11 +13,13 @@ import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { onLiveEvent, onWorkflowLifecycleEvent } from "@/lib/realtime";
 import { useConnectionStore } from "@/stores/connection";
+import type { BotPinnedSkillsState } from "../agents/skill-sync-api";
 import {
   AF_BTN_ACTION,
   AF_BTN_DANGER,
   AF_BTN_SECONDARY,
   AF_INPUT_CLASS,
+  AF_SURFACE_LIST,
   ToneBadge,
   type ToneKey,
   toneSurfaceStyle,
@@ -48,6 +50,7 @@ export interface WorkflowBuilderProps {
   readonly estopActive?: boolean;
   readonly bootHold?: boolean;
   readonly availableSkills?: ReadonlyArray<{ readonly skillId: string; readonly name: string }>;
+  readonly skillsState?: BotPinnedSkillsState;
   readonly onDefinitionsChanged?: (workflows: readonly WorkflowDefinitionRecordWeb[]) => void;
 }
 
@@ -770,6 +773,7 @@ function SingleBotWorkflowBuilder({
   estopActive = false,
   bootHold = false,
   availableSkills = [],
+  skillsState,
   onDefinitionsChanged,
 }: WorkflowBuilderProps) {
   const { t } = useI18n();
@@ -966,16 +970,23 @@ function SingleBotWorkflowBuilder({
     const stopListening = onLiveEvent((event) => {
       if (event.type === "schedule.updated") {
         if (event.payload.botId === botId && event.payload.runId) void reloadHere();
-        return;
-      }
-      if (event.type === "bot.workflow_updated") {
-        if (event.payload.botId !== botId) return;
-        scheduleRunsRefreshHere(event.payload.runId ?? undefined);
       }
     });
     const stopWorkflowLifecycle = onWorkflowLifecycleEvent((event) => {
+      if (
+        event.type === "workflow.definition.created" ||
+        event.type === "workflow.definition.updated" ||
+        event.type === "workflow.definition.deleted"
+      ) {
+        if (!event.botId || event.botId === botId) void reloadHere();
+        return;
+      }
       if (event.type === "workflow.run.created") {
         if (event.botId === botId) scheduleRunsRefreshHere(event.workflowRunId);
+        return;
+      }
+      if (event.botId === botId) {
+        scheduleRunsRefreshHere(event.workflowRunId);
         return;
       }
       if (
@@ -997,6 +1008,7 @@ function SingleBotWorkflowBuilder({
       if (socketRecovered || healthRecovered) {
         lastConnectionPeriod = next.connectionPeriod;
         scheduleRunsRefreshHere(undefined);
+        void reloadHere();
       }
     });
     return () => {
@@ -1298,6 +1310,17 @@ function SingleBotWorkflowBuilder({
       prev.includes(skillId) ? prev.filter((id) => id !== skillId) : [...prev, skillId],
     );
   };
+  const skillsStateForBot: BotPinnedSkillsState | undefined = skillsState
+    ? skillsState.botId === botId
+      ? skillsState
+      : { kind: "loading", botId }
+    : undefined;
+  const skillsReady = !skillsStateForBot || skillsStateForBot.kind === "ready";
+  const showSkillsStatus = !skillsReady && (triggersSkillsAvailable || selectedSkills.length > 0);
+  const pinnedSkillIdSet = new Set(availableSkills.map((sk) => sk.skillId));
+  const unpinnedSelectedSkillIds = skillsReady
+    ? selectedSkills.filter((id) => !pinnedSkillIdSet.has(id))
+    : [];
 
   return (
     <div data-testid="workflow-builder" className="flex flex-col gap-2.5 text-xs">
@@ -1413,24 +1436,70 @@ function SingleBotWorkflowBuilder({
             </div>
           ) : null}
 
-          {triggersSkillsAvailable && availableSkills.length > 0 ? (
+          {(triggersSkillsAvailable && availableSkills.length > 0) ||
+          showSkillsStatus ||
+          unpinnedSelectedSkillIds.length > 0 ? (
             <div data-testid="workflow-skills-section" className="flex flex-col gap-1">
               <span className="font-semibold text-muted-foreground">연결 스킬</span>
-              <div className="flex flex-wrap gap-1">
-                {availableSkills.map((sk) => {
-                  const active = selectedSkills.includes(sk.skillId);
-                  return (
-                    <button
-                      key={sk.skillId}
-                      type="button"
-                      onClick={() => toggleSkill(sk.skillId)}
-                      className={`${active ? AF_BTN_ACTION : AF_BTN_SECONDARY} px-2 py-0.5 text-[11px]`}
-                    >
-                      {sk.name}
-                    </button>
-                  );
-                })}
-              </div>
+              {skillsStateForBot?.kind === "loading" ? (
+                <div
+                  data-testid="workflow-skills-loading"
+                  className={`${AF_SURFACE_LIST} p-(--s3u) text-center text-3xs text-muted-foreground`}
+                >
+                  고정 스킬 목록을 불러오는 중...
+                </div>
+              ) : skillsStateForBot?.kind === "error" ? (
+                <div
+                  role="alert"
+                  data-testid="workflow-skills-error"
+                  className="rounded-md border border-[var(--failed)]/40 bg-[var(--failed)]/10 p-(--s3u) text-3xs text-[var(--failed)]"
+                >
+                  고정 스킬 조회 오류 (
+                  {skillsStateForBot.status > 0 ? `HTTP ${skillsStateForBot.status} · ` : ""}
+                  {skillsStateForBot.code}): {skillsStateForBot.message}
+                </div>
+              ) : null}
+              {skillsReady && triggersSkillsAvailable && availableSkills.length > 0 ? (
+                <div className="flex flex-wrap gap-1">
+                  {availableSkills.map((sk) => {
+                    const active = selectedSkills.includes(sk.skillId);
+                    return (
+                      <button
+                        key={sk.skillId}
+                        type="button"
+                        onClick={() => toggleSkill(sk.skillId)}
+                        className={`${active ? AF_BTN_ACTION : AF_BTN_SECONDARY} px-2 py-0.5 text-2xs`}
+                      >
+                        {sk.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+              {unpinnedSelectedSkillIds.length > 0 ? (
+                <div className="flex flex-col gap-1">
+                  <p
+                    data-testid="workflow-unpinned-skills-note"
+                    className="text-2xs text-[var(--needs,var(--status-waiting))]"
+                  >
+                    {t("bots.workflows.skills.unpinnedNote")}
+                  </p>
+                  <div className="flex flex-wrap gap-1">
+                    {unpinnedSelectedSkillIds.map((skillId) => (
+                      <button
+                        key={skillId}
+                        type="button"
+                        aria-pressed={true}
+                        data-testid={`workflow-unpinned-skill-${skillId}`}
+                        onClick={() => toggleSkill(skillId)}
+                        className={`${AF_BTN_DANGER} max-w-full break-all px-2 py-0.5 text-2xs`}
+                      >
+                        {skillId} · {t("bots.workflows.skills.unpinnedBadge")}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
             </div>
           ) : null}
 

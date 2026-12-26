@@ -63,7 +63,7 @@ export const AF_BTN_DANGER =
   "ds-press inline-flex items-center justify-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--failed)_38%,transparent)] bg-[color-mix(in_oklch,var(--failed)_15%,transparent)] px-[var(--s3u)] py-[var(--s1_5u)] text-[length:var(--t-ui)] font-semibold text-[var(--failed)] hover:bg-[color-mix(in_oklch,var(--failed)_22%,transparent)] disabled:cursor-not-allowed disabled:opacity-[var(--op-disabled)]";
 
 export const AF_INPUT_CLASS =
-  "rounded-[var(--r-md)] border border-[var(--line-2)] bg-[var(--sunk)] px-[var(--s2_5u)] py-[var(--s1_5u)] text-xs text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] disabled:opacity-[var(--op-muted)]";
+  "rounded-[var(--r-md)] border border-[var(--line-2)] bg-[var(--sunk)] px-[var(--s2_5u)] py-[var(--s1_5u)] text-xs text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-[1.5px] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[-1.5px] disabled:opacity-[var(--op-muted)]";
 
 export type StatusGlyphKind =
   | "queued"

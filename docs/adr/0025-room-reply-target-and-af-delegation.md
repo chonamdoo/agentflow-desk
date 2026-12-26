@@ -64,4 +64,4 @@
 
 - **Class A 영구 코어**: `af` 동사 단일 위임 경계, `run.done` 기반 완료 진실 검증, `af_delegations` 원장 기록, `replyTarget` 활성 멤버 검증 및 `all` 모드 `ReadOnly` 강제는 모델·CLI 진화와 무관하게 유지한다.
 - **Class B 삭제 가능 영역**: 폴링 기반 `af status --board --run` 감시 루프는 향후 호스트 전역 `af status --all --watch --events` 이벤트 스트림 구독으로 통합·대체(Unship)할 수 있도록 `features/af_cli/delegation.rs` 단일 모듈에 격리한다.
-- **검증**: `af-desk-db` `af_delegations`·`rooms` 단위 테스트, `af-desk-server` `delegation`·`room_runner`·`session_runner` 단위 테스트 및 `tests/af_delegation_and_room_reply_target_e2e.rs` 통합 테스트.
+- **검증**: `af-desk-db` `af_delegations`·`rooms` 단위 테스트, `af-desk-server` `delegation`·`room_runner`·`session_runner` 단위 테스트 및 `tests/s8_bundle_3/af_delegation_and_room_reply_target_e2e.rs` 통합 테스트.

@@ -1,22 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use super::cap_guards::{
     Beh, CallTarget, CapRef, CapVal, Claim, FnKey, Site, Tracker, add_sites, disabled_claims,
 };
 use super::web_extract::{
-    Delims, WebTok, WebTokKind, call_open_after_callee, extract_web_calls_with_offsets,
-    find_arrow_after_params, find_fn_body_brace, find_top_level_stop, find_top_level_ternary,
-    is_member_dot, is_prop_access, matching_delim, skip_type_ann, split_top_level,
-    strip_outer_parens_and_ts, tok_ident, tok_punct,
+    Delims, WebFileCalls, WebTok, WebTokKind, call_open_after_callee,
+    extract_web_calls_with_offsets, find_arrow_after_params, find_fn_body_brace,
+    find_top_level_stop, find_top_level_ternary, is_member_dot, is_prop_access, matching_delim,
+    skip_type_ann, split_top_level, strip_outer_parens_and_ts, tok_ident, tok_punct,
 };
 use super::{ClientHttpCall, is_skipped_web_path};
 use crate::lexer::LexedFile;
 
-struct ParsedWebFile {
-    lex: LexedFile,
-    toks: Vec<WebTok>,
-    calls: Vec<(ClientHttpCall, usize)>,
-}
+type ParsedWebFile = WebFileCalls;
 
 #[derive(Default)]
 struct ExportGraph {
@@ -82,28 +79,29 @@ pub(super) fn analyze_web_sources(
     files: &BTreeMap<String, String>,
     web_fns: &mut BTreeMap<FnKey, Vec<Site>>,
 ) -> Result<(), String> {
-    let all_paths: BTreeSet<String> = files
-        .keys()
-        .filter(|rel| is_web_source(rel))
-        .cloned()
+    let entries: Vec<(&str, &str)> = files
+        .iter()
+        .filter(|(rel, _)| is_web_source(rel))
+        .map(|(rel, src)| (rel.as_str(), src.as_str()))
         .collect();
-    let mut parsed: BTreeMap<String, ParsedWebFile> = BTreeMap::new();
+    let extracted = super::map_parallel_bounded(&entries, &|(rel, src)| {
+        let pf = extract_web_calls_with_offsets(src, rel)?;
+        Ok::<_, String>(((*rel).to_string(), pf))
+    })?;
+    let parsed: BTreeMap<String, ParsedWebFile> = extracted.into_iter().collect();
+    analyze_extracted_web_sources(files, parsed, web_fns)
+}
+
+pub(super) fn analyze_extracted_web_sources(
+    files: &BTreeMap<String, String>,
+    mut parsed: BTreeMap<String, WebFileCalls>,
+    web_fns: &mut BTreeMap<FnKey, Vec<Site>>,
+) -> Result<(), String> {
+    let all_paths: BTreeSet<String> = parsed.keys().cloned().collect();
     let mut exports = ExportGraph::default();
 
-    for (rel, src) in files {
-        if !is_web_source(rel) {
-            continue;
-        }
-        let extracted = extract_web_calls_with_offsets(src, rel)?;
-        collect_file_exports(&extracted.toks, rel, &all_paths, &mut exports);
-        parsed.insert(
-            rel.clone(),
-            ParsedWebFile {
-                lex: extracted.lex,
-                toks: extracted.toks,
-                calls: extracted.calls,
-            },
-        );
+    for (rel, pf) in &parsed {
+        collect_file_exports(&pf.toks, rel, &all_paths, &mut exports);
     }
 
     let clients: Vec<String> = parsed
@@ -132,17 +130,9 @@ pub(super) fn analyze_web_sources(
 }
 
 fn checks_recall_gate(name: &str, signature: &[WebTok], body: &[WebTok]) -> bool {
-    let (expected, binding, success): (&[&str], &str, &str) = match name {
-        "recallGate" => (
-            &["capabilities", "id", "connection"],
-            r#"const state = capabilityState(capabilities, id); if (state.state === "available")"#,
-            "return { ok: true, capability: id };",
-        ),
-        "useRecallGate" => (
-            &["id"],
-            "const gate = recallGate(snapshot.capabilities, id, connection);",
-            "return gate;",
-        ),
+    let expected: &[&str] = match name {
+        "recallGate" => &["capabilities", "id", "connection"],
+        "useRecallGate" => &["id"],
         _ => return false,
     };
     let Some(open) = signature.iter().position(|tok| tok.is_punct(b'(')) else {
@@ -164,8 +154,42 @@ fn checks_recall_gate(name: &str, signature: &[WebTok], body: &[WebTok]) -> bool
     {
         return false;
     }
-    let pattern = |code| extract_web_calls_with_offsets(code, "guard.ts").map(|f| f.toks);
-    let (Ok(binding), Ok(success)) = (pattern(binding), pattern(success)) else {
+    let (binding, success) = match name {
+        "recallGate" => {
+            static PATTERNS: OnceLock<Option<(Vec<WebTok>, Vec<WebTok>)>> = OnceLock::new();
+            PATTERNS.get_or_init(|| {
+                let b = extract_web_calls_with_offsets(
+                    r#"const state = capabilityState(capabilities, id); if (state.state === "available")"#,
+                    "guard.ts",
+                )
+                .ok()?
+                .toks;
+                let s = extract_web_calls_with_offsets("return { ok: true, capability: id };", "guard.ts")
+                    .ok()?
+                    .toks;
+                Some((b, s))
+            })
+        }
+        "useRecallGate" => {
+            static PATTERNS: OnceLock<Option<(Vec<WebTok>, Vec<WebTok>)>> = OnceLock::new();
+            PATTERNS.get_or_init(|| {
+                let b = extract_web_calls_with_offsets(
+                    "const gate = recallGate(snapshot.capabilities, id, connection);",
+                    "guard.ts",
+                )
+                .ok()?
+                .toks;
+                let s = extract_web_calls_with_offsets("return gate;", "guard.ts")
+                    .ok()?
+                    .toks;
+                Some((b, s))
+            })
+        }
+        _ => return false,
+    }
+    .as_ref()
+    .map_or((None, None), |(b, s)| (Some(b.as_slice()), Some(s.as_slice())));
+    let (Some(binding), Some(success)) = (binding, success) else {
         return false;
     };
     let starts = |tokens: &[WebTok], pattern: &[WebTok]| {
@@ -180,7 +204,7 @@ fn checks_recall_gate(name: &str, signature: &[WebTok], body: &[WebTok]) -> bool
                     _ => false,
                 })
     };
-    let Some(start) = (0..body.len()).find(|&i| starts(&body[i..], &binding)) else {
+    let Some(start) = (0..body.len()).find(|&i| starts(&body[i..], binding)) else {
         return false;
     };
     if body[..start]
@@ -226,7 +250,7 @@ fn checks_recall_gate(name: &str, signature: &[WebTok], body: &[WebTok]) -> bool
         if guarded
             || i < after
             || (name == "recallGate" && i != after)
-            || !starts(&body[i..], &success)
+            || !starts(&body[i..], success)
         {
             return false;
         }

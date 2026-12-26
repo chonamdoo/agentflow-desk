@@ -1,11 +1,14 @@
 import { useConnectionStore } from "@/stores/connection";
+import { useI18n } from "./i18n";
+import { offlineActionErrorMessage, useClientDisconnected } from "./offline-guard";
 
 export const VIEW_ONLY_SEND_REASON = "보기만 권한에서는 메시지를 보낼 수 없습니다.";
 export const VIEW_ONLY_CHANGE_REASON = "보기만 권한에서는 변경할 수 없습니다.";
 const OTHER_DEVICE_REASON = "연결된 기기에서는 할 수 없는 작업입니다.";
 
 const DEVICE_REFUSAL = "This endpoint is not permitted for this mobile session.";
-const BOT_PATH = /^\/api\/(?:bots(?:\/|$)|schedules\/parse$)/;
+const STANDARD_DEVICE_PATH =
+  /^\/api\/(?:bots(?:\/|$)|schedules\/parse$|sessions\/[^/]+\/work-items(?:\/|$))/;
 const MESSAGE_PATH = /^\/api\/bots\/(?:rooms\/)?[^/]+\/messages$/;
 const CLOSED_TO_EVERY_DEVICE = /^\/api\/bots\/(?:import|packs|templates|backups)(?:\/|$)/;
 
@@ -22,6 +25,15 @@ export function isViewOnlyReason(text: string | null): boolean {
   return text === VIEW_ONLY_SEND_REASON || text === VIEW_ONLY_CHANGE_REASON;
 }
 
+export function useWriteBlockedReason(callerDisconnected = false): string | null {
+  const { lang, t } = useI18n();
+  const connDisconnected = useClientDisconnected();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  if (callerDisconnected || connDisconnected) return offlineActionErrorMessage(lang);
+  if (viewOnly) return t("connection.viewOnlyReadonly");
+  return null;
+}
+
 export function explainDeviceRefusal(
   res: Response,
   code: string | null | undefined,
@@ -31,7 +43,10 @@ export function explainDeviceRefusal(
   const readonlyRefusal = code === "readonly_forbidden";
   if (!readonlyRefusal && !(code === "forbidden" && message === DEVICE_REFUSAL)) return null;
   const { pathname } = new URL(res.url, window.location.href);
-  if (!readonlyRefusal && (!BOT_PATH.test(pathname) || CLOSED_TO_EVERY_DEVICE.test(pathname))) {
+  if (
+    !readonlyRefusal &&
+    (!STANDARD_DEVICE_PATH.test(pathname) || CLOSED_TO_EVERY_DEVICE.test(pathname))
+  ) {
     return OTHER_DEVICE_REASON;
   }
   useConnectionStore.getState().setViewOnly(sentInPeriod.get(res));

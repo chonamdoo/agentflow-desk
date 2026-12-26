@@ -47,11 +47,20 @@ import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.unit.dp
-import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CopyTextButton
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraInlineReportGroup
+import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraRun
+import com.agentflow.mobile.core.designsystem.components.nara.partitionInlineReportBlocks
 import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
@@ -61,10 +70,9 @@ import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
-import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.StatusPill
-import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -78,12 +86,16 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.core.model.SessionMessageTurnState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatScreenList
+import com.agentflow.mobile.ui.components.HostResourcesFormatter
+import com.agentflow.mobile.ui.components.HostResourcesUiState
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
+import com.agentflow.mobile.viewmodel.ProjectSessionQueueActions
 import com.agentflow.mobile.viewmodel.ProjectSessionRecallActions
 import com.agentflow.mobile.viewmodel.ProjectSessionStarterActions
 import com.agentflow.mobile.viewmodel.ProjectSessionSubagentActions
@@ -96,6 +108,7 @@ internal enum class ProjectSessionComposerLockReason {
     HOST_MAINTENANCE,
     AUTH_EXPIRED,
     OFFLINE,
+    INACCESSIBLE,
     SYNCING,
     READ_ONLY,
 }
@@ -106,12 +119,14 @@ internal fun resolveProjectSessionComposerLockReason(
     hostMode: HostMode,
     authExpired: Boolean = false,
     isOffline: Boolean = false,
+    isInaccessible: Boolean = false,
     sessionSynced: Boolean = true,
 ): ProjectSessionComposerLockReason? = when {
     estopActive -> ProjectSessionComposerLockReason.ESTOP
     hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
         ProjectSessionComposerLockReason.HOST_MAINTENANCE
     authExpired -> ProjectSessionComposerLockReason.AUTH_EXPIRED
+    isInaccessible -> ProjectSessionComposerLockReason.INACCESSIBLE
     isOffline -> ProjectSessionComposerLockReason.OFFLINE
     !sessionSynced -> ProjectSessionComposerLockReason.SYNCING
     !MobileScope.isMobileOwner(scope) -> ProjectSessionComposerLockReason.READ_ONLY
@@ -121,7 +136,8 @@ internal fun resolveProjectSessionComposerLockReason(
 internal fun projectSessionLockNoticeText(reason: ProjectSessionComposerLockReason): String = when (reason) {
     ProjectSessionComposerLockReason.ESTOP -> "전체 정지 중에는 메시지를 보낼 수 없습니다."
     ProjectSessionComposerLockReason.HOST_MAINTENANCE -> "호스트 점검 중에는 메시지를 보낼 수 없습니다."
-    ProjectSessionComposerLockReason.AUTH_EXPIRED -> "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요."
+    ProjectSessionComposerLockReason.AUTH_EXPIRED -> NaraReconnectionCopy.COMPOSER_CLEARED
+    ProjectSessionComposerLockReason.INACCESSIBLE -> "이 대화에는 메시지를 보낼 수 없어요."
     ProjectSessionComposerLockReason.OFFLINE -> "오프라인 상태에서는 메시지를 보낼 수 없습니다. 연결 후 다시 시도해 주세요."
     ProjectSessionComposerLockReason.SYNCING -> "대화 상태를 확인하고 있습니다…"
     ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 메시지를 보낼 수 없습니다."
@@ -147,10 +163,12 @@ fun ProjectSessionScreen(
     onSelectModel: (ChatModelOption?) -> Unit,
     onRetry: () -> Unit,
     onBack: () -> Unit,
+    onReconnect: (() -> Unit)? = null,
     workItemsActions: SessionWorkItemsActions = SessionWorkItemsActions(),
     starterActions: ProjectSessionStarterActions = ProjectSessionStarterActions(),
     recallActions: ProjectSessionRecallActions = ProjectSessionRecallActions(),
     subagentActions: ProjectSessionSubagentActions = ProjectSessionSubagentActions(),
+    queueActions: ProjectSessionQueueActions = ProjectSessionQueueActions(),
     onOpenExistingSession: ((sessionId: String, title: String) -> Unit)? = null,
     compactAction: (@Composable () -> Unit)? = null,
     toolApprovalsSlot: (@Composable () -> Unit)? = null,
@@ -161,10 +179,16 @@ fun ProjectSessionScreen(
     onTellPm: ((projectId: String, sessionTitle: String, answerText: String) -> Unit)? = null,
     onExportSessionJson: (((String) -> Unit) -> Unit)? = null,
     onDismissAnswerMenuNotice: (() -> Unit)? = null,
+    hostResourcesState: HostResourcesUiState = HostResourcesUiState(),
+    currentProjectId: String? = null,
+    onOpenHostResourcesSheet: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
+    val sheetController = LocalNaraSheetController.current
     val session = state.session
+    val isInaccessible = state.errorMessage != null &&
+        isInaccessibleSessionError(state.errorHttpStatus, state.errorCode)
     val effectiveOffline = isOffline ||
         state.isConnectionLost ||
         (!authExpired && HomeBriefingHelpers.isConnectivityError(state.errorMessage))
@@ -174,6 +198,7 @@ fun ProjectSessionScreen(
         hostMode = hostMode,
         authExpired = authExpired,
         isOffline = effectiveOffline,
+        isInaccessible = isInaccessible,
         sessionSynced = sessionSynced,
     )
     val canSendRole = lockReason == null
@@ -184,34 +209,55 @@ fun ProjectSessionScreen(
     var confirmingInterrupt by remember(state.sessionId, state.turnStartedAtEpochMs, canInterrupt) {
         mutableStateOf(false)
     }
+    var activeInterruptAlertSpec by remember { mutableStateOf<NaraAlertSpec?>(null) }
+    LaunchedEffect(state.sessionId, state.turnStartedAtEpochMs, canInterrupt, sheetController) {
+        val opened = activeInterruptAlertSpec
+        if (opened != null && sheetController != null && sheetController.activeAlert === opened) {
+            sheetController.dismissAlert()
+        }
+        activeInterruptAlertSpec = null
+    }
+    val openInterruptAlert: () -> Unit = {
+        val spec = NaraAlertSpec(
+            title = NaraStoppedWorkCopy.INTERRUPT_TITLE,
+            body = NaraStoppedWorkCopy.INTERRUPT_BODY,
+            confirmLabel = NaraStoppedWorkCopy.INTERRUPT_CONFIRM,
+            cancelLabel = "취소",
+            destructive = true,
+            onConfirm = {
+                activeInterruptAlertSpec = null
+                onInterrupt?.invoke()
+            },
+            onDismiss = { activeInterruptAlertSpec = null },
+        )
+        if (sheetController != null) {
+            if (sheetController.openAlert(spec)) {
+                activeInterruptAlertSpec = spec
+            }
+        } else {
+            confirmingInterrupt = true
+        }
+    }
     if (canInterrupt && confirmingInterrupt) {
-        AlertDialog(
-            onDismissRequest = { confirmingInterrupt = false },
-            title = { Text("이 대화의 작업을 모두 중단할까요?") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                    Text(
-                        text = session?.title?.takeIf { it.isNotBlank() } ?: state.sessionId,
-                        style = MaterialTheme.typography.titleSmall,
-                        maxLines = 2,
-                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                    )
-                    Text("이 대화에서 실행 중이거나 대기 중인 요청과 하위 작업을 모두 멈춥니다. 이미 바뀐 파일은 되돌리지 않습니다.")
-                }
+        val spec = NaraAlertSpec(
+            title = NaraStoppedWorkCopy.INTERRUPT_TITLE,
+            body = NaraStoppedWorkCopy.INTERRUPT_BODY,
+            confirmLabel = NaraStoppedWorkCopy.INTERRUPT_CONFIRM,
+            cancelLabel = "취소",
+            destructive = true,
+            onConfirm = {
+                confirmingInterrupt = false
+                onInterrupt?.invoke()
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    if (confirmingInterrupt) {
-                        confirmingInterrupt = false
-                        onInterrupt?.invoke()
-                    }
-                }) {
-                    Text("이 대화 작업 중단", color = tokens.failed)
-                }
+            onDismiss = { confirmingInterrupt = false },
+        )
+        NaraAlert(
+            spec = spec,
+            onConfirm = {
+                confirmingInterrupt = false
+                onInterrupt?.invoke()
             },
-            dismissButton = {
-                TextButton(onClick = { confirmingInterrupt = false }) { Text("취소") }
-            },
+            onDismiss = { confirmingInterrupt = false },
         )
     }
     val hasApprovalNotice = parityState.approvalNotice != null || parityState.approvalsError != null
@@ -238,6 +284,13 @@ fun ProjectSessionScreen(
             .background(tokens.bg)
             .imePadding(),
     ) {
+        NaraHead(
+            title = session?.title ?: "프로젝트 대화",
+            subtitle = state.projectName.takeIf { it.isNotBlank() },
+            state = if (state.isLoading && state.messages.isEmpty()) NaraLoadState.LOADING else NaraLoadState.READY,
+            onBack = onBack,
+        )
+        HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
         ChatScreenList(
             conversationKey = state.sessionId,
             hasMessages = state.messages.isNotEmpty(),
@@ -245,14 +298,7 @@ fun ProjectSessionScreen(
             modifier = Modifier.weight(1f),
         ) {
             item {
-                BackHeader(onBack = onBack, label = "프로젝트")
-            }
-            item {
                 Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                    ScreenTitle(
-                        text = session?.title ?: "프로젝트 대화",
-                        subtitle = state.projectName.takeIf { it.isNotBlank() },
-                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
                         StatusPill(
                             text = session?.statusLabelKo ?: "대기",
@@ -269,6 +315,24 @@ fun ProjectSessionScreen(
                             modifier = Modifier.testTag("project-session-recall-search-button"),
                         )
                         compactAction?.invoke()
+                    }
+                }
+            }
+            if (isInaccessible) {
+                item(key = "nara-inaccessible-session-note") {
+                    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                        NaraNote(
+                            title = NaraStoppedWorkCopy.INACCESSIBLE_TITLE,
+                            reason = NaraStoppedWorkCopy.INACCESSIBLE_BODY,
+                            actionLabel = "다시 확인",
+                            onAction = onRetry,
+                            isError = true,
+                            modifier = Modifier.testTag("nara-inaccessible-session-note"),
+                        )
+                        SecondaryActionButton(
+                            label = "목록으로",
+                            onClick = onBack,
+                        )
                     }
                 }
             }
@@ -301,18 +365,15 @@ fun ProjectSessionScreen(
                     )
                 }
             }
-            if (state.errorMessage != null) {
+            if (state.errorMessage != null && !isInaccessible) {
                 item {
-                    NoticeBox(
-                        title = "대화를 불러오지 못했습니다",
-                        body = formatUserFacingNetworkError(state.errorMessage),
-                        tone = NoticeTone.DANGER,
+                    NaraNote(
+                        title = "대화를 불러오지 못했어요",
+                        reason = formatUserFacingNetworkError(state.errorMessage),
+                        actionLabel = if (state.messages.isEmpty()) "다시 시도" else null,
+                        onAction = if (state.messages.isEmpty()) onRetry else null,
+                        isError = true,
                     )
-                }
-                if (state.messages.isEmpty()) {
-                    item {
-                        PrimaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth())
-                    }
                 }
             }
             if (state.isLoading && state.messages.isEmpty()) {
@@ -363,6 +424,7 @@ fun ProjectSessionScreen(
                     SessionQuestionCard(
                         userQuestion = userQuestion,
                         disabledReason = when {
+                            lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED -> ""
                             lockReason != null -> projectSessionLockNoticeText(lockReason)
                             session?.isArchived == true -> "보관된 대화에서는 답할 수 없습니다."
                             onAnswerQuestion == null ->
@@ -383,8 +445,8 @@ fun ProjectSessionScreen(
                 }
                 val answerQuoteText = state.messages[index].displayContent.trim().take(2_000)
                 SessionMessageRow(
-                    state.messages[index],
-                    onChoiceSubmit = if (canSendRole && index == state.messages.lastIndex && state.canSubmitChoice) onChoiceSelected else null,
+                    message = state.messages[index],
+                    onChoiceSubmit = if (canSendRole && index == state.lastSentMessageIndex && state.canSubmitChoice) onChoiceSelected else null,
                     sessionId = state.sessionId,
                     isSideChat = session?.isSideChat == true,
                     projectId = session?.projectId,
@@ -405,6 +467,13 @@ fun ProjectSessionScreen(
                     onCreateSideChat = onCreateSideChat,
                     onTellPm = onTellPm,
                     onExportSessionJson = onExportSessionJson,
+                    isSessionActive = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank(),
+                    onRestoreUnsent = if (canSendRole && session?.isArchived != true) { text ->
+                        val nextInput = appendUnsentTextToDraft(state.inputText, text)
+                        onEditInput(nextInput)
+                    } else {
+                        null
+                    },
                 )
             }
             reportedTodoItem(state.reportedTodo, onOpenList = { todoSheetOpen = true })
@@ -436,8 +505,8 @@ fun ProjectSessionScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                strokeWidth = AgentFlowBorder.thick,
                                 color = tokens.running,
                             )
                             Text(
@@ -465,32 +534,20 @@ fun ProjectSessionScreen(
                     }
                     val elapsedSeconds = ((nowMs - turnStartMs) / 1_000L).coerceAtLeast(0L)
                     val baseLabel = if (state.isInterrupting) {
-                        "이 대화의 작업 중단 요청 중…"
+                        NaraStoppedWorkCopy.INTERRUPTING
                     } else {
-                        state.liveProgressLabel?.takeIf { it.isNotBlank() } ?: "응답을 생성하고 있습니다…"
+                        state.liveProgressLabel?.takeIf { it.isNotBlank() } ?: "답을 만드는 중…"
                     }
                     val elapsedText = when {
-                        elapsedSeconds <= 0L -> ""
-                        elapsedSeconds < 60L -> " · ${elapsedSeconds}초"
-                        else -> " · ${elapsedSeconds / 60}분 ${elapsedSeconds % 60}초"
+                        elapsedSeconds <= 0L -> "방금"
+                        elapsedSeconds < 60L -> "${elapsedSeconds}초"
+                        else -> "${elapsedSeconds / 60}분 ${elapsedSeconds % 60}초"
                     }
-                    DsCard {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = tokens.running,
-                            )
-                            Text(
-                                text = "$baseLabel$elapsedText",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = tokens.fg2,
-                            )
-                        }
-                    }
+                    NaraRun(
+                        summary = baseLabel,
+                        timeLabel = elapsedText,
+                        state = if (state.isInterrupting) NaraLoadState.WAITING else NaraLoadState.RUNNING,
+                    )
                 }
             }
         }
@@ -512,6 +569,115 @@ fun ProjectSessionScreen(
                 }
             }
         }
+        val hasPendingQuestion = state.messages.any { it.userQuestion?.isPending == true }
+        val deckEntries = buildList {
+            if (!effectiveOffline && !hostResourcesState.offline) {
+                val pressureAlert = if (hostResourcesState.showPressureCard()) {
+                    HostResourcesFormatter.formatPressureAlert(hostResourcesState.resources, compact = true)
+                } else {
+                    null
+                }
+                if (pressureAlert != null) {
+                    add(
+                        NaraDeckEntry(
+                            id = "host-resources",
+                            title = pressureAlert.title,
+                            detail = pressureAlert.metrics.ifBlank { null },
+                            icon = DsIcons.Warning,
+                            isCritical = true,
+                            onClick = onOpenHostResourcesSheet,
+                        ),
+                    )
+                } else if (hostResourcesState.showServerCard(currentProjectId)) {
+                    val count = hostResourcesState.visibleProjectServers(currentProjectId).size
+                    add(
+                        NaraDeckEntry(
+                            id = "host-resources",
+                            title = "실행 중인 서버",
+                            detail = "${count}개",
+                            icon = DsIcons.Channels,
+                            isCritical = false,
+                            onClick = onOpenHostResourcesSheet,
+                        ),
+                    )
+                }
+            }
+            if (isTurnActive) {
+                add(
+                    NaraDeckEntry(
+                        id = "turn",
+                        title = if (state.isInterrupting) {
+                            NaraStoppedWorkCopy.INTERRUPTING
+                        } else {
+                            state.liveProgressLabel?.takeIf { it.isNotBlank() } ?: "답을 만드는 중"
+                        },
+                        detail = session?.provider,
+                        icon = DsIcons.Spinner,
+                    ),
+                )
+            }
+            val todoList = state.reportedTodo
+            if (todoList != null && todoList.todos.isNotEmpty()) {
+                add(
+                    NaraDeckEntry(
+                        id = "todo",
+                        title = "진행 현황 · ${todoList.completedCount}건 끝남",
+                        detail = "전체 ${todoList.activeCount}건 · 목록 열기",
+                        icon = DsIcons.CheckCircle,
+                        onClick = { todoSheetOpen = true },
+                    ),
+                )
+            }
+            if (state.subagents.items.isNotEmpty()) {
+                val runningSubagents = state.subagents.items.count {
+                    it.status == com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS
+                }
+                add(
+                    NaraDeckEntry(
+                        id = "subagents",
+                        title = "하위 분담 ${state.subagents.items.size}건",
+                        detail = if (runningSubagents > 0) "도는 중 ${runningSubagents}건" else "끝난 작업 포함",
+                        icon = DsIcons.TabBots,
+                    ),
+                )
+            }
+            val openWorkItems = state.workItems.items.count { !it.status.isTerminal }
+            if (openWorkItems > 0) {
+                add(
+                    NaraDeckEntry(
+                        id = "work-items",
+                        title = "체크리스트 남은 항목 ${openWorkItems}건",
+                        detail = "목록 열어 확인",
+                        icon = DsIcons.TabProjects,
+                        onClick = { todoSheetOpen = true },
+                    ),
+                )
+            }
+        }
+        NaraConversationCardDeck(
+            entries = deckEntries,
+            offline = effectiveOffline,
+            hasBlockingAsk = hasPendingQuestion,
+            deckKey = state.sessionId,
+            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
+        )
+        NaraPendingQueueBubble(
+            items = state.queuedMessages.map {
+                NaraQueuedMessageItem(
+                    messageId = it.messageId,
+                    text = it.text,
+                    holdForTurnEnd = it.messageId in state.heldQueuedMessageIds,
+                    busy = it.messageId in state.busyQueuedMessageIds,
+                )
+            },
+            offline = effectiveOffline,
+            controlsEnabled = lockReason == null,
+            noticeMessage = state.queueNoticeMessage,
+            onSendNow = queueActions.onSendNow,
+            onKeepAfterTurn = queueActions.onKeepAfterTurn,
+            onCancel = queueActions.onCancel,
+            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
+        )
         queuedMessagesSlot?.invoke()
         if (lockReason != null) {
             Column(
@@ -542,13 +708,21 @@ fun ProjectSessionScreen(
                             .testTag("recall-send-block-notice"),
                     )
                 }
-                HorizontalDivider(thickness = 1.dp, color = tokens.line)
-                Text(
-                    text = projectSessionLockNoticeText(lockReason),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = tokens.fg3,
-                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
-                )
+                HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+                if (lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED) {
+                    NaraReconnectionNote(
+                        draftCleared = true,
+                        onReconnect = onReconnect ?: onRetry,
+                        modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+                    )
+                } else {
+                    Text(
+                        text = projectSessionLockNoticeText(lockReason),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.fg3,
+                        modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
+                    )
+                }
             }
         } else {
             var showAttachmentSheet by remember(state.sessionId) { mutableStateOf(false) }
@@ -595,7 +769,7 @@ fun ProjectSessionScreen(
                 onSend = onSendMessage,
                 isRunning = isTurnActive,
                 isStopping = state.isInterrupting,
-                onStop = if (canInterrupt) ({ confirmingInterrupt = true }) else null,
+                onStop = if (canInterrupt) openInterruptAlert else null,
                 onOpenPlus = { showAttachmentSheet = true },
                 modelTargetId = state.sessionId,
                 voiceContext = listOf(session?.projectId, scope),
@@ -610,12 +784,50 @@ fun ProjectSessionScreen(
                 errorBanner = starterNoticeBanner,
                 focusRequester = composerFocusRequester,
                 cursorToEndRevision = state.starter.cursorToEndRevision,
-                headerContextSlot = selectedIssueRef?.let { ref ->
-                    {
-                        SelectedStarterIssueBanner(
-                            ref = ref,
-                            onClear = starterActions.onClearSelectedIssue,
-                        )
+                headerContextSlot = {
+                    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
+                        val recipientLabel = state.projectName.takeIf { it.isNotBlank() } ?: session?.title
+                        val modelLabel = state.selectedModel?.label ?: session?.model
+                        if (!recipientLabel.isNullOrBlank() || !modelLabel.isNullOrBlank()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().testTag("nara-input-meta"),
+                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (!recipientLabel.isNullOrBlank()) {
+                                    Text(
+                                        text = recipientLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = tokens.fg2,
+                                        maxLines = 1,
+                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(AgentFlowRadius.md))
+                                            .background(tokens.s2)
+                                            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s0_5u),
+                                    )
+                                }
+                                if (!modelLabel.isNullOrBlank()) {
+                                    Text(
+                                        text = modelLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = tokens.fg3,
+                                        maxLines = 1,
+                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(AgentFlowRadius.md))
+                                            .background(tokens.s2)
+                                            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s0_5u),
+                                    )
+                                }
+                            }
+                        }
+                        selectedIssueRef?.let { ref ->
+                            SelectedStarterIssueBanner(
+                                ref = ref,
+                                onClear = starterActions.onClearSelectedIssue,
+                            )
+                        }
                     }
                 },
                 recallContextSlot = if (showRecallBanner) {
@@ -669,6 +881,16 @@ fun ProjectSessionScreen(
     }
 }
 
+internal fun appendUnsentTextToDraft(existingDraft: String, unsentText: String): String {
+    val trimmedUnsent = unsentText.trim()
+    if (trimmedUnsent.isEmpty()) return existingDraft
+    return if (existingDraft.isBlank()) {
+        trimmedUnsent
+    } else {
+        "${existingDraft.trimEnd()}\n$trimmedUnsent"
+    }
+}
+
 @Composable
 internal fun SessionMessageRow(
     message: ProjectSessionMessage,
@@ -685,57 +907,79 @@ internal fun SessionMessageRow(
     onCreateSideChat: ((turnId: String?, question: String?) -> Unit)? = null,
     onTellPm: ((projectId: String, sessionTitle: String, answerText: String) -> Unit)? = null,
     onExportSessionJson: (((String) -> Unit) -> Unit)? = null,
+    isSessionActive: Boolean = false,
+    onRestoreUnsent: ((String) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     when {
         message.role == BotChatRole.USER -> {
             val bubbleShape = RoundedCornerShape(AgentFlowRadius.xl)
+            val isQueued = message.turnState == SessionMessageTurnState.QUEUED
+            val isCancelled = message.turnState == SessionMessageTurnState.CANCELLED
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
-                when (message.turnStatus?.lowercase()) {
-                    "queued" -> StatusPill("대기 중", StatusTone.NEEDS)
-                    "cancelled" -> StatusPill("취소됨", StatusTone.IDLE)
-                    else -> Unit
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
+                Box(
+                    modifier = Modifier
+                        .widthIn(max = AgentFlowComponentSize.composerPanel)
+                        .clip(bubbleShape)
+                        .background(if (isQueued || isCancelled) tokens.s1 else tokens.s2, bubbleShape)
+                        .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .widthIn(max = 312.dp)
-                            .clip(bubbleShape)
-                            .background(tokens.s2, bubbleShape)
-                            .innerTopHighlight(
-                                highlightColor = tokens.hl,
-                                shape = bubbleShape,
-                                borderColor = tokens.line2,
-                            )
-                            .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
-                    ) {
-                        SelectionContainer {
-                            Text(
-                                text = message.content,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = tokens.fg,
-                            )
-                        }
+                    SelectionContainer {
+                        Text(
+                            text = message.content,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (isQueued || isCancelled) tokens.fg2 else tokens.fg,
+                        )
+                    }
+                }
+                if (isQueued) {
+                    Text(
+                        text = if (isSessionActive) "답변이 끝나면 이어서 볼게요" else "아직 보내지 않았어요",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.fg3,
+                        modifier = Modifier.testTag("session-msg-queued-caption"),
+                    )
+                } else if (isCancelled) {
+                    Text(
+                        text = if (message.hasAttachments) {
+                            "보내지 않은 말이에요. 첨부는 다시 골라 주세요."
+                        } else {
+                            "보내지 않은 말이에요."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.fg3,
+                        modifier = Modifier.testTag("session-msg-cancelled-caption"),
+                    )
+                    val restoreText = message.rawUserText ?: message.content.takeUnless { message.hasAttachments }
+                    if (onRestoreUnsent != null && !restoreText.isNullOrBlank()) {
+                        SecondaryActionButton(
+                            label = "입력창에 넣기",
+                            onClick = { onRestoreUnsent(restoreText) },
+                            modifier = Modifier.testTag("session-msg-restore-button"),
+                        )
                     }
                 }
             }
         }
         message.isError -> {
-            NoticeBox(
+            NaraNote(
                 title = "실행 오류",
-                body = message.content,
-                tone = NoticeTone.DANGER,
+                reason = message.content,
+                isError = true,
             )
         }
         else -> {
-            DsCard {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = AgentFlowSpacing.s1u)
+                    .testTag("nara-assistant-msg"),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -769,6 +1013,12 @@ internal fun SessionMessageRow(
                         }
                     }
                 }
+                val (reportBlocks, otherBlocks) = remember(message.genuiBlocks) {
+                    partitionInlineReportBlocks(message.genuiBlocks)
+                }
+                if (reportBlocks.isNotEmpty()) {
+                    NaraInlineReportGroup(blocks = reportBlocks)
+                }
                 SelectionContainer {
                     MarkdownText(
                         text = message.displayContent,
@@ -776,7 +1026,7 @@ internal fun SessionMessageRow(
                         color = tokens.fg,
                     )
                 }
-                message.genuiBlocks.forEach { block ->
+                otherBlocks.forEach { block ->
                     SessionChoiceBlock(block = block, onSubmit = onChoiceSubmit)
                 }
             }

@@ -24,12 +24,17 @@ impl ReviewerRef {
 
 pub fn normalize_provider(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
-    match trimmed.as_str() {
-        "claude" | "anthropic" | "claude-code" | "claude_code" => "anthropic".to_string(),
-        "codex" | "openai" | "openai-codex" | "openai_codex" => "openai".to_string(),
-        "agy" | "antigravity" | "google" | "gemini" | "vertex" | "vertex-ai" | "vertex_ai" => {
-            "google".to_string()
+    let candidate = trimmed.replace('_', "-");
+    if let Some(provider) = af_protocol::providers::ProviderId::resolve(&candidate) {
+        if let Some(catalog) = provider.registration().price_catalogs.first() {
+            return catalog.vendor.to_string();
         }
+        return provider.id().to_string();
+    }
+    match trimmed.as_str() {
+        "anthropic" => "anthropic".to_string(),
+        "openai" | "openai-codex" | "openai_codex" => "openai".to_string(),
+        "google" | "gemini" | "vertex" | "vertex-ai" | "vertex_ai" => "google".to_string(),
         _ => trimmed,
     }
 }

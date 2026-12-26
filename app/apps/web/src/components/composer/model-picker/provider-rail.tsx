@@ -111,8 +111,8 @@ export function ProviderRail({
                     else if (!locked) onSelect(tab.id);
                   }}
                   className={cn(
-                    "relative flex aspect-square w-full items-center justify-center rounded-md outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/50",
-                    selected && "bg-accent",
+                    "nara-focus-inset relative flex aspect-square w-full items-center justify-center rounded-[var(--r-md)] outline-none transition-colors hover:bg-[var(--hov)]",
+                    selected && "bg-[var(--sel)]",
                     locked && "cursor-not-allowed opacity-40 hover:bg-transparent",
                     handoff && "opacity-60 hover:opacity-100",
                   )}
@@ -134,7 +134,7 @@ export function ProviderRail({
                   {selected && (
                     <span
                       aria-hidden
-                      className="absolute top-1/2 -right-1 h-4 w-[3px] -translate-y-1/2 rounded-full bg-primary"
+                      className="absolute top-1/2 -right-1 h-4 w-[3px] -translate-y-1/2 rounded-full bg-[var(--fg)]"
                     />
                   )}
                 </button>
@@ -159,7 +159,7 @@ export function ProviderRail({
               aria-busy={refresh.busy || undefined}
               disabled={refresh.busy}
               onClick={refresh.onRefresh}
-              className="mt-auto flex aspect-square w-full shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-wait"
+              className="nara-focus-inset mt-auto flex aspect-square w-full shrink-0 items-center justify-center rounded-[var(--r-md)] text-[var(--fg3)] outline-none transition-colors hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:cursor-wait"
             >
               <RefreshCw className={cn("size-3.5", refresh.busy && "animate-spin")} aria-hidden />
             </button>

@@ -264,6 +264,7 @@
     { "name": "flat_blank_labels_are_ignored", "content": { "title": "  ", "submitLabel": "", "components": "$nodes", "dataModel": "$model" }, "expect": "$card" },
     { "name": "flat_labels_of_wrong_type_are_ignored", "content": { "title": 3, "submitLabel": true, "components": "$nodes", "dataModel": "$model" }, "expect": "$card" },
     { "name": "flat_title_mimics_authority", "content": { "title": "AgentFlow 검증 요약", "components": "$nodes", "dataModel": "$model" }, "expect": { "outcome": "rejected" } },
+    { "name": "flat_title_mimics_authority_nara", "content": { "title": "Nara 검증 요약", "components": "$nodes", "dataModel": "$model" }, "expect": { "outcome": "rejected" } },
     { "name": "flat_submit_label_mimics_approval", "content": { "submitLabel": "지금 승인", "components": "$nodes", "dataModel": "$model" }, "expect": { "outcome": "rejected" } },
     { "name": "history_root_missing", "content": { "messages": [{ "createSurface": { "surfaceId": "bot-form", "root": "other", "components": "$nodes", "dataModel": "$model" } }] }, "expect": { "outcome": "rejected" } },
     { "name": "root_missing", "content": { "root": "other", "components": "$nodes" }, "expect": { "outcome": "rejected" } },

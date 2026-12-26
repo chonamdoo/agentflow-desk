@@ -2,10 +2,6 @@ import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotDashboardPanel } from "@/components/bots/bot-dashboard-panel";
 import { BotMemoryPanel, syncRemoteBotMemory } from "@/components/bots/bot-memory-panel";
-import {
-  deleteBotDashboardResource,
-  proposeBotMemoryNote,
-} from "@/components/bots/dashboard-memory-api";
 import type { BotDashboardDecision } from "@/components/bots/dashboard-memory-schemas";
 import { createMockClient } from "@/lib/api/mock";
 import { VIEW_ONLY_CHANGE_REASON } from "@/lib/view-only";
@@ -580,10 +576,7 @@ describe("BotDashboardPanel and dashboard API", () => {
           secretsRedacted: true,
         });
       }
-      if (
-        (method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/delete") ||
-        (method === "DELETE" && url.pathname === "/api/bots/bot-1/dashboard")
-      ) {
+      if (method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/delete") {
         state = {
           botId: "bot-1",
           starterQuestions: [],
@@ -698,15 +691,74 @@ describe("BotDashboardPanel and dashboard API", () => {
     fireEvent.click(screen.getByTestId("bot-dashboard-revoke-confirm-btn"));
     await screen.findByTestId("bot-dashboard-revoked");
     expect(revokeRequests).toBe(1);
+  });
 
-    const delDirect = await deleteBotDashboardResource("bot-1");
-    expect(delDirect.state).toBe("deleted");
-    expect(calls).toContain("DELETE /api/bots/bot-1/dashboard");
+  it("blocks dashboard preview submission until a milestone is entered", async () => {
+    const previewBodies: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (init?.method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/preview") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        previewBodies.push(body);
+        return jsonResp({
+          botId: "bot-1",
+          preview: {
+            goal: body.goal,
+            milestones: [
+              {
+                milestoneId: "m-1",
+                title: "Beta",
+                status: "planned",
+                evidenceLinks: [],
+                codingComplete: false,
+                completionTruth: "bot_milestone",
+              },
+            ],
+            widgets: [],
+            staleAfterSec: 3600,
+            starterQuestions: [],
+            previewSha256: "f".repeat(64),
+            generatedAt: 1700000001000,
+            previewOnly: true,
+            confirmed: false,
+            countsAsApproval: false,
+          },
+          confirmedVersion: 0,
+          requiresExplicitConfirm: true,
+          runCreated: false,
+        });
+      }
+      return jsonResp(makeEmptyDashboard("bot-1"));
+    });
+
+    renderWithClient(<BotDashboardPanel botId="bot-1" />, createMockClient());
+    await screen.findByTestId("bot-dashboard-empty");
+
+    fireEvent.change(screen.getByTestId("bot-dashboard-goal-input"), {
+      target: { value: "Ship v2" },
+    });
+    const previewBtn = screen.getByTestId("bot-dashboard-preview-btn") as HTMLButtonElement;
+    expect(previewBtn.disabled).toBe(true);
+    expect(screen.getByTestId("bot-dashboard-milestone-hint")).toBeTruthy();
+    fireEvent.submit(screen.getByTestId("bot-dashboard-preview-form"));
+    expect(previewBodies).toHaveLength(0);
+
+    fireEvent.change(screen.getByTestId("bot-dashboard-milestone-input"), {
+      target: { value: "Beta" },
+    });
+    expect(previewBtn.disabled).toBe(false);
+    expect(screen.queryByTestId("bot-dashboard-milestone-hint")).toBeNull();
+    fireEvent.click(previewBtn);
+    await waitFor(() => expect(previewBodies).toHaveLength(1));
+    expect(previewBodies[0]).toEqual({
+      goal: "Ship v2",
+      milestones: [{ title: "Beta", status: "planned" }],
+    });
   });
 });
 
 describe("BotMemoryPanel and memory API", () => {
-  it("handles 409 conflict->confirm->retry save, quarantined approval without editedTitle/editedBody, forget confirm, expire, pack, and propose", async () => {
+  it("handles 409 conflict->confirm->retry save, quarantined approval without editedTitle/editedBody, forget confirm, expire, and pack", async () => {
     let notes = [
       makeNote({ noteId: "note-1", title: "Active note", status: "active", rev: 1 }),
       makeNote({
@@ -801,9 +853,6 @@ describe("BotMemoryPanel and memory API", () => {
           skippedNoteIds: [],
         });
       }
-      if (method === "POST" && url.pathname === "/api/bots/bot-1/memory/propose") {
-        return jsonResp({ note: makeNote({ noteId: "prop-1", status: "pending" }) }, 201);
-      }
       return jsonResp({ error: { code: "not_found" } }, 404);
     });
 
@@ -857,13 +906,6 @@ describe("BotMemoryPanel and memory API", () => {
 
     fireEvent.click(screen.getByTestId("bot-memory-pack-btn"));
     await screen.findByTestId("bot-memory-pack-preview");
-
-    const proposed = await proposeBotMemoryNote("bot-1", {
-      sourceRunId: "run-1",
-      title: "Proposal",
-      body: "Body",
-    });
-    expect(proposed.note.noteId).toBe("prop-1");
   });
 
   it("drops a remotely revoked note even when the refetch fails and keeps the other bots' notes", async () => {
@@ -946,5 +988,276 @@ describe("BotMemoryPanel and memory API", () => {
 
     expect(await screen.findByText("Kept note")).toBeTruthy();
     expect(screen.queryByText("Revoked note")).toBeNull();
+  });
+
+  it("preserves scopeRef, sourceRef, and expiresAt when editing and syncs latest metadata after conflict confirm", async () => {
+    let notes = [
+      makeNote({
+        noteId: "meta-1",
+        rev: 1,
+        title: "Scoped note",
+        body: "Initial body",
+        scopeRef: "project:alpha",
+        sourceRef: "run:42",
+        expiresAt: 1800000000000,
+      }),
+    ];
+    const patches: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://127.0.0.1:4317");
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url.pathname === "/api/bots/bot-1/memory") {
+        return jsonResp({ botId: "bot-1", notes, items: notes });
+      }
+      if (method === "PATCH" && url.pathname === "/api/bots/bot-1/memory/meta-1") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        patches.push(body);
+        if (body.expectedRev !== 2) {
+          notes = [
+            makeNote({
+              ...notes[0],
+              rev: 2,
+              body: "Remote update",
+              scopeRef: "project:beta",
+              sourceRef: "run:99",
+              expiresAt: 1900000000000,
+            }),
+          ];
+          return jsonResp(
+            { error: { code: "memory_revision_conflict", message: "Revision conflict" } },
+            409,
+          );
+        }
+        notes = [makeNote({ ...notes[0], rev: 3, ...body })];
+        return jsonResp({ note: notes[0], memoryGeneration: 3 });
+      }
+      return jsonResp({ error: { code: "not_found" } }, 404);
+    });
+
+    renderWithClient(<BotMemoryPanel botId="bot-1" />, createMockClient());
+    await screen.findByTestId("bot-memory-item-meta-1");
+
+    fireEvent.click(screen.getByTestId("bot-memory-edit-btn-meta-1"));
+    fireEvent.change(screen.getByTestId("bot-memory-edit-body-input"), {
+      target: { value: "Edited body" },
+    });
+    fireEvent.click(screen.getByTestId("bot-memory-save-btn"));
+    await screen.findByTestId("bot-memory-conflict-box");
+    expect(patches[0]).toMatchObject({
+      expectedRev: 1,
+      body: "Edited body",
+      scopeRef: "project:alpha",
+      sourceRef: "run:42",
+      expiresAt: 1800000000000,
+    });
+
+    fireEvent.click(screen.getByTestId("bot-memory-conflict-confirm-btn"));
+    fireEvent.click(screen.getByTestId("bot-memory-save-btn"));
+    await waitFor(() => expect(patches).toHaveLength(2));
+    expect(patches[1]).toMatchObject({
+      expectedRev: 2,
+      body: "Edited body",
+      scopeRef: "project:beta",
+      sourceRef: "run:99",
+      expiresAt: 1900000000000,
+    });
+  });
+
+  it("omits an expired expiresAt on edit while preserving a future expiresAt", async () => {
+    const now = Date.now();
+    const pastExpiresAt = now - 60_000;
+    const futureExpiresAt = now + 3_600_000;
+    let notes = [
+      makeNote({
+        noteId: "expired-1",
+        rev: 1,
+        title: "Expired note",
+        body: "Old body",
+        status: "expired",
+        expiresAt: pastExpiresAt,
+      }),
+      makeNote({
+        noteId: "active-1",
+        rev: 1,
+        title: "Active expiring note",
+        body: "Keep ttl",
+        status: "active",
+        expiresAt: futureExpiresAt,
+      }),
+    ];
+    const patches: Array<{ path: string; body: Record<string, unknown> }> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://127.0.0.1:4317");
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url.pathname === "/api/bots/bot-1/memory") {
+        return jsonResp({ botId: "bot-1", notes, items: notes });
+      }
+      if (method === "PATCH") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        patches.push({ path: url.pathname, body });
+        const noteId = url.pathname.split("/").pop() ?? "";
+        const updated = makeNote({
+          ...notes.find((n) => n.noteId === noteId),
+          rev: 2,
+          title: String(body.title),
+          body: String(body.body),
+          expiresAt: "expiresAt" in body ? body.expiresAt : null,
+        });
+        notes = notes.map((n) => (n.noteId === noteId ? updated : n));
+        return jsonResp({ note: updated, memoryGeneration: patches.length + 1 });
+      }
+      return jsonResp({ error: { code: "not_found" } }, 404);
+    });
+
+    renderWithClient(<BotMemoryPanel botId="bot-1" />, createMockClient());
+    await screen.findByTestId("bot-memory-item-expired-1");
+
+    fireEvent.click(screen.getByTestId("bot-memory-edit-btn-expired-1"));
+    fireEvent.change(screen.getByTestId("bot-memory-edit-body-input"), {
+      target: { value: "Revived body" },
+    });
+    fireEvent.click(screen.getByTestId("bot-memory-save-btn"));
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect("expiresAt" in (patches[0]?.body ?? {})).toBe(false);
+
+    fireEvent.click(screen.getByTestId("bot-memory-edit-btn-active-1"));
+    fireEvent.change(screen.getByTestId("bot-memory-edit-body-input"), {
+      target: { value: "Updated ttl body" },
+    });
+    fireEvent.click(screen.getByTestId("bot-memory-save-btn"));
+    await waitFor(() => expect(patches).toHaveLength(2));
+    expect(patches[1]?.body.expiresAt).toBe(futureExpiresAt);
+  });
+
+  it("sends expectedDecisionsVersion when adding a decision, retries once on 409 conflict, and preserves the draft when conflicts persist", async () => {
+    let version = "v1";
+    let items: Array<Record<string, unknown>> = [
+      {
+        itemId: "dec-a",
+        title: "Keep existing",
+        reason: "",
+        status: "open",
+        evidenceLinks: [],
+        updatedAt: 1700000000000,
+      },
+    ];
+    const sent: Array<{
+      expectedDecisionsVersion?: string;
+      decisionItems: Array<{ itemId?: string; title: string }>;
+    }> = [];
+    let forceConflict = 1;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (init?.method === "POST" && url.pathname === "/api/bots/bot-1/dashboard/decisions") {
+        const body = JSON.parse(String(init.body));
+        sent.push(body);
+        if (forceConflict > 0) {
+          forceConflict -= 1;
+          version = "v2";
+          items = [
+            ...items,
+            {
+              itemId: "dec-b",
+              title: "Added from other device",
+              reason: "",
+              status: "open",
+              evidenceLinks: [],
+              updatedAt: 1700000001000,
+            },
+          ];
+          return jsonResp(
+            {
+              error: {
+                code: "dashboard_decisions_conflict",
+                message: "Dashboard decisions changed since they were read",
+              },
+            },
+            409,
+          );
+        }
+        version = "v3";
+        items = body.decisionItems.map((item: object) => ({
+          reason: "",
+          evidenceLinks: [],
+          ...item,
+          updatedAt: 1700000002000,
+        }));
+        return jsonResp({ botId: "bot-1", decisionItems: items, decisionsVersion: version });
+      }
+      return jsonResp({
+        ...makeEmptyDashboard("bot-1"),
+        decisionItems: items,
+        decisionsVersion: version,
+      });
+    });
+
+    renderWithClient(<BotDashboardPanel botId="bot-1" />, createMockClient());
+    await screen.findByTestId("bot-dashboard-decision-dec-a");
+
+    const title = screen.getByTestId("bot-dashboard-decision-title-input") as HTMLInputElement;
+    fireEvent.change(title, { target: { value: "My new decision" } });
+    fireEvent.click(screen.getByTestId("bot-dashboard-decision-submit-btn"));
+
+    await screen.findByText("My new decision");
+    expect(sent).toHaveLength(2);
+    expect(sent[0]?.expectedDecisionsVersion).toBe("v1");
+    expect(sent[1]?.expectedDecisionsVersion).toBe("v2");
+    expect(sent[1]?.decisionItems.map((item) => item.title)).toEqual([
+      "Keep existing",
+      "Added from other device",
+      "My new decision",
+    ]);
+
+    forceConflict = 10;
+    fireEvent.change(title, { target: { value: "Draft stays on repeated conflict" } });
+    fireEvent.click(screen.getByTestId("bot-dashboard-decision-submit-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("bot-dashboard-status").textContent).toContain(
+        "Decisions were updated elsewhere",
+      ),
+    );
+    expect(title.value).toBe("Draft stays on repeated conflict");
+  });
+
+  it("renders other decisions when one item has an unknown status and badges only that item as unknown", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      jsonResp({
+        ...makeEmptyDashboard("bot-1"),
+        decisionsVersion: "v-unknown",
+        decisionItems: [
+          {
+            itemId: "dec-known",
+            title: "Known resolved item",
+            reason: "",
+            status: "resolved",
+            evidenceLinks: [],
+            updatedAt: 1700000000000,
+          },
+          {
+            itemId: "dec-future",
+            title: "Future server status item",
+            reason: "Added by newer server",
+            status: "deferred",
+            evidenceLinks: [],
+            updatedAt: 1700000001000,
+          },
+        ],
+      }),
+    );
+
+    renderWithClient(<BotDashboardPanel botId="bot-1" />, createMockClient());
+
+    await screen.findByText("Known resolved item");
+    expect(screen.getByTestId("bot-dashboard-decision-status-dec-known").textContent).toBe(
+      "Confirmed",
+    );
+    expect(screen.getByText("Future server status item")).toBeTruthy();
+    expect(screen.getByTestId("bot-dashboard-decision-status-dec-future").textContent).toBe(
+      "Unknown status",
+    );
+    expect(screen.queryByTestId("bot-dashboard-decision-confirm-dec-future")).toBeNull();
   });
 });

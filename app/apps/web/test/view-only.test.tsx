@@ -5,6 +5,7 @@ import { type BotCardItem, BotCardView } from "@/components/bots/bot-cards";
 import { parseScheduleText } from "@/components/bots/bot-templates-api";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 import { patchBot, postBotMessage, postBotRoomMessage } from "@/components/bots/bots-api";
+import { listSessionWorkItems } from "@/components/workbench/work-items-api";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { VIEW_ONLY_CHANGE_REASON, VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
@@ -115,12 +116,30 @@ describe("view-only device", () => {
     expect(viewOnly()).toBe(true);
   });
 
+  it("locks after a refused to-do request and unlocks on the next connection", async () => {
+    const { setSocket } = useConnectionStore.getState();
+    setSocket("open");
+    refuse("/api/sessions/s1/work-items", 403, "forbidden", DEVICE);
+    await expect(listSessionWorkItems("s1")).rejects.toMatchObject({ status: 403 });
+    expect(viewOnly()).toBe(true);
+    setSocket("connecting");
+    setSocket("open");
+    expect(viewOnly()).toBe(false);
+  });
+
   it.each([
     ["another 403 code", "/api/bots/a", 403, "estop_active", DEVICE],
     ["another forbidden reason", "/api/bots/a", 403, "forbidden", "Local owner only."],
     ["another status", "/api/bots/a", 409, "forbidden", DEVICE],
     ["an action closed to every device", "/api/bots/packs/preview", 403, "forbidden", DEVICE],
     ["a path that only starts like a bot path", "/api/bots-extra", 403, "forbidden", DEVICE],
+    [
+      "a path that only starts like a to-do path",
+      "/api/sessions/s1/work-items-extra",
+      403,
+      "forbidden",
+      DEVICE,
+    ],
   ])("does not lock after %s", async (_name, path, status, code, message) => {
     refuse(path, status, code, message);
     expect(await patchBot("a", { state: "paused" })).toMatchObject({ ok: false });

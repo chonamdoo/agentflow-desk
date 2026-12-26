@@ -320,6 +320,7 @@ object AndroidParityMappers {
             freshness = freshness,
             stale = requireValue(dto.stale, "stale"),
             completionTruth = requireText(dto.completionTruth, "completionTruth"),
+            decisionsVersion = dto.decisionsVersion,
         )
     }
 

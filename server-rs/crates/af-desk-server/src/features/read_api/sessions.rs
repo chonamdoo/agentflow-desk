@@ -12,7 +12,6 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use super::projects::{list_folder_tree, read_slash_commands_for_context};
-use crate::orchestration::pm_work::READ_BOARD_MAX_AGE;
 #[cfg(windows)]
 use crate::routes_batch1::resolve_contained_path;
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
@@ -28,7 +27,8 @@ fn with_limit_resume(
     session: &SessionRecord,
 ) -> Result<Value, DbError> {
     let mut detail = serde_json::to_value(session)?;
-    detail["limitResume"] = crate::limit_resume::view(db, data_dir, &session.id)?;
+    detail["limitResume"] =
+        crate::session_extensions::limit_resume_view(db, data_dir, &session.id)?;
     Ok(detail)
 }
 
@@ -42,22 +42,20 @@ async fn work_tasks_view(
     if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(ctx.data_dir)) {
         return Ok(None);
     }
-    let Some(snapshot) = work_tasks
-        .load(
+    let Some((project_id, view)) = work_tasks
+        .load_session_view(
             ctx.db,
             ctx.data_dir,
             session_id,
             ctx.host_mode != HostMode::Normal,
-            READ_BOARD_MAX_AGE,
         )
         .await?
     else {
         return Ok(None);
     };
-    let project_id = snapshot.project_id.clone();
     let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
     let allowed = run_db(ctx.db, move |db| Ok(scope.project_filter(db)?(&project_id))).await?;
-    Ok(allowed.then(|| snapshot.to_json(chrono::Utc::now())))
+    Ok(allowed.then_some(view))
 }
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
@@ -108,8 +106,10 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     if path == "/sessions/resumable" {
         let res = run_db(ctx.db, move |db| {
             let registry = Registry::aliases(db)?;
-            let mut sessions =
-                db.list_resumable_sessions(scope.allowed_ids(None, &registry).as_deref())?;
+            let mut sessions = db.list_resumable_sessions(
+                scope.allowed_ids(None, &registry).as_deref(),
+                crate::restart_resume::enabled(),
+            )?;
             for session in &mut sessions {
                 if let Some(id) = &mut session.project_id {
                     registry.public_id(id);
@@ -712,6 +712,7 @@ fn read_session_file_content(
         "sizeBytes": size_bytes,
         "binary": binary,
         "truncated": size_bytes > MAX_READ_FILE_BYTES as u64,
+        "isExecutable": af_protocol::is_executable_file(&response_path, Some(&target)),
     });
     json_response_opts(StatusCode::OK, &payload, csp_host, skip_csp)
 }
@@ -881,5 +882,41 @@ mod tests {
             }
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[tokio::test]
+    async fn read_session_file_content_includes_is_executable_metadata() {
+        let root = std::env::temp_dir().join(format!(
+            "af-session-exec-meta-{}-{}",
+            std::process::id(),
+            af_desk_db::write::new_uuid()
+        ));
+        fs::create_dir_all(&root).expect("mkdir");
+        let sh = root.join("deploy.sh");
+        let txt = root.join("notes.txt");
+        fs::write(&sh, b"echo deploy\n").expect("write sh");
+        fs::write(&txt, b"notes\n").expect("write txt");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sh, fs::Permissions::from_mode(0o644)).expect("chmod sh");
+            fs::set_permissions(&txt, fs::Permissions::from_mode(0o644)).expect("chmod txt");
+            let bin = root.join("tool");
+            fs::write(&bin, b"#!/bin/sh\n").expect("write tool");
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod tool");
+            let resp = read_session_file_content(&root, "tool", None, true);
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+            let json: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(json["isExecutable"].as_bool(), Some(true));
+        }
+        for (rel, want) in [("deploy.sh", true), ("notes.txt", false)] {
+            let resp = read_session_file_content(&root, rel, None, true);
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+            let json: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(json["isExecutable"].as_bool(), Some(want), "{rel}: {json}");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

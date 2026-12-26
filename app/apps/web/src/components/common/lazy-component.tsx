@@ -1,5 +1,12 @@
 import { Loader2, RefreshCw } from "lucide-react";
-import { Component, type ComponentType, lazy, type ReactNode, Suspense } from "react";
+import {
+  Component,
+  type ComponentType,
+  type LazyExoticComponent,
+  lazy,
+  type ReactNode,
+  Suspense,
+} from "react";
 import { Button } from "@/components/ui/button";
 import { isChunkLoadError } from "@/lib/chunk-error";
 import { useI18n } from "@/lib/i18n";
@@ -13,12 +20,26 @@ import { useI18n } from "@/lib/i18n";
 export function lazyComponent<P extends object>(
   load: () => Promise<ComponentType<P>>,
   fallback: ReactNode = <PanelLoading />,
+  errorFallback: ReactNode = <ReloadPrompt />,
+  onError?: () => void,
 ): ComponentType<P> {
-  const Lazy = lazy(async () => ({ default: await load() }));
-  // biome-ignore lint/correctness/noComponentHookFactories: called once per part at module level, like `lazy`, so its identity is stable.
+  return withChunkFallback(
+    lazy(async () => ({ default: await load() })),
+    fallback,
+    errorFallback,
+    onError,
+  );
+}
+
+function withChunkFallback<P extends object>(
+  Lazy: LazyExoticComponent<ComponentType<P>>,
+  fallback: ReactNode,
+  errorFallback: ReactNode,
+  onError: (() => void) | undefined,
+): ComponentType<P> {
   return function LazyComponent(props: P) {
     return (
-      <ChunkErrorBoundary>
+      <ChunkErrorBoundary fallback={errorFallback} onError={onError}>
         <Suspense fallback={fallback}>
           <Lazy {...props} />
         </Suspense>
@@ -46,7 +67,7 @@ export function PanelLoading() {
  * is a bug in that code and goes on to the boundaries above, as it would without this one.
  */
 export class ChunkErrorBoundary extends Component<
-  { children: ReactNode },
+  { children: ReactNode; fallback?: ReactNode; onError?: () => void },
   { failed: boolean; error: unknown }
 > {
   override state: { failed: boolean; error: unknown } = { failed: false, error: undefined };
@@ -55,10 +76,14 @@ export class ChunkErrorBoundary extends Component<
     return { failed: true, error };
   }
 
+  override componentDidCatch(error: unknown) {
+    if (isChunkLoadError(error)) this.props.onError?.();
+  }
+
   override render() {
     if (!this.state.failed) return this.props.children;
     if (!isChunkLoadError(this.state.error)) throw this.state.error;
-    return <ReloadPrompt />;
+    return this.props.fallback ?? <ReloadPrompt />;
   }
 }
 
@@ -70,7 +95,7 @@ export function ReloadPrompt() {
       className="flex h-full min-h-0 flex-col items-center justify-center gap-2 p-4 text-center text-xs text-muted-foreground"
     >
       <p>
-        This part of AgentFlow didn't load. AgentFlow may have been updated since you opened it.
+        This part of Nara didn't load. Nara may have been updated since you opened it.
       </p>
       <Button variant="outline" size="sm" onClick={() => window.location.reload()}>
         <RefreshCw /> Reload

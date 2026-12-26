@@ -381,7 +381,7 @@ FAIL L09 shared-inset  thread.composer/unsent-drafts@900x640/dark
 
 | 순서 | id | 내용 | 수락 명령 | 앞 단계 |
 |---|---|---|---|---|
-| 1 | S0 | 스파이크(§3.1 ①~④, §5.2 ①~④, gpui 최신판 확인). 제품 코드 변경 없음. 결과를 이 문서의 `[미확인]`에 반영 | `sh tools/gallery-spike.sh`가 조건 8개를 PASS/FAIL로 출력 | 없음 |
+| 1 | S0 | 스파이크(§3.1 ①~④, §5.2 ①~④, gpui 최신판 확인). 제품 코드 변경 없음. 결과를 이 문서의 `[미확인]`에 반영 | S0 판정 스크립트(`tools/gallery-spike.sh`, 완료 후 삭제)가 조건 8개를 PASS/FAIL로 출력 | 없음 |
 | 2 | T0-a | `ADR-0008` §3.2 개정, `gpui-direct-design-value`(추가된 줄 검사)와 자체 시험 | `cargo test --manifest-path server-rs/Cargo.toml -p af-adr-lint`. 패널에 `px(13.0)` 한 줄을 더한 변이에서 `sh tools/lint-diff.sh --staged`가 실패하는 출력 | GPUI 스웜의 main 반영 |
 | 3 | T0-b | 기준선 파일, `--check-design-tokens`, `check-adr-ci.sh` 2단계 배선 | `sh tools/lint-diff.sh --base origin/main --check-design-tokens` 통과. 기준선 수를 1 올린 변이에서 실패 | T0-a, `af-review-gate` 작업과 순서 확인 |
 | 4 | T1-a | `space`의 반 칸, `border::HAIRLINE`, `legacy` 모듈, codemod 도구(`af-desk-tools`의 새 bin, `--report`로 값 × 쓰임새 분류). 도구만 넣고 적용은 다음부터 | `cargo run --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-token-codemod -- --report` | T0-b |
@@ -453,15 +453,15 @@ FAIL L09 shared-inset  thread.composer/unsent-drafts@900x640/dark
 
 ## 10. S0 결과
 
-- 실행: 2026-12-05, macOS 27.2.1(26B131), 배율 2.0, cargo 1.94.1. 작업 트리 HEAD `1c2b7368e` 위의 스파이크 커밋. 명령은 `sh tools/gallery-spike.sh`(빌드 캐시가 있을 때 한 번에 23초 안팎). 아래 수치는 1라운드 리뷰 수정 뒤 연속 6회 전체 실행의 결과다(6회 모두 exit 0, 판정 같음). 산출물은 `target/gallery-spike/run/`에 남고 저장소에는 넣지 않는다.
-- 저장소에 넣은 것: 관측 패치 `tools/gallery/gpui-observe.patch`, 적용 스크립트 `tools/gallery/apply-gpui-observe.sh`, 스파이크 바이너리 `tools/gallery/spike/`(별도 `[workspace]`, 제품 `src/`의 `icons.rs`·`project_header_bar.rs`·`theme.rs`를 `#[path]`로 읽기만 한다), 창 목록 도우미 `tools/gallery/window-id.swift`, 판정 스크립트 `tools/gallery-spike.sh`. 크레이트 `src/`와 `Cargo.lock`은 바뀌지 않았다.
+- 실행: 2026-12-05, macOS 27.2.1(26B131), 배율 2.0, cargo 1.94.1. 작업 트리 HEAD `1c2b7368e` 위의 스파이크 커밋. 명령은 S0 판정 스크립트(`tools/gallery-spike.sh`, 빌드 캐시가 있을 때 한 번에 23초 안팎). 아래 수치는 1라운드 리뷰 수정 뒤 연속 6회 전체 실행의 결과다(6회 모두 exit 0, 판정 같음). 산출물은 `target/gallery-spike/run/`에 남고 저장소에는 넣지 않는다.
+- 저장소에 넣은 것: 관측 패치 `tools/gallery/gpui-observe.patch`와 적용 스크립트 `tools/gallery/apply-gpui-observe.sh`(유지 중). 스파이크 전용 파일(`tools/gallery/spike/Cargo.toml`, `tools/gallery/spike/src/main.rs`, `tools/gallery/window-id.swift`, `tools/gallery-spike.sh`)은 S0 완료 후 삭제했다. 크레이트 `src/`와 `Cargo.lock`은 바뀌지 않았다.
 
 ### 10.1 조건 8개
 
 | # | 조건 | 판정 | 근거 |
 |---|---|---|---|
-| D1 | 숨긴 창에서 `prepaint_as_root`만으로 트리가 나온다 | PASS | 화면 밖 원점 `(-20000,-20000)`의 `show: false`, `focus: false` 창(`tools/gallery/spike/src/main.rs:24,527-536`)에서 프로젝트 헤더 10조합(5크기 × 2테마) 모두 노드 26개, 그중 글자 노드 10개, 스타일이 붙은 노드 16개 |
-| D2 | 지금 시험이 재는 좌표와 0.01px 안에서 같다 | PASS | 같은 실행 안에서 `ProjectHeaderLayoutProbe`의 사각형 110개(묶음 2, 왼쪽 탭 4, 오른쪽 항목 4, id로 찾은 삭제 버튼 1, × 10조합)를 트리 노드와 견줘 좌표 440개의 최대 차이 0.000000(`main.rs:199-209`). 패치하지 않은 gpui로 돈 `tests/project_header_layout.rs`가 찍는 `delete_btn=(x,y,w,h,r)` 10줄이 트리에서 만든 10줄과 바이트 단위로 같다 |
+| D1 | 숨긴 창에서 `prepaint_as_root`만으로 트리가 나온다 | PASS | 화면 밖 원점 `(-20000,-20000)`의 `show: false`, `focus: false` 창(삭제된 스파이크 `main.rs`)에서 프로젝트 헤더 10조합(5크기 × 2테마) 모두 노드 26개, 그중 글자 노드 10개, 스타일이 붙은 노드 16개 |
+| D2 | 지금 시험이 재는 좌표와 0.01px 안에서 같다 | PASS | 같은 실행 안에서 `ProjectHeaderLayoutProbe`의 사각형 110개(묶음 2, 왼쪽 탭 4, 오른쪽 항목 4, id로 찾은 삭제 버튼 1, × 10조합)를 트리 노드와 견줘 좌표 440개의 최대 차이 0.000000(삭제된 스파이크 `main.rs`). 패치하지 않은 gpui로 돈 `tests/project_header_layout.rs`가 찍는 `delete_btn=(x,y,w,h,r)` 10줄이 트리에서 만든 10줄과 바이트 단위로 같다 |
 | D3 | 두 번 돌려 JSON이 같다 | PASS | 별개 프로세스 두 번, 254,369바이트 JSON의 sha256 `dabadbd7556d9ae4…`가 같다. 연속 6회 실행에서도 같은 값 |
 | D4 | D1 방식이 제품 `Cargo.lock`을 바꾸지 않는다 | PASS(조건부, 아래 10.3) | 별도 매니페스트 + `--config 'patch.crates-io.gpui.path=…'` + 별도 `--target-dir`로 빌드한 뒤에도 제품 `Cargo.lock` sha256 `57965f06c06e72c3…`가 그대로이고 제품 `cargo build --locked`가 통과한다. 같은 패치를 제품 매니페스트에 직접 걸면 `--locked`가 rc=101(`cannot update the lock file`)로 거부하고, 스크립트는 이 rc와 문구를 확인한다. 스파이크의 잠금 파일은 제품 잠금 파일의 sha가 바뀌면 다시 복사한다 |
 | P1 | 같은 커밋을 두 번 찍어 99% 이상이 픽셀 0 차이 | PASS(창을 화면 밖 원점에 열 때. §10.9) | P-b(Metal 읽기). 연속 6회 실행 모두 두 프로세스의 40장이 키 집합·줄 수까지 같고 FNV-64 해시가 40/40 같다. 80장 모두 커서가 창 밖에 있었다. 40장의 해시는 서로 모두 다르고 가장 적게 칠한 장도 바탕과 다른 픽셀이 38,790개라 빈 화면이 아니다. 첫 커밋(창 원점 `(0,0)`)에서는 리뷰어 재실행이 33/40으로 실패했다 |
@@ -542,7 +542,7 @@ FAIL L09 shared-inset  thread.composer/unsent-drafts@900x640/dark
 | 커서를 QA 탭에 둔 실행 1 | 커서 − `(181,22)` | 27/40 | `v0@900x640/light` 칠한 픽셀 52,547 → 44,965, `v1@1440x900/light` 64,998 → 61,388 |
 | 커서를 QA 탭에 둔 실행 2(실행 중 커서가 움직임) | 같음 | 14/40 | 기록된 창 안 커서가 `(124.8,24.3)`~`(274.9,22.8)`로 흩어졌다 |
 
-- 조치: 갤러리 창을 원점 `(-20000,-20000)`에 연다(`main.rs:24`). 이렇게 연 80장에서 기록된 창 안 커서 위치는 모두 창 밖이었고(예: `mouse=20853.3,20995.7`), 스크립트는 커서가 창 안에 있던 장이 하나라도 있으면 P1을 FAIL로 낸다. 화면 밖에 열어도 장면 크기는 1800×1280, 2880×1800 그대로다.
+- 조치: 갤러리 창을 원점 `(-20000,-20000)`에 연다(삭제된 스파이크 `main.rs`). 이렇게 연 80장에서 기록된 창 안 커서 위치는 모두 창 밖이었고(예: `mouse=20853.3,20995.7`), 스크립트는 커서가 창 안에 있던 장이 하나라도 있으면 P1을 FAIL로 낸다. 화면 밖에 열어도 장면 크기는 1800×1280, 2880×1800 그대로다.
 - 흔들릴 다른 원인을 본 결과: 헤더 화면에는 애니메이션, 시계, 커서 깜박임, 비동기 이미지가 없다(`project_header_bar.rs`는 `icons.rs`의 내장 SVG만 쓴다). 캡처는 첫 그리기가 끝난 뒤 `window.defer`에서 마지막 프레임의 장면을 읽는다. 화면 밖 원점으로 바꾼 뒤 연속 6회 실행, 실행마다 두 프로세스에서 40/40이 같았다.
 - 남는 위험: 같은 원인이 지금 시험 16개에도 있다. 그 시험들은 창을 `(0,0)`에 연다(예: `tests/project_header_layout.rs`의 `main`). 호버가 크기를 바꾸는 스타일이면 좌표 시험도 커서 위치에 따라 흔들릴 수 있다. 이번에는 재지 않았다 `[미확인]`.
 

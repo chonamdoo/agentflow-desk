@@ -62,7 +62,9 @@ export function BreakdownTable({
           return (
             <TableRow
               key={s.key}
-              className={pickable ? "cursor-pointer" : undefined}
+              className={
+                pickable ? "nara-focus-inset cursor-pointer hover:bg-[var(--hov)]" : undefined
+              }
               onClick={pickable ? () => onPick?.(s.key) : undefined}
               title={pickable ? `Show only ${s.label}` : undefined}
             >

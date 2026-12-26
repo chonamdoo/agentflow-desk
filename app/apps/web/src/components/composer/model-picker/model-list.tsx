@@ -43,7 +43,7 @@ export function SetupNotice({
               : "model-picker-setup-shortcut"
           }
           onClick={() => onNavigate(notice.primaryAction.target)}
-          className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 font-medium text-primary outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/50"
+          className="nara-focus-inset inline-flex items-center gap-1 rounded-[var(--r-md)] px-1.5 py-1 font-medium text-[var(--fg)] outline-none hover:bg-[var(--hov)]"
         >
           {notice.primaryAction.label} <ArrowRight className="size-3" aria-hidden />
         </button>
@@ -71,7 +71,7 @@ function SecondaryNoticeAction({
           : "model-picker-setup-shortcut"
       }
       onClick={() => onNavigate(action.target)}
-      className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 font-medium text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
+      className="nara-focus-inset inline-flex items-center gap-1 rounded-[var(--r-md)] px-1.5 py-1 font-medium text-[var(--fg3)] outline-none hover:bg-[var(--hov)] hover:text-[var(--fg)]"
     >
       {action.label} <ArrowRight className="size-3" aria-hidden />
     </button>
@@ -108,7 +108,7 @@ function RowAction({
       }}
       onPointerDown={(e) => e.stopPropagation()}
       className={cn(
-        "flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50",
+        "nara-focus-inset flex size-5 shrink-0 items-center justify-center rounded text-[var(--fg3)] outline-none hover:text-[var(--fg)]",
         !alwaysVisible &&
           "opacity-0 group-hover:opacity-100 group-data-[selected=true]:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100",
       )}

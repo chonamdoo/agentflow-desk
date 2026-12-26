@@ -124,7 +124,7 @@ mod tests {
     }
 
     impl Fixture {
-        fn new(files: &[&str]) -> Self {
+        pub fn new(files: &[&str]) -> Self {
             let root = std::env::temp_dir().join(format!("af-root-inst-{}", uuid::Uuid::new_v4()));
             let data_dir = root.join("data");
             let project = root.join("project");

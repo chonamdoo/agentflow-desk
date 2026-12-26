@@ -289,7 +289,7 @@ export function StudioSessionView({
   return (
     <section
       data-testid="studio-session-view"
-      className="flex flex-col gap-4 rounded-[var(--r-xl,16px)] border border-border bg-card p-4 text-card-foreground shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
+      className="flex flex-col gap-4 rounded-[var(--r-xl,16px)] border border-border bg-card p-4 text-card-foreground shadow-[var(--lift-1)]"
     >
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
         <div className="min-w-0">
@@ -465,7 +465,7 @@ export function StudioSessionView({
               className={cn(
                 "rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors",
                 gridMode === "contact_sheet"
-                  ? "bg-[var(--s2,var(--card))] text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_1px_2px_oklch(0_0_0/24%)]"
+                  ? "bg-[var(--s2,var(--card))] text-foreground shadow-[var(--lift-1)]"
                   : "text-muted-foreground hover:text-foreground",
               )}
             >
@@ -478,7 +478,7 @@ export function StudioSessionView({
               className={cn(
                 "rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors",
                 gridMode === "cardnews_4x2"
-                  ? "bg-[var(--s2,var(--card))] text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_1px_2px_oklch(0_0_0/24%)]"
+                  ? "bg-[var(--s2,var(--card))] text-foreground shadow-[var(--lift-1)]"
                   : "text-muted-foreground hover:text-foreground",
               )}
             >

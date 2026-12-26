@@ -1,3 +1,6 @@
+#[path = "pm_work_tasks_model/d22_work_tasks.rs"]
+mod d22_work_tasks;
+
 use std::thread;
 
 use af_design_model::{ExploreResult, Outcome, Step, StepKind, explore, trace};
@@ -1422,5 +1425,7 @@ fn main() {
     assert_eq!(missed, 0, "missed mutation");
     println!("변이 검출: {} / {}", MUTATIONS.len(), MUTATIONS.len());
     check_start_authority(show_trace);
+    println!();
+    d22_work_tasks::check(show_trace);
     println!("결과: 기대대로");
 }

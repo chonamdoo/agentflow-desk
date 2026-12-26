@@ -75,27 +75,27 @@ fn contains_dynamic_body_syntax(body: &str) -> Option<&'static str> {
             at_line_start = true;
         } else if b == b'$' {
             if bytes[i..].starts_with(b"$ARGUMENTS") {
-                return Some("$ARGUMENTS substitution is forbidden in static desk skills");
+                return Some("$ARGUMENTS substitution is forbidden in static Nara skills");
             }
             if first_other.is_none()
                 && let Some(&next) = bytes.get(i + 1)
             {
                 if next.is_ascii_digit() {
                     first_other =
-                        Some("positional $N substitution is forbidden in static desk skills");
+                        Some("positional $N substitution is forbidden in static Nara skills");
                 } else if next == b'{' && body[i..].contains("${ARGUMENTS") {
                     first_other =
-                        Some("argument template substitution is forbidden in static desk skills");
+                        Some("argument template substitution is forbidden in static Nara skills");
                 }
             }
         } else if b == b'!' && bytes.get(i + 1) == Some(&b'`') && first_other.is_none() {
             first_other =
-                Some("shell command interpolation !`...` is forbidden in static desk skills");
+                Some("shell command interpolation !`...` is forbidden in static Nara skills");
         }
         i += 1;
     }
     first_other
-        .or_else(|| has_hooks.then_some("hook declarations are forbidden in static desk skills"))
+        .or_else(|| has_hooks.then_some("hook declarations are forbidden in static Nara skills"))
 }
 
 /// Parses and enforces hygiene, portable frontmatter, and static body rules on raw `SKILL.md` bytes.

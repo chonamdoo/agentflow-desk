@@ -1412,7 +1412,7 @@ async fn t5_project_overrides_cron_event_pause_skip_restart_and_compat() {
     let db = Arc::clone(srv_state.db.as_ref().expect("db"));
     let runtime = AutomationRuntime {
         db: Arc::clone(&db),
-        state: Arc::clone(&srv_state.batch3_state),
+        state: Arc::clone(&srv_state.batch3_state.session),
         realtime: Arc::clone(&srv_state.batch4_state),
         data_dir: h.data_dir.clone(),
     };
@@ -1559,7 +1559,7 @@ async fn t5_project_overrides_cron_event_pause_skip_restart_and_compat() {
     );
     let reopened_runtime = AutomationRuntime {
         db: Arc::clone(&reopened_db),
-        state: Arc::clone(&srv_state.batch3_state),
+        state: Arc::clone(&srv_state.batch3_state.session),
         realtime: Arc::clone(&srv_state.batch4_state),
         data_dir: h.data_dir.clone(),
     };

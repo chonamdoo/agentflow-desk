@@ -1123,6 +1123,7 @@ async fn per_ingress_security_matrix_across_local_ssh_attach_and_tailscale_remot
             "/api/network/password",
             Some(json!({ "password": "secret-password" })),
         ),
+        ("DELETE", "/api/network/password", None),
         ("GET", "/api/files?path=/etc/hosts", None),
         (
             "PUT",
@@ -1162,6 +1163,142 @@ async fn per_ingress_security_matrix_across_local_ssh_attach_and_tailscale_remot
     )
     .await;
     assert_eq!(local_put_net.status, StatusCode::OK);
+
+    let local_set_pw = send_req(
+        srv.port(),
+        "POST",
+        "/api/network/password",
+        &local_headers,
+        Some(&json!({ "password": "maple river quiet orbit" })),
+    )
+    .await;
+    assert_eq!(local_set_pw.status, StatusCode::OK);
+    assert_eq!(local_set_pw.json["hasPassword"], true);
+    let remote_access_path = root.join("data/remote-access.json");
+    let before_del: Value = serde_json::from_str(
+        &fs::read_to_string(&remote_access_path).expect("read remote-access before delete"),
+    )
+    .expect("parse remote-access before delete");
+    assert_eq!(before_del["hasPassword"], true);
+    assert!(before_del.get("passwordHash").is_some());
+
+    let attach_del_pw = send_req(
+        attach_port,
+        "DELETE",
+        "/api/network/password",
+        &attach_headers,
+        None,
+    )
+    .await;
+    assert_eq!(attach_del_pw.status, StatusCode::NOT_FOUND);
+    let ts_del_pw = send_req(
+        ts_port,
+        "DELETE",
+        "/api/network/password",
+        &ts_headers,
+        None,
+    )
+    .await;
+    assert_eq!(ts_del_pw.status, StatusCode::FORBIDDEN);
+    let after_denied: Value = serde_json::from_str(
+        &fs::read_to_string(&remote_access_path).expect("read remote-access after denied delete"),
+    )
+    .expect("parse remote-access after denied delete");
+    assert!(after_denied.get("passwordHash").is_some());
+
+    let local_del_pw = send_req(
+        srv.port(),
+        "DELETE",
+        "/api/network/password",
+        &local_headers,
+        None,
+    )
+    .await;
+    assert_eq!(local_del_pw.status, StatusCode::OK);
+    assert_eq!(local_del_pw.json["ok"], true);
+    assert_eq!(local_del_pw.json["hasPassword"], false);
+    let after_del: Value = serde_json::from_str(
+        &fs::read_to_string(&remote_access_path).expect("read remote-access after delete"),
+    )
+    .expect("parse remote-access after delete");
+    assert_eq!(after_del["hasPassword"], false);
+    assert!(after_del.get("passwordHash").is_none());
+
+    let local_del_pw_again = send_req(
+        srv.port(),
+        "DELETE",
+        "/api/network/password",
+        &local_headers,
+        None,
+    )
+    .await;
+    assert_eq!(local_del_pw_again.status, StatusCode::OK);
+    assert_eq!(local_del_pw_again.json["ok"], true);
+    assert_eq!(local_del_pw_again.json["hasPassword"], false);
+
+    let legacy_remote_access = json!({
+        "schemaVersion": 1,
+        "enabled": false,
+        "password": {
+            "hash": "scrypt$32768$8$1$c2FsdA$aGFzaA",
+            "setAt": "2026-11-08T09:00:00.000Z"
+        },
+        "passwordHash": "deadbeef",
+        "passwordSet": true,
+        "passwordSetAt": "2026-11-08T09:00:00.000Z",
+        "sessions": []
+    });
+    fs::write(
+        &remote_access_path,
+        serde_json::to_string(&legacy_remote_access).expect("encode legacy remote-access"),
+    )
+    .expect("write legacy remote-access");
+
+    let local_get_legacy = send_req(srv.port(), "GET", "/api/network", &local_headers, None).await;
+    assert_eq!(local_get_legacy.status, StatusCode::OK);
+    assert!(local_get_legacy.json.get("password").is_none());
+    assert!(local_get_legacy.json.get("passwordHash").is_none());
+
+    let local_del_legacy = send_req(
+        srv.port(),
+        "DELETE",
+        "/api/network/password",
+        &local_headers,
+        None,
+    )
+    .await;
+    assert_eq!(local_del_legacy.status, StatusCode::OK);
+    assert_eq!(local_del_legacy.json["ok"], true);
+    assert_eq!(local_del_legacy.json["hasPassword"], false);
+
+    let after_legacy_del: Value = serde_json::from_str(
+        &fs::read_to_string(&remote_access_path).expect("read remote-access after legacy delete"),
+    )
+    .expect("parse remote-access after legacy delete");
+    assert_eq!(after_legacy_del["hasPassword"], false);
+    assert!(after_legacy_del.get("password").is_none());
+    assert!(after_legacy_del.get("passwordHash").is_none());
+    assert!(after_legacy_del.get("passwordSet").is_none());
+    assert!(after_legacy_del.get("passwordSetAt").is_none());
+
+    let local_get_after_legacy_del =
+        send_req(srv.port(), "GET", "/api/network", &local_headers, None).await;
+    assert_eq!(local_get_after_legacy_del.status, StatusCode::OK);
+    assert_eq!(local_get_after_legacy_del.json["hasPassword"], false);
+    assert!(local_get_after_legacy_del.json.get("password").is_none());
+    assert!(
+        local_get_after_legacy_del
+            .json
+            .get("passwordHash")
+            .is_none()
+    );
+    assert!(local_get_after_legacy_del.json.get("passwordSet").is_none());
+    assert!(
+        local_get_after_legacy_del
+            .json
+            .get("passwordSetAt")
+            .is_none()
+    );
 
     let attach_issue = send_req(
         attach_port,

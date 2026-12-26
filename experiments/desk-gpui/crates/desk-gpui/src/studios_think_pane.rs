@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use desk_protocol::{
-    DeskClient, StartSessionOutcome, StartThinkSessionRequest, StudioDeliverableRecord,
+    DeskClient, DeskConfig, StartSessionOutcome, StartThinkSessionRequest, StudioDeliverableRecord,
     StudioRecipeRecord, StudioRecord,
 };
 use gpui::{
@@ -179,6 +179,9 @@ pub struct StudiosThinkPane {
     vault_items: Vec<StudioDeliverableRecord>,
     loading: bool,
     busy: bool,
+    read_generation: u64,
+    deliverables_generation: u64,
+    loaded_config: Option<DeskConfig>,
     error_message: Option<String>,
     status_message: Option<String>,
     think_prompt: ComposerBuffer,
@@ -222,6 +225,9 @@ impl StudiosThinkPane {
             vault_items: Vec::new(),
             loading: false,
             busy: false,
+            read_generation: 0,
+            deliverables_generation: 0,
+            loaded_config: None,
             error_message: None,
             status_message: None,
             think_prompt: ComposerBuffer::new(),
@@ -259,8 +265,26 @@ impl StudiosThinkPane {
     }
 
     pub fn set_context(&mut self, client: Option<DeskClient>, cx: &mut Context<Self>) {
+        let next_config = client.as_ref().map(|c| c.config().clone());
+        let config_changed = self.loaded_config != next_config;
+        if config_changed {
+            self.read_generation = self.read_generation.wrapping_add(1);
+            self.deliverables_generation = self.deliverables_generation.wrapping_add(1);
+            self.studios.clear();
+            self.selected_studio_id = None;
+            self.deliverables.clear();
+            self.recipes.clear();
+            self.vault_items.clear();
+            self.error_message = None;
+            self.status_message = None;
+            self.loading = false;
+            self.loaded_config = next_config;
+        }
         self.client = client;
         self.reload(cx);
+        if config_changed && self.client.is_none() {
+            cx.notify();
+        }
     }
 
     /// Seeds fixture records for deterministic tests and measured layout verification.
@@ -281,31 +305,72 @@ impl StudiosThinkPane {
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
+            self.loading = false;
             return;
         };
+        let req_config = client.config().clone();
+        if self.loaded_config.as_ref() != Some(&req_config) {
+            self.studios.clear();
+            self.selected_studio_id = None;
+            self.deliverables.clear();
+            self.recipes.clear();
+            self.vault_items.clear();
+            self.error_message = None;
+            self.status_message = None;
+            self.loaded_config = Some(req_config.clone());
+        }
+        self.read_generation = self.read_generation.wrapping_add(1);
+        self.deliverables_generation = self.deliverables_generation.wrapping_add(1);
+        let req_gen = self.read_generation;
+        let deliv_gen = self.deliverables_generation;
         let selected_sid = self.selected_studio_id.clone();
         self.loading = true;
         self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
-            let studios = client.list_studios().await;
-            let recipes = client.list_studio_recipes().await;
-            let vault = client.list_studio_vault().await;
-            let sid = selected_sid.or_else(|| {
-                studios
-                    .as_ref()
-                    .ok()
-                    .and_then(|list| list.first().map(|s| s.id.clone()))
-            });
-            let delivs = match sid.as_deref() {
-                Some(id) => Some((id.to_string(), client.list_studio_deliverables(id).await)),
-                None => None,
+            let (studios, recipes, vault, delivs) = match selected_sid {
+                Some(id) => {
+                    let (studios, recipes, vault, deliv_res) = tokio::join!(
+                        client.list_studios(),
+                        client.list_studio_recipes(),
+                        client.list_studio_vault(),
+                        client.list_studio_deliverables(&id),
+                    );
+                    (studios, recipes, vault, Some((id, deliv_res)))
+                }
+                None => {
+                    let ((studios, delivs), recipes, vault) = tokio::join!(
+                        async {
+                            let studios = client.list_studios().await;
+                            let first_id = studios
+                                .as_ref()
+                                .ok()
+                                .and_then(|list| list.first().map(|s| s.id.clone()));
+                            let delivs = match first_id {
+                                Some(id) => {
+                                    let res = client.list_studio_deliverables(&id).await;
+                                    Some((id, res))
+                                }
+                                None => None,
+                            };
+                            (studios, delivs)
+                        },
+                        client.list_studio_recipes(),
+                        client.list_studio_vault(),
+                    );
+                    (studios, recipes, vault, delivs)
+                }
             };
             let _ = tx.send((studios, recipes, vault, delivs)).await;
         });
         cx.spawn(async move |this, cx| {
             if let Ok((studios, recipes, vault, delivs)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    if pane.read_generation != req_gen
+                        || pane.client.as_ref().map(DeskClient::config) != Some(&req_config)
+                    {
+                        return;
+                    }
                     pane.loading = false;
                     match studios {
                         Ok(list) => {
@@ -322,9 +387,50 @@ impl StudiosThinkPane {
                     if let Ok(v) = vault {
                         pane.vault_items = v;
                     }
-                    if let Some((sid, Ok(d))) = delivs {
+                    if pane.deliverables_generation == deliv_gen
+                        && let Some((sid, Ok(d))) = delivs
+                    {
                         pane.selected_studio_id = Some(sid);
                         pane.deliverables = d;
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn load_studio_deliverables(&mut self, studio_id: String, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            self.loading = false;
+            return;
+        };
+        let req_config = client.config().clone();
+        self.deliverables_generation = self.deliverables_generation.wrapping_add(1);
+        let deliv_gen = self.deliverables_generation;
+        self.error_message = None;
+        let sid_for_req = studio_id.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .list_studio_deliverables(&sid_for_req)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    if pane.deliverables_generation != deliv_gen
+                        || pane.client.as_ref().map(DeskClient::config) != Some(&req_config)
+                        || pane.selected_studio_id.as_deref() != Some(studio_id.as_str())
+                    {
+                        return;
+                    }
+                    match res {
+                        Ok(d) => pane.deliverables = d,
+                        Err(err) => pane.error_message = Some(err),
                     }
                     cx.notify();
                 });
@@ -382,7 +488,7 @@ impl StudiosThinkPane {
             return;
         }
         let Some(client) = self.client.clone() else {
-            self.error_message = Some("Desk 서버에 연결되지 않았습니다.".to_string());
+            self.error_message = Some("Nara 서버에 연결되지 않았습니다.".to_string());
             cx.notify();
             return;
         };
@@ -1149,7 +1255,7 @@ impl StudiosThinkPane {
                             .find(|s| s.id == sid)
                             .map(|s| s.deliverables.clone())
                             .unwrap_or_default();
-                        this.reload(cx);
+                        this.load_studio_deliverables(sid.clone(), cx);
                     }))
                     .child(
                         render_fill_column_compact()

@@ -792,7 +792,7 @@ class ProjectSessionsSyncTest {
         assertEquals(listOf("m1", "m3"), detail.messages.map { it.messageId })
         assertEquals("completed", detail.messages[0].turnStatus)
         assertEquals("cancelled", detail.messages[1].turnStatus)
-        assertEquals(listOf("turn-t-queued"), detail.queuedMessages.map { it.id })
+        assertEquals(listOf("turn-t-queued"), detail.queuedMessages.map { it.messageId })
     }
 
     private class FakeHostRepo(scope: String) : HostConnectionRepository {
