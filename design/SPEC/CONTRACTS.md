@@ -2521,6 +2521,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **리뷰 대화와 옆 대화.** `forkedFrom.kind`가 `review`나 `side_chat`인 세션은 실행 형태의 상한이 읽기 전용이다. `PATCH /api/sessions/:id`가 이 세션의 `autonomy`를 읽기 전용보다 높이면 `409 session_read_only`로 거부하고 아무것도 바꾸지 않는다. 권한을 적지 않은 포크는 읽기 전용을 물려받는다.
 - **무인 실행 도구 및 승인 질문.** 무인 실행(일정, 자동화, 역할 깨우기, PM 런타임, 웹훅)은 `Ask::Reject`로 승인 질문을 즉시 거절하되, 읽기 도구는 유지한다(`NoTools`/`--tools ""`로 강등하지 않으며 `agy` 자동화가 기본 설정에서 `capability_unavailable`로 실패하지 않게 하고, Codex `supervised`는 무인·대화형 모두 신규 실행 `--sandbox read-only`·재개 `-c sandbox_mode="read-only"`와 `-c approval_policy="never"`를 함께 강제해 사용자 로컬 Codex 설정으로 권한이 넓어지지 않게 한다; `#676`). PM 런타임과 역할 깨우기 턴도 같은 무인 규칙을 적용해 판정(`Ask::Reject`)과 실제 실행(대화형 질문 비활성·즉시 거절)이 일치하게 한다.
 - **보관된 대화의 승인과 푸시 (`#3382`).** 보관된 대화는 새 도구 승인을 만들지 않고, 그 대화의 승인·확인할 일 푸시를 보내지 않는다.
+- **실제로 쓰는 권한 표시 (`#3382`).** 세션 응답(HTTP·내보내기·트리아지·MCP)은 `effectiveAutonomy`를 함께 싣는다. 권한 상한으로 좁힌, 실제로 실행하는 권한이다. 저장한 `autonomy`는 요청한 값 그대로 둔다. 라이브 `session.created`·`session.updated`·`session.archived` WebSocket 이벤트의 `effectiveAutonomy`는 후속 `#3519-B`에서 더한다.
 - **외부 MCP (`P6`).** 외부 MCP 서버(변경형 `mutating_requires_approval` 포함)는 `effective_autonomy` 정책 결과를 그대로 소비한다. 소유자 승인으로 유효 권한이 `auto` 또는 `full`(`WorkspaceAutoEdit`, `FullBypass`, `BotWorkspaceWrite`)이거나 실시간 승인 질문 경로가 있는 프로바이더(`claude`, `agy`)의 소유자가 직접 고른 대화형 `supervised` 세션(호출마다 승인 질문)이면 첨부하고, 승인 질문을 거절로 닫는 실행(무인 실행)이나 `supervised` 이하로 좁혀진 실행에서는 변경형 외부 MCP를 첨부하지 않는다. 실시간 승인 질문 경로가 없는 `codex` 대화형 `supervised` 세션에서는 읽기 전용 외부 MCP(`read_only`)만 유지하고 변경형 외부 MCP는 제외한다(`IsolationScope::Session`·`IsolationScope::Bot` 공통; 페일오버 시도는 정책 판정 뒤 MCP를 준비하며, 내부 Desk MCP(`work-items`, `afdesk_pm`, `readonly_mcp`, `af_skills`)는 자체 가드·CAS로 통제되는 별도 범위다; `#676`).
 - **봇이 목표·결정을 읽는 길 (`#3381`).** 봇은 읽기 전용 도구 `get_bot_dashboard`로 필요할 때만 자기 목표·결정 화면의 확정된 내용을 읽는다. 턴마다 넣지 않는다.
 - 사용자가 직접 추가한 외부 MCP 서버를 대화·봇·방에 전달하려면 참고 파일(agent-config-mcp.json)을 읽지 않고 마켓플레이스 설치 경로(POST /api/mcp-marketplace/install, catalogId: "custom")로 등록한다. 직접 등록은 로컬 소유자 확인(confirmedByOwner: true), 실행 명령·URL 안전 검사, 비밀 값의 ServerVault 분리 보관(DB·참고 파일 등 영구 디스크 평문 저장 금지; StdioConfig 프로바이더 실행 시에만 턴 수명 0600 임시 설정 파일로 주입하고 턴 종료 시 삭제), 기본 위험 등급 mutating_requires_approval, 실제 연결 시험(lastTestOk == true) 통과를 거친 뒤에만 §30.5 권한 규칙으로 첨부한다.
@@ -5043,6 +5044,10 @@ PM 병렬 계획의 수정·승인·거절·다시 시도를 데스크톱 소유
 ### 2026-12-23 · #3150 끝나지 않은 `projection.db` 쓰기를 기동 때 되돌리기
 
 `§20.1`에 기동 때의 복구를 적고 `boot-hold`의 켜 두는 경로 목록에 더했다. 되돌리는 것은 끝나지 않은 쓰기뿐이라 내용은 마지막으로 끝난 쓰기와 같다. 스냅숏 갱신 규칙은 그대로다. 근거: 소유자 승인(12-23 22:18)과 #3150.
+
+### 2026-12-25 · #3382 실제로 쓰는 권한 표시 (`§30.5`, `#3519-A`)
+
+소유자 승인(2026-12-25)에 따라 HTTP·내보내기·트리아지·MCP 세션 응답에 `effectiveAutonomy`를 더했다. 상한으로 좁혀 실행하면서 화면에는 요청한 권한이 보였기 때문이다. 저장한 `autonomy`는 바꾸지 않는다. 라이브 WebSocket 이벤트의 `effectiveAutonomy`는 후속 `#3519-B`에서 더한다. 적용 대상은 `af-desk-db-core`, `af-desk-db-sessions`, `af-desk-db`, `af-desk-server`다.
 ### 2026-12-23 · #2705 (#2691) PM 대화 열기 응답의 `seq`
 
 `§18.4`에 `POST /api/orchestration/projects/:id/pm`의 응답 `seq` 뜻을 적었다. 서버 동작은 바꾸지 않았다. 휴대폰 앱은 이 값으로 새 대화와 있던 대화를 가른다.

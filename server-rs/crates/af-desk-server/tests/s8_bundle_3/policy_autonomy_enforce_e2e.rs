@@ -2896,3 +2896,215 @@ async fn mobile_provider_binding_update_narrows_bound_bots_like_the_switch_route
 
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn session_effective_autonomy_exposed_across_http_without_mutating_stored_autonomy() {
+    let fx = AutonomyPolicyFx::start().await;
+    fs::write(
+        fx.root.join("data/settings.json"),
+        serde_json::to_string(&json!({
+            "autonomy": { "ownerCap": "supervised" }
+        }))
+        .expect("encode settings"),
+    )
+    .expect("write settings");
+
+    let (st, proj) = fx
+        .req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "Effective Autonomy Project",
+                "path": fx.repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .or_else(|| proj["id"].as_str())
+        .expect("project id")
+        .to_string();
+
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "title": "Effective Autonomy Parent",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    assert_eq!(created["session"]["autonomy"], "full");
+    assert_eq!(created["session"]["effectiveAutonomy"], "supervised");
+
+    let (st, list) = fx
+        .req(
+            Method::GET,
+            &format!("/api/sessions?projectId={project_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{list}");
+    let listed = list
+        .as_array()
+        .expect("sessions array")
+        .iter()
+        .find(|s| s["id"] == sid)
+        .expect("created session in list");
+    assert_eq!(listed["autonomy"], "full");
+    assert_eq!(listed["effectiveAutonomy"], "supervised");
+
+    let (st, detail) = fx
+        .req(Method::GET, &format!("/api/sessions/{sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+    assert_eq!(detail["session"]["autonomy"], "full");
+    assert_eq!(detail["session"]["effectiveAutonomy"], "supervised");
+
+    let (st, sess_snap) = fx
+        .req(Method::GET, &format!("/api/sessions/{sid}/snapshot"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sess_snap}");
+    assert_eq!(sess_snap["session"]["autonomy"], "full");
+    assert_eq!(sess_snap["session"]["effectiveAutonomy"], "supervised");
+
+    let (st, global_snap) = fx.req(Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK, "{global_snap}");
+    let snap_sess = global_snap["sessions"]
+        .as_array()
+        .expect("snapshot sessions")
+        .iter()
+        .find(|s| s["id"] == sid)
+        .expect("created session in snapshot");
+    assert_eq!(snap_sess["autonomy"], "full");
+    assert_eq!(snap_sess["effectiveAutonomy"], "supervised");
+
+    let (st, proj_status) = fx
+        .req(
+            Method::GET,
+            &format!("/api/orchestration/projects/{project_id}/status"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{proj_status}");
+    let status_sess = proj_status["sessions"]
+        .as_array()
+        .expect("status sessions")
+        .iter()
+        .find(|s| s["id"] == sid)
+        .expect("created session in status");
+    assert_eq!(status_sess["autonomy"], "full");
+    assert_eq!(status_sess["effectiveAutonomy"], "supervised");
+
+    let (st, patched) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "title": "Effective Autonomy Renamed" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    assert_eq!(patched["autonomy"], "full");
+    assert_eq!(patched["effectiveAutonomy"], "supervised");
+
+    let (st, forked) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/fork"),
+            Some(json!({ "autonomy": "full" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{forked}");
+    assert_eq!(forked["session"]["autonomy"], "full");
+    assert_eq!(forked["session"]["effectiveAutonomy"], "supervised");
+
+    let (st, side) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/side-chat"),
+            Some(json!({ "autonomy": "full" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{side}");
+    assert_eq!(side["session"]["effectiveAutonomy"], "read_only");
+
+    let (st, archived) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/archive"),
+            Some(json!({ "archived": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{archived}");
+    assert_eq!(archived["session"]["autonomy"], "full");
+    assert_eq!(archived["session"]["effectiveAutonomy"], "supervised");
+
+    let (st, archived_page) = fx
+        .req(
+            Method::GET,
+            &format!("/api/projects/{project_id}/sessions/archived"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{archived_page}");
+    let arch_sess = archived_page["sessions"]
+        .as_array()
+        .expect("archived sessions")
+        .iter()
+        .find(|s| s["id"] == sid)
+        .expect("archived session in page");
+    assert_eq!(arch_sess["autonomy"], "full");
+    assert_eq!(arch_sess["effectiveAutonomy"], "supervised");
+
+    let (st, exported) = fx
+        .req(Method::GET, &format!("/api/sessions/{sid}/export"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{exported}");
+    assert_eq!(
+        exported["json"]["session"]["effectiveAutonomy"],
+        "supervised"
+    );
+
+    let (st, plan_created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "planMode": true,
+                "title": "Plan Mode History Check",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{plan_created}");
+    let plan_sid = plan_created["session"]["id"]
+        .as_str()
+        .expect("plan session id")
+        .to_string();
+    assert_eq!(plan_created["session"]["effectiveAutonomy"], "read_only");
+
+    let (st, plan_off) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{plan_sid}"),
+            Some(json!({ "planMode": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{plan_off}");
+    assert_eq!(plan_off["effectiveAutonomy"], "supervised");
+
+    fx.shutdown().await;
+}

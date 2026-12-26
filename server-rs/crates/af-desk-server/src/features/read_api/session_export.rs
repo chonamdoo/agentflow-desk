@@ -255,7 +255,7 @@ pub fn build_session_export_payload(
         })
         .collect();
 
-    let session_meta = redact_json_value(json!({
+    let mut session_meta = json!({
         "id": session.id,
         "title": session.title,
         "purpose": session.purpose,
@@ -268,7 +268,16 @@ pub fn build_session_export_payload(
         "rootThreadId": session.root_thread_id,
         "createdAt": session.created_at,
         "updatedAt": session.updated_at,
-    }));
+    });
+    if let Some(eff) = session.effective_autonomy.as_deref()
+        && let Some(obj) = session_meta.as_object_mut()
+    {
+        obj.insert(
+            "effectiveAutonomy".to_string(),
+            Value::String(eff.to_string()),
+        );
+    }
+    let session_meta = redact_json_value(session_meta);
 
     let mut json_doc = json!({
         "schemaVersion": 1,
@@ -315,6 +324,7 @@ mod tests {
             model: Some("claude-sonnet-4-5".to_string()),
             effort: None,
             autonomy: "supervised".to_string(),
+            effective_autonomy: None,
             plan_mode: false,
             checks: None,
             status: "idle".to_string(),

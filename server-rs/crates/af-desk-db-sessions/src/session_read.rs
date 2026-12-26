@@ -235,6 +235,7 @@ pub fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRecord> {
         model: row.get(12)?,
         effort: row.get(13)?,
         autonomy: row.get(14)?,
+        effective_autonomy: None,
         plan_mode: row.get::<_, i64>(15)? != 0,
         checks: read_session_checks(row.get(16)?),
         status: row.get(17)?,

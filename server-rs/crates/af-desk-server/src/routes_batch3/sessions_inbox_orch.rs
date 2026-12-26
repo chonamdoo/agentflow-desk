@@ -252,6 +252,21 @@ async fn handle_get_session_worktree_removal(
     }
 }
 
+async fn refresh_session_effective_autonomy(ctx: &Batch3Context<'_>, session: &mut SessionRecord) {
+    let data_dir = ctx.data_dir.to_path_buf();
+    let mut probe = session.clone();
+    if let Ok(eff) = run_db(ctx.db, move |db| {
+        crate::policy_shadow::populate_session_effective_autonomy_on_db(db, &data_dir, &mut probe);
+        Ok(probe.effective_autonomy)
+    })
+    .await
+    {
+        session.effective_autonomy = eff;
+    } else {
+        session.effective_autonomy = None;
+    }
+}
+
 async fn handle_post_session_worktree_removal(
     ctx: &Batch3Context<'_>,
     sid: String,
@@ -421,6 +436,7 @@ async fn handle_post_session_worktree_removal(
     if result.outcome.is_removed()
         && let Some(mut updated_session) = result.session
     {
+        refresh_session_effective_autonomy(ctx, &mut updated_session).await;
         registry.session(&mut updated_session);
         return json_response_opts(
             StatusCode::OK,
@@ -3209,11 +3225,16 @@ pub async fn handle(
             let CheckedStart::Created(session, seq) = start else {
                 return Ok(start);
             };
-            let shown = crate::completion_checks::show_approved_commands_on_db(
+            let mut shown = crate::completion_checks::show_approved_commands_on_db(
                 db,
                 checks_enabled,
                 &headroom_data_dir,
                 *session,
+            );
+            crate::policy_shadow::populate_session_effective_autonomy_on_db(
+                db,
+                &headroom_data_dir,
+                &mut shown,
             );
             Ok(CheckedStart::Created(Box::new(shown), seq))
         })
@@ -3337,7 +3358,12 @@ pub async fn handle(
                 } else {
                     saved_attachments
                 };
-                let refreshed = db.get_session(&sid_c)?;
+                let mut refreshed = db.get_session(&sid_c)?;
+                crate::policy_shadow::populate_session_effective_autonomy_on_db(
+                    db,
+                    &data_dir_for_db,
+                    &mut refreshed,
+                );
                 Ok((refreshed, turn_val, attachments, planned_memory_ids))
             })
             .await;
@@ -3713,6 +3739,11 @@ pub async fn handle(
                     checks_enabled,
                     &data_dir_patch,
                     session,
+                );
+                crate::policy_shadow::populate_session_effective_autonomy_on_db(
+                    db,
+                    &data_dir_patch,
+                    &mut session,
                 );
                 registry.session(&mut session);
                 Ok(session)
@@ -4109,6 +4140,11 @@ pub async fn handle(
                         &data_dir,
                         session,
                     );
+                    crate::policy_shadow::populate_session_effective_autonomy_on_db(
+                        db,
+                        &data_dir,
+                        &mut session,
+                    );
                     registry.session(&mut session);
                     Ok((session, seq))
                 })
@@ -4297,6 +4333,9 @@ pub async fn handle(
                     }
                 };
                 sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                if session.effective_autonomy.is_none() {
+                    refresh_session_effective_autonomy(ctx, &mut session).await;
+                }
                 registry.session(&mut session);
                 return Some(json_response_opts(
                     StatusCode::OK,
@@ -4881,6 +4920,11 @@ async fn handle_session_switch_account(
             db, &data_dir, &sid_db, input,
         ) {
             Ok(mut outcome) => {
+                crate::policy_shadow::populate_session_effective_autonomy_on_db(
+                    db,
+                    &data_dir,
+                    &mut outcome.session,
+                );
                 registry.session(&mut outcome.session);
                 let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
                     actor_kind: &actor_label,
@@ -5088,11 +5132,16 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
             &Value::Object(req_body),
             af_desk_db::UsageInitiatorKind::from_grant(side_actor_grant),
         )?;
-        let session = crate::completion_checks::show_approved_commands_on_db(
+        let mut session = crate::completion_checks::show_approved_commands_on_db(
             db,
             checks_enabled,
             &data_dir_side,
             session,
+        );
+        crate::policy_shadow::populate_session_effective_autonomy_on_db(
+            db,
+            &data_dir_side,
+            &mut session,
         );
         Ok((session, seq, registry))
     })
@@ -5118,6 +5167,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
         let child_id = side_session.id.clone();
         let prompt_for_db = q.clone();
         let side_turn_prov = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
+        let data_dir_side_turn = ctx.data_dir.to_path_buf();
         let turn_res = run_db(ctx.db, move |db| {
             let turn_val = db.append_session_turn_message(
                 &child_id,
@@ -5132,7 +5182,12 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
                     side_turn_prov,
                 )?;
             }
-            let refreshed = db.get_session(&child_id)?;
+            let mut refreshed = db.get_session(&child_id)?;
+            crate::policy_shadow::populate_session_effective_autonomy_on_db(
+                db,
+                &data_dir_side_turn,
+                &mut refreshed,
+            );
             Ok((refreshed, turn_val))
         })
         .await;
@@ -5631,7 +5686,7 @@ async fn handle_orchestration(
             crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
         );
         let start = move |db: &DeskDb, replacing: Option<&[String]>| {
-            ensure_role_session_with_enabled_provider(
+            let (mut session, seq, archived_ids) = ensure_role_session_with_enabled_provider(
                 db,
                 &data_dir,
                 "orchestrator",
@@ -5642,7 +5697,13 @@ async fn handle_orchestration(
                     is_write_request: is_post,
                     initiator: orch_initiator,
                 },
-            )
+            )?;
+            crate::policy_shadow::populate_session_effective_autonomy_on_db(
+                db,
+                &data_dir,
+                &mut session,
+            );
+            Ok((session, seq, archived_ids))
         };
         let res = if force_new {
             archived_turns::start_fresh_role_session(ctx, "orchestrator", None, start).await
@@ -5716,10 +5777,16 @@ async fn handle_orchestration(
         let mut project_id = pid.to_string();
         registry.storage_id(&mut project_id);
         if tail == "status" && *method == Method::GET {
+            let data_dir_status = ctx.data_dir.to_path_buf();
             let res = run_db(ctx.db, move |db| {
                 let mut project = db.get_project(&project_id)?;
                 let mut sessions =
                     db.list_visible_sessions(Some(&project.id), None, None, false)?;
+                crate::policy_shadow::populate_sessions_effective_autonomy_on_db(
+                    db,
+                    &data_dir_status,
+                    &mut sessions,
+                );
                 registry.public_id(&mut project.id);
                 for session in &mut sessions {
                     registry.session(session);
@@ -5757,7 +5824,7 @@ async fn handle_orchestration(
             let fresh_project_id = project_id.clone();
             let start = move |db: &DeskDb, replacing: Option<&[String]>| {
                 let _ = db.get_project(&project_id)?;
-                ensure_role_session_with_enabled_provider(
+                let (mut session, seq, archived_ids) = ensure_role_session_with_enabled_provider(
                     db,
                     &data_dir,
                     "pm",
@@ -5768,7 +5835,13 @@ async fn handle_orchestration(
                         is_write_request: is_post,
                         initiator: pm_initiator,
                     },
-                )
+                )?;
+                crate::policy_shadow::populate_session_effective_autonomy_on_db(
+                    db,
+                    &data_dir,
+                    &mut session,
+                );
+                Ok((session, seq, archived_ids))
             };
             let res = if force_new {
                 archived_turns::start_fresh_role_session(ctx, "pm", Some(fresh_project_id), start)
