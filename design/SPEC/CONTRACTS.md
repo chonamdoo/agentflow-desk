@@ -1225,6 +1225,7 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
   - AI 계획의 `completed` 개수나 턴 종료는 `run.done`, `verified_done`, 사람 승인을 합성하지 않는다.
   - 대체 MCP `afdesk_todo`는 `fallback_mcp_todo_tool` 모드에서만 노출하며(`read | replace | patch | split | remove | clear`, `operationId` + `baseRevision` 필수, `sessionId`·사용자 체크리스트 인자 금지), 그 밖의 모드에서는 `tools/list`에서 빼고 직접 호출도 거절한다.
   - 예산 상수: 항목 `<= 256`, 본문 `<= 280`자, ID `<= 128`자, 압축 요약 `<= 512 B`, 정체 리마인더 `<= 256 B`(턴당 최대 `1`회), `session_work_items <= 200`행. 공용 타입과 검증기는 `server-rs/crates/af-protocol/src/session_todos.rs`, 공용 fixture는 `design/fixtures/session-todos/v1/`에 둔다.
+  - REST·WS 배선 (D23 S2A-2): `GET /api/sessions/:id/todos`, `GET /api/sessions/:id/todos/history`(`planId`, `limit` 기본 `100`·상한 `500`), `PUT /api/sessions/:id/todos`(`envelope`만 허용하며 `trackingMode`는 서버가 정책 결정에서 직접 도출)를 제공한다. 읽기 차단 범위(`archived`, `no_tools`, `unattended_reject`, 비전체 자율 무인 세션)는 `mobile:readonly`를 포함해 `403 todo_read_disabled`로 거절하고, 쓰기 불가 범위는 `403 todo_write_disabled`로 거절한다. `mobile:readonly`는 단일 세그먼트 `:id`의 `GET`·`HEAD` 읽기만 허용하며(`.`·`..`·`%2f`·`%252f`·`%2e`·`%5c`·`%3f`·`%23`·`?`·`#`·후행 슬래시·추가 세그먼트 거절), 프로젝트 범위 격리와 읽기 차단 세션 필터를 통과한 커밋 쓰기만 `session.todo_plan.changed` WS 이벤트로 전파한다.
 
 ## 19. `af-board/1`에 더하는 필드 (M1, M2)
 

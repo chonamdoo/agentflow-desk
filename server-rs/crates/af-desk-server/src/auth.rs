@@ -747,6 +747,15 @@ pub fn authorize_request_with_verifiers_and_mode(
                     skip_csp,
                 ));
             }
+            if is_session_todos_request_denied(parts.uri.path(), &decoded_path) {
+                return AuthDecision::Respond(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "Malformed session todos path.",
+                    raw_host_header,
+                    skip_csp,
+                ));
+            }
             return AuthDecision::Allow {
                 set_cookie: None,
                 strip_query_token: false,
@@ -783,6 +792,15 @@ pub fn authorize_request_with_verifiers_and_mode(
                 skip_csp,
             ));
         }
+        if is_session_todos_request_denied(parts.uri.path(), &decoded_path) {
+            return AuthDecision::Respond(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Malformed session todos path.",
+                raw_host_header,
+                skip_csp,
+            ));
+        }
         return AuthDecision::Allow {
             set_cookie: Some(cookie_header),
             strip_query_token: false,
@@ -795,7 +813,9 @@ pub fn authorize_request_with_verifiers_and_mode(
 
     if is_cds_bearer {
         if has_upstream {
-            if matches_path_prefix(&decoded_path, "/ws/pty") {
+            if matches_path_prefix(&decoded_path, "/ws/pty")
+                || is_session_todos_request_denied(parts.uri.path(), &decoded_path)
+            {
                 return AuthDecision::Respond(json_error_opts(
                     StatusCode::FORBIDDEN,
                     "forbidden",
@@ -814,7 +834,9 @@ pub fn authorize_request_with_verifiers_and_mode(
                 .cds_bearer
                 .and_then(|verify| verify(bearer, &normalized_host))
         {
-            if is_cds_denied_path(&parts.method, &decoded_path, &scope) {
+            if is_cds_denied_path(&parts.method, &decoded_path, &scope)
+                || is_session_todos_request_denied(parts.uri.path(), &decoded_path)
+            {
                 let (code, message) = if scope == "qa:node" {
                     (
                         "forbidden",
@@ -876,6 +898,15 @@ pub fn authorize_request_with_verifiers_and_mode(
     match bearer_header {
         BearerHeader::Present(Some(bearer)) => {
             if tokens_equal(&bearer, &config.token) {
+                if is_session_todos_request_denied(parts.uri.path(), &decoded_path) {
+                    return AuthDecision::Respond(json_error_opts(
+                        StatusCode::FORBIDDEN,
+                        "forbidden",
+                        "Malformed session todos path.",
+                        raw_host_header,
+                        skip_csp,
+                    ));
+                }
                 return AuthDecision::Allow {
                     set_cookie: None,
                     strip_query_token: false,
@@ -892,6 +923,15 @@ pub fn authorize_request_with_verifiers_and_mode(
                 && let Some(cookie_token) = extract_cookie_token(parts, &config.cookie_name())
                 && tokens_equal(&cookie_token, &config.token)
             {
+                if is_session_todos_request_denied(parts.uri.path(), &decoded_path) {
+                    return AuthDecision::Respond(json_error_opts(
+                        StatusCode::FORBIDDEN,
+                        "forbidden",
+                        "Malformed session todos path.",
+                        raw_host_header,
+                        skip_csp,
+                    ));
+                }
                 return AuthDecision::Allow {
                     set_cookie: None,
                     strip_query_token: false,
@@ -945,7 +985,9 @@ fn authorize_ssh_attach_request(
     let resolved_path = resolve_pathname(parts.uri.path());
     let decoded_path = decode_hono_path(&resolved_path);
 
-    if is_ssh_attach_denied_path(&parts.method, &decoded_path) {
+    if is_ssh_attach_denied_path(&parts.method, &decoded_path)
+        || is_session_todos_request_denied(parts.uri.path(), &decoded_path)
+    {
         return AuthDecision::Respond(text_response(
             StatusCode::NOT_FOUND,
             "Not found",
@@ -1261,6 +1303,9 @@ pub fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         return true;
     }
     if scope == "mobile:readonly" {
+        if is_session_todos_path_denied(path) {
+            return true;
+        }
         let readonly_action = is_read
             || (*method == Method::POST && path == "/api/policy/evaluate")
             || (*method == Method::POST && is_live_surface_ticket_path(path))
@@ -1274,6 +1319,82 @@ pub fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         return !readonly_action;
     }
     scope != "mobile:standard" && scope != "mobile:readonly"
+}
+
+fn is_valid_single_session_segment(seg: &str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return false;
+    }
+    !seg.bytes()
+        .any(|b| matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%'))
+}
+
+fn is_canonical_session_todos_route(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/sessions/") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    matches!(parts.as_slice(), [_, "todos"] | [_, "todos", "history"])
+}
+
+fn is_strict_raw_session_todos_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/sessions/") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    match parts.as_slice() {
+        [sid, "todos"] | [sid, "todos", "history"] => is_valid_single_session_segment(sid),
+        _ => false,
+    }
+}
+
+pub fn is_session_todos_request_denied(raw_path: &str, decoded_path: &str) -> bool {
+    if is_canonical_session_todos_route(decoded_path) {
+        return !is_strict_raw_session_todos_path(raw_path);
+    }
+    is_session_todos_path_denied(decoded_path) || is_session_todos_path_denied(raw_path)
+}
+
+fn is_todos_route_segment(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    lower == "todos"
+        || lower.starts_with("todos%2f")
+        || lower.starts_with("todos%25")
+        || lower.starts_with("todos%3f")
+        || lower.starts_with("todos%23")
+        || lower.starts_with("todos?")
+        || lower.starts_with("todos#")
+}
+
+fn is_session_todos_path_denied(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/sessions/") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    if let Some(first) = parts.first() {
+        let lower = first.to_ascii_lowercase();
+        if lower.contains("%2ftodos") || lower.contains("%252ftodos") || lower.contains("%5ctodos")
+        {
+            return true;
+        }
+    }
+    let matches_todos_route = match parts.as_slice() {
+        [_, second, ..] if is_todos_route_segment(second) => true,
+        [_, second, third, ..]
+            if (second.is_empty() || is_single_dot(second) || is_double_dot(second))
+                && is_todos_route_segment(third) =>
+        {
+            true
+        }
+        _ => false,
+    };
+    if !matches_todos_route {
+        return false;
+    }
+    match parts.as_slice() {
+        [sid, "todos"] | [sid, "todos", "history"] => !is_valid_single_session_segment(sid),
+        _ => true,
+    }
 }
 
 fn is_live_surface_ticket_path(path: &str) -> bool {
@@ -1947,7 +2068,8 @@ mod cds_denied_path_tests {
     use http::{Method, StatusCode};
 
     use super::{
-        AuthConfig, AuthDecision, authorize_request, is_cds_denied_path, is_ssh_attach_denied_path,
+        AuthConfig, AuthDecision, authorize_request, is_cds_denied_path,
+        is_session_todos_request_denied, is_ssh_attach_denied_path,
     };
 
     #[test]
@@ -2704,6 +2826,9 @@ mod cds_denied_path_tests {
             (Method::GET, "/ws/x/../pty"),
             (Method::GET, "/ws/pty/attach"),
             (Method::GET, "/ws/pty?ticket=any"),
+            (Method::GET, "/api/sessions/s1/%74odos"),
+            (Method::PUT, "/api/sessions/s1/todos/.."),
+            (Method::GET, "/api/sessions/s1%2F..%2Fs2/todos"),
         ] {
             let AuthDecision::Respond(response) = decide(method.clone(), uri, "cds_phone") else {
                 panic!("{method} {uri} must be answered locally");
@@ -2712,6 +2837,18 @@ mod cds_denied_path_tests {
         }
         assert!(matches!(
             decide(Method::GET, "/ws", "cds_phone"),
+            AuthDecision::ProxyOnly { .. }
+        ));
+        assert!(matches!(
+            decide(Method::GET, "/api/sessions/s1/todos", "cds_phone"),
+            AuthDecision::ProxyOnly { .. }
+        ));
+        assert!(matches!(
+            decide(
+                Method::PATCH,
+                "/api/sessions/s1/work-items/todos",
+                "cds_phone"
+            ),
             AuthDecision::ProxyOnly { .. }
         ));
         assert!(matches!(
@@ -2754,6 +2891,126 @@ mod cds_denied_path_tests {
         assert!(is_cds_denied_path(
             &Method::POST,
             "/api/sessions/sess-1/diff",
+            "mobile:readonly"
+        ));
+    }
+
+    #[test]
+    fn mobile_readonly_enforces_strict_session_todos_paths_and_denies_writes() {
+        for path in [
+            "/api/sessions/sess-1/todos",
+            "/api/sessions/sess-1/todos/history",
+        ] {
+            assert!(
+                !is_cds_denied_path(&Method::GET, path, "mobile:readonly"),
+                "mobile:readonly must allow GET {path}"
+            );
+            assert!(
+                !is_cds_denied_path(&Method::HEAD, path, "mobile:readonly"),
+                "mobile:readonly must allow HEAD {path}"
+            );
+            assert!(
+                is_cds_denied_path(&Method::PUT, path, "mobile:readonly"),
+                "mobile:readonly must deny PUT {path}"
+            );
+            assert!(
+                is_cds_denied_path(&Method::PATCH, path, "mobile:readonly"),
+                "mobile:readonly must deny PATCH {path}"
+            );
+            assert!(
+                is_cds_denied_path(&Method::POST, path, "mobile:readonly"),
+                "mobile:readonly must deny POST {path}"
+            );
+            assert!(
+                is_cds_denied_path(&Method::DELETE, path, "mobile:readonly"),
+                "mobile:readonly must deny DELETE {path}"
+            );
+        }
+        for bad_path in [
+            "/api/sessions/./todos",
+            "/api/sessions/../todos",
+            "/api/sessions/a%2fb/todos",
+            "/api/sessions/a%2Fb/todos/history",
+            "/api/sessions/a%252fb/todos",
+            "/api/sessions/a%2eb/todos",
+            "/api/sessions/a%5cb/todos",
+            "/api/sessions/sess-1%3ffoo/todos",
+            "/api/sessions/sess-1%23frag/todos",
+            "/api/sessions/sess-1?foo/todos",
+            "/api/sessions/sess-1#frag/todos",
+            "/api/sessions/sess-1/./todos",
+            "/api/sessions/sess-1/%2e%2e/todos",
+            "/api/sessions/sess-1/todos/",
+            "/api/sessions/sess-1/todos/history/",
+            "/api/sessions/sess-1/todos/extra",
+            "/api/sessions/sess-1/todos/history/extra",
+            "/api/sessions/sess-1%2ftodos",
+            "/api/sessions/sess-1%252ftodos",
+            "/api/sessions/sess-1%5ctodos",
+            "/api/sessions/sess-1/todos%2fhistory",
+            "/api/sessions/sess-1/todos%252fhistory",
+            "/api/sessions/sess-1/todos%3fplanId=1",
+            "/api/sessions/sess-1/todos%23frag",
+            "/api/sessions/sess-1/todos?planId=1",
+            "/api/sessions/sess-1/todos#frag",
+        ] {
+            assert!(
+                is_cds_denied_path(&Method::GET, bad_path, "mobile:readonly"),
+                "mobile:readonly must deny GET {bad_path}"
+            );
+        }
+        for (raw, decoded) in [
+            ("/api/sessions/sess-1/%74odos", "/api/sessions/sess-1/todos"),
+            (
+                "/api/sessions/sess-1/todos/%68istory",
+                "/api/sessions/sess-1/todos/history",
+            ),
+            ("/api/sessions/%2e%2e/todos", "/api/sessions/../todos"),
+            ("/api/sessions/sess-1/%2e%2e/todos", "/api/sessions/todos"),
+            ("/api/sessions/./todos", "/api/sessions/todos"),
+            (
+                "/api/sessions/other/../sess-1/todos",
+                "/api/sessions/sess-1/todos",
+            ),
+            ("/api/sessions/sess-1/./todos", "/api/sessions/sess-1/todos"),
+            ("/api/sessions/a%2eb/todos", "/api/sessions/a.b/todos"),
+            ("/api/sessions/sess-1/todos/", "/api/sessions/sess-1/todos/"),
+            (
+                "/api/sessions/sess-1/todos/history/",
+                "/api/sessions/sess-1/todos/history/",
+            ),
+            (
+                "/api/sessions/sess-1/todos/extra",
+                "/api/sessions/sess-1/todos/extra",
+            ),
+        ] {
+            assert!(
+                is_session_todos_request_denied(raw, decoded),
+                "must deny raw={raw} decoded={decoded}"
+            );
+        }
+        for allowed in [
+            "/api/sessions/sess-1/todos",
+            "/api/sessions/sess-1/todos/history",
+            "/api/sessions/sess-1/work-items/todos",
+            "/api/sessions/sess-1/work-items/todos/history",
+        ] {
+            assert!(
+                !is_session_todos_request_denied(allowed, allowed),
+                "must allow {allowed}"
+            );
+            assert!(
+                !is_cds_denied_path(&Method::GET, allowed, "mobile:readonly"),
+                "mobile:readonly must allow GET {allowed}"
+            );
+            assert!(
+                !is_cds_denied_path(&Method::HEAD, allowed, "mobile:readonly"),
+                "mobile:readonly must allow HEAD {allowed}"
+            );
+        }
+        assert!(is_cds_denied_path(
+            &Method::PATCH,
+            "/api/sessions/sess-1/work-items/todos",
             "mobile:readonly"
         ));
     }

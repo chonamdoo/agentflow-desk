@@ -9379,3 +9379,566 @@ async fn etag_unchanged_reads_answer_304_only_for_the_body_that_caller_would_get
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn d23_s2a2_session_todos_mobile_scope_and_realtime_ws_e2e() {
+    let fx = start_scope_fixture("d23-s2a2-todos").await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let pm_alpha = fx.alpha_session.as_str();
+    let alpha_owned = db
+        .create_session(
+            &json!({
+                "provider": "claude",
+                "role": "worker",
+                "projectId": "proj-alpha",
+                "cwd": fx.root.join("work-alpha").to_string_lossy(),
+                "title": "Alpha Worker Session"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create alpha worker session")
+        .0
+        .id;
+    let bravo_owned = db
+        .create_session(
+            &json!({
+                "provider": "claude",
+                "role": "worker",
+                "projectId": "proj-bravosecret",
+                "cwd": fx.root.join("work-bravo").to_string_lossy(),
+                "title": "Bravo Worker Session"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create bravo worker session")
+        .0
+        .id;
+    let alpha = alpha_owned.as_str();
+    let bravo = bravo_owned.as_str();
+
+    let (st_pm_err, pm_err, raw_pm_err) = send_json(
+        fx.port,
+        TEST_TOKEN,
+        "PUT",
+        &format!("/api/sessions/{pm_alpha}/todos"),
+        Some(&json!({
+            "envelope": {
+                "sessionId": pm_alpha,
+                "rootThreadId": "thr-pm-alpha",
+                "turnId": "turn-pm-1",
+                "attemptId": "att-pm-1",
+                "generation": 1,
+                "planId": "plan-pm-1",
+                "source": "native_tool",
+                "operationId": "op-pm-denied",
+                "baseRevision": 0,
+                "semantics": "clear",
+                "entries": [],
+                "remove": [],
+                "completeInput": true,
+                "confirmed": true,
+                "correlationId": "corr-pm-1"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_pm_err, StatusCode::FORBIDDEN, "{raw_pm_err}");
+    assert_eq!(pm_err["error"]["code"], "todo_write_disabled");
+
+    let (st_tkt, tkt_body, _) = send_json(
+        fx.port,
+        "cds_2616_alpha_ro",
+        "POST",
+        "/api/auth/ws-ticket",
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st_tkt, StatusCode::OK, "ws-ticket: {tkt_body}");
+    let ro_ticket = tkt_body["ticket"].as_str().expect("ticket");
+
+    let mut ws_owner =
+        connect_ws(&format!("ws://127.0.0.1:{}/ws", fx.port), Some(TEST_TOKEN)).await;
+    let mut ws_alpha_std = connect_ws(
+        &format!("ws://127.0.0.1:{}/ws", fx.port),
+        Some("cds_2616_alpha_std"),
+    )
+    .await;
+    let mut ws_alpha_ro = connect_ws(
+        &format!("ws://127.0.0.1:{}/ws?ticket={ro_ticket}", fx.port),
+        None,
+    )
+    .await;
+    for ws in [&mut ws_owner, &mut ws_alpha_std, &mut ws_alpha_ro] {
+        let hello = ws.next().await.expect("hello").expect("hello ok");
+        let parsed: Value = serde_json::from_str(hello.to_text().expect("txt")).expect("json");
+        assert_eq!(parsed["type"], "hello");
+    }
+
+    let alpha_body = json!({
+        "envelope": {
+            "sessionId": alpha,
+            "rootThreadId": "thr-alpha",
+            "turnId": "turn-alpha-1",
+            "attemptId": "att-alpha-1",
+            "generation": 1,
+            "planId": "plan-alpha-1",
+            "source": "native_tool",
+            "operationId": "op-alpha-1",
+            "baseRevision": 0,
+            "semantics": "replace_complete",
+            "entries": [{
+                "entryId": "a1",
+                "position": 0,
+                "entryRevision": 1,
+                "text": "Alpha scoped step",
+                "status": "in_progress",
+                "source": "native_tool"
+            }],
+            "remove": [],
+            "completeInput": true,
+            "confirmed": true,
+            "correlationId": "corr-alpha-1"
+        }
+    });
+
+    let (st_ro_put, ro_put, raw_ro_put) = send_json(
+        fx.port,
+        "cds_2616_alpha_ro",
+        "PUT",
+        &format!("/api/sessions/{alpha}/todos"),
+        Some(&alpha_body),
+    )
+    .await;
+    assert_eq!(st_ro_put, StatusCode::FORBIDDEN, "{raw_ro_put}");
+    assert_eq!(ro_put["error"]["code"], "forbidden");
+
+    for bad_path in [
+        format!("/api/sessions/{alpha}/todos/"),
+        format!("/api/sessions/{alpha}/todos/history/"),
+        format!("/api/sessions/{alpha}/todos/extra"),
+        format!("/api/sessions/{alpha}/%74odos"),
+        format!("/api/sessions/{alpha}/todos/%68istory"),
+        "/api/sessions/%2e%2e/todos".to_string(),
+        format!("/api/sessions/{alpha}/%2e%2e/todos"),
+        "/api/sessions/a%2fb/todos".to_string(),
+        "/api/sessions/a%252fb/todos".to_string(),
+        "/api/sessions/a%2eb/todos".to_string(),
+        format!("/api/sessions/{alpha}/./todos"),
+        format!("/api/sessions/other/../{alpha}/todos"),
+        "/api/sessions/sess-1%3ffoo/todos".to_string(),
+    ] {
+        let (st_bad, bad_body, raw_bad) =
+            send_json(fx.port, "cds_2616_alpha_ro", "GET", &bad_path, None).await;
+        assert_eq!(st_bad, StatusCode::FORBIDDEN, "{bad_path}: {raw_bad}");
+        assert_eq!(bad_body["error"]["code"], "forbidden", "{bad_path}");
+    }
+    for bad_owner_path in [
+        format!("/api/sessions/{alpha}/%74odos"),
+        format!("/api/sessions/{alpha}/todos/%68istory"),
+        format!("/api/sessions/{alpha}/%2e%2e/todos"),
+        format!("/api/sessions/{alpha}/./todos"),
+        format!("/api/sessions/other/../{alpha}/todos"),
+        "/api/sessions/a%2eb/todos".to_string(),
+    ] {
+        let (st_owner_enc, owner_enc, raw_owner_enc) =
+            send_json(fx.port, TEST_TOKEN, "GET", &bad_owner_path, None).await;
+        assert_eq!(
+            st_owner_enc,
+            StatusCode::FORBIDDEN,
+            "{bad_owner_path}: {raw_owner_enc}"
+        );
+        assert_eq!(owner_enc["error"]["code"], "forbidden", "{bad_owner_path}");
+    }
+    let (st_wi_create, wi_create, raw_wi_create) = send_json(
+        fx.port,
+        TEST_TOKEN,
+        "POST",
+        &format!("/api/sessions/{alpha}/work-items"),
+        Some(&json!({
+            "id": "todos",
+            "originTurnSeq": 1,
+            "title": "Work item named todos",
+            "verbatimConstraint": "must not be blocked by session todos auth guard",
+            "expectedRevision": 0
+        })),
+    )
+    .await;
+    assert_eq!(st_wi_create, StatusCode::CREATED, "{raw_wi_create}");
+    let wi_rev = wi_create["workItem"]["revision"].as_u64().unwrap_or(1);
+    let (st_wi_patch, _, raw_wi_patch) = send_json(
+        fx.port,
+        TEST_TOKEN,
+        "PATCH",
+        &format!("/api/sessions/{alpha}/work-items/todos"),
+        Some(&json!({
+            "title": "Updated work item named todos",
+            "expectedRevision": wi_rev
+        })),
+    )
+    .await;
+    assert_eq!(st_wi_patch, StatusCode::OK, "{raw_wi_patch}");
+    for (label, token) in [("owner", TEST_TOKEN), ("mobile_ro", "cds_2616_alpha_ro")] {
+        let (st_wi_hist, wi_hist, raw_wi_hist) = send_json(
+            fx.port,
+            token,
+            "GET",
+            &format!("/api/sessions/{alpha}/work-items/todos/history"),
+            None,
+        )
+        .await;
+        assert_eq!(st_wi_hist, StatusCode::OK, "{label}: {raw_wi_hist}");
+        assert_eq!(wi_hist["workItemId"], "todos", "{label}: {raw_wi_hist}");
+    }
+    let (st_ro_patch, ro_patch, raw_ro_patch) = send_json(
+        fx.port,
+        "cds_2616_alpha_ro",
+        "PATCH",
+        &format!("/api/sessions/{alpha}/todos"),
+        Some(&alpha_body),
+    )
+    .await;
+    assert_eq!(st_ro_patch, StatusCode::FORBIDDEN, "{raw_ro_patch}");
+    assert_eq!(ro_patch["error"]["code"], "forbidden");
+
+    let (st_std_bravo_get, std_bravo_get, raw_bg) = send_json(
+        fx.port,
+        "cds_2616_alpha_std",
+        "GET",
+        &format!("/api/sessions/{bravo}/todos"),
+        None,
+    )
+    .await;
+    assert_eq!(st_std_bravo_get, StatusCode::NOT_FOUND, "{raw_bg}");
+    assert_eq!(std_bravo_get["error"]["code"], "session_not_found");
+
+    let (st_std_bravo_hist, std_bravo_hist, raw_bh) = send_json(
+        fx.port,
+        "cds_2616_alpha_std",
+        "GET",
+        &format!("/api/sessions/{bravo}/todos/history"),
+        None,
+    )
+    .await;
+    assert_eq!(st_std_bravo_hist, StatusCode::NOT_FOUND, "{raw_bh}");
+    assert_eq!(std_bravo_hist["error"]["code"], "session_not_found");
+
+    let (st_std_bravo_put, std_bravo_put, raw_bp) = send_json(
+        fx.port,
+        "cds_2616_alpha_std",
+        "PUT",
+        &format!("/api/sessions/{bravo}/todos"),
+        Some(&json!({
+            "envelope": {
+                "sessionId": bravo,
+                "rootThreadId": "thr-bravo",
+                "turnId": "turn-bravo-1",
+                "attemptId": "att-bravo-1",
+                "generation": 1,
+                "planId": "plan-bravo-1",
+                "source": "native_tool",
+                "operationId": "op-bravo-blocked",
+                "baseRevision": 0,
+                "semantics": "clear",
+                "entries": [],
+                "remove": [],
+                "completeInput": true,
+                "confirmed": true,
+                "correlationId": "corr-bravo-blocked"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_std_bravo_put, StatusCode::NOT_FOUND, "{raw_bp}");
+    assert_eq!(std_bravo_put["error"]["code"], "session_not_found");
+
+    let (st_ro_bravo_get, ro_bravo_get, raw_rbg) = send_json(
+        fx.port,
+        "cds_2616_alpha_ro",
+        "GET",
+        &format!("/api/sessions/{bravo}/todos"),
+        None,
+    )
+    .await;
+    assert_eq!(st_ro_bravo_get, StatusCode::NOT_FOUND, "{raw_rbg}");
+    assert_eq!(ro_bravo_get["error"]["code"], "session_not_found");
+
+    let (st_ro_bravo_hist, ro_bravo_hist, raw_rbh) = send_json(
+        fx.port,
+        "cds_2616_alpha_ro",
+        "GET",
+        &format!("/api/sessions/{bravo}/todos/history"),
+        None,
+    )
+    .await;
+    assert_eq!(st_ro_bravo_hist, StatusCode::NOT_FOUND, "{raw_rbh}");
+    assert_eq!(ro_bravo_hist["error"]["code"], "session_not_found");
+
+    let (st_alpha_create, alpha_create, raw_ac) = send_json(
+        fx.port,
+        "cds_2616_alpha_std",
+        "PUT",
+        &format!("/api/sessions/{alpha}/todos"),
+        Some(&alpha_body),
+    )
+    .await;
+    assert_eq!(st_alpha_create, StatusCode::CREATED, "{raw_ac}");
+    assert_eq!(alpha_create["activeTodoPlan"]["planId"], "plan-alpha-1");
+    assert_eq!(alpha_create["trackingMode"], "native_structured_plan_tool");
+
+    let (st_alpha_replay, alpha_replay, raw_ar) = send_json(
+        fx.port,
+        "cds_2616_alpha_std",
+        "PUT",
+        &format!("/api/sessions/{alpha}/todos"),
+        Some(&alpha_body),
+    )
+    .await;
+    assert_eq!(st_alpha_replay, StatusCode::OK, "{raw_ar}");
+    assert_eq!(alpha_replay["deduplicated"], true);
+
+    let (st_ro_get, ro_get, raw_rg) = send_json(
+        fx.port,
+        "cds_2616_alpha_ro",
+        "GET",
+        &format!("/api/sessions/{alpha}/todos"),
+        None,
+    )
+    .await;
+    assert_eq!(st_ro_get, StatusCode::OK, "{raw_rg}");
+    assert_eq!(ro_get["activeTodoPlan"]["planId"], "plan-alpha-1");
+
+    let (st_ro_hist, ro_hist, raw_rh) = send_json(
+        fx.port,
+        "cds_2616_alpha_ro",
+        "GET",
+        &format!("/api/sessions/{alpha}/todos/history"),
+        None,
+    )
+    .await;
+    assert_eq!(st_ro_hist, StatusCode::OK, "{raw_rh}");
+    assert_eq!(ro_hist["history"].as_array().map(Vec::len), Some(1));
+
+    for path in [
+        format!("/api/sessions/{alpha}/todos"),
+        format!("/api/sessions/{alpha}/todos/history"),
+    ] {
+        let (st_head, _, raw_head) =
+            send_json(fx.port, "cds_2616_alpha_ro", "HEAD", &path, None).await;
+        assert_eq!(st_head, StatusCode::OK, "{path}: {raw_head}");
+        assert!(raw_head.is_empty(), "{path}: {raw_head}");
+    }
+
+    let (st_bravo_owner, bravo_owner, raw_bo) = send_json(
+        fx.port,
+        TEST_TOKEN,
+        "PUT",
+        &format!("/api/sessions/{bravo}/todos"),
+        Some(&json!({
+            "envelope": {
+                "sessionId": bravo,
+                "rootThreadId": "thr-bravo",
+                "turnId": "turn-bravo-1",
+                "attemptId": "att-bravo-1",
+                "generation": 1,
+                "planId": "plan-bravo-secret",
+                "source": "native_tool",
+                "operationId": "op-bravo-owner-1",
+                "baseRevision": 0,
+                "semantics": "replace_complete",
+                "entries": [{
+                    "entryId": "b1",
+                    "position": 0,
+                    "entryRevision": 1,
+                    "text": "Bravo secret step",
+                    "status": "pending",
+                    "source": "native_tool"
+                }],
+                "remove": [],
+                "completeInput": true,
+                "confirmed": true,
+                "correlationId": "corr-bravo-owner-1"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_bravo_owner, StatusCode::CREATED, "{raw_bo}");
+    assert_eq!(bravo_owner["activeTodoPlan"]["planId"], "plan-bravo-secret");
+
+    let no_tools_session = db
+        .create_session(
+            &json!({
+                "provider": "claude",
+                "role": "worker",
+                "projectId": "proj-alpha",
+                "autonomy": "supervised",
+                "startedBy": { "kind": "automation", "automationId": "auto-notools" },
+                "cwd": fx.root.join("work-alpha").to_string_lossy(),
+                "title": "NoTools Alpha Session"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create no_tools session")
+        .0
+        .id;
+    let bot_plan_session = db
+        .create_session(
+            &json!({
+                "provider": "claude",
+                "role": "worker",
+                "projectId": "proj-alpha",
+                "autonomy": "full",
+                "planMode": true,
+                "startedBy": { "kind": "user", "botId": "b1" },
+                "cwd": fx.root.join("work-alpha").to_string_lossy(),
+                "title": "Bot PlanMode Alpha Session"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create bot plan_mode session")
+        .0
+        .id;
+    let unatt_session = db
+        .create_session(
+            &json!({
+                "provider": "claude",
+                "role": "pm",
+                "projectId": "proj-alpha",
+                "autonomy": "supervised",
+                "startedBy": { "kind": "automation", "automationId": "auto-1" },
+                "cwd": fx.root.join("work-alpha").to_string_lossy(),
+                "title": "Unattended Alpha Session"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create unattended session")
+        .0
+        .id;
+
+    db.with_conn(|conn| {
+        af_desk_db::write::append_event_on_conn(
+            conn,
+            Some(&unatt_session),
+            "session.todo_plan.changed",
+            &json!({
+                "sessionId": unatt_session,
+                "planId": "plan-blocked-unatt",
+                "planRevision": 1,
+                "semantics": "replace_complete",
+                "active": true,
+                "activeCount": 1,
+                "trackingMode": "native_structured_plan_tool",
+                "source": "native_tool",
+                "turnId": "t-blocked",
+                "correlationId": "c-blocked"
+            }),
+        )?;
+        Ok(())
+    })
+    .expect("append blocked todo event");
+    af_desk_server::event_hub::sync_db_events_and_notify(&db, &fx.state.batch4_state).await;
+
+    let (owner_texts, std_texts, ro_texts) = tokio::join!(
+        collect_ws_texts(&mut ws_owner, Duration::from_millis(600)),
+        collect_ws_texts(&mut ws_alpha_std, Duration::from_millis(600)),
+        collect_ws_texts(&mut ws_alpha_ro, Duration::from_millis(600)),
+    );
+    let count_plan = |texts: &[String], plan_id: &str| -> usize {
+        texts
+            .iter()
+            .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+            .flat_map(|frame| {
+                frame["events"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+            })
+            .filter(|ev| {
+                ev["type"] == "session.todo_plan.changed" && ev["payload"]["planId"] == plan_id
+            })
+            .count()
+    };
+
+    assert_eq!(
+        count_plan(&owner_texts, "plan-alpha-1"),
+        1,
+        "{owner_texts:?}"
+    );
+    assert_eq!(
+        count_plan(&owner_texts, "plan-bravo-secret"),
+        1,
+        "{owner_texts:?}"
+    );
+    assert_eq!(
+        count_plan(&owner_texts, "plan-blocked-unatt"),
+        0,
+        "{owner_texts:?}"
+    );
+    assert_eq!(count_plan(&std_texts, "plan-alpha-1"), 1, "{std_texts:?}");
+    assert_eq!(
+        count_plan(&std_texts, "plan-bravo-secret"),
+        0,
+        "{std_texts:?}"
+    );
+    assert_eq!(
+        count_plan(&std_texts, "plan-blocked-unatt"),
+        0,
+        "{std_texts:?}"
+    );
+    assert_eq!(count_plan(&ro_texts, "plan-alpha-1"), 1, "{ro_texts:?}");
+    assert_eq!(
+        count_plan(&ro_texts, "plan-bravo-secret"),
+        0,
+        "{ro_texts:?}"
+    );
+    assert_eq!(
+        count_plan(&ro_texts, "plan-blocked-unatt"),
+        0,
+        "{ro_texts:?}"
+    );
+
+    for (label, blocked_sid) in [
+        ("no_tools", no_tools_session.as_str()),
+        ("bot_plan_mode", bot_plan_session.as_str()),
+        ("unattended", unatt_session.as_str()),
+    ] {
+        for token in [TEST_TOKEN, "cds_2616_alpha_ro"] {
+            for path in [
+                format!("/api/sessions/{blocked_sid}/todos"),
+                format!("/api/sessions/{blocked_sid}/todos/history"),
+            ] {
+                let (st, body, raw) = send_json(fx.port, token, "GET", &path, None).await;
+                assert_eq!(st, StatusCode::FORBIDDEN, "{label} {token} {path}: {raw}");
+                assert_eq!(
+                    body["error"]["code"], "todo_read_disabled",
+                    "{label} {token} {path}: {raw}"
+                );
+            }
+        }
+    }
+
+    let (st_arch, _, raw_arch) = send_json(
+        fx.port,
+        TEST_TOKEN,
+        "POST",
+        &format!("/api/sessions/{alpha}/archive"),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st_arch, StatusCode::OK, "{raw_arch}");
+    for token in [TEST_TOKEN, "cds_2616_alpha_ro"] {
+        for path in [
+            format!("/api/sessions/{alpha}/todos"),
+            format!("/api/sessions/{alpha}/todos/history"),
+        ] {
+            let (st, body, raw) = send_json(fx.port, token, "GET", &path, None).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "archived {token} {path}: {raw}");
+            assert_eq!(
+                body["error"]["code"], "todo_read_disabled",
+                "archived {token} {path}: {raw}"
+            );
+        }
+    }
+
+    fx.stop().await;
+}
