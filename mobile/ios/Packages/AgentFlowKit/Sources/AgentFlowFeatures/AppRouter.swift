@@ -664,7 +664,10 @@ public final class BotLiveStreamViewModel {
 
     private func openCards(from source: CardSource) {
         if let cardSource, !cardSource.matches(source) {
-            sessionState = AgUiSessionState(activeConversationId: sessionState.activeConversationId)
+            sessionState = AgUiSessionState(
+                connectionStatus: sessionState.connectionStatus,
+                activeConversationId: sessionState.activeConversationId
+            )
         }
         cardSource = source
     }

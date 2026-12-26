@@ -1354,6 +1354,106 @@ final class MviReducersTests: XCTestCase {
         XCTAssertEqual(state.refusals.count, InboxState.settledRefusalLimit + 1)
     }
 
+    func testInboxReducerCapsOffListRefusalsImmediatelyOnDecisionSubmitted() {
+        let reducer = InboxReducer()
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        func makeApproval(_ id: String) -> ApprovalRequest {
+            ApprovalRequest(
+                id: id,
+                cardId: "card:\(id)",
+                source: .botApproval,
+                botId: "bot-1",
+                botName: "Helper",
+                runId: "run-\(id)",
+                actionId: "act-\(id)",
+                actionClass: .writeExternal,
+                title: "Approve \(id)",
+                authorityTool: "send",
+                authorityTarget: "target",
+                payloadSha256: String(repeating: "a", count: 64),
+                botExplanation: "Check",
+                reversible: false,
+                tainted: false,
+                policyEpoch: 1,
+                createdAt: baseDate,
+                expiresAt: baseDate.addingTimeInterval(600)
+            )
+        }
+
+        var state = InboxState()
+        for index in 1...InboxState.settledRefusalLimit {
+            let approval = makeApproval("settled-\(index)")
+            state = reducer.reduce(state: state, intent: .loaded([approval], generation: state.loadGeneration)).state
+            state = reducer.reduce(state: state, intent: .decide(approvalId: approval.id, decision: .approve)).state
+            state = reducer.reduce(
+                state: state,
+                intent: .decisionSubmitted(
+                    ApprovalOutcome(
+                        approvalId: approval.id,
+                        decision: .approve,
+                        acceptedByServer: false,
+                        refusalCode: "approval_already_consumed",
+                        message: "already consumed"
+                    ),
+                    key: ApprovalDraftKey(approval: approval),
+                    connection: 0,
+                    attempt: index
+                )
+            ).state
+            state = reducer.reduce(state: state, intent: .loaded([], generation: state.loadGeneration)).state
+        }
+
+        let offListSettled = makeApproval("settled-21")
+        state = reducer.reduce(state: state, intent: .loaded([offListSettled], generation: state.loadGeneration)).state
+        state = reducer.reduce(state: state, intent: .decide(approvalId: offListSettled.id, decision: .approve)).state
+        state = reducer.reduce(state: state, intent: .loaded([], generation: state.loadGeneration)).state
+        state = reducer.reduce(
+            state: state,
+            intent: .decisionSubmitted(
+                ApprovalOutcome(
+                    approvalId: offListSettled.id,
+                    decision: .approve,
+                    acceptedByServer: false,
+                    refusalCode: "approval_already_consumed",
+                    message: "already consumed"
+                ),
+                key: ApprovalDraftKey(approval: offListSettled),
+                connection: 0,
+                attempt: InboxState.settledRefusalLimit + 1
+            )
+        ).state
+
+        XCTAssertEqual(state.refusals.count, InboxState.settledRefusalLimit)
+        XCTAssertNil(state.refusals["settled-1"])
+        XCTAssertEqual(state.refusals["settled-2"]?.code, "approval_already_consumed")
+        XCTAssertEqual(state.refusals[offListSettled.id]?.code, "approval_already_consumed")
+        XCTAssertNil(state.outcomeKeys["settled-1"])
+
+        let offListTransient = makeApproval("transient-offlist")
+        state = reducer.reduce(state: state, intent: .loaded([offListTransient], generation: state.loadGeneration)).state
+        state = reducer.reduce(state: state, intent: .decide(approvalId: offListTransient.id, decision: .approve)).state
+        state = reducer.reduce(state: state, intent: .loaded([], generation: state.loadGeneration)).state
+        state = reducer.reduce(
+            state: state,
+            intent: .decisionSubmitted(
+                ApprovalOutcome(
+                    approvalId: offListTransient.id,
+                    decision: .approve,
+                    acceptedByServer: false,
+                    refusalCode: "busy",
+                    message: "busy"
+                ),
+                key: ApprovalDraftKey(approval: offListTransient),
+                connection: 0,
+                attempt: InboxState.settledRefusalLimit + 2
+            )
+        ).state
+
+        XCTAssertEqual(state.refusals.count, InboxState.settledRefusalLimit)
+        XCTAssertNil(state.refusals[offListTransient.id])
+        XCTAssertEqual(state.refusalBanner, "[busy] busy")
+    }
+
     @MainActor
     func testCaptureSkillScriptApprovalDetailAtNarrowWidths() throws {
         #if canImport(AppKit)

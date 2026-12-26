@@ -305,6 +305,9 @@ public struct InboxReducer: MviReducer {
             if let refusalCode = outcome.refusalCode {
                 next.refusalBanner = "[\(refusalCode)] \(outcome.message)"
                 next.setRefusal(ApprovalRefusal(code: refusalCode, message: outcome.message), for: key.requestId)
+                let liveIds = Set(next.approvals.map(\.id))
+                next.retainRefusals(liveIds: liveIds, settledCodes: Self.settledElsewhereCodes)
+                next.pruneOutcomeKeys()
                 if Self.settledElsewhereCodes.contains(refusalCode) {
                     let fetch = next.fetchApprovals()
                     return ReduceResult(state: next, effects: [fetch])
