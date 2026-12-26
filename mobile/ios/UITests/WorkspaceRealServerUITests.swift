@@ -69,4 +69,54 @@ final class WorkspaceRealServerUITests: XCTestCase {
         guard editor.value as? String == marker else { return XCTFail("재실행 뒤 저장한 비전과 다릅니다.") }
         editAndSave(String(repeating: XCUIKeyboardKey.delete.rawValue, count: marker.count), expected: "")
     }
+
+    @MainActor
+    func testCreateEmptyProjectAndDuplicateRefusal() throws {
+        continueAfterFailure = false
+        let projectName = try XCTUnwrap(ProcessInfo.processInfo.environment["AFDESK_EMPTY_PROJECT_NAME"], "빈 프로젝트 시험 이름이 필요합니다.")
+        XCTAssertFalse(projectName.isEmpty)
+        let app = XCUIApplication()
+        app.launch()
+
+        @MainActor func openAddProject() {
+            let chooser = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '프로젝트 선택' OR label == '프로젝트 전환'")).firstMatch
+            XCTAssertTrue(chooser.waitForExistence(timeout: 10))
+            chooser.tap()
+            let addButton = app.buttons["프로젝트 추가"].firstMatch
+            XCTAssertTrue(addButton.waitForExistence(timeout: 10))
+            addButton.tap()
+        }
+
+        let projects = app.buttons["main-tab-projects"].firstMatch
+        XCTAssertTrue(projects.waitForExistence(timeout: 15))
+        projects.tap()
+
+        openAddProject()
+        let nameField = app.textFields["empty-project-name-input"].firstMatch
+        XCTAssertTrue(nameField.waitForExistence(timeout: 10))
+        nameField.tap()
+        nameField.typeText(projectName)
+        let createButton = app.buttons["empty-project-create-button"].firstMatch
+        XCTAssertTrue(createButton.isEnabled)
+        createButton.tap()
+
+        XCTAssertTrue(app.otherElements["empty-project-created-notice"].firstMatch.waitForExistence(timeout: 15))
+        let openButton = app.buttons["empty-project-open-button"].firstMatch
+        XCTAssertTrue(openButton.waitForExistence(timeout: 5))
+        openButton.tap()
+        XCTAssertTrue(app.staticTexts[projectName].firstMatch.waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["project-new-session-button"].firstMatch.waitForExistence(timeout: 10))
+
+        openAddProject()
+        let duplicateField = app.textFields["empty-project-name-input"].firstMatch
+        XCTAssertTrue(duplicateField.waitForExistence(timeout: 10))
+        duplicateField.tap()
+        duplicateField.typeText(projectName)
+        app.buttons["empty-project-create-button"].firstMatch.tap()
+
+        let existingNotice = app.otherElements["empty-project-existing-notice"].firstMatch
+        let errorBanner = app.otherElements["empty-project-error-banner"].firstMatch
+        XCTAssertTrue(existingNotice.waitForExistence(timeout: 15) || errorBanner.exists)
+        XCTAssertEqual(duplicateField.value as? String ?? "", projectName)
+    }
 }
