@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { availableParallelism } from "node:os";
 
 const require = createRequire(new URL("../../../app/apps/web/package.json", import.meta.url));
 const { chromium } = require("@playwright/test");
@@ -22,8 +23,17 @@ if(e.closest('.log')&&(e.matches('.rt,.say0 .nm,.adn>span,.tl0,.log>.rws .tx,.nu
 return o};
 
 const browser = await chromium.launch({ headless: true });
+const waiting = [];
+let free = Math.max(2, availableParallelism() - 2);
+const newPage = async width => {
+  if (free > 0) free -= 1;
+  else await new Promise(done => waiting.push(done));
+  const page = await browser.newPage({ viewport: { width, height: 960 }, offline: true, reducedMotion: "reduce" });
+  page.once("close", () => { if (waiting.length) waiting.shift()(); else free += 1; });
+  return page;
+};
 const open = async (errors, width = 1440) => {
-  const page = await browser.newPage({ viewport: { width, height: 960 }, offline: true, reducedMotion: 'reduce' });
+  const page = await newPage(width);
   page.on("pageerror", error => errors.push(error.message));
   await page.goto(page0);
   await page.addStyleTag({ content: "*{transition:none!important;animation:none!important}" });
@@ -153,7 +163,7 @@ const screens = async ([device, light, shard]) => {
 
 const spacing = async ([device, width]) => {
   const errors = [];
-  const page = await browser.newPage({ viewport: { width, height: 960 }, offline: true, reducedMotion: "reduce" });
+  const page = await newPage(width);
   page.on("pageerror", error => errors.push(error.message));
   await page.goto(page0);
   await page.evaluate(spacingSource);
@@ -370,13 +380,13 @@ const hostStatus = async ([device, width, light]) => {
       const out = [];
       count += 1;
       const say = x => out.push(`${d} ${innerWidth} ${where} ${x}`);
-      const parts = Object.fromEntries([".head", ".hbar", ".ov0", ".pip", ".pst", ".comp"].map(q => [q, box(q)]));
+      const parts = Object.fromEntries([".head", ".hbar", ".ov0", ".pip", ".pst", ".dks", ".comp"].map(q => [q, box(q)]));
       const names = Object.keys(parts);
       if (!S.sheet) names.forEach((a, n) => names.slice(n + 1).forEach(b => { if (crosses(parts[a], parts[b])) say(`${a}와 ${b}가 겹침`); }));
       if (parts[".ov0"] && parts[".pip"] && Math.abs(parts[".pip"].top - parts[".ov0"].bottom - 12) > .5) say(`목록과 작은 화면 사이 ${parts[".pip"].top - parts[".ov0"].bottom}`);
       if (parts[".ov0"] && parts[".hbar"]) say("같은 알림이 두 곳에 보임");
       const frame = document.querySelector(".f").getBoundingClientRect();
-      for (const root of $$(".hsec, .hbar")) for (const e of [root, ...root.querySelectorAll("*")]) {
+      for (const root of $$(".hsec, .hbar, .dks")) for (const e of [root, ...root.querySelectorAll("*")]) {
         if (e.closest("svg") && e.tagName !== "svg") continue;
         const [s, b] = [getComputedStyle(e), e.getBoundingClientRect()];
         for (const k of ["color", "backgroundColor", "outlineColor"]) if (!gray(s[k])) say(`색이 있음 ${e.className} ${k} ${s[k]}`);
@@ -384,8 +394,8 @@ const hostStatus = async ([device, width, light]) => {
         if (e.tagName === "BUTTON" && b.width && (ph() ? b.height < 43.5 || b.width < 43.5 : b.height < 28 || b.width < 28)) say(`누르는 곳이 작음 ${e.textContent} ${b.width}x${b.height}`);
       }
       for (const e of $$(".ovs, .sheet .list")) if (e.scrollWidth > e.clientWidth + 1) say("목록이 옆으로 밀림");
-      if (/null|undefined|NaN/.test(text(".hsec, .hbar"))) say("빈 값이 글로 보임");
-      if (ph() && /에이전트|호스트|sccache|PostgreSQL|공간 비우기/.test(text(".hsec, .hbar"))) say("휴대폰에 막은 정보가 보임");
+      if (/null|undefined|NaN/.test(text(".hsec, .hbar, .dks"))) say("빈 값이 글로 보임");
+      if (ph() && /에이전트|호스트|sccache|PostgreSQL|공간 비우기/.test(text(".hsec, .hbar, .dks"))) say("휴대폰에 막은 정보가 보임");
       return out;
     };
     const look = where => bad.push(...audit(where));
@@ -399,12 +409,12 @@ const hostStatus = async ([device, width, light]) => {
     for (const [label, words] of Object.entries(texts)) {
       show(label); look(label); says(".hno", ...words);
       expect($$(".hsec .ovi").length === (ph() ? 1 : 3), `${label} 서버 줄 수 ${$$(".hsec .ovi").length}`);
-      show(label, closed); look(`${label} 닫음`); says(".hbn", words[0]);
+      show(label, closed); look(`${label} 닫음`); says(ph() ? ".dks" : ".hbn", words[0]);
       expect(!$$(".hno").length, `${label} 닫아도 남은 알림`);
       click(ph() ? "sheet:pan" : "ov"); look(`${label} 보기`);
       expect($$(".hno").length === 1, `${label} 보기를 눌러도 안 열림`);
       if (!ph()) { show(label, { pan: "diff" }); look(`${label} 옆 칸`); expect($$(".hbn").length === 1, `${label} 옆 칸을 열면 알림이 사라짐`); }
-      show(label, { cd: "off" }); expect(!$$(".hno, .hbn").length, `${label} 끊겨도 남은 알림`);
+      show(label, { cd: "off" }); expect(!$$(".hno, .hbn").length && !text(".dks").includes(words[0]), `${label} 끊겨도 남은 알림`);
     }
     show("서버 없음"); look("서버 없음"); says(".hsec", "실행 중인 서버", "없음");
     expect(!$$(".hno, .hbn, .hsec .ovi").length, "평상시 알림이나 줄이 보임");
@@ -449,7 +459,7 @@ const hostStatus = async ([device, width, light]) => {
     caught("파란 알림", ".hno,.hbn{background:#3d8bff!important}", "색이 있음");
     caught("옆으로 넘친 서버 줄", ".hsec .ovg{width:900px!important}.sheet .list,.ov0,.ovs{overflow:visible!important}", "옆으로 넘침");
     caught("작은 버튼", ".hsec .ovi{min-height:20px!important;height:20px!important}", "누르는 곳이 작음");
-    caught("띠와 입력창 겹침", ".hbar{position:absolute;inset:auto 0 60px;z-index:9}", "겹침", closed);
+    caught("띠와 입력창 겹침", ".hbar,.dks{position:absolute;inset:auto 0 60px;z-index:9}", "겹침", closed);
     if (!ph() && innerWidth > 1180) {
       caught("작은 화면 겹침", ".pip{margin-top:-40px!important}", "겹침");
       caught("좁은 간격", ".rstack{gap:4px!important}", "목록과 작은 화면 사이");
@@ -472,6 +482,147 @@ const hostStatus = async ([device, width, light]) => {
   assert.deepEqual(errors, []);
   assert.deepEqual(found.bad, []);
   return found.count;
+};
+
+const uxViews = [["Mac", 1440, 960], ["Mac", 1100, 960], ["Mac", 900, 960], ["웹", 1440, 960], ["웹", 768, 960], ["웹", 390, 844], ["웹", 320, 700], ["웹", 844, 390], ["웹", 932, 430], ["iPhone", 1440, 960], ["Android", 1440, 960], ["Android", 320, 700], ["모바일 웹", 1440, 960]];
+const uxPatterns = async ([device, width, height, light]) => {
+  const errors = [];
+  const page = await open(errors, width);
+  await page.setViewportSize({ width, height });
+  await page.evaluate(spacingSource);
+  const result = await page.evaluate(([d, l, tone, source]) => {
+    const gray = eval(`(${tone})`);
+    const check = eval(`(${source})`);
+    const bad = [];
+    let count = 0;
+    const $$ = q => [...document.querySelectorAll(`.f ${q}`)];
+    const at = `${d} ${innerWidth}x${innerHeight}`;
+    const expect = (ok, x) => { count += 1; if (!ok) bad.push(`${at} ${x}`); };
+    const show = (ux, x = {}) => { S.dev = d; S.light = l; HD.sxgo(SIT.findIndex(s => s.ux === ux)); S.dev = d; Object.assign(S, x); uxk(); draw(); };
+    const click = q => { const e = document.querySelector(`.f ${q}`); expect(e, `${q} 없음`); e?.click(); };
+    const press = (key, more = {}) => document.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, ...more }));
+    const blocks = ".head, .hbar, .log, .dks, .qd, .foot .ask, .foot .comp, .tabs";
+    const audit = where => {
+      const out = [];
+      const frame = document.querySelector(".f").getBoundingClientRect();
+      const drawer = $$(".drawer")[0];
+      const seen = drawer ? [] : $$(blocks).filter(e => !e.closest(".dock, .sheet")).map(e => [e.className, e.getBoundingClientRect()]);
+      seen.forEach(([a, p], n) => {
+        if (p.bottom > frame.bottom + .5 || p.top < frame.top - .5) out.push(`${where} ${a} 화면 밖`);
+        for (const [b, q] of seen.slice(n + 1)) if (Math.min(p.right, q.right) - Math.max(p.left, q.left) > .5 && Math.min(p.bottom, q.bottom) - Math.max(p.top, q.top) > .5) out.push(`${where} ${a}와 ${b}가 겹침`);
+      });
+      for (const root of $$(".flt, .wq, .ofl, .dks")) {
+        if (drawer && !drawer.contains(root)) continue;
+        const outer = root.getBoundingClientRect();
+        if (root.scrollWidth > root.clientWidth) out.push(`${where} ${root.className} 옆으로 넘침 ${root.scrollWidth - root.clientWidth}`);
+        for (const e of [root, ...root.querySelectorAll("*")]) {
+          if (e.closest("svg") && e.tagName !== "svg") continue;
+          const [s, b] = [getComputedStyle(e), e.getBoundingClientRect()];
+          if (b.width && (b.left < outer.left - .5 || b.right > outer.right + .5)) out.push(`${where} ${e.className} 옆으로 넘침`);
+          for (const k of ["color", "backgroundColor", "outlineColor", "borderTopColor"]) if (!gray(s[k])) out.push(`${where} 색이 있음 ${e.className} ${k} ${s[k]}`);
+          if (e.tagName === "BUTTON" && b.width && (ph() ? b.height < 43.5 || b.width < 43.5 : b.height < 28 || b.width < 28)) out.push(`${where} 누르는 곳이 작음 ${e.textContent} ${b.width}x${b.height}`);
+        }
+      }
+      for (const e of $$(".side, .sdm, .drawer, .log")) if (e.scrollWidth > e.clientWidth) out.push(`${where} ${e.className} 옆으로 밀림`);
+      for (const e of $$(".log, .list, .sdm, .ovs, .dkl")) {
+        const free = e.scrollHeight - e.clientHeight;
+        const wanted = [e.scrollTop > 1, free - e.scrollTop > 1];
+        if (e.classList.contains("fup") !== wanted[0] || e.classList.contains("fdn") !== wanted[1]) out.push(`${where} ${e.className} 흐림이 스크롤 여유와 다름 ${e.scrollTop}/${free}`);
+        const faded = getComputedStyle(e).maskImage !== "none";
+        if (e.matches(".log, .list, .dkl") && faded !== (wanted[0] || wanted[1])) out.push(`${where} ${e.className} 넘치지 않는데 흐림`);
+      }
+      const found = check();
+      if (!drawer) for (const kind of ["con", "hit", "cut"]) for (const x of found[kind]) out.push(`${where} ${kind} ${x.join("|")}`);
+      out.push(...MEASURE(document.querySelector(".f"), where, d).map(x => x.join(" | ")));
+      return out;
+    };
+    const look = where => { count += 1; bad.push(...audit(where).map(x => `${at} ${x}`)); };
+    const landscapes = ph() && innerHeight >= 480 && innerWidth > 700 ? [0, 1] : [0];
+    for (const ls of landscapes) {
+      for (const x of SIT.filter(s => s.ux)) { show(x.ux, { ls: ls || x.set.ls || 0 }); look(`${x.ux} ${ls ? "가로" : ""}`); }
+      show("목록 거르기", { ls });
+      for (const [f, name] of FLT) {
+        click(`.flt [data-a="flt:${f}"]`); look(`거르기 ${name}`);
+        const rows = $$('.side :is(.cvs, .bts button[data-a^="job:"])');
+        const button = $$(`.flt [data-a="flt:${f}"]`)[0];
+        expect(rows.length === +button.querySelector("em").textContent && rows.length > 0, `${name} 건수 ${button.textContent}와 줄 ${rows.length}`);
+        for (const e of $$(".flt button")) expect((getComputedStyle(e).backgroundColor !== "rgba(0, 0, 0, 0)") === (e === button) && (e.getAttribute("aria-pressed") === "true") === (e === button), `${name} 고른 표시가 다름 ${e.textContent}`);
+        expect(!ph() || S.sheet === "nav", "거르면 서랍이 닫힘");
+      }
+      show("목록 거르기", { ls, flt: "wait", halt: 1 }); HD.flt("run"); draw(); look("거르기 없음");
+      expect($$(".fno").length === 1 && !$$(".side .cvs").length, "맞는 대화가 없다는 말이 없음");
+      click(".fno .lk"); expect(S.flt === "" && $$(".side .cvs").length === 4, "전체 보기로 안 돌아감");
+
+      const waiting = () => $$(".wq").length;
+      show("대기 말 3버튼", { ls }); const words = S.wq.J05[0].raw;
+      expect($$(".wqa .lk").map(e => e.textContent).join() === "지금 반영,끝난 뒤,취소", "대기 말 버튼이 다름");
+      const [bubble, tray] = [$$(".wq .me")[0].getBoundingClientRect(), $$(".wqa")[0].getBoundingClientRect()];
+      expect(tray.top >= bubble.bottom && tray.top - bubble.bottom <= 12, `말과 버튼 사이 ${tray.top - bubble.bottom}`);
+      click('[data-a="wqh:0"]'); look("끝난 뒤"); expect($$('.wqa [aria-pressed="true"]').length === 1 && waiting() === 1, "끝난 뒤가 안 골라짐");
+      click('[data-a="wqn:0"]'); look("지금 반영"); expect(!waiting() && $$(".log").some(e => e.innerText.includes("하던 일에 바로 반영했어요")), "지금 반영이 안 됨");
+      show("대기 말 3버튼", { ls }); click('[data-a="wqx:0"]'); expect(!waiting() && document.querySelector("#msg").value === words, "취소하면 쓴 글이 사라짐");
+      show("대기 말 3버튼", { ls, wq: {}, wqo: null }); document.querySelector("#msg").value = "하나"; HD.send(); draw(); document.querySelector("#msg").value = "둘"; HD.send(); draw(); look("말 둘");
+      expect(waiting() === 1 && $$(".wq")[0].innerText.includes("둘") && $$(".qd")[0].innerText.includes("기다리는 말 3"), "앞의 말이 접히지 않음");
+      show("대기 말 3버튼", { ls, cd: "off" }); expect(waiting() === 1 && $$(".wqa button").every(e => e.disabled), "끊겼는데 대기 말을 바꿀 수 있음");
+
+      show("결과 파일과 실행 가드", { ls });
+      expect($$(".ofl")[0].innerText.includes("파일 2개 만듦") && $$(".log")[0].innerText.includes("완료 · 도구 5회") && $$(".log")[0].innerText.includes("1분 12초 · 4단계"), "턴 요약이나 파일 묶음이 없음");
+      const turnLine = () => $$('[data-a^="open:r완료"]')[0];
+      expect(turnLine().getAttribute("aria-expanded") === "false", "턴 요약이 펼쳐져 있음"); turnLine().click(); look("턴 요약 펼침");
+      expect($$(".rd .sh").length === 4, "턴 요약 단계 수가 다름");
+      expect($$(".ofl .lk").map(e => e.textContent).join() === (ph() ? "" : "Finder에서 보기"), "실행 파일 버튼이 다름");
+      click(".ofr:nth-of-type(3) .rw"); expect($$("[role=alertdialog]").length === 1 && !S.pan, "실행 파일이 안내 없이 열림"); look("실행 가드");
+      click("[role=alertdialog] .b.p"); expect(ph() ? S.pan === "out" : S.toast.includes("Finder"), "가드 버튼이 다름");
+      show("결과 파일과 실행 가드", { ls }); click(".ofr:nth-of-type(2) .rw"); expect(S.pan === "out" && !Z.al, "보통 파일이 안 열림");
+      expect(["a.sh", "a.app", "a.command", "A.SH"].every(x => EXE.test(x)) && !["a.csv", "sh", "a.sh.txt"].some(x => EXE.test(x)), "실행 파일 구분이 다름");
+
+      if (ph()) {
+        show("카드 덱 접음", { ls }); expect($$(".dkc").length === 1 && $$(".dks")[0].innerText.includes("외 3"), "접은 덱이 한 장이 아님");
+        const before = $$(".log")[0].clientHeight;
+        click(".dkc"); look("덱 펼침"); expect($$(".dkc").length === 4 && $$(".log")[0].clientHeight < before && $$(".log")[0].clientHeight >= 40, `펼친 덱 ${$$(".dkc").length}장, 대화 높이 ${$$(".log")[0].clientHeight}`);
+        press("Escape", { isComposing: true }); expect(S.open.dk, "한글 조합 중 Esc가 덱을 접음");
+        press("Escape"); expect(!S.open.dk && $$(".dkc").length === 1, "Esc로 덱이 안 접힘");
+        for (const [n, done] of [[0, () => S.sheet === "pan"], [1, () => S.pan === "live"], [2, () => S.pan === "flow"], [3, () => S.pan === "todo"]]) { show("카드 덱 펼침", { ls }); $$(".dkc")[n].click(); expect(done(), `덱 카드 ${n + 1}이 안 열림`); }
+        S.sx = null; reset(); S.dev = d; S.ls = ls; S.job = "J05"; S.mo = 1; S.hk = "cpu"; draw(); expect($$(".dkc").length === 1 && $$(".foot .ask").length === 1, "묻는 카드가 있을 때 덱이 여러 장"); look("묻는 카드와 덱");
+        S.hk = ""; draw(); expect(!$$(".dks").length, "알릴 것이 없는데 덱이 보임");
+      } else expect(!$$(".dks").length, "컴퓨터에 덱이 보임");
+    }
+    if (land() || landscapes.length > 1) {
+      const start = () => { reset(); S.dev = d; S.light = l; S.job = "J05"; S.mo = 1; S.ls = innerHeight >= 480 ? 1 : 0; };
+      const single = where => { const f = document.querySelector(".f"); expect(f.matches(".phone.ls") && f.clientHeight < 480 && !$$(":scope > .side, :scope > .dock").length, `${where} 가로에서 한 단이 아님`); };
+      for (const id of Object.keys(X)) { start(); HD.view(id); draw(); single(id); look(`가로 ${id}`); }
+      for (const job in J) J[job].mo.forEach((_, n) => { start(); S.job = job; S.mo = n; draw(); single(`${job}.${n}`); look(`가로 ${job}.${n}`); expect($$(".log")[0].clientHeight >= 40, `가로 ${job}.${n} 대화 높이 ${$$(".log")[0].clientHeight}`); });
+    }
+    show("대기 말 3버튼", { sheet: "model" });
+    press("Escape", { isComposing: true }); press("Escape", { keyCode: 229 }); expect(S.sheet === "model", "한글 조합 중 Esc가 창을 닫음");
+    press("Escape"); expect(!S.sheet, "Esc로 창이 안 닫힘");
+    if (d === "Mac") {
+      show("대기 말 3버튼");
+      const middle = q => { const b = document.querySelector(`.f ${q}`).getBoundingClientRect(); return (b.top + b.bottom) / 2 - document.querySelector(".f").getBoundingClientRect().top; };
+      expect($$(".brand")[0].getBoundingClientRect().height === 40, "Mac 맨 윗줄이 40이 아님");
+      for (const q of [".lights i", ".mark img", ".brand .ib", ".mid .head h1"]) expect(Math.abs(middle(q) - 26) <= 1, `${q} 가운데 ${middle(q)}`);
+    }
+    const caught = (ux, css, word, x = {}) => {
+      show(ux, x);
+      const style = document.head.appendChild(document.createElement("style"));
+      style.textContent = css;
+      expect(audit("일부러 깨기").some(y => y.includes(word)), `일부러 깨기를 못 잡음 ${word}: ${css}`);
+      style.remove();
+    };
+    caught("목록 거르기", ".flt [aria-pressed=true]{background:#3d8bff!important}", "색이 있음");
+    caught("목록 거르기", ".flt{grid-template-columns:repeat(4,120px)!important}", "옆으로 넘침");
+    caught("대기 말 3버튼", ".wq .me{background:#1766dc!important}", "색이 있음");
+    caught("대기 말 3버튼", ".wqa .lk{height:16px!important;min-height:0!important}", "누르는 곳이 작음");
+    caught("결과 파일과 실행 가드", ".ofr{width:1200px}", "옆으로 넘침");
+    caught("결과 파일과 실행 가드", ".log{mask-image:linear-gradient(#000,transparent)!important;overflow:hidden!important;flex:none!important;height:max-content!important}", "넘치지 않는데 흐림");
+    if (ph()) caught("카드 덱 펼침", ".dks{margin-bottom:-24px!important}", "겹침");
+    clearTimeout(tm);
+    return { bad: [...new Set(bad)], count };
+  }, [device, light, gray.toString(), measure.toString()]);
+  await page.close();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(result.bad, [], `${device} ${width}x${height} ${light ? "라이트" : "다크"}`);
+  return result.count;
 };
 
 const suggestions = async () => {
@@ -530,6 +681,7 @@ const groups = {
   spacing: async () => { await Promise.all(widths.map(spacing)); return `여백 실측 기기와 폭 ${widths.length}가지 통과`; },
   stack: async () => `오른쪽 목록과 작은 화면 ${await sum([1440, 1181, 1180, 1024, 1023, 768].map(w => rightStack([w, w % 2])))}번 실측, 겹침 0px 통과`,
   host: async () => `자원 부족 알림과 실행 중인 서버 ${await sum(hostViews.flatMap(([d, w]) => [0, 1].map(l => hostStatus([d, w, l]))))}번 실측, 겹침 0px, 무채색 통과`,
+  ux: async () => `대기 말, 목록 거르기, 카드 덱, 실행 가드, 흐림, 가로폰, 한글 조합 ${await sum(uxViews.flatMap(v => [0, 1].map(l => uxPatterns([...v, l]))))}번 확인, 겹침 0px, 넘침 0px, 무채색 통과`,
   lists: async () => { await Promise.all([listStates(0), listStates(1)]); return "왼쪽 목록 상태와 부품 강조 통과"; },
   suggestions: async () => { await suggestions(); return "추천 문구 통과"; },
   load: async () => { await Promise.all([...devices.map(firstLoad), widened()]); return "막 연 화면 통과"; },
