@@ -1,0 +1,163 @@
+import { expect, type Page, test } from "@playwright/test";
+import { type E2eServer, startE2eServer } from "./support/server";
+
+let server: E2eServer;
+
+const auth = () => ({ authorization: `Bearer ${server.token}` });
+
+async function api<T>(page: Page, method: string, path: string, body?: unknown): Promise<T> {
+  const res = await page.request.fetch(`${server.url}/api${path}`, {
+    method,
+    headers: auth(),
+    data: body,
+  });
+  expect(res.ok(), `${method} ${path}: ${res.status()} ${await res.text()}`).toBe(true);
+  return (await res.json()) as T;
+}
+
+async function createBot(
+  page: Page,
+  displayName: string,
+  role: string,
+  extra: Record<string, unknown> = {},
+): Promise<string> {
+  const slug = `nara-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+  const created = await api<{ bot: { botId: string } }>(page, "POST", "/bots", {
+    displayName,
+    slug,
+    role,
+    autonomyLevel: 0,
+    ...extra,
+  });
+  return created.bot.botId;
+}
+
+async function expectNoHorizontalOverflow(page: Page, label: string) {
+  for (const width of [320, 1440] as const) {
+    await page.setViewportSize({ width, height: 844 });
+    const overflowX = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(overflowX, `${label} overflowX at ${width}px`).toBeLessThanOrEqual(0);
+  }
+}
+
+test.beforeAll(async () => {
+  test.setTimeout(120_000);
+  server = await startE2eServer({ pinPath: true });
+});
+
+test.afterAll(async () => {
+  await server?.stop();
+});
+
+test("Nara bots flow: list -> pick bot -> chat -> change permission -> back to list with unified header and zero overflow at 320 and 1440", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  await page.goto(server.launchUrl);
+  await api(page, "POST", "/setup/complete", {});
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${server.url}/bots`, { waitUntil: "networkidle" });
+  await expect(page.getByTestId("bot-empty-state")).toBeVisible();
+  await expect(page.getByTestId("bot-workspace")).toHaveCount(0);
+  await expect(page.getByTestId("bots-attention-section")).toHaveCount(0);
+  await expect(page.locator('[data-testid="ambient-bar"]')).toHaveCount(1);
+
+  const primaryButtonsEmpty = await page
+    .locator('[data-testid="bots-page"] button[data-variant="default"]')
+    .evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-testid")));
+  expect(primaryButtonsEmpty).toEqual(["open-create-bot-btn"]);
+
+  const primaryBotId = await createBot(page, "입금 확인 봇", "안 들어온 돈을 확인해요");
+  const pausedBotId = await createBot(page, "동의 확인 봇", "동의서를 확인해요");
+  await api(page, "PATCH", `/bots/${encodeURIComponent(pausedBotId)}`, { state: "paused" });
+
+  await page.goto(`${server.url}/bots`, { waitUntil: "networkidle" });
+  await expect(page.getByTestId("bots-attention-section")).toBeVisible();
+  await expect(page.getByTestId("bots-roster-list")).toBeVisible();
+  await expect(page.getByTestId("bots-overview-summary")).toBeVisible();
+  await expect(page.getByTestId("bot-workspace")).toHaveCount(0);
+  await expect(page.locator('[data-testid="ambient-bar"]')).toHaveCount(1);
+
+  const orderOk = await page.evaluate(() => {
+    const a = document.querySelector('[data-testid="bots-attention-section"]');
+    const b = document.querySelector('[data-testid="bots-roster-list"]');
+    const c = document.querySelector('[data-testid="bots-overview-summary"]');
+    if (!a || !b || !c) return false;
+    return (
+      Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+      Boolean(b.compareDocumentPosition(c) & Node.DOCUMENT_POSITION_FOLLOWING)
+    );
+  });
+  expect(orderOk).toBe(true);
+
+  const primaryButtonsList = await page
+    .locator('[data-testid="bots-page"] button[data-variant="default"]')
+    .evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-testid")));
+  expect(primaryButtonsList).toEqual(["open-create-bot-btn"]);
+
+  const listFacePath = await page
+    .getByTestId(`bot-list-row-${primaryBotId}`)
+    .locator("svg path")
+    .first()
+    .getAttribute("d");
+  await expectNoHorizontalOverflow(page, "bots list");
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.getByTestId(`bot-list-row-${primaryBotId}`).click();
+  await expect(page).toHaveURL(new RegExp(`/bots/${primaryBotId}$`));
+  await expect(page.getByTestId("bot-thread-view")).toBeVisible();
+  await expect(page.getByTestId("bots-roster-list")).toHaveCount(0);
+  await expect(page.getByTestId("bots-overview-summary")).toHaveCount(0);
+  await expect(page.getByTestId("open-create-bot-btn")).toHaveCount(0);
+  await expect(page.getByTestId("bot-quick-enable-draft-btn")).toHaveCount(0);
+
+  const headerFacePath = await page
+    .getByTestId(`bot-header-avatar-${primaryBotId}`)
+    .locator("path")
+    .first()
+    .getAttribute("d");
+  expect(headerFacePath).toBe(listFacePath);
+
+  const messageText = `Nara 봇 대화 확인 ${Date.now()}`;
+  const promptInput = page.getByTestId("bot-run-prompt-input");
+  await promptInput.fill(messageText);
+  await Promise.all([
+    page.waitForResponse(
+      (res) =>
+        res.url().includes(`/api/bots/${primaryBotId}/`) &&
+        (res.url().endsWith("/messages") || res.url().endsWith("/runs")) &&
+        res.request().method() === "POST",
+    ),
+    page.getByTestId("bot-run-submit-btn").click(),
+  ]);
+  await expect(page.getByTestId("bot-thread-view")).toContainText(messageText);
+
+  await page.getByTestId("toggle-inspector-btn").click();
+  const inspector = page.getByTestId("bot-inspector");
+  await expect(inspector).toBeVisible();
+  await inspector.getByRole("tab", { name: "확인 기준" }).click();
+
+  const quickEnable = inspector.getByTestId("bot-quick-enable-draft-btn");
+  await expect(quickEnable).toBeVisible();
+  await Promise.all([
+    page.waitForResponse(
+      (res) =>
+        res.url().includes(`/api/bots/${primaryBotId}`) &&
+        res.request().method() === "PATCH" &&
+        res.status() === 200,
+    ),
+    quickEnable.click(),
+  ]);
+  await expect(page.getByTestId("bot-thread-view")).toContainText("위험할 때만 확인 ·");
+
+  await expectNoHorizontalOverflow(page, "bot detail");
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.getByTestId("bot-back-to-list-btn").click();
+  await expect(page).toHaveURL(/\/bots$/);
+  await expect(page.getByTestId("bots-roster-list")).toBeVisible();
+  await expect(page.getByTestId("bot-thread-view")).toHaveCount(0);
+});

@@ -1,0 +1,447 @@
+import type { WorkBoardSnapshot } from "@codeden/contracts";
+import { Link, useRouter } from "@tanstack/react-router";
+import {
+  AlertTriangle,
+  ChevronRight,
+  ClipboardList,
+  FolderOpen,
+  MessagesSquare,
+} from "lucide-react";
+import type { ReactNode } from "react";
+import { Button, EmptyView, RowSkeleton } from "@/components/ui/design-system";
+import { type BotCardItem, formatActionDescriptorSummary } from "./bot-cards";
+import { BotAvatar, deriveBotCharacterState } from "./bot-character";
+import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
+import type { BotRoomSummary, BotRosterItem } from "./bot-workspace";
+
+export interface BotListOverviewProps {
+  readonly isPhone: boolean;
+  readonly bots: readonly BotRosterItem[];
+  readonly rooms: readonly BotRoomSummary[];
+  readonly needsYouCards: readonly BotCardItem[];
+  readonly loading: boolean;
+  readonly loadError: string | null;
+  readonly retrying?: boolean;
+  readonly estopActive: boolean;
+  readonly viewOnly: boolean;
+  readonly resumingBotId?: string | null;
+  readonly onRetry: () => void;
+  readonly onSelectBot: (botId: string) => void;
+  readonly onSelectRoom: (roomId: string) => void;
+  readonly onResumeBot: (botId: string) => void;
+  readonly onOpenCreateBot: () => void;
+}
+
+export interface BotsOverviewFooterProps {
+  readonly boardSnapshot: WorkBoardSnapshot | null;
+  readonly libraryCount: number;
+  readonly onOpenBoard: () => void;
+  readonly onScrollToLibrary?: () => void;
+  readonly children?: ReactNode;
+}
+
+function deriveBotActivityLine(bot: BotRosterItem, waitingCount: number): string {
+  if (bot.status === "paused") {
+    return "멈춤 · 다시 켜면 이어서 해요";
+  }
+  if (waitingCount > 0 || bot.status === "waiting") {
+    return "확인을 기다리고 있어요";
+  }
+  const cleanRole = sanitizeBotSummaryDisplay(bot.role).trim();
+  if (bot.status === "thinking" || bot.status === "browsing" || bot.status === "delegating") {
+    return cleanRole ? `일하는 중 · ${cleanRole}` : "일하는 중이에요";
+  }
+  return cleanRole || "쉬는 중이에요";
+}
+
+function buildWaitingCountByBot(
+  bots: readonly BotRosterItem[],
+  needsYouCards: readonly BotCardItem[],
+): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const card of needsYouCards) {
+    if (!card.botId) continue;
+    counts.set(card.botId, (counts.get(card.botId) ?? 0) + 1);
+  }
+  for (const bot of bots) {
+    if (bot.status === "waiting" && !counts.has(bot.botId)) {
+      counts.set(bot.botId, 1);
+    }
+  }
+  return counts;
+}
+
+const SECTION_HEADING_CLASS = "px-[var(--s2u)] text-[length:var(--t-2xs)] font-medium text-fg3";
+
+const ROW_BASE_CLASS =
+  "flex min-h-[var(--sz-control-lg)] w-full items-center gap-[var(--s3u)] rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s2u)] text-left transition-colors hover:bg-[var(--hov)] focus-visible:bg-[var(--hov)] focus-visible:outline-[1.5px] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[-1.5px] max-md:min-h-[calc(var(--sz-control-lg)+var(--s3u))]";
+
+export function BotListOverview({
+  isPhone,
+  bots,
+  rooms,
+  needsYouCards,
+  loading,
+  loadError,
+  retrying = false,
+  estopActive,
+  viewOnly,
+  resumingBotId = null,
+  onRetry,
+  onSelectBot,
+  onSelectRoom,
+  onResumeBot,
+  onOpenCreateBot,
+}: BotListOverviewProps) {
+  const router = useRouter({ warn: false });
+  const hasRouter = Boolean(router);
+  const botsById = new Map(bots.map((bot) => [bot.botId, bot]));
+  const waitingByBot = buildWaitingCountByBot(bots, needsYouCards);
+  const pausedBots = bots.filter((bot) => bot.status === "paused");
+  const hasAttention = estopActive || pausedBots.length > 0 || needsYouCards.length > 0;
+
+  return (
+    <section
+      data-testid={isPhone ? "mobile-bots-list" : "bots-roster-section"}
+      aria-label="내 봇"
+      className="flex flex-col gap-[var(--s5u)]"
+    >
+      {hasAttention ? (
+        <div data-testid="bots-attention-section" className="flex flex-col gap-[var(--s1_5u)]">
+          <h2 className={SECTION_HEADING_CLASS}>살펴볼 것</h2>
+          <div className="flex flex-col divide-y divide-line">
+            {estopActive ? (
+              <div
+                data-testid="bots-attention-estop"
+                className="flex min-h-[var(--sz-control-lg)] items-center gap-[var(--s3u)] px-[var(--s2u)] py-[var(--s2u)]"
+              >
+                <AlertTriangle
+                  aria-hidden="true"
+                  className="size-[var(--sz-icon-lg)] shrink-0 text-failed"
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[length:var(--t-body)] font-medium text-fg">
+                    모든 봇이 멈춰 있어요
+                  </div>
+                  <div className="truncate text-[length:var(--t-ui)] text-fg3">
+                    위 상태 줄에서 다시 켜면 멈춘 일을 이어서 해요
+                  </div>
+                </div>
+              </div>
+            ) : null}
+            {pausedBots.map((bot) => (
+              <div
+                key={`paused-${bot.botId}`}
+                data-testid={`bots-attention-paused-${bot.botId}`}
+                className="flex min-h-[var(--sz-control-lg)] items-center gap-[var(--s3u)] px-[var(--s2u)] py-[var(--s2u)]"
+              >
+                <BotAvatar bot={bot} size={28} state="PAUSED" ground="var(--bg)" />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[length:var(--t-body)] font-medium text-fg">
+                    멈춘 봇: {bot.name}
+                  </div>
+                  <div className="truncate text-[length:var(--t-ui)] text-fg3">
+                    다시 켜면 이어서 해요
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid={`bots-attention-resume-${bot.botId}`}
+                  disabled={viewOnly || estopActive || resumingBotId === bot.botId}
+                  pending={resumingBotId === bot.botId}
+                  onClick={() => onResumeBot(bot.botId)}
+                  className="shrink-0 px-[var(--s2_5u)] max-md:min-h-[var(--sz-control-lg)]"
+                >
+                  다시 켜기
+                </Button>
+              </div>
+            ))}
+            {needsYouCards.map((card) => {
+              const summary = formatActionDescriptorSummary(card.descriptor);
+              const matchedBot = botsById.get(card.botId);
+              const faceSource = matchedBot ?? { botId: card.botId, name: card.botName };
+              const rowContent = (
+                <>
+                  <BotAvatar bot={faceSource} size={28} state="NEEDS_YOU" ground="var(--bg)" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[length:var(--t-body)] font-medium text-fg">
+                      {card.botName}
+                    </span>
+                    <span className="block truncate text-[length:var(--t-ui)] text-fg3">
+                      {summary}
+                    </span>
+                  </span>
+                  <span className="shrink-0 text-[length:var(--t-ui)] font-semibold text-needs tabular-nums">
+                    1
+                  </span>
+                  <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-fg3" />
+                </>
+              );
+              if (hasRouter) {
+                return (
+                  <Link
+                    key={`attention-${card.cardId}`}
+                    to="/bots/$botId"
+                    params={{ botId: card.botId }}
+                    data-testid={`bots-attention-card-${card.cardId}`}
+                    className={ROW_BASE_CLASS}
+                  >
+                    {rowContent}
+                  </Link>
+                );
+              }
+              return (
+                <button
+                  key={`attention-${card.cardId}`}
+                  type="button"
+                  data-testid={`bots-attention-card-${card.cardId}`}
+                  onClick={() => onSelectBot(card.botId)}
+                  className={ROW_BASE_CLASS}
+                >
+                  {rowContent}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      <div className="flex flex-col gap-[var(--s1_5u)]">
+        <h2 className={SECTION_HEADING_CLASS}>봇 목록</h2>
+        {loadError ? (
+          <div
+            role="alert"
+            data-testid="bots-load-error"
+            className="flex flex-wrap items-center justify-between gap-[var(--s3u)] rounded-[var(--r-md)] bg-s1 px-[var(--s3u)] py-[var(--s2_5u)]"
+          >
+            <div className="min-w-0 flex-1">
+              <p className="text-[length:var(--t-ui)] font-medium text-failed">
+                봇 목록을 불러오지 못했어요
+              </p>
+              <p className="mt-[var(--s0_5u)] break-words text-[length:var(--t-2xs)] text-fg3">
+                {loadError}
+              </p>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="bots-retry-btn"
+              disabled={retrying}
+              pending={retrying}
+              onClick={onRetry}
+              className="shrink-0 px-[var(--s2_5u)] max-md:min-h-[var(--sz-control-lg)]"
+            >
+              다시 시도
+            </Button>
+          </div>
+        ) : null}
+
+        {loading && bots.length === 0 ? (
+          <div data-testid="bots-loading-state" className="px-[var(--s2u)]">
+            <RowSkeleton count={3} />
+          </div>
+        ) : bots.length === 0 ? (
+          !loadError ? (
+            <div data-testid="bot-empty-state">
+              <EmptyView
+                title="아직 추가된 봇이 없어요"
+                description="봇 만들기를 눌러 첫 봇을 만들거나 아래 추천 팩에서 바로 시작해요."
+                actions={
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-testid="empty-create-bot-btn"
+                    disabled={estopActive}
+                    onClick={onOpenCreateBot}
+                    className="px-[var(--s3u)] max-md:min-h-[var(--sz-control-lg)]"
+                  >
+                    봇 만들기
+                  </Button>
+                }
+              />
+            </div>
+          ) : null
+        ) : (
+          <ul data-testid="bots-roster-list" className="flex flex-col divide-y divide-line">
+            {bots.map((bot) => {
+              const waitingCount = waitingByBot.get(bot.botId) ?? 0;
+              const activityLine = deriveBotActivityLine(bot, waitingCount);
+              const characterState = deriveBotCharacterState(bot.status, bot.computerState);
+              const rowTestId = isPhone
+                ? `mobile-bot-row-${bot.botId}`
+                : `bot-list-row-${bot.botId}`;
+              const rowBody = (
+                <>
+                  <BotAvatar bot={bot} size={28} state={characterState} ground="var(--bg)" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[length:var(--t-body)] font-medium text-fg">
+                      {bot.name}
+                    </span>
+                    <span className="block truncate text-[length:var(--t-ui)] text-fg3">
+                      {activityLine}
+                    </span>
+                  </span>
+                  {waitingCount > 0 ? (
+                    <span
+                      data-testid={`bot-row-waiting-${bot.botId}`}
+                      className="shrink-0 text-[length:var(--t-ui)] font-semibold text-needs tabular-nums"
+                    >
+                      {waitingCount}
+                    </span>
+                  ) : null}
+                  <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-fg3" />
+                </>
+              );
+              return (
+                <li key={bot.botId}>
+                  {hasRouter ? (
+                    <Link
+                      to="/bots/$botId"
+                      params={{ botId: bot.botId }}
+                      data-testid={rowTestId}
+                      className={ROW_BASE_CLASS}
+                    >
+                      {rowBody}
+                    </Link>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid={rowTestId}
+                      onClick={() => onSelectBot(bot.botId)}
+                      className={ROW_BASE_CLASS}
+                    >
+                      {rowBody}
+                    </button>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+
+      {rooms.length > 0 ? (
+        <div className="flex flex-col gap-[var(--s1_5u)]">
+          <h2 className={SECTION_HEADING_CLASS}>그룹 대화</h2>
+          <ul className="flex flex-col divide-y divide-line">
+            {rooms.map((room) => {
+              const roomTestId = isPhone
+                ? `mobile-room-row-${room.roomId}`
+                : `bot-room-row-${room.roomId}`;
+              const roomBody = (
+                <>
+                  <span className="flex size-7 shrink-0 items-center justify-center rounded-[var(--r-md)] bg-s2 text-fg2">
+                    <MessagesSquare aria-hidden="true" className="size-4" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[length:var(--t-body)] font-medium text-fg">
+                      {room.name}
+                    </span>
+                    <span className="block truncate text-[length:var(--t-ui)] text-fg3">
+                      멤버 {room.memberCount}명
+                    </span>
+                  </span>
+                  <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-fg3" />
+                </>
+              );
+              return (
+                <li key={room.roomId}>
+                  {hasRouter ? (
+                    <Link
+                      to="/bots"
+                      search={{ room: room.roomId }}
+                      data-testid={roomTestId}
+                      className={ROW_BASE_CLASS}
+                    >
+                      {roomBody}
+                    </Link>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid={roomTestId}
+                      onClick={() => onSelectRoom(room.roomId)}
+                      className={ROW_BASE_CLASS}
+                    >
+                      {roomBody}
+                    </button>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+export function BotsOverviewFooter({
+  boardSnapshot,
+  libraryCount,
+  onOpenBoard,
+  onScrollToLibrary,
+  children,
+}: BotsOverviewFooterProps) {
+  return (
+    <section
+      data-testid="bots-overview-summary"
+      aria-label="한눈에"
+      className="flex flex-col gap-[var(--s4u)] border-t border-line pt-[var(--s4u)]"
+    >
+      <div className="flex flex-col gap-[var(--s1_5u)]">
+        <h2 className={SECTION_HEADING_CLASS}>한눈에</h2>
+        <div className="flex flex-col divide-y divide-line">
+          {boardSnapshot ? (
+            <button
+              type="button"
+              data-testid="bots-overview-board-row"
+              onClick={onOpenBoard}
+              className={ROW_BASE_CLASS}
+            >
+              <ClipboardList
+                aria-hidden="true"
+                className="size-[var(--sz-icon-lg)] shrink-0 text-fg3"
+              />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[length:var(--t-body)] font-medium text-fg">
+                  봇 작업판
+                </span>
+                <span className="block truncate text-[length:var(--t-ui)] text-fg3">
+                  하는 중 {boardSnapshot.workingCount} · 확인 필요 {boardSnapshot.needsYouCount}
+                </span>
+              </span>
+              <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-fg3" />
+            </button>
+          ) : null}
+          {libraryCount > 0 && onScrollToLibrary ? (
+            <button
+              type="button"
+              data-testid="bots-overview-library-row"
+              onClick={onScrollToLibrary}
+              className={ROW_BASE_CLASS}
+            >
+              <FolderOpen
+                aria-hidden="true"
+                className="size-[var(--sz-icon-lg)] shrink-0 text-fg3"
+              />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[length:var(--t-body)] font-medium text-fg">
+                  봇이 만든 자료
+                </span>
+                <span className="block truncate text-[length:var(--t-ui)] text-fg3">
+                  {libraryCount}개
+                </span>
+              </span>
+              <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-fg3" />
+            </button>
+          ) : null}
+        </div>
+      </div>
+      {children}
+    </section>
+  );
+}

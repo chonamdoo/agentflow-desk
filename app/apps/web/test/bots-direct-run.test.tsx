@@ -155,7 +155,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
       return jsonResponse({});
     });
 
-    renderWithClient(<BotsPage />);
+    renderWithClient(<BotsPage routeBotId="bot-alpha" />);
 
     const threadView = await screen.findByTestId("bot-thread-view");
     expect(within(threadView).getByTestId("bot-run-form")).toBeTruthy();
@@ -332,7 +332,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
       return jsonResponse({});
     });
 
-    renderWithClient(<BotsPage />);
+    renderWithClient(<BotsPage routeBotId="bot-beta" />);
 
     const runsList = await screen.findByTestId("bot-runs-list");
     expect(runsList.textContent).toContain("아직 대화 기록이 없습니다.");
@@ -388,7 +388,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
     const initialConnection = useConnectionStore.getState();
     useConnectionStore.setState({ auth: "ok" });
     try {
-      renderWithClient(<BotsPage />);
+      renderWithClient(<BotsPage routeBotId="bot-revoked" />);
       const promptInput = (await screen.findByTestId(
         "bot-run-prompt-input",
       )) as HTMLTextAreaElement;
@@ -426,7 +426,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
     const initialConnection = useConnectionStore.getState();
     useConnectionStore.setState({ auth: "ok" });
     try {
-      renderWithClient(<BotsPage />);
+      renderWithClient(<BotsPage routeBotId="bot-revoked" />);
       const staleInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
       fireEvent.change(staleInput, { target: { value: "stale send" } });
       fireEvent.click(screen.getByTestId("bot-run-submit-btn"));

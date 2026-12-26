@@ -224,13 +224,14 @@ test("ADR-0035 PR9: real af-desk-server capability flags decide which surfaces t
 
     await test.step("Bots inspector shows delegate steps, trigger/skills sections, and the run_once_on_wake routine default", async () => {
       await page.goto(`${server.url}/bots`);
-      await expect(page.getByTestId("bot-workspace")).toBeVisible();
+      await expect(page.getByTestId("bots-page")).toBeVisible();
       const botLink = page
         .getByTestId("sidebar-bots-section")
         .getByRole("link", { name: /PR9 Verify Bot/ })
         .first();
       await expect(botLink).toBeVisible();
       await botLink.click();
+      await expect(page.getByTestId("bot-workspace")).toBeVisible();
       const toggleInspectorBtn = page.getByTestId("toggle-inspector-btn");
       await expect(toggleInspectorBtn).toBeVisible();
       await expect(toggleInspectorBtn).toHaveAttribute("aria-expanded", "false");

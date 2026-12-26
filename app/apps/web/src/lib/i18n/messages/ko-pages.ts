@@ -1526,7 +1526,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.routing.err.saveStepsFailed": "라우트 단계를 저장하지 못했습니다.",
   "bots.gallery.title": "추천 봇 팩 ({count})",
   "bots.gallery.subtitle": "안전 모드로 추가되며 예약 작업은 멈춤 상태로 시작합니다.",
-  "bots.gallery.templatesBtn": "{count}개 템플릿 갤러리",
+  "bots.gallery.templatesBtn": "봇 템플릿 모두 보기 ({count}개)",
   "bots.gallery.loading": "불러오는 중…",
   "bots.gallery.safeModeBadge": "안전 모드 추가",
   "bots.gallery.addBtn": "추가",

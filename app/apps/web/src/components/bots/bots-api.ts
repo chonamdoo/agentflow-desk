@@ -801,9 +801,37 @@ async function fetchJsonOptional<T>(
   }
 }
 
+async function fetchBotsListResult(
+  signal?: AbortSignal,
+): Promise<{ readonly bots: BotApiSummaryRow[] | null; readonly error: string | null }> {
+  try {
+    const res = await fetch(`${serverOrigin}/api/bots`, {
+      credentials: "include",
+      signal,
+    });
+    if (!res.ok) {
+      return {
+        bots: null,
+        error: await readApiErrorMessage(res, "봇 목록을 불러오지 못했어요"),
+      };
+    }
+    const payload = (await res.json().catch(() => null)) as { bots?: BotApiSummaryRow[] } | null;
+    return {
+      bots: Array.isArray(payload?.bots) ? filterActiveApiBots(payload.bots) : null,
+      error: null,
+    };
+  } catch (err) {
+    if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+      return { bots: null, error: null };
+    }
+    return { bots: null, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
 export interface BotsInitialHydration {
   readonly status: BotsStatusPayload | null;
   readonly bots: BotApiSummaryRow[] | null;
+  readonly botsError: string | null;
   readonly needsYouCards: BotCardItem[] | null;
   readonly packs: ScenarioPackV1[] | null;
   readonly rooms: BotRoomSummary[] | null;
@@ -821,33 +849,41 @@ function pathBasename(rawPath?: string): string {
 export async function fetchBotsInitialHydration(
   signal?: AbortSignal,
 ): Promise<BotsInitialHydration> {
-  const [statusRaw, botsRaw, approvalsRaw, packsRaw, roomsRaw, studiosRaw, afStateRaw, libraryRaw] =
-    await Promise.all([
-      fetchJsonOptional<BotsStatusPayload>("/api/bots/status", signal),
-      fetchJsonOptional<{ bots?: BotApiSummaryRow[] }>("/api/bots", signal),
-      fetchJsonOptional<{ cards?: BotCardItem[] }>("/api/bots/approvals", signal),
-      fetchJsonOptional<{ packs?: ScenarioPackV1[] }>("/api/bots/packs", signal),
-      fetchJsonOptional<{
-        rooms?: BotRoomSummary[];
-      }>("/api/bots/rooms", signal),
-      fetchJsonOptional<{
-        studios?: Array<{
-          id: string;
-          name: string;
-          category?: string;
-          updatedAt?: string;
-        }>;
-      }>("/api/studios", signal),
-      fetchJsonOptional<{
-        projects?: Array<{
-          id: string;
-          path?: string;
-          name?: string;
-          updatedAt?: string;
-        }>;
-      }>("/api/af/state", signal),
-      fetchJsonOptional<{ entries?: BotLibraryEntry[] }>("/api/bots/library", signal),
-    ]);
+  const [
+    statusRaw,
+    botsResult,
+    approvalsRaw,
+    packsRaw,
+    roomsRaw,
+    studiosRaw,
+    afStateRaw,
+    libraryRaw,
+  ] = await Promise.all([
+    fetchJsonOptional<BotsStatusPayload>("/api/bots/status", signal),
+    fetchBotsListResult(signal),
+    fetchJsonOptional<{ cards?: BotCardItem[] }>("/api/bots/approvals", signal),
+    fetchJsonOptional<{ packs?: ScenarioPackV1[] }>("/api/bots/packs", signal),
+    fetchJsonOptional<{
+      rooms?: BotRoomSummary[];
+    }>("/api/bots/rooms", signal),
+    fetchJsonOptional<{
+      studios?: Array<{
+        id: string;
+        name: string;
+        category?: string;
+        updatedAt?: string;
+      }>;
+    }>("/api/studios", signal),
+    fetchJsonOptional<{
+      projects?: Array<{
+        id: string;
+        path?: string;
+        name?: string;
+        updatedAt?: string;
+      }>;
+    }>("/api/af/state", signal),
+    fetchJsonOptional<{ entries?: BotLibraryEntry[] }>("/api/bots/library", signal),
+  ]);
 
   const studios: WorkspaceLinkItem[] | null = Array.isArray(studiosRaw?.studios)
     ? studiosRaw.studios.map((s) => ({
@@ -871,7 +907,8 @@ export async function fetchBotsInitialHydration(
 
   return {
     status: statusRaw,
-    bots: Array.isArray(botsRaw?.bots) ? filterActiveApiBots(botsRaw.bots) : null,
+    bots: botsResult.bots,
+    botsError: botsResult.error,
     needsYouCards: Array.isArray(approvalsRaw?.cards) ? approvalsRaw.cards : null,
     packs: Array.isArray(packsRaw?.packs) ? packsRaw.packs : null,
     rooms: Array.isArray(roomsRaw?.rooms)

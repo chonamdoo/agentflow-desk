@@ -13,13 +13,15 @@ import type {
   ScenarioPackV1,
 } from "@codeden/contracts/bots";
 import { useQueryClient } from "@tanstack/react-query";
-import { Link, useRouter } from "@tanstack/react-router";
-import { ChevronRight, MessagesSquare } from "lucide-react";
+import { useRouter } from "@tanstack/react-router";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { sendChannelName, sendFailureText } from "@/components/bots/approval-send-preview-card";
+import {
+  applyWorkBoardSnapshot,
+  createEmptyWorkBoardProjection,
+} from "@/components/bots/bot-board-projection.hot";
 import type { BotCardItem, CardTicketDispatch } from "@/components/bots/bot-cards";
-import { BotCharacter, deriveBotCharacterState } from "@/components/bots/bot-character";
 import {
   applyLatestBotMessagesPage,
   applyOlderBotMessagesPage,
@@ -37,6 +39,7 @@ import {
   upsertLocalBotMessages,
 } from "@/components/bots/bot-chat-state";
 import { BotCreateModal, type CreateBotFormValues } from "@/components/bots/bot-create-modal";
+import { BotListOverview, BotsOverviewFooter } from "@/components/bots/bot-list-overview";
 import { syncRemoteBotMemory } from "@/components/bots/bot-memory-panel";
 import type { FindBotMessage } from "@/components/bots/bot-original-message";
 import { resolveLocalizedPackCopy } from "@/components/bots/bot-pack-copy";
@@ -94,12 +97,13 @@ import {
   submitBotGenUiForm,
   subscribeBotComputerStream,
 } from "@/components/bots/bots-api";
+import { BotsUnifiedHeader } from "@/components/bots/bots-unified-header";
 import { BotLibraryPanel } from "@/components/bots/p45-pages/BotLibraryPanel";
 import { BotPackInstallerModal } from "@/components/bots/p45-pages/BotPackInstallerModal";
 import { BotPagesViewer, PreviewBlobLru } from "@/components/bots/p45-pages/BotPagesViewer";
 import { StoredPageNotice } from "@/components/bots/p45-pages/StoredPageNotice";
 import { usePagePreview } from "@/components/bots/p45-pages/use-page-preview";
-import { MobileNavButton } from "@/components/shell/mobile-nav";
+import { WorkBoardPanel } from "@/components/bots/work-board-panel";
 import { SIDEBAR_BOTS_QUERY_KEY } from "@/components/shell/sidebar/sidebar-bots";
 import { ActionSheetDialog, Button, Textarea } from "@/components/ui/design-system";
 import { useI18n } from "@/lib/i18n";
@@ -265,9 +269,19 @@ function ScopedBotsPage({
   const { lang, t } = useI18n();
   const queryClient = useQueryClient();
   const [bots, setBots] = useState<BotRosterItem[]>(initialBots);
-  const [selectedBotId, setSelectedBotId] = useState<string>(
-    routeBotId ?? initialBots[0]?.botId ?? "",
+  const hasInitialHydrationData =
+    initialBots.length > 0 || initialRooms.length > 0 || initialNeedsYouCards.length > 0;
+  const [hydrationPhase, setHydrationPhase] = useState<"loading" | "ready" | "error">(
+    hasInitialHydrationData ? "ready" : "loading",
   );
+  const [hydrationError, setHydrationError] = useState<string | null>(null);
+  const [retryingHydration, setRetryingHydration] = useState(false);
+  const retryingHydrationRef = useRef(false);
+  const [resumingBotId, setResumingBotId] = useState<string | null>(null);
+  const resumingBotIdRef = useRef<string | null>(null);
+  const [boardSheetOpen, setBoardSheetOpen] = useState(false);
+  const librarySectionRef = useRef<HTMLDivElement>(null);
+  const [selectedBotId, setSelectedBotId] = useState<string>(routeBotId ?? "");
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(routeRoomId ?? null);
   const [rooms, setRooms] = useState<BotRoomSummary[]>(initialRooms);
   const [roomsListEpoch, setRoomsListEpoch] = useState(0);
@@ -278,7 +292,7 @@ function ScopedBotsPage({
   const [studios, setStudios] = useState<WorkspaceLinkItem[]>(initialStudios);
   const [afProjects, setAfProjects] = useState<WorkspaceLinkItem[]>(initialAfProjects);
   const [packs, setPacks] = useState<ScenarioPackV1[]>(initialPacks);
-  const initialSelectedBotId = routeBotId ?? initialBots[0]?.botId ?? "";
+  const initialSelectedBotId = routeBotId ?? "";
   const [scopedLibraryByBotId, setScopedLibraryByBotId] = useState<
     Record<string, readonly BotLibraryEntry[]>
   >(() =>
@@ -399,7 +413,8 @@ function ScopedBotsPage({
     if (routeBotId) {
       setSelectedBotId(routeBotId);
       setSelectedRoomId(null);
-      setBotFocusNonce((n) => n + 1);
+    } else if (routerRef.current) {
+      setSelectedBotId("");
     }
   }, [routeBotId]);
 
@@ -564,7 +579,7 @@ function ScopedBotsPage({
   needsYouCardsRef.current = needsYouCards;
   const settlingSendsRef = useRef(new Set<string>());
   const [settlingApprovalIds, setSettlingApprovalIds] = useState<string[]>([]);
-  const effectiveSelectedBotId = selectedBotId || bots[0]?.botId || "";
+  const effectiveSelectedBotId = selectedBotId;
   const activeBotSendError = useBotDraftSendError(selectedRoomId ? null : effectiveSelectedBotId);
   const activeErrorScope = selectedRoomId
     ? roomErrorScope(selectedRoomId)
@@ -598,6 +613,7 @@ function ScopedBotsPage({
   const botScopeSeqRef = useRef(0);
   const prevSelectedBotIdRef = useRef(effectiveSelectedBotId);
   const openCreateRoomTriggerRef = useRef<HTMLButtonElement>(null);
+  const ambientActionsTriggerRef = useRef<HTMLButtonElement>(null);
   const roomCreateAttempt = useRef(0);
   const releaseRoomCreate = useRef<(() => void) | null>(null);
   const closeRoomCreate = useCallback(() => {
@@ -712,6 +728,13 @@ function ScopedBotsPage({
         ) {
           return;
         }
+        if (hydrated.botsError) {
+          setHydrationError(hydrated.botsError);
+          setHydrationPhase("error");
+        } else {
+          setHydrationError(null);
+          setHydrationPhase("ready");
+        }
         if (hydrated.status) {
           setStatus(hydrated.status);
         }
@@ -743,9 +766,7 @@ function ScopedBotsPage({
                 : nextItem;
             });
           });
-          setSelectedBotId((prev) =>
-            prev && mapped.some((b) => b.botId === prev) ? prev : (mapped[0]?.botId ?? ""),
-          );
+          setSelectedBotId((prev) => (prev && mapped.some((b) => b.botId === prev) ? prev : ""));
         }
         if (hydrated.needsYouCards !== null) {
           setNeedsYouCards((prev) =>
@@ -790,6 +811,10 @@ function ScopedBotsPage({
         signal?.removeEventListener("abort", forwardAbort);
         if (hydrationAbortRef.current === localController) {
           hydrationAbortRef.current = null;
+        }
+        if (mountedRef.current && seq === hydrationSeqRef.current) {
+          retryingHydrationRef.current = false;
+          setRetryingHydration(false);
         }
       }
     },
@@ -1003,6 +1028,48 @@ function ScopedBotsPage({
       void loadRoomDetail(currentRoomId);
     }
   }, [loadHydration, loadBotScope, loadRoomDetail]);
+
+  const handleRetryHydration = useCallback(() => {
+    if (retryingHydrationRef.current) return;
+    retryingHydrationRef.current = true;
+    setRetryingHydration(true);
+    setHydrationError(null);
+    if (bots.length === 0) {
+      setHydrationPhase("loading");
+    }
+    triggerRefresh();
+  }, [bots.length, triggerRefresh]);
+
+  const handleResumeBotFromAttention = useCallback(
+    (botId: string) => {
+      if (resumingBotIdRef.current === botId) return;
+      resumingBotIdRef.current = botId;
+      setResumingBotId(botId);
+      setDispatchError(null);
+      void patchBot(botId, { state: "active" }).then((result) => {
+        if (resumingBotIdRef.current === botId) {
+          resumingBotIdRef.current = null;
+        }
+        if (!mountedRef.current) return;
+        setResumingBotId((prev) => (prev === botId ? null : prev));
+        if (!result.ok) {
+          setDispatchError(result.error);
+          return;
+        }
+        setBots((prev) => prev.map((b) => (b.botId === botId ? { ...b, status: "idle" } : b)));
+        triggerRefresh();
+      });
+    },
+    [setDispatchError, triggerRefresh],
+  );
+
+  const boardProjection = useMemo(
+    () =>
+      boardSnapshot
+        ? applyWorkBoardSnapshot(createEmptyWorkBoardProjection(boardSnapshot.asOf), boardSnapshot)
+        : createEmptyWorkBoardProjection(),
+    [boardSnapshot],
+  );
 
   const scheduleLiveRefresh = useCallback(() => {
     if (liveRefreshQueuedRef.current) return;
@@ -1685,6 +1752,11 @@ function ScopedBotsPage({
           return;
         }
         setBots((prev) => prev.filter((b) => b.botId !== botId));
+        if (effectiveSelectedBotIdRef.current === botId) {
+          effectiveSelectedBotIdRef.current = "";
+          setSelectedBotId("");
+          void routerRef.current?.navigate({ to: "/bots", replace: true });
+        }
         triggerRefresh();
       });
     },
@@ -2006,6 +2078,12 @@ function ScopedBotsPage({
         setBotFocusNonce((n) => n + 1);
         setCreateModalOpen(false);
         pageScrollRef.current?.scrollTo?.({ top: 0, behavior: "smooth" });
+        if (routerRef.current) {
+          void routerRef.current.navigate({
+            to: "/bots/$botId",
+            params: { botId: createdItem.botId },
+          });
+        }
         triggerRefresh();
       });
     },
@@ -2065,6 +2143,12 @@ function ScopedBotsPage({
           }
           setSelectedBotId(result.botId);
           effectiveSelectedBotIdRef.current = result.botId;
+          if (routerRef.current) {
+            void routerRef.current.navigate({
+              to: "/bots/$botId",
+              params: { botId: result.botId },
+            });
+          }
         }
         setBotFocusNonce((n) => n + 1);
         pageScrollRef.current?.scrollTo?.({ top: 0, behavior: "smooth" });
@@ -2181,564 +2265,559 @@ function ScopedBotsPage({
     </Button>
   );
 
-  return (
-    <div className="flex min-h-0 flex-1 flex-col" data-testid="bots-page">
-      <div
-        data-keep-focus
-        className="flex max-h-[50%] shrink-0 flex-wrap items-center gap-x-[var(--s3u)] gap-y-[var(--s1u)] overflow-y-auto scroll-thin border-b border-line bg-s1 px-[var(--s4u)] py-[var(--s2u)]"
-      >
-        <header className="flex items-center gap-[var(--s2u)]">
-          <MobileNavButton />
-          <h1 className="sr-only">봇</h1>
-          <Button
-            size="sm"
-            variant="outline"
-            className="max-md:h-[var(--sz-control-lg)]"
-            ref={openCreateRoomTriggerRef}
-            type="button"
-            data-testid="open-create-room-btn"
-            disabled={status?.estop === true || bots.length < 2}
-            onClick={openRoomCreate}
-          >
-            새 그룹
-          </Button>
-          <Button
-            size="sm"
-            type="button"
-            className="max-md:h-[var(--sz-control-lg)]"
-            data-testid="open-create-bot-btn"
-            disabled={status?.estop === true}
-            onClick={() => {
-              setCreateError(null);
-              setCreateInitialDraft(null);
-              setCreateNonce((n) => n + 1);
-              setCreateModalOpen(true);
-            }}
-          >
-            새 봇 추가
-          </Button>
-        </header>
+  const activeView: "list" | "bot" | "room" = selectedRoomId
+    ? "room"
+    : effectiveSelectedBotId
+      ? "bot"
+      : "list";
+  const activeBotItem = effectiveSelectedBotId
+    ? (bots.find((item) => item.botId === effectiveSelectedBotId) ?? null)
+    : null;
+  const activeRoomItem = selectedRoomId
+    ? (mergedRooms.find((item) => item.roomId === selectedRoomId) ?? null)
+    : null;
 
-        <div
-          className={`flex min-w-0 grow flex-wrap items-center gap-[var(--s2u)] text-xs ${
-            status?.estop ? "text-destructive" : "text-muted-foreground"
-          }`}
-          data-testid="bots-status-bar"
-        >
-          <span className="inline-flex items-center gap-[var(--s1u)] tabular-nums">
-            <MessagesSquare aria-hidden="true" className="size-[var(--sz-icon-sm)]" />
-            <span className="sr-only">등록된 봇 수</span>
-            <span>{bots.length}</span>
-          </span>
-          {status ? (
-            <span className="font-semibold">
-              {status.estop ? "전체 봇 멈춤 활성" : "정상 동작 중"}
-            </span>
-          ) : null}
-          {status?.estop ? (
-            <>
-              <span>모든 봇 실행이 멈췄습니다.</span>
-              <details
-                ref={statusMenuRef}
-                data-diagnostics-drawer="true"
-                className="text-[length:var(--t-2xs)] text-muted-foreground"
-              >
-                <summary className="cursor-pointer select-none font-medium">문제 해결 정보</summary>
-                <div className="mt-1 flex flex-wrap gap-3 font-mono">
-                  <span>Driver: {status.runDriverRunning ? "RUNNING" : "STOPPED"}</span>
-                  <span>Class B: {status.classBEnabled ? "ON" : "OFF"}</span>
-                  {status.arbiterOwner ? <span>Arbiter: {status.arbiterOwner}</span> : null}
-                  {lastDispatchedTicket ? <span>Last Ticket: {lastDispatchedTicket}</span> : null}
-                </div>
-              </details>
-              {estopButton}
-            </>
-          ) : (
-            <details ref={statusMenuRef} className="group ml-auto text-right">
-              <Button asChild variant="ghost" size="sm" className="max-md:h-[var(--sz-control-lg)]">
-                <summary
-                  className="cursor-pointer list-none [&::-webkit-details-marker]:hidden"
-                  aria-label="운영 상태 더보기"
-                >
-                  더보기
-                  <ChevronRight aria-hidden="true" className="group-open:rotate-90" />
-                </summary>
-              </Button>
-              <div className="mt-[var(--s2u)]">{estopButton}</div>
-            </details>
-          )}
-        </div>
+  const openCreateBotModal = useCallback(() => {
+    setCreateError(null);
+    setCreateInitialDraft(null);
+    setCreateNonce((n) => n + 1);
+    setCreateModalOpen(true);
+  }, []);
+
+  const openBotDetail = useCallback(
+    (id: string) => {
+      if (id !== effectiveSelectedBotIdRef.current) {
+        botScopeSeqRef.current += 1;
+        closePage();
+      }
+      effectiveSelectedBotIdRef.current = id;
+      setSelectedBotId(id);
+      setSelectedRoomId(null);
+      if (routerRef.current) {
+        void routerRef.current.navigate({ to: "/bots/$botId", params: { botId: id } });
+      }
+    },
+    [closePage],
+  );
+
+  const handleBackToList = useCallback(() => {
+    botScopeSeqRef.current += 1;
+    closePage();
+    effectiveSelectedBotIdRef.current = "";
+    setSelectedBotId("");
+    setSelectedRoomId(null);
+    if (routerRef.current) {
+      void routerRef.current.navigate({ to: "/bots" });
+    }
+  }, [closePage]);
+
+  const overviewPackGallery = (
+    <BotPackGallery
+      packs={packs}
+      selectedBotId={effectiveSelectedBotId}
+      bots={bots}
+      botRunsByBotId={botRunsByBotId}
+      botMessagesByBotId={botMessagesByBotId}
+      installingPackId={installingPackId}
+      estopActive={status?.estop === true}
+      templatesOpen={templatesModalOpen}
+      onTemplatesOpenChange={setTemplatesModalOpen}
+      externalTemplatesData={galleryTemplatesData}
+      onPreviewPack={handlePreviewPack}
+      onOpenCreateBot={openCreateBotModal}
+      onSelectExistingBot={openBotDetail}
+      onDuplicateBot={(bot) => {
+        setCreateError(null);
+        setCreateInitialDraft({
+          displayName: `${bot.name} 사본`,
+          role: bot.role,
+          ...(bot.instructionsMd ? { instructionsMd: bot.instructionsMd } : {}),
+          ...(bot.originTemplateId ? { originTemplateId: bot.originTemplateId } : {}),
+        });
+        setCreateNonce((n) => n + 1);
+        setCreateModalOpen(true);
+      }}
+      onTemplateCommitted={(botId) => {
+        if (botId) {
+          if (botId !== effectiveSelectedBotIdRef.current) {
+            setScopedLibraryByBotId({});
+          }
+          openBotDetail(botId);
+        }
+        triggerRefresh();
+      }}
+    />
+  );
+
+  const dispatchErrorBanner = displayedDispatchError ? (
+    <div
+      data-keep-focus
+      className="flex shrink-0 items-start gap-[var(--s2u)] px-[var(--s4u)] py-[var(--s1u)]"
+    >
+      <div
+        ref={dispatchErrorRef}
+        role="alert"
+        tabIndex={-1}
+        data-testid="bots-dispatch-error"
+        className="line-clamp-2 min-w-0 flex-1 wrap-anywhere text-[length:var(--t-2xs)] font-medium text-failed"
+      >
+        {displayedDispatchError}
       </div>
-      {displayedDispatchError ? (
-        <div
-          data-keep-focus
-          className="flex shrink-0 items-start gap-[var(--s2u)] px-[var(--s4u)] py-[var(--s1u)]"
+      {dispatchErrorOverflow ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          className="shrink-0 max-md:min-h-[var(--sz-control-lg)]"
+          data-testid="bots-dispatch-error-more"
+          onClick={() => setDispatchErrorOpen(true)}
         >
+          오류 전체 보기
+        </Button>
+      ) : null}
+    </div>
+  ) : null;
+
+  const botWorkspaceProps = {
+    bots,
+    rooms: mergedRooms,
+    needsYouCards,
+    studios,
+    afProjects,
+    selectedBotId: effectiveSelectedBotId,
+    onSelectBot: openBotDetail,
+    selectedRoomId,
+    onSelectRoom: handleSelectRoom,
+    onStopRoom: handleStopRoom,
+    onChangeRoom: handleChangeRoom,
+    onEndRoom: handleEndRoom,
+    onRefreshRoom: (roomId: string) => {
+      void loadRoomDetail(roomId);
+    },
+    onOpenCreateBot: openCreateBotModal,
+    onDispatchTicket: handleDispatchTicket,
+    settlingApprovalIds,
+    onTakeControl: handleTakeControl,
+    onHandBackControl: handleHandBackControl,
+    onAutonomyChange: handleAutonomyChange,
+    onWriteModeChange: handleWriteModeChange,
+    onSubscribeComputerFrames: handleSubscribeComputerFrames,
+    liveComputerFrame,
+    liveComputerConnected,
+    onToggleBotState: handleToggleBotState,
+    onStopBotConversation: handleStopBotConversation,
+    onDeleteBot: handleDeleteBot,
+    focusBotTrigger: botFocusNonce,
+    botRuns: effectiveSelectedBotId ? (botRunsByBotId[effectiveSelectedBotId] ?? []) : [],
+    botMessages: effectiveSelectedBotId ? (botMessagesByBotId[effectiveSelectedBotId] ?? []) : [],
+    hasOlderMessages: effectiveSelectedBotId
+      ? hasOlderBotMessages(
+          botTranscriptsByBotId[effectiveSelectedBotId] ??
+            createEmptyBotTranscript(effectiveSelectedBotId),
+        )
+      : false,
+    loadingOlderMessages: effectiveSelectedBotId
+      ? isLoadingOlderBotMessages(
+          botTranscriptsByBotId[effectiveSelectedBotId] ??
+            createEmptyBotTranscript(effectiveSelectedBotId),
+        )
+      : false,
+    onLoadOlderMessages: () => {
+      void loadOlderOnce();
+    },
+    onFindBotMessage: handleFindBotMessage,
+    streamingChatMessage: effectiveSelectedBotId
+      ? (streamingMessageByBotId[effectiveSelectedBotId] ?? null)
+      : null,
+    genUiBlocks: effectiveSelectedBotId ? (genUiBlocksByBotId[effectiveSelectedBotId] ?? []) : [],
+    activeConversationId: effectiveSelectedBotId
+      ? (botTranscriptsByBotId[effectiveSelectedBotId]?.conversationId ?? null)
+      : null,
+    onSubmitGenUiForm: handleSubmitGenUiForm,
+    runBusy: Boolean(effectiveSelectedBotId && runBusyByBotId[effectiveSelectedBotId]),
+    estopActive: status?.estop === true,
+    onRunBot: handleRunBot,
+    onToggleRoutine: handleToggleRoutine,
+    boardSnapshot,
+    guaranteeGrade: status?.guaranteeGrade ?? null,
+    estopEpoch: status?.estopEpoch ?? 0,
+    loading: hydrationPhase === "loading",
+    loadError: bots.length === 0 ? hydrationError : null,
+    retrying: retryingHydration,
+    onRetryLoad: handleRetryHydration,
+    onAcceptFirstChatProposal: (botId: string, templateId: string) => {
+      void acceptFirstChatOnboarding(botId, templateId)
+        .then(() => {
+          triggerRefresh();
+        })
+        .catch((err) => {
+          setDispatchError(
+            err instanceof Error ? err.message : "첫 대화 예약 추가에 실패했습니다.",
+            botErrorScope(botId),
+          );
+        });
+    },
+    onRefreshWorkspace: triggerRefresh,
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-clip bg-bg" data-testid="bots-page">
+      {activeView === "bot" ? (
+        <BotWorkspace
+          {...botWorkspaceProps}
+          renderBotChrome={({
+            header,
+            botMenuItems,
+            thread,
+            composer,
+            inspector,
+            inspectorOpen,
+          }) => (
+            <>
+              <BotsUnifiedHeader
+                view="bot"
+                botsCount={bots.length}
+                activeBot={activeBotItem}
+                activeRoom={activeRoomItem}
+                botHeaderContent={header}
+                botMenuItems={botMenuItems}
+                status={status}
+                viewOnly={viewOnly}
+                lastDispatchedTicket={lastDispatchedTicket}
+                estopButton={estopButton}
+                statusMenuRef={statusMenuRef}
+                openCreateRoomTriggerRef={openCreateRoomTriggerRef}
+                actionsTriggerRef={ambientActionsTriggerRef}
+                onOpenCreateRoom={openRoomCreate}
+                onOpenCreateBot={openCreateBotModal}
+                onBackToList={handleBackToList}
+              />
+              {dispatchErrorBanner}
+              <div
+                className={
+                  inspectorOpen && inspector
+                    ? "grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(calc(var(--s8u)*2),1fr)_minmax(0,45dvh)_auto] overflow-x-clip overflow-y-auto overscroll-contain scroll-thin lg:grid-cols-12 lg:grid-rows-[minmax(0,1fr)_auto]"
+                    : "grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(calc(var(--s8u)*2),1fr)_auto] overflow-x-clip overflow-y-auto overscroll-contain scroll-thin lg:grid-cols-12 lg:grid-rows-[minmax(0,1fr)_auto]"
+                }
+              >
+                <div
+                  ref={pageScrollRef}
+                  className={`flex min-h-0 flex-col gap-[var(--s4u)] overflow-y-auto overscroll-contain scroll-pb-[var(--s6u)] scroll-thin px-[var(--s4u)] pt-[var(--s4u)] pb-[var(--s4u)] lg:col-start-1 lg:row-start-1 ${inspectorOpen && inspector ? "lg:col-span-8" : "lg:col-span-12"}`}
+                  data-testid="bots-content-scroll"
+                >
+                  {thread}
+                  {libraryEntries.length > 0 ? (
+                    <div
+                      ref={librarySectionRef}
+                      className="mx-auto w-full max-w-[var(--sz-composer-max-width)] shrink-0"
+                    >
+                      <BotLibraryPanel
+                        key={effectiveSelectedBotId || "all"}
+                        entries={libraryEntries}
+                        onSelectEntry={handleSelectLibraryEntry}
+                      />
+                    </div>
+                  ) : null}
+                </div>
+                {inspectorOpen && inspector ? inspector : null}
+                {composer ? (
+                  <div
+                    className={`shrink-0 bg-bg px-[var(--s4u)] pt-[var(--s2u)] pb-[var(--s3u)] lg:col-start-1 lg:row-start-2 ${inspectorOpen && inspector ? "lg:col-span-8" : "lg:col-span-12"}`}
+                  >
+                    {composer}
+                  </div>
+                ) : null}
+              </div>
+            </>
+          )}
+        />
+      ) : (
+        <>
+          <BotsUnifiedHeader
+            view={activeView}
+            botsCount={bots.length}
+            activeBot={activeBotItem}
+            activeRoom={activeRoomItem}
+            status={status}
+            viewOnly={viewOnly}
+            lastDispatchedTicket={lastDispatchedTicket}
+            estopButton={estopButton}
+            statusMenuRef={statusMenuRef}
+            openCreateRoomTriggerRef={openCreateRoomTriggerRef}
+            actionsTriggerRef={ambientActionsTriggerRef}
+            onOpenCreateRoom={openRoomCreate}
+            onOpenCreateBot={openCreateBotModal}
+            onBackToList={handleBackToList}
+          />
+          {dispatchErrorBanner}
           <div
-            ref={dispatchErrorRef}
-            role="alert"
-            tabIndex={-1}
-            data-testid="bots-dispatch-error"
-            className="line-clamp-2 min-w-0 flex-1 wrap-anywhere text-xs font-medium text-destructive"
+            ref={pageScrollRef}
+            className={`flex min-h-0 flex-1 flex-col gap-[var(--s5u)] overflow-y-auto scroll-pb-[calc(var(--s8u)+var(--s2u))] scroll-thin *:shrink-0 ${selectedRoomId ? "px-[var(--s3_5u)] pt-[var(--s3_5u)] pb-[var(--s3u)] md:pb-0" : "p-[var(--s4u)] pb-[calc(var(--s8u)+var(--s2u))]"}`}
+            data-testid="bots-content-scroll"
           >
-            {displayedDispatchError}
+            {activeView === "list" ? (
+              <>
+                <BotListOverview
+                  isPhone={viewport.phone}
+                  bots={bots}
+                  rooms={mergedRooms}
+                  needsYouCards={needsYouCards}
+                  loading={hydrationPhase === "loading"}
+                  loadError={hydrationError}
+                  retrying={retryingHydration}
+                  estopActive={status?.estop === true}
+                  viewOnly={viewOnly}
+                  resumingBotId={resumingBotId}
+                  onRetry={handleRetryHydration}
+                  onSelectBot={openBotDetail}
+                  onSelectRoom={(roomId) => handleSelectRoom(roomId)}
+                  onResumeBot={handleResumeBotFromAttention}
+                  onOpenCreateBot={openCreateBotModal}
+                />
+                <BotsOverviewFooter
+                  boardSnapshot={boardSnapshot}
+                  libraryCount={libraryEntries.length}
+                  onOpenBoard={() => setBoardSheetOpen(true)}
+                  onScrollToLibrary={
+                    libraryEntries.length > 0
+                      ? () =>
+                          librarySectionRef.current?.scrollIntoView?.({
+                            behavior: "smooth",
+                            block: "start",
+                          })
+                      : undefined
+                  }
+                >
+                  {overviewPackGallery}
+                  {libraryEntries.length > 0 ? (
+                    <div ref={librarySectionRef}>
+                      <BotLibraryPanel
+                        key={effectiveSelectedBotId || "all"}
+                        entries={libraryEntries}
+                        onSelectEntry={handleSelectLibraryEntry}
+                      />
+                    </div>
+                  ) : null}
+                </BotsOverviewFooter>
+              </>
+            ) : (
+              <BotWorkspace {...botWorkspaceProps} />
+            )}
           </div>
-          {dispatchErrorOverflow ? (
+        </>
+      )}
+
+      {!activeBundle && (pageBlocked || pageError || pageLoading) ? (
+        <StoredPageNotice
+          state={pageBlocked ?? (pageError ? "error" : "loading")}
+          error={pageError}
+          onClose={closePage}
+          onRetry={retryPage}
+        />
+      ) : null}
+      {activeBundle ? (
+        <BotPagesViewer
+          key={`${activeBundle.botId}:${activeBundle.pageId}:${activeBundle.version}`}
+          bundle={activeBundle}
+          onClose={closePage}
+        />
+      ) : null}
+
+      {installPreview
+        ? (() => {
+            const pendingPackCopy = pendingPreviewPack
+              ? resolveLocalizedPackCopy(pendingPreviewPack, lang)
+              : null;
+            return (
+              <BotPackInstallerModal
+                preview={installPreview}
+                displayPackName={pendingPackCopy?.title}
+                packSummary={pendingPackCopy?.summary}
+                isBuiltinCatalog={Boolean(pendingPackCopy?.packId)}
+                onConfirmInstall={handleConfirmPackInstall}
+                onCancel={() => {
+                  setInstallPreview(null);
+                  setPendingPreviewPack(null);
+                  setPendingPackFiles(null);
+                }}
+              />
+            );
+          })()
+        : null}
+
+      <BotCreateModal
+        key={createNonce}
+        open={createModalOpen}
+        busy={createBusy}
+        error={createError}
+        initialDraft={createInitialDraft}
+        packs={packs}
+        installingPackId={installingPackId}
+        onPreviewPack={(pack) => {
+          setCreateInitialDraft(null);
+          setCreateModalOpen(false);
+          handlePreviewPack(pack);
+        }}
+        onOpenTemplates={
+          activeView === "list"
+            ? () => {
+                setCreateInitialDraft(null);
+                setCreateModalOpen(false);
+                void fetchBotTemplates(effectiveSelectedBotId || undefined)
+                  .then((loaded) => {
+                    setGalleryTemplatesData(loaded);
+                    setTemplatesModalOpen(true);
+                  })
+                  .catch((err) => {
+                    setDispatchError(
+                      err instanceof Error ? err.message : "템플릿 목록을 불러오지 못했습니다.",
+                    );
+                  });
+              }
+            : undefined
+        }
+        onSubmit={handleCreateBot}
+        onCancel={() => {
+          setCreateInitialDraft(null);
+          setCreateModalOpen(false);
+        }}
+      />
+
+      <ActionSheetDialog
+        open={roomCreateOpen}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) closeRoomCreate();
+        }}
+        returnFocusTo={viewport.phone ? ambientActionsTriggerRef : openCreateRoomTriggerRef}
+        testId="room-create-modal"
+        title="새 그룹 대화"
+        description="두 명 이상 선택하세요. 참여한 봇은 그룹의 모든 메시지를 볼 수 있어요."
+        footer={
+          <>
             <Button
               type="button"
+              variant="secondary"
               size="sm"
-              variant="outline"
-              className="shrink-0 max-md:h-[var(--sz-control-lg)]"
-              data-testid="bots-dispatch-error-more"
-              onClick={() => setDispatchErrorOpen(true)}
+              data-testid="room-create-cancel-btn"
+              onClick={closeRoomCreate}
             >
-              오류 전체 보기
+              취소
             </Button>
-          ) : null}
-        </div>
-      ) : null}
-      <div
-        ref={pageScrollRef}
-        className={`flex min-h-0 flex-1 flex-col gap-[var(--s4u)] overflow-y-auto scroll-pb-[calc(var(--s8u)+var(--s2u))] scroll-thin *:shrink-0 ${selectedRoomId ? "px-[var(--s3_5u)] pt-[var(--s3_5u)] pb-[var(--s3u)] md:pb-0" : "p-[var(--s4u)] pb-[calc(var(--s8u)+var(--s2u))]"}`}
-        data-testid="bots-content-scroll"
+            <Button
+              type="submit"
+              variant="default"
+              size="sm"
+              form="room-create-sheet-form"
+              data-testid="room-create-submit-btn"
+              disabled={roomCreateBusy || !roomCreateName.trim() || roomCreateMembers.length < 2}
+            >
+              {roomCreateBusy ? "만드는 중..." : "그룹 만들기"}
+            </Button>
+          </>
+        }
       >
-        {viewport.phone && !routeBotId && !routeRoomId && !selectedRoomId ? (
-          <section
-            data-testid="mobile-bots-list"
-            className="flex flex-col gap-5"
-            aria-label="내 봇"
-          >
-            <div className="flex flex-col gap-[var(--s2u)]">
-              <h2 className="px-[var(--s0_5u)] text-[length:var(--t-body)] font-medium text-[var(--fg3)]">
-                개인 봇
-              </h2>
-              <div className="overflow-hidden rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)]">
-                {bots.length === 0 ? (
-                  <div className="p-[var(--s5u)] text-center text-sm text-[var(--fg3)]">
-                    아직 추가된 봇이 없습니다
-                  </div>
-                ) : (
-                  bots.map((bot, index) => (
-                    <Link
-                      key={bot.botId}
-                      to="/bots/$botId"
-                      params={{ botId: bot.botId }}
-                      data-testid={`mobile-bot-row-${bot.botId}`}
-                      className={`flex min-h-[68px] items-center gap-[var(--s3u)] px-[var(--s3_5u)] py-[var(--s2_5u)] text-left transition-colors hover:bg-[var(--s2)] ${index > 0 ? "border-t border-[var(--line)]" : ""}`}
-                    >
-                      <BotCharacter
-                        seed={bot.avatarSeed ?? bot.botId}
-                        size={36}
-                        state={deriveBotCharacterState(bot.status, bot.computerState)}
-                      />
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[length:var(--t-title)] font-semibold text-[var(--fg)]">
-                          {bot.name}
-                        </span>
-                        <span className="mt-[var(--s0_5u)] block truncate text-[length:var(--t-ui)] text-[var(--fg3)]">
-                          {bot.role}
-                        </span>
-                      </span>
-                      <ChevronRight
-                        aria-hidden="true"
-                        className="size-4 shrink-0 text-[var(--fg3)]"
-                      />
-                    </Link>
-                  ))
-                )}
-              </div>
+        <form
+          id="room-create-sheet-form"
+          className="flex flex-col gap-[var(--s4u)]"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void handleCreateRoom();
+          }}
+        >
+          {roomCreateError ? (
+            <div
+              role="alert"
+              data-testid="room-create-error"
+              className="rounded-[var(--r-md)] border border-destructive/40 bg-destructive/10 px-[var(--s3u)] py-[var(--s2u)] text-xs text-destructive"
+            >
+              {roomCreateError}
             </div>
-
-            {mergedRooms.length > 0 && (
-              <div className="flex flex-col gap-[var(--s2u)]">
-                <h2 className="px-[var(--s0_5u)] text-[length:var(--t-body)] font-medium text-[var(--fg3)]">
-                  그룹 대화
-                </h2>
-                <div className="overflow-hidden rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)]">
-                  {mergedRooms.map((room, index) => (
-                    <Link
-                      key={room.roomId}
-                      to="/bots"
-                      search={{ room: room.roomId }}
-                      data-testid={`mobile-room-row-${room.roomId}`}
-                      className={`flex min-h-[68px] items-center gap-[var(--s3u)] px-[var(--s3_5u)] py-[var(--s2_5u)] text-left transition-colors hover:bg-[var(--s2)] ${index > 0 ? "border-t border-[var(--line)]" : ""}`}
-                    >
-                      <span className="flex size-9 shrink-0 items-center justify-center rounded-[var(--r-lg)] bg-[var(--wash)] text-[var(--on-wash)]">
-                        <MessagesSquare aria-hidden="true" className="size-4" />
-                      </span>
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[length:var(--t-title)] font-semibold text-[var(--fg)]">
-                          {room.name}
-                        </span>
-                        <span className="mt-[var(--s0_5u)] block truncate text-[length:var(--t-ui)] text-[var(--fg3)]">
-                          멤버 {room.memberCount}명
-                        </span>
-                      </span>
-                      <ChevronRight
-                        aria-hidden="true"
-                        className="size-4 shrink-0 text-[var(--fg3)]"
-                      />
-                    </Link>
-                  ))}
-                </div>
-              </div>
-            )}
-          </section>
-        ) : (
-          <BotWorkspace
-            bots={bots}
-            rooms={mergedRooms}
-            needsYouCards={needsYouCards}
-            studios={studios}
-            afProjects={afProjects}
-            selectedBotId={effectiveSelectedBotId}
-            onSelectBot={(id) => {
-              if (id !== effectiveSelectedBotIdRef.current) {
-                botScopeSeqRef.current += 1;
-                closePage();
-              }
-              effectiveSelectedBotIdRef.current = id;
-              setSelectedBotId(id);
-              setSelectedRoomId(null);
-            }}
-            selectedRoomId={selectedRoomId}
-            onSelectRoom={handleSelectRoom}
-            onStopRoom={handleStopRoom}
-            onChangeRoom={handleChangeRoom}
-            onEndRoom={handleEndRoom}
-            onRefreshRoom={(roomId) => {
-              void loadRoomDetail(roomId);
-            }}
-            onOpenCreateBot={() => {
-              setCreateError(null);
-              setCreateInitialDraft(null);
-              setCreateNonce((n) => n + 1);
-              setCreateModalOpen(true);
-            }}
-            onDispatchTicket={handleDispatchTicket}
-            settlingApprovalIds={settlingApprovalIds}
-            onTakeControl={handleTakeControl}
-            onHandBackControl={handleHandBackControl}
-            onAutonomyChange={handleAutonomyChange}
-            onWriteModeChange={handleWriteModeChange}
-            onSubscribeComputerFrames={handleSubscribeComputerFrames}
-            liveComputerFrame={liveComputerFrame}
-            liveComputerConnected={liveComputerConnected}
-            onToggleBotState={handleToggleBotState}
-            onStopBotConversation={handleStopBotConversation}
-            onDeleteBot={handleDeleteBot}
-            focusBotTrigger={botFocusNonce}
-            botRuns={effectiveSelectedBotId ? (botRunsByBotId[effectiveSelectedBotId] ?? []) : []}
-            botMessages={
-              effectiveSelectedBotId ? (botMessagesByBotId[effectiveSelectedBotId] ?? []) : []
-            }
-            hasOlderMessages={
-              effectiveSelectedBotId
-                ? hasOlderBotMessages(
-                    botTranscriptsByBotId[effectiveSelectedBotId] ??
-                      createEmptyBotTranscript(effectiveSelectedBotId),
-                  )
-                : false
-            }
-            loadingOlderMessages={
-              effectiveSelectedBotId
-                ? isLoadingOlderBotMessages(
-                    botTranscriptsByBotId[effectiveSelectedBotId] ??
-                      createEmptyBotTranscript(effectiveSelectedBotId),
-                  )
-                : false
-            }
-            onLoadOlderMessages={() => {
-              void loadOlderOnce();
-            }}
-            onFindBotMessage={handleFindBotMessage}
-            streamingChatMessage={
-              effectiveSelectedBotId
-                ? (streamingMessageByBotId[effectiveSelectedBotId] ?? null)
-                : null
-            }
-            genUiBlocks={
-              effectiveSelectedBotId ? (genUiBlocksByBotId[effectiveSelectedBotId] ?? []) : []
-            }
-            activeConversationId={
-              effectiveSelectedBotId
-                ? (botTranscriptsByBotId[effectiveSelectedBotId]?.conversationId ?? null)
-                : null
-            }
-            onSubmitGenUiForm={handleSubmitGenUiForm}
-            runBusy={Boolean(effectiveSelectedBotId && runBusyByBotId[effectiveSelectedBotId])}
-            estopActive={status?.estop === true}
-            onRunBot={handleRunBot}
-            onToggleRoutine={handleToggleRoutine}
-            boardSnapshot={boardSnapshot}
-            guaranteeGrade={status?.guaranteeGrade ?? null}
-            estopEpoch={status?.estopEpoch ?? 0}
-            onAcceptFirstChatProposal={(botId, templateId) => {
-              void acceptFirstChatOnboarding(botId, templateId)
-                .then(() => {
-                  triggerRefresh();
-                })
-                .catch((err) => {
-                  setDispatchError(
-                    err instanceof Error ? err.message : "첫 대화 예약 추가에 실패했습니다.",
-                    botErrorScope(botId),
-                  );
-                });
-            }}
-            onRefreshWorkspace={triggerRefresh}
-          />
-        )}
-
-        <BotPackGallery
-          packs={packs}
-          selectedBotId={effectiveSelectedBotId}
-          bots={bots}
-          botRunsByBotId={botRunsByBotId}
-          botMessagesByBotId={botMessagesByBotId}
-          installingPackId={installingPackId}
-          estopActive={status?.estop === true}
-          templatesOpen={templatesModalOpen}
-          onTemplatesOpenChange={setTemplatesModalOpen}
-          externalTemplatesData={galleryTemplatesData}
-          onPreviewPack={handlePreviewPack}
-          onOpenCreateBot={() => {
-            setCreateError(null);
-            setCreateInitialDraft(null);
-            setCreateNonce((n) => n + 1);
-            setCreateModalOpen(true);
-          }}
-          onSelectExistingBot={(botId) => {
-            if (botId !== effectiveSelectedBotIdRef.current) {
-              botScopeSeqRef.current += 1;
-              closePage();
-            }
-            setSelectedBotId(botId);
-            setSelectedRoomId(null);
-            effectiveSelectedBotIdRef.current = botId;
-            setBotFocusNonce((n) => n + 1);
-            if (viewport.phone) {
-              void routerRef.current?.navigate({ to: "/bots/$botId", params: { botId } });
-            }
-          }}
-          onDuplicateBot={(bot) => {
-            setCreateError(null);
-            setCreateInitialDraft({
-              displayName: `${bot.name} 사본`,
-              role: bot.role,
-              ...(bot.instructionsMd ? { instructionsMd: bot.instructionsMd } : {}),
-              ...(bot.originTemplateId ? { originTemplateId: bot.originTemplateId } : {}),
-            });
-            setCreateNonce((n) => n + 1);
-            setCreateModalOpen(true);
-          }}
-          onTemplateCommitted={(botId) => {
-            if (botId) {
-              if (botId !== effectiveSelectedBotIdRef.current) {
-                botScopeSeqRef.current += 1;
-                setScopedLibraryByBotId({});
-                closePage();
-              }
-              setSelectedBotId(botId);
-              effectiveSelectedBotIdRef.current = botId;
-            }
-            triggerRefresh();
-          }}
-        />
-
-        {libraryEntries.length > 0 ? (
-          <BotLibraryPanel
-            key={effectiveSelectedBotId || "all"}
-            entries={libraryEntries}
-            onSelectEntry={handleSelectLibraryEntry}
-          />
-        ) : null}
-
-        {!activeBundle && (pageBlocked || pageError || pageLoading) ? (
-          <StoredPageNotice
-            state={pageBlocked ?? (pageError ? "error" : "loading")}
-            error={pageError}
-            onClose={closePage}
-            onRetry={retryPage}
-          />
-        ) : null}
-        {activeBundle ? (
-          <BotPagesViewer
-            key={`${activeBundle.botId}:${activeBundle.pageId}:${activeBundle.version}`}
-            bundle={activeBundle}
-            onClose={closePage}
-          />
-        ) : null}
-
-        {installPreview
-          ? (() => {
-              const pendingPackCopy = pendingPreviewPack
-                ? resolveLocalizedPackCopy(pendingPreviewPack, lang)
-                : null;
-              return (
-                <BotPackInstallerModal
-                  preview={installPreview}
-                  displayPackName={pendingPackCopy?.title}
-                  packSummary={pendingPackCopy?.summary}
-                  isBuiltinCatalog={Boolean(pendingPackCopy?.packId)}
-                  onConfirmInstall={handleConfirmPackInstall}
-                  onCancel={() => {
-                    setInstallPreview(null);
-                    setPendingPreviewPack(null);
-                    setPendingPackFiles(null);
-                  }}
-                />
-              );
-            })()
-          : null}
-
-        <BotCreateModal
-          key={createNonce}
-          open={createModalOpen}
-          busy={createBusy}
-          error={createError}
-          initialDraft={createInitialDraft}
-          onOpenTemplates={() => {
-            setCreateInitialDraft(null);
-            setCreateModalOpen(false);
-            void fetchBotTemplates(effectiveSelectedBotId || undefined)
-              .then((loaded) => {
-                setGalleryTemplatesData(loaded);
-                setTemplatesModalOpen(true);
-              })
-              .catch((err) => {
-                setDispatchError(
-                  err instanceof Error ? err.message : "템플릿 목록을 불러오지 못했습니다.",
+          ) : null}
+          <label className="flex flex-col gap-[var(--s1u)] text-xs">
+            <span className="font-semibold text-muted-foreground">그룹 이름</span>
+            <input
+              type="text"
+              aria-label="그룹 이름"
+              data-testid="room-create-name-input"
+              maxLength={60}
+              value={roomCreateName}
+              onChange={(event) => setRoomCreateName(event.target.value)}
+              placeholder="예시 · 배포 점검"
+              className="h-10 rounded-[var(--r-md)] border border-[var(--line-2)] bg-[var(--sunk)] px-[var(--s3u)] text-sm text-foreground outline-none focus:border-[var(--fg3)] focus-visible:outline-[1.5px] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[-1.5px]"
+            />
+          </label>
+          <div className="flex flex-col gap-[var(--s2u)] text-xs">
+            <div className="flex items-center justify-between gap-[var(--s2u)]">
+              <span className="font-semibold text-muted-foreground">참여할 봇</span>
+              <span
+                role="status"
+                data-testid="room-create-member-count"
+                className="text-[var(--t-3xs)] text-muted-foreground"
+              >
+                {roomCreateMembers.length}명 선택
+              </span>
+            </div>
+            <div className="flex max-h-48 flex-col gap-[var(--s1u)] overflow-y-auto rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--sunk)] p-[var(--s2u)]">
+              {bots.map((bot) => {
+                const checked = roomCreateMembers.includes(bot.botId);
+                return (
+                  <label
+                    key={bot.botId}
+                    data-testid={`room-member-option-${bot.botId}`}
+                    data-touch-target="true"
+                    className="flex cursor-pointer items-center gap-[var(--s2u)] rounded-[var(--r-sm)] px-[var(--s2u)] py-[var(--s1u)] hover:bg-[var(--hov)]"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(event) => {
+                        setRoomCreateMembers((prev) =>
+                          event.target.checked
+                            ? [...prev, bot.botId]
+                            : prev.filter((id) => id !== bot.botId),
+                        );
+                      }}
+                    />
+                    <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+                      {bot.name}
+                    </span>
+                  </label>
                 );
-              });
-          }}
-          onSubmit={handleCreateBot}
-          onCancel={() => {
-            setCreateInitialDraft(null);
-            setCreateModalOpen(false);
+              })}
+            </div>
+          </div>
+        </form>
+      </ActionSheetDialog>
+      <ActionSheetDialog
+        open={boardSheetOpen}
+        onOpenChange={setBoardSheetOpen}
+        testId="bots-board-dialog"
+        title="봇 작업판"
+        description="진행 중이거나 확인이 필요한 봇 작업을 모아 봐요."
+      >
+        <WorkBoardPanel
+          projection={boardProjection}
+          onSelectBot={(botId) => {
+            setBoardSheetOpen(false);
+            openBotDetail(botId);
           }}
         />
-
-        <ActionSheetDialog
-          open={roomCreateOpen}
-          onOpenChange={(nextOpen) => {
-            if (!nextOpen) closeRoomCreate();
-          }}
-          returnFocusTo={openCreateRoomTriggerRef}
-          testId="room-create-modal"
-          title="새 그룹 대화"
-          description="두 명 이상 선택하세요. 참여한 봇은 그룹의 모든 메시지를 볼 수 있어요."
-          footer={
-            <>
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                data-testid="room-create-cancel-btn"
-                onClick={closeRoomCreate}
-              >
-                취소
-              </Button>
-              <Button
-                type="submit"
-                variant="default"
-                size="sm"
-                form="room-create-sheet-form"
-                data-testid="room-create-submit-btn"
-                disabled={roomCreateBusy || !roomCreateName.trim() || roomCreateMembers.length < 2}
-              >
-                {roomCreateBusy ? "만드는 중..." : "그룹 만들기"}
-              </Button>
-            </>
-          }
-        >
-          <form
-            id="room-create-sheet-form"
-            className="flex flex-col gap-[var(--s4u)]"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void handleCreateRoom();
-            }}
-          >
-            {roomCreateError ? (
-              <div
-                role="alert"
-                data-testid="room-create-error"
-                className="rounded-[var(--r-md)] border border-destructive/40 bg-destructive/10 px-[var(--s3u)] py-[var(--s2u)] text-xs text-destructive"
-              >
-                {roomCreateError}
-              </div>
-            ) : null}
-            <label className="flex flex-col gap-[var(--s1u)] text-xs">
-              <span className="font-semibold text-muted-foreground">그룹 이름</span>
-              <input
-                type="text"
-                aria-label="그룹 이름"
-                data-testid="room-create-name-input"
-                maxLength={60}
-                value={roomCreateName}
-                onChange={(event) => setRoomCreateName(event.target.value)}
-                placeholder="예시 · 배포 점검"
-                className="h-10 rounded-[var(--r-md)] border border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--panel))] px-[var(--s3u)] text-sm text-foreground outline-none focus:border-[var(--ring)]"
-              />
-            </label>
-            <div className="flex flex-col gap-[var(--s2u)] text-xs">
-              <div className="flex items-center justify-between gap-[var(--s2u)]">
-                <span className="font-semibold text-muted-foreground">참여할 봇</span>
-                <span
-                  role="status"
-                  data-testid="room-create-member-count"
-                  className="text-[var(--t-3xs)] text-muted-foreground"
-                >
-                  {roomCreateMembers.length}명 선택
-                </span>
-              </div>
-              <div className="flex max-h-48 flex-col gap-[var(--s1u)] overflow-y-auto rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-[var(--s2u)]">
-                {bots.map((bot) => {
-                  const checked = roomCreateMembers.includes(bot.botId);
-                  return (
-                    <label
-                      key={bot.botId}
-                      data-testid={`room-member-option-${bot.botId}`}
-                      data-touch-target="true"
-                      className="flex cursor-pointer items-center gap-[var(--s2u)] rounded-[var(--r-sm)] px-[var(--s2u)] py-[var(--s1u)] hover:bg-[var(--s2)]"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={(event) => {
-                          setRoomCreateMembers((prev) =>
-                            event.target.checked
-                              ? [...prev, bot.botId]
-                              : prev.filter((id) => id !== bot.botId),
-                          );
-                        }}
-                      />
-                      <span className="min-w-0 flex-1 truncate font-medium text-foreground">
-                        {bot.name}
-                      </span>
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
-          </form>
-        </ActionSheetDialog>
-        <ActionSheetDialog
-          open={dispatchErrorOpen && displayedDispatchError !== null}
-          onOpenChange={setDispatchErrorOpen}
-          testId="bots-dispatch-error-dialog"
-          title="운영 오류"
-          returnFocusTo={dispatchErrorOverflow ? undefined : dispatchErrorRef}
-        >
-          <Textarea
-            readOnly
-            aria-label="운영 오류 전체 내용"
-            data-testid="bots-dispatch-error-text"
-            value={displayedDispatchError ?? ""}
-            className="h-[50dvh] resize-none field-sizing-fixed text-xs wrap-anywhere"
-          />
-        </ActionSheetDialog>
-      </div>
+      </ActionSheetDialog>
+      <ActionSheetDialog
+        open={dispatchErrorOpen && displayedDispatchError !== null}
+        onOpenChange={setDispatchErrorOpen}
+        testId="bots-dispatch-error-dialog"
+        title="운영 오류"
+        returnFocusTo={dispatchErrorOverflow ? undefined : dispatchErrorRef}
+      >
+        <Textarea
+          readOnly
+          aria-label="운영 오류 전체 내용"
+          data-testid="bots-dispatch-error-text"
+          value={displayedDispatchError ?? ""}
+          className="h-[50dvh] resize-none field-sizing-fixed text-xs wrap-anywhere"
+        />
+      </ActionSheetDialog>
     </div>
   );
 }

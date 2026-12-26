@@ -48,6 +48,7 @@ export function BotMessageSearch({
   conversationId,
   feed,
   hasOlder,
+  triggerClassName,
 }: {
   ref?: Ref<BotMessageSearchHandle>;
   badges: ReactNode;
@@ -57,6 +58,7 @@ export function BotMessageSearch({
   conversationId: string | null;
   feed: RefObject<HTMLDivElement | null>;
   hasOlder: boolean;
+  triggerClassName?: string;
 }) {
   const ko = useI18n().lang === "ko";
   const title = ko ? "대화에서 찾기" : "Find in conversation";
@@ -122,7 +124,7 @@ export function BotMessageSearch({
   }, [target]);
   return (
     <>
-      <div className="flex flex-wrap items-center gap-1.5">
+      <div className="flex shrink-0 items-center gap-[var(--s1_5u)]">
         {badges}
         <Button
           type="button"
@@ -132,6 +134,7 @@ export function BotMessageSearch({
           aria-label={title}
           aria-expanded={open}
           aria-controls={open ? id : undefined}
+          className={triggerClassName}
           onClick={() => (open ? close() : setOpen(true))}
         >
           <Search />
@@ -149,7 +152,7 @@ export function BotMessageSearch({
             aria-label={title}
             placeholder={title}
             value={query}
-            className="min-w-0 flex-1 rounded-[var(--r-lg)] border bg-background px-[var(--s2u)] text-sm min-h-[var(--sz-control-lg)] focus-visible:outline-ring [&::-webkit-search-cancel-button]:hidden"
+            className="min-w-0 flex-1 rounded-[var(--r-lg)] border bg-background px-[var(--s2u)] text-sm min-h-[var(--sz-control-lg)] focus-visible:outline-[1.5px] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[-1.5px] [&::-webkit-search-cancel-button]:hidden"
             onChange={(event) => {
               setQuery(event.target.value);
               setCurrent(null);
