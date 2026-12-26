@@ -9,6 +9,7 @@ import com.agentflow.mobile.core.network.api.PersonalAssistApi
 import com.agentflow.mobile.core.network.api.SessionWorkItemsApi
 import com.agentflow.mobile.core.network.api.ReplyStyleApi
 import com.agentflow.mobile.core.network.api.ReviewConfigApi
+import com.agentflow.mobile.core.network.api.SwarmBatchApi
 import com.agentflow.mobile.core.network.api.WorkspaceApi
 import com.agentflow.mobile.core.network.api.UnauthenticatedAgentFlowApiService
 import com.agentflow.mobile.core.network.api.createOutboundSendApi
@@ -133,6 +134,11 @@ object NetworkModule {
     @Singleton
     fun provideSessionWorkItemsApi(retrofit: Retrofit): SessionWorkItemsApi =
         retrofit.create(SessionWorkItemsApi::class.java)
+
+    @Provides
+    @Singleton
+    fun provideSwarmBatchApi(retrofit: Retrofit): SwarmBatchApi =
+        retrofit.create(SwarmBatchApi::class.java)
 
     @Provides
     @Singleton

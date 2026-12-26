@@ -59,11 +59,13 @@ public struct NotificationItem: Identifiable, Sendable, Equatable, Hashable {
     public let isApproval: Bool
     public let sessionId: String?
     public let projectId: String?
+    public let requestId: String?
+    public let status: String?
     public let isOpen: Bool
 
     public var isProtectedForSift: Bool {
         if isApproval || kind == .needsYou { return true }
-        if id.hasPrefix("af:") { return true }
+        if id.hasPrefix("af:") || id.hasPrefix("wreq-") { return true }
         guard let raw = rawKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !raw.isEmpty else {
             return false
@@ -81,11 +83,15 @@ public struct NotificationItem: Identifiable, Sendable, Equatable, Hashable {
         isApproval: Bool = false,
         sessionId: String? = nil,
         projectId: String? = nil,
+        requestId: String? = nil,
+        status: String? = nil,
         isOpen: Bool = true
     ) {
         self.isApproval = isApproval
         self.sessionId = sessionId
         self.projectId = projectId
+        self.requestId = requestId
+        self.status = status
         self.isOpen = isOpen
         self.rawKind = rawKind
         self.id = id
@@ -127,6 +133,8 @@ public struct NotificationsState: Sendable, Equatable {
     public var filter: NotificationFilter
     public var isLoading: Bool
     public var errorMessage: String?
+    public var mutatingIds: Set<String>
+    public var actionError: String?
     public var dismissingIds: Set<String> = []
     public var dismissNotice: String?
     public fileprivate(set) var snapshotRevision: Int = 0
@@ -138,7 +146,9 @@ public struct NotificationsState: Sendable, Equatable {
         lastReadAt: Date? = nil,
         filter: NotificationFilter = .all,
         isLoading: Bool = false,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        mutatingIds: Set<String> = [],
+        actionError: String? = nil
     ) {
         self.items = items
         self.readIds = readIds
@@ -146,6 +156,8 @@ public struct NotificationsState: Sendable, Equatable {
         self.filter = filter
         self.isLoading = isLoading
         self.errorMessage = errorMessage
+        self.mutatingIds = mutatingIds
+        self.actionError = actionError
     }
 
     public var unreadCount: Int {
@@ -187,6 +199,11 @@ public enum NotificationsIntent: Sendable, Equatable {
     case markRead(String)
     case markAllRead
     case dismiss(String)
+    case resolve(String)
+    case retry(String)
+    case actionSucceeded(id: String)
+    case actionFailed(id: String, message: String)
+    case clearActionError
     case dismissed(id: String, result: InboxDismissResult)
     case dismissFailed(id: String, message: String)
     case clearDismissNotice
@@ -198,6 +215,8 @@ public enum NotificationsEffect: Sendable, Equatable {
     case persistReadIds(Set<String>)
     case persistLastRead(Date?)
     case dismissNotification(id: String)
+    case resolveNotification(id: String)
+    case retryNotification(id: String)
 }
 
 public struct NotificationsReducer: MviReducer {
@@ -230,8 +249,10 @@ public struct NotificationsReducer: MviReducer {
                 case (.none, .none): return $0.id < $1.id
                 }
             }
-            next.readIds = next.readIds.intersection(Set(items.map(\.id)))
-            next.dismissingIds = next.dismissingIds.intersection(Set(items.map(\.id)))
+            let loadedIds = Set(items.map(\.id))
+            next.readIds = next.readIds.intersection(loadedIds)
+            next.dismissingIds = next.dismissingIds.intersection(loadedIds)
+            next.mutatingIds = next.mutatingIds.intersection(loadedIds)
             next.snapshotRevision += 1
             if !next.visibleFilters.contains(next.filter) { next.filter = .all }
             return ReduceResult(state: next, effects: [.persistReadIds(next.readIds)])
@@ -270,12 +291,44 @@ public struct NotificationsReducer: MviReducer {
             return ReduceResult(state: next, effects: [.persistReadIds(next.readIds), .persistLastRead(next.lastReadAt)])
         case .dismiss(let id):
             guard next.items.contains(where: { $0.id == id }),
-                  !next.dismissingIds.contains(id) else {
+                  !next.dismissingIds.contains(id),
+                  !next.mutatingIds.contains(id) else {
                 return ReduceResult(state: next)
             }
             next.dismissingIds.insert(id)
             next.dismissNotice = nil
             return ReduceResult(state: next, effects: [.dismissNotification(id: id)])
+        case .resolve(let id):
+            guard next.items.contains(where: { $0.id == id }),
+                  !next.mutatingIds.contains(id),
+                  !next.dismissingIds.contains(id) else {
+                return ReduceResult(state: next)
+            }
+            next.mutatingIds.insert(id)
+            next.actionError = nil
+            return ReduceResult(state: next, effects: [.resolveNotification(id: id)])
+        case .retry(let id):
+            guard next.items.contains(where: { $0.id == id }),
+                  !next.mutatingIds.contains(id),
+                  !next.dismissingIds.contains(id) else {
+                return ReduceResult(state: next)
+            }
+            next.mutatingIds.insert(id)
+            next.actionError = nil
+            return ReduceResult(state: next, effects: [.retryNotification(id: id)])
+        case .actionSucceeded(let id):
+            next.mutatingIds.remove(id)
+            next.actionError = nil
+            next.isLoading = true
+            next.loadGeneration += 1
+            return ReduceResult(state: next, effects: [.fetchNotifications(generation: next.loadGeneration)])
+        case .actionFailed(let id, let message):
+            next.mutatingIds.remove(id)
+            next.actionError = message
+            return ReduceResult(state: next)
+        case .clearActionError:
+            next.actionError = nil
+            return ReduceResult(state: next)
         case .dismissed(let id, let result):
             next.dismissingIds.remove(id)
             if result.skippedAfIds.contains(id) {
@@ -1919,9 +1972,11 @@ public struct PairedDevice: Identifiable, Sendable, Equatable, Hashable {
     public let scope: String?
     /// The server's `biometricKeyRegistered`; nil when the server did not report it.
     public let biometricKeyRegistered: Bool?
+    public let projectIds: [String]?
 
-    public init(id: String, label: String, lastSeenAt: Date?, isCurrent: Bool, scope: String? = nil, biometricKeyRegistered: Bool? = nil) {
+    public init(id: String, label: String, lastSeenAt: Date?, isCurrent: Bool, scope: String? = nil, biometricKeyRegistered: Bool? = nil, projectIds: [String]? = nil) {
         self.biometricKeyRegistered = biometricKeyRegistered
+        self.projectIds = projectIds
         self.id = id
         self.label = label
         self.lastSeenAt = lastSeenAt

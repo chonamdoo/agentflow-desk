@@ -187,6 +187,7 @@ import com.agentflow.mobile.domain.usecase.ToggleGlobalHaltUseCase
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -3577,6 +3578,8 @@ class UsageViewModel @Inject constructor(
 ) : ViewModel() {
     suspend fun sessionUsage(host: HostProfile, id: String) = usageRepository.sessionUsage(host, id)
 
+    suspend fun completionCheckUsage(host: HostProfile, id: String) = usageRepository.completionCheckUsage(host, id)
+
     suspend fun composerDirectory(
         host: HostProfile,
         target: ComposerDirectoryTarget,
@@ -3676,6 +3679,12 @@ class SettingsViewModel @Inject constructor(
     private val approvalsChangedChannel = Channel<Unit>(Channel.CONFLATED)
     val approvalsChanges: Flow<Unit> = approvalsChangedChannel.receiveAsFlow()
 
+    private val swarmBatchRefreshChannel = Channel<String>(
+        capacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val swarmBatchRefreshSignals: Flow<String> = swarmBatchRefreshChannel.receiveAsFlow()
+
     private var failoverSnapshot = AccountFailoverSnapshot()
     private var providerErrors = emptyMap<ProviderId, String?>()
     private var realtimeJob: Job? = null
@@ -3738,8 +3747,12 @@ class SettingsViewModel @Inject constructor(
                     is DeskRealtimeEvent.ProvidersUpdated,
                     is DeskRealtimeEvent.SettingsUpdated,
                     -> loadAccountFailover()
-                    is DeskRealtimeEvent.Reconnected -> reconnectResyncChannel.trySend(Unit)
+                    is DeskRealtimeEvent.Reconnected -> {
+                        reconnectResyncChannel.trySend(Unit)
+                        swarmBatchRefreshChannel.trySend("")
+                    }
                     is DeskRealtimeEvent.BotApprovalsChanged -> approvalsChangedChannel.trySend(Unit)
+                    is DeskRealtimeEvent.SwarmBatchUpdated -> swarmBatchRefreshChannel.trySend(event.projectId.orEmpty())
                     else -> Unit
                 }
             }

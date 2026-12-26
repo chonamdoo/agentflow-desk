@@ -6,6 +6,26 @@ public struct ChannelPairingsDTO: Decodable, Sendable {
     public let pending: [PendingChannelDTO]
 }
 
+public struct ChannelActionTicketDTO: Decodable, Sendable {
+    public let actionId: String
+    public let recordId: String
+    public let provider: String
+    public let channelId: String
+    public let project: String
+    public let run: String
+    public let actionKey: String
+    public let op: String
+    public let choiceIndex: Int?
+    public let choiceKey: String?
+    public let createdAt: String
+    public let expiresAt: String
+    public let consumedAt: String?
+}
+
+public struct ChannelTicketsResponseDTO: Decodable, Sendable {
+    public let tickets: [ChannelActionTicketDTO]
+}
+
 public struct PairedChannelDTO: Decodable, Sendable {
     public let id: String
     public let provider: String
@@ -343,6 +363,26 @@ public struct HarnessProgressDTO: Decodable, Sendable {
 }
 
 public enum Wave3ParityMapper {
+    public static func mapChannelTickets(_ dto: ChannelTicketsResponseDTO) -> [ChannelActionTicketSummary] {
+        dto.tickets.map { item in
+            ChannelActionTicketSummary(
+                actionId: item.actionId,
+                recordId: item.recordId,
+                provider: item.provider,
+                channelId: item.channelId,
+                project: item.project,
+                run: item.run,
+                actionKey: item.actionKey,
+                op: item.op,
+                choiceIndex: item.choiceIndex,
+                choiceKey: item.choiceKey,
+                createdAt: item.createdAt,
+                expiresAt: item.expiresAt,
+                consumedAt: item.consumedAt
+            )
+        }
+    }
+
     public static func mapChannelPairings(_ dto: ChannelPairingsDTO) -> ChannelPairingsOverview {
         ChannelPairingsOverview(
             pairings: dto.pairings.map { item in

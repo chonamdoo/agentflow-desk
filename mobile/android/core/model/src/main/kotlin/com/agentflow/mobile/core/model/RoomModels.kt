@@ -449,6 +449,16 @@ sealed interface DeskRealtimeEvent {
     ) : DeskRealtimeEvent
 
     @Immutable
+    data class SwarmBatchUpdated(
+        val action: String? = null,
+        val projectId: String? = null,
+        val batchId: String? = null,
+        val planSha: String? = null,
+        val state: String? = null,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
     data class SubagentItemUpdated(
         val sessionId: String,
         val eventType: String,

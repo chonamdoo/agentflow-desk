@@ -14,8 +14,9 @@ use af_desk_db_core::DbError;
 use af_desk_db_core::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 
 pub use af_desk_db_core::{
-    SessionWorkItemRecord, WORK_ITEM_STATUS_BLOCKED, WORK_ITEM_STATUS_DROPPED_BY_USER,
-    WORK_ITEM_STATUS_IN_PROGRESS, WORK_ITEM_STATUS_OPEN, WORK_ITEM_STATUS_VERIFIED_DONE,
+    SessionWorkItemDoneReport, SessionWorkItemRecord, WORK_ITEM_STATUS_BLOCKED,
+    WORK_ITEM_STATUS_DROPPED_BY_USER, WORK_ITEM_STATUS_IN_PROGRESS, WORK_ITEM_STATUS_OPEN,
+    WORK_ITEM_STATUS_VERIFIED_DONE,
 };
 /// Canonical `evidence_ref` recorded when a user confirms completion from the UI.
 pub const WORK_ITEM_USER_CONFIRMED_EVIDENCE: &str = "user_confirmed";
@@ -84,6 +85,7 @@ const MAX_ASSIGNEE_CHARS: usize = 128;
 const MAX_DEPENDS_ON_ITEMS: usize = 32;
 const MAX_VERBATIM_CONSTRAINT_CHARS: usize = 2_000;
 const MAX_EVIDENCE_REF_CHARS: usize = 1_000;
+const MAX_DONE_EVIDENCE_CHARS: usize = 2_000;
 const MAX_WORK_ITEM_ID_CHARS: usize = 128;
 const MAX_IDEMPOTENCY_KEY_CHARS: usize = 128;
 
@@ -279,6 +281,7 @@ pub struct UpsertSessionWorkItemInput {
 pub struct TransitionSessionWorkItemInput {
     pub status: Option<String>,
     pub evidence_ref: Option<Option<String>>,
+    pub done_evidence: Option<String>,
     pub title: Option<String>,
     pub assignee: Option<Option<String>>,
     pub depends_on: Option<Vec<String>>,
@@ -496,6 +499,8 @@ pub fn ensure_work_items_schema(conn: &Connection) -> Result<(), DbError> {
             verbatim_constraint TEXT,
             status TEXT NOT NULL,
             evidence_ref TEXT,
+            done_report_evidence TEXT,
+            done_report_at TEXT,
             revision INTEGER NOT NULL DEFAULT 1,
             pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
             human_protected INTEGER NOT NULL DEFAULT 1 CHECK (human_protected IN (0, 1)),
@@ -563,6 +568,16 @@ pub fn ensure_work_items_schema(conn: &Connection) -> Result<(), DbError> {
         } else {
             "NULL"
         };
+        let done_report_evidence_expr = if legacy_cols.contains("done_report_evidence") {
+            "done_report_evidence"
+        } else {
+            "NULL"
+        };
+        let done_report_at_expr = if legacy_cols.contains("done_report_at") {
+            "done_report_at"
+        } else {
+            "NULL"
+        };
         let migrate_sql = format!(
             "ALTER TABLE session_work_items RENAME TO session_work_items_legacy;
             CREATE TABLE session_work_items (
@@ -576,6 +591,8 @@ pub fn ensure_work_items_schema(conn: &Connection) -> Result<(), DbError> {
                 verbatim_constraint TEXT,
                 status TEXT NOT NULL,
                 evidence_ref TEXT,
+                done_report_evidence TEXT,
+                done_report_at TEXT,
                 revision INTEGER NOT NULL DEFAULT 1,
                 pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
                 human_protected INTEGER NOT NULL DEFAULT 1 CHECK (human_protected IN (0, 1)),
@@ -590,8 +607,8 @@ pub fn ensure_work_items_schema(conn: &Connection) -> Result<(), DbError> {
                 CHECK (revision >= 1)
             );
             INSERT INTO session_work_items
-                (id, session_id, project_id, origin_turn_seq, title, assignee, depends_on_json, verbatim_constraint, status, evidence_ref, revision, pinned, human_protected, last_editor, ai_edit_allowed, last_human_edit_at, created_at, updated_at)
-            SELECT id, session_id, project_id, origin_turn_seq, title, {assignee_expr}, {depends_expr}, verbatim_constraint, status, evidence_ref, {revision_expr}, {pinned_expr}, {human_protected_expr}, {last_editor_expr}, {ai_edit_allowed_expr}, {last_human_edit_at_expr}, created_at, updated_at
+                (id, session_id, project_id, origin_turn_seq, title, assignee, depends_on_json, verbatim_constraint, status, evidence_ref, done_report_evidence, done_report_at, revision, pinned, human_protected, last_editor, ai_edit_allowed, last_human_edit_at, created_at, updated_at)
+            SELECT id, session_id, project_id, origin_turn_seq, title, {assignee_expr}, {depends_expr}, verbatim_constraint, status, evidence_ref, {done_report_evidence_expr}, {done_report_at_expr}, {revision_expr}, {pinned_expr}, {human_protected_expr}, {last_editor_expr}, {ai_edit_allowed_expr}, {last_human_edit_at_expr}, created_at, updated_at
             FROM session_work_items_legacy;
             DROP TABLE session_work_items_legacy;"
         );
@@ -640,6 +657,12 @@ pub fn ensure_work_items_schema(conn: &Connection) -> Result<(), DbError> {
     if !existing_cols.contains("last_human_edit_at") {
         conn.execute_batch("ALTER TABLE session_work_items ADD COLUMN last_human_edit_at TEXT;")?;
         needs_protection_backfill = true;
+    }
+    if !existing_cols.contains("done_report_evidence") {
+        conn.execute_batch("ALTER TABLE session_work_items ADD COLUMN done_report_evidence TEXT;")?;
+    }
+    if !existing_cols.contains("done_report_at") {
+        conn.execute_batch("ALTER TABLE session_work_items ADD COLUMN done_report_at TEXT;")?;
     }
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_session_work_items_session_order
@@ -951,6 +974,37 @@ fn resolve_next_evidence(
     Ok(candidate)
 }
 
+fn normalize_done_evidence_input(raw: &str) -> Result<String, DbError> {
+    if raw.chars().count() > MAX_DONE_EVIDENCE_CHARS {
+        return Err(DbError::InvalidInput {
+            code: ERR_WORK_ITEM_EVIDENCE_TOO_LONG,
+            message: format!("doneEvidence must be at most {MAX_DONE_EVIDENCE_CHARS} characters"),
+        });
+    }
+    let trimmed_raw = raw.trim();
+    if trimmed_raw.is_empty() {
+        return Err(DbError::InvalidInput {
+            code: ERR_EVIDENCE_REQUIRED_FOR_COMPLETION,
+            message: "doneEvidence must be a non-empty string".to_string(),
+        });
+    }
+    let redacted = redact_sensitive_text_untruncated(trimmed_raw);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return Err(DbError::InvalidInput {
+            code: ERR_EVIDENCE_REQUIRED_FOR_COMPLETION,
+            message: "doneEvidence must be a non-empty string".to_string(),
+        });
+    }
+    if trimmed.chars().count() > MAX_DONE_EVIDENCE_CHARS {
+        return Err(DbError::InvalidInput {
+            code: ERR_WORK_ITEM_EVIDENCE_TOO_LONG,
+            message: format!("doneEvidence must be at most {MAX_DONE_EVIDENCE_CHARS} characters"),
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
 struct ProtectionOverrideInput {
     pinned: Option<bool>,
     human_protected: Option<bool>,
@@ -1090,9 +1144,29 @@ fn list_session_work_item_protections_on_conn(
     Ok(out)
 }
 
+fn optional_text_lossy(row: &rusqlite::Row<'_>, idx: usize) -> Option<String> {
+    row.get_ref(idx)
+        .ok()
+        .and_then(|value| value.as_str().ok())
+        .map(ToOwned::to_owned)
+}
+
 fn row_to_work_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionWorkItemRecord> {
     let depends_raw: Option<String> = row.get(6)?;
     let revision: i64 = row.get(10)?;
+    let done_report_evidence = optional_text_lossy(row, 13);
+    let done_report_at = optional_text_lossy(row, 14);
+    let done_report = match (done_report_evidence, done_report_at) {
+        (Some(evidence), Some(reported_at))
+            if !evidence.trim().is_empty() && !reported_at.trim().is_empty() =>
+        {
+            Some(SessionWorkItemDoneReport {
+                evidence,
+                reported_at,
+            })
+        }
+        _ => None,
+    };
     Ok(SessionWorkItemRecord {
         id: row.get(0)?,
         session_id: row.get(1)?,
@@ -1104,6 +1178,7 @@ fn row_to_work_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionWorkItem
         verbatim_constraint: row.get(7)?,
         status: row.get(8)?,
         evidence_ref: row.get(9)?,
+        done_report,
         revision: revision.max(1),
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
@@ -1131,7 +1206,7 @@ fn row_to_history_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionWork
     })
 }
 
-const WORK_ITEM_SELECT_COLUMNS: &str = "id, session_id, project_id, origin_turn_seq, title, assignee, depends_on_json, verbatim_constraint, status, evidence_ref, revision, created_at, updated_at";
+const WORK_ITEM_SELECT_COLUMNS: &str = "id, session_id, project_id, origin_turn_seq, title, assignee, depends_on_json, verbatim_constraint, status, evidence_ref, revision, created_at, updated_at, done_report_evidence, done_report_at";
 
 const WORK_ITEM_PRIORITY_ORDER_SQL: &str = "CASE status \
     WHEN 'in_progress' THEN 0 \
@@ -1758,6 +1833,13 @@ fn upsert_session_work_item_on_tx(
             .or(existing.project_id.clone())
             .or(session.project_id.clone());
 
+        let next_done_report =
+            if next_status != existing.status || validated.title != existing.title {
+                None
+            } else {
+                existing.done_report.clone()
+            };
+
         let content_changed = next_project_id != existing.project_id
             || next_origin_seq != existing.origin_turn_seq
             || validated.title != existing.title
@@ -1765,7 +1847,8 @@ fn upsert_session_work_item_on_tx(
             || next_depends_on != existing.depends_on
             || next_constraint != existing.verbatim_constraint
             || next_status != existing.status
-            || next_evidence != existing.evidence_ref;
+            || next_evidence != existing.evidence_ref
+            || next_done_report != existing.done_report;
         let next_protection = existing_protection.for_update(
             validated.actor,
             validated.pinned,
@@ -1790,6 +1873,8 @@ fn upsert_session_work_item_on_tx(
         }
 
         let next_depends_json = encode_depends_on_json(&next_depends_on);
+        let next_done_report_evidence = next_done_report.as_ref().map(|r| r.evidence.as_str());
+        let next_done_report_at = next_done_report.as_ref().map(|r| r.reported_at.as_str());
         tx.execute(
             "UPDATE session_work_items
              SET project_id = ?2,
@@ -1800,14 +1885,16 @@ fn upsert_session_work_item_on_tx(
                  verbatim_constraint = ?7,
                  status = ?8,
                  evidence_ref = ?9,
+                 done_report_evidence = ?10,
+                 done_report_at = ?11,
                  revision = revision + 1,
-                 pinned = ?10,
-                 human_protected = ?11,
-                 last_editor = ?12,
-                 ai_edit_allowed = ?13,
-                 last_human_edit_at = ?14,
-                 updated_at = ?15
-             WHERE session_id = ?16 AND id = ?1",
+                 pinned = ?12,
+                 human_protected = ?13,
+                 last_editor = ?14,
+                 ai_edit_allowed = ?15,
+                 last_human_edit_at = ?16,
+                 updated_at = ?17
+             WHERE session_id = ?18 AND id = ?1",
             params![
                 item_id,
                 next_project_id,
@@ -1818,6 +1905,8 @@ fn upsert_session_work_item_on_tx(
                 next_constraint,
                 next_status,
                 next_evidence,
+                next_done_report_evidence,
+                next_done_report_at,
                 i64::from(next_protection.pinned),
                 i64::from(next_protection.human_protected),
                 next_protection.last_editor,
@@ -1934,8 +2023,8 @@ fn upsert_session_work_item_on_tx(
 
     tx.execute(
         "INSERT INTO session_work_items
-         (id, session_id, project_id, origin_turn_seq, title, assignee, depends_on_json, verbatim_constraint, status, evidence_ref, revision, pinned, human_protected, last_editor, ai_edit_allowed, last_human_edit_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+         (id, session_id, project_id, origin_turn_seq, title, assignee, depends_on_json, verbatim_constraint, status, evidence_ref, done_report_evidence, done_report_at, revision, pinned, human_protected, last_editor, ai_edit_allowed, last_human_edit_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, 1, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             id,
             session_id,
@@ -2192,6 +2281,7 @@ struct PreparedTransitionInput {
     provided_assignee: Option<Option<String>>,
     provided_depends_on: Option<Vec<String>>,
     provided_evidence: Option<Option<String>>,
+    provided_done_evidence: Option<String>,
     provided_constraint: Option<Option<String>>,
     expected_revision: Option<i64>,
     idempotency_key: Option<String>,
@@ -2237,6 +2327,18 @@ fn prepare_transition_input(
         )?),
         None => None,
     };
+    let provided_done_evidence = match input.done_evidence.as_deref() {
+        Some(raw) => {
+            if input.actor != WorkItemActor::AgentMcp {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_work_item_evidence",
+                    message: "doneEvidence is only accepted on agent MCP transitions".to_string(),
+                });
+            }
+            Some(normalize_done_evidence_input(raw)?)
+        }
+        None => None,
+    };
     let provided_constraint = match &input.verbatim_constraint {
         Some(explicit) => Some(normalize_optional_text(
             explicit.as_deref(),
@@ -2260,6 +2362,9 @@ fn prepare_transition_input(
         "allowReopen": input.allow_reopen,
         "actor": input.actor.as_str(),
     });
+    if let Some(ref evidence) = provided_done_evidence {
+        fp["doneEvidence"] = json!(evidence);
+    }
     insert_protection_flags_for_fingerprint(
         &mut fp,
         input.pinned,
@@ -2273,6 +2378,7 @@ fn prepare_transition_input(
         provided_assignee,
         provided_depends_on,
         provided_evidence,
+        provided_done_evidence,
         provided_constraint,
         expected_revision,
         idempotency_key,
@@ -2386,6 +2492,26 @@ fn transition_with_receipt_on_tx(
             ai_edit_allowed: prepared.ai_edit_allowed,
         },
     )?;
+    if let Some(ref done_ev) = prepared.provided_done_evidence {
+        enforce_actor_status_and_evidence_policy(
+            prepared.actor,
+            next_status,
+            Some(done_ev.as_str()),
+        )?;
+        if next_status != WORK_ITEM_STATUS_IN_PROGRESS {
+            return Err(DbError::InvalidInput {
+                code: "invalid_work_item_evidence",
+                message: "doneEvidence is only allowed when status is in_progress".to_string(),
+            });
+        }
+        if is_provider_checklist_evidence_ref(done_ev) {
+            return Err(DbError::InvalidInput {
+                code: ERR_PROVIDER_CHECKLIST_NOT_EVIDENCE,
+                message: "Provider checklist output (todo_list / TodoWrite) is not verified completion evidence and does not grant run.done."
+                    .to_string(),
+            });
+        }
+    }
     let next_evidence = resolve_next_evidence(
         Some(&existing),
         next_status,
@@ -2422,12 +2548,26 @@ fn transition_with_receipt_on_tx(
     };
 
     let now = now_iso();
+    let next_done_report = match prepared.provided_done_evidence.as_ref() {
+        Some(evidence) => Some(SessionWorkItemDoneReport {
+            evidence: evidence.clone(),
+            reported_at: now.clone(),
+        }),
+        None if prepared.actor == WorkItemActor::UserHost
+            && prepared.requested_status.is_none()
+            && next_title == existing.title =>
+        {
+            existing.done_report.clone()
+        }
+        None => None,
+    };
     let content_changed = next_title != existing.title
         || next_assignee != existing.assignee
         || next_depends_on != existing.depends_on
         || next_constraint != existing.verbatim_constraint
         || next_status != existing.status
-        || next_evidence != existing.evidence_ref;
+        || next_evidence != existing.evidence_ref
+        || next_done_report != existing.done_report;
     let next_protection = existing_protection.for_update(
         prepared.actor,
         prepared.pinned,
@@ -2467,6 +2607,8 @@ fn transition_with_receipt_on_tx(
     }
 
     let next_depends_json = encode_depends_on_json(&next_depends_on);
+    let next_done_report_evidence = next_done_report.as_ref().map(|r| r.evidence.as_str());
+    let next_done_report_at = next_done_report.as_ref().map(|r| r.reported_at.as_str());
     tx.execute(
         "UPDATE session_work_items
          SET title = ?2,
@@ -2475,14 +2617,16 @@ fn transition_with_receipt_on_tx(
              verbatim_constraint = ?5,
              status = ?6,
              evidence_ref = ?7,
+             done_report_evidence = ?8,
+             done_report_at = ?9,
              revision = revision + 1,
-             pinned = ?8,
-             human_protected = ?9,
-             last_editor = ?10,
-             ai_edit_allowed = ?11,
-             last_human_edit_at = ?12,
-             updated_at = ?13
-         WHERE session_id = ?14 AND id = ?1",
+             pinned = ?10,
+             human_protected = ?11,
+             last_editor = ?12,
+             ai_edit_allowed = ?13,
+             last_human_edit_at = ?14,
+             updated_at = ?15
+         WHERE session_id = ?16 AND id = ?1",
         params![
             item_id,
             next_title,
@@ -2491,6 +2635,8 @@ fn transition_with_receipt_on_tx(
             next_constraint,
             next_status,
             next_evidence,
+            next_done_report_evidence,
+            next_done_report_at,
             i64::from(next_protection.pinned),
             i64::from(next_protection.human_protected),
             next_protection.last_editor,

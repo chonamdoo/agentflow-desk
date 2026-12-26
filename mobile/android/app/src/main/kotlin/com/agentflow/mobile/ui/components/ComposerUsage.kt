@@ -42,6 +42,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.CompletionCheckUsage
 import com.agentflow.mobile.core.model.ComposerUsage
 import java.text.NumberFormat
 import kotlin.math.roundToInt
@@ -50,6 +51,7 @@ internal data class ComposerUsageSource(
     val hostId: String,
     val baseUrl: String,
     val pairedAt: Long,
+    val readChecks: suspend (String) -> Result<CompletionCheckUsage?> = { Result.success(null) },
     val read: suspend (String) -> Result<ComposerUsage>,
 )
 
