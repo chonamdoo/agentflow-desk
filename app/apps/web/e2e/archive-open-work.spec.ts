@@ -4,7 +4,24 @@ import { DatabaseSync } from "node:sqlite";
 import { expect, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
-const EVIDENCE_DIR = "/Users/namdoo/.agentflow-orch/evidence/web-2778";
+const evidenceDir = process.env.AF_EVIDENCE_DIR;
+
+async function captureIfRequested(page: Page, name: string) {
+  if (!evidenceDir) return;
+  mkdirSync(evidenceDir, { recursive: true });
+  await page.screenshot({ path: join(evidenceDir, name) });
+}
+
+async function expectNoHorizontalOverflow(page: Page, dialogTestId: string, label: string) {
+  const result = await page.evaluate((id) => {
+    const docOverflow = document.documentElement.scrollWidth - window.innerWidth;
+    const dialog = document.querySelector(`[data-testid="${id}"]`);
+    const dialogOverflow = dialog ? dialog.scrollWidth - dialog.clientWidth : 0;
+    return { docOverflow, dialogOverflow };
+  }, dialogTestId);
+  expect(result.docOverflow, `${label} document overflow`).toBeLessThanOrEqual(1);
+  expect(result.dialogOverflow, `${label} dialog overflow`).toBeLessThanOrEqual(1);
+}
 
 async function apiJson<T>(
   baseUrl: string,
@@ -92,7 +109,6 @@ test("archive and project removal dialogs show open PM work tasks against real s
   browser,
 }) => {
   test.setTimeout(120_000);
-  mkdirSync(EVIDENCE_DIR, { recursive: true });
   const server = await startE2eServer({ useAfStub: true });
 
   try {
@@ -130,6 +146,34 @@ test("archive and project removal dialogs show open PM work tasks against real s
 
     const sliceId = seedOpenPmWorkTask(server.home, projectId, pmSessionId);
 
+    const wtRes = await apiJson<{ session?: { id: string }; sessionId?: string }>(
+      server.url,
+      "POST",
+      "/sessions",
+      server.token,
+      {
+        projectId,
+        role: "agent",
+        provider: "claude",
+        purpose: "Open draft task session",
+      },
+    );
+    expect([200, 201]).toContain(wtRes.status);
+    const wtSessionId = wtRes.json.session?.id ?? wtRes.json.sessionId ?? "";
+    expect(wtSessionId).toBeTruthy();
+
+    const linkDb = new DatabaseSync(join(server.home, "agentflow.db"));
+    try {
+      linkDb
+        .prepare("UPDATE sessions SET parent_session_id = ? WHERE id = ?")
+        .run(pmSessionId, wtSessionId);
+      linkDb
+        .prepare("UPDATE pm_swarm_slices SET session_id = ? WHERE slice_id = ?")
+        .run(wtSessionId, sliceId);
+    } finally {
+      linkDb.close();
+    }
+
     const viewRes = await apiJson<{ schema: string; tasks: { id: string; status: string }[] }>(
       server.url,
       "GET",
@@ -158,9 +202,47 @@ test("archive and project removal dialogs show open PM work tasks against real s
     await expect(mobileDialog).toBeVisible();
     await expect(mobileDialog.getByTestId(`open-work-task-${sliceId}`)).toBeVisible();
     await setTheme(mobilePage, "light");
-    await mobilePage.screenshot({ path: join(EVIDENCE_DIR, "project-remove-light-320.png") });
+    await expectNoHorizontalOverflow(
+      mobilePage,
+      `archive-project-dialog-${projectId}`,
+      "proj light 320",
+    );
+    await captureIfRequested(mobilePage, "project-remove-light-320.png");
     await setTheme(mobilePage, "dark");
-    await mobilePage.screenshot({ path: join(EVIDENCE_DIR, "project-remove-dark-320.png") });
+    await expectNoHorizontalOverflow(
+      mobilePage,
+      `archive-project-dialog-${projectId}`,
+      "proj dark 320",
+    );
+    await captureIfRequested(mobilePage, "project-remove-dark-320.png");
+    await mobilePage.keyboard.press("Escape");
+    await expect(mobileDialog).toBeHidden();
+
+    const mobilePmDelete = mobileGroup.getByTestId(`sidebar-project-task-delete-${wtSessionId}`);
+    await expect(mobilePmDelete).toBeVisible();
+    await mobilePmDelete.click({ force: true });
+    const mobileSessionDialog = mobilePage.getByTestId(`delete-task-dialog-${wtSessionId}`);
+    await expect(mobileSessionDialog).toBeVisible();
+    await expect(mobileSessionDialog.getByTestId("archive-stop-work-tasks-btn")).toContainText(
+      "작업을 멈추고 보관하기",
+    );
+    await expect(mobileSessionDialog.getByTestId("archive-keep-work-tasks-btn")).toContainText(
+      "작업은 두고 보관하기",
+    );
+    await setTheme(mobilePage, "light");
+    await expectNoHorizontalOverflow(
+      mobilePage,
+      `delete-task-dialog-${wtSessionId}`,
+      "session light 320",
+    );
+    await captureIfRequested(mobilePage, "session-archive-light-320.png");
+    await setTheme(mobilePage, "dark");
+    await expectNoHorizontalOverflow(
+      mobilePage,
+      `delete-task-dialog-${wtSessionId}`,
+      "session dark 320",
+    );
+    await captureIfRequested(mobilePage, "session-archive-dark-320.png");
     await mobileCtx.close();
 
     const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
@@ -169,7 +251,42 @@ test("archive and project removal dialogs show open PM work tasks against real s
 
     const group = page.locator("aside").first().locator(`[data-project-id="${projectId}"]`);
     await expect(group).toBeVisible();
-    await group.hover();
+    await page.goto(`${server.url}/sessions/${wtSessionId}`);
+    await page
+      .getByLabel(/더보기|More/)
+      .first()
+      .click();
+    const threadArchiveItem = page.getByTestId("thread-archive-session");
+    await expect(threadArchiveItem).toBeVisible();
+    await threadArchiveItem.click();
+    const headerDialog = page.getByTestId(`delete-task-dialog-${wtSessionId}`);
+    await expect(headerDialog).toBeVisible();
+    await expect(headerDialog.getByTestId("archive-stop-work-tasks-btn")).toContainText(
+      "작업을 멈추고 보관하기",
+    );
+    await expect(headerDialog.getByTestId("archive-keep-work-tasks-btn")).toContainText(
+      "작업은 두고 보관하기",
+    );
+    await setTheme(page, "light");
+    await expectNoHorizontalOverflow(
+      page,
+      `delete-task-dialog-${wtSessionId}`,
+      "session-3btn light 1440",
+    );
+    await captureIfRequested(page, "session-archive-light-1440.png");
+    await setTheme(page, "dark");
+    await expectNoHorizontalOverflow(
+      page,
+      `delete-task-dialog-${wtSessionId}`,
+      "session-3btn dark 1440",
+    );
+    await captureIfRequested(page, "session-archive-dark-1440.png");
+    await page.keyboard.press("Escape");
+    await expect(headerDialog).toBeHidden();
+    await setTheme(page, "light");
+    await openProjectInSidebar(page, server, projectId);
+
+    await group.locator("a").first().hover();
     await group.getByTestId(`sidebar-project-delete-${projectId}`).click();
 
     const dialog = page.getByTestId(`archive-project-dialog-${projectId}`);
@@ -180,18 +297,35 @@ test("archive and project removal dialogs show open PM work tasks against real s
     );
 
     await setTheme(page, "light");
-    await page.screenshot({ path: join(EVIDENCE_DIR, "project-remove-light-1440.png") });
+    await expectNoHorizontalOverflow(
+      page,
+      `archive-project-dialog-${projectId}`,
+      "proj light 1440",
+    );
+    await captureIfRequested(page, "project-remove-light-1440.png");
     await setTheme(page, "dark");
-    await page.screenshot({ path: join(EVIDENCE_DIR, "project-remove-dark-1440.png") });
+    await expectNoHorizontalOverflow(page, `archive-project-dialog-${projectId}`, "proj dark 1440");
+    await captureIfRequested(page, "project-remove-dark-1440.png");
 
-    const removeReq = page.waitForRequest(
-      (req) =>
-        (req.method() === "DELETE" && req.url().endsWith(`/api/projects/${projectId}`)) ||
-        (req.method() === "POST" && req.url().endsWith("/api/af/project-remove")),
+    const removeResPromise = page.waitForResponse(
+      (res) =>
+        (res.request().method() === "DELETE" && res.url().endsWith(`/api/projects/${projectId}`)) ||
+        (res.request().method() === "POST" && res.url().endsWith("/api/af/project-remove")),
     );
     await dialog.getByTestId("archive-project-stop-work-tasks-btn").click();
-    const sent = await removeReq;
-    expect(sent.postDataJSON()).toMatchObject({ workTasks: "stop" });
+    const removeRes = await removeResPromise;
+    expect(removeRes.request().postDataJSON()).toMatchObject({ workTasks: "stop" });
+    expect(removeRes.status()).toBeLessThan(300);
+
+    const db = new DatabaseSync(join(server.home, "agentflow.db"));
+    try {
+      const row = db
+        .prepare("SELECT stopped_at FROM pm_swarm_slices WHERE slice_id = ?")
+        .get(sliceId) as { stopped_at?: string | null } | undefined;
+      expect(row?.stopped_at).toBeTruthy();
+    } finally {
+      db.close();
+    }
     await ctx.close();
   } finally {
     await server.stop();

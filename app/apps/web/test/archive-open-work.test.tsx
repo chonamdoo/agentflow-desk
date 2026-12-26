@@ -1,11 +1,17 @@
 import type { Session, WorkTasksView } from "@codeden/contracts";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import {
+  ArchiveSessionDialog,
+  workTaskStatusLabel,
+} from "@/components/shell/sidebar/archive-open-work-list";
 import { ArchiveProjectDialog } from "@/components/shell/sidebar/archive-project-dialog";
 import { ProjectGroup } from "@/components/shell/sidebar/project-group";
+import { sessionMenuEntries } from "@/components/shell/sidebar/session-menu";
 import { ApiRequestError } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey } from "@/lib/queries";
+import type { SessionActions } from "@/lib/session-actions";
 import { renderWithClient } from "./utils";
 
 function makeWorkTasksView(
@@ -44,7 +50,7 @@ async function createWorkTasksClient() {
 }
 
 describe("archive and project removal with open work tasks (#2778)", () => {
-  it("offers stop-and-archive, keep-and-archive, and cancel when archiving a session with open tasks", async () => {
+  it("offers stop-and-archive, keep-and-archive, and cancel when archiving a session with open tasks and uses Korean labels", async () => {
     const { client, snapshot, project, baseSession } = await createWorkTasksClient();
     const pmSession: Session = {
       ...baseSession,
@@ -71,6 +77,7 @@ describe("archive and project removal with open work tasks (#2778)", () => {
           reason: "cancelled",
           sessionId: null,
         },
+        { id: "task-5", title: "Review draft", status: "needs_review", sessionId: "wt-5" },
       ]),
     );
     const archiveSession = vi.fn(async () => ({
@@ -95,7 +102,14 @@ describe("archive and project removal with open work tasks (#2778)", () => {
     fireEvent.click(deleteBtn);
 
     const dialog = await screen.findByTestId(`delete-task-dialog-${pmSession.id}`);
-    await within(dialog).findByTestId("open-work-task-task-1");
+    const row1 = await within(dialog).findByTestId("open-work-task-task-1");
+    expect(row1.textContent).toContain("진행 중");
+    expect(row1.textContent).not.toContain("running");
+    const row5 = within(dialog).getByTestId("open-work-task-task-5");
+    expect(row5.textContent).toContain("확인 필요");
+    expect(row5.textContent).not.toContain("needs_review");
+    expect(workTaskStatusLabel("waiting")).toBe("대기 중");
+    expect(workTaskStatusLabel("weird_future")).toBe("상태 확인 필요");
     expect(within(dialog).queryByTestId("open-work-task-task-2")).toBeNull();
     expect(within(dialog).queryByTestId("open-work-task-task-3")).toBeNull();
     expect(within(dialog).queryByTestId("open-work-task-task-4")).toBeNull();
@@ -122,26 +136,151 @@ describe("archive and project removal with open work tasks (#2778)", () => {
     });
   });
 
-  it("shows stop-all and cancel for project removal, labels archived parents, and retries on 409 work_tasks_not_stopped", async () => {
+  it("refetches and excludes paused tasks on session 409 work_tasks_not_stopped and retries with stop", async () => {
     const { client, snapshot, project, baseSession } = await createWorkTasksClient();
-    const archivedPm: Session = {
+    const pmSession: Session = {
       ...baseSession,
-      id: "pm-archived-1",
+      id: "pm-retry-1",
       role: "pm",
-      title: "Archived PM",
+      title: "PM retry chat",
       status: "idle",
-      archivedAt: "2026-12-20T00:00:00.000Z",
+      archivedAt: null,
     };
-    const nextSnapshot = {
-      ...snapshot,
-      sessions: [archivedPm],
-    };
+    const nextSnapshot = { ...snapshot, sessions: [pmSession] };
     client.getSnapshot = vi.fn().mockResolvedValue(nextSnapshot);
     client.getSessionWorkTasks = vi
       .fn()
-      .mockResolvedValue(
+      .mockResolvedValueOnce(
+        makeWorkTasksView(pmSession.id, project.id, [
+          { id: "task-a", title: "Already stops", status: "running", sessionId: "wt-a" },
+          { id: "task-b", title: "Stuck task", status: "waiting", sessionId: "wt-b" },
+        ]),
+      )
+      .mockResolvedValueOnce(
+        makeWorkTasksView(pmSession.id, project.id, [
+          { id: "task-a", title: "Already stops", status: "paused", sessionId: "wt-a" },
+          { id: "task-b", title: "Stuck task", status: "waiting", sessionId: "wt-b" },
+        ]),
+      );
+    const archiveSession = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new ApiRequestError(409, "work_tasks_not_stopped", "Some tasks could not be stopped", {
+          conflictBody: { error: { code: "work_tasks_not_stopped" }, openCount: 1 },
+        }),
+      )
+      .mockResolvedValueOnce({
+        session: { ...pmSession, archivedAt: new Date().toISOString() },
+        worktree: { status: "none" as const, message: null },
+      });
+    client.archiveSession = archiveSession;
+
+    const rendered = renderWithClient(
+      <ArchiveSessionDialog
+        sessionId={pmSession.id}
+        projectId={project.id}
+        title={pmSession.title ?? pmSession.purpose}
+        session={pmSession}
+        open
+        onOpenChange={() => undefined}
+      />,
+      client,
+      { withRouter: true },
+    );
+    rendered.queryClient.setQueryData(snapshotKey, nextSnapshot);
+
+    const dialog = await screen.findByTestId(`delete-task-dialog-${pmSession.id}`);
+    await within(dialog).findByTestId("open-work-task-task-a");
+    fireEvent.click(within(dialog).getByTestId("archive-stop-work-tasks-btn"));
+
+    const retryBtn = await within(dialog).findByTestId("archive-retry-stop-btn");
+    await waitFor(() => {
+      expect(within(dialog).queryByTestId("open-work-task-task-a")).toBeNull();
+    });
+    expect(within(dialog).getByTestId("open-work-task-task-b")).toBeTruthy();
+
+    fireEvent.click(retryBtn);
+    await waitFor(() => {
+      expect(archiveSession).toHaveBeenCalledTimes(2);
+    });
+    expect(archiveSession).toHaveBeenLastCalledWith(pmSession.id, {
+      force: false,
+      workTasks: "stop",
+    });
+  });
+
+  it("queries parent work tasks for a work-task child session and filters to its own sessionId", async () => {
+    const { client, snapshot, project, baseSession } = await createWorkTasksClient();
+    const childSession: Session = {
+      ...baseSession,
+      id: "wt-self",
+      role: "agent",
+      parentSessionId: "pm-parent-99",
+      title: "Worker chat",
+      status: "idle",
+      archivedAt: null,
+    };
+    const nextSnapshot = { ...snapshot, sessions: [childSession] };
+    client.getSnapshot = vi.fn().mockResolvedValue(nextSnapshot);
+    const getSessionWorkTasks = vi.fn().mockResolvedValue(
+      makeWorkTasksView("pm-parent-99", project.id, [
+        { id: "task-self", title: "Own task", status: "running", sessionId: "wt-self" },
+        { id: "task-other", title: "Sibling task", status: "running", sessionId: "wt-other" },
+      ]),
+    );
+    client.getSessionWorkTasks = getSessionWorkTasks;
+
+    const rendered = renderWithClient(
+      <ArchiveSessionDialog
+        sessionId={childSession.id}
+        projectId={project.id}
+        title={childSession.title ?? childSession.purpose}
+        session={childSession}
+        open
+        onOpenChange={() => undefined}
+      />,
+      client,
+      { withRouter: true },
+    );
+    rendered.queryClient.setQueryData(snapshotKey, nextSnapshot);
+
+    const dialog = await screen.findByTestId(`delete-task-dialog-${childSession.id}`);
+    await within(dialog).findByTestId("open-work-task-task-self");
+    expect(within(dialog).queryByTestId("open-work-task-task-other")).toBeNull();
+    expect(getSessionWorkTasks).toHaveBeenCalledWith("pm-parent-99");
+  });
+
+  it("shows stop-all and cancel for project removal, merges archived PMs, refetches on 409, and retries with stop", async () => {
+    const { client, snapshot, project, baseSession } = await createWorkTasksClient();
+    const archivedPm: Session = {
+      ...baseSession,
+      id: "pm-archived-old",
+      role: "pm",
+      title: "Old Archived PM",
+      status: "idle",
+      archivedAt: "2026-11-01T00:00:00.000Z",
+    };
+    const nextSnapshot = {
+      ...snapshot,
+      sessions: [],
+    };
+    client.getSnapshot = vi.fn().mockResolvedValue(nextSnapshot);
+    client.listArchivedSessions = vi.fn().mockResolvedValue({
+      sessions: [archivedPm],
+      nextCursor: null,
+    });
+    client.getSessionWorkTasks = vi
+      .fn()
+      .mockResolvedValueOnce(
         makeWorkTasksView(archivedPm.id, project.id, [
           { id: "task-9", title: "Release prep", status: "needs_review", sessionId: "wt-9" },
+          { id: "task-10", title: "Old draft", status: "running", sessionId: "wt-10" },
+        ]),
+      )
+      .mockResolvedValueOnce(
+        makeWorkTasksView(archivedPm.id, project.id, [
+          { id: "task-9", title: "Release prep", status: "needs_review", sessionId: "wt-9" },
+          { id: "task-10", title: "Old draft", status: "paused", sessionId: "wt-10" },
         ]),
       );
     const archiveProject = vi
@@ -155,12 +294,7 @@ describe("archive and project removal with open work tasks (#2778)", () => {
     client.archiveProject = archiveProject;
 
     const rendered = renderWithClient(
-      <ArchiveProjectDialog
-        project={project}
-        sessions={[]}
-        open
-        onOpenChange={() => undefined}
-      />,
+      <ArchiveProjectDialog project={project} sessions={[]} open onOpenChange={() => undefined} />,
       client,
       { withRouter: true },
     );
@@ -177,6 +311,10 @@ describe("archive and project removal with open work tasks (#2778)", () => {
 
     fireEvent.click(stopAllBtn);
     await within(dialog).findByTestId("archive-project-retry-stop-btn");
+    await waitFor(() => {
+      expect(within(dialog).queryByTestId("open-work-task-task-10")).toBeNull();
+    });
+    expect(within(dialog).getByTestId("open-work-task-task-9")).toBeTruthy();
     expect(
       within(dialog).getByTestId("archive-project-open-work-list-error").textContent,
     ).toContain("1개");
@@ -186,6 +324,149 @@ describe("archive and project removal with open work tasks (#2778)", () => {
     await waitFor(() => {
       expect(archiveProject).toHaveBeenCalledTimes(2);
     });
+    expect(archiveProject).toHaveBeenLastCalledWith(project.id, { workTasks: "stop" });
+  });
+
+  it("passes workTasks stop to afOp project-remove for af projects and ignores non-work_tasks 409 conflicts", async () => {
+    const { client, snapshot, project, baseSession } = await createWorkTasksClient();
+    const pmSession: Session = {
+      ...baseSession,
+      id: "pm-af-1",
+      role: "pm",
+      title: "AF PM",
+      status: "idle",
+      archivedAt: null,
+    };
+    const nextSnapshot = { ...snapshot, sessions: [pmSession] };
+    client.getSnapshot = vi.fn().mockResolvedValue(nextSnapshot);
+    client.getSessionWorkTasks = vi
+      .fn()
+      .mockResolvedValue(
+        makeWorkTasksView(pmSession.id, project.id, [
+          { id: "task-af", title: "AF task", status: "running", sessionId: "wt-af" },
+        ]),
+      );
+    const afOp = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiRequestError(409, "turn_running", "Busy"))
+      .mockResolvedValueOnce({ code: 0, stdout: "", stderr: "", timedOut: false });
+    client.afOp = afOp;
+
+    const rendered = renderWithClient(
+      <ArchiveProjectDialog
+        project={project}
+        sessions={[pmSession]}
+        isAfProject
+        open
+        onOpenChange={() => undefined}
+      />,
+      client,
+      { withRouter: true },
+    );
+    rendered.queryClient.setQueryData(snapshotKey, nextSnapshot);
+
+    const dialog = await screen.findByTestId(`archive-project-dialog-${project.id}`);
+    const stopAllBtn = await within(dialog).findByTestId("archive-project-stop-work-tasks-btn");
+    fireEvent.click(stopAllBtn);
+    await waitFor(() => {
+      expect(afOp).toHaveBeenCalledWith("project-remove", { id: project.id, workTasks: "stop" });
+    });
+    expect(within(dialog).queryByTestId("archive-project-retry-stop-btn")).toBeNull();
+
+    fireEvent.click(stopAllBtn);
+    await waitFor(() => {
+      expect(afOp).toHaveBeenCalledTimes(2);
+    });
+    expect(afOp).toHaveBeenLastCalledWith("project-remove", { id: project.id, workTasks: "stop" });
+  });
+
+  it("disables confirm while checking open work and shows error instead of empty list on failure", async () => {
+    const { client, snapshot, project, baseSession } = await createWorkTasksClient();
+    const pmSession: Session = {
+      ...baseSession,
+      id: "pm-err-1",
+      role: "pm",
+      title: "PM err",
+      status: "idle",
+      archivedAt: null,
+    };
+    const nextSnapshot = { ...snapshot, sessions: [pmSession] };
+    client.getSnapshot = vi.fn().mockResolvedValue(nextSnapshot);
+    const deferred = Promise.withResolvers<WorkTasksView | null>();
+    client.getSessionWorkTasks = vi.fn(() => deferred.promise);
+
+    const rendered = renderWithClient(
+      <ArchiveProjectDialog
+        project={project}
+        sessions={[pmSession]}
+        open
+        onOpenChange={() => undefined}
+      />,
+      client,
+      { withRouter: true },
+    );
+    rendered.queryClient.setQueryData(snapshotKey, nextSnapshot);
+
+    const dialog = await screen.findByTestId(`archive-project-dialog-${project.id}`);
+    const confirmBtn = within(dialog).getByTestId(
+      `archive-project-confirm-${project.id}`,
+    ) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(true);
+
+    await waitFor(() => {
+      expect(client.getSessionWorkTasks).toHaveBeenCalledWith(pmSession.id);
+    });
+    deferred.reject(new Error("boom"));
+    const checkErr = await within(dialog).findByTestId(
+      "archive-project-open-work-list-check-error",
+    );
+    expect(checkErr.textContent).toContain("남은 작업을 확인하지 못했어요");
+    expect(confirmBtn.disabled).toBe(true);
+  });
+
+  it("routes session context menu archive entry through onRequestArchive callback", () => {
+    const archive = vi.fn();
+    const onRequestArchive = vi.fn();
+    const actions: SessionActions = {
+      open: vi.fn(),
+      copyLink: vi.fn(async () => undefined),
+      copyMarkdown: vi.fn(),
+      downloadMarkdown: vi.fn(),
+      copyJson: vi.fn(),
+      downloadJson: vi.fn(),
+      rename: vi.fn(),
+      canStop: false,
+      stop: vi.fn(),
+      archived: false,
+      archive,
+      unarchive: vi.fn(),
+      canDelete: false,
+      deleteBlocked: null,
+      deleting: false,
+      deleteSession: vi.fn(async () => null),
+      reviewWorktreeRemoval: vi.fn(),
+      canFork: false,
+      forkBlocked: null,
+      fork: vi.fn(),
+      canHandoff: false,
+      handoffBlocked: null,
+      handoff: vi.fn(),
+      canReview: false,
+      reviewBlocked: null,
+      review: vi.fn(),
+      canMakeAutomation: false,
+      makeAutomation: vi.fn(),
+    };
+    const entries = sessionMenuEntries(actions, vi.fn(), undefined, onRequestArchive);
+    const archiveEntry = entries.find((entry) => entry !== "separator" && entry.label === "보관");
+    const fallbackEntry = entries.find(
+      (entry) => entry !== "separator" && entry.label === "Archive",
+    );
+    const chosen = archiveEntry ?? fallbackEntry;
+    expect(chosen && chosen !== "separator").toBe(true);
+    if (chosen && chosen !== "separator") chosen.onSelect();
+    expect(onRequestArchive).toHaveBeenCalledTimes(1);
+    expect(archive).not.toHaveBeenCalled();
   });
 
   it("does not mix turn_running or request_open 409 errors into work_tasks_not_stopped retry state", async () => {

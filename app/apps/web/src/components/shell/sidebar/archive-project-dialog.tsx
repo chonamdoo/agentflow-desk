@@ -21,8 +21,31 @@ import { canStop } from "@/lib/session-availability";
 import {
   ArchiveOpenWorkList,
   fetchOpenWorkTasksForSession,
+  filterUnstoppedWorkTasks,
   type OpenWorkTaskItem,
 } from "./archive-open-work-list";
+
+const MAX_ARCHIVED_PM_PAGES = 10;
+
+async function fetchArchivedPmSessions(
+  client: ReturnType<typeof useClient>,
+  projectId: string,
+): Promise<Session[]> {
+  const archived: Session[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < MAX_ARCHIVED_PM_PAGES; page++) {
+    const res = await client.listArchivedSessions(
+      projectId,
+      cursor ? { cursor, limit: 100 } : { limit: 100 },
+    );
+    for (const session of res.sessions) {
+      if (session.role === "pm") archived.push(session);
+    }
+    if (!res.nextCursor) break;
+    cursor = res.nextCursor;
+  }
+  return archived;
+}
 
 export function ArchiveProjectDialog({
   project,
@@ -57,35 +80,53 @@ export function ArchiveProjectDialog({
       pmSessionsById.set(s.id, s);
     }
   }
-  const pmSessions = Array.from(pmSessionsById.values());
+  const basePmSessions = Array.from(pmSessionsById.values());
   const openTasksQuery = useQuery({
-    queryKey: ["project-open-work-tasks", project.id, pmSessions.map((s) => s.id).join(",")],
+    queryKey: ["project-open-work-tasks", project.id, basePmSessions.map((s) => s.id).join(",")],
     queryFn: async (): Promise<OpenWorkTaskItem[]> => {
+      const merged = new Map<string, Session>();
+      for (const s of basePmSessions) merged.set(s.id, s);
+      const archivedPmSessions = await fetchArchivedPmSessions(client, project.id);
+      for (const s of archivedPmSessions) merged.set(s.id, s);
+      const allPmSessions = Array.from(merged.values());
+      if (allPmSessions.length === 0) return [];
       const lists = await Promise.all(
-        pmSessions.map((s) => fetchOpenWorkTasksForSession(client, s.id, Boolean(s.archivedAt))),
+        allPmSessions.map((s) => fetchOpenWorkTasksForSession(client, s.id, Boolean(s.archivedAt))),
       );
       return lists.flat();
     },
-    enabled: open && workTasksAvailable && pmSessions.length > 0,
+    enabled: open && workTasksAvailable,
     staleTime: 0,
+    retry: false,
   });
-  const openWorkTasks = openTasksQuery.data ?? [];
+  const checkingOpenWork =
+    workTasksAvailable && (openTasksQuery.isLoading || openTasksQuery.isFetching);
+  const checkError = workTasksAvailable && openTasksQuery.isError;
+  const rawOpenWorkTasks = openTasksQuery.data ?? [];
+  const openWorkTasks = filterUnstoppedWorkTasks(rawOpenWorkTasks, notStoppedCount !== null);
   const hasOpenWorkTasks = openWorkTasks.length > 0 || notStoppedCount !== null;
   const active = sessions.filter(isActiveSession);
   const working = active.length;
   const notStarted = active.some((s) => !canStop(s));
   const blockedByActiveSessions = !isAfProject && working > 0;
+  const actionsDisabled = busy || blockedByActiveSessions || checkingOpenWork || checkError;
 
   async function archive(workTasks?: "stop") {
+    if (actionsDisabled) return;
     setBusy(true);
     const onProject = showsProject(pathname, project.id, sessions);
+    let stoppedConflict = false;
     const done = await actions.archive(project, {
       isAfProject,
       workTasks,
       onWorkTasksNotStopped: (openCount) => {
+        stoppedConflict = true;
         setNotStoppedCount(openCount ?? 0);
       },
     });
+    if (stoppedConflict) {
+      await openTasksQuery.refetch();
+    }
     setBusy(false);
     if (!done) return;
     setNotStoppedCount(null);
@@ -103,7 +144,10 @@ export function ArchiveProjectDialog({
         }
       }}
     >
-      <AlertDialogContent data-testid={`archive-project-dialog-${project.id}`}>
+      <AlertDialogContent
+        className="sm:max-w-lg"
+        data-testid={`archive-project-dialog-${project.id}`}
+      >
         <AlertDialogHeader>
           <AlertDialogTitle>프로젝트 제거</AlertDialogTitle>
           <AlertDialogDescription>
@@ -111,10 +155,12 @@ export function ArchiveProjectDialog({
             을(를) Nara에서 제거만 합니다. 파일은 디스크에 그대로 남아 있습니다.
           </AlertDialogDescription>
         </AlertDialogHeader>
-        {hasOpenWorkTasks && (
+        {(hasOpenWorkTasks || checkError) && (
           <ArchiveOpenWorkList
             tasks={openWorkTasks}
             notStoppedCount={notStoppedCount}
+            checkError={checkError}
+            onRetryCheck={() => void openTasksQuery.refetch()}
             testId="archive-project-open-work-list"
           />
         )}
@@ -126,13 +172,13 @@ export function ArchiveProjectDialog({
             {notStarted && " 아직 시작되지 않은 대화는 먼저 삭제해 주세요."}
           </p>
         )}
-        <AlertDialogFooter>
+        <AlertDialogFooter className="flex-wrap sm:flex-wrap">
           <AlertDialogCancel disabled={busy}>취소</AlertDialogCancel>
           {notStoppedCount !== null ? (
             <AlertDialogAction
               variant="destructive"
               data-testid="archive-project-retry-stop-btn"
-              disabled={busy || blockedByActiveSessions}
+              disabled={actionsDisabled}
               onClick={(event) => {
                 event.preventDefault();
                 void archive("stop");
@@ -144,7 +190,7 @@ export function ArchiveProjectDialog({
             <AlertDialogAction
               variant="destructive"
               data-testid="archive-project-stop-work-tasks-btn"
-              disabled={busy || blockedByActiveSessions}
+              disabled={actionsDisabled}
               onClick={(event) => {
                 event.preventDefault();
                 void archive("stop");
@@ -156,7 +202,7 @@ export function ArchiveProjectDialog({
             <AlertDialogAction
               variant="destructive"
               data-testid={`archive-project-confirm-${project.id}`}
-              disabled={busy || blockedByActiveSessions}
+              disabled={actionsDisabled}
               onClick={(event) => {
                 event.preventDefault();
                 void archive();

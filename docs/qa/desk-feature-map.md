@@ -816,8 +816,9 @@
 
 | 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
 | --- | --- | --- | --- |
-| 대화 보관 · 작업 멈추고 보관 (`project-group.tsx`) | `testid:archive-stop-work-tasks-btn` | `sessions.pm_work_tasks`가 `available`이고 열린 작업이 있는 대화의 보관 확인 창이 열렸다. | 누르면 `POST /api/sessions/:id/archive`에 `{"workTasks":"stop"}`을 보낸다. `409 work_tasks_not_stopped`가 오면 창이 유지되고 `다시 시도`·`취소`만 남는다. |
-| 대화 보관 · 작업 두고 보관 (`project-group.tsx`) | `testid:archive-keep-work-tasks-btn` | `sessions.pm_work_tasks`가 `available`이고 열린 작업이 있는 대화의 보관 확인 창이 열렸다. | 누르면 `workTasks` 없이 `POST /api/sessions/:id/archive`를 보내 작업을 둔 채 대화만 보관한다. |
-| 대화 보관 · 멈춤 재시도 (`project-group.tsx`) | `testid:archive-retry-stop-btn` | 대화 보관 요청이 `409 work_tasks_not_stopped`로 멈추지 못한 작업이 남았다. | 누르면 `{"workTasks":"stop"}`으로 다시 시도한다. |
+| 대화 머리글 · 보관 메뉴 (`thread-header.tsx`) | `testid:thread-archive-session` | 에이전트 대화 상단 `...` 메뉴가 열렸고 보관되지 않은 대화다. | 누르면 열린 작업을 먼저 조회하는 `ArchiveSessionDialog`를 연다. |
+| 대화 보관 · 작업 멈추고 보관 (`archive-open-work-list.tsx`) | `testid:archive-stop-work-tasks-btn` | `sessions.pm_work_tasks`가 `available`이고 열린 작업이 있는 대화의 보관 확인 창이 열렸다. | 누르면 `POST /api/sessions/:id/archive`에 `{"workTasks":"stop"}`을 보낸다. `409 work_tasks_not_stopped`가 오면 목록을 다시 조회하고 이미 `paused`인 항목을 제외한 채 `다시 시도`·`취소`만 남긴다. |
+| 대화 보관 · 작업 두고 보관 (`archive-open-work-list.tsx`) | `testid:archive-keep-work-tasks-btn` | `sessions.pm_work_tasks`가 `available`이고 열린 작업이 있는 대화의 보관 확인 창이 열렸다. | 누르면 `workTasks` 없이 `POST /api/sessions/:id/archive`를 보내 작업을 둔 채 대화만 보관한다. |
+| 대화 보관 · 멈춤 재시도 (`archive-open-work-list.tsx`) | `testid:archive-retry-stop-btn` | 대화 보관 요청이 `409 work_tasks_not_stopped`로 멈추지 못한 작업이 남았다. | 누르면 `{"workTasks":"stop"}`으로 다시 시도한다. |
 | 프로젝트 제거 · 모두 멈추고 제거 (`archive-project-dialog.tsx`) | `testid:archive-project-stop-work-tasks-btn` | `sessions.pm_work_tasks`가 `available`이고 프로젝트 PM 대화(보관된 대화 포함)에 열린 작업이 있다. | 누르면 `{"workTasks":"stop"}`과 함께 `DELETE /api/projects/:id`(또는 `POST /api/af/project-remove`)를 호출한다. |
 | 프로젝트 제거 · 멈춤 재시도 (`archive-project-dialog.tsx`) | `testid:archive-project-retry-stop-btn` | 프로젝트 제거 요청이 `409 work_tasks_not_stopped`로 멈추지 못한 작업이 남았다. | 누르면 `{"workTasks":"stop"}`으로 다시 시도한다. |
