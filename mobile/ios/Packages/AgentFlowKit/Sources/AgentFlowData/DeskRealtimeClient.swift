@@ -824,7 +824,10 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
     }
 
     public func streamWorkspaceEvents() -> AsyncStream<DeskWorkspaceRealtimeEvent> {
-        streamWebSocketFrames(onResync: { .resync }) { data, _ in
+        streamWebSocketFrames(
+            onResync: { .resync },
+            emitResyncOnInitialHello: true
+        ) { data, _ in
             DeskRealtimeFrameParser.parseWorkspaceEvents(from: data)
         }
     }

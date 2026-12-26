@@ -4426,6 +4426,8 @@ public struct ProjectSessionReducer: MviReducer {
             guard next.sessionId.isEmpty || next.sessionId == eventSessionId else {
                 return ReduceResult(state: next)
             }
+            next.loadGeneration += 1
+            next.isFetching = false
             next.isRealtimeConnected = true
             next.isDeleted = true
             next.isInterrupting = false

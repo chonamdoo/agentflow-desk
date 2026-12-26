@@ -395,6 +395,7 @@ private struct ChannelBrowser: View {
     @Environment(\.deskRealtimeSignals) private var realtimeSignals
     @State private var filters = ChannelIndex()
     @State private var seeded = false
+    @State private var loadGeneration: UInt64 = 0
     @State private var rows = [ChannelIndex.Entry]()
     @State private var errors = [String]()
     @State private var loading = true
@@ -544,15 +545,23 @@ private struct ChannelBrowser: View {
     }
 
     private func load(preserveContent: Bool = false) async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
         if !preserveContent {
             rows = []
             errors = []
             loading = true
         }
-        defer { if !Task.isCancelled { loading = false } }
+        defer {
+            if !Task.isCancelled && loadGeneration == generation {
+                loading = false
+            }
+        }
         let connection = directory.connection
         guard scope.profile != nil, let client = connection.state.workspace else {
-            errors = ["등록된 기기를 확인하세요"]
+            if loadGeneration == generation {
+                errors = ["등록된 기기를 확인하세요"]
+            }
             return
         }
         let request = WorkspaceRequest(connection.state)
@@ -560,32 +569,32 @@ private struct ChannelBrowser: View {
         var nextErrors = [String]()
         do {
             let accounts = try await client.channelAccounts()
-            guard scope == DirectoryScope(connection.state), request.accepts(connection) else { return }
+            guard loadGeneration == generation, scope == DirectoryScope(connection.state), request.accepts(connection) else { return }
             nextRows += accounts.map(ChannelIndex.Entry.channel)
             let services = ["Gmail", "Slack", "Discord", "Telegram", "WhatsApp", "IMAP / SMTP", "Threads", "LinkedIn", "X"]
             nextRows += services.filter { name in !accounts.contains { $0.kindDisplayKo == name } }.map(ChannelIndex.Entry.service)
         } catch {
-            guard scope == DirectoryScope(connection.state), request.accepts(connection, error: error) else { return }
+            guard loadGeneration == generation, scope == DirectoryScope(connection.state), request.accepts(connection, error: error) else { return }
             nextErrors.append("계정을 불러오지 못했습니다")
         }
         do {
             let installed = try await client.installedTools()
-            guard scope == DirectoryScope(connection.state), request.accepts(connection) else { return }
+            guard loadGeneration == generation, scope == DirectoryScope(connection.state), request.accepts(connection) else { return }
             nextRows += installed.map(ChannelIndex.Entry.installed)
         } catch {
-            guard scope == DirectoryScope(connection.state), request.accepts(connection, error: error) else { return }
+            guard loadGeneration == generation, scope == DirectoryScope(connection.state), request.accepts(connection, error: error) else { return }
             nextErrors.append("설치한 도구를 불러오지 못했습니다")
         }
         do {
             let catalog = try await client.toolCatalog()
-            guard scope == DirectoryScope(connection.state), request.accepts(connection) else { return }
+            guard loadGeneration == generation, scope == DirectoryScope(connection.state), request.accepts(connection) else { return }
             var ids = Set<String>()
             nextRows += catalog.entries.filter { ids.insert($0.id).inserted }.map(ChannelIndex.Entry.tool)
         } catch {
-            guard scope == DirectoryScope(connection.state), request.accepts(connection, error: error) else { return }
+            guard loadGeneration == generation, scope == DirectoryScope(connection.state), request.accepts(connection, error: error) else { return }
             nextErrors.append("도구 목록을 불러오지 못했습니다")
         }
-        guard scope == DirectoryScope(connection.state), request.accepts(connection) else { return }
+        guard loadGeneration == generation, scope == DirectoryScope(connection.state), request.accepts(connection) else { return }
         errors = nextErrors
         if !preserveContent || nextErrors.count < 3 || !nextRows.isEmpty {
             rows = nextRows
@@ -601,6 +610,7 @@ private struct ChannelTicketsSectionView: View {
     @State private var tickets: [ChannelActionTicketSummary]?
     @State private var isLoading = false
     @State private var errorMessage: String?
+    @State private var loadGeneration: UInt64 = 0
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: scheme)
@@ -671,21 +681,29 @@ private struct ChannelTicketsSectionView: View {
 
     @MainActor
     private func load(expectedScope: DirectoryScope) async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
         guard expectedScope.profile != nil,
               let client = connection.state.workspace?.wave3ParityClient() else {
-            errorMessage = "등록된 기기를 확인하세요."
+            if loadGeneration == generation {
+                errorMessage = "등록된 기기를 확인하세요."
+            }
             return
         }
         let request = WorkspaceRequest(connection.state)
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            if loadGeneration == generation {
+                isLoading = false
+            }
+        }
         do {
             let loaded = try await client.fetchChannelTickets()
-            guard DirectoryScope(connection.state) == expectedScope, request.accepts(connection) else { return }
+            guard loadGeneration == generation, DirectoryScope(connection.state) == expectedScope, request.accepts(connection) else { return }
             tickets = loaded
             errorMessage = nil
         } catch {
-            guard DirectoryScope(connection.state) == expectedScope, request.accepts(connection, error: error) else { return }
+            guard loadGeneration == generation, DirectoryScope(connection.state) == expectedScope, request.accepts(connection, error: error) else { return }
             errorMessage = UserFacingCopy.errorMessageKo(error)
         }
     }

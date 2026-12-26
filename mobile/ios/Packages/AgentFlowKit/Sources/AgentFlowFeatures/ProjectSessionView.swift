@@ -652,6 +652,7 @@ public struct ProjectSessionView: View {
                 break
             }
             if Task.isCancelled { break }
+            if store.state.isDeleted { break }
             if store.state.sessionId.isEmpty { continue }
             guard store.state.sessionId == sessionId else { break }
             if !store.state.isLoading && !store.state.isFetching {

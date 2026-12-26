@@ -202,6 +202,7 @@ private struct PlanBrowser: View {
     @State private var error: String?
     @State private var revision = 0
     @State private var loaded: Load?
+    @State private var loadGeneration: UInt64 = 0
 
     private enum Panel: String, CaseIterable {
         case coding = "코딩 작업 흐름"
@@ -283,6 +284,8 @@ private struct PlanBrowser: View {
 
     private func load(_ request: Load, preserveContent: Bool = false) async {
         guard !Task.isCancelled else { return }
+        loadGeneration &+= 1
+        let generation = loadGeneration
         if !preserveContent {
             loaded = nil
             error = nil
@@ -294,19 +297,19 @@ private struct PlanBrowser: View {
             if request.tab == .bots {
                 let result = try await client.workflowList(for: bot)
                 let currentBot = botID.isEmpty ? bots.first?.id : bots.first(where: { $0.id == botID })?.id
-                guard !Task.isCancelled, session.accepts(connection), currentBot == bot, tab == request.tab else { return }
+                guard !Task.isCancelled, loadGeneration == generation, session.accepts(connection), currentBot == bot, tab == request.tab else { return }
                 workflows = result.workflows
             } else {
                 let result = try await client.runHistory(for: bot)
                 let currentBot = botID.isEmpty ? bots.first?.id : bots.first(where: { $0.id == botID })?.id
-                guard !Task.isCancelled, session.accepts(connection), currentBot == bot, tab == request.tab else { return }
+                guard !Task.isCancelled, loadGeneration == generation, session.accepts(connection), currentBot == bot, tab == request.tab else { return }
                 runs = result.filter { $0.botId == bot }
             }
             error = nil
             loaded = request
         } catch {
             let currentBot = botID.isEmpty ? bots.first?.id : bots.first(where: { $0.id == botID })?.id
-            guard !Task.isCancelled, session.accepts(connection, error: error), currentBot == bot, tab == request.tab else { return }
+            guard !Task.isCancelled, loadGeneration == generation, session.accepts(connection, error: error), currentBot == bot, tab == request.tab else { return }
             self.error = (error as? DomainError)?.userFacingMessageKo ?? "연결 상태와 권한을 확인하세요."
             loaded = request
         }

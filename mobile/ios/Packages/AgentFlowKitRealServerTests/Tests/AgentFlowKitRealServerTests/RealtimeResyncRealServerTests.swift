@@ -107,5 +107,49 @@ final class RealtimeResyncRealServerTests: XCTestCase {
             XCTAssertTrue(recovered.messages.contains { $0.content == "지워진 알림의 말" })
         }
     }
+
+    func testWorkspaceStreamReceivesLiveServerMutationAndResyncOnReconnect() async throws {
+        actor WorkspaceEventCollector {
+            private var items: [DeskWorkspaceRealtimeEvent] = []
+            func append(_ event: DeskWorkspaceRealtimeEvent) { items.append(event) }
+            func snapshot() -> [DeskWorkspaceRealtimeEvent] { items }
+        }
+
+        try await LiveDesk.run { desk in
+            let phone = try await desk.pair(.standard)
+            let realtime = LiveDeskRoomRealtimeClient(profileStore: phone.profiles)
+            let collector = WorkspaceEventCollector()
+
+            let streamTask = Task {
+                for await event in realtime.streamWorkspaceEvents() {
+                    await collector.append(event)
+                }
+            }
+            defer { streamTask.cancel() }
+
+            try await desk.wait("복귀 시 초기 resync 수신") {
+                let events = await collector.snapshot()
+                return events.contains {
+                    if case .resync = $0 { return true }
+                    return false
+                }
+            }
+
+            let botId = try await desk.makeBot("ws-sync-bot")
+            try await desk.call(
+                "POST",
+                "/api/bots/\(botId)/memory",
+                ["noteId": "n-ws-sync-1", "title": "실시간 기억", "body": "실시간 기억 갱신 테스트"]
+            )
+
+            try await desk.wait("실서버 bot.memory 이벤트 수신") {
+                let events = await collector.snapshot()
+                return events.contains {
+                    if case .botMemory(let id) = $0 { return id == botId }
+                    return false
+                }
+            }
+        }
+    }
 }
 #endif

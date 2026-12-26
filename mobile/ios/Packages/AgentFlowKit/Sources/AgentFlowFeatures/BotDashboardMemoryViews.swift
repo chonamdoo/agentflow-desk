@@ -264,6 +264,8 @@ public final class BotDashboardMemoryViewModel {
         }
 
         let unauthorizedNotifier = UnauthorizedNotifier(onUnauthorized)
+        dashboardReloadGeneration &+= 1
+        let dashGen = dashboardReloadGeneration
         memoryLoadGeneration &+= 1
         let memGen = memoryLoadGeneration
         async let dashboardResult = Self.fetchResult { try await client.fetchDashboard(botId: botId) }
@@ -282,7 +284,8 @@ public final class BotDashboardMemoryViewModel {
         let loadedToneResult = await toneResult
         let loadedPagesResult = await pagesResult
 
-        if isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: resolvedAuthKey) {
+        if isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: resolvedAuthKey)
+            && dashboardReloadGeneration == dashGen {
             switch loadedDashboardResult {
             case .success(let loadedDashboard):
                 dashboard = loadedDashboard
@@ -290,7 +293,8 @@ public final class BotDashboardMemoryViewModel {
                 dashboardError = nil
             case .failure(let error):
                 unauthorizedNotifier.notifyIfNeeded(error)
-                if isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: resolvedAuthKey) {
+                if isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: resolvedAuthKey)
+                    && dashboardReloadGeneration == dashGen {
                     dashboardRevoked = BotDashboardMemoryPolicy.isRevokedError(error)
                     dashboardError = BotDashboardMemoryPolicy.userFacingError(error)
                 }
@@ -419,9 +423,33 @@ public final class BotDashboardMemoryViewModel {
     ) async {
         let scopeFilter = memoryScopeFilter.trimmingCharacters(in: .whitespacesAndNewlines)
         let scopeRef = scopeFilter.isEmpty ? nil : scopeFilter
-        func fetchMemories() async -> Result<RecallMemoryListResponse, Error>? {
+        let allowedProjectIds = activeAllowedProjectIds
+        func fetchMemories() async -> Result<[RecallMemory], Error>? {
             guard let recallClient else { return nil }
-            return await Self.fetchResult { try await recallClient.listMemories(projectId: nil, excludeMemoryIds: []) }
+            if allowedProjectIds.isEmpty {
+                return await Self.fetchResult {
+                    try await recallClient.listMemories(projectId: nil, excludeMemoryIds: []).items
+                }
+            }
+            var merged: [RecallMemory] = []
+            var seenIds: Set<String> = []
+            var firstError: Error?
+            for projectId in allowedProjectIds {
+                do {
+                    let list = try await recallClient.listMemories(projectId: projectId, excludeMemoryIds: [])
+                    for item in list.items where seenIds.insert(item.memoryId).inserted {
+                        merged.append(item)
+                    }
+                } catch {
+                    if firstError == nil {
+                        firstError = error
+                    }
+                }
+            }
+            if let firstError, merged.isEmpty {
+                return .failure(firstError)
+            }
+            return .success(merged)
         }
         func fetchAudit() async -> Result<RecallAuditListResponse, Error>? {
             guard let recallClient else { return nil }
@@ -468,46 +496,17 @@ public final class BotDashboardMemoryViewModel {
             return
         }
 
-        if activeAllowedProjectIds.isEmpty {
-            switch memoriesResult {
-            case .success(let list):
-                globalApprovedMemories = list.items
-                globalRecallNotice = nil
-            case .failure(let error):
-                unauthorizedNotifier.notifyIfNeeded(error)
-                guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
-                globalApprovedMemories = []
-                globalRecallNotice = canMutate
-                    ? BotDashboardMemoryPolicy.userFacingError(error)
-                    : "보기 전용 연결에서는 전역 승인 기억 조회가 서버 정책으로 차단됩니다."
-            }
-        } else if let recallClient {
-            var merged: [RecallMemory] = []
-            var seenIds: Set<String> = []
-            var firstError: Error?
-            for projectId in activeAllowedProjectIds {
-                do {
-                    let list = try await recallClient.listMemories(projectId: projectId, excludeMemoryIds: [])
-                    guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
-                    for item in list.items where seenIds.insert(item.memoryId).inserted {
-                        merged.append(item)
-                    }
-                } catch {
-                    guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
-                    unauthorizedNotifier.notifyIfNeeded(error)
-                    if firstError == nil {
-                        firstError = error
-                    }
-                }
-            }
-            globalApprovedMemories = merged
-            if let firstError {
-                globalRecallNotice = canMutate
-                    ? BotDashboardMemoryPolicy.userFacingError(firstError)
-                    : "보기 전용 연결에서는 전역 승인 기억 조회가 서버 정책으로 차단됩니다."
-            } else {
-                globalRecallNotice = nil
-            }
+        switch memoriesResult {
+        case .success(let items):
+            globalApprovedMemories = items
+            globalRecallNotice = nil
+        case .failure(let error):
+            unauthorizedNotifier.notifyIfNeeded(error)
+            guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
+            globalApprovedMemories = []
+            globalRecallNotice = canMutate
+                ? BotDashboardMemoryPolicy.userFacingError(error)
+                : "보기 전용 연결에서는 전역 승인 기억 조회가 서버 정책으로 차단됩니다."
         }
 
         guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }

@@ -1830,9 +1830,6 @@ public final class AppStores {
         connection.send(.load)
         syncConnectionBoundary()
         syncSessionScope()
-        if connection.state.activeProfile != nil {
-            connection.send(.loadDevices)
-        }
         board.send(.load)
         inbox.send(.load)
         bots.send(.load)

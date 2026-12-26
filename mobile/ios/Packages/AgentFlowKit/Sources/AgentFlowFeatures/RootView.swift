@@ -66,12 +66,26 @@ public struct RootView: View {
     @State private var projectDrawerPresented = false
     @State private var projectDrawerSearch = false
     @State private var keyboardVisible = false
+    @State private var hasStartedWorkspaceStream = false
     @AppStorage("desk.appearance") private var appearance = "system"
     private let stores: AppStores
 
     public init(router: AppRouter, stores: AppStores) {
         self.router = router
         self.stores = stores
+    }
+
+    private var workspaceStreamTaskId: String? {
+        scenePhase == .active ? stores.connection.state.activeProfile?.id : nil
+    }
+
+    @MainActor
+    private func runWorkspaceStream() async {
+        guard scenePhase == .active, stores.connection.state.activeProfile != nil else { return }
+        for await event in stores.roomRealtimeClient.streamWorkspaceEvents() {
+            if Task.isCancelled { break }
+            stores.handleWorkspaceRealtimeEvent(event)
+        }
     }
 
     public var body: some View {
@@ -521,12 +535,8 @@ public struct RootView: View {
                 stores.accountFailover.send(.receivedRealtime(event))
             }
         }
-        .task(id: scenePhase == .active ? stores.connection.state.activeProfile?.id : nil) {
-            guard scenePhase == .active, stores.connection.state.activeProfile != nil else { return }
-            for await event in stores.roomRealtimeClient.streamWorkspaceEvents() {
-                if Task.isCancelled { break }
-                stores.handleWorkspaceRealtimeEvent(event)
-            }
+        .task(id: workspaceStreamTaskId) {
+            await runWorkspaceStream()
         }
         .task(id: stores.connection.state.activeProfile?.id) {
             guard let hostId = stores.connection.state.activeProfile?.id else {
