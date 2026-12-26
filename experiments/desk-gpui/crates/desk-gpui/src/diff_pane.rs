@@ -2326,38 +2326,6 @@ impl DiffPane {
         self.select_file(file_ix, cx);
     }
 
-    pub fn overview_scroll_metrics(&self, viewport_height: f32) -> (f32, f32) {
-        let vp = viewport_height.max(0.0);
-        match self.active_tab {
-            InspectorTab::Files => {
-                if let Some(path) = self.selected_file_path.as_deref() {
-                    if is_markdown_path(path) && self.md_preview {
-                        read_scroll_handle_metrics(&self.viewer_md_scroll, vp)
-                    } else {
-                        let base = self.viewer_lines_scroll.0.borrow().base_handle.clone();
-                        read_scroll_handle_metrics(&base, vp)
-                    }
-                } else {
-                    let base = self.tree_scroll.0.borrow().base_handle.clone();
-                    read_scroll_handle_metrics(&base, vp)
-                }
-            }
-            InspectorTab::Changes => {
-                let lines = self.lines_scroll.0.borrow().base_handle.clone();
-                let (offset_y, content_height) = read_scroll_handle_metrics(&lines, vp);
-                if content_height > vp {
-                    (offset_y, content_height)
-                } else if self.file_picker_open {
-                    let files = self.files_scroll.0.borrow().base_handle.clone();
-                    read_scroll_handle_metrics(&files, vp)
-                } else {
-                    (offset_y, content_height)
-                }
-            }
-            InspectorTab::Browser | InspectorTab::Workbench => (0.0, vp),
-        }
-    }
-
     fn render_pr_header(
         &self,
         palette: &'static ThemePalette,

@@ -1,4 +1,5 @@
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -174,7 +175,11 @@ fn verify_mac_app_update_real_server_journey(
     *backend.client_slot.lock().expect("client_slot") = Some(client);
 
     let bench = Arc::new(Mutex::new(BenchTracker::new(None, None)));
-    let args = Args::parse_from(["desk-gpui"]);
+    let args = Args::parse_from([
+        "desk-gpui",
+        "--home",
+        fake_home.to_str().expect("fake_home utf8"),
+    ]);
     let app = cx.new(|cx| {
         DeskApp::new(
             window,
@@ -487,11 +492,297 @@ fn verify_mac_app_update_real_server_journey(
         ));
     }
 
+    verify_last_session_restart_journey(window, cx, &root, &fake_home, &base_url, token, &rt)?;
+
     drop(backend);
     server.shutdown();
     println!(
-        "verify_mac_app_update_real_server_journey: PASSED (real af-desk-server + DeskApp launch auto-check, fail-closed, sequencing, sidebar->settings draft preservation, defer/cancel, notes fetch, rollback sync, reconnect clear)"
+        "verify_mac_app_update_real_server_journey: PASSED (real af-desk-server + DeskApp launch auto-check, fail-closed, sequencing, sidebar->settings draft preservation, defer/cancel, notes fetch, rollback sync, reconnect clear, #2703 restart restore)"
     );
+    Ok(())
+}
+
+fn build_journey_app(
+    window: &mut Window,
+    cx: &mut App,
+    rt: &Arc<tokio::runtime::Runtime>,
+    base_url: &str,
+    token: &str,
+    isolated_home: &Path,
+) -> (gpui::Entity<DeskApp>, Arc<Mutex<Option<String>>>) {
+    let (_ui_tx, ui_rx) = async_channel::unbounded();
+    let backend = Arc::new(BackendController::new(rt.clone(), _ui_tx));
+    let client =
+        DeskClient::new(DeskConfig::new(base_url, token).expect("DeskConfig")).expect("DeskClient");
+    *backend.client_slot.lock().expect("client_slot") = Some(client);
+    let bench = Arc::new(Mutex::new(BenchTracker::new(None, None)));
+    let args = Args::parse_from([
+        "desk-gpui",
+        "--home",
+        isolated_home.to_str().expect("isolated_home utf8"),
+    ]);
+    let app = cx.new(|cx| {
+        DeskApp::new(
+            window,
+            cx,
+            &args,
+            backend,
+            bench,
+            ui_rx,
+            None,
+            ConnectionMode::Local {
+                is_standalone: false,
+                identity: None,
+            },
+            None,
+            None,
+        )
+    });
+    let session_slot = Arc::new(Mutex::new(None::<String>));
+    (app, session_slot)
+}
+
+fn make_desk_state(snapshot: desk_protocol::Snapshot, seq: u64) -> desk_protocol::DeskState {
+    desk_protocol::DeskState {
+        connection: desk_protocol::ConnectionState::Open,
+        last_seq: seq,
+        resync_count: 0,
+        last_error: None,
+        snapshot: Some(snapshot),
+        inbox: Vec::new(),
+    }
+}
+
+fn create_project_via_http(
+    base_url: &str,
+    token: &str,
+    name: &str,
+    path: &Path,
+) -> Result<String, String> {
+    let addr = base_url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("unexpected base_url scheme: {base_url}"))?
+        .trim_end_matches('/');
+    let body = serde_json::json!({
+        "name": name,
+        "path": path.to_str().ok_or_else(|| "project path utf8".to_string())?,
+    })
+    .to_string();
+    let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    let req = format!(
+        "POST /api/projects HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write POST /api/projects: {e}"))?;
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("read POST /api/projects: {e}"))?;
+    let (head, resp_body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| format!("malformed HTTP response: {raw}"))?;
+    let status_line = head.lines().next().unwrap_or_default();
+    if !status_line.contains(" 200 ") && !status_line.contains(" 201 ") {
+        return Err(format!(
+            "POST /api/projects failed ({status_line}): {resp_body}"
+        ));
+    }
+    let parsed: Value = serde_json::from_str(resp_body)
+        .map_err(|e| format!("parse POST /api/projects json: {e}: {resp_body}"))?;
+    parsed["project"]["id"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| format!("missing project.id in response: {parsed}"))
+}
+
+fn verify_last_session_restart_journey(
+    window: &mut Window,
+    cx: &mut App,
+    root: &Path,
+    fake_home: &Path,
+    base_url: &str,
+    token: &str,
+    rt: &Arc<tokio::runtime::Runtime>,
+) -> Result<(), String> {
+    let client =
+        DeskClient::new(DeskConfig::new(base_url, token).expect("DeskConfig")).expect("DeskClient");
+    let proj_active_dir = root.join("proj-active");
+    let proj_arch_dir = root.join("proj-archived");
+    std::fs::create_dir_all(&proj_active_dir).map_err(|e| format!("proj_active_dir: {e}"))?;
+    std::fs::create_dir_all(&proj_arch_dir).map_err(|e| format!("proj_arch_dir: {e}"))?;
+    let proj_active_id =
+        create_project_via_http(base_url, token, "Restore Active", &proj_active_dir)?;
+    let proj_arch_id =
+        create_project_via_http(base_url, token, "Restore Archived", &proj_arch_dir)?;
+
+    let (orch_sid, sid_active, sid_standalone, sid_in_arch_proj, base_snap) =
+        rt.block_on(async {
+            let orch_sid = client
+                .ensure_orchestrator()
+                .await
+                .map_err(|e| format!("ensure_orchestrator: {e}"))?
+                .ok_or_else(|| "ensure_orchestrator returned None".to_string())?;
+
+            let start_one = |project_id: Option<String>, title: &str| {
+                let c = client.clone();
+                let t = title.to_string();
+                async move {
+                    match c
+                        .start_session(&desk_protocol::StartSessionRequest {
+                            project_id,
+                            provider: Some("claude".into()),
+                            title: Some(t),
+                            create_worktree: Some(false),
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(|e| format!("start_session: {e}"))?
+                    {
+                        desk_protocol::StartSessionOutcome::Started { session_id, .. } => {
+                            Ok(session_id)
+                        }
+                        other => Err(format!("expected Started outcome, got {other:?}")),
+                    }
+                }
+            };
+
+            let sid_active =
+                start_one(Some(proj_active_id.clone()), "restore-target-active").await?;
+            let sid_standalone = start_one(None, "restore-target-standalone").await?;
+            let sid_in_arch_proj =
+                start_one(Some(proj_arch_id.clone()), "restore-target-archived-proj").await?;
+            let snap = client
+                .get_snapshot()
+                .await
+                .map_err(|e| format!("get_snapshot: {e}"))?;
+            Ok::<_, String>((orch_sid, sid_active, sid_standalone, sid_in_arch_proj, snap))
+        })?;
+
+    let state_home = fake_home.join("restore-state");
+    let persisted_file = state_home.join("last-active-session.json");
+
+    let (app1, slot1) = build_journey_app(window, cx, rt, base_url, token, &state_home);
+    app1.update(cx, |a, cx| {
+        a.apply_desk_state(make_desk_state(base_snap.clone(), 1), &slot1, cx);
+        a.select_session(sid_active.clone(), cx);
+    });
+    if crate::load_last_active_session(&persisted_file).as_deref() != Some(sid_active.as_str()) {
+        return Err(format!(
+            "expected persisted session {sid_active} at {}, got {:?}",
+            persisted_file.display(),
+            crate::load_last_active_session(&persisted_file)
+        ));
+    }
+
+    let (app2, slot2) = build_journey_app(window, cx, rt, base_url, token, &state_home);
+    app2.update(cx, |a, cx| {
+        a.apply_desk_state(make_desk_state(base_snap.clone(), 1), &slot2, cx);
+    });
+    {
+        let a2 = app2.read(cx);
+        if a2.active_session_id.as_deref() != Some(sid_active.as_str())
+            || a2.active_project_id.as_deref() != Some(proj_active_id.as_str())
+            || a2.center_mode != crate::CenterMode::Project
+        {
+            return Err(format!(
+                "restart did not restore project session: sid={:?} pid={:?} mode={:?}",
+                a2.active_session_id, a2.active_project_id, a2.center_mode
+            ));
+        }
+    }
+    app2.update(cx, |a, cx| {
+        a.apply_desk_state(make_desk_state(base_snap.clone(), 2), &slot2, cx);
+        a.apply_desk_state(make_desk_state(base_snap.clone(), 3), &slot2, cx);
+    });
+    {
+        let a2 = app2.read(cx);
+        if a2.active_session_id.as_deref() != Some(sid_active.as_str())
+            || a2.center_mode != crate::CenterMode::Project
+        {
+            return Err(format!(
+                "subsequent apply_desk_state overwrote restored project session: sid={:?} mode={:?}",
+                a2.active_session_id, a2.center_mode
+            ));
+        }
+    }
+
+    app2.update(cx, |a, cx| {
+        a.select_session(sid_standalone.clone(), cx);
+    });
+    if crate::load_last_active_session(&persisted_file).as_deref() != Some(sid_standalone.as_str())
+    {
+        return Err("selecting standalone session did not persist it".to_string());
+    }
+    let (app3, slot3) = build_journey_app(window, cx, rt, base_url, token, &state_home);
+    app3.update(cx, |a, cx| {
+        a.apply_desk_state(make_desk_state(base_snap.clone(), 1), &slot3, cx);
+        a.apply_desk_state(make_desk_state(base_snap.clone(), 2), &slot3, cx);
+    });
+    {
+        let a3 = app3.read(cx);
+        if a3.active_session_id.as_deref() != Some(sid_standalone.as_str()) {
+            return Err(format!(
+                "standalone restored session snapped back: expected {sid_standalone}, got {:?} (orch={orch_sid})",
+                a3.active_session_id
+            ));
+        }
+    }
+
+    let mut archived_proj_snap = base_snap.clone();
+    for proj in &mut archived_proj_snap.projects {
+        if proj.id == proj_arch_id {
+            proj.archived_at = Some("2026-12-26T09:00:00Z".to_string());
+        }
+    }
+    crate::save_last_active_session_atomic(&persisted_file, Some(&sid_in_arch_proj))
+        .map_err(|e| format!("seed archived-project session: {e}"))?;
+    let (app4, slot4) = build_journey_app(window, cx, rt, base_url, token, &state_home);
+    app4.update(cx, |a, cx| {
+        a.apply_desk_state(make_desk_state(archived_proj_snap, 1), &slot4, cx);
+    });
+    {
+        let a4 = app4.read(cx);
+        if a4.active_session_id.as_deref() == Some(sid_in_arch_proj.as_str())
+            || a4.center_mode != crate::CenterMode::Home
+        {
+            return Err(format!(
+                "restart restored session from archived project: sid={:?} mode={:?}",
+                a4.active_session_id, a4.center_mode
+            ));
+        }
+        if persisted_file.exists() {
+            return Err("stale persisted session for archived project was not cleared".to_string());
+        }
+    }
+
+    rt.block_on(client.archive_session(&sid_active, false))
+        .map_err(|e| format!("archive_session: {e}"))?;
+    let post_archive_snap = rt
+        .block_on(client.get_snapshot())
+        .map_err(|e| format!("get_snapshot after archive: {e}"))?;
+    crate::save_last_active_session_atomic(&persisted_file, Some(&sid_active))
+        .map_err(|e| format!("seed archived session: {e}"))?;
+    let (app5, slot5) = build_journey_app(window, cx, rt, base_url, token, &state_home);
+    app5.update(cx, |a, cx| {
+        a.apply_desk_state(make_desk_state(post_archive_snap, 1), &slot5, cx);
+    });
+    {
+        let a5 = app5.read(cx);
+        if a5.active_session_id.as_deref() == Some(sid_active.as_str())
+            || a5.center_mode != crate::CenterMode::Home
+        {
+            return Err(format!(
+                "restart restored archived session: sid={:?} mode={:?}",
+                a5.active_session_id, a5.center_mode
+            ));
+        }
+        if persisted_file.exists() {
+            return Err("stale persisted archived session was not cleared".to_string());
+        }
+    }
+
     Ok(())
 }
 
