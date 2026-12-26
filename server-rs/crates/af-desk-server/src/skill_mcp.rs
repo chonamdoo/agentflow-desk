@@ -539,7 +539,7 @@ pub const BEHAVIOR_QA_REFERENCE_PATH: &str = "references/behavior-verification.m
 
 pub const BEHAVIOR_QA_INLINE_RESERVE_BYTES: usize = 4_608;
 
-pub const BEHAVIOR_QA_GUIDANCE: &str = "Apply the attached qa skill and behavior reference to this request only; do not re-fetch or re-read them (load other qa reference files only when needed). Use existing observed evidence and project checks first; run only applicable extra behavior checks per risk, without blanket extra TDD or repeated narration. Do not force an output format unless requested. For requested before/after checks, report each check's outcome from its actual command exit code (non-zero is a failure even when expected; zero is a pass) and never invent missing evidence.";
+pub const BEHAVIOR_QA_GUIDANCE: &str = "Use attached QA and behavior reference only for this request; do not re-read. Use project acceptance and existing evidence first; risk-based extras only. Report requested before/after from actual exit codes (expected non-zero fails); never invent missing results; no canned answers.";
 
 fn reviewed_behavior_qa_parts(skill: &ResolvedAutoSkill) -> Option<(&'static str, &'static str)> {
     if skill.id != "qa" {
