@@ -2274,9 +2274,6 @@ fn account_provider_kind_on_db(db: &DeskDb, account_id: Option<&str>) -> Account
     let Some(id) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return AccountKindOnDb::Absent;
     };
-    if id.eq_ignore_ascii_case(IMPLICIT_DEFAULT_ACCOUNT) {
-        return AccountKindOnDb::Absent;
-    }
     match db.get_provider_account(id) {
         Ok(account) => account
             .get("providerKind")
@@ -2378,9 +2375,6 @@ pub fn is_requested_account_ready_on_db(
     let Some(id) = requested_account.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(true);
     };
-    if id.eq_ignore_ascii_case(IMPLICIT_DEFAULT_ACCOUNT) {
-        return Ok(true);
-    }
     let norm_provider = normalize_provider_key(requested_provider);
     if norm_provider.is_empty() {
         return Ok(false);
@@ -2428,11 +2422,7 @@ pub fn precheck_account_with<'a>(
             && crate::capability::Capability::for_direct_api_runtime(&provider).is_none()
             && !is_stored(id)
     });
-    if names_host_login {
-        Some("default")
-    } else {
-        account
-    }
+    if names_host_login { None } else { account }
 }
 
 pub fn session_target_model_not_allowed(
@@ -2767,6 +2757,10 @@ mod tests {
             let foreign = format!("default:{other}");
             assert_eq!(
                 super::precheck_account_with(|_| false, provider, Some(&own)),
+                None
+            );
+            assert_eq!(
+                super::precheck_account_with(|_| false, provider, Some("default")),
                 Some("default")
             );
             assert_eq!(
@@ -3071,6 +3065,56 @@ mod tests {
         assert!(
             !super::is_requested_account_ready_on_db(&db, "claude", Some("default"))
                 .expect("stored foreign default")
+        );
+        assert!(
+            super::is_requested_account_ready_on_db(&db, "claude", Some("default:claude"))
+                .expect("unstored host login alias ignores stored default row")
+        );
+        assert!(
+            !super::account_belongs_to_other_provider_on_db(&db, "claude", None),
+            "implicit None ignores stored default row"
+        );
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO provider_accounts \
+                 (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+                  profile_dir, created_at, updated_at, archived_at) \
+                 VALUES ('__default_account__', 'codex', 'Sentinel Codex', 'subscription_cli', 0, 'host_default', \
+                         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed stored sentinel account");
+        assert!(super::account_belongs_to_other_provider_on_db(
+            &db,
+            "claude",
+            Some(super::IMPLICIT_DEFAULT_ACCOUNT)
+        ));
+        assert!(
+            super::provider_contract_input_on_db(
+                &db,
+                "claude",
+                Some(super::IMPLICIT_DEFAULT_ACCOUNT)
+            )
+            .forwards_credentials
+        );
+        assert!(
+            !super::is_requested_account_ready_on_db(
+                &db,
+                "codex",
+                Some(super::IMPLICIT_DEFAULT_ACCOUNT)
+            )
+            .expect("stored disabled sentinel")
+        );
+        assert!(
+            !super::is_requested_account_ready_on_db(
+                &db,
+                "claude",
+                Some(super::IMPLICIT_DEFAULT_ACCOUNT)
+            )
+            .expect("stored foreign sentinel")
         );
     }
 

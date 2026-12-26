@@ -2909,6 +2909,15 @@ async fn account_readiness_rejects_unavailable_accounts_and_db_errors() {
         "cli must not run on disabled or archived stored alias: {:?}",
         fx.invocation_lines()
     );
+    fx.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM provider_accounts WHERE id = ?1",
+                [stored_default_alias.as_str()],
+            )?;
+            Ok(())
+        })
+        .expect("cleanup stored default alias");
 
     let stored_default_id = "default";
     let other_pid_for_default = providers[1 % providers.len()].id();
@@ -2980,6 +2989,53 @@ async fn account_readiness_rejects_unavailable_accounts_and_db_errors() {
     assert_eq!(st, StatusCode::OK, "{eval}");
     assert_eq!(eval["allowed"], false, "{eval}");
     assert_eq!(eval["code"], "credential_forwarding_forbidden", "{eval}");
+    for alias in [None, Some(format!("default:{first_pid}"))] {
+        let mut eval_body = json!({
+            "provider": first_pid,
+            "surface": "session"
+        });
+        if let Some(a) = &alias {
+            eval_body["accountId"] = json!(a);
+        }
+        let (st, eval_ok) = fx
+            .req(Method::POST, "/api/policy/evaluate", Some(eval_body))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{alias:?}: {eval_ok}");
+        assert_eq!(eval_ok["allowed"], true, "{alias:?}: {eval_ok}");
+    }
+    let other_alias = format!("default:{other_pid_for_default}");
+    let (st, eval_other_ok) = fx
+        .req(
+            Method::POST,
+            "/api/policy/evaluate",
+            Some(json!({
+                "provider": other_pid_for_default,
+                "surface": "session",
+                "accountId": other_alias
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{eval_other_ok}");
+    assert_eq!(eval_other_ok["allowed"], true, "{eval_other_ok}");
+    let (st, alias_sess) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": other_pid_for_default,
+                "accountId": other_alias,
+                "text": "P4_UNSTORED_ALIAS_WITH_FOREIGN_DEFAULT_OK",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{alias_sess}");
+    let alias_sid = alias_sess["sessionId"].as_str().expect("sid").to_string();
+    let alias_settled = fx.wait_session_terminal(&alias_sid).await;
+    assert_eq!(
+        alias_settled["turns"][0]["status"], "completed",
+        "{alias_settled}"
+    );
     fx.db()
         .with_conn(|conn| {
             conn.execute(
@@ -2989,6 +3045,82 @@ async fn account_readiness_rejects_unavailable_accounts_and_db_errors() {
             Ok(())
         })
         .expect("cleanup stored default row");
+
+    let sentinel_id = af_desk_server::policy_shadow::IMPLICIT_DEFAULT_ACCOUNT;
+    fx.db()
+        .create_provider_account(&json!({
+            "id": sentinel_id,
+            "providerKind": first_pid,
+            "label": "Disabled Stored Sentinel",
+            "authMode": "subscription_cli",
+            "enabled": false
+        }))
+        .expect("create disabled stored sentinel account");
+    let (st, resp) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": first_pid,
+                "accountId": sentinel_id,
+                "text": "P4_DISABLED_SENTINEL_BLOCKED",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "account_unavailable", "{resp}");
+    let (st, eval) = fx
+        .req(
+            Method::POST,
+            "/api/policy/evaluate",
+            Some(json!({
+                "provider": first_pid,
+                "surface": "session",
+                "accountId": sentinel_id
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{eval}");
+    assert_eq!(eval["allowed"], false, "{eval}");
+    assert_eq!(eval["code"], "account_unavailable", "{eval}");
+    let (st, resp) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": other_pid_for_default,
+                "accountId": sentinel_id,
+                "text": "P4_FOREIGN_SENTINEL_BLOCKED",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert_eq!(
+        resp["error"]["code"], "credential_forwarding_forbidden",
+        "{resp}"
+    );
+    let (st, eval) = fx
+        .req(
+            Method::POST,
+            "/api/policy/evaluate",
+            Some(json!({
+                "provider": other_pid_for_default,
+                "surface": "session",
+                "accountId": sentinel_id
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{eval}");
+    assert_eq!(eval["allowed"], false, "{eval}");
+    assert_eq!(eval["code"], "credential_forwarding_forbidden", "{eval}");
+    fx.db()
+        .with_conn(|conn| {
+            conn.execute("DELETE FROM provider_accounts WHERE id = ?1", [sentinel_id])?;
+            Ok(())
+        })
+        .expect("cleanup stored sentinel row");
 
     let db = fx.db();
     db.with_conn(|conn| {
