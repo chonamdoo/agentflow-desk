@@ -118,6 +118,7 @@ export function NaraStop({
       )}
       <NaraAlert
         open={confirmOpen}
+        allowOverSheet
         title={`${targetLabel} 멈출까요?`}
         description={riskNote ?? "진행 중인 모든 작업을 멈춰요."}
         onClose={() => setConfirmOpen(false)}

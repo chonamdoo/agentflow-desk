@@ -3,7 +3,7 @@ import { PanelRight } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { AfHoldBanner, AfUnregisteredScopesBanner } from "@/components/af/af-hold-banner";
 import { useNow } from "@/components/factory-view/hooks";
-import { NaraSheetGuardProvider } from "@/components/nara";
+import { NARA_DOCK_WIDTH, NaraSheetGuardProvider, useNaraSheetGuard } from "@/components/nara";
 import { usePmWorkspace, useRoleSession } from "@/components/orchestration/role-chat";
 import { WorktreeRemovalDialog } from "@/components/session/worktree-removal-dialog";
 import { AddProjectDialog } from "@/components/setup/add-project-dialog";
@@ -205,14 +205,20 @@ function Workspace() {
   const hasUnifiedThreadHeader = unifiedHeaderCount > 0;
   const inlineDockOpen = Boolean(panel && rightPanelLayout.mode === "inline" && layout.rightOpen);
   const dockWide =
-    inlineDockOpen && rightPanelLayout.mode === "inline" && rightPanelLayout.width >= 520;
+    inlineDockOpen &&
+    rightPanelLayout.mode === "inline" &&
+    rightPanelLayout.width >= NARA_DOCK_WIDTH.wideMin;
   const handleToggleDockWide =
-    rightPanelLayout.mode === "inline"
+    rightPanelLayout.mode === "inline" && rightPanelLayout.maxWidth >= NARA_DOCK_WIDTH.wideMin
       ? () => {
-          const next = dockWide ? 400 : 560;
+          const next = dockWide ? NARA_DOCK_WIDTH.default : NARA_DOCK_WIDTH.wide;
           layout.setRightWidth(Math.min(next, rightPanelLayout.maxWidth));
         }
       : undefined;
+  const rightSheetGuard = useNaraSheetGuard(
+    Boolean(panel && useSheetPanel && layout.rightSheetOpen),
+    "shell-right-sheet",
+  );
 
   return (
     <div
@@ -318,8 +324,12 @@ function Workspace() {
         </main>
 
         {panel && useSheetPanel && (
-          <Sheet open={layout.rightSheetOpen} onOpenChange={(open) => togglePanel(open, panel)}>
+          <Sheet
+            open={layout.rightSheetOpen && !rightSheetGuard.blocked}
+            onOpenChange={(open) => togglePanel(open, panel)}
+          >
             <SheetContent
+              ref={rightSheetGuard.bindRef}
               side="right"
               showCloseButton={false}
               onOpenAutoFocus={rememberSheetOpener}
@@ -363,7 +373,6 @@ function Workspace() {
                 width={rightPanelLayout.width}
                 wide={dockWide}
                 fill
-                overlay={viewportWidth <= 1180}
                 canPinPip
                 onToggleWide={handleToggleDockWide}
               />

@@ -12,6 +12,7 @@ export interface NaraPipItem {
   kind: NaraPipKind;
   subtitle?: string;
   preview?: ReactNode;
+  previewUrl?: string;
 }
 
 interface NaraPipState {
@@ -36,11 +37,12 @@ export const useNaraPipStore = create<NaraPipState>((set) => ({
   clearPip: () => set({ item: null, collapsed: false, wide: false }),
 }));
 
-const PIP_KIND_LABELS: Record<NaraPipKind, string> = {
-  emulator: "에뮬레이터",
-  simulator: "시뮬레이터",
-  browser: "브라우저",
-};
+export function getNaraPipKindLabel(kind: NaraPipKind, lang: "ko" | "en" = "ko"): string {
+  if (lang === "en") {
+    return kind === "emulator" ? "Emulator" : kind === "simulator" ? "Simulator" : "Browser";
+  }
+  return kind === "emulator" ? "에뮬레이터" : kind === "simulator" ? "시뮬레이터" : "브라우저";
+}
 
 export interface NaraOverviewRow {
   id: string;
@@ -61,6 +63,7 @@ export interface NaraOverviewSection {
 
 function useScrollFades() {
   const elRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const [fades, setFades] = useState({ up: false, down: false });
 
   const measure = useCallback(() => {
@@ -79,23 +82,41 @@ function useScrollFades() {
       const observer =
         typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => measure()) : null;
       observer?.observe(node);
+      if (contentRef.current) observer?.observe(contentRef.current);
       return () => observer?.disconnect();
     },
     [measure],
   );
 
-  return { ref, fades, measure };
+  const innerRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      contentRef.current = node;
+      if (!node) return;
+      measure();
+      const observer =
+        typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => measure()) : null;
+      observer?.observe(node);
+      return () => observer?.disconnect();
+    },
+    [measure],
+  );
+
+  return { ref, innerRef, fades, measure };
 }
 
 export function NaraOverviewCard({
   sections,
+  expandLabel,
+  collapseLabel = "접기",
   className,
 }: {
   sections: readonly NaraOverviewSection[];
+  expandLabel?: (count: number) => string;
+  collapseLabel?: string;
   className?: string;
 }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const { ref, fades, measure } = useScrollFades();
+  const { ref, innerRef, fades, measure } = useScrollFades();
   const visibleSections = sections.filter((section) => section.items.length > 0);
 
   if (visibleSections.length === 0) return null;
@@ -110,80 +131,86 @@ export function NaraOverviewCard({
         data-fade-down={fades.down ? "true" : "false"}
         className={cn("nara-ovs", fades.up && "fup", fades.down && "fdn")}
       >
-        {visibleSections.map((section) => {
-          const limit = section.initialCount ?? 3;
-          const isExpanded = Boolean(expanded[section.id]);
-          const shown = isExpanded ? section.items : section.items.slice(0, limit);
-          const hiddenCount = section.items.length - limit;
+        <div ref={innerRef}>
+          {visibleSections.map((section) => {
+            const limit = section.initialCount ?? 3;
+            const isExpanded = Boolean(expanded[section.id]);
+            const shown = isExpanded ? section.items : section.items.slice(0, limit);
+            const hiddenCount = section.items.length - limit;
 
-          return (
-            <section key={section.id} data-overview-section={section.id}>
-              <div className="mb-1 flex items-center justify-between px-2">
-                <h3 className="flex items-center gap-1.5 text-[length:var(--t-2xs)] font-medium text-[var(--fg4)]">
-                  <span>{section.title}</span>
-                  <span className="tabular-nums">{section.items.length}</span>
-                </h3>
-                {section.headerAction}
-              </div>
-              <div className="flex flex-col gap-0.5">
-                {shown.map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    title={item.label}
-                    onClick={item.onSelect}
-                    disabled={!item.onSelect}
-                    className="nara-row min-h-8 gap-2 px-2 py-1 text-[length:var(--t-ui)] disabled:cursor-default"
-                  >
-                    <span className="min-w-0 flex-1">
-                      <b className="block truncate font-normal text-[var(--fg2)]">{item.label}</b>
-                      {item.meta && (
-                        <small className="block truncate text-[length:var(--t-2xs)] text-[var(--fg3)]">
-                          {item.meta}
-                        </small>
-                      )}
-                    </span>
-                    {item.statusLabel && (
-                      <em
-                        className={cn(
-                          "shrink-0 rounded-[var(--r-sm)] bg-[var(--hov)] px-2 py-0.5 text-[length:var(--t-2xs)] not-italic text-[var(--fg3)]",
-                          item.statusTone === "go" && "text-[var(--fg)]",
-                          item.statusTone === "warn" && "text-[var(--failed)]",
-                          item.statusTone === "done" && "text-[var(--fg4)]",
+            return (
+              <section key={section.id} data-overview-section={section.id}>
+                <div className="mb-1 flex items-center justify-between px-2">
+                  <h3 className="flex items-center gap-1.5 text-[length:var(--t-2xs)] font-medium text-[var(--fg4)]">
+                    <span>{section.title}</span>
+                    <span className="tabular-nums">{section.items.length}</span>
+                  </h3>
+                  {section.headerAction}
+                </div>
+                <div className="flex flex-col gap-0.5">
+                  {shown.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      title={item.label}
+                      onClick={item.onSelect}
+                      disabled={!item.onSelect}
+                      className="nara-row min-h-8 gap-2 px-2 py-1 text-[length:var(--t-ui)] disabled:cursor-default"
+                    >
+                      <span className="min-w-0 flex-1">
+                        <b className="block truncate font-normal text-[var(--fg2)]">{item.label}</b>
+                        {item.meta && (
+                          <small className="block truncate text-[length:var(--t-2xs)] text-[var(--fg3)]">
+                            {item.meta}
+                          </small>
                         )}
-                      >
-                        {item.statusLabel}
-                      </em>
-                    )}
-                  </button>
-                ))}
-                {hiddenCount > 0 && (
-                  <button
-                    type="button"
-                    aria-expanded={isExpanded}
-                    data-testid={`nara-overview-toggle-${section.id}`}
-                    onClick={() => {
-                      setExpanded((prev) => ({ ...prev, [section.id]: !isExpanded }));
-                      requestAnimationFrame(measure);
-                    }}
-                    className="nara-row min-h-8 gap-2 px-2 py-1 text-[length:var(--t-ui)] text-[var(--fg3)]"
-                  >
-                    <ChevronDown
-                      aria-hidden="true"
-                      className={cn(
-                        "size-3.5 shrink-0 transition-transform duration-[var(--dur-1)]",
-                        isExpanded && "rotate-180",
+                      </span>
+                      {item.statusLabel && (
+                        <em
+                          className={cn(
+                            "shrink-0 rounded-[var(--r-sm)] bg-[var(--hov)] px-2 py-0.5 text-[length:var(--t-2xs)] not-italic text-[var(--fg3)]",
+                            item.statusTone === "go" && "text-[var(--fg)]",
+                            item.statusTone === "warn" && "text-[var(--failed)]",
+                            item.statusTone === "done" && "text-[var(--fg4)]",
+                          )}
+                        >
+                          {item.statusLabel}
+                        </em>
                       )}
-                    />
-                    <span className="flex-1 text-[length:var(--t-ui)]">
-                      {isExpanded ? "접기" : `더 보기 (${hiddenCount})`}
-                    </span>
-                  </button>
-                )}
-              </div>
-            </section>
-          );
-        })}
+                    </button>
+                  ))}
+                  {hiddenCount > 0 && (
+                    <button
+                      type="button"
+                      aria-expanded={isExpanded}
+                      data-testid={`nara-overview-toggle-${section.id}`}
+                      onClick={() => {
+                        setExpanded((prev) => ({ ...prev, [section.id]: !isExpanded }));
+                        requestAnimationFrame(measure);
+                      }}
+                      className="nara-row min-h-8 gap-2 px-2 py-1 text-[length:var(--t-ui)] text-[var(--fg3)]"
+                    >
+                      <ChevronDown
+                        aria-hidden="true"
+                        className={cn(
+                          "size-3.5 shrink-0 transition-transform duration-[var(--dur-1)]",
+                          isExpanded && "rotate-180",
+                        )}
+                      />
+                      <span className="flex-1 text-[length:var(--t-ui)]">
+                        {isExpanded
+                          ? collapseLabel
+                          : expandLabel
+                            ? expandLabel(hiddenCount)
+                            : `더 보기 (${hiddenCount})`}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </section>
+            );
+          })}
+        </div>
       </div>
     </aside>
   );
@@ -193,6 +220,7 @@ export function NaraPip({
   item,
   collapsed,
   wide,
+  lang = "ko",
   onToggleCollapse,
   onToggleWide,
   onExpand,
@@ -202,13 +230,15 @@ export function NaraPip({
   item: NaraPipItem;
   collapsed: boolean;
   wide?: boolean;
+  lang?: "ko" | "en";
   onToggleCollapse: () => void;
   onToggleWide?: () => void;
   onExpand?: () => void;
   onClose?: () => void;
   className?: string;
 }) {
-  const kindLabel = item.subtitle ?? PIP_KIND_LABELS[item.kind];
+  const kindLabel = item.subtitle ?? getNaraPipKindLabel(item.kind, lang);
+  const showSubtitle = !collapsed && kindLabel && kindLabel !== item.name;
   const Icon = item.kind === "browser" ? Monitor : Smartphone;
 
   return (
@@ -230,7 +260,7 @@ export function NaraPip({
           <Icon className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
           <span className="min-w-0 flex-1">
             <b className="block truncate font-medium">{item.name}</b>
-            {!collapsed && (
+            {showSubtitle && (
               <small className="block truncate text-[length:var(--t-2xs)] text-[var(--fg3)]">
                 {kindLabel}
               </small>
@@ -242,7 +272,15 @@ export function NaraPip({
             type="button"
             onClick={onToggleWide}
             data-nara-pip-size-toggle=""
-            aria-label={wide ? "작게 보기" : "넓게 보기"}
+            aria-label={
+              wide
+                ? lang === "ko"
+                  ? "작게 보기"
+                  : "Compact preview"
+                : lang === "ko"
+                  ? "넓게 보기"
+                  : "Wide preview"
+            }
             className="nara-focus-inset grid size-7 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
           >
             {wide ? (
@@ -256,7 +294,7 @@ export function NaraPip({
           <button
             type="button"
             onClick={onClose}
-            aria-label="작은 화면 닫기"
+            aria-label={lang === "ko" ? "작은 화면 닫기" : "Close mini preview"}
             data-testid="nara-pip-close"
             className="nara-focus-inset grid size-7 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
           >
@@ -271,7 +309,15 @@ export function NaraPip({
           data-testid="nara-pip-body"
           className="nara-pip-body nara-focus-inset overflow-hidden bg-[var(--sunk)] text-left"
         >
-          {item.preview ?? (
+          {item.preview ? (
+            item.preview
+          ) : item.previewUrl ? (
+            <img
+              src={item.previewUrl}
+              alt={item.name}
+              className="block h-28 w-full object-cover object-top"
+            />
+          ) : (
             <div className="flex h-28 flex-col items-center justify-center gap-1 p-3 text-[length:var(--t-2xs)] text-[var(--fg3)]">
               <Icon className="size-5" aria-hidden="true" />
               <span>{kindLabel}</span>
@@ -285,15 +331,18 @@ export function NaraPip({
 
 export function NaraPipStrip({
   item,
+  lang = "ko",
   onOpen,
   className,
 }: {
   item: NaraPipItem;
+  lang?: "ko" | "en";
   onOpen: () => void;
   className?: string;
 }) {
   const Icon = item.kind === "browser" ? Monitor : Smartphone;
-  const kindLabel = item.subtitle ?? PIP_KIND_LABELS[item.kind];
+  const kindLabel = item.subtitle ?? getNaraPipKindLabel(item.kind, lang);
+  const label = kindLabel && kindLabel !== item.name ? `${item.name} · ${kindLabel}` : item.name;
 
   return (
     <button
@@ -303,10 +352,10 @@ export function NaraPipStrip({
       className={cn("nara-pst nara-pst-nrw nara-focus-inset", className)}
     >
       <Icon className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
-      <span className="min-w-0 flex-1 truncate">
-        {item.name} · {kindLabel}
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      <span className="shrink-0 text-[length:var(--t-2xs)] text-[var(--fg3)]">
+        {lang === "ko" ? "열기" : "Open"}
       </span>
-      <span className="shrink-0 text-[length:var(--t-2xs)] text-[var(--fg3)]">열기</span>
     </button>
   );
 }

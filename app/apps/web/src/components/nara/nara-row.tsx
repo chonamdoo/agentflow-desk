@@ -38,18 +38,8 @@ export function NaraRow({
   className?: string;
 }) {
   const isWaiting = waiting || state === "waiting";
-  const body = (
+  const content = (
     <>
-      {selectable && (
-        <input
-          type="checkbox"
-          checked={checked}
-          disabled={state === "unknown"}
-          onChange={(event) => onToggleCheck?.(event.target.checked)}
-          aria-label={title}
-          className="size-4 shrink-0"
-        />
-      )}
       {leading}
       <span className="min-w-0 flex-1">
         <b className={cn("block truncate font-medium", state === "done" && "text-[var(--fg3)]")}>
@@ -88,6 +78,35 @@ export function NaraRow({
 
   const classes = cn("nara-row", subtitle && "min-h-12", className);
 
+  if (selectable && onSelect) {
+    return (
+      <div
+        data-part="row"
+        data-state={state}
+        data-waiting={isWaiting ? "true" : undefined}
+        data-selected={selected ? "true" : undefined}
+        aria-current={selected ? "true" : undefined}
+        className={classes}
+      >
+        <input
+          type="checkbox"
+          checked={checked}
+          disabled={state === "unknown"}
+          onChange={(event) => onToggleCheck?.(event.target.checked)}
+          aria-label={title}
+          className="size-4 shrink-0"
+        />
+        <button
+          type="button"
+          onClick={onSelect}
+          className="nara-focus-inset flex min-w-0 flex-1 items-center gap-3 rounded-[var(--r-sm)] text-left"
+        >
+          {content}
+        </button>
+      </div>
+    );
+  }
+
   if (onSelect) {
     return (
       <button
@@ -100,7 +119,7 @@ export function NaraRow({
         onClick={onSelect}
         className={classes}
       >
-        {body}
+        {content}
       </button>
     );
   }
@@ -114,7 +133,17 @@ export function NaraRow({
       aria-current={selected ? "true" : undefined}
       className={classes}
     >
-      {body}
+      {selectable && (
+        <input
+          type="checkbox"
+          checked={checked}
+          disabled={state === "unknown"}
+          onChange={(event) => onToggleCheck?.(event.target.checked)}
+          aria-label={title}
+          className="size-4 shrink-0"
+        />
+      )}
+      {content}
     </div>
   );
 }

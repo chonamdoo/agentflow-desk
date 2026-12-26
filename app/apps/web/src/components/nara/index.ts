@@ -1,4 +1,4 @@
-export { NaraDock, type NaraDockState } from "./dock-panel";
+export { NARA_DOCK_WIDTH, NaraDock, type NaraDockState } from "./dock-panel";
 export { NaraAsk, type NaraAskImpact, type NaraAskState } from "./nara-ask";
 export { NaraCal, type NaraCalDay, type NaraCalDayTone, type NaraCalItem } from "./nara-cal";
 export { NaraFlow, type NaraFlowStep, type NaraFlowStepState } from "./nara-flow";
@@ -38,6 +38,7 @@ export {
 } from "./nara-stop";
 export { NaraView, type NaraViewKind, type NaraViewState } from "./nara-view";
 export {
+  getNaraPipKindLabel,
   NaraOverviewCard,
   type NaraOverviewRow,
   type NaraOverviewSection,

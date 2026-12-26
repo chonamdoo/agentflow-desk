@@ -105,8 +105,10 @@ export function NaraSent({
             item.onRecall && (
               <button
                 type="button"
+                disabled={offline}
                 onClick={item.onRecall}
-                className="nara-focus-inset shrink-0 rounded-[var(--r-md)] bg-[var(--s2)] px-2.5 py-1 text-[length:var(--t-2xs)] text-[var(--fg)]"
+                data-testid={`nara-sent-recall-${item.id}`}
+                className="nara-focus-inset shrink-0 rounded-[var(--r-md)] bg-[var(--s2)] px-2.5 py-1 text-[length:var(--t-2xs)] text-[var(--fg)] disabled:opacity-40"
               >
                 거둬들이기
               </button>

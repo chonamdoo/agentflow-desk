@@ -50,7 +50,10 @@ export function NaraRun({
   className?: string;
 }) {
   const [open, setOpen] = useState(false);
-  const expandable = subtasks.length > 0 || Boolean(detail || reason || safeToLeaveLabel);
+  const expandable =
+    subtasks.length > 0 ||
+    typeof watchCheckedCount === "number" ||
+    Boolean(detail || reason || safeToLeaveLabel);
   const progress =
     typeof doneCount === "number" && typeof totalCount === "number" && totalCount > 0
       ? Math.min(100, Math.round((doneCount / totalCount) * 100))

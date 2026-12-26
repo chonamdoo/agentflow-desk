@@ -40,20 +40,49 @@ export function NaraSheetGuardProvider({ children }: { children: ReactNode }) {
   );
 }
 
-export function useNaraSheetGuard(open: boolean, id: string) {
+export function useNaraSheetGuard(open: boolean, id: string, bypass = false) {
   const { activeSheetId, claimSheet, releaseSheet } = useContext(NaraSheetGuardContext);
-  const blocked = open && activeSheetId !== null && activeSheetId !== id;
+  const blocked = !bypass && open && activeSheetId !== null && activeSheetId !== id;
 
   const bindRef = useCallback(
     (node: HTMLElement | null) => {
-      if (!node || !open) return;
+      if (!node || !open || bypass) return;
       claimSheet(id);
       return () => releaseSheet(id);
     },
-    [open, id, claimSheet, releaseSheet],
+    [open, id, bypass, claimSheet, releaseSheet],
   );
 
   return { blocked, activeSheetId, bindRef };
+}
+
+function useDialogBehavior(onClose: () => void, bindRef?: (node: HTMLElement | null) => void) {
+  return useCallback(
+    (node: HTMLDivElement | null) => {
+      if (!node) return;
+      const previous =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      bindRef?.(node);
+      const firstFocusable = node.querySelector<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      );
+      (firstFocusable ?? node).focus();
+      const onKeyDown = (event: KeyboardEvent) => {
+        if (event.isComposing) return;
+        if (event.key === "Escape") {
+          event.stopPropagation();
+          onClose();
+        }
+      };
+      window.addEventListener("keydown", onKeyDown);
+      return () => {
+        window.removeEventListener("keydown", onKeyDown);
+        bindRef?.(null);
+        if (previous?.isConnected) previous.focus();
+      };
+    },
+    [bindRef, onClose],
+  );
 }
 
 export function NaraSheet({
@@ -77,22 +106,7 @@ export function NaraSheet({
 }) {
   const id = useId();
   const { blocked, bindRef } = useNaraSheetGuard(open, id);
-
-  const sheetRef = useCallback(
-    (node: HTMLDivElement | null) => {
-      if (!node) return;
-      const releaseGuard = bindRef(node);
-      const onKeyDown = (event: KeyboardEvent) => {
-        if (event.key === "Escape") onClose();
-      };
-      window.addEventListener("keydown", onKeyDown);
-      return () => {
-        window.removeEventListener("keydown", onKeyDown);
-        releaseGuard?.();
-      };
-    },
-    [bindRef, onClose],
-  );
+  const sheetRef = useDialogBehavior(onClose, bindRef);
 
   if (!open || blocked) return null;
 
@@ -106,13 +120,14 @@ export function NaraSheet({
       />
       <div
         ref={sheetRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label={title}
         data-part="sheet"
         data-kind={kind}
         data-full={full ? "true" : undefined}
-        className={cn("nara-sheet", className)}
+        className={cn("nara-sheet outline-none", className)}
       >
         <div
           aria-hidden="true"
@@ -180,6 +195,7 @@ export function NaraAlert({
   description,
   actions,
   onClose,
+  allowOverSheet = false,
   className,
 }: {
   open: boolean;
@@ -187,10 +203,12 @@ export function NaraAlert({
   description?: string;
   actions: readonly NaraAlertAction[];
   onClose: () => void;
+  allowOverSheet?: boolean;
   className?: string;
 }) {
   const id = useId();
-  const { blocked, bindRef } = useNaraSheetGuard(open, id);
+  const { blocked, bindRef } = useNaraSheetGuard(open, id, allowOverSheet);
+  const dialogRef = useDialogBehavior(onClose, bindRef);
   const cappedActions = actions.slice(0, 2);
 
   if (!open || blocked) return null;
@@ -200,18 +218,19 @@ export function NaraAlert({
       <button
         type="button"
         aria-label="닫기"
-        className="nara-scrim border-0 p-0"
+        className="nara-scrim z-50 border-0 p-0"
         onClick={onClose}
       />
       <div
-        ref={bindRef}
+        ref={dialogRef}
+        tabIndex={-1}
         role="alertdialog"
         aria-modal="true"
         aria-label={title}
         data-part="sheet"
         data-kind="alert"
         data-action-count={cappedActions.length}
-        className={cn("nara-sheet text-center", className)}
+        className={cn("nara-sheet z-50 text-center outline-none", className)}
       >
         <h2 className="text-[length:var(--t-title)] font-semibold text-[var(--fg)]">{title}</h2>
         {description && (

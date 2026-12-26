@@ -80,7 +80,7 @@ export function NaraInput({
     }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      if (!sendDisabled && !busy) onSend();
+      if (!sendDisabled) onSend();
     }
   };
 
