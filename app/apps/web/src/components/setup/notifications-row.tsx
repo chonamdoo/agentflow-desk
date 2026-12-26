@@ -46,9 +46,9 @@ export function NotificationsRow() {
   };
   return (
     <div data-testid="setup-notifications">
-      <div className="wrow !shadow-none">
+      <div className="wrow !shadow-none max-[420px]:!flex max-[420px]:!flex-wrap max-[420px]:!items-start">
         <BellRing className="ic size-5 shrink-0" aria-hidden="true" />
-        <div className="min-w-0">
+        <div className="min-w-0 max-[420px]:flex-1">
           <div className="t-ui font-medium text-foreground">{t("setup.notifications.title")}</div>
           <div className="t-2xs ink3 mt-0.5">
             {unavailable
@@ -59,13 +59,15 @@ export function NotificationsRow() {
           </div>
         </div>
         {permission === "granted" ? (
-          <span className="t-2xs inline-flex items-center gap-1.5 font-medium text-[var(--done)]">
+          <span className="t-2xs inline-flex shrink-0 items-center gap-1.5 font-medium text-[var(--done)] max-[420px]:w-full max-[420px]:justify-end">
             <Check className="size-3.5" aria-hidden="true" /> {t("setup.notifications.allowed")}
           </span>
         ) : unavailable ? (
-          <span className="t-2xs ink4 font-medium">{t("setup.notifications.unavailable")}</span>
+          <span className="t-2xs ink4 shrink-0 font-medium max-[420px]:w-full max-[420px]:text-right">
+            {t("setup.notifications.unavailable")}
+          </span>
         ) : blocked ? (
-          <div className="flex items-center gap-2.5">
+          <div className="flex shrink-0 items-center gap-2.5 max-[420px]:w-full max-[420px]:justify-end">
             <span className="t-2xs font-medium text-[var(--failed)]">
               {t("setup.notifications.blocked")}
             </span>
@@ -82,6 +84,7 @@ export function NotificationsRow() {
           <Button
             size="sm"
             variant="outline"
+            className="shrink-0 max-[420px]:ml-auto"
             disabled={permission === "unsupported" || requesting}
             onClick={() => void requestPermission()}
           >

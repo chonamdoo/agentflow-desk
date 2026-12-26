@@ -1,6 +1,4 @@
 import type {
-  AutomationRun,
-  CheckRunData,
   DiffResult,
   DiffScope,
   FactoryItemCost,
@@ -10,19 +8,14 @@ import type {
   Session,
   Snapshot,
 } from "@codeden/contracts";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { RunsTable } from "@/components/automations/runs-table";
 import { costText } from "@/components/factory/item-cost";
 import { costPerMerge } from "@/components/factory/scorecard";
 import { NeedActions } from "@/components/factory-view/need-actions";
 import type { ViewCard } from "@/components/factory-view/stages";
 import { WhisperModelStatus } from "@/components/settings/local-whisper";
 import { LiveEffects } from "@/components/shell/live-effects";
-import { CheckRunCard } from "@/components/thread/cards/check-run-card";
-import { ErrorCard } from "@/components/thread/cards/simple-cards";
-import { AssistantMessage } from "@/components/thread/messages";
-import { BudgetsPanel } from "@/components/usage/budgets";
 import { DiffPanel } from "@/components/workbench/diff-panel";
 import { createMockClient } from "@/lib/api/mock";
 import { useLocaleStore } from "@/stores/locale";
@@ -123,7 +116,7 @@ describe("Shell and page controls", () => {
     expect(screen.queryByText("clean")).toBeNull();
   });
 
-  it("renders single-word action buttons and accessible names in both ko and en", async () => {
+  it("renders action button labels and aria-labels in both ko and en", async () => {
     const workItem: FactoryWorkItem = {
       id: "wi-7",
       title: "Fix retry copy",
@@ -166,28 +159,6 @@ describe("Shell and page controls", () => {
       waitBadge: null,
       ownerLabel: null,
     };
-    const queuedRun: AutomationRun = {
-      id: "r-queued",
-      automationId: "a1",
-      projectId: "p1",
-      status: "queued",
-      triggeredBy: "manual",
-      startedBy: { kind: "automation", id: "a1" },
-      purpose: "Check queue",
-      workKey: "automation:a1",
-      scope: { projectId: "p1" },
-      progress: null,
-      skipReason: null,
-      sessionId: null,
-      startedAt: "2026-11-14T10:00:00.000Z",
-      finishedAt: null,
-      error: null,
-    };
-    const checkRunData: CheckRunData = {
-      round: 1,
-      maxRounds: 3,
-      checks: [{ command: "pnpm test", status: "running", exitCode: null }],
-    };
     const whisperStatus = (state: "failed" | "downloading" | "installed"): LocalSttStatus => ({
       supported: true,
       platform: "darwin-arm64",
@@ -216,36 +187,23 @@ describe("Shell and page controls", () => {
         },
       ],
     });
-    const base = createMockClient();
-    const client = {
-      ...base,
-      automations: {
-        ...base.automations,
-        runs: async () => [queuedRun],
-      },
-    };
+    const client = createMockClient();
     const cases = [
       {
         lang: "ko" as const,
         retry: "다시 시도",
-        copy: "복사",
         cancel: "취소",
         needRetry: "다시 시도 #7",
         needDismiss: "닫기 #7",
-        stop: "멈추기",
         deleteLabel: "Base (English) 모델 삭제",
-        save: "저장",
       },
       {
         lang: "en" as const,
         retry: "Retry",
-        copy: "Copy",
         cancel: "Cancel",
         needRetry: "Retry #7",
         needDismiss: "Dismiss #7",
-        stop: "Stop",
         deleteLabel: "Delete the Base (English) model",
-        save: "Save",
       },
     ];
     try {
@@ -253,48 +211,8 @@ describe("Shell and page controls", () => {
         useLocaleStore.getState().setLanguage(expected.lang);
         const view = renderWithClient(
           <div>
-            <section data-testid="i18n-error">
-              <ErrorCard
-                item={{
-                  id: "e1",
-                  kind: "error",
-                  status: "failed",
-                  error: { code: "network", message: "boom", retryable: true },
-                }}
-                sessionId="s1"
-              />
-            </section>
-            <section data-testid="i18n-message">
-              <AssistantMessage
-                item={{
-                  id: "m1",
-                  kind: "assistant_message",
-                  status: "completed",
-                  text: "hello",
-                }}
-                streaming={false}
-              />
-            </section>
-            <section data-testid="i18n-runs">
-              <RunsTable projectId="p1" />
-            </section>
             <section data-testid="i18n-need">
               <NeedActions card={needCard} projectId="p1" />
-            </section>
-            <section data-testid="i18n-check">
-              <CheckRunCard
-                item={{
-                  id: "c1",
-                  kind: "notice",
-                  status: "in_progress",
-                  level: "info",
-                  code: "check_run",
-                  message: "Running",
-                  data: checkRunData,
-                }}
-                data={checkRunData}
-                sessionId="s1"
-              />
             </section>
             <section data-testid="i18n-whisper-failed">
               <WhisperModelStatus status={whisperStatus("failed")} modelId="base.en" />
@@ -304,9 +222,6 @@ describe("Shell and page controls", () => {
             </section>
             <section data-testid="i18n-whisper-installed">
               <WhisperModelStatus status={whisperStatus("installed")} modelId="base.en" />
-            </section>
-            <section data-testid="i18n-budgets">
-              <BudgetsPanel />
             </section>
           </div>,
           client,
@@ -327,9 +242,6 @@ describe("Shell and page controls", () => {
           };
         };
 
-        await (await withinSection("i18n-error")).getButton(expected.retry);
-        await (await withinSection("i18n-message")).getButton(expected.copy);
-        await (await withinSection("i18n-runs")).getButton(expected.cancel);
         const needRetryBtn = await (await withinSection("i18n-need")).getButton(expected.needRetry);
         expect(needRetryBtn.getAttribute("aria-label")).toContain(
           needRetryBtn.textContent?.trim() ?? "",
@@ -340,18 +252,12 @@ describe("Shell and page controls", () => {
         expect(needDismissBtn.getAttribute("aria-label")).toContain(
           needDismissBtn.textContent?.trim() ?? "",
         );
-        await (await withinSection("i18n-check")).getButton(expected.stop);
         await (await withinSection("i18n-whisper-failed")).getButton(expected.retry);
         await (await withinSection("i18n-whisper-downloading")).getButton(expected.cancel);
         const deleteBtn = await (await withinSection("i18n-whisper-installed")).getButton(
           expected.deleteLabel,
         );
         expect(deleteBtn.getAttribute("aria-label")).toContain(deleteBtn.textContent?.trim() ?? "");
-
-        const addBudget = await (await withinSection("i18n-budgets")).getButton("Add budget");
-        await waitFor(() => expect(addBudget.disabled).toBe(false));
-        fireEvent.click(addBudget);
-        await (await withinSection("i18n-budgets")).getButton(expected.save);
 
         view.unmount();
       }

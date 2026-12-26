@@ -9,6 +9,7 @@ import type {
 } from "@/components/channels/channels-api";
 import { ChannelsPage } from "@/routes/channels";
 import { useConnectionStore } from "@/stores/connection";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 function makeInitialState() {
@@ -138,6 +139,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 afterEach(() => {
+  useLocaleStore.getState().setLanguage("en");
   vi.restoreAllMocks();
 });
 
@@ -334,11 +336,12 @@ describe("ChannelsPage Web UI", () => {
       confirmedHuman: true,
       isOwner: true,
     });
-    expect(screen.getByTestId("paired-record-pair-rec-2").textContent).toMatch(/Owner|소유자/);
+    useLocaleStore.getState().setLanguage("en");
+    expect(screen.getByTestId("paired-record-pair-rec-2").textContent).toContain("Owner");
 
     fireEvent.click(screen.getByTestId("revoke-pairing-btn-pair-rec-1"));
     await waitFor(() =>
-      expect(screen.getByTestId("paired-record-pair-rec-1").textContent).toMatch(/Revoked|해제됨/),
+      expect(screen.getByTestId("paired-record-pair-rec-1").textContent).toContain("Revoked"),
     );
 
     fireEvent.click(screen.getByTestId("channels-tab-tickets"));

@@ -15,6 +15,7 @@ import { viewPipeline } from "@/components/factory-view/stages";
 import { createMockClient } from "@/lib/api/mock";
 import { GUIDE_ANCHOR } from "@/lib/factory-guide-anchors";
 import { useFactoryGuideStore } from "@/stores/factory-guide";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 let failGuideLoad = false;
@@ -136,6 +137,7 @@ const asking = new Map([["s4", { status: "waiting" as const, progress: null }]])
 
 describe("the Factory view's needs-you lane (#265)", () => {
   it("gives every kind of card its button, and the buttons act in place", async () => {
+    useLocaleStore.getState().setLanguage("en");
     const client = createMockClient();
     const retry = vi.spyOn(client.factory, "retry").mockResolvedValue({} as FactoryItem);
     const dismiss = vi.spyOn(client.factory, "dismiss").mockResolvedValue({} as FactoryItem);
@@ -151,10 +153,8 @@ describe("the Factory view's needs-you lane (#265)", () => {
         .getAllByTestId("factory-view-need")
         .find((n) => n.dataset.need === kind) as HTMLElement;
     expect(within(need("merge")).getByRole("button", { name: /open pr/i })).toBeTruthy();
-    expect(
-      within(need("retry")).getByRole("button", { name: /^(Retry|다시 시도) #2$/ }),
-    ).toBeTruthy();
-    expect(within(need("retry")).queryByRole("button", { name: /(dismiss|닫기)/i })).toBeNull();
+    expect(within(need("retry")).getByRole("button", { name: "Retry #2" })).toBeTruthy();
+    expect(within(need("retry")).queryByRole("button", { name: /dismiss/i })).toBeNull();
     expect(
       within(need("answer"))
         .getByRole("link", { name: /answer/i })
@@ -165,11 +165,9 @@ describe("the Factory view's needs-you lane (#265)", () => {
         .getByRole("link", { name: /review the spec/i })
         .getAttribute("href"),
     ).toBe("/projects/p1/factory/spec");
-    fireEvent.click(
-      within(need("retry_or_dismiss")).getByRole("button", { name: /^(Dismiss|닫기) #3$/ }),
-    );
+    fireEvent.click(within(need("retry_or_dismiss")).getByRole("button", { name: "Dismiss #3" }));
     await waitFor(() => expect(dismiss).toHaveBeenCalledWith("p1", "no-pr"));
-    fireEvent.click(within(need("retry")).getByRole("button", { name: /^(Retry|다시 시도) #2$/ }));
+    fireEvent.click(within(need("retry")).getByRole("button", { name: "Retry #2" }));
     await waitFor(() => expect(retry).toHaveBeenCalledWith("p1", "rounds", {}));
   });
 
