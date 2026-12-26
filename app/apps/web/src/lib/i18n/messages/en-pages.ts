@@ -1178,6 +1178,13 @@ export const enPages = {
   "composer.placeholder.running": "Queue a follow-up, or steer the running turn…",
   "composer.boxAria": "Message composer",
   "composer.messageAria": "Message",
+  "composer.followup.insert": "Insert",
+  "composer.followup.send": "Send",
+  "composer.followup.insertAria": "{label} — Insert suggestion into message (Tab)",
+  "composer.followup.sendAria": "{label} — Send suggestion immediately",
+  "composer.followup.cycleAria": "Next suggestion ({current} of {total})",
+  "composer.followup.status":
+    "Suggested message {current} of {total}: {prompt}. Press Tab to insert or Escape to dismiss.",
   "composer.attachImageAria": "Attach image",
   "composer.attachAria": "Attach files",
   "composer.attachTooltip": "Add",

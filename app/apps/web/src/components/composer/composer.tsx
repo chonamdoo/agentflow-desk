@@ -63,6 +63,7 @@ import {
   isSendKey,
 } from "./composer-box";
 import { ComposerSubmitButton } from "./composer-frame";
+import { type FollowupControl, FollowupSuggestionBar } from "./followup-suggestion";
 import { useAccountRecovery } from "./session-account";
 import { SessionOptions } from "./session-options";
 import { parseSideChatDraft } from "./side-chat-command";
@@ -87,6 +88,7 @@ export function Composer({
   contextSession,
   toolItems,
   pinnedBanner,
+  followup,
   footer,
   focusOnMount,
   newConversation = false,
@@ -106,6 +108,7 @@ export function Composer({
   contextSession?: Session;
   toolItems?: ReactNode;
   pinnedBanner?: ReactNode;
+  followup?: FollowupControl;
   footer?: ReactNode;
   focusOnMount?: boolean;
   newConversation?: boolean;
@@ -123,6 +126,40 @@ export function Composer({
   const { ref, setCaret, suggestions, pick } = useComposerSuggestions(draftKey, draft.text, source);
   const listId = useId();
   const activeItem = suggestions.items[suggestions.active];
+  const followupBlocked = useConnectionStore(
+    (s) => s.disconnected || s.viewOnly || draftsLocked(s),
+  );
+  const [followupState, setFollowupState] = useState<{
+    readonly signature: string;
+    readonly index: number;
+    readonly dismissed: boolean;
+  }>({ signature: "", index: 0, dismissed: false });
+  const followupList = followup?.suggestions ?? [];
+  const followupSignature = followupList.map((item) => item.prompt).join("\0");
+  if (followupState.signature !== followupSignature) {
+    setFollowupState({ signature: followupSignature, index: 0, dismissed: false });
+  }
+  const followupIndex =
+    followupState.signature === followupSignature && followupList.length > 0
+      ? followupState.index % followupList.length
+      : 0;
+  const followupDismissed =
+    followupState.signature === followupSignature && followupState.dismissed;
+  const activeFollowup =
+    followup &&
+    followupList.length > 0 &&
+    !running &&
+    !sending &&
+    !pinnedBanner &&
+    !followupBlocked &&
+    !suggestions.open &&
+    !followupDismissed &&
+    draft.text.length === 0 &&
+    draft.attachments.length === 0
+      ? (followupList[followupIndex] ?? null)
+      : null;
+  const setText = useComposerStore((s) => s.setText);
+  const focusComposer = useComposerStore((s) => s.focus);
 
   const canSend = canSendDraft(draft);
   const submit = (override?: SendMode) => {
@@ -167,6 +204,29 @@ export function Composer({
         return;
       }
     }
+    if (activeFollowup && unmodified) {
+      if (e.key === "Tab") {
+        e.preventDefault();
+        setText(draftKey, activeFollowup.prompt);
+        focusComposer();
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setFollowupState({ signature: followupSignature, index: followupIndex, dismissed: true });
+        return;
+      }
+      if (followupList.length > 1 && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        e.preventDefault();
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        setFollowupState({
+          signature: followupSignature,
+          index: (followupIndex + delta + followupList.length) % followupList.length,
+          dismissed: false,
+        });
+        return;
+      }
+    }
     if (matchesCombo(e.nativeEvent, shortcut("stop").combo) && (running || stoppable) && onStop) {
       e.preventDefault();
       if (!e.repeat && !stopping) onStop();
@@ -186,7 +246,7 @@ export function Composer({
       voiceStop={onStop}
       voiceStopping={stopping}
       draftKey={draftKey}
-      placeholder={placeholder}
+      placeholder={activeFollowup ? activeFollowup.prompt : placeholder}
       onKeyDown={onKeyDown}
       onCaret={setCaret}
       onOpenSuggestions={suggestions.reopen}
@@ -200,6 +260,32 @@ export function Composer({
         activeId: activeItem && suggestionOptionId(listId, activeItem),
       }}
       pinnedBanner={pinnedBanner}
+      suggestionBar={
+        activeFollowup && followup ? (
+          <FollowupSuggestionBar
+            suggestion={activeFollowup}
+            index={followupIndex}
+            total={followupList.length}
+            sendOnClick={followup.sendOnClick}
+            busy={followup.busy}
+            onCycle={() =>
+              setFollowupState({
+                signature: followupSignature,
+                index: (followupIndex + 1) % followupList.length,
+                dismissed: false,
+              })
+            }
+            onApply={() => {
+              if (followup.sendOnClick) {
+                followup.onSend(activeFollowup.prompt);
+              } else {
+                setText(draftKey, activeFollowup.prompt);
+                focusComposer();
+              }
+            }}
+          />
+        ) : undefined
+      }
       footer={footer}
       menu={
         <>
@@ -334,6 +420,7 @@ export function SessionComposer({
   running,
   checking = false,
   pinnedBanner,
+  followup,
   extraOptions,
   allowSideChat,
   compact = false,
@@ -352,6 +439,7 @@ export function SessionComposer({
   running: boolean;
   checking?: boolean;
   pinnedBanner?: ReactNode;
+  followup?: FollowupControl;
   extraOptions?: ReactNode;
   allowSideChat?: boolean;
   compact?: boolean;
@@ -844,6 +932,7 @@ export function SessionComposer({
         stopping={stop.isPending}
         canSteer={provider?.capabilities.steer ?? false}
         sending={accountLocked || sending || sendLocked}
+        followup={followup}
         onSend={(input, sendMode) => void submitSessionInput(input, sendMode)}
         onStop={handleStop}
       />
