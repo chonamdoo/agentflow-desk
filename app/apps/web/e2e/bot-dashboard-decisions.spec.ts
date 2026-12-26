@@ -436,3 +436,153 @@ test("unknown decision status renders unknown badge and hides confirm button", a
     await server.stop();
   }
 });
+
+test("stale decision add never reverts an item resolved on another device", async ({ page }) => {
+  const server = await startE2eServer();
+  try {
+    const headers = { authorization: `Bearer ${server.token}` };
+    const post = async (path: string, data: object) => {
+      const response = await page.request.post(`${server.url}/api${path}`, { headers, data });
+      return { ok: response.ok(), status: response.status(), body: await response.json() };
+    };
+    const patch = async (path: string, data: object) => {
+      const response = await page.request.patch(`${server.url}/api${path}`, { headers, data });
+      expect(response.ok(), await response.text()).toBe(true);
+      return response.json();
+    };
+    expect((await post("/setup/complete", {})).ok).toBe(true);
+    await patch("/settings", { appearance: { language: "ko" } });
+    const created = await post("/bots", {
+      displayName: "Decision race helper",
+      slug: "decision-race-helper",
+      role: "Tracks concurrent decisions",
+    });
+    expect(created.ok).toBe(true);
+    const botId = (created.body as { bot: { botId: string } }).bot.botId;
+    const dashboard = `/bots/${encodeURIComponent(botId)}/dashboard`;
+    const evidenceLinks = [{ kind: "work_item", targetId: "wi-race", label: "Schedule" }];
+    const initialItems = [
+      {
+        itemId: "deadline",
+        title: "Close applications on the 20th",
+        reason: "Review takes ten days",
+        status: "resolved",
+        evidenceLinks,
+      },
+      {
+        itemId: "phone",
+        title: "Answer by phone too",
+        status: "open",
+        evidenceLinks,
+      },
+    ];
+    const seeded = await post(`${dashboard}/decisions`, { decisionItems: initialItems });
+    expect(seeded.ok).toBe(true);
+    const staleVersion = (seeded.body as { decisionsVersion: string }).decisionsVersion;
+    expect(staleVersion).toBeTruthy();
+
+    await page.goto(server.launchUrl);
+    await page.waitForURL((url) => !url.searchParams.has("token"));
+    await page.goto(`${server.url}/bots`);
+    await page.getByText("Decision race helper").first().click();
+    await page
+      .getByRole("button", { name: /^설정( 열기)?$/ })
+      .first()
+      .click();
+    const section = page.getByTestId("bot-dashboard-decisions-section");
+    await expect(section.getByTestId("bot-dashboard-decision-confirm-phone")).toHaveText(
+      "확정하기",
+    );
+
+    const decisionsPath = `/api${dashboard}/decisions`;
+    const postStatuses: number[] = [];
+    const postVersions: Array<string | undefined> = [];
+    page.on("response", (response) => {
+      if (
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === decisionsPath
+      ) {
+        postStatuses.push(response.status());
+        const body = response.request().postDataJSON() as
+          | { expectedDecisionsVersion?: string }
+          | undefined;
+        postVersions.push(body?.expectedDecisionsVersion);
+      }
+    });
+
+    const db = new DatabaseSync(join(server.home, "agentflow.db"));
+    let committed = false;
+    try {
+      db.exec("PRAGMA busy_timeout = 5000;");
+      const row = db
+        .prepare("SELECT decision_items_json FROM bot_dashboards WHERE bot_id = ?")
+        .get(botId) as { decision_items_json: string } | undefined;
+      if (!row) throw new Error("Missing bot_dashboards row");
+      const currentItems = JSON.parse(row.decision_items_json) as Array<{
+        itemId: string;
+        status: string;
+      }>;
+      const resolvedByDeviceB = currentItems.map((item) =>
+        item.itemId === "phone" ? { ...item, status: "resolved" } : item,
+      );
+
+      db.exec("BEGIN IMMEDIATE;");
+      db.prepare("UPDATE bot_dashboards SET decision_items_json = ? WHERE bot_id = ?").run(
+        JSON.stringify(resolvedByDeviceB),
+        botId,
+      );
+
+      const firstPost = page.waitForRequest(
+        (request) =>
+          request.method() === "POST" && new URL(request.url()).pathname === decisionsPath,
+      );
+      await page.getByTestId("bot-dashboard-decision-title-input").fill("Keep phone resolved");
+      await page.getByTestId("bot-dashboard-decision-submit-btn").click();
+      await firstPost;
+
+      db.exec("COMMIT;");
+      committed = true;
+    } finally {
+      if (!committed) {
+        try {
+          db.exec("ROLLBACK;");
+        } catch {
+          void 0;
+        }
+      }
+      db.close();
+    }
+
+    await expect.poll(() => postStatuses).toEqual([409, 200]);
+    expect(postVersions[0]).toBe(staleVersion);
+    expect(postVersions[1]).toBeTruthy();
+    expect(postVersions[1]).not.toBe(staleVersion);
+
+    await expect(section).toContainText("Keep phone resolved");
+    await expect(section.getByTestId("bot-dashboard-decision-status-phone")).toHaveText("확정");
+    await expect(section.getByTestId("bot-dashboard-decision-confirm-phone")).toHaveCount(0);
+
+    const saved = (await (
+      await page.request.get(`${server.url}/api${dashboard}`, { headers })
+    ).json()) as {
+      decisionItems: Array<{
+        itemId: string;
+        title: string;
+        status: string;
+        evidenceLinks: Array<{ kind: string; targetId: string; label: string }>;
+      }>;
+    };
+    expect(saved.decisionItems.map((item) => item.title)).toEqual([
+      "Close applications on the 20th",
+      "Answer by phone too",
+      "Keep phone resolved",
+    ]);
+    expect(saved.decisionItems.find((item) => item.itemId === "phone")?.status).toBe("resolved");
+    expect(saved.decisionItems.find((item) => item.itemId === "deadline")).toMatchObject({
+      status: "resolved",
+      evidenceLinks: [expect.objectContaining({ targetId: "wi-race" })],
+    });
+  } finally {
+    await server.stop();
+  }
+});

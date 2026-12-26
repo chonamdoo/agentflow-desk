@@ -34,12 +34,10 @@ fn ensure_paths() -> RunnerPaths {
     let runner_bin = PathBuf::from(env!("CARGO_BIN_EXE_af-journey-runner"));
     let server_bin = BIN
         .get_or_init(|| {
-            for key in ["AFDESK_SERVER_BIN", "AF_DESK_SERVER_BIN"] {
-                if let Ok(raw) = std::env::var(key)
-                    && !raw.trim().is_empty()
-                {
-                    return PathBuf::from(raw.trim());
-                }
+            if let Some(bin) = af_journey_runner::sandbox::resolve_server_bin_from_env()
+                .expect("validate server bin env")
+            {
+                return bin;
             }
             let mf = r.join("server-rs/Cargo.toml").display().to_string();
             let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());

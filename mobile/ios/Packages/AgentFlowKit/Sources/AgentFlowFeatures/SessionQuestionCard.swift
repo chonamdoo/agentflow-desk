@@ -147,7 +147,7 @@ public struct SessionQuestionCard: View {
         } label: {
             HStack(alignment: .top, spacing: AgentFlowSpace.u2_5) {
                 Image(systemName: symbol)
-                    .foregroundStyle(isSelected ? palette.needs : palette.fg3)
+                    .foregroundStyle(isSelected ? palette.fg : palette.fg3)
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                     Text(option.label)
                         .font(AgentFlowFont.ui)
@@ -167,11 +167,11 @@ public struct SessionQuestionCard: View {
             .frame(maxWidth: .infinity, minHeight: AgentFlowLayout.controlMinHeight, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                    .fill(isSelected ? palette.s3 : palette.s2)
+                    .fill(isSelected ? palette.sel : palette.s2)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                    .strokeBorder(isSelected ? palette.needs : palette.line2, lineWidth: AgentFlowBorder.hairline)
+                    .strokeBorder(isSelected ? palette.fg3 : palette.line, lineWidth: isSelected ? AgentFlowBorder.focus : AgentFlowBorder.hairline)
             )
             .contentShape(Rectangle())
         }
@@ -185,15 +185,15 @@ public struct SessionQuestionCard: View {
     private func footer(palette: AgentFlowPalette) -> some View {
         switch phase {
         case .closed(let message):
-            InlineNotice(title: "답할 수 없는 질문입니다", detail: message)
+            NaraNote(message: "답할 수 없는 질문이에요", reason: message, tone: .neutral)
         case .sent:
-            InlineNotice(tone: .done, icon: "checkmark.circle", title: "답을 보냈습니다")
+            NaraNote(message: "답을 보냈어요", tone: .neutral)
         case .sending, .failed, nil:
             if case .failed(let message) = phase {
-                RefusalNoticeBanner(title: "답을 보내지 못했습니다", detail: message)
+                NaraNote(message: "답을 보내지 못했어요", reason: message, tone: .failed)
             }
             if let blockedReason {
-                InlineNotice(title: "지금은 답할 수 없습니다", detail: blockedReason)
+                NaraNote(message: "지금은 답할 수 없어요", reason: blockedReason, tone: .neutral)
             } else {
                 Text(item.mcpServer.map { "답은 \($0)에 전달됩니다. 답하거나 닫을 때까지 에이전트가 기다립니다." }
                     ?? "답할 때까지 에이전트가 기다립니다. 오래 답하지 않으면 거절로 처리될 수 있습니다.")

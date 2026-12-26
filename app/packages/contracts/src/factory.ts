@@ -66,6 +66,16 @@ export type MergePath = z.infer<typeof MergePath>;
  * Limits and policy of the software and dark factory, enforced by the server (never left to
  * agent judgement).
  */
+export const PostMergeWatch = z
+  .object({
+    enabled: z.boolean().default(false),
+    environments: z.array(z.string()).default([]),
+    healthUrl: z.string().nullable().default(null),
+    migrationPaths: z.array(z.string()).nullable().default(null),
+  })
+  .strict();
+export type PostMergeWatch = z.infer<typeof PostMergeWatch>;
+
 export const FactoryLimits = z.object({
   /** Agents working at once (the swarm): builders, reviewers, the scout and area reviewers. */
   maxConcurrentSessions: z.int().positive().default(2),
@@ -131,6 +141,7 @@ export const FactoryLimits = z.object({
   intakeBatchLimit: z.int().nonnegative().optional().catch(undefined),
   ciGraceSeconds: z.int().nonnegative().optional().catch(undefined),
   mainCiWatchSeconds: z.int().nonnegative().optional().catch(undefined),
+  postMergeWatch: PostMergeWatch.optional().catch(undefined),
 });
 export type FactoryLimits = z.infer<typeof FactoryLimits>;
 
@@ -139,6 +150,12 @@ export const NO_SIZE_LIMIT = 4_294_967_295;
 const PositiveNumber = z.number().positive();
 const PositiveInt = z.int().positive();
 const LimitsRecord = z.record(z.string(), z.unknown());
+
+export function stripBudgetUsd(raw: unknown): Record<string, unknown> {
+  const budget = LimitsRecord.catch({}).parse(raw);
+  const { usd: _usd, ...rest } = budget;
+  return rest;
+}
 
 export function fromServerLimitNames(raw: unknown): unknown {
   const saved = LimitsRecord.safeParse(raw);
@@ -158,6 +175,21 @@ export function fromServerLimitNames(raw: unknown): unknown {
   count("maxConcurrentSessions", limits.maxConcurrentBuilds);
   count("pauseAfterConsecutiveFailures", limits.consecutiveFailureLimit);
   return limits;
+}
+
+export function fromServerLimitsPayload(raw: unknown): unknown {
+  const saved = LimitsRecord.safeParse(raw);
+  if (!saved.success) return raw;
+  const limits = { ...saved.data };
+  const clearStaleUsd = (name: "dailyBudget" | "itemBudget", scalar: unknown) => {
+    if (PositiveNumber.safeParse(scalar).success) return;
+    if (LimitsRecord.safeParse(limits[name]).success) {
+      limits[name] = stripBudgetUsd(limits[name]);
+    }
+  };
+  clearStaleUsd("dailyBudget", limits.dailyBudgetUsd);
+  clearStaleUsd("itemBudget", limits.itemBudgetUsd);
+  return fromServerLimitNames(limits);
 }
 
 /**

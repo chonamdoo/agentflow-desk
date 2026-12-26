@@ -1200,6 +1200,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "composer.stopError": "답변을 멈추지 못했습니다",
   "composer.archivedProjectReadonly":
     "보관된 프로젝트의 세션은 읽기 전용입니다. 복구하려면 폴더를 다시 추가하세요.",
+  "composer.archivedSessionReadonly":
+    "보관된 대화라 읽기 전용이에요. 이어서 쓰려면 보관을 해제해 주세요.",
+  "connection.viewOnlyReadonly": "보기 전용 연결이라 이 작업을 할 수 없어요.",
   "composer.voice.unsupported":
     "이 브라우저에서는 음성 받아쓰기를 사용할 수 없습니다. 설정 › 음성에서 클라우드 엔진을 고르거나 로컬(Whisper)을 준비하세요.",
   "composer.voice.cancel": "받아쓰기 취소",
@@ -2739,7 +2742,6 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.queue.canceled": "기다리던 말을 취소했어요.",
   "thread.turn.doneSummary": "완료 · 도구 {count}회",
   "thread.turn.stepCount": "{count}단계",
-  "thread.files.bundleTitle": "파일 {count}개 만듦",
   "thread.files.execGuardNote": "실행할 수 있는 파일은 앱에서 바로 실행하지 않아요.",
   "thread.files.execBadge": "실행 주의",
   "thread.files.execAlertTitleDesktop": "이 파일은 바로 실행하지 않아요",

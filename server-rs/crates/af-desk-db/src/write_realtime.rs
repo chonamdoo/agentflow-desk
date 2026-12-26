@@ -3,7 +3,6 @@ pub use af_desk_db_base::write_realtime::{
     BotRunEventRecord, RUNNER_DIGEST_RETENTION_WINDOW, RealtimeReadiness, RunnerBotMeta,
     RunnerCommitOutcome, RunnerStructuredEventInput,
 };
-pub(crate) use af_desk_db_core::is_estop_on_conn as read_estop_flag_on_conn;
 use serde_json::Value;
 
 use crate::migrate::{DbError, DeskDb};

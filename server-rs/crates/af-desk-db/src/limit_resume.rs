@@ -18,30 +18,7 @@ const MAX_LATENESS: TimeDelta = TimeDelta::hours(24);
 const RESERVATION_COLUMNS: &str = "session_id, failed_turn_id, resume_at, estop_epoch, provider, \
      model, account_id, resolved_account_id, auth_generation, provenance, turn_wake";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LimitResumeReason {
-    SettingOff,
-    ResetUnknown,
-    AttemptsExhausted,
-    Stopped,
-    Expired,
-    AccountChanged,
-    PolicyDenied,
-}
-
-impl LimitResumeReason {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::SettingOff => "setting_off",
-            Self::ResetUnknown => "reset_unknown",
-            Self::AttemptsExhausted => "attempts_exhausted",
-            Self::Stopped => "stopped",
-            Self::Expired => "expired",
-            Self::AccountChanged => "account_changed",
-            Self::PolicyDenied => "policy_denied",
-        }
-    }
-}
+pub use af_desk_db_core::LimitResumeReason;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LimitResumeAccount {
