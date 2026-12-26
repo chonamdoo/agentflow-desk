@@ -106,6 +106,7 @@ enum OutboundSendReducer {
             } else {
                 state.outboundSends[id] = nil
                 state.refusals[id] = refusal
+                state.decisionErrors[id] = "다른 기기에서 이미 처리됐을 수 있어요. 목록을 새로 고쳐 상태를 확인해 주세요."
                 state.refusalBanner = "[\(refusal.code)] \(refusal.message)"
             }
         }

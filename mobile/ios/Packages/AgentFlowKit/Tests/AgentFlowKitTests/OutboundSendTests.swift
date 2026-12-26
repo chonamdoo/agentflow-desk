@@ -84,8 +84,11 @@ final class OutboundSendTests: XCTestCase {
             let phone = try await openPhone()
             if isGone { desk.forget() }
             phone.approve()
-            try await phone.wait { phone.store.state.refusalBanner != nil }
+            try await phone.wait { phone.store.state.decisionErrors["send-1"] != nil }
             XCTAssertNil(phone.card)
+            let message = try XCTUnwrap(phone.store.state.decisionErrors["send-1"])
+            XCTAssertTrue(message.contains("다른 기기에서 이미 처리됐을 수 있어요."))
+            XCTAssertFalse(message.contains("보내지 않았어요"))
             XCTAssertTrue(try XCTUnwrap(phone.store.state.refusalBanner).contains("approval_not_pending"))
             XCTAssertTrue(desk.sendBodies.isEmpty)
         }
@@ -567,24 +570,40 @@ final class OutboundSendTests: XCTestCase {
         #if canImport(AppKit)
         if let outputDir = ProcessInfo.processInfo.environment["AF_CAPTURE_OUTBOUND_SEND_DIR"], !outputDir.isEmpty {
             try? FileManager.default.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
-            let samplePhases: [OutboundSendPhase] = [
-                .sending,
-                .settled(.sent()),
-                .settled(.notSent(reason: "채널을 찾을 수 없습니다 (channel_not_found).", retryApprovalId: "send-2")),
-                .settled(.unknown(reason: "응답을 확인하지 못했습니다.")),
-                .settled(.unanswered)
+            let awaitingApproval = ApprovalRequest(
+                id: approval.id, botId: approval.botId, botName: approval.botName, runId: approval.runId,
+                actionId: approval.actionId, actionClass: approval.actionClass, title: approval.title,
+                authorityTool: approval.authorityTool, authorityTarget: approval.authorityTarget,
+                payloadSha256: approval.payloadSha256, botExplanation: approval.botExplanation,
+                reversible: approval.reversible, tainted: approval.tainted, policyEpoch: approval.policyEpoch,
+                createdAt: Date().addingTimeInterval(-120), expiresAt: Date().addingTimeInterval(600),
+                sendPreview: approval.sendPreview, awaitingSend: true
+            )
+            let sampleStates: [(String, ApprovalRequest, OutboundSendPhase?)] = [
+                ("confirming", awaitingApproval, .confirming(ApprovalRefusal(code: "approval_not_pending", message: "pending"))),
+                ("awaiting", awaitingApproval, nil),
+                ("refused", awaitingApproval, .settled(.refused(reason: "전체 봇 멈춤이 켜져 있어 보내지 않았습니다.")))
             ]
             for (name, scheme, width) in [
-                ("outbound-send-light-320.png", ColorScheme.light, CGFloat(320)),
-                ("outbound-send-dark-320.png", ColorScheme.dark, CGFloat(320)),
-                ("outbound-send-light-375.png", ColorScheme.light, CGFloat(375)),
-                ("outbound-send-dark-375.png", ColorScheme.dark, CGFloat(375))
+                ("outbound-send-detail-light-320.png", ColorScheme.light, CGFloat(320)),
+                ("outbound-send-detail-dark-320.png", ColorScheme.dark, CGFloat(320)),
+                ("outbound-send-detail-light-375.png", ColorScheme.light, CGFloat(375)),
+                ("outbound-send-detail-dark-375.png", ColorScheme.dark, CGFloat(375))
             ] {
                 let palette = AgentFlowPalette.resolved(for: scheme)
-                let stack = VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                    ForEach(Array(samplePhases.enumerated()), id: \.offset) { _, phase in
-                        let status = OutboundSendStatus(approval: approval, card: OutboundSendCard(approval: approval, phase: phase))
-                        OutboundSendStatusView(status: status, canAct: true, canCheck: true, onSend: {}, onCheck: {}, onOpenApproval: { _ in })
+                let views: [(ApprovalRequest, InboxState, InboxStore)] = sampleStates.map { _, req, phase in
+                    var inboxState = InboxState(approvals: [req])
+                    if let phase {
+                        inboxState.outboundSends = [req.id: OutboundSendCard(approval: req, phase: phase)]
+                    }
+                    let store = InboxStore(initialState: inboxState, reducer: InboxReducer()) { _, _ in }
+                    return (req, inboxState, store)
+                }
+                let stack = VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
+                    ForEach(Array(views.enumerated()), id: \.offset) { _, item in
+                        let (req, inboxState, store) = item
+                        ApprovalDetailView(approvalId: req.id, inbox: store, sessionScope: .standard)
+                            .content(req, state: inboxState, palette: palette)
                     }
                 }
                 .padding(AgentFlowSpace.u3)
@@ -594,7 +613,7 @@ final class OutboundSendTests: XCTestCase {
                 .environment(\.colorScheme, scheme)
 
                 let renderer = ImageRenderer(content: stack)
-                renderer.proposedSize = .init(width: width, height: nil)
+                renderer.proposedSize = ProposedViewSize(width: width, height: nil)
                 renderer.scale = 2
                 if let cgImage = renderer.cgImage,
                    let png = NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]) {
@@ -603,6 +622,34 @@ final class OutboundSendTests: XCTestCase {
             }
         }
         #endif
+    }
+
+    func testConnectionResetCarriesAttemptAndIgnoresStaleSettledResult() {
+        let reducer = InboxReducer()
+        let approval = OutboundSendFixture.approval
+        var initial = InboxState(approvals: [approval])
+        initial.outboundSendAttempt = 3
+        let approving = reducer.reduce(state: initial, intent: .decide(approvalId: approval.id, decision: .approve))
+        let sending = reducer.reduce(
+            state: approving.state,
+            intent: .decisionSubmitted(
+                ApprovalOutcome(approvalId: approval.id, decision: .approve, acceptedByServer: true, message: "승인됨"),
+                key: ApprovalDraftKey(approval: approval),
+                connection: 0,
+                attempt: 1
+            )
+        )
+        XCTAssertEqual(sending.state.outboundSendAttempt, 4)
+        let reset = reducer.reduce(state: sending.state, intent: .resetForConnectionChange)
+        XCTAssertEqual(reset.state.connectionGeneration, 1)
+        XCTAssertEqual(reset.state.outboundSendAttempt, 4)
+        let reloaded = reducer.reduce(state: reset.state, intent: .loaded([approval], generation: reset.state.loadGeneration))
+        let stale = reducer.reduce(
+            state: reloaded.state,
+            intent: .sendSettled(approvalId: approval.id, result: .sent(), connection: 0, attempt: 4)
+        )
+        XCTAssertEqual(stale.state, reloaded.state)
+        XCTAssertNil(stale.state.outboundSends[approval.id]?.result)
     }
 }
 

@@ -149,6 +149,7 @@ public struct InboxState: Sendable, Equatable {
         var cleared = InboxState(errorMessage: errorMessage)
         cleared.connectionGeneration = connectionGeneration + 1
         cleared.decisionAttempt = decisionAttempt
+        cleared.outboundSendAttempt = outboundSendAttempt
         return cleared
     }
 }

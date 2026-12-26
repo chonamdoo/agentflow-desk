@@ -110,7 +110,7 @@ public struct ApprovalDetailView: View {
     }
 
     @ViewBuilder
-    private func content(_ approval: ApprovalRequest, state: InboxState, palette: AgentFlowPalette) -> some View {
+    func content(_ approval: ApprovalRequest, state: InboxState, palette: AgentFlowPalette) -> some View {
         let send = OutboundSendStatus(approval: approval, card: state.outboundSends[approval.id])
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             HStack(alignment: .top) {
