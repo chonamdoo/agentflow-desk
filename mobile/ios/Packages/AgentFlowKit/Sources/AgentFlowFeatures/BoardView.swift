@@ -139,17 +139,19 @@ public struct BoardView: View {
     private func haltButton(palette: AgentFlowPalette) -> some View {
         Button(action: onOpenHalt) {
             HStack(spacing: AgentFlowSpace.u1) {
-                Image(systemName: "stop.fill").font(.system(size: AgentFlowTypeSize.xxxs))
+                Image(systemName: "stop.fill")
+                    .font(.system(size: AgentFlowTypeSize.xxxs))
+                    .foregroundStyle(estopActive ? palette.failed : palette.fg)
                 Text(estopActive ? "전체 정지 중" : "전체 정지")
                     .font(AgentFlowFont.xxs.weight(.bold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
             }
-            .foregroundStyle(estopActive ? palette.actionInk : palette.stopFg)
+            .foregroundStyle(palette.fg)
             .padding(.horizontal, estopActive ? AgentFlowSpace.u2 : AgentFlowSpace.u3)
             .frame(minHeight: AgentFlowComponentSize.controlMd)
-            .background(Capsule(style: .continuous).fill(estopActive ? palette.failed : palette.stopBg))
-            .overlay(Capsule(style: .continuous).strokeBorder(estopActive ? palette.failed : palette.line, lineWidth: AgentFlowBorder.hairline))
+            .background(Capsule(style: .continuous).fill(palette.stopBg))
+            .overlay(Capsule(style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
             .contentShape(Rectangle())
         }
         .buttonStyle(TactilePillButtonStyle())

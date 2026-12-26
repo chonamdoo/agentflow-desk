@@ -366,8 +366,7 @@ private struct PlanEditor: View {
                     Button("취소") { dismiss() }
                         .buttonStyle(SurfaceSecondaryButtonStyle())
                     Button("초안 적용") { if let proposed { draft = proposed; dismiss() } }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
+                        .buttonStyle(AchromaticPrimaryButtonStyle())
                         .disabled(proposed == nil)
                 }
                 .padding(AgentFlowSpace.u3)

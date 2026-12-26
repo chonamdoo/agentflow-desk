@@ -266,11 +266,11 @@ struct ProjectWorkspace: View {
                     .buttonStyle(SurfaceSecondaryButtonStyle())
                     .disabled(!connection.state.canEditWorkspace || action.busy)
                 if project.githubRepository != nil {
-                    Button("GitHub 연결 해제", role: .destructive) { disconnecting = true }
-                        .buttonStyle(DangerButtonStyle())
+                    Button("GitHub 연결 해제") { disconnecting = true }
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
                         .disabled(!connection.state.canEditWorkspace || action.busy)
                         .alert("\(project.name)의 GitHub 연결을 해제할까요?", isPresented: $disconnecting) {
-                            Button("연결 해제", role: .destructive) { refreshGit(disconnect: true) }
+                            Button("연결 해제") { refreshGit(disconnect: true) }
                             Button("취소", role: .cancel) {}
                         }
                 }
@@ -475,7 +475,7 @@ struct SessionActions: View {
                     Button("보관") { confirming = true }
                         .accessibilityIdentifier("session-archive-\(session.id)")
                         .alert("‘\(session.title)’ 대화를 보관할까요?", isPresented: $confirming) {
-                            Button("보관", role: .destructive) { archive(true) }
+                            Button("보관") { archive(true) }
                             Button("취소", role: .cancel) {}
                         } message: {
                             Text("실행 중인 작업은 중단되며, 전용 작업 폴더가 삭제될 수 있습니다. 대화를 복원해도 작업 폴더는 복구되지 않습니다.")

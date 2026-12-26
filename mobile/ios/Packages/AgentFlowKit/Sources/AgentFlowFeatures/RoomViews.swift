@@ -462,6 +462,8 @@ public struct RoomDetailView: View {
     @State private var editSheetPresented = false
     @State private var editSheetDraftRoom: RoomSummary?
     @State private var choosingMaterial = false
+    @State private var scrollToEnd = ScrollToEndTracker()
+    @State private var isReconnecting = false
     @FocusState private var composerFocused: Bool
 
     public init(
@@ -663,6 +665,7 @@ public struct RoomDetailView: View {
                     if let handoff = state.pendingCommitHandoff {
                         commitHandoffCard(handoff, palette: palette)
                             .accessibilityIdentifier("room-commit-handoff-card")
+                            .hidesScrollToEndPill(id: "commit-handoff", while: true)
                     } else if let banner = state.commitStatusBanner, !banner.isEmpty {
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                             InlineNotice(
@@ -687,6 +690,7 @@ public struct RoomDetailView: View {
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                             ForEach(room.ownerCards) { card in
                                 ownerCardView(card, room: room, palette: palette, now: now)
+                                    .hidesScrollToEndPill(id: "owner-card-\(card.cardId)", while: card.isActionable(at: now))
                             }
                         }
                         .accessibilityIdentifier("room-owner-cards-section")
@@ -705,10 +709,8 @@ public struct RoomDetailView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .agentFlowCard()
                     }
-                } else if state.isLoading {
-                    ProgressView()
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, AgentFlowSpace.u6)
+                } else if state.errorMessage == nil {
+                    ConversationLoadingSkeleton()
                 }
 
                 if let room {
@@ -724,26 +726,11 @@ public struct RoomDetailView: View {
                     } else {
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                             if state.hasMoreMessages {
-                                Button {
-                                    guard !state.isLoadingOlderMessages else { return }
-                                    store.send(.loadOlderMessages)
-                                } label: {
-                                    HStack(spacing: AgentFlowSpace.u1_5) {
-                                        if state.isLoadingOlderMessages {
-                                            ProgressView()
-                                                .controlSize(.small)
-                                        } else {
-                                            Image(systemName: "clock.arrow.circlepath")
-                                                .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
-                                        }
-                                        Text(state.isLoadingOlderMessages ? "이전 메시지 불러오는 중…" : "이전 메시지 더 보기")
-                                            .font(AgentFlowFont.xxs.weight(.semibold))
-                                    }
-                                    .frame(maxWidth: .infinity)
-                                }
-                                .buttonStyle(SurfaceSecondaryButtonStyle())
-                                .allowsHitTesting(!state.isLoadingOlderMessages)
-                                .opacity(state.isLoadingOlderMessages ? 0.55 : 1)
+                                OlderMessagesButton(
+                                    isLoading: state.isLoadingOlderMessages,
+                                    hasFailed: state.olderMessagesLoadFailed,
+                                    onLoad: { store.send(.loadOlderMessages) }
+                                )
                                 .accessibilityIdentifier("room-load-older-messages-button")
                             }
                             ForEach(room.messages) { message in
@@ -829,9 +816,10 @@ public struct RoomDetailView: View {
             .padding(.top, AgentFlowSpace.u3)
             .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
             #if os(iOS)
-            .background(ChatBottomAnchor())
+            .background(ChatBottomAnchor(tracker: scrollToEnd))
             #endif
         }
+            .scrollToEndPill(scrollToEnd)
             .refreshable {
                 store.send(.refresh)
             }
@@ -920,6 +908,9 @@ public struct RoomDetailView: View {
                 store.send(.open(roomId: roomId))
             }
         }
+        .onChange(of: store.state.isLoading) { _, isLoading in
+            if !isLoading { isReconnecting = false }
+        }
         .onChange(of: store.state.pendingBotHandoff) { _, handoff in
             guard let handoff else { return }
             onOpenBotHandoff?(handoff)
@@ -933,6 +924,11 @@ public struct RoomDetailView: View {
                 store.send(.realtimeEvent(event, receivedAt: Date()))
             }
         }
+    }
+
+    private func reconnect() {
+        isReconnecting = true
+        store.send(.refresh)
     }
 
     @ViewBuilder
@@ -1161,7 +1157,7 @@ public struct RoomDetailView: View {
             }
             .padding(AgentFlowSpace.u3)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .agentFlowCard(borderColor: message.isFailed ? palette.failed.opacity(0.45) : nil)
+            .agentFlowCard()
             }
         }
     }
@@ -1189,13 +1185,6 @@ public struct RoomDetailView: View {
         let botName = card.botId.map { id in
             room.memberDetails.first { $0.botId == id }?.displayName ?? botById[id]?.displayName ?? id
         }
-        let borderColor: Color? = {
-            if isSettled { return nil }
-            if card.kind == .haltedBudget || card.kind == .haltedLoop {
-                return palette.failed.opacity(0.45)
-            }
-            return palette.needs.opacity(0.45)
-        }()
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(spacing: AgentFlowSpace.u2) {
@@ -1406,7 +1395,7 @@ public struct RoomDetailView: View {
         }
         .padding(AgentFlowSpace.u3)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .agentFlowCard(borderColor: borderColor)
+        .agentFlowCard()
         .accessibilityIdentifier("room-owner-card-\(card.cardId)")
     }
 
@@ -1482,7 +1471,7 @@ public struct RoomDetailView: View {
         }
         .padding(AgentFlowSpace.u3)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .agentFlowCard(borderColor: palette.needs.opacity(0.45))
+        .agentFlowCard()
     }
 
     static func tokenBudgetLabel(used: Int, budget: Int) -> String {
@@ -1582,12 +1571,12 @@ public struct RoomDetailView: View {
                                 .accessibilityIdentifier("room-send-retry")
                         }
                         if isOfflineError {
-                            Button("다시 연결") { store.send(.refresh) }
+                            Button(NaraCopy.reconnect, action: reconnect)
                                 .foregroundStyle(palette.fg2)
                                 .frame(minHeight: AgentFlowComponentSize.controlMd)
                                 .accessibilityIdentifier("room-offline-reconnect")
                         }
-                        Button("기록 지우기", role: .destructive) { store.send(.discardDelivery(record)) }
+                        Button("기록 지우기") { store.send(.discardDelivery(record)) }
                             .accessibilityIdentifier("room-send-discard")
                     }
                     .disabled(store.state.isSending)
@@ -1664,11 +1653,16 @@ public struct RoomDetailView: View {
             }
 
             if isOfflineError && store.state.pending == nil {
-                RoomOfflineReconnectButton(
-                    hasDraft: hasDraft,
-                    palette: palette,
-                    onReconnect: { store.send(.refresh) }
+                ConversationDisconnectedNote(
+                    reason: hasDraft ? "쓰던 글은 그대로 남아 있어요." : nil,
+                    actionIdentifier: "room-offline-reconnect",
+                    onReconnect: reconnect
                 )
+                .padding(.horizontal, AgentFlowSpace.u3_5)
+                .padding(.top, AgentFlowSpace.u2)
+            } else if isReconnecting {
+                ConversationConnectionLine(connection: .reconnecting)
+                    .padding(.top, AgentFlowSpace.u2)
             }
 
             UnifiedChatComposer(
@@ -1923,52 +1917,6 @@ enum RoomAwaitingReplyCard {
     }
 }
 
-struct RoomOfflineReconnectButton: View {
-    let hasDraft: Bool
-    let palette: AgentFlowPalette
-    let onReconnect: () -> Void
-
-    var statusText: String {
-        hasDraft ? "오프라인 · 초안 보관 중" : "오프라인"
-    }
-
-    var accessibilityText: String {
-        "\(statusText) 다시 연결"
-    }
-
-    var body: some View {
-        Button(action: onReconnect) {
-            HStack(spacing: AgentFlowSpace.u3) {
-                Text(statusText)
-                    .font(AgentFlowFont.xxs.weight(.medium))
-                    .foregroundStyle(palette.fg2)
-                    .lineLimit(1)
-                Text("다시 연결")
-                    .font(AgentFlowFont.xxs.weight(.semibold))
-                    .foregroundStyle(palette.fg)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-            }
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .background(palette.bg.opacity(0.001))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-        .background(
-            GeometryReader { proxy in
-                Color.clear.preference(
-                    key: ComposerActionFramePreferenceKey.self,
-                    value: ["room-offline-reconnect": proxy.frame(in: .global)]
-                )
-            }
-        )
-        .accessibilityLabel(accessibilityText)
-        .accessibilityIdentifier("room-offline-reconnect")
-        .padding(.horizontal, AgentFlowSpace.u3_5)
-    }
-}
-
 private struct HeldExecutionCard: View {
     let status: HeldExecutionState?
     let enabled: Bool
@@ -1985,7 +1933,7 @@ private struct HeldExecutionCard: View {
             } else {
                 let resume = status?.canResume == true
                 Button(resume ? "다시 실행" : "상태 확인") { request(resume) }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
                     .disabled(!enabled)
             }
         }

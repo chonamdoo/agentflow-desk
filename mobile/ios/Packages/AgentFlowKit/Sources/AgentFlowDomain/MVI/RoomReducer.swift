@@ -78,6 +78,7 @@ public struct RoomDetailState: Sendable, Equatable {
     public var hasMoreMessages: Bool
     public var nextBeforeSeq: String?
     public var isLoadingOlderMessages: Bool
+    public var olderMessagesLoadFailed = false
     public var draftsByRoomId: [String: RoomComposerDraft]
     public var sendingRoomIds: Set<String>
     public var stoppingRoomIds: Set<String>
@@ -352,6 +353,7 @@ public struct RoomDetailReducer: MviReducer {
                 next.hasMoreMessages = false
                 next.nextBeforeSeq = nil
                 next.isLoadingOlderMessages = false
+                next.olderMessagesLoadFailed = false
                 next.loadOlderRequestToken += 1
                 next.activeLoadOlderRequestToken = nil
                 next.pendingBotHandoff = nil
@@ -373,6 +375,7 @@ public struct RoomDetailReducer: MviReducer {
             guard let roomId = next.roomId else { return ReduceResult(state: next) }
             next.isLoading = true
             next.deepDrill = false
+            next.olderMessagesLoadFailed = false
             next.errorMessage = nil
             return ReduceResult(state: next, effects: [.fetchRoom(roomId: roomId)])
 
@@ -388,6 +391,7 @@ public struct RoomDetailReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.isLoading = false
+            next.olderMessagesLoadFailed = false
             next.settledElsewhereCardIds = []
             next.roomId = room.id
             let mergedRoom = Self.mergeIncomingRoom(
@@ -440,11 +444,13 @@ public struct RoomDetailReducer: MviReducer {
                     next.loadOlderRequestToken += 1
                     next.activeLoadOlderRequestToken = nil
                     next.isLoadingOlderMessages = false
+                    next.olderMessagesLoadFailed = false
                 }
             } else {
                 resolvedRoom = pagedRoom
                 next.hasMoreMessages = page.hasMore
                 next.nextBeforeSeq = page.nextBeforeSeq
+                next.olderMessagesLoadFailed = false
             }
             next.room = resolvedRoom
             next.replyTarget = Self.reconcileReplyTarget(next.replyTarget, against: resolvedRoom)
@@ -488,6 +494,7 @@ public struct RoomDetailReducer: MviReducer {
             let token = next.loadOlderRequestToken
             next.activeLoadOlderRequestToken = token
             next.isLoadingOlderMessages = true
+            next.olderMessagesLoadFailed = false
             next.errorMessage = nil
             return ReduceResult(
                 state: next,
@@ -510,6 +517,7 @@ public struct RoomDetailReducer: MviReducer {
             }
             next.activeLoadOlderRequestToken = nil
             next.isLoadingOlderMessages = false
+            next.olderMessagesLoadFailed = false
             if let existing = next.room, existing.id == roomId {
                 next.room = existing.prependingOlderMessages(page.messages)
             }
@@ -526,7 +534,8 @@ public struct RoomDetailReducer: MviReducer {
             }
             next.activeLoadOlderRequestToken = nil
             next.isLoadingOlderMessages = false
-            next.errorMessage = message
+            next.olderMessagesLoadFailed = true
+            if UserFacingCopy.isConnectionErrorMessage(message) { next.errorMessage = message }
             return ReduceResult(state: next)
 
         case .updateComposer(let text):

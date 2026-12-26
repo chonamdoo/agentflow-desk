@@ -75,12 +75,12 @@ struct StoppedRunCard: View {
                     Label(copy.cancel, systemImage: "xmark")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(DangerButtonStyle())
+                .buttonStyle(SurfaceSecondaryButtonStyle())
                 .disabled(viewOnly)
                 .accessibilityIdentifier("stopped-run-cancel")
             }
         }
         .padding(AgentFlowSpace.u4)
-        .agentFlowCard(elevation: .lift2, borderColor: palette.needs.opacity(0.42))
+        .agentFlowCard(elevation: .lift2)
     }
 }

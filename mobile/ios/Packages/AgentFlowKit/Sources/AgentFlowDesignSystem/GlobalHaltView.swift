@@ -51,7 +51,7 @@ public struct GlobalHaltView: View {
                 }
 
                 InlineNotice(
-                    tone: .failed,
+                    tone: .idle,
                     icon: "info.circle",
                     title: "안전 경계",
                     detail: "전체 정지는 진행 중인 코딩 작업을 직접 끝내지 않습니다. 코딩 작업은 해당 프로젝트의 작업 상세에서 직접 끝내 주세요."
@@ -130,10 +130,11 @@ public struct GlobalHaltView: View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(spacing: AgentFlowSpace.u1_5) {
                 Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(palette.failed)
                 Text("멈춤 고정됨")
+                    .foregroundStyle(palette.fg2)
             }
             .font(AgentFlowFont.xxs.weight(.bold))
-            .foregroundStyle(palette.failed)
             Text("전체 정지 중")
                 .font(AgentFlowFont.h2)
                 .foregroundStyle(palette.fg)
@@ -148,12 +149,7 @@ public struct GlobalHaltView: View {
         }
         .padding(AgentFlowLegacySpace.v15)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .agentFlowCard(
-            cornerRadius: AgentFlowRadius.xl,
-            elevation: .lift1,
-            borderColor: palette.failed.opacity(0.46),
-            tintColor: palette.failed.opacity(0.10)
-        )
+        .agentFlowCard()
     }
 
     private func engageSection(palette: AgentFlowPalette) -> some View {
@@ -179,12 +175,9 @@ public struct GlobalHaltView: View {
                     Image(systemName: "stop.fill")
                     Text(state.isSubmitting ? "정지 요청 중" : "전체 정지")
                 }
-                .font(AgentFlowFont.ui.weight(.bold))
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.failed))
+                .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(AchromaticPrimaryButtonStyle())
             .disabled(state.isSubmitting)
         }
         .padding(AgentFlowSpace.u4)
@@ -252,7 +245,7 @@ public struct GlobalHaltView: View {
                 }
                 .frame(maxWidth: .infinity)
             }
-            .buttonStyle(DangerButtonStyle())
+            .buttonStyle(AchromaticPrimaryButtonStyle())
             .disabled(state.releaseStep != .step2Biometric || state.isSubmitting)
 
             Text("모바일에서는 Face ID 확인으로만 해제됩니다.")

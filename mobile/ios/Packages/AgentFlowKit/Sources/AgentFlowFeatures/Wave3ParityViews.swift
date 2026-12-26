@@ -281,7 +281,7 @@ struct UsageSettingsSectionView: View {
                             focusedField = nil
                             Task { await save(expectedScope: scope) }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(AchromaticPrimaryButtonStyle(fillsWidth: false))
                         .disabled(isSaving)
                         .frame(minHeight: 44)
                         .accessibilityIdentifier("usage-settings-save")
@@ -493,7 +493,7 @@ struct SettingsSignOutGate: View {
                     .foregroundStyle(palette.fg3)
             }
             .alert("현재 호스트에서 로그아웃할까요?", isPresented: $confirmingSignOut) {
-                Button("로그아웃", role: .destructive) {
+                Button("로그아웃") {
                     guard !connection.state.isSigningOut else { return }
                     connection.send(.signOutThisDevice)
                 }

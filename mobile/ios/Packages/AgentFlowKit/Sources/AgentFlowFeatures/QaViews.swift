@@ -219,7 +219,8 @@ public struct QaRequestListView: View {
                 }
 
                 if !showingResults {
-                    QaDenyNotice(
+                    InlineNotice(
+                        tone: .idle,
                         icon: "desktopcomputer",
                         title: "여기서 새 요청을 만들지 않습니다",
                         detail: "커밋과 suite를 고르는 일은 데스크톱에서 합니다. 폰은 승인하고 결과를 봅니다."
@@ -355,7 +356,8 @@ public struct QaApprovalSheetView: View {
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                 } else if !state.canMutate {
-                    QaDenyNotice(
+                    InlineNotice(
+                        tone: .idle,
                         icon: "eye",
                         title: "보기 전용 프로필에서는 승인할 수 없습니다",
                         detail: "보기 전용으로 연결한 기기에서는 승인·버리기·취소·다시 실행 버튼이 보이지 않으며 서버도 요청을 거절합니다."
@@ -373,7 +375,8 @@ public struct QaApprovalSheetView: View {
                     .buttonStyle(AchromaticPrimaryButtonStyle())
                 }
 
-                QaDenyNotice(
+                InlineNotice(
+                    tone: .idle,
                     icon: "shield.lefthalf.filled",
                     title: "통과해도 머지·완료는 승인되지 않습니다",
                     detail: "모바일 QA 결과는 참고 검증이며 실제 작업 완료나 머지를 자동 승인하지 않습니다."
@@ -462,13 +465,15 @@ public struct QaResultDetailView: View {
 
                     realDeviceManualSection(request: request, palette: palette)
 
-                    QaDenyNotice(
+                    InlineNotice(
+                        tone: .idle,
                         icon: "shield.lefthalf.filled",
                         title: "통과해도 머지·완료는 승인되지 않습니다",
                         detail: "모바일 QA 결과는 참고 검증이며 실제 작업 완료나 머지를 자동 승인하지 않습니다."
                     )
 
-                    QaDenyNotice(
+                    InlineNotice(
+                        tone: .idle,
                         icon: "lock.doc",
                         title: "증거는 세션이 있어야 열립니다",
                         detail: "캡처는 시각이 찍힌 고정 기록이며 자동으로 가려지지 않습니다. 시도(attempt)마다 증거가 분리됩니다."
@@ -587,19 +592,7 @@ public struct QaResultDetailView: View {
                     }
 
                     if let blocked = displayed.blockedReasonDescription {
-                        VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
-                            Text(blocked.titleKo)
-                                .font(AgentFlowFont.xxs.weight(.bold))
-                                .foregroundStyle(palette.refusal)
-                            Text(blocked.descriptionKo)
-                                .font(AgentFlowFont.xxs)
-                                .foregroundStyle(palette.fg2)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(AgentFlowSpace.u2_5)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.refusal.opacity(0.11)))
-                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.refusal.opacity(0.32), lineWidth: AgentFlowBorder.hairline))
+                        NaraNote(message: blocked.titleKo, reason: blocked.descriptionKo, tone: .failed)
                     }
 
                     if let chain = displayed.resolvedBindingChain(approvedCommitSha: request.commitSha) {
@@ -651,7 +644,7 @@ public struct QaResultDetailView: View {
                             Button("취소") {
                                 qa.send(.cancel(requestId: request.requestId, platform: platform, attempt: displayed.attempt))
                             }
-                            .buttonStyle(DangerButtonStyle())
+                            .buttonStyle(SurfaceSecondaryButtonStyle())
                             .disabled(state.isSubmitting)
                             .accessibilityIdentifier("qa-cancel-\(platform.rawValue)")
                         }
@@ -816,7 +809,7 @@ public struct QaBindingChainRowView: View {
         .padding(AgentFlowSpace.u3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(shape.fill(palette.s2))
-        .overlay(shape.strokeBorder(chain.matched ? palette.line2 : palette.failed.opacity(0.38), lineWidth: AgentFlowBorder.hairline))
+        .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
     }
 
     private func flowStepState(for status: QaBindingChain.LinkStatus) -> NaraFlowStepState {
@@ -825,39 +818,6 @@ public struct QaBindingChainRowView: View {
         case .mismatched: return .failed
         case .missing: return .pending
         }
-    }
-}
-
-/// Readonly/deny boundary notice matching `ios.html` `.m-deny` (`failed` 11% tint + 32% border, `r-md`).
-private struct QaDenyNotice: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let icon: String
-    let title: String
-    let detail: String
-
-    var body: some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-        HStack(alignment: .top, spacing: AgentFlowSpace.u2_5) {
-            Image(systemName: icon)
-                .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
-                .foregroundStyle(palette.failed)
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                Text(title)
-                    .font(AgentFlowFont.xxs.weight(.bold))
-                    .foregroundStyle(palette.fg)
-                Text(detail)
-                    .font(AgentFlowFont.xxs)
-                    .foregroundStyle(palette.fg2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, AgentFlowLegacySpace.v13)
-        .padding(.vertical, AgentFlowLegacySpace.v11)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(shape.fill(palette.failed.opacity(0.11)))
-        .overlay(shape.strokeBorder(palette.failed.opacity(0.32), lineWidth: AgentFlowBorder.hairline))
     }
 }
 
@@ -882,7 +842,7 @@ private struct QaArtifactCardView: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let frameShape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-        let frameStroke = isFailureFrame ? palette.failed.opacity(0.52) : palette.line2
+        let frameStroke = palette.line2
         let thumbWidth = AgentFlowComponentSize.controlLg * 2
         let thumbHeight = AgentFlowComponentSize.controlLg * 3.5
         VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
@@ -924,11 +884,19 @@ private struct QaArtifactCardView: View {
             .clipShape(frameShape)
             .overlay(frameShape.strokeBorder(frameStroke, lineWidth: AgentFlowBorder.hairline))
 
-            Text(artifact.artifactId)
-                .font(AgentFlowFont.monoXxs)
-                .foregroundStyle(palette.fg3)
-                .lineLimit(1)
-                .frame(maxWidth: thumbWidth, alignment: .leading)
+            HStack(spacing: AgentFlowSpace.u1) {
+                if isFailureFrame {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                        .foregroundStyle(palette.failed)
+                        .accessibilityLabel("실패")
+                }
+                Text(artifact.artifactId)
+                    .font(AgentFlowFont.monoXxs)
+                    .foregroundStyle(palette.fg3)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: thumbWidth, alignment: .leading)
             Text(artifact.shaPrefix)
                 .font(AgentFlowFont.monoXxs)
                 .foregroundStyle(palette.fg4)

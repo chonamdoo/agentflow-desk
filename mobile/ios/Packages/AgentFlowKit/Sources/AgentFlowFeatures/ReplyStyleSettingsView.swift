@@ -80,11 +80,11 @@ struct ReplyStyleSettingsView: View {
                 }
             }
             if grant.settings.count > 0 {
-                Button("모두 삭제하고 철회", role: .destructive) {
+                Button("모두 삭제하고 철회") {
                     exampleFieldFocused = false
                     confirming = true
                 }
-                    .buttonStyle(DangerButtonStyle())
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
                     .disabled(isInputLocked)
             }
         }
@@ -94,8 +94,7 @@ struct ReplyStyleSettingsView: View {
                 title: "연결된 내 모든 기기에서 예문을 삭제할까요?",
                 message: "저장한 답장 예문이 모두 지워지고 철회됩니다.",
                 primaryLabel: "모두 삭제하고 철회",
-                secondaryLabel: "취소",
-                isDestructive: true
+                secondaryLabel: "취소"
             ) : nil,
             onPrimary: {
                 confirming = false

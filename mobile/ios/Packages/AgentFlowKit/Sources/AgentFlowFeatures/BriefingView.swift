@@ -45,7 +45,9 @@ public struct BriefingView: View {
     }
 
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
+    @Environment(\.scrollToEndTrackerOverride) private var scrollToEndOverride
     @FocusState private var composerFocused: Bool
+    @State private var scrollToEnd = ScrollToEndTracker()
     @AccessibilityFocusState private var targetButtonFocused: Bool
     @State private var quickAccessPresented = false
     @State private var deviceUpdateMenuPresented = false
@@ -148,11 +150,14 @@ public struct BriefingView: View {
             isUnreachable: isUnreachable
         )
 
+        let activeScrollToEnd = scrollToEndOverride ?? scrollToEnd
+
         GeometryReader { proxy in
             ScrollView {
                 if isConnected && state.isLoading && state.messages.isEmpty {
-                    HomeConversationLoadingView()
-                        .frame(maxWidth: .infinity, minHeight: max(260, proxy.size.height - AgentFlowSpace.u3))
+                    ConversationLoadingSkeleton()
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.top, AgentFlowSpace.u4)
                 } else if state.messages.isEmpty {
                     idleCanvas(
                         width: proxy.size.width,
@@ -168,10 +173,11 @@ public struct BriefingView: View {
                         isConnected: isConnected
                     )
                     #if os(iOS)
-                    .background(ChatBottomAnchor())
+                    .background(ChatBottomAnchor(tracker: activeScrollToEnd))
                     #endif
                 }
             }
+            .scrollToEndPill(activeScrollToEnd, isEnabled: !state.messages.isEmpty)
             .scrollDismissesKeyboard(.interactively)
             .refreshable {
                 board.send(.load)
@@ -635,6 +641,7 @@ public struct BriefingView: View {
                     } else {
                         HomeAssistantProse(
                             text: message.text,
+                            messageId: message.id,
                             genuiBlocksJson: message.genuiBlocksJson,
                             canChoose: isLatestAssistant && !choiceBlocked,
                             submittedBlockIds: orchestratorState.submittedChoiceBlockIds,
@@ -998,7 +1005,7 @@ private struct HomeProjectRequestCardView: View {
             }
             .padding(AgentFlowSpace.u3)
             .background(cardShape.fill(palette.s1))
-            .overlay(cardShape.strokeBorder(palette.needs.opacity(0.42), lineWidth: AgentFlowBorder.hairline))
+            .overlay(cardShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
             .padding(.horizontal, AgentFlowSpace.u4)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home-project-ambiguity-card")
@@ -1043,7 +1050,7 @@ private struct HomeProjectRequestCardView: View {
             .padding(.horizontal, AgentFlowSpace.u3)
             .padding(.vertical, AgentFlowSpace.u2)
             .background(cardShape.fill(palette.s1))
-            .overlay(cardShape.strokeBorder(palette.done.opacity(0.38), lineWidth: AgentFlowBorder.hairline))
+            .overlay(cardShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
             .padding(.horizontal, AgentFlowSpace.u4)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home-project-request-delivered")
@@ -1055,7 +1062,7 @@ private struct HomeProjectRequestCardView: View {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                     Text("\(targetLabel) 요청을 전달하지 못했어요")
                         .font(AgentFlowFont.ui.weight(.semibold))
-                        .foregroundStyle(palette.failed)
+                        .foregroundStyle(palette.fg)
                     Text(message)
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
@@ -1076,7 +1083,7 @@ private struct HomeProjectRequestCardView: View {
             .padding(.horizontal, AgentFlowSpace.u3)
             .padding(.vertical, AgentFlowSpace.u2)
             .background(cardShape.fill(palette.s1))
-            .overlay(cardShape.strokeBorder(palette.failed.opacity(0.40), lineWidth: AgentFlowBorder.hairline))
+            .overlay(cardShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
             .padding(.horizontal, AgentFlowSpace.u4)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home-project-request-error")

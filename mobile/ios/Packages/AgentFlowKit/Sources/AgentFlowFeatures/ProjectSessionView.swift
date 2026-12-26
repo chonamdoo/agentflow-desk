@@ -15,6 +15,7 @@ public struct ProjectSessionView: View {
     @Environment(\.composerUsageSource) private var usageSource
     @Environment(\.providerDirectory) private var providers
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
+    @Environment(\.scrollToEndTrackerOverride) private var scrollToEndOverride
     @State private var checkUsage = CompletionCheckUsageReading()
     private let sessionId: String
     private let projectName: String
@@ -43,6 +44,7 @@ public struct ProjectSessionView: View {
     private let hasPendingApproval: Bool
     private let liveSurfaceClient: (any LiveSurfaceClientProtocol)?
     @FocusState private var composerFocused: Bool
+    @State private var scrollToEnd = ScrollToEndTracker()
     @FocusState private var sideChatFieldFocused: Bool
 
     public init(
@@ -326,8 +328,7 @@ public struct ProjectSessionView: View {
             title: "하던 답을 멈출까요?",
             message: "진행 중인 응답만 멈춰요. 이미 받은 내용과 쓰던 글은 그대로 남아요.",
             primaryLabel: "멈추기",
-            secondaryLabel: "계속하기",
-            isDestructive: true
+            secondaryLabel: "계속하기"
         )
         if coordinator.presentAlert(alert) {
             showStopConfirm = true
@@ -501,6 +502,7 @@ public struct ProjectSessionView: View {
                         repository: swarmBatchRepository,
                         onProposedChange: { hasProposedSwarmBatch = $0 }
                     )
+                    .hidesScrollToEndPill(id: "swarm-plan", while: hasProposedSwarmBatch)
                 }
 
                 if state.activeTodoPlan != nil || !state.reportedTodoLists.isEmpty || !state.observedSubagents.isEmpty {
@@ -535,7 +537,12 @@ public struct ProjectSessionView: View {
                     )
                 }
 
-                if let errorMessage = state.errorMessage, !state.accessState.isUnavailable {
+                if state.isOffline, state.errorMessage != nil, !state.accessState.isUnavailable {
+                    ConversationDisconnectedNote {
+                        store.send(.refresh)
+                        workItemsRefreshToken &+= 1
+                    }
+                } else if let errorMessage = state.errorMessage, !state.accessState.isUnavailable {
                     NaraNote(
                         message: "대화를 불러오지 못했어요",
                         reason: errorMessage,
@@ -553,10 +560,8 @@ public struct ProjectSessionView: View {
                         .accessibilityIdentifier("session-queue-notice")
                 }
 
-                if state.isLoading && state.messages.isEmpty {
-                    ProgressView()
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, AgentFlowSpace.u6)
+                if (state.isLoading || state.isFetching || state.sessionId != sessionId) && state.messages.isEmpty {
+                    ConversationLoadingSkeleton()
                 } else if state.messages.isEmpty && state.userQuestions.isEmpty && state.errorMessage == nil && !state.accessState.isUnavailable {
                     EmptyStateCard(
                         title: "아직 대화 내용이 없어요",
@@ -591,10 +596,12 @@ public struct ProjectSessionView: View {
             #if os(iOS)
             .background(ChatBottomAnchor(
                 snapToBottomToken: state.nextSendToken,
-                isEnabled: focus?.followsLatest(sendToken: state.nextSendToken) ?? true
+                isEnabled: focus?.followsLatest(sendToken: state.nextSendToken) ?? true,
+                tracker: scrollToEndOverride ?? scrollToEnd
             ))
             #endif
         }
+        .scrollToEndPill(scrollToEndOverride ?? scrollToEnd, isEnabled: !state.messages.isEmpty)
         .refreshable {
             store.send(.forceRefresh)
             checkUsage.retryIfFailed()
@@ -981,6 +988,7 @@ public struct ProjectSessionView: View {
                 ),
                 send: { store.send($0) }
             )
+            .hidesScrollToEndPill(id: "question-\(item.requestId)", while: state.acceptsQuestionInput(item))
         }
     }
 
@@ -1314,6 +1322,7 @@ public struct ProjectSessionView: View {
                 sessionInput: !core.block.isSubmitted
             )
             .id(messageId + ":" + core.block.id)
+            .hidesScrollToEndPill(id: "decision-\(messageId)-\(core.block.id)", while: enabled)
         }
     }
 

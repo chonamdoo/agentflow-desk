@@ -171,7 +171,7 @@ public struct AgentFlowPalette: Sendable {
         userBubbleBg: GeneratedAgentFlowDarkColors.s2,
         userBubbleFg: GeneratedAgentFlowDarkColors.fg,
         stopBg: GeneratedAgentFlowDarkColors.s2,
-        stopFg: GeneratedAgentFlowDarkColors.failed,
+        stopFg: GeneratedAgentFlowDarkColors.fg,
         running: GeneratedAgentFlowDarkColors.running,
         needs: GeneratedAgentFlowDarkColors.needs,
         done: GeneratedAgentFlowDarkColors.done,
@@ -232,7 +232,7 @@ public struct AgentFlowPalette: Sendable {
         userBubbleBg: GeneratedAgentFlowLightColors.s2,
         userBubbleFg: GeneratedAgentFlowLightColors.fg,
         stopBg: GeneratedAgentFlowLightColors.s2,
-        stopFg: GeneratedAgentFlowLightColors.failed,
+        stopFg: GeneratedAgentFlowLightColors.fg,
         running: GeneratedAgentFlowLightColors.running,
         needs: GeneratedAgentFlowLightColors.needs,
         done: GeneratedAgentFlowLightColors.done,
@@ -563,13 +563,16 @@ public struct AchromaticPrimaryButtonStyle: ButtonStyle {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let fillsWidth: Bool
 
-    public init() {}
+    public init(fillsWidth: Bool = true) {
+        self.fillsWidth = fillsWidth
+    }
 
     public static func disabledContrastColors(
         for palette: AgentFlowPalette
-    ) -> (foreground: Color, background: Color, border: Color) {
-        (palette.fg3, palette.s3, palette.line2)
+    ) -> (foreground: Color, background: Color) {
+        (palette.fg4, palette.s2)
     }
 
     public func makeBody(configuration: Configuration) -> some View {
@@ -582,22 +585,19 @@ public struct AchromaticPrimaryButtonStyle: ButtonStyle {
             .foregroundStyle(isEnabled ? palette.actionInk : disabledColors.foreground)
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.vertical, AgentFlowSpace.u2)
-            .frame(maxWidth: .infinity, minHeight: AgentFlowLayout.controlMinHeight)
-            .background(
-                Group {
-                    if isEnabled {
-                        shape.fill(
-                            palette.action
-                                .opacity(configuration.isPressed ? 0.88 : 1.0)
-                                .shadow(.drop(color: shadowColor, radius: 2, x: 0, y: 1))
-                        )
-                    } else {
-                        shape
-                            .fill(disabledColors.background)
-                            .overlay(shape.strokeBorder(disabledColors.border, lineWidth: AgentFlowBorder.hairline))
-                    }
+            .frame(maxWidth: fillsWidth ? .infinity : nil, minHeight: AgentFlowLayout.controlMinHeight)
+            .background {
+                if isEnabled {
+                    shape.fill(
+                        palette.action
+                            .opacity(configuration.isPressed ? 0.88 : 1.0)
+                            .shadow(.drop(color: shadowColor, radius: 2, x: 0, y: 1))
+                    )
+                } else {
+                    shape.fill(disabledColors.background)
                 }
-            )
+            }
+            .contentShape(shape)
             .scaleEffect(configuration.isPressed && isEnabled && !reduceMotion ? AgentFlowMotion.pressScale : 1.0)
             .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: configuration.isPressed)
     }
@@ -607,64 +607,32 @@ public struct SurfaceSecondaryButtonStyle: ButtonStyle {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let fillsWidth: Bool
 
-    public init() {}
+    public init(fillsWidth: Bool = true) {
+        self.fillsWidth = fillsWidth
+    }
 
     public func makeBody(configuration: Configuration) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let isDark = colorScheme == .dark
+        let disabledColors = AchromaticPrimaryButtonStyle.disabledContrastColors(for: palette)
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-        let shadowColor = AgentFlowElevation.lift1.shadowColor(isDark: isDark)
-        let surfaceFill = isDark
-            ? (configuration.isPressed ? palette.s2 : palette.s3)
-            : (configuration.isPressed ? palette.s2 : palette.s1)
+        let enabledFill = isDark == configuration.isPressed ? palette.s2 : palette.s3
         configuration.label
             .font(AgentFlowFont.ui.weight(.semibold))
-            .foregroundStyle(palette.fg)
-            .padding(.horizontal, 15)
+            .foregroundStyle(isEnabled ? palette.fg : disabledColors.foreground)
+            .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.vertical, AgentFlowSpace.u2)
-            .frame(maxWidth: .infinity, minHeight: AgentFlowLayout.controlMinHeight)
-            .background(
-                shape.fill(
-                    surfaceFill
-                        .shadow(.drop(color: shadowColor, radius: 2, x: 0, y: 1))
-                )
-            )
-            .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.md, color: configuration.isPressed ? palette.hl2 : palette.hl))
-            .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-            .opacity(isEnabled ? 1.0 : AgentFlowOpacity.disabled)
-            .scaleEffect(configuration.isPressed && !reduceMotion ? AgentFlowMotion.pressScale : 1.0)
-            .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: configuration.isPressed)
-    }
-}
-
-public struct DangerButtonStyle: ButtonStyle {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    public init() {}
-
-    public func makeBody(configuration: Configuration) -> some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-        configuration.label
-            .font(AgentFlowFont.ui.weight(.semibold))
-            .foregroundStyle(palette.stopFg)
-            .padding(.horizontal, 15)
-            .padding(.vertical, AgentFlowSpace.u2)
-            .frame(maxWidth: .infinity, minHeight: AgentFlowLayout.controlMinHeight)
-            .background(
-                ZStack {
-                    shape.fill(palette.stopBg)
-                    if configuration.isPressed {
-                        shape.fill(Color.black.opacity(colorScheme == .dark ? 0.16 : 0.06))
-                    }
+            .frame(maxWidth: fillsWidth ? .infinity : nil, minHeight: AgentFlowLayout.controlMinHeight)
+            .background(shape.fill(isEnabled ? enabledFill : disabledColors.background))
+            .overlay {
+                if isEnabled {
+                    shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
                 }
-            )
-            .overlay(shape.strokeBorder(palette.failed.opacity(0.32), lineWidth: AgentFlowBorder.hairline))
-            .opacity(isEnabled ? 1.0 : AgentFlowOpacity.disabled)
-            .scaleEffect(configuration.isPressed && !reduceMotion ? AgentFlowMotion.pressScale : 1.0)
+            }
+            .contentShape(shape)
+            .scaleEffect(configuration.isPressed && isEnabled && !reduceMotion ? AgentFlowMotion.pressScale : 1.0)
             .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: configuration.isPressed)
     }
 }
@@ -697,24 +665,32 @@ public struct TopHighlightOverlay: View {
     }
 }
 
+private struct NaraCardContextKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+public extension EnvironmentValues {
+    var isInsideNaraCard: Bool {
+        get { self[NaraCardContextKey.self] }
+        set { self[NaraCardContextKey.self] = newValue }
+    }
+}
+
 public struct SurfaceCardModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     private let elevation: AgentFlowElevation
     private let cornerRadius: CGFloat
     private let borderColor: Color?
-    private let tintColor: Color?
 
     public init(
         elevated: Bool = true,
         cornerRadius: CGFloat = AgentFlowRadius.xl,
         elevation: AgentFlowElevation? = nil,
-        borderColor: Color? = nil,
-        tintColor: Color? = nil
+        borderColor: Color? = nil
     ) {
         self.elevation = elevation ?? (elevated ? .lift1 : .flat)
         self.cornerRadius = cornerRadius
         self.borderColor = borderColor
-        self.tintColor = tintColor
     }
 
     public func body(content: Content) -> some View {
@@ -725,15 +701,11 @@ public struct SurfaceCardModifier: ViewModifier {
         let shadowRadius = elevation.shadowRadius(isDark: isDark)
         let shadowY = elevation.shadowY()
         content
+            .environment(\.isInsideNaraCard, true)
             .background(
-                ZStack {
-                    shape.fill(
-                        palette.s1.shadow(.drop(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY))
-                    )
-                    if let tintColor {
-                        shape.fill(tintColor)
-                    }
-                }
+                shape.fill(
+                    palette.s1.shadow(.drop(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY))
+                )
             )
             .overlay {
                 if let highlight = elevation.highlightColor(in: palette, isDark: isDark) {
@@ -806,16 +778,14 @@ public extension View {
         elevated: Bool = true,
         cornerRadius: CGFloat = AgentFlowRadius.xl,
         elevation: AgentFlowElevation? = nil,
-        borderColor: Color? = nil,
-        tintColor: Color? = nil
+        borderColor: Color? = nil
     ) -> some View {
         modifier(
             SurfaceCardModifier(
                 elevated: elevated,
                 cornerRadius: cornerRadius,
                 elevation: elevation,
-                borderColor: borderColor,
-                tintColor: tintColor
+                borderColor: borderColor
             )
         )
     }

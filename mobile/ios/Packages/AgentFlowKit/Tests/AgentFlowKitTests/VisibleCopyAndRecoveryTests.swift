@@ -296,10 +296,16 @@ final class VisibleCopyAndRecoveryTests: XCTestCase {
             assertPlain(message)
             XCTAssertFalse(message.contains(code), message)
         }
-        let failed = BotLiveRunView.connectionLabel(.failed("AG-UI stream returned HTTP 404"))
+        guard case .disconnected(let reason) = BotLiveRunView.connection(.failed("AG-UI stream returned HTTP 404")),
+              let failed = reason else {
+            return XCTFail("a failed stream must say it is disconnected and why")
+        }
         assertPlain(failed)
         XCTAssertFalse(failed.contains("AG-UI"), failed)
-        XCTAssertTrue(BotLiveRunView.connectionLabel(.failed("The request timed out.")).contains("시간이 초과"))
+        guard case .disconnected(let slow) = BotLiveRunView.connection(.failed("The request timed out.")) else {
+            return XCTFail("a timed-out stream must say it is disconnected")
+        }
+        XCTAssertTrue(slow?.contains("시간이 초과") == true)
     }
 
     func testOwnerOnlyRefusalSaysWhereToDoIt() {

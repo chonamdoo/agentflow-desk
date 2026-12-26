@@ -103,8 +103,7 @@ public struct BotCatalogView: View {
                                                 title: UserFacingCopy.deleteBotConfirmTitle,
                                                 message: UserFacingCopy.deleteBotConfirmMessage(botName: bot.displayName),
                                                 primaryLabel: "삭제",
-                                                secondaryLabel: NaraCopy.cancelFallback,
-                                                isDestructive: true
+                                                secondaryLabel: NaraCopy.cancelFallback
                                             )
                                             guard sheetCoordinator?.presentAlert(alert) ?? true else { return }
                                             pendingDeleteBot = bot
@@ -212,8 +211,7 @@ public struct BotCatalogView: View {
                         title: UserFacingCopy.deleteBotConfirmTitle,
                         message: UserFacingCopy.deleteBotConfirmMessage(botName: bot.displayName),
                         primaryLabel: "삭제",
-                        secondaryLabel: NaraCopy.cancelFallback,
-                        isDestructive: true
+                        secondaryLabel: NaraCopy.cancelFallback
                     ),
                     onPrimary: {
                         if !estopActive {

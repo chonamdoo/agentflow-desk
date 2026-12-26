@@ -17,7 +17,7 @@ struct PersonalDraftSection: View {
                 requestFields
             } else {
                 Text("초안을 만들어도 답장은 발송하지 않아요.").font(.footnote)
-                action("답장 초안 작성") { authority.open(grant) }.buttonStyle(.bordered)
+                action("답장 초안 작성") { authority.open(grant) }.buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
             }
             if let status = editor.status { Text(status).font(.footnote) }
         }
@@ -47,12 +47,12 @@ struct PersonalDraftSection: View {
             inputFocused = false
             authority.create(grant)
         }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(AchromaticPrimaryButtonStyle(fillsWidth: false))
             .disabled(!authority.canRequest || !grant.settings.canRequestDraft(editor.input))
         action("작성 닫기") {
             inputFocused = false
             authority.close(grant)
-        }.buttonStyle(.bordered)
+        }.buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
     }
 
     @ViewBuilder
@@ -71,15 +71,15 @@ struct PersonalDraftSection: View {
         .textFieldStyle(.roundedBorder)
         .id(version.source.requestId)
         action("이번만 적용") { authority.apply(grant, at: version) }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(AchromaticPrimaryButtonStyle(fillsWidth: false))
             .disabled(!authority.canRequest || draft.phase != .ready)
         if draft.phase == .pending, let operation = authority.applyOperation {
-            action("적용 취소") { authority.cancelApply(operation) }.buttonStyle(.bordered)
+            action("적용 취소") { authority.cancelApply(operation) }.buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
         }
         if draft.phase == .applied {
-            action("되돌리기") { authority.undo(grant, at: version) }.buttonStyle(.bordered)
+            action("되돌리기") { authority.undo(grant, at: version) }.buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
         }
-        action("초안 버리고 새로 작성") { authority.discard(grant) }.buttonStyle(.bordered)
+        action("초안 버리고 새로 작성") { authority.discard(grant) }.buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
     }
 
     private func action(_ title: String, perform: @escaping () -> Void) -> some View {

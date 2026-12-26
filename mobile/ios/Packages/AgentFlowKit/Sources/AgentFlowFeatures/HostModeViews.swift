@@ -255,19 +255,14 @@ public struct HostModeResumeDetailView: View {
                             .foregroundStyle(palette.badgeTextColor(for: .needs, isDark: colorScheme == .dark))
                         Text("재부팅 뒤 멈춰 있습니다")
                             .font(AgentFlowFont.title)
-                            .foregroundStyle(palette.badgeTextColor(for: .needs, isDark: colorScheme == .dark))
+                            .foregroundStyle(palette.fg)
                         Text("조회와 승인은 지금도 됩니다. 저절로 움직이는 것만 멈춰 있어요 — 루틴, 봇 복구, 대기 작업 배정.")
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg2)
                     }
                     .padding(AgentFlowLegacySpace.v15)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .agentFlowCard(
-                        cornerRadius: AgentFlowRadius.xl,
-                        elevation: .lift1,
-                        borderColor: palette.needs.opacity(0.44),
-                        tintColor: palette.needs.opacity(0.09)
-                    )
+                    .agentFlowCard()
 
                     SectionHeading(text: "재개하면 돌아오는 것")
                     VStack(spacing: 0) {

@@ -111,10 +111,7 @@ struct NaraSingleSlotAlertPresenter: ViewModifier {
                 ),
                 presenting: activeModel
             ) { alert in
-                Button(
-                    alert.primaryLabel,
-                    role: alert.isDestructive ? .destructive : nil
-                ) {
+                Button(alert.primaryLabel) {
                     coordinator.dismissAlert()
                     onPrimary()
                 }

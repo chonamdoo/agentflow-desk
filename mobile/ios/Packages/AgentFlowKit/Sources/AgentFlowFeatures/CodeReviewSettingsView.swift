@@ -592,8 +592,7 @@ public struct CodeReviewSettingsView: View {
                         ? "단일 하한은 이 프로젝트의 모든 워크플로에 적용되며 1개 제공자 승인만으로 통과 기준이 낮아집니다."
                         : "교차 제공자 하한은 서로 다른 제공자의 독립 승인 2건을 요구합니다.",
                     primaryLabel: "확인",
-                    secondaryLabel: "취소",
-                    isDestructive: targetFloor == .single
+                    secondaryLabel: "취소"
                 )
             },
             onPrimary: {

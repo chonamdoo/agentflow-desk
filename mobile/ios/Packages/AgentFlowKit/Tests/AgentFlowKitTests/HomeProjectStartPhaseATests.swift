@@ -814,7 +814,7 @@ final class HomeProjectStartPhaseATests: XCTestCase {
             onTapPill: { _ in },
             onSelectStarter: { _ in }
         )
-        let loadingView = HomeConversationLoadingView()
+        let loadingView = ConversationLoadingSkeleton()
         let draftSheet = HomeStarterDraftProtectionSheet(
             confirmation: StarterDraftConfirmation(
                 pendingPrompt: "예시",

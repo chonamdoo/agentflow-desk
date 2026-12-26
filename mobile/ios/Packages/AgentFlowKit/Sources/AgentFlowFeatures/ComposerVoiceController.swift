@@ -1276,8 +1276,7 @@ struct VoiceStatusBanner: View {
         if let message = state.bannerMessage {
             let palette = AgentFlowPalette.resolved(for: colorScheme)
             let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-            let accent = state.isErrorTone ? palette.failed : palette.ember
-            let border = state.isErrorTone ? palette.failed.opacity(0.42) : palette.line2
+            let accent = state.isErrorTone ? palette.failed : palette.fg3
 
             VStack(alignment: .trailing, spacing: AgentFlowSpace.u2) {
                 HStack(spacing: AgentFlowSpace.u2) {
@@ -1305,15 +1304,8 @@ struct VoiceStatusBanner: View {
                 if state.canOpenSettings {
                     Button(action: onOpenSettings) {
                         Text("설정 열기")
-                            .font(AgentFlowFont.ui.weight(.semibold))
-                            .foregroundStyle(palette.emberInk)
-                            .padding(.horizontal, AgentFlowSpace.u3_5)
-                            .padding(.vertical, AgentFlowSpace.u2)
-                            .background(Capsule(style: .continuous).fill(palette.ember))
-                            .frame(minHeight: 44)
-                            .contentShape(Capsule(style: .continuous))
                     }
-                    .buttonStyle(TactilePillButtonStyle())
+                    .buttonStyle(AchromaticPrimaryButtonStyle(fillsWidth: false))
                     .accessibilityLabel("설정 열기")
                     .accessibilityIdentifier("composer-voice-open-settings")
                 }
@@ -1322,7 +1314,7 @@ struct VoiceStatusBanner: View {
             .padding(.trailing, AgentFlowSpace.u1)
             .padding(.vertical, AgentFlowSpace.u2)
             .background(shape.fill(palette.s1))
-            .overlay(shape.strokeBorder(border, lineWidth: AgentFlowBorder.hairline))
+            .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
             .accessibilityIdentifier("composer-voice-banner")
         }
     }

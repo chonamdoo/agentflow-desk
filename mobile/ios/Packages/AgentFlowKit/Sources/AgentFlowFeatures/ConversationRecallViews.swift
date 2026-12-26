@@ -1237,7 +1237,7 @@ struct AttachedQuotesBannerView: View {
                 .background(shape.fill(palette.s1))
                 .overlay(
                     shape.strokeBorder(
-                        refusal == nil ? palette.line : palette.failed.opacity(0.45),
+                        palette.line,
                         lineWidth: AgentFlowBorder.hairline
                     )
                 )
@@ -1965,7 +1965,7 @@ public struct ApprovedMemoriesSettingsView: View {
             ),
             presenting: viewModel.pendingRevokeMemory
         ) { targetMemory in
-            Button("철회 확인", role: .destructive) {
+            Button("철회 확인") {
                 let confirmed = targetMemory
                 Task {
                     _ = await viewModel.confirmRevoke(

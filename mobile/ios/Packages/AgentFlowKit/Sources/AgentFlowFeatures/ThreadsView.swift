@@ -377,14 +377,13 @@ public struct ThreadsView: View {
                                     }
                                     .contextMenu {
                                         if canDelete {
-                                            Button(role: .destructive) {
+                                            Button {
                                                 let alert = NaraAlertModel(
                                                     id: "threads-delete-\(bot.id)",
                                                     title: UserFacingCopy.deleteBotConfirmTitle,
                                                     message: UserFacingCopy.deleteBotConfirmMessage(botName: bot.displayName),
                                                     primaryLabel: "삭제",
-                                                    secondaryLabel: NaraCopy.cancelFallback,
-                                                    isDestructive: true
+                                                    secondaryLabel: NaraCopy.cancelFallback
                                                 )
                                                 guard sheetCoordinator?.presentAlert(alert) ?? true else { return }
                                                 pendingDeleteBot = bot
@@ -510,8 +509,7 @@ public struct ThreadsView: View {
                         title: UserFacingCopy.deleteBotConfirmTitle,
                         message: UserFacingCopy.deleteBotConfirmMessage(botName: bot.displayName),
                         primaryLabel: "삭제",
-                        secondaryLabel: NaraCopy.cancelFallback,
-                        isDestructive: true
+                        secondaryLabel: NaraCopy.cancelFallback
                     ),
                     onPrimary: {
                         if !estopActive {
@@ -770,6 +768,8 @@ public struct BotLiveRunView: View {
     @State private var workspaceSheetPresentation: WorkspaceSheetPresentation?
     @State private var evidencePageSummary: BotPageSummary?
     @State private var evidenceDetailNotice: BotDashboardEvidenceLink?
+    @Environment(\.scrollToEndTrackerOverride) private var scrollToEndOverride
+    @State private var scrollToEnd = ScrollToEndTracker()
     @FocusState private var composerFocused: Bool
 
     private struct WorkspaceSheetPresentation: Identifiable {
@@ -1102,6 +1102,7 @@ public struct BotLiveRunView: View {
             isRunning: state.isRunning
         )
         let badge = Self.headerBadge(for: header.card, isKnownBot: botSummary != nil)
+        let connection = Self.connection(state.connectionStatus)
         let transcript = ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 HStack(spacing: AgentFlowSpace.u3) {
@@ -1112,9 +1113,6 @@ public struct BotLiveRunView: View {
                         size: AgentFlowComponentSize.avatarMd,
                         groundColor: palette.bg
                     )
-                    Text(Self.connectionLabel(state.connectionStatus))
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
                     Spacer(minLength: 0)
                     if let badge {
                         CardStateBadge(state: badge)
@@ -1224,7 +1222,7 @@ public struct BotLiveRunView: View {
                 }
 
                 if let interrupt = state.activeInterrupt {
-                    RefusalNoticeBanner(title: UserFacingCopy.needsConfirmationLabel, detail: interrupt.reason)
+                    InlineNotice(title: UserFacingCopy.needsConfirmationLabel, detail: interrupt.reason)
                 }
                 if let promptError {
                     RefusalNoticeBanner(title: "지시를 보내지 못했습니다", detail: promptError)
@@ -1307,14 +1305,21 @@ public struct BotLiveRunView: View {
                                 onSubmitForm(block.id, values)
                             }
                         )
+                        .hidesScrollToEndPill(
+                            id: "choice-\(block.id)",
+                            while: !isChecklist && approvalId == nil && !block.isSubmitted && !isSending
+                        )
                         if !isChecklist {
                             if isSending {
                                 InlineNotice(tone: .needs, icon: "hourglass", title: "보내는 중", detail: "호스트의 답을 기다립니다.")
                             } else if let approvalId {
-                                InlineNotice(tone: .done, icon: "checkmark", title: "확인 요청이 생성되었습니다", detail: "확인이 끝나기 전에는 아무것도 실행되지 않습니다.")
-                                Button("확인하러 가기") { onOpenApproval(approvalId) }
-                                    .buttonStyle(SurfaceSecondaryButtonStyle())
-                                    .accessibilityIdentifier("genui-open-approval")
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                                    InlineNotice(tone: .done, icon: "checkmark", title: "확인 요청이 생성되었습니다", detail: "확인이 끝나기 전에는 아무것도 실행되지 않습니다.")
+                                    Button("확인하러 가기") { onOpenApproval(approvalId) }
+                                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                                        .accessibilityIdentifier("genui-open-approval")
+                                }
+                                .hidesScrollToEndPill(id: "approval-\(block.id)-\(approvalId)", while: true)
                             } else if block.isSubmitted {
                                 InlineNotice(tone: .done, icon: "checkmark", title: "이미 보냈습니다", detail: "이 화면은 한 번만 보낼 수 있습니다.")
                             } else {
@@ -1347,6 +1352,7 @@ public struct BotLiveRunView: View {
                             onRerunPlatform: { platform in onRerunQaPlatform?(qaRequest, platform) },
                             onOpenDetail: { platform in onOpenQaDetail?(qaRequest, platform) }
                         )
+                        .hidesScrollToEndPill(id: "qa-\(qaRequest.id)", while: qaRequest.state == .draft)
                     }
                 }
 
@@ -1376,6 +1382,7 @@ public struct BotLiveRunView: View {
                 if hasPendingApproval {
                     Button("대기 중인 확인 보기", action: onOpenApprovals)
                         .buttonStyle(SurfaceSecondaryButtonStyle())
+                        .hidesScrollToEndPill(id: "pending-approval", while: hasPendingApproval)
                 }
 
                 botRoutinesSection(palette: palette)
@@ -1464,6 +1471,10 @@ public struct BotLiveRunView: View {
                 .padding(AgentFlowSpace.u3)
                 .agentFlowCard()
 
+                if chatMessages.isEmpty && state.messages.isEmpty && isFetchingChatMessages && chatLoads == 0 {
+                    ConversationLoadingSkeleton()
+                }
+
                 ForEach(chatMessages) { message in
                     botChatMessageCard(message, sessionState: state, palette: palette)
                 }
@@ -1482,11 +1493,13 @@ public struct BotLiveRunView: View {
                         persistedCount: chatMessages.count,
                         streamCount: state.messages.count,
                         isRunning: state.isRunning
-                    )
+                    ),
+                    tracker: scrollToEndOverride ?? scrollToEnd
                 )
             )
             #endif
         }
+        .scrollToEndPill(scrollToEndOverride ?? scrollToEnd, gap: 0)
         .task(id: viewModel.cardQuery) {
             await viewModel.refreshSavedCards()
         }
@@ -1535,8 +1548,13 @@ public struct BotLiveRunView: View {
                         .accessibilityIdentifier("bot-deep-drill-toggle")
                     }
                     Spacer(minLength: 0)
+                    ConversationConnectionLine(connection: connection)
                 }
                 .padding(.horizontal, AgentFlowSpace.u4)
+                if case .disconnected(let reason) = connection {
+                    ConversationDisconnectedNote(reason: reason, onReconnect: { viewModel.reconnect() })
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                }
                 if case .unconfirmed(let stopError) = currentStopRecord?.phase {
                     RefusalNoticeBanner(title: "중단 요청을 확인하지 못했습니다", detail: stopError)
                         .padding(.horizontal, AgentFlowSpace.u4)
@@ -1663,7 +1681,7 @@ public struct BotLiveRunView: View {
             Text(UserFacingCopy.pauseThisBotScopeNotice(botName: botName))
         }
         .alert(UserFacingCopy.deleteBotConfirmTitle, isPresented: $deleteAlertPresented) {
-            Button("삭제", role: .destructive) {
+            Button("삭제") {
                 onDeleteBot?()
             }
             Button("취소", role: .cancel) {}
@@ -2138,14 +2156,16 @@ public struct BotLiveRunView: View {
         }
     }
 
-    nonisolated static func connectionLabel(_ status: AgUiStreamConnectionStatus) -> String {
+    nonisolated static func connection(_ status: AgUiStreamConnectionStatus) -> ConversationConnection {
         switch status {
-        case .disconnected: return "연결 끊김"
-        case .connecting: return "연결 중"
-        case .connected: return "연결됨"
-        case .reconnecting(let attempt): return "다시 연결 중… (\(attempt)회)"
+        case .connected: return .connected
+        case .connecting: return .connecting
+        case .reconnecting: return .reconnecting
+        case .disconnected: return .disconnected(reason: nil)
         case .failed(let message):
-            return "연결 실패 · \(UserFacingCopy.sanitizeRawMessageKo(message, defaultMessage: "서버가 이 대화를 열지 않았습니다."))"
+            return .disconnected(
+                reason: UserFacingCopy.sanitizeRawMessageKo(message, defaultMessage: "서버가 이 대화를 열지 않았습니다.")
+            )
         }
     }
 
@@ -2328,7 +2348,7 @@ public struct BotLiveRunView: View {
                         Text(botDeleteBusy ? "삭제 중…" : UserFacingCopy.deleteBotLabel)
                             .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(DangerButtonStyle())
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
                     .disabled(botDeleteBusy)
                     .accessibilityIdentifier("bot-delete-button")
                 }
@@ -2569,7 +2589,7 @@ public struct BotLiveRunView: View {
                                     } label: {
                                         Text(UserFacingCopy.denyLabel).frame(maxWidth: .infinity)
                                     }
-                                    .buttonStyle(DangerButtonStyle())
+                                    .buttonStyle(SurfaceSecondaryButtonStyle())
                                     .disabled(!canResolve || isBusy)
                                     .accessibilityIdentifier("workflow-handoff-deny-\(run.workflowRunId)")
                                 }
@@ -2581,7 +2601,8 @@ public struct BotLiveRunView: View {
                     }
                 }
                 .padding(AgentFlowSpace.u3)
-                .agentFlowCard(borderColor: run.status.requiresHandoffAttention ? palette.needs.opacity(0.42) : nil)
+                .agentFlowCard()
+                .hidesScrollToEndPill(id: "handoff-\(run.workflowRunId)", while: run.status.requiresHandoffAttention)
             }
         }
     }
@@ -3232,7 +3253,7 @@ public struct ResumableSessionsBanner: View {
                 }
                 .padding(.horizontal, AgentFlowSpace.u3)
                 .padding(.vertical, AgentFlowSpace.u2)
-                .agentFlowCard(borderColor: palette.needs.opacity(0.36))
+                .agentFlowCard()
             }
         }
         .accessibilityIdentifier("resumable-sessions-banner")

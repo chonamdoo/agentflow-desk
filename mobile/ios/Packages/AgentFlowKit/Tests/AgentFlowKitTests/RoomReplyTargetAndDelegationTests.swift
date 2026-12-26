@@ -898,7 +898,13 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
             intent: .olderMessagesLoadFailed(roomId: "room-big", message: "네트워크 오류")
         ).state
         XCTAssertFalse(failingState.isLoadingOlderMessages)
-        XCTAssertEqual(failingState.errorMessage, "네트워크 오류")
+        XCTAssertTrue(failingState.olderMessagesLoadFailed)
+        XCTAssertNil(failingState.errorMessage)
+        failingState.hasMoreMessages = true
+        failingState.nextBeforeSeq = "1"
+        let retry = reducer.reduce(state: failingState, intent: .loadOlderMessages)
+        XCTAssertFalse(retry.state.olderMessagesLoadFailed)
+        XCTAssertEqual(retry.effects.count, 1)
     }
 
     func testReducerPreservesPerRoomDraftAndReplyTargetAcrossSwitchesAndClearsOnSend() {

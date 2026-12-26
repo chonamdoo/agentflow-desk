@@ -298,7 +298,7 @@ public struct PairingFlowView: View {
             Button { connection.send(.hostCodeMismatch) } label: {
                 Text("다릅니다 · 중단").frame(maxWidth: .infinity)
             }
-            .buttonStyle(DangerButtonStyle())
+            .buttonStyle(SurfaceSecondaryButtonStyle())
         }
     }
 
@@ -488,7 +488,7 @@ public struct PairingFlowView: View {
     @ViewBuilder
     private func failedStep(_ reason: PairingFailureReason, palette: AgentFlowPalette) -> some View {
         Text("연결하지 못했습니다").font(AgentFlowFont.display).foregroundStyle(palette.fg)
-        failureCard(reason, palette: palette)
+        failureCard(reason)
         if connection.state.pairingRetry != nil {
             Button("다시 연결") { connection.send(.retryPairing(now: Date())) }
                 .buttonStyle(AchromaticPrimaryButtonStyle())
@@ -537,19 +537,8 @@ public struct PairingFlowView: View {
         .accessibilityIdentifier("pairing-relaunch-guide-overlay")
     }
 
-    private func failureCard(_ reason: PairingFailureReason, palette: AgentFlowPalette) -> some View {
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-            Text(reason.titleKo).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
-            Text(reason.detailKo).font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
-        }
-        .padding(AgentFlowLegacySpace.v13)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .agentFlowCard(
-            cornerRadius: AgentFlowRadius.xl,
-            elevation: .lift1,
-            borderColor: palette.failed.opacity(0.65),
-            tintColor: palette.failed.opacity(0.08)
-        )
+    private func failureCard(_ reason: PairingFailureReason) -> some View {
+        NaraNote(message: reason.titleKo, reason: reason.detailKo, tone: .failed)
         .accessibilityElement(children: .combine)
     }
 }

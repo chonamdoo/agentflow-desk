@@ -70,8 +70,8 @@ public struct DecisionCardHeaderSectionsView: View {
                         DecisionEvidenceListView(items: rec.evidence)
                     }
                     .padding(AgentFlowSpace.u2).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.ember.opacity(0.12)))
-                    .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.ember.opacity(0.32)))
+                    .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s2))
+                    .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line))
                 }
                 if let tri = presentation.triangulation {
                     triangulationSection(tri, palette: palette)
@@ -107,7 +107,7 @@ public struct DecisionCardHeaderSectionsView: View {
                         }
                         .padding(AgentFlowSpace.u2).frame(maxWidth: .infinity, alignment: .leading)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
-                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.needs.opacity(0.32)))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line))
                     }
                     if !tri.splitDifferingEvidenceRefs.isEmpty {
                         AgentFlowWrapLayout(spacing: AgentFlowSpace.u1) {

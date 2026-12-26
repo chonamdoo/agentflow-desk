@@ -51,7 +51,7 @@ struct AttachedMaterialBar: View {
             .background(shape.fill(palette.s1))
             .overlay(
                 shape.strokeBorder(
-                    refusal == nil ? palette.line : palette.failed.opacity(0.45),
+                    palette.line,
                     lineWidth: AgentFlowBorder.hairline
                 )
             )
@@ -128,7 +128,7 @@ struct AttachedMaterialBar: View {
                 .padding(AgentFlowSpace.u3)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(shape.fill(palette.s1))
-                .overlay(shape.strokeBorder(palette.failed.opacity(0.38), lineWidth: AgentFlowBorder.hairline))
+                .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("material-refusal-banner")
             }

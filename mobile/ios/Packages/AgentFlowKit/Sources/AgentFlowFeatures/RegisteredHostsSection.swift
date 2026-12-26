@@ -42,8 +42,7 @@ struct RegisteredHostsSection: View {
                         title: "이 컴퓨터를 삭제할까요?",
                         message: "'\(profile.label)'에 다시 연결하려면 새 QR 코드가 필요합니다.",
                         primaryLabel: "삭제",
-                        secondaryLabel: "취소",
-                        isDestructive: true
+                        secondaryLabel: "취소"
                     )
                 } : nil,
                 onPrimary: {
@@ -98,7 +97,7 @@ struct RegisteredHostsSection: View {
                 Button(state.profileAction == .delete(profile.id) ? "삭제 중…" : "삭제") {
                     pendingDeletion = profile
                 }
-                .buttonStyle(DangerButtonStyle())
+                .buttonStyle(SurfaceSecondaryButtonStyle())
                 .accessibilityIdentifier("registered-host-delete-\(profile.id)")
             }
             .disabled(!state.canChangeProfiles)

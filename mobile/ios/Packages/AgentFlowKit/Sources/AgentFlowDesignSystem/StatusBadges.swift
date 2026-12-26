@@ -204,7 +204,6 @@ public struct ExitCodeBadge: View {
 }
 
 public struct RefusalNoticeBanner: View {
-    @Environment(\.colorScheme) private var colorScheme
     private let title: String
     private let detail: String
     private let onDismiss: (() -> Void)?
@@ -216,49 +215,17 @@ public struct RefusalNoticeBanner: View {
     }
 
     public var body: some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
-        HStack(alignment: .top, spacing: AgentFlowSpace.u3) {
-            Image(systemName: "exclamationmark.triangle")
-                .foregroundStyle(palette.failed)
-                .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
-            VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
-                Text(title)
-                    .font(AgentFlowFont.xxs.weight(.bold))
-                    .foregroundStyle(palette.fg)
-                Text(detail)
-                    .font(AgentFlowFont.xxs)
-                    .foregroundStyle(palette.fg2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 0)
-            if let onDismiss {
-                Button(action: onDismiss) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: AgentFlowLegacyTypeSize.v11, weight: .semibold))
-                        .foregroundStyle(palette.fg3)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("닫기")
-            }
-        }
-        .padding(.horizontal, AgentFlowLegacySpace.v13)
-        .padding(.vertical, AgentFlowLegacySpace.v11)
-        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.failed.opacity(0.11)))
-        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.failed.opacity(0.32), lineWidth: AgentFlowBorder.hairline))
+        NaraNote(message: title, reason: detail, tone: .failed, onDismiss: onDismiss)
     }
 }
 
-/// Neutral inline notice (needs-colour variants for warnings, done for success).
 public struct InlineNotice: View {
-    @Environment(\.colorScheme) private var colorScheme
     private let tone: StatusTone
     private let icon: String
     private let title: String
     private let detail: String?
 
-    public init(tone: StatusTone = .needs, icon: String = "exclamationmark.shield", title: String, detail: String? = nil) {
+    public init(tone: StatusTone = .needs, icon: String = "exclamationmark.circle", title: String, detail: String? = nil) {
         self.tone = tone
         self.icon = icon
         self.title = title
@@ -266,30 +233,12 @@ public struct InlineNotice: View {
     }
 
     public var body: some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let tint = palette.color(for: tone)
-        HStack(alignment: .top, spacing: AgentFlowSpace.u2_5) {
-            Image(systemName: icon)
-                .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
-                .foregroundStyle(tint)
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                Text(title)
-                    .font(AgentFlowFont.xxs.weight(.bold))
-                    .foregroundStyle(palette.fg)
-                if let detail {
-                    Text(detail)
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, AgentFlowLegacySpace.v13)
-        .padding(.vertical, AgentFlowLegacySpace.v11)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(tint.opacity(0.11)))
-        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: AgentFlowBorder.hairline))
+        NaraNote(
+            message: title,
+            reason: detail,
+            tone: tone == .failed || tone == .refusal ? .failed : .neutral,
+            systemImage: icon
+        )
     }
 }
 
@@ -341,13 +290,17 @@ public struct ResultButton: View {
                     Text(title).frame(maxWidth: .infinity)
                 }
                 .buttonStyle(AchromaticPrimaryButtonStyle())
-                Text(code)
-                    .font(AgentFlowFont.monoSmall.weight(.semibold))
-                    .foregroundStyle(palette.refusal)
-                    .padding(.horizontal, AgentFlowSpace.u2_5)
-                    .frame(minHeight: 44)
-                    .background(Capsule(style: .continuous).fill(palette.refusal.opacity(0.14)))
-                    .overlay(Capsule(style: .continuous).strokeBorder(palette.refusal.opacity(0.4), lineWidth: AgentFlowBorder.hairline))
+                HStack(spacing: AgentFlowSpace.u1_5) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                        .foregroundStyle(palette.failed)
+                        .accessibilityHidden(true)
+                    Text(code)
+                        .font(AgentFlowFont.monoSmall.weight(.semibold))
+                        .foregroundStyle(palette.fg2)
+                }
+                .padding(.horizontal, AgentFlowSpace.u2_5)
+                .frame(minHeight: AgentFlowLayout.controlMinHeight)
             }
         }
     }

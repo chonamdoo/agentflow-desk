@@ -252,12 +252,12 @@ struct HomeStartSection: View {
                     .frame(minHeight: 36)
                     .background(
                         Capsule(style: .continuous)
-                            .fill(idlePill.tone == .needs ? tint.opacity(0.14) : palette.s2)
+                            .fill(palette.s2)
                     )
                     .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
                     .overlay(
                         Capsule(style: .continuous)
-                            .strokeBorder(idlePill.tone == .needs ? tint.opacity(0.32) : palette.line2, lineWidth: AgentFlowBorder.hairline)
+                            .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
                     )
                     .frame(minHeight: 44)
                     .contentShape(Capsule(style: .continuous))
@@ -305,27 +305,6 @@ extension HomeStarterItem.IconTone {
         case .ember:
             return (palette.s2, palette.ember)
         }
-    }
-}
-
-struct HomeConversationLoadingView: View {
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
-        VStack(spacing: AgentFlowSpace.u3) {
-            ProgressView()
-                .controlSize(.regular)
-            Text(HomeStartCopy.loadingTitle)
-                .font(AgentFlowFont.ui)
-                .foregroundStyle(palette.fg2)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, AgentFlowSpace.u8)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("home-loading-state")
     }
 }
 
@@ -530,12 +509,12 @@ struct HomeIdleHero: View {
                     .frame(minHeight: 36)
                     .background(
                         Capsule(style: .continuous)
-                            .fill(idlePill.tone == .needs ? tint.opacity(0.14) : palette.s2)
+                            .fill(palette.s2)
                     )
                     .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
                     .overlay(
                         Capsule(style: .continuous)
-                            .strokeBorder(idlePill.tone == .needs ? tint.opacity(0.32) : palette.line2, lineWidth: AgentFlowBorder.hairline)
+                            .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
                     )
                     .frame(minHeight: 44)
                     .contentShape(Capsule(style: .continuous))
@@ -577,6 +556,7 @@ struct HomeUserBubble: View {
 struct HomeAssistantProse: View {
     @Environment(\.colorScheme) private var colorScheme
     let text: String
+    var messageId: String? = nil
     var genuiBlocksJson: String? = nil
     var canChoose: Bool = false
     var submittedBlockIds: Set<String> = []
@@ -640,6 +620,8 @@ struct HomeAssistantProse: View {
     @ViewBuilder
     private func genUiCard(for core: CoreGenUiBlock) -> some View {
         let isSubmitted = submittedBlockIds.contains(core.block.id) || !core.isSelectable
+        let isPending = core.isSelectable && canChoose && !isSubmitted && !isSendingChoice
+        let decisionId = messageId.map { "home-\($0)-\(core.block.id)" } ?? "home-\(core.block.id)"
         GenUiFrameView(
             block: core.block,
             isSubmitted: isSubmitted,
@@ -649,6 +631,7 @@ struct HomeAssistantProse: View {
                 onSelectChoice?(core.block, optionId)
             } : nil
         )
+        .hidesScrollToEndPill(id: decisionId, while: isPending)
     }
 }
 
@@ -704,7 +687,7 @@ struct HomeAttentionCardsSection: View {
                         .padding(.vertical, AgentFlowSpace.u0_5)
                         .background(
                             Capsule(style: .continuous)
-                                .fill(hasNeedsYou ? palette.needs.opacity(0.15) : palette.s2)
+                                .fill(palette.s2)
                         )
                     Spacer(minLength: 0)
                     Image(systemName: isExpanded ? "chevron.up" : "chevron.down")

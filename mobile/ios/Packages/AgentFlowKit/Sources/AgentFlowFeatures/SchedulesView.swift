@@ -253,7 +253,7 @@ public struct SchedulesView: View {
             set: { if !$0 { pendingDeleteRoutine = nil } }
         )) {
             Button("취소", role: .cancel) { pendingDeleteRoutine = nil }
-            Button("삭제", role: .destructive) {
+            Button("삭제") {
                 guard let target = pendingDeleteRoutine else { return }
                 pendingDeleteRoutine = nil
                 Task { await deleteRoutine(target) }
@@ -375,13 +375,13 @@ public struct SchedulesView: View {
                 Button(isParsing ? "해석 중…" : "미리보기") {
                     Task { await parseQuick() }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
                 .environment(\.isEnabled, canManage && !quickInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isParsing)
 
                 Button(isQuickSubmitting ? "등록 중…" : "바로 등록") {
                     Task { await submitQuick() }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(AchromaticPrimaryButtonStyle(fillsWidth: false))
                 .environment(\.isEnabled, canManage && !quickInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !effectiveQuickBotId.isEmpty && !isQuickSubmitting)
                 .accessibilityIdentifier("schedules-quick-submit")
             }
@@ -439,26 +439,22 @@ public struct SchedulesView: View {
                         Button(busy ? "처리 중…" : "지금 실행") {
                             pendingRunRoutine = routine
                         }
-                        .frame(maxWidth: .infinity)
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(AchromaticPrimaryButtonStyle())
                         .environment(\.isEnabled, canRunNow && !busy)
 
                         Button(routine.isPaused ? "다시 켜기" : "일시 멈춤") {
                             Task { await togglePaused(routine) }
                         }
-                        .frame(maxWidth: .infinity)
-                        .buttonStyle(.bordered)
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
                         .environment(\.isEnabled, canToggle && !busy)
                     }
                     HStack(spacing: AgentFlowSpace.u2) {
                         Button("편집") { editingRoutine = routine }
-                            .frame(maxWidth: .infinity)
-                            .buttonStyle(.bordered)
+                            .buttonStyle(SurfaceSecondaryButtonStyle())
                             .environment(\.isEnabled, canManage && !busy)
 
-                        Button("삭제", role: .destructive) { pendingDeleteRoutine = routine }
-                            .frame(maxWidth: .infinity)
-                            .buttonStyle(.bordered)
+                        Button("삭제") { pendingDeleteRoutine = routine }
+                            .buttonStyle(SurfaceSecondaryButtonStyle())
                             .environment(\.isEnabled, canManage && !busy)
                     }
                 }
@@ -678,8 +674,7 @@ public struct RoutineEditorSheetView: View {
             Form {
                 if let saveError {
                     Section {
-                        Text(saveError)
-                            .foregroundStyle(.red)
+                        NaraNote(message: "저장하지 못했어요", reason: saveError, tone: .failed)
                     }
                 }
                 if !lockBot, !bots.isEmpty {
@@ -699,10 +694,10 @@ public struct RoutineEditorSheetView: View {
                         }
                     }
                     if scheduleMode == "weekly" {
-                        HStack(spacing: AgentFlowSpace.u1_5) {
+                        AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
                             ForEach(weekdayChoices, id: \.0) { day in
                                 let active = selectedWeekdays.contains(day.0)
-                                Button(day.1) {
+                                FilterChip(title: day.1, isSelected: active) {
                                     if active {
                                         if selectedWeekdays.count > 1 {
                                             selectedWeekdays.remove(day.0)
@@ -711,8 +706,6 @@ public struct RoutineEditorSheetView: View {
                                         selectedWeekdays.insert(day.0)
                                     }
                                 }
-                                .buttonStyle(.bordered)
-                                .tint(active ? .accentColor : .secondary)
                             }
                         }
                     }

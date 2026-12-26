@@ -364,7 +364,7 @@ public struct ApprovalDetailView: View {
             }
         }
         .padding(AgentFlowSpace.u4)
-        .agentFlowCard(elevation: .lift2, borderColor: palette.line)
+        .agentFlowCard(elevation: .lift2)
     }
 
     @ViewBuilder
@@ -397,7 +397,7 @@ public struct ApprovalDetailView: View {
                     Text("쓰지 않기")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(DangerButtonStyle())
+                .buttonStyle(SurfaceSecondaryButtonStyle())
                 .disabled(isWorking(phase) || readonlyBlocked || estopActive)
             } else {
                 Button {
@@ -406,7 +406,7 @@ public struct ApprovalDetailView: View {
                     Label(english ? "Reject with a reason" : "거절하고 이유 적기", systemImage: "xmark")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(DangerButtonStyle())
+                .buttonStyle(SurfaceSecondaryButtonStyle())
                 .disabled(isWorking(phase) || readonlyBlocked || approval.runAction != nil || approval.needsRunScreen || (approval.sessionTool == nil && estopActive))
                 .accessibilityIdentifier("deny-open")
             }
@@ -513,7 +513,7 @@ public struct ApprovalDetailView: View {
                             .accessibilityIdentifier("deny-cancel")
                     }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button(english ? "Reject" : "거절 보내기", role: .destructive) {
+                        Button(english ? "Reject" : "거절 보내기") {
                             guard canDeny(original) else { return }
                             reasonFocused = false
                             let note = reason.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
