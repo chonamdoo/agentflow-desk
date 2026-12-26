@@ -89,6 +89,7 @@ public struct RootView: View {
         .environment(projectNotes)
         .environment(\.naraSheetCoordinator, router.sheetCoordinator)
         .environment(\.searchHitHost, SearchHitHost(stores: stores))
+        .providerDirectory(from: stores.connection)
         .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
             if previous != scope, !DirectoryScope.isInitialInstanceFill(from: previous, to: scope) {
                 router.reconcileProjects([])
@@ -554,7 +555,7 @@ public struct RootView: View {
         .onChange(of: stores.bots.state.acceptedSubmissions) { _, _ in
             stores.refreshData()
         }
-        .onChange(of: stores.inbox.state.acceptedMessages) { _, _ in
+        .onChange(of: stores.inbox.state.handledRevision) { _, _ in
             stores.refreshData()
         }
         .onChange(of: stores.bots.state.lastDeletedBotId) { _, deletedBotId in
@@ -670,7 +671,8 @@ public struct RootView: View {
                 inbox: stores.inbox,
                 sessionScope: stores.connection.state.activeProfile?.scope,
                 estopActive: stores.halt.state.estop.active,
-                hostMode: stores.hostMode.state.status?.mode
+                hostMode: stores.hostMode.state.status?.mode,
+                onOpenApproval: { router.push(.approval(approvalId: $0)) }
             )
         case .runEvidence(let cardId):
             if let card = stores.board.state.cards.first(where: { $0.id == cardId }) {
@@ -714,7 +716,8 @@ public struct RootView: View {
                 projectsStore: stores.projects,
                 connectionStore: stores.connection,
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
-                hostResourcesStore: stores.hostResources
+                hostResourcesStore: stores.hostResources,
+                liveSurfaceClient: stores.connection.state.workspace?.liveSurfaceClient()
             )
         case .newProjectSession(let projectId, let projectName):
             NewProjectSessionView(

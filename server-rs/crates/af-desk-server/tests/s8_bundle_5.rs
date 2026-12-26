@@ -11,6 +11,8 @@ pub mod test_cache;
 pub mod bot_dashboard_n01_e2e;
 #[path = "s8_bundle_5/dc4_decision_metrics_e2e.rs"]
 pub mod dc4_decision_metrics_e2e;
+#[path = "s8_bundle_5/live_surface_e2e.rs"]
+pub mod live_surface_e2e;
 #[path = "s8_bundle_5/personal_connector_read.rs"]
 pub mod personal_connector_read;
 #[path = "s8_bundle_5/personal_host_recovery.rs"]

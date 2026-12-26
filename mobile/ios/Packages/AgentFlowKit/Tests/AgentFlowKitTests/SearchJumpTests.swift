@@ -1,8 +1,10 @@
 #if os(macOS)
 @testable import AgentFlowAGUI
 @testable import AgentFlowData
+@testable import AgentFlowDesignSystem
 @testable import AgentFlowDomain
 @testable import AgentFlowFeatures
+import AppKit
 import SwiftUI
 import XCTest
 
@@ -377,6 +379,110 @@ final class SearchJumpTests: XCTestCase {
         XCTAssertEqual(result.detail.userQuestions.map(\.id), ["q-1"])
         XCTAssertEqual(result.detail.queuedMessages.map(\.id), ["qm-1"])
         XCTAssertTrue(result.detail.hasResolvedCardState)
+    }
+
+    func testQuoteSearchSheetIgnoresInheritedSearchHitHostAndCallsOpen() async throws {
+        let desk = try await ScreenActionDesk()
+        desk.server.reply(search, #"{"hits":[{"sessionId":"s","itemId":"m-3","snippet":"찾은 글"}],"nextCursor":null}"#)
+        let session = ProjectSessionSummary(id: "s", projectId: "p", title: "회의", status: "idle", provider: "unheard-of")
+        let project = ProjectSummary(
+            id: "p", name: "소식지", path: "/tmp/p", activeSessions: 1, needsYouCount: 0,
+            cardState: .working, sessions: [session]
+        )
+        let projects = ProjectsStore(initialState: ProjectsState(projects: [project]), reducer: ProjectsReducer()) { _, _ in }
+        let connection = ConnectionStore(
+            initialState: ConnectionState(profiles: [desk.profile], activeProfileId: desk.profile.id),
+            reducer: ConnectionReducer()
+        ) { _, _ in }
+        let repository = desk.repository
+        var hostCalled = false
+        let failingHost = SearchHitHost(
+            makeStore: { fetch in
+                hostCalled = true
+                XCTFail("인용 검색 창에서 SearchHitHost.makeStore를 호출하면 안 됩니다")
+                return AppStores.makeProjectSessionStore(projectRepo: repository, fetchDetail: fetch)
+            },
+            conversation: { target, store in
+                hostCalled = true
+                XCTFail("인용 검색 창에서 SearchHitHost.conversation을 호출하면 안 됩니다")
+                return ProjectSessionView(
+                    sessionId: target.sessionId, projectName: target.projectName,
+                    initialTitle: target.title, store: store
+                )
+            }
+        )
+        var openedFromCallback = false
+        let view = TranscriptSearch(
+            store: projects,
+            connection: connection,
+            initialProjectId: "p",
+            initialOwnerOnly: false,
+            onQuoteOnce: { _ in },
+            initialQuery: "찾은",
+            workspaceOverride: repository.workspace(for: desk.profile),
+            open: { openedSession, openedProject in
+                XCTAssertEqual(openedSession.id, "s")
+                XCTAssertEqual(openedProject.id, "p")
+                openedFromCallback = true
+            }
+        )
+        .environment(\.searchHitHost, nil)
+        .environment(\.searchHitHost, failingHost)
+        let screen = HostedScreen(view, width: 360, height: 600)
+        defer { screen.close() }
+        let row = "transcript-search-hit-m-3"
+        await waitForScreen("인용 검색 결과") {
+            screen.settle()
+            return screen.element(row) != nil
+        }
+        XCTAssertTrue(screen.press(row))
+        await waitForScreen("콜백 열기") {
+            screen.settle()
+            return openedFromCallback
+        }
+        XCTAssertFalse(hostCalled)
+    }
+
+    func testSearchJumpComponentsRenderAt320InLightAndDark() async throws {
+        let desk = try await ScreenActionDesk(scope: .readonly)
+        let tool = item("tool-1", 121, kind: "tool_call", turn: 112)
+        desk.server.reply(window, snapshot(latest(extra: [tool]), hasMore: false))
+        let focus = TranscriptFocus(itemId: "tool-1")
+        _ = try await focus.detailFetch(desk.repository.workspace(for: desk.profile))("s")
+        XCTAssertEqual(focus.anchor, .sameTurn("m-112"))
+
+        let outDir = ProcessInfo.processInfo.environment["AF_CAPTURE_SEARCH_JUMP_DIR"]
+        if let outDir {
+            try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+        }
+        for scheme in [ColorScheme.light, ColorScheme.dark] {
+            let palette = AgentFlowPalette.resolved(for: scheme)
+            let view = VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                SearchHitNotice(focus: focus)
+                SearchHitWindowLine()
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                SearchHitGapLine()
+                    .padding(.horizontal, AgentFlowSpace.u4)
+            }
+            .padding(.vertical, AgentFlowSpace.u4)
+            .frame(width: 320, alignment: .leading)
+            .background(palette.bg)
+            .environment(\.colorScheme, scheme)
+
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 2.0
+            renderer.proposedSize = ProposedViewSize(width: 320, height: nil)
+            let image = try XCTUnwrap(renderer.cgImage)
+            XCTAssertEqual(image.width, 640)
+            XCTAssertGreaterThan(image.height, 80)
+            if let outDir {
+                let themeName = scheme == .dark ? "dark" : "light"
+                let url = URL(fileURLWithPath: outDir).appendingPathComponent("search-jump-\(themeName)-320.png")
+                let rep = NSBitmapImageRep(cgImage: image)
+                let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                try png.write(to: url)
+            }
+        }
     }
 }
 #endif

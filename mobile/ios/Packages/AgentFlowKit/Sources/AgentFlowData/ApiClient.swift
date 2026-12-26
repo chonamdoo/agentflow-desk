@@ -256,6 +256,27 @@ public final class AgentFlowAPIClient: Sendable {
         return (result.data, result.response.statusCode)
     }
 
+    func postData(
+        baseURL: URL,
+        path: String,
+        data: Data,
+        bearerToken: String?,
+        answerTimeout: TimeInterval,
+        acceptedErrorStatuses: Set<Int>
+    ) async throws -> (data: Data, statusCode: Int) {
+        var request = try buildRequest(
+            baseURL: baseURL,
+            path: path,
+            method: "POST",
+            queryItems: [],
+            bearerToken: bearerToken,
+            bodyData: data
+        )
+        request.timeoutInterval = answerTimeout
+        let result = try await sendRaw(request, passthroughStatuses: acceptedErrorStatuses)
+        return (result.data, result.response.statusCode)
+    }
+
     func postEncoded<Response: Decodable & Sendable>(
         baseURL: URL,
         path: String,
