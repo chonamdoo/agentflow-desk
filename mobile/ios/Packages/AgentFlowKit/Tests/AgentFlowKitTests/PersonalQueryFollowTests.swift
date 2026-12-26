@@ -71,7 +71,7 @@ final class PersonalQueryFollowTests: XCTestCase {
     }
 
     private func ask(_ desk: ScreenActionDesk, _ ids: [String], secondsLeft: TimeInterval = 600) {
-        let expiresAt = ISO8601DateFormatter().string(from: Date().addingTimeInterval(secondsLeft))
+        let expiresAt = ISO8601DateFormatter().string(from: clock.now().addingTimeInterval(secondsLeft))
         let requests = ids.map {
             """
             {"requestId":"\($0)","deviceId":"phone","botId":"bot-1","conversationId":"conv-1","queryKind":"calendar_busy",
@@ -265,6 +265,36 @@ final class PersonalQueryFollowTests: XCTestCase {
         desk.server.release(held(pending))
         await late.value
 
+        XCTAssertTrue(store.pendingQueries.isEmpty)
+        XCTAssertEqual(store.endedQueries.map(\.requestId), ["ask-1"])
+    }
+
+    func testARefreshStartedWhileTurningOffDoesNotBringBackAQuestion() async throws {
+        let desk = try await ScreenActionDesk()
+        let store = makeStore(desk)
+        desk.server.reply("GET /api/snapshot", "{}")
+        await store.setPresenceOnline(true)
+        ask(desk, ["ask-1"])
+        await readOnce(store)
+
+        desk.server.reply(presence, #"{"deviceId":"phone","online":false,"supportedKinds":[]}"#)
+        desk.server.hold(held(presence))
+        let turningOff = Task { await store.setPresenceOnline(false) }
+        await waitForScreen("수신 끄는 중") { desk.server.waiting(self.held(self.presence)) == 1 }
+
+        desk.server.hold(held(pending))
+        let lateRefresh = Task { await store.refreshOverview() }
+        await waitForScreen("새로고침 중") { desk.server.waiting(self.held(self.pending)) == 1 }
+
+        desk.server.release(held(presence))
+        await turningOff.value
+        XCTAssertFalse(store.isPresenceOnline)
+        XCTAssertTrue(store.pendingQueries.isEmpty)
+
+        desk.server.release(held(pending))
+        await lateRefresh.value
+
+        XCTAssertFalse(store.isPresenceOnline)
         XCTAssertTrue(store.pendingQueries.isEmpty)
         XCTAssertEqual(store.endedQueries.map(\.requestId), ["ask-1"])
     }

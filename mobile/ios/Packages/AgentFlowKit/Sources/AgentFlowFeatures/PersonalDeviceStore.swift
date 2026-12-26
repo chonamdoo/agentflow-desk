@@ -425,7 +425,10 @@ public final class PersonalDeviceStore {
             deviceId = state.deviceId
             presenceSentAt = now()
             isPresenceOnline = state.online
-            if !state.online { showOpenQueries([]) }
+            if !state.online {
+                presenceSeq &+= 1
+                showOpenQueries([])
+            }
             statusBanner = state.online ? "이 기기에서 조회 요청을 받을 수 있습니다." : "기기 조회 수신을 중지했습니다."
         } catch {
             guard gate.isCurrent(token), presenceSeq == mySeq else { return }
