@@ -341,9 +341,10 @@ public struct MobileDevicesDTO: Decodable, Sendable {
         public let lastSeenAt: FlexibleTimestamp?
         public let isCurrent: Bool
         public let biometricKeyRegistered: Bool?
+        public let projectIds: [String]?
 
         enum CodingKeys: String, CodingKey {
-            case id, label, scope, biometricKeyRegistered
+            case id, label, scope, biometricKeyRegistered, projectIds
             case lastSeenAt = "last_seen_at"
             case isCurrent = "is_current"
         }

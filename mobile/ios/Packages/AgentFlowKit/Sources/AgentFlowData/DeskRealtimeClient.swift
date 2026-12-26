@@ -259,6 +259,7 @@ public enum DeskRealtimeFrameParser {
         enum RawSessionSignal {
             case progress(DeskSessionEvent)
             case explicitTerminal(DeskSessionEvent)
+            case deleted(DeskSessionEvent)
             case subagentUpdated(DeskSessionEvent)
             case followupsUpdated(DeskSessionEvent)
             case sessionNonActiveTerminal
@@ -320,6 +321,24 @@ public enum DeskRealtimeFrameParser {
                     hasNonActiveSessionUpdate = true
                     signals.append(.sessionNonActiveTerminal)
                 }
+            case "session.archived":
+                guard let obj = envelope.payload?.objectValue else { continue }
+                let eventSessionId = obj["sessionId"]?.stringValue
+                    ?? obj["session"]?.objectValue?["id"]?.stringValue
+                guard eventSessionId == sessionId,
+                      cursor.accept(envelope.seq, ephemeral: false) else {
+                    continue
+                }
+                signals.append(.resyncSignal)
+            case "session.deleted":
+                guard let obj = envelope.payload?.objectValue else { continue }
+                let eventSessionId = obj["sessionId"]?.stringValue
+                    ?? obj["session"]?.objectValue?["id"]?.stringValue
+                guard eventSessionId == sessionId,
+                      cursor.accept(envelope.seq, ephemeral: false) else {
+                    continue
+                }
+                signals.append(.deleted(.deleted(sessionId: sessionId)))
             case "agent.item.started", "agent.item.updated":
                 if CompletionCheckMapper.isChangeEvent(envelope.payload?.objectValue, sessionId: sessionId) {
                     if cursor.accept(envelope.seq, ephemeral: false) { signals.append(.resyncSignal) }
@@ -370,7 +389,7 @@ public enum DeskRealtimeFrameParser {
         var emittedResync = false
         for signal in signals {
             switch signal {
-            case .progress(let event), .explicitTerminal(let event), .subagentUpdated(let event), .followupsUpdated(let event):
+            case .progress(let event), .explicitTerminal(let event), .deleted(let event), .subagentUpdated(let event), .followupsUpdated(let event):
                 output.append(event)
             case .sessionNonActiveTerminal:
                 if !hasExplicitTerminal && !emittedFallbackTerminal {
@@ -385,6 +404,73 @@ public enum DeskRealtimeFrameParser {
             }
         }
         return output
+    }
+
+    public static func parseWorkspaceEvents(from data: Data) -> [DeskWorkspaceRealtimeEvent] {
+        let decoder = JSONDecoder()
+        let envelopes: [WsEventEnvelope]
+        if let frame = try? decoder.decode(WsEventsFrame.self, from: data), let events = frame.events {
+            envelopes = events
+        } else if let single = try? decoder.decode(WsEventEnvelope.self, from: data) {
+            envelopes = [single]
+        } else {
+            return []
+        }
+        return envelopes.compactMap { envelope in
+            let obj = envelope.payload?.objectValue
+            let botId = obj?["botId"]?.stringValue
+            let type = envelope.type
+            if type.hasPrefix("workflow.") {
+                return .workflow(botId: botId)
+            }
+            if type == "schedule.updated" || type.hasPrefix("bot.routine.") {
+                return .schedule(botId: botId)
+            }
+            if type.hasPrefix("automation.") {
+                return .automation(botId: botId)
+            }
+            if type.hasPrefix("bot.memory.") {
+                return .botMemory(botId: botId)
+            }
+            if type.hasPrefix("bot.dashboard.") {
+                return .botDashboard(botId: botId)
+            }
+            if type.hasPrefix("connector.") {
+                return .connector
+            }
+            if type.hasPrefix("channel_ticket.") {
+                return .channelTicket
+            }
+            if type.hasPrefix("personal_action.") {
+                return .personalAction
+            }
+            switch type {
+            case "session.tool_approval.requested", "session.tool_approval.resolved":
+                return .toolApproval(sessionId: obj?["sessionId"]?.stringValue)
+            case "session.created", "session.updated", "session.archived":
+                let projectId = obj?["projectId"]?.stringValue
+                    ?? obj?["session"]?.objectValue?["projectId"]?.stringValue
+                let sessionId = obj?["sessionId"]?.stringValue
+                    ?? obj?["session"]?.objectValue?["id"]?.stringValue
+                return .sessionLifecycle(projectId: projectId, sessionId: sessionId, deleted: false)
+            case "session.deleted":
+                let projectId = obj?["projectId"]?.stringValue
+                let sessionId = obj?["sessionId"]?.stringValue
+                    ?? obj?["session"]?.objectValue?["id"]?.stringValue
+                return .sessionLifecycle(projectId: projectId, sessionId: sessionId, deleted: true)
+            case "project.created", "project.updated", "project.archived", "project.removed",
+                 "project.github_disconnected", "projects.reordered":
+                let projectId = obj?["projectId"]?.stringValue
+                    ?? obj?["project"]?.objectValue?["id"]?.stringValue
+                return .projectUpdated(projectId: projectId)
+            case "settings.updated":
+                return .settingsUpdated
+            case "providers.updated":
+                return .providersUpdated
+            default:
+                return nil
+            }
+        }
     }
 
     public static func parseAccountFailoverEvents(from data: Data) -> [DeskFailoverRealtimeEvent] {
@@ -796,6 +882,15 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
     public func streamAccountFailoverEvents() -> AsyncStream<DeskFailoverRealtimeEvent> {
         streamWebSocketFrames { data, _ in
             DeskRealtimeFrameParser.parseAccountFailoverEvents(from: data)
+        }
+    }
+
+    public func streamWorkspaceEvents() -> AsyncStream<DeskWorkspaceRealtimeEvent> {
+        streamWebSocketFrames(
+            onResync: { .resync },
+            emitResyncOnInitialHello: true
+        ) { data, _ in
+            DeskRealtimeFrameParser.parseWorkspaceEvents(from: data)
         }
     }
 

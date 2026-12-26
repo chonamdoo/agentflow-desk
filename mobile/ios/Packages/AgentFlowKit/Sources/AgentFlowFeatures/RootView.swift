@@ -81,6 +81,20 @@ public struct RootView: View {
         return "\(profileId):\(stores.connection.state.pairedGeneration)"
     }
 
+    private var workspaceStreamTaskId: String? {
+        guard scenePhase == .active else { return nil }
+        return hostResourcesStreamKey
+    }
+
+    @MainActor
+    private func runWorkspaceStream() async {
+        guard scenePhase == .active, stores.shouldPoll, stores.connection.state.activeProfile != nil else { return }
+        for await event in stores.roomRealtimeClient.streamWorkspaceEvents() {
+            if Task.isCancelled { break }
+            stores.handleWorkspaceRealtimeEvent(event)
+        }
+    }
+
     public var body: some View {
         GeometryReader { geometry in
             shell(layout: AgentFlowTabLayout(windowWidth: geometry.size.width))
@@ -94,6 +108,7 @@ public struct RootView: View {
         }
         #endif
         .environment(projectNotes)
+        .environment(\.deskRealtimeSignals, stores.realtimeSignals.snapshot)
         .environment(\.naraSheetCoordinator, router.sheetCoordinator)
         .environment(\.searchHitHost, SearchHitHost(stores: stores))
         .environment(
@@ -527,6 +542,9 @@ public struct RootView: View {
             for await event in stores.roomRealtimeClient.streamAccountFailoverEvents() {
                 stores.accountFailover.send(.receivedRealtime(event))
             }
+        }
+        .task(id: workspaceStreamTaskId) {
+            await runWorkspaceStream()
         }
         .onChange(of: stores.connection.state.activeProfile?.id, initial: true) { _, hostId in
             stores.hostResources.send(.syncActiveHost(hostId: hostId))
@@ -976,6 +994,7 @@ public struct RootView: View {
                 dashboardAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none")",
                 dashboardMemoryClient: stores.connection.state.workspace?.botDashboardMemoryClient(),
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
+                allowedProjectIds: stores.connection.state.currentDeviceAllowedProjectIds,
                 onOpenSettings: {
                     router.push(.settings)
                 },

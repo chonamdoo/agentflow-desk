@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use af_desk_db::mobile_push::MobilePushTokenRecord;
@@ -127,17 +127,14 @@ fn plan(
         return Ok(None);
     }
     let aliases = Registry::aliases(db).unwrap_or_default();
-    let mut tokens = HashSet::new();
     let targets: Vec<_> = db
         .list_mobile_push_tokens()?
         .into_iter()
-        .filter(|entry| phones.contains_key(&entry.device_id))
         .filter(|entry| {
             phones
                 .get(&entry.device_id)
                 .is_some_and(|scope| scope.allows(notice.project_id.as_deref(), &aliases))
         })
-        .filter(|entry| tokens.insert((entry.platform.clone(), entry.token.clone())))
         .collect();
     if targets.is_empty() {
         return Ok(None);
@@ -516,9 +513,137 @@ mod tests {
         let (targets, _) = plan(&db, &event, &both_allowed)
             .expect("plan")
             .expect("visible target");
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].platform, "apns");
-        assert_eq!(targets[0].token, "shared-token");
-        assert!(["conn-allowed", "conn-allowed-2"].contains(&targets[0].device_id.as_str()));
+        let allowed_ids: Vec<&str> = targets
+            .iter()
+            .map(|entry| entry.device_id.as_str())
+            .collect();
+        assert_eq!(allowed_ids.len(), 2);
+        assert!(allowed_ids.contains(&"conn-allowed"));
+        assert!(allowed_ids.contains(&"conn-allowed-2"));
+        assert!(
+            targets
+                .iter()
+                .all(|entry| entry.platform == "apns" && entry.token == "shared-token")
+        );
+    }
+
+    struct CapturePush(Arc<std::sync::Mutex<Vec<(String, Value)>>>);
+
+    impl PushHttpClient for CapturePush {
+        fn post<'a>(
+            &'a self,
+            url: &'a str,
+            _headers: &'a [(&'a str, String)],
+            body: &'a [u8],
+            _use_http2: bool,
+        ) -> PushHttpFuture<'a> {
+            let url = url.to_string();
+            let parsed = serde_json::from_slice(body).unwrap_or_default();
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((url, parsed));
+            Box::pin(async { Ok((200, "{}".to_string())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_token_general_notice_is_silent_wins_in_both_registration_orders() {
+        let quiet = af_desk_db::mobile_push::MobilePushQuietHours {
+            enabled: true,
+            start: "22:00".to_string(),
+            end: "07:00".to_string(),
+            timezone: "Asia/Seoul".to_string(),
+        };
+        let now_ms = chrono::DateTime::parse_from_rfc3339("2026-01-15T23:00:00+09:00")
+            .expect("rfc3339")
+            .timestamp_millis();
+        for (label, first_is_quiet) in [("quiet_first", true), ("loud_first", false)] {
+            let rig = Rig::new();
+            let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let dispatcher = PushDispatcher::new(Arc::new(CapturePush(Arc::clone(&captured))));
+            let cfg = rig.parity.push_config();
+            let (first_qh, second_qh) = if first_is_quiet {
+                (Some(quiet.clone()), None)
+            } else {
+                (None, Some(quiet.clone()))
+            };
+            rig.db
+                .upsert_mobile_push_token_with_quiet_hours(
+                    "dev-first",
+                    "apns",
+                    "shared-general-tok",
+                    first_qh,
+                )
+                .expect("register first");
+            rig.db
+                .upsert_mobile_push_token_with_quiet_hours(
+                    "dev-second",
+                    "apns",
+                    "shared-general-tok",
+                    second_qh,
+                )
+                .expect("register second");
+            rig.db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE mobile_push_tokens SET updated_at = 1000 WHERE device_id = 'dev-first'",
+                        [],
+                    )?;
+                    conn.execute(
+                        "UPDATE mobile_push_tokens SET updated_at = 2000 WHERE device_id = 'dev-second'",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .expect("order updated_at");
+            let payload = json!({
+                "item": {
+                    "id": format!("shared-{label}"),
+                    "kind": "message",
+                    "notify": "needs_you",
+                }
+            });
+            let seq = rig
+                .db
+                .append_event(None, "inbox.created", &payload)
+                .expect("append event");
+            let event = RealtimeEvent {
+                seq,
+                event_type: "inbox.created".to_string(),
+                bot_id: None,
+                session_id: None,
+                payload,
+            };
+            let mut phones = HashMap::new();
+            phones.insert(
+                "dev-first".to_string(),
+                RecallProjectScope::from_allowed(None),
+            );
+            phones.insert(
+                "dev-second".to_string(),
+                RecallProjectScope::from_allowed(None),
+            );
+            let (targets, message) = plan(&rig.db, &event, &phones)
+                .expect("plan")
+                .expect("planned notice");
+            assert_eq!(targets.len(), 2, "{label}");
+            assert_eq!(
+                dispatcher
+                    .deliver_with_clock(&rig.db, &cfg, targets, &message, || now_ms)
+                    .await,
+                1,
+                "{label}"
+            );
+            let sent = captured
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(sent.len(), 1, "{label}: {sent:?}");
+            assert!(
+                sent[0].0.ends_with("/3/device/shared-general-tok"),
+                "{label}: {sent:?}"
+            );
+            assert!(sent[0].1["aps"].get("sound").is_none(), "{label}: {sent:?}");
+        }
     }
 }

@@ -164,6 +164,12 @@ public struct ConnectionState: Sendable, Equatable {
         devices.first(where: \.isCurrent)?.biometricKeyRegistered
     }
 
+    public var currentDeviceAllowedProjectIds: [String] {
+        (devices.first(where: \.isCurrent)?.projectIds ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
     public var activeProfile: RemoteHostProfile? {
         guard let activeProfileId else { return profiles.first }
         return profiles.first(where: { $0.id == activeProfileId })

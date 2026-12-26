@@ -29,6 +29,8 @@ struct ScheduleEmptyAction {
 
 public struct SchedulesView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.deskRealtimeSignals) private var realtimeSignals
     private let botRepo: any BotRepository
     private let bots: [BotSummary]
     private let sessionScope: MobileScope?
@@ -39,6 +41,7 @@ public struct SchedulesView: View {
     @State private var showsTimeBasis = false
     @State private var snapshot = ScheduleCalendarSnapshot()
     @State private var isLoading = false
+    @State private var loadGeneration: UInt64 = 0
     @State private var errorMessage: String?
     @State private var noticeMessage: String?
     @State private var busyRoutineIds: Set<String> = []
@@ -203,6 +206,13 @@ public struct SchedulesView: View {
         }
         .task(id: calendarWindow.loadKey) {
             await reload()
+        }
+        .onChange(of: realtimeSignals.scheduleAnyToken) { _, _ in
+            Task { await reload() }
+        }
+        .onChange(of: scenePhase) { oldPhase, newPhase in
+            guard newPhase == .active, oldPhase != .active else { return }
+            Task { await reload() }
         }
         .sheet(isPresented: $showCreateSheet) {
             RoutineEditorSheetView(
@@ -460,20 +470,26 @@ public struct SchedulesView: View {
     }
 
     private func reload() async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
         let requested = calendarWindow
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            if loadGeneration == generation {
+                isLoading = false
+            }
+        }
         do {
             let loaded = try await botRepo.fetchScheduleCalendar(
                 tzOffsetMinutes: tzOffsetMinutes,
                 startMs: requested.startMs,
                 endMs: requested.endMs
             )
-            guard !Task.isCancelled, requested.loadKey == calendarWindow.loadKey else { return }
+            guard !Task.isCancelled, loadGeneration == generation, requested.loadKey == calendarWindow.loadKey else { return }
             snapshot = loaded
             errorMessage = nil
         } catch {
-            guard !Task.isCancelled, requested.loadKey == calendarWindow.loadKey else { return }
+            guard !Task.isCancelled, loadGeneration == generation, requested.loadKey == calendarWindow.loadKey else { return }
             errorMessage = UserFacingCopy.errorMessageKo(error)
         }
     }

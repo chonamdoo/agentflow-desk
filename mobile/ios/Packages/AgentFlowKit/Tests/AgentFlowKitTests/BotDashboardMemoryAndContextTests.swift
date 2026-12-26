@@ -1741,4 +1741,120 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
         XCTAssertTrue(vm.recallAuditEntries.isEmpty)
         XCTAssertNil(vm.globalRecallNotice)
     }
+
+    @MainActor
+    func testRestrictedAllowedProjectsPreservesPartialErrorAndPrioritizesUnauthorized() async {
+        actor PerProjectRecallStub: ConversationRecallClientProtocol {
+            var responses: [String: Result<[RecallMemory], Error>]
+
+            init(responses: [String: Result<[RecallMemory], Error>]) {
+                self.responses = responses
+            }
+
+            func loadCapabilities() async throws -> ConversationRecallCapabilities {
+                ConversationRecallCapabilities()
+            }
+
+            func searchOwnerTranscripts(
+                query: String,
+                projectId: String?,
+                sessionId: String?,
+                role: String?,
+                includeArchived: Bool,
+                limit: Int,
+                cursor: String?
+            ) async throws -> OwnerTranscriptSearchResponse {
+                OwnerTranscriptSearchResponse(query: query, hits: [], nextCursor: nil)
+            }
+
+            func fetchItemSource(sessionId: String, itemId: String) async throws -> OwnerItemSource {
+                throw DomainError.serverRefused(code: "http_404", message: "item")
+            }
+
+            func listMemories(projectId: String?, excludeMemoryIds: [String]) async throws -> RecallMemoryListResponse {
+                guard let projectId, let outcome = responses[projectId] else {
+                    return RecallMemoryListResponse(items: [], nextSession: nil)
+                }
+                return RecallMemoryListResponse(items: try outcome.get(), nextSession: nil)
+            }
+
+            func getMemory(memoryId: String) async throws -> RecallMemoryResponse {
+                throw DomainError.serverRefused(code: "http_404", message: memoryId)
+            }
+
+            func approveMemory(_ request: ApproveRecallMemoryRequest) async throws -> ApproveRecallMemoryResponse {
+                throw DomainError.serverRefused(code: "forbidden", message: "readonly")
+            }
+
+            func revokeMemory(memoryId: String) async throws -> RevokeRecallMemoryResponse {
+                throw DomainError.serverRefused(code: "forbidden", message: "readonly")
+            }
+
+            func listAudit(limit: Int) async throws -> RecallAuditListResponse {
+                RecallAuditListResponse(items: [])
+            }
+        }
+
+        @MainActor final class UnauthorizedCounter {
+            var count = 0
+        }
+
+        let allowedItem = RecallMemory(
+            memoryId: "mem-1",
+            approvedBy: "owner",
+            sourceSessionId: "sess-1",
+            sourceItemId: "item-1",
+            contentRevision: 1,
+            contentSha256: "sha-1",
+            projectId: "proj-a",
+            targetKind: "project",
+            visibilityScope: "project",
+            pinned: false,
+            approvedAt: "2026-12-27T00:00:00Z",
+            status: .active,
+            supersedesId: nil,
+            statusReason: nil,
+            updatedAt: "2026-12-27T00:00:00Z"
+        )
+        let fakeClient = FakeBotDashboardMemoryClient()
+        let partialStub = PerProjectRecallStub(responses: [
+            "proj-a": .success([allowedItem]),
+            "proj-b": .failure(DomainError.networkFailure("부분 조회 실패"))
+        ])
+        let vm = BotDashboardMemoryViewModel()
+        await vm.loadAll(
+            botId: "bot-1",
+            hostId: "desk-ro",
+            authContextKey: "desk-ro:ro",
+            canMutate: false,
+            mutationDisabledReason: nil,
+            client: fakeClient,
+            recallClient: partialStub,
+            allowedProjectIds: ["proj-a", "proj-b"]
+        )
+
+        XCTAssertEqual(vm.globalApprovedMemories.map(\.id), ["mem-1"])
+        XCTAssertNotNil(vm.globalRecallNotice)
+
+        let unauthStub = PerProjectRecallStub(responses: [
+            "proj-a": .success([allowedItem]),
+            "proj-b": .failure(DomainError.unauthorized)
+        ])
+        let counter = UnauthorizedCounter()
+        await vm.loadAll(
+            botId: "bot-1",
+            hostId: "desk-ro",
+            authContextKey: "desk-ro:ro",
+            canMutate: false,
+            mutationDisabledReason: nil,
+            client: fakeClient,
+            recallClient: unauthStub,
+            allowedProjectIds: ["proj-a", "proj-b"],
+            onUnauthorized: {
+                counter.count += 1
+            }
+        )
+
+        XCTAssertEqual(counter.count, 1)
+    }
 }

@@ -131,6 +131,14 @@ public struct ApprovalDetailView: View {
                             actionTitle: NaraCopy.retryAction,
                             onAction: { inbox.send(.load) }
                         )
+                    } else if let warning = state.toolApprovalsWarning {
+                        NaraNote(
+                            message: "도구 승인 요청을 불러오지 못했어요",
+                            reason: warning,
+                            tone: .failed,
+                            actionTitle: NaraCopy.retryAction,
+                            onAction: { inbox.send(.load) }
+                        )
                     } else {
                         EmptyStateCard(title: "요청을 찾을 수 없어요", detail: "현재 확인 목록에 이 요청이 없어요.")
                     }

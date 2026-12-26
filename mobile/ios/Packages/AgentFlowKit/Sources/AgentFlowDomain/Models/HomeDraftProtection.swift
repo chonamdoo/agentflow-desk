@@ -47,19 +47,22 @@ public struct PendingComposerSubmission: Sendable, Equatable {
     public let attachmentIds: Set<String>
     public let materialRef: MaterialRef?
     public let sentDefaultReset: Bool
+    public let sentModel: ComposerModel?
 
     public init(
         sendToken: Int? = nil,
         text: String,
         attachmentIds: Set<String>,
         materialRef: MaterialRef? = nil,
-        sentDefaultReset: Bool = false
+        sentDefaultReset: Bool = false,
+        sentModel: ComposerModel? = nil
     ) {
         self.sendToken = sendToken
         self.text = text
         self.attachmentIds = attachmentIds
         self.materialRef = materialRef
         self.sentDefaultReset = sentDefaultReset
+        self.sentModel = sentModel
     }
 
     public func reconciling(_ draft: ComposerDraftSnapshot) -> ComposerDraftSnapshot {
