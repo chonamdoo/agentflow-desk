@@ -425,12 +425,14 @@ fun NaraAlert(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowRadius.xl)
     AlertDialog(
         onDismissRequest = onDismiss,
         modifier = modifier
-            .clip(RoundedCornerShape(AgentFlowRadius.xl))
-            .border(AgentFlowBorder.hairline, tokens.line, RoundedCornerShape(AgentFlowRadius.xl))
+            .clip(shape)
+            .border(AgentFlowBorder.hairline, tokens.line, shape)
             .testTag("nara-part-alert"),
+        shape = shape,
         containerColor = tokens.s1,
         titleContentColor = tokens.fg,
         textContentColor = tokens.fg2,

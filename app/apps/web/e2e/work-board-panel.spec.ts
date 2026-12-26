@@ -120,7 +120,10 @@ test("work board retries a failed load, pages without duplicates and fits both t
   await page.context().setOffline(true);
   await page.goBack();
   await page.getByTestId("work-board-toggle").click();
-  await expect(page.getByTestId("work-board-error")).toContainText("서버에 연결하지 못했습니다");
+  const errorBanner = page.getByTestId("work-board-error");
+  await expect(errorBanner).toContainText("서버에 연결하지 못했습니다");
+  await expect(errorBanner).toHaveAttribute("data-part", "note");
+  await expect(errorBanner).toHaveAttribute("data-tone", "failed");
   await expect(page.getByTestId("work-board-collapsible")).not.toContainText("0");
   const beforeRetry = failedLoads;
   await page.getByTestId("work-board-retry").click();
@@ -406,3 +409,45 @@ for (const { name, width } of [
     if (width === 390) await expect(page).toHaveURL(`${server.url}/bots/${target}`);
   });
 }
+
+test("inline bot approval header wraps without overlap on 320px width", async ({ page }) => {
+  const botId = await createBot(page, "Narrow Approval Bot", "narrow-approval-bot");
+  await createRun(page, botId, "wb-narrow-approval", "WAITING_APPROVAL");
+  const approvalRes = await page.request.post(
+    `${server.url}/api/bots/${encodeURIComponent(botId)}/approvals`,
+    {
+      headers: auth(),
+      data: {
+        runId: "wb-narrow-approval",
+        stepId: "publish-release",
+        actionClass: "write_external",
+        tool: "publish_post",
+        target: "릴리스 공지 초안 발행",
+      },
+    },
+  );
+  expect(approvalRes.status(), await approvalRes.text()).toBeLessThan(300);
+
+  await page.setViewportSize({ width: 320, height: 740 });
+  await page.goto(`${server.url}/bots/${botId}`);
+  const approvals = page.getByTestId("bot-inline-approvals");
+  await expect(approvals).toBeVisible();
+  const metrics = await approvals.evaluate((el) => {
+    const header = el.firstElementChild;
+    const spans = header ? [...header.querySelectorAll("span")] : [];
+    return {
+      overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      rects: spans.map((node) => {
+        const r = node.getBoundingClientRect();
+        return { top: r.top, bottom: r.bottom, left: r.left, right: r.right };
+      }),
+    };
+  });
+  expect(metrics.overflowX).toBeLessThanOrEqual(0);
+  expect(metrics.rects).toHaveLength(2);
+  const [titleRect, hintRect] = metrics.rects;
+  expect(titleRect).toBeDefined();
+  expect(hintRect).toBeDefined();
+  if (!titleRect || !hintRect) throw new Error("Missing inline approval header spans");
+  expect(titleRect.bottom).toBeLessThanOrEqual(hintRect.top + 1);
+});

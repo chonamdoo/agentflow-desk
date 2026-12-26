@@ -108,9 +108,7 @@ describe("a refusal of this device on the screens that send requests", () => {
 
   it("provider account order", async () => {
     const error = await caught(real().providerAccounts.reorder(["a", "b"]));
-    expect(formatProviderAccountMutationError(error, "Could not reorder.")).toBe(
-      `Could not reorder. ${PLAIN}`,
-    );
+    expect(formatProviderAccountMutationError(error, "Could not reorder.")).toBe(PLAIN);
     expect(useConnectionStore.getState().viewOnly).toBe(false);
   });
 
@@ -145,6 +143,9 @@ describe("every other error keeps its sentence", () => {
     const error = await caught(real().images.test({}));
     expect(describeRequestError(error, t)).toBe(`${t("request.failed")} (forbidden)`);
     expect(describeStudioError(error, t)).toBe(t("studio.err.forbidden"));
+    expect(formatProviderAccountMutationError(error, "Could not reorder.")).toBe(
+      t("providers.err.forbidden"),
+    );
   });
 
   it("an owner-only refusal", async () => {

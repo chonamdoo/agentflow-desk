@@ -5066,11 +5066,11 @@ export function BotWorkspace({
               data-state="waiting"
               className="flex flex-col gap-2.5 border-t border-[var(--line,var(--border))] pt-3"
             >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[length:var(--t-2xs)] font-semibold text-foreground">
+              <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+                <span className="shrink-0 text-[length:var(--t-2xs)] font-semibold text-foreground">
                   확인이 필요한 작업 ({activeBotCards.length})
                 </span>
-                <span className="text-[length:var(--t-2xs)] text-muted-foreground">
+                <span className="min-w-0 text-[length:var(--t-2xs)] text-muted-foreground">
                   대화를 계속하면서 승인하거나 거절할 수 있습니다
                 </span>
               </div>

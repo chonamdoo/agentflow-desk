@@ -1,5 +1,5 @@
 import type { WorkBoardBucket, WorkBoardRow, WorkBoardSnapshot } from "@codeden/contracts";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { AlertCircle, ChevronDown, ChevronRight } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { CARD_STATE_SPEC } from "@/components/ui/badge";
 import { BOT_RUN_STATES, type BotRunState } from "@/components/ui/fsm";
@@ -261,11 +261,18 @@ export function WorkBoardPanel({
 
       {error ? (
         <div
+          data-part="note"
+          data-tone="failed"
           role="alert"
           data-testid="work-board-error"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-[var(--card)] px-3 py-2 text-xs shadow-[var(--lift-1)]"
         >
-          <span className="min-w-0 flex-1 wrap-anywhere">{error}</span>
+          <span className="flex min-w-0 flex-1 items-center gap-2">
+            <span className="grid size-5 shrink-0 place-items-center text-[var(--failed)]">
+              <AlertCircle className="size-4" aria-hidden="true" />
+            </span>
+            <span className="min-w-0 flex-1 wrap-anywhere text-[var(--fg)]">{error}</span>
+          </span>
           {onRetry ? (
             <button
               type="button"
