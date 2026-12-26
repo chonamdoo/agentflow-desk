@@ -739,7 +739,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                       data-testid={`inbox-view-${mode.id}`}
                       onClick={() => setViewMode(mode.id)}
                       className={cn(
-                        "nara-focus-inset rounded-[var(--r-md)] px-2.5 py-1 text-[length:var(--t-2xs)] font-medium transition-colors pointer-coarse:min-h-11",
+                        "nara-focus-inset rounded-[var(--r-md)] px-2.5 py-1 text-[length:var(--t-2xs)] font-medium pointer-coarse:min-h-11 pointer-coarse:min-w-11",
                         viewMode === mode.id
                           ? "bg-[var(--sel)] text-[var(--fg)]"
                           : "text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
