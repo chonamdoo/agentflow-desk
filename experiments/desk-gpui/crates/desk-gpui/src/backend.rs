@@ -502,6 +502,10 @@ pub enum BackendMsg {
         item_id: String,
         result: Result<(), String>,
     },
+    ResolvedInboxLoaded {
+        generation: u64,
+        result: Result<Vec<desk_protocol::InboxItem>, String>,
+    },
     SessionQuestionRespondResult {
         inbox_id: String,
         session_id: String,
@@ -2806,6 +2810,7 @@ impl BackendController {
             if let Some(prev) = old_rt {
                 prev.shutdown().await;
             }
+            refresh_resolved_inbox_and_emit(&client, expected_gen, &tx).await;
             start_realtime_on(client, rt_slot, rt_gen, expected_gen, tx).await;
         });
     }
@@ -3591,6 +3596,7 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
+        let client_gen = self.realtime_gen.load(Ordering::Acquire);
         self.runtime.spawn(async move {
             let kind_norm = item.kind.trim().to_ascii_lowercase();
             let res = if kind_norm == "spec_approval" {
@@ -3674,6 +3680,7 @@ impl BackendController {
                     result: res,
                 })
                 .await;
+            refresh_resolved_inbox_and_emit(&client, client_gen, &tx).await;
         });
     }
 
@@ -6093,9 +6100,22 @@ impl BackendController {
             return;
         };
         let rt_slot = self.realtime_slot.clone();
+        let expected_gen = self.realtime_gen.load(Ordering::Acquire);
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            refresh_resolved_inbox_and_emit(&client, expected_gen, &tx).await;
+        });
+    }
+
+    pub fn refresh_resolved_inbox(&self) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let generation = self.realtime_gen.load(Ordering::Acquire);
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            refresh_resolved_inbox_and_emit(&client, generation, &tx).await;
         });
     }
 
@@ -12362,6 +12382,20 @@ async fn refresh_snapshot_and_emit(
     tx: &async_channel::Sender<BackendMsg>,
 ) {
     refresh_connection_snapshot(client, rt_slot, tx, None).await;
+}
+
+async fn refresh_resolved_inbox_and_emit(
+    client: &DeskClient,
+    generation: u64,
+    tx: &async_channel::Sender<BackendMsg>,
+) {
+    let result = client
+        .list_resolved_inbox(50)
+        .await
+        .map_err(|err| err.to_string());
+    let _ = tx
+        .send(BackendMsg::ResolvedInboxLoaded { generation, result })
+        .await;
 }
 
 async fn refresh_connection_snapshot(

@@ -231,6 +231,7 @@ pub enum NaraSentStatus {
     Sending,
     Sent,
     Read,
+    Resolved,
     Failed,
     Unknown,
     Recalled,
@@ -247,6 +248,8 @@ impl NaraSentStatus {
             (Self::Sent, NaraDisplayLang::En) => "Sent",
             (Self::Read, NaraDisplayLang::Ko) => "읽음",
             (Self::Read, NaraDisplayLang::En) => "Read",
+            (Self::Resolved, NaraDisplayLang::Ko) => "처리 완료",
+            (Self::Resolved, NaraDisplayLang::En) => "Resolved",
             (Self::Failed, NaraDisplayLang::Ko) => "못 보냄",
             (Self::Failed, NaraDisplayLang::En) => "Failed",
             (Self::Unknown, NaraDisplayLang::Ko) => "결과 모름",
@@ -274,7 +277,7 @@ impl NaraSentStatus {
             (Self::Failed, NaraDisplayLang::En) => Some("Resend"),
             (Self::Unknown, NaraDisplayLang::Ko) => Some("먼저 확인"),
             (Self::Unknown, NaraDisplayLang::En) => Some("Verify first"),
-            (Self::Sending | Self::Read | Self::Recalled, _) => None,
+            (Self::Sending | Self::Read | Self::Resolved | Self::Recalled, _) => None,
         }
     }
 }
@@ -357,6 +360,16 @@ mod tests {
         assert!(NaraSentStatus::Sent.allows_recall());
         assert_eq!(
             NaraSentStatus::Recalled.action_label(NaraDisplayLang::Ko),
+            None
+        );
+        assert_eq!(
+            NaraSentStatus::Resolved.label(NaraDisplayLang::Ko),
+            "처리 완료"
+        );
+        assert!(!NaraSentStatus::Resolved.allows_recall());
+        assert!(!NaraSentStatus::Resolved.allows_resend());
+        assert_eq!(
+            NaraSentStatus::Resolved.action_label(NaraDisplayLang::Ko),
             None
         );
     }

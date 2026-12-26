@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
-    FontWeight, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
-    StatefulInteractiveElement, Styled, div, px, rgb, rgba,
+    FontWeight, IntoElement, ParentElement, ScrollHandle, StatefulInteractiveElement, Styled, div,
+    px, rgb, rgba,
 };
 
 use super::{card_panel, centered_scroll, gallery_entries, sv};

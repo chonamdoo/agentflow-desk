@@ -2701,6 +2701,8 @@ pub struct DeskApp {
     home_project_request_state: ui_components::home_project_request::HomeProjectRequestUiState,
     swarm_batches_state: swarm_batches::SwarmBatchesState,
     swarm_inbox_snapshot: Vec<desk_protocol::InboxItem>,
+    resolved_inbox: Vec<desk_protocol::InboxItem>,
+    last_snapshot_inbox: Vec<desk_protocol::InboxItem>,
     swarm_question_drafts: crate::session_question_card::SessionQuestionDraftStore,
     swarm_decision_in_flight: Arc<Mutex<HashSet<(String, String)>>>,
     swarm_submit_guard_slot: Arc<Mutex<SwarmActiveQuestionSubmitGuard>>,
@@ -4178,6 +4180,7 @@ impl DeskApp {
         let inbox_bot_decide_tx = backend.ui_tx.clone();
         let inbox_bot_answer_tx = backend.ui_tx.clone();
         let inbox_verify_tx = backend.ui_tx.clone();
+        let backend_for_refresh_sent = backend.clone();
         let inbox_pane = cx.new(|cx| {
             let mut pane = InboxPane::new(
                 cx,
@@ -4226,6 +4229,9 @@ impl DeskApp {
             }));
             pane.set_on_verify_sent(Some(Arc::new(move |sid| {
                 let _ = inbox_verify_tx.try_send(BackendMsg::SelectSession(sid));
+            })));
+            pane.set_on_refresh_sent(Some(Arc::new(move || {
+                backend_for_refresh_sent.refresh_resolved_inbox();
             })));
             pane
         });
@@ -5753,6 +5759,8 @@ impl DeskApp {
                 ui_components::home_project_request::HomeProjectRequestUiState::Idle,
             swarm_batches_state: swarm_batches::SwarmBatchesState::default(),
             swarm_inbox_snapshot: Vec::new(),
+            resolved_inbox: Vec::new(),
+            last_snapshot_inbox: Vec::new(),
             swarm_question_drafts:
                 crate::session_question_card::SessionQuestionDraftStore::with_shared_in_flight(
                     swarm_decision_in_flight.clone(),
@@ -6400,6 +6408,7 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) {
         self.sessions_meta.remove(session_id);
+        self.sync_inbox_sent_items(cx);
         if self
             .active_loaded_thread_project
             .as_ref()
@@ -6941,11 +6950,22 @@ impl DeskApp {
     }
 
     fn inbox_detail_question_card_visible(&self, cx: &App) -> bool {
+        let pane = self.inbox_pane.read(cx);
         self.center_mode == CenterMode::Confirm
-            && self
-                .inbox_pane
-                .read(cx)
-                .has_selected_answerable_question_card()
+            && pane.view_mode == inbox_pane::InboxViewMode::Sift
+            && pane.has_selected_answerable_question_card()
+    }
+
+    fn sync_inbox_sent_items(&mut self, cx: &mut Context<Self>) {
+        let live_session_ids: HashSet<String> = self.sessions_meta.keys().cloned().collect();
+        let merged =
+            inbox_pane::merge_resolved_inbox_items(&self.resolved_inbox, &self.last_snapshot_inbox);
+        let (sent_items, sent_session_map) =
+            inbox_pane::build_sent_items_from_inbox(&merged, &live_session_ids);
+        self.inbox_pane.update(cx, |pane, cx| {
+            pane.set_sent_items(sent_items, sent_session_map);
+            cx.notify();
+        });
     }
 
     fn has_live_answerable_thread_question(&self, cx: &App) -> bool {
@@ -9792,6 +9812,7 @@ impl DeskApp {
                 });
             }
             BackendMsg::RealtimeResynced => {
+                self.backend.refresh_resolved_inbox();
                 self.settings_pane
                     .update(cx, |pane, cx| pane.personal_capability_changed(cx));
                 if let Some(sid) = self.active_session_id.clone() {
@@ -10999,7 +11020,11 @@ impl DeskApp {
                 self.self_improvement_project_state = None;
                 self.workflow_drawer = Default::default();
                 self.workflow_records = Default::default();
+                self.resolved_inbox.clear();
+                self.last_snapshot_inbox.clear();
+                self.sync_inbox_sent_items(cx);
                 self.backend.refresh_settings_document();
+                self.backend.refresh_resolved_inbox();
                 self.mobile_pairing_view.update(cx, |view, cx| {
                     view.on_connection_generation_changed(cx);
                 });
@@ -11476,6 +11501,15 @@ impl DeskApp {
                     self.sync_thread_pending_approvals(cx);
                 } else {
                     self.optimistically_remove_inbox_item(&item_id, cx);
+                    self.backend.refresh_resolved_inbox();
+                }
+            }
+            BackendMsg::ResolvedInboxLoaded { generation, result } => {
+                if generation == self.backend.connection_generation()
+                    && let Ok(items) = result
+                {
+                    self.resolved_inbox = items;
+                    self.sync_inbox_sent_items(cx);
                 }
             }
             BackendMsg::SessionQuestionRespondResult {
@@ -11532,6 +11566,7 @@ impl DeskApp {
                         self.backend.request_thread(session_id, t_gen);
                     }
                     self.sync_thread_pending_approvals(cx);
+                    self.backend.refresh_resolved_inbox();
                 }
             }
             BackendMsg::AttachRetryResult { item_id, result } => {
@@ -16540,6 +16575,7 @@ impl DeskApp {
         }
 
         self.swarm_inbox_snapshot = state.inbox.clone();
+        self.last_snapshot_inbox = state.inbox.clone();
         self.prune_swarm_question_drafts();
         let inbox_views: Vec<InboxItemView> = state
             .inbox
@@ -16614,13 +16650,11 @@ impl DeskApp {
                 Some((item.id.clone(), target))
             })
             .collect();
-        let (sent_items, sent_session_map) = inbox_pane::build_sent_items_from_inbox(&state.inbox);
         let actionable_confirm_count = self.inbox_pane.update(cx, |pane, cx| {
             pane.set_items(inbox_views);
             pane.set_question_metas(question_metas);
             pane.set_malformed_question_ids(malformed_question_ids);
             pane.set_attach_retry_targets(attach_retry_targets);
-            pane.set_sent_items(sent_items, sent_session_map);
             cx.notify();
             pane.actionable_count()
         });
@@ -17163,6 +17197,7 @@ impl DeskApp {
             }
         }
         self.sessions_meta = sessions_meta;
+        self.sync_inbox_sent_items(cx);
         refresh_active_loaded_thread_project(
             &mut self.active_loaded_thread_project,
             self.active_session_id.as_deref(),

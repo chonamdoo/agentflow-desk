@@ -172,6 +172,14 @@ pub(crate) fn sift_defer_key(item: &InboxItemView) -> String {
     )
 }
 
+pub(crate) fn sift_action_button_id(action: &'static str, item: &InboxItemView) -> String {
+    format!(
+        "inbox-sift-{action}:{}:{}",
+        item.id,
+        item.request_id.as_deref().unwrap_or("")
+    )
+}
+
 pub(crate) fn is_sift_item_eligible(
     item: &InboxItemView,
     is_question: bool,
@@ -206,13 +214,34 @@ pub(crate) fn sent_item_verify_label(
     }
     match status {
         NaraSentStatus::Unknown => status.action_label(NaraDisplayLang::Ko),
-        NaraSentStatus::Sent | NaraSentStatus::Read | NaraSentStatus::Queued => Some("확인"),
+        NaraSentStatus::Sent
+        | NaraSentStatus::Read
+        | NaraSentStatus::Resolved
+        | NaraSentStatus::Queued => Some("확인"),
         NaraSentStatus::Sending | NaraSentStatus::Failed | NaraSentStatus::Recalled => None,
     }
 }
 
+pub(crate) fn merge_resolved_inbox_items(
+    resolved_cache: &[desk_protocol::InboxItem],
+    snapshot_inbox: &[desk_protocol::InboxItem],
+) -> Vec<desk_protocol::InboxItem> {
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    for item in snapshot_inbox.iter().chain(resolved_cache.iter()) {
+        if item.status != desk_protocol::InboxItemStatus::Resolved {
+            continue;
+        }
+        if seen.insert(item.id.clone()) {
+            merged.push(item.clone());
+        }
+    }
+    merged
+}
+
 pub(crate) fn build_sent_items_from_inbox(
     items: &[desk_protocol::InboxItem],
+    live_session_ids: &HashSet<String>,
 ) -> (Vec<NaraSentItem>, HashMap<String, String>) {
     let mut sent_session_map = HashMap::new();
     let sent_items = items
@@ -220,18 +249,35 @@ pub(crate) fn build_sent_items_from_inbox(
         .filter(|item| item.status == desk_protocol::InboxItemStatus::Resolved)
         .take(50)
         .map(|item| {
-            if let Some(sid) = normalize_sent_session_id(item.session_id.as_deref()) {
+            if let Some(sid) = normalize_sent_session_id(item.session_id.as_deref())
+                && live_session_ids.contains(&sid)
+            {
                 sent_session_map.insert(item.id.clone(), sid);
             }
+            let recipient = item
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("확인함")
+                .to_string();
+            let sent_at = item
+                .resolved_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let updated = item.updated_at.trim();
+                    (!updated.is_empty()).then_some(updated)
+                })
+                .unwrap_or("확인함")
+                .to_string();
             NaraSentItem {
                 id: item.id.clone(),
-                recipient: item
-                    .project_id
-                    .clone()
-                    .unwrap_or_else(|| "확인함".to_string()),
+                recipient,
                 summary: item.title.clone(),
-                sent_at: "완료".to_string(),
-                status: NaraSentStatus::Read,
+                sent_at,
+                status: NaraSentStatus::Resolved,
                 blocked_reason: None,
             }
         })
@@ -328,6 +374,7 @@ pub struct InboxPane {
     on_respond_question: SessionQuestionRespondHandler,
     on_attach_retry: AttachRetryHandler,
     on_verify_sent: Option<SentItemActionHandler>,
+    on_refresh_sent: Option<Arc<dyn Fn() + Send + Sync>>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
 
@@ -371,6 +418,7 @@ impl InboxPane {
             on_respond_question: Arc::new(|_, _, _, _| Ok(())),
             on_attach_retry: Arc::new(|_, _| {}),
             on_verify_sent: None,
+            on_refresh_sent: None,
             layout_probe: None,
         }
     }
@@ -392,6 +440,24 @@ impl InboxPane {
 
     pub fn set_on_verify_sent(&mut self, handler: Option<SentItemActionHandler>) {
         self.on_verify_sent = handler;
+    }
+
+    pub fn set_on_refresh_sent(&mut self, handler: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.on_refresh_sent = handler;
+    }
+
+    pub(crate) fn current_sift_target(&self, item: &InboxItemView) -> Option<InboxItemView> {
+        let current = self.open_items.iter().find(|it| {
+            it.id == item.id
+                && it.request_id == item.request_id
+                && it.kind == item.kind
+                && it.title == item.title
+                && it.body == item.body
+        })?;
+        if self.gate_blocked || !self.is_sift_eligible(current) {
+            return None;
+        }
+        Some(current.clone())
     }
 
     pub fn verify_sent_item(&self, item_id: &str) -> bool {
@@ -842,6 +908,9 @@ impl Render for InboxPane {
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.view_mode = InboxViewMode::Sent;
+                    if let Some(refresh) = &this.on_refresh_sent {
+                        refresh();
+                    }
                     cx.notify();
                 })),
             );
@@ -994,34 +1063,44 @@ impl Render for InboxPane {
                 let confirm_item = lead_item.clone();
                 let deny_item = lead_item.clone();
                 let hold_item = lead_item.clone();
+                let confirm_id =
+                    gpui::SharedString::from(sift_action_button_id("confirm", lead_item));
+                let deny_id = gpui::SharedString::from(sift_action_button_id("deny", lead_item));
+                let hold_id = gpui::SharedString::from(sift_action_button_id("hold", lead_item));
                 let sift_actions = (!self.gate_blocked).then(|| {
                     div()
                         .flex()
                         .items_center()
                         .gap(px(space::S2U))
                         .child(
-                            nara_action_button("inbox-sift-confirm", "승인", true, false, palette)
+                            nara_action_button(confirm_id, "승인", true, false, palette)
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.busy_item_id = Some(confirm_item.id.clone());
-                                    (this.on_decide)(confirm_item.clone(), true);
+                                    if let Some(current) = this.current_sift_target(&confirm_item) {
+                                        this.busy_item_id = Some(current.id.clone());
+                                        (this.on_decide)(current, true);
+                                    }
                                     cx.notify();
                                 })),
                         )
                         .child(
-                            nara_action_button("inbox-sift-deny", "거절", false, false, palette)
+                            nara_action_button(deny_id, "거절", false, false, palette)
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.busy_item_id = Some(deny_item.id.clone());
-                                    (this.on_decide)(deny_item.clone(), false);
+                                    if let Some(current) = this.current_sift_target(&deny_item) {
+                                        this.busy_item_id = Some(current.id.clone());
+                                        (this.on_decide)(current, false);
+                                    }
                                     cx.notify();
                                 })),
                         )
                         .child(
-                            nara_action_button("inbox-sift-hold", "보류", false, false, palette)
+                            nara_action_button(hold_id, "보류", false, false, palette)
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.defer_sift_item(&hold_item);
+                                    if let Some(current) = this.current_sift_target(&hold_item) {
+                                        this.defer_sift_item(&current);
+                                    }
                                     cx.notify();
                                 })),
                         )
@@ -1143,7 +1222,9 @@ fn render_sent_items_view(
         let state = match item.status {
             NaraSentStatus::Sending => PartState::Running,
             NaraSentStatus::Failed => PartState::Failed,
-            NaraSentStatus::Recalled | NaraSentStatus::Read => PartState::Done,
+            NaraSentStatus::Recalled | NaraSentStatus::Read | NaraSentStatus::Resolved => {
+                PartState::Done
+            }
             _ if pane.gate_blocked => PartState::Offline,
             _ => PartState::Idle,
         };
@@ -3001,6 +3082,10 @@ mod tests {
     #[test]
     fn sent_verify_button_omitted_without_session_id() {
         assert_eq!(
+            sent_item_verify_label(NaraSentStatus::Resolved, Some("sess-1"), false, true),
+            Some("확인")
+        );
+        assert_eq!(
             sent_item_verify_label(NaraSentStatus::Read, Some("sess-1"), false, true),
             Some("확인")
         );
@@ -3017,11 +3102,11 @@ mod tests {
             Some("먼저 확인")
         );
         assert_eq!(
-            sent_item_verify_label(NaraSentStatus::Read, None, false, true),
+            sent_item_verify_label(NaraSentStatus::Resolved, None, false, true),
             None
         );
         assert_eq!(
-            sent_item_verify_label(NaraSentStatus::Read, Some("   "), false, true),
+            sent_item_verify_label(NaraSentStatus::Resolved, Some("   "), false, true),
             None
         );
         assert_eq!(
@@ -3029,11 +3114,11 @@ mod tests {
             None
         );
         assert_eq!(
-            sent_item_verify_label(NaraSentStatus::Read, Some("sess-1"), true, true),
+            sent_item_verify_label(NaraSentStatus::Resolved, Some("sess-1"), true, true),
             None
         );
         assert_eq!(
-            sent_item_verify_label(NaraSentStatus::Read, Some("sess-1"), false, false),
+            sent_item_verify_label(NaraSentStatus::Resolved, Some("sess-1"), false, false),
             None
         );
         for status in [
@@ -3058,7 +3143,8 @@ mod tests {
                 "priority": "normal",
                 "title": "배포 승인",
                 "projectId": "proj-1",
-                "sessionId": " sess-1 "
+                "sessionId": " sess-1 ",
+                "resolvedAt": "2026-12-27T01:00:00Z"
             }))
             .expect("parse resolved with session");
         resolved_with_session.status = desk_protocol::InboxItemStatus::Resolved;
@@ -3069,20 +3155,21 @@ mod tests {
                 "kind": "approval",
                 "status": "resolved",
                 "priority": "normal",
-                "title": "세션 없는 완료 항목"
+                "title": "세션 없는 완료 항목",
+                "projectId": "   "
             }))
             .expect("parse resolved without session");
 
-        let resolved_blank_session: desk_protocol::InboxItem =
+        let resolved_deleted_session: desk_protocol::InboxItem =
             serde_json::from_value(serde_json::json!({
                 "id": "inb-3",
                 "kind": "approval",
                 "status": "resolved",
                 "priority": "normal",
-                "title": "공백 세션 항목",
-                "sessionId": "   "
+                "title": "삭제된 세션 항목",
+                "sessionId": "sess-deleted"
             }))
-            .expect("parse resolved blank session");
+            .expect("parse resolved deleted session");
 
         let open_item: desk_protocol::InboxItem = serde_json::from_value(serde_json::json!({
             "id": "inb-4",
@@ -3094,16 +3181,22 @@ mod tests {
         }))
         .expect("parse open item");
 
-        let (items, sessions) = build_sent_items_from_inbox(&[
-            resolved_with_session,
-            resolved_without_session,
-            resolved_blank_session,
-            open_item,
-        ]);
+        let live_sessions: HashSet<String> = ["sess-1".to_string()].into_iter().collect();
+        let merged = merge_resolved_inbox_items(
+            &[
+                resolved_with_session.clone(),
+                resolved_without_session,
+                resolved_deleted_session,
+            ],
+            std::slice::from_ref(&open_item),
+        );
+        let (items, sessions) = build_sent_items_from_inbox(&merged, &live_sessions);
 
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].id, "inb-1");
         assert_eq!(items[0].recipient, "proj-1");
+        assert_eq!(items[0].sent_at, "2026-12-27T01:00:00Z");
+        assert_eq!(items[0].status, NaraSentStatus::Resolved);
         assert_eq!(items[1].id, "inb-2");
         assert_eq!(items[1].recipient, "확인함");
         assert_eq!(items[2].id, "inb-3");
@@ -3122,12 +3215,21 @@ mod tests {
         );
         assert_eq!(
             sent_item_verify_label(
-                items[1].status,
-                sessions.get("inb-2").map(String::as_str),
+                items[2].status,
+                sessions.get("inb-3").map(String::as_str),
                 false,
                 true
             ),
             None
+        );
+
+        let mut a = sample_item("inb-10", "approval", "open");
+        a.request_id = Some("req-a".to_string());
+        let mut b = sample_item("inb-10", "approval", "open");
+        b.request_id = Some("req-b".to_string());
+        assert_ne!(
+            sift_action_button_id("confirm", &a),
+            sift_action_button_id("confirm", &b)
         );
     }
 }
