@@ -18,11 +18,11 @@ use crate::models::EventRecord;
 use crate::models::{
     ActivitySummary, AfRunUsageBreakdown, AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow,
     ArchivedSessionsPage, ArtifactRecord, AutomationRecord, AutomationRunRecord,
-    AutomationSpendRecord, InboxCounts, InboxItemRecord, ItemRecord, ProjectExecution,
-    ProjectRecord, QueuedMessageRecord, RateLimitWindowRecord, RateLimitsResponse,
-    ResumableSessionItem, RunnerRecord, SessionCompactionPolicySummary, SessionContextUsageSummary,
-    SessionDetail, SessionRecord, SessionSnapshotResponse, ThreadItemsPage, ThreadRecord,
-    TokenCountsSummary, TranscriptPage, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord,
+    AutomationSpendRecord, InboxCounts, InboxItemRecord, ItemRecord, ProjectRecord,
+    QueuedMessageRecord, RateLimitWindowRecord, RateLimitsResponse, ResumableSessionItem,
+    RunnerRecord, SessionCompactionPolicySummary, SessionContextUsageSummary, SessionDetail,
+    SessionRecord, SessionSnapshotResponse, ThreadItemsPage, ThreadRecord, TokenCountsSummary,
+    TranscriptPage, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord,
     UsageAutomationsSummary, UsageAveragesSummary, UsageBucket, UsageBudgetsResponse,
     UsageProjectSummary, UsageQueryEcho, UsageReportResponse, UsageSeriesRecord,
     UsageSessionRowRecord, UsageSessionSummary, UsageSettingsResponse,
@@ -47,7 +47,7 @@ const HISTORY_PATCH_BYTES_MAX: usize = 16_384;
 const CANONICAL_WIRE_ROLE_SQL: &str = "TRIM(role) IN ('orchestrator', 'pm', 'agent', 'worker')";
 const PROJECT_ARCHIVED_WIRE_ROLE_SQL: &str = "TRIM(role) IN ('agent', 'pm', 'worker')";
 
-pub(crate) const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at, no_comment_policy, default_accounts_json FROM projects";
+pub(crate) use af_desk_db_core::{PROJECT_SELECT, get_project_on_conn, row_to_project};
 
 pub(crate) const SESSION_SELECT: &str = "SELECT id, project_id, role, parent_session_id, started_by, purpose, work_key, scope, progress, title, provider, account_id, model, effort, autonomy, plan_mode, checks, status, cwd, worktree_path, branch, base_branch, issue, pr, resume_token, runner_id, automation_run_id, root_thread_id, created_at, updated_at, ended_at, archived_at, worktree_removed_at, forked_from, start_meta, af_run, af_task, af_attempt, result, start_error, mcp_servers FROM (SELECT rowid, * FROM sessions WHERE deleted_at IS NULL) AS sessions";
 
@@ -65,9 +65,7 @@ pub struct RecordedProviderSession {
     pub status: String,
 }
 
-fn parse_json_opt(raw: Option<String>) -> Option<Value> {
-    raw.and_then(|s| serde_json::from_str(&s).ok())
-}
+use af_desk_db_core::parse_json_opt;
 
 fn parse_json_req(raw: String, fallback: Value) -> Value {
     serde_json::from_str(&raw).unwrap_or(fallback)
@@ -92,47 +90,6 @@ pub(crate) fn parse_forked_from(raw: Option<String>) -> Option<Value> {
     let parsed = serde_json::from_str::<Value>(trimmed)
         .unwrap_or_else(|_| Value::String(trimmed.to_string()));
     crate::write_sessions::normalize_forked_from_value(&parsed)
-}
-
-pub(crate) fn row_to_project(row: &Row<'_>) -> rusqlite::Result<ProjectRecord> {
-    let kind: String = row.get(1)?;
-    let github = parse_json_opt(row.get(20)?);
-    let remote_warning = parse_json_opt(row.get(21)?);
-    let default_accounts: std::collections::BTreeMap<String, String> = row
-        .get::<_, Option<String>>(26)?
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
-    Ok(ProjectRecord {
-        id: row.get(0)?,
-        kind,
-        name: row.get(2)?,
-        slug: row.get(3)?,
-        path: row.get(4)?,
-        is_git_repo: row.get::<_, i64>(5)? != 0,
-        default_branch: row.get(6)?,
-        default_provider: row.get(7)?,
-        default_model: row.get(8)?,
-        default_effort: row.get(9)?,
-        default_accounts,
-        autonomy: row.get(10)?,
-        autonomy_mode: row.get(11)?,
-        vision_path: row.get(12)?,
-        factory_limits: parse_json_opt(row.get(13)?),
-        kill_switch: row.get::<_, i64>(14)? != 0,
-        timezone: row.get(15)?,
-        agent_ci_env: row.get::<_, i64>(16)? != 0,
-        no_comment_policy: row.get::<_, i64>(25)? != 0,
-        execution: ProjectExecution {
-            backend: row.get(17)?,
-        },
-        pinned: row.get::<_, i64>(18)? != 0,
-        sort_order: row.get(19)?,
-        github,
-        remote_warning,
-        created_at: row.get(22)?,
-        updated_at: row.get(23)?,
-        archived_at: row.get(24)?,
-    })
 }
 
 pub(crate) fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRecord> {
@@ -3797,16 +3754,6 @@ impl DeskDb {
             bundled_prices: bundled_prices_json(),
         }
     }
-}
-
-pub(crate) fn get_project_on_conn(conn: &Connection, id: &str) -> Result<ProjectRecord, DbError> {
-    let sql = format!("{PROJECT_SELECT} WHERE id = ?1 LIMIT 1");
-    conn.query_row(&sql, [id], row_to_project)
-        .optional()?
-        .ok_or_else(|| DbError::NotFound {
-            code: "project_not_found",
-            message: format!("No project {id}"),
-        })
 }
 
 pub(crate) fn get_session_on_conn(conn: &Connection, id: &str) -> Result<SessionRecord, DbError> {

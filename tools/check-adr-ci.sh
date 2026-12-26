@@ -342,6 +342,8 @@ STAGE10_CARGO_TEST_SPECS=(
   "af-desk-routes|--lib"
   "af-desk-db-core|--lib"
   "af-desk-db-usage|--lib"
+  "af-desk-db-access|--lib"
+  "af-desk-db-delivery|--lib"
   "af-desk-db|--lib --test all"
   "af-vault|--test keychain_file --test vault_opt_a"
   "af-tamper-verdict|"

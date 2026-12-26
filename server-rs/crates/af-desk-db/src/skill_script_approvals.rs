@@ -10,14 +10,11 @@ use crate::write_bots::{
     insert_bot_approval_on_tx,
 };
 
-const ACTION_PREFIX: &str = "skill_script:";
+use af_desk_db_core::SKILL_SCRIPT_ACTION_PREFIX as ACTION_PREFIX;
+pub use af_desk_db_core::is_skill_script_action;
 const ACTION_CLASS: &str = "write_scoped";
 const TOOL_NAME: &str = "skill_script";
 const KEPT_UNTIL: &str = "content_or_policy_change";
-
-pub fn is_skill_script_action(action_id: &str) -> bool {
-    action_id.starts_with(ACTION_PREFIX)
-}
 
 pub(crate) struct SkillScripts<'a> {
     pub bot_id: &'a str,

@@ -96,7 +96,7 @@ fn bump_version(
     Ok(version)
 }
 
-impl DeskDb {
+impl crate::AccessDb<'_> {
     pub fn set_personal_device_permission(
         &self,
         owner: &str,

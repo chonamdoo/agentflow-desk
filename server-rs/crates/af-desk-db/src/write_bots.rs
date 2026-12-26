@@ -217,19 +217,7 @@ fn append_schedule_updated_on_conn(
     )
 }
 
-pub fn is_estop_on_conn(conn: &Connection) -> Result<bool, DbError> {
-    let val: Option<String> = conn
-        .query_row(
-            "SELECT value FROM desk_flags WHERE key = 'estop' LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(matches!(
-        val.as_deref(),
-        Some("1") | Some("true") | Some("on")
-    ))
-}
+pub use af_desk_db_core::is_estop_on_conn;
 
 fn ensure_not_estopped_on_conn(conn: &Connection) -> Result<(), DbError> {
     deny_when_estopped(is_estop_on_conn(conn)?)
@@ -565,108 +553,9 @@ pub(crate) fn bump_memory_generation_on_conn(
     Ok(next_gen)
 }
 
-pub(crate) fn is_bot_conversation_unavailable_on_conn(
-    conn: &Connection,
-    canonical_bot_id: &str,
-    conversation_id: &str,
-    has_history_purge: bool,
-    has_bot_conversations: bool,
-) -> Result<bool, DbError> {
-    if has_history_purge {
-        let purged: bool = conn.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM history_purge
-                 WHERE kind = 'bot_conversation' AND owner_id = ?1
-             )",
-            [conversation_id],
-            |r| r.get(0),
-        )?;
-        if purged {
-            return Ok(true);
-        }
-    }
-    if has_bot_conversations {
-        let sql = if has_history_purge {
-            "SELECT EXISTS(
-                 SELECT 1 FROM bot_conversations
-                 WHERE conversation_id = ?1
-                   AND (archived_at IS NOT NULL OR bot_id != ?2)
-             )"
-        } else {
-            "SELECT EXISTS(
-                 SELECT 1 FROM bot_conversations
-                 WHERE conversation_id = ?1 AND bot_id != ?2
-             )"
-        };
-        let blocked: bool =
-            conn.query_row(sql, params![conversation_id, canonical_bot_id], |r| {
-                r.get(0)
-            })?;
-        if blocked {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-pub(crate) fn resolve_default_bot_conversation_id_on_conn(
-    conn: &Connection,
-    canonical_bot_id: &str,
-) -> Result<String, DbError> {
-    let base = format!("conv-{canonical_bot_id}");
-    let has_history_purge = crate::write_sessions::table_exists_on_conn(conn, "history_purge")?;
-    let has_bot_conversations =
-        crate::write_sessions::table_exists_on_conn(conn, "bot_conversations")?;
-    if !is_bot_conversation_unavailable_on_conn(
-        conn,
-        canonical_bot_id,
-        &base,
-        has_history_purge,
-        has_bot_conversations,
-    )? {
-        return Ok(base);
-    }
-
-    let prefix = format!("{base}-");
-    let prefix_hi = format!("{base}.");
-    let mut unavailable = std::collections::HashSet::<String>::new();
-    if has_history_purge {
-        let mut stmt = conn.prepare(
-            "SELECT owner_id FROM history_purge
-             WHERE kind = 'bot_conversation' AND owner_id >= ?1 AND owner_id < ?2",
-        )?;
-        let rows = stmt
-            .query_map(params![&prefix, &prefix_hi], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        unavailable.extend(rows);
-    }
-    if has_bot_conversations {
-        let sql = if has_history_purge {
-            "SELECT conversation_id FROM bot_conversations
-             WHERE conversation_id >= ?1 AND conversation_id < ?2
-               AND (archived_at IS NOT NULL OR bot_id != ?3)"
-        } else {
-            "SELECT conversation_id FROM bot_conversations
-             WHERE conversation_id >= ?1 AND conversation_id < ?2 AND bot_id != ?3"
-        };
-        let mut stmt = conn.prepare(sql)?;
-        let rows = stmt
-            .query_map(params![&prefix, &prefix_hi, canonical_bot_id], |r| {
-                r.get::<_, String>(0)
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        unavailable.extend(rows);
-    }
-
-    let mut generation: u64 = 2;
-    loop {
-        let candidate = format!("{prefix}{generation}");
-        if !unavailable.contains(&candidate) {
-            return Ok(candidate);
-        }
-        generation = generation.saturating_add(1);
-    }
-}
+pub(crate) use af_desk_db_core::{
+    is_bot_conversation_unavailable_on_conn, resolve_default_bot_conversation_id_on_conn,
+};
 
 pub(crate) fn upsert_bot_conversation_with_floor_on_conn(
     tx: &Connection,

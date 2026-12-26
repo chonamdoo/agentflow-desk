@@ -3,20 +3,29 @@
 pub mod error;
 pub mod handle;
 pub mod models;
+pub mod qa;
 pub mod types;
 pub mod validation;
 pub mod work_item_record;
 
 pub use error::DbError;
 pub use handle::{
-    BOT_TURN_LOGIN_PREFIX, BotProviderPreference, DbHandle, OwnerOnlyReason,
-    StoredProviderPreference, add_column_if_missing, append_event_on_conn,
-    append_serialized_event_on_conn, bot_flag_on_conn, check_secret_verdict, estop_epoch_on_conn,
-    has_table, inspect_text_clean, is_known_provider_id, new_uuid, normalize_provider_id,
-    normalize_started_by_value, now_iso, now_millis, sha256_lower_hex,
+    BOT_TURN_LOGIN_PREFIX, BotProviderPreference, DbHandle, OwnerOnlyReason, PROJECT_SELECT,
+    QaArtifactInput, SKILL_SCRIPT_ACTION_PREFIX, StoredProviderPreference, add_column_if_missing,
+    append_event_on_conn, append_serialized_event_on_conn, bot_flag_on_conn, check_secret_verdict,
+    ensure_bot_exec_host_local_ready_on_conn, estop_epoch_on_conn, get_project_on_conn, has_table,
+    inspect_text_clean, is_bot_conversation_unavailable_on_conn, is_estop_on_conn,
+    is_known_provider_id, is_skill_script_action, new_uuid, normalize_provider_id,
+    normalize_started_by_value, now_iso, now_millis, parse_json_opt,
+    resolve_default_bot_conversation_id_on_conn, row_to_project, sha256_lower_hex,
     stored_provider_preference_on_conn, table_columns, table_exists_on_conn, with_write_tx,
 };
 pub use models::*;
+pub use qa::{
+    QA_ATTEMPT_COLS, get_qa_attempt_on_conn, is_valid_qa_commit_sha, is_valid_sha256_hex,
+    load_qa_artifacts_grouped, normalize_qa_verdict, row_to_qa_attempt_json,
+    validate_qa_attempt_number, validate_qa_platform,
+};
 pub use rusqlite;
 pub use types::{BotConversationResumeLease, BotMessagePhase, BotResumeRotation};
 pub use validation::{

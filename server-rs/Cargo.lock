@@ -123,7 +123,9 @@ name = "af-desk-db"
 version = "0.1.0"
 dependencies = [
  "af-desk-db",
+ "af-desk-db-access",
  "af-desk-db-core",
+ "af-desk-db-delivery",
  "af-desk-db-usage",
  "af-factory-core",
  "af-protocol",
@@ -135,6 +137,21 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "af-desk-db-access"
+version = "0.1.0"
+dependencies = [
+ "af-desk-db-core",
+ "af-protocol",
+ "af-redact",
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
  "uuid",
 ]
 
@@ -151,6 +168,22 @@ dependencies = [
  "sha2",
  "thiserror",
  "uuid",
+]
+
+[[package]]
+name = "af-desk-db-delivery"
+version = "0.1.0"
+dependencies = [
+ "af-desk-db-core",
+ "af-factory-core",
+ "af-protocol",
+ "af-redact",
+ "af-skill-bundle",
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

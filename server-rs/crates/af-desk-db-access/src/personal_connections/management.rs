@@ -45,7 +45,7 @@ fn assignments(tx: &Connection, link: &Link) -> Result<Vec<Value>, DbError> {
             "workflow" if device.starts_with("local:") => (
                 ReadContext::Workflow(id.clone()),
                 row.get::<_, bool>(5)?
-                    && crate::read_bots::ensure_bot_exec_host_local_ready_on_conn(tx, &bot).is_ok(),
+                    && af_desk_db_core::ensure_bot_exec_host_local_ready_on_conn(tx, &bot).is_ok(),
             ),
             _ => continue,
         };
@@ -72,7 +72,7 @@ fn assignments(tx: &Connection, link: &Link) -> Result<Vec<Value>, DbError> {
     Ok(grants)
 }
 
-impl DeskDb {
+impl crate::AccessDb<'_> {
     pub fn personal_management<T>(
         &self,
         inspect: impl Fn(&Link, bool, Option<(Value, Value)>) -> Value,
