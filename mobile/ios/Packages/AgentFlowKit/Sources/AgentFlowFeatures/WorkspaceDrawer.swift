@@ -40,9 +40,14 @@ struct WorkspaceDrawer: ViewModifier {
     }
 
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
+    @Environment(\.projectWorkspaceContext) private var workspaceContext
     @State private var choosingFor: ProjectAction?
     @State private var pendingOpenUpdatesAfterQuickAccess = false
     @State private var pendingQuickAccessAction: HomeQuickAccessAction?
+    @State private var recentFilter: ProjectConversationFilter = .all
+    @State private var recentQuery = ""
+    @State private var recentNeedsExpanded = false
+    @State private var recentRunningExpanded = false
 
     func body(content: Content) -> some View {
         let state = orchestrator.state
@@ -129,23 +134,74 @@ struct WorkspaceDrawer: ViewModifier {
                 }
             ) {
                 if let projects {
-                    NavigationStack {
-                        let recent = WorkspaceMatches.recentConversations(projects.state.projects)
-                        List {
-                            if recent.isEmpty { Text("최근 대화가 없습니다.") }
-                            ForEach(recent) { conversation in
-                                let project = conversation.project
-                                let session = conversation.session
-                                Button {
-                                    sheetCoordinator?.dismissSheet(id: "drawer-recent")
-                                    showingRecent = false
-                                    onOpenProjectSession(project.id, project.name, session.id)
-                                } label: {
-                                    NavRowLabel(title: session.title, subtitle: project.name)
+                    let projection = ProjectSessionProjection.build(
+                        projects: projects.state.projects,
+                        notifications: workspaceContext.notifications,
+                        approvals: workspaceContext.approvals,
+                        query: recentQuery,
+                        filter: recentFilter,
+                        readNotificationIds: workspaceContext.readNotificationIds,
+                        lastReadAt: workspaceContext.lastReadAt
+                    )
+                    NaraSheet(
+                        title: "최근 대화",
+                        onClose: {
+                            sheetCoordinator?.dismissSheet(id: "drawer-recent")
+                            showingRecent = false
+                        }
+                    ) {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                            let hasActiveFilter = recentFilter != .all || !recentQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            NaraConversationFilterCapsules(
+                                selected: $recentFilter,
+                                counts: projection.counts
+                            )
+                            WorkspaceSearchField(text: $recentQuery, prompt: "대화 또는 승인 제목 검색") {}
+                            if projection.items.isEmpty && !hasActiveFilter {
+                                NaraNote(message: "최근 대화가 없어요.", tone: .neutral)
+                            } else {
+                                NaraPrioritySessionGroupsView(
+                                    projection: projection,
+                                    needsYouExpanded: $recentNeedsExpanded,
+                                    runningExpanded: $recentRunningExpanded,
+                                    onOpen: { session, project in
+                                        sheetCoordinator?.dismissSheet(id: "drawer-recent")
+                                        showingRecent = false
+                                        onOpenProjectSession(project.id, project.name, session.id)
+                                    },
+                                    onResetFilter: hasActiveFilter ? {
+                                        recentFilter = .all
+                                        recentQuery = ""
+                                    } : nil
+                                )
+                            }
+                            let regularItems = projection.items.filter { !$0.needsYou && !$0.isRunning }
+                            if !regularItems.isEmpty {
+                                ForEach(regularItems) { entry in
+                                    NaraRow(
+                                        title: entry.session.title,
+                                        subtitle: entry.project.name,
+                                        trailingText: entry.isUnread ? "안 읽음" : entry.session.statusLabelKo,
+                                        state: entry.session.statusTone == .done ? .done : .normal,
+                                        action: {
+                                            sheetCoordinator?.dismissSheet(id: "drawer-recent")
+                                            showingRecent = false
+                                            onOpenProjectSession(entry.project.id, entry.project.name, entry.session.id)
+                                        }
+                                    ) {
+                                        Image(systemName: "bubble.left")
+                                    }
                                 }
                             }
                         }
-                        .navigationTitle("최근 대화")
+                    }
+                    .onChange(of: recentQuery) { _, _ in
+                        if projection.needsYou.count <= ProjectSessionProjection.priorityGroupLimit {
+                            recentNeedsExpanded = false
+                        }
+                        if projection.running.count <= ProjectSessionProjection.priorityGroupLimit {
+                            recentRunningExpanded = false
+                        }
                     }
                     .onDisappear {
                         sheetCoordinator?.dismissSheet(id: "drawer-recent")

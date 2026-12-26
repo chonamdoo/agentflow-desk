@@ -32,16 +32,19 @@ use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec,
     CliUpdateSpec, ConfigRootSpec, DiscoveryContext, ExternalMcpAttachment, InstallHint,
     InstructionChannel, InstructionPolicy, IsolationScope, LoginVerification, ModelDiscoverer,
-    ModelPolicy, ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv,
-    ProviderAdapter, ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission,
-    SetupProbe, SetupSpec, StartupTimeout, StreamDialect, SubscriptionGuard, SupportedProvider,
-    TurnLauncher, TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
+    ModelOrchestrationEntry, ModelOrchestrationQuery, ModelPolicy, ModelRefreshPolicy,
+    OrchestrationTransport, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
+    ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec,
+    StartupTimeout, StreamDialect, SubscriptionGuard, SupportedProvider, TurnLauncher, TurnOutput,
+    TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
+    resolve_model_orchestration_from_table,
 };
 use crate::setup_status::{
     SetupCheck, SetupProbeEnv, base_provider_check, contains_ascii_ci, elapsed_ms, fix_cmd,
     format_run_detail, locate_provider_binary, parse_codex_login, parse_version, run_cli_command,
 };
 pub use crate::turn_files::FileEvidence;
+use af_protocol::pm_delegation::OrchestrationCapability;
 use af_protocol::policy::ConfigWriteRoot;
 use af_protocol::providers::{ProviderId, ProviderRegistration};
 
@@ -251,9 +254,16 @@ impl CodexPermissionPlan {
 pub struct CodexAdapter;
 
 const REGISTRATION: &ProviderRegistration = ProviderId::Codex.registration();
+const CODEX_ORCHESTRATION_DESCRIPTORS: &[ModelOrchestrationEntry] = &[];
+
+fn is_codex_orchestration_alias(raw: &str) -> bool {
+    matches!(raw.to_ascii_lowercase().as_str(), "default" | "auto")
+}
 
 impl ProviderAdapter for CodexAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::Stdio;
+    const ORCHESTRATION_TRANSPORT: OrchestrationTransport =
+        OrchestrationTransport::AppServerJsonRpc;
     const ACCOUNT_CAPABILITIES: af_protocol::ProviderAccountCapabilities =
         af_protocol::ProviderAccountCapabilities {
             official_login: true,
@@ -393,6 +403,18 @@ impl ProviderAdapter for CodexAdapter {
             install_methods: crate::provider_update::CODEX_INSTALL_METHODS,
         },
     };
+
+    fn resolve_model_orchestration(
+        &self,
+        query: &ModelOrchestrationQuery<'_>,
+    ) -> OrchestrationCapability {
+        resolve_model_orchestration_from_table(
+            CODEX_ORCHESTRATION_DESCRIPTORS,
+            query,
+            Self::ORCHESTRATION_TRANSPORT,
+            is_codex_orchestration_alias,
+        )
+    }
 
     fn build_login_command_payload(
         &self,
@@ -2675,5 +2697,71 @@ mod tests {
                     .any(|a| a.contains("approval_policy=")),
             "AfWorker isolation must not inject interactive supervised read-only or approval_policy flags: {af_worker_args:?}"
         );
+    }
+
+    #[test]
+    fn codex_orchestration_fails_closed_for_unverified_aliases_and_unknown_models() {
+        use crate::providers::ObservedNativeOrchestrationSignal;
+
+        for (model_id, resolved_model_id, transport, probe_ok, signal) in [
+            (
+                Some("default"),
+                None,
+                OrchestrationTransport::AppServerJsonRpc,
+                true,
+                ObservedNativeOrchestrationSignal::None,
+            ),
+            (
+                Some("auto"),
+                None,
+                OrchestrationTransport::AppServerJsonRpc,
+                true,
+                ObservedNativeOrchestrationSignal::None,
+            ),
+            (
+                Some("gpt-5.4"),
+                Some("gpt-5.4"),
+                OrchestrationTransport::AppServerJsonRpc,
+                true,
+                ObservedNativeOrchestrationSignal::None,
+            ),
+            (
+                Some("gpt-5.4"),
+                Some("gpt-5.4"),
+                OrchestrationTransport::StreamJson,
+                true,
+                ObservedNativeOrchestrationSignal::None,
+            ),
+            (
+                Some("gpt-5.4"),
+                Some("gpt-5.4"),
+                OrchestrationTransport::AppServerJsonRpc,
+                false,
+                ObservedNativeOrchestrationSignal::None,
+            ),
+            (
+                Some("gpt-5.4"),
+                Some("gpt-5.4"),
+                OrchestrationTransport::AppServerJsonRpc,
+                true,
+                ObservedNativeOrchestrationSignal::Conflicting,
+            ),
+        ] {
+            let cap = CodexAdapter.resolve_model_orchestration(&ModelOrchestrationQuery {
+                model_id,
+                resolved_model_id,
+                cli_version: None,
+                fingerprint_matched: true,
+                transport,
+                probe_ok,
+                observed_signal: signal,
+            });
+            assert_eq!(cap, OrchestrationCapability::UNKNOWN_FAIL_CLOSED);
+            assert!(!cap.allows_native_exclusive());
+            assert!(!cap.allows_host_exclusive());
+        }
+        assert!(super::is_codex_orchestration_alias("default"));
+        assert!(super::is_codex_orchestration_alias("auto"));
+        assert!(!super::is_codex_orchestration_alias("gpt-5.4"));
     }
 }
