@@ -163,6 +163,12 @@ final class ReadAloudPolicyTests: XCTestCase {
 
         let blockquoteFence = "> 앞이에요.\n> ```\n> rm -rf /\n> ```\n> 뒤예요."
         XCTAssertEqual(ReadAloudText.spoken(blockquoteFence), "앞이에요. 뒤예요.")
+
+        let quotedLineInsidePlainFence = "앞이에요.\n```\n> ```\nlet secret = 1\n```\n뒤예요."
+        XCTAssertEqual(ReadAloudText.spoken(quotedLineInsidePlainFence), "앞이에요. 뒤예요.")
+
+        let indentedLineInsidePlainFence = "앞이에요.\n```\n    ```\nlet secret = 1\n```\n뒤예요."
+        XCTAssertEqual(ReadAloudText.spoken(indentedLineInsidePlainFence), "앞이에요. 뒤예요.")
     }
 
     func testAnswersLoadedAfterReconnectResyncAreNotRead() {

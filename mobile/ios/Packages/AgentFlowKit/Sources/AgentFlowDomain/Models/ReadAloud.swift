@@ -90,19 +90,26 @@ public enum ReadAloudText {
         }.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private struct OpenFence {
+        let char: Character
+        let count: Int
+        let blockquoteDepth: Int
+        let maxClosingIndent: Int
+    }
+
     private static func removeCodeBlocks(_ markdown: String) -> String {
         var kept: [String] = []
-        var fence: (char: Character, count: Int)?
+        var fence: OpenFence?
         for rawLine in markdown.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = String(rawLine)
             if let active = fence {
-                if isClosingFence(line, char: active.char, count: active.count) {
+                if isClosingFence(line, active: active) {
                     fence = nil
                 }
                 continue
             }
-            let strippedForFence = stripBlockquotePrefix(line)
-            if let opened = consumeInlineFences(strippedForFence, opening: &fence) {
+            let (depth, strippedForFence) = stripBlockquotePrefix(line)
+            if let opened = consumeInlineFences(strippedForFence, blockquoteDepth: depth, opening: &fence) {
                 if fence == nil && isIndentedCodeLine(line) {
                     continue
                 }
@@ -114,26 +121,62 @@ public enum ReadAloudText {
             .replacingOccurrences(of: #"(?is)<pre\b[^>]*>[\s\S]*?(?:</pre>|\z)"#, with: " ", options: .regularExpression)
     }
 
-    private static func stripBlockquotePrefix(_ line: String) -> String {
-        line.replacingOccurrences(of: #"^\s*(?:>\s*)+"#, with: "", options: .regularExpression)
+    private static func stripBlockquotePrefix(_ line: String) -> (depth: Int, rest: String) {
+        var idx = line.startIndex
+        var depth = 0
+        while idx < line.endIndex {
+            var scan = idx
+            while scan < line.endIndex, line[scan] == " " || line[scan] == "\t" {
+                scan = line.index(after: scan)
+            }
+            guard scan < line.endIndex, line[scan] == ">" else { break }
+            depth += 1
+            scan = line.index(after: scan)
+            if scan < line.endIndex, line[scan] == " " {
+                scan = line.index(after: scan)
+            }
+            idx = scan
+        }
+        return (depth, String(line[idx...]))
     }
 
-    private static func isClosingFence(_ line: String, char: Character, count: Int) -> Bool {
-        let stripped = stripBlockquotePrefix(line)
-        var idx = stripped.startIndex
-        while idx < stripped.endIndex, stripped[idx] == " " || stripped[idx] == "\t" {
-            idx = stripped.index(after: idx)
+    private static func leadingIndentWidth(_ text: Substring) -> (width: Int, endIndex: Substring.Index) {
+        var idx = text.startIndex
+        var width = 0
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if ch == " " {
+                width += 1
+            } else if ch == "\t" {
+                width += 4
+            } else {
+                break
+            }
+            idx = text.index(after: idx)
         }
+        return (width, idx)
+    }
+
+    private static func isClosingFence(_ line: String, active: OpenFence) -> Bool {
+        let (depth, stripped) = stripBlockquotePrefix(line)
+        guard depth == active.blockquoteDepth else { return false }
+        let (indent, idxStart) = leadingIndentWidth(stripped[...])
+        guard indent <= active.maxClosingIndent else { return false }
+        var idx = idxStart
         var run = 0
-        while idx < stripped.endIndex, stripped[idx] == char {
+        while idx < stripped.endIndex, stripped[idx] == active.char {
             run += 1
             idx = stripped.index(after: idx)
         }
-        guard run >= count else { return false }
+        guard run >= active.count else { return false }
         return stripped[idx...].allSatisfy { $0 == " " || $0 == "\t" || $0 == "\r" }
     }
 
-    private static func consumeInlineFences(_ line: String, opening: inout (char: Character, count: Int)?) -> String? {
+    private static func consumeInlineFences(
+        _ line: String,
+        blockquoteDepth: Int,
+        opening: inout OpenFence?
+    ) -> String? {
         var output = ""
         var cursor = line.startIndex
         while cursor < line.endIndex {
@@ -147,7 +190,15 @@ public enum ReadAloudText {
                 output += " "
                 cursor = close.end
             } else {
-                opening = (char, count)
+                let onlyIndentBefore = cursor == line.startIndex
+                    && prefix.allSatisfy { $0 == " " || $0 == "\t" }
+                let openingIndent = onlyIndentBefore ? leadingIndentWidth(prefix).width : 0
+                opening = OpenFence(
+                    char: char,
+                    count: count,
+                    blockquoteDepth: blockquoteDepth,
+                    maxClosingIndent: max(3, openingIndent + 3)
+                )
                 output += prefix
                 return output.trimmingCharacters(in: .whitespaces).isEmpty ? nil : output
             }
