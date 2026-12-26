@@ -1641,6 +1641,8 @@ pub struct PendingUploads {
     committed: bool,
     published: usize,
     published_identities: Vec<Option<(u64, u64)>>,
+    #[cfg(unix)]
+    published_dir_fd: Option<std::os::fd::OwnedFd>,
 }
 
 impl PendingUploads {
@@ -1834,34 +1836,39 @@ impl PendingUploads {
         if !self.has_uploads() {
             return Ok(());
         }
-        check_attachment_directory(&self.data_dir, &self.directory, true)
-            .map_err(|err| std::io::Error::other(err.message))?;
-        let mut options = fs::OpenOptions::new();
-        options.create_new(true).write(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        for (dest, bytes) in self.files.iter().zip(&self.contents) {
-            if dest.path.parent() != Some(self.directory.as_path())
-                || dest
+            use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+
+            let dir_fd = open_verified_attachment_dir_fd(&self.data_dir, &self.directory, true)?;
+            self.published_dir_fd = Some(dir_fd);
+            let file_flags =
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            for (dest, bytes) in self.files.iter().zip(&self.contents) {
+                let file_name = dest
                     .path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_none_or(|name| !is_single_safe_component(name))
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "attachment destination escapes session directory",
-                ));
-            }
-            check_attachment_directory(&self.data_dir, &self.directory, false)
-                .map_err(|err| std::io::Error::other(err.message))?;
-            let mut file = options.open(&dest.path)?;
-            #[cfg(unix)]
-            let file_id = {
+                    .filter(|name| is_single_safe_component(name))
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "attachment destination escapes session directory",
+                        )
+                    })?;
+                if dest.path.parent() != Some(self.directory.as_path()) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "attachment destination escapes session directory",
+                    ));
+                }
+                let held_fd = self.published_dir_fd.as_ref().expect("published dir fd");
+                let raw_fd = openat(held_fd, file_name, file_flags, Mode::from_raw_mode(0o600))
+                    .map_err(std::io::Error::from)?;
+                let mut file = fs::File::from(raw_fd);
+                let file_index = self.published;
+                self.published += 1;
+                self.published_identities.push(None);
                 let meta = file.metadata()?;
                 if !meta.file_type().is_file() {
                     return Err(std::io::Error::new(
@@ -1870,37 +1877,53 @@ impl PendingUploads {
                     ));
                 }
                 let id = file_dev_ino(&meta);
-                let link_meta = fs::symlink_metadata(&dest.path)?;
-                if link_meta.file_type().is_symlink()
-                    || !link_meta.file_type().is_file()
-                    || file_dev_ino(&link_meta) != id
+                self.published_identities[file_index] = Some(id);
+                let st = statat(held_fd, file_name, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(std::io::Error::from)?;
+                if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
+                    || stat_dev_ino(&st) != id
                 {
-                    remove_published_file_if_exact(
-                        &self.data_dir,
-                        &self.directory,
-                        &dest.path,
-                        Some(id),
-                    );
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "attachment path changed during publish",
                     ));
                 }
-                Some(id)
-            };
-            #[cfg(not(unix))]
-            let file_id = None;
-            self.published += 1;
-            self.published_identities.push(file_id);
-            #[cfg(unix)]
-            {
                 use std::os::unix::fs::PermissionsExt;
                 file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                file.write_all(bytes)?;
+                file.sync_all()?;
             }
-            file.write_all(bytes)?;
-            file.sync_all()?;
+            Ok(())
         }
-        Ok(())
+        #[cfg(not(unix))]
+        {
+            check_attachment_directory(&self.data_dir, &self.directory, true)
+                .map_err(|err| std::io::Error::other(err.message))?;
+            let mut options = fs::OpenOptions::new();
+            options.create_new(true).write(true);
+            for (dest, bytes) in self.files.iter().zip(&self.contents) {
+                if dest.path.parent() != Some(self.directory.as_path())
+                    || dest
+                        .path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_none_or(|name| !is_single_safe_component(name))
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "attachment destination escapes session directory",
+                    ));
+                }
+                check_attachment_directory(&self.data_dir, &self.directory, false)
+                    .map_err(|err| std::io::Error::other(err.message))?;
+                let mut file = options.open(&dest.path)?;
+                self.published += 1;
+                self.published_identities.push(None);
+                file.write_all(bytes)?;
+                file.sync_all()?;
+            }
+            Ok(())
+        }
     }
 
     pub fn finish(mut self) -> Vec<SavedChatAttachment> {
@@ -1909,16 +1932,96 @@ impl PendingUploads {
         }
         self.published = 0;
         self.published_identities.clear();
+        #[cfg(unix)]
+        {
+            self.published_dir_fd = None;
+        }
         std::mem::take(&mut self.files)
     }
 }
 
-fn remove_published_file_if_exact(
+#[cfg(unix)]
+fn stat_dev_ino(st: &rustix::fs::Stat) -> (u64, u64) {
+    (u64::try_from(st.st_dev).unwrap_or(0), st.st_ino)
+}
+
+#[cfg(unix)]
+fn open_verified_attachment_dir_fd(
     data_dir: &Path,
     directory: &Path,
+    create: bool,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
+    use rustix::io::Errno;
+
+    let dir_flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let rel = directory.strip_prefix(data_dir).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "attachment outside data dir",
+        )
+    })?;
+    let mut cur_fd = open(data_dir, dir_flags, Mode::empty()).map_err(std::io::Error::from)?;
+    let canon_data = fs::canonicalize(data_dir)?;
+    let mut expected_canon = canon_data;
+    for component in rel.components() {
+        let seg = component.as_os_str();
+        expected_canon.push(seg);
+        let next_fd = match openat(&cur_fd, seg, dir_flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) if create => {
+                match mkdirat(&cur_fd, seg, Mode::from_raw_mode(0o700)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(err) => return Err(std::io::Error::from(err)),
+                }
+                openat(&cur_fd, seg, dir_flags, Mode::empty()).map_err(std::io::Error::from)?
+            }
+            Err(err) => return Err(std::io::Error::from(err)),
+        };
+        if create {
+            let _ = rustix::fs::fchmod(&next_fd, Mode::from_raw_mode(0o700));
+        }
+        cur_fd = next_fd;
+    }
+    if fs::canonicalize(directory)? != expected_canon {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "attachment path escapes expected directory",
+        ));
+    }
+    Ok(cur_fd)
+}
+
+#[cfg(unix)]
+fn remove_published_file_at_fd(
+    dir_fd: &std::os::fd::OwnedFd,
     path: &Path,
     expected_identity: Option<(u64, u64)>,
 ) {
+    use rustix::fs::{AtFlags, FileType, statat, unlinkat};
+
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    if !is_single_safe_component(file_name) {
+        return;
+    }
+    let Ok(st) = statat(dir_fd, file_name, AtFlags::SYMLINK_NOFOLLOW) else {
+        return;
+    };
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return;
+    }
+    if let Some(expected) = expected_identity
+        && stat_dev_ino(&st) != expected
+    {
+        return;
+    }
+    let _ = unlinkat(dir_fd, file_name, AtFlags::empty());
+}
+
+#[cfg(not(unix))]
+fn remove_published_file_if_exact(data_dir: &Path, directory: &Path, path: &Path) {
     if check_attachment_directory(data_dir, directory, false).is_err() {
         return;
     }
@@ -1938,14 +2041,6 @@ fn remove_published_file_if_exact(
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return;
     }
-    #[cfg(unix)]
-    if let Some(expected) = expected_identity
-        && file_dev_ino(&meta) != expected
-    {
-        return;
-    }
-    #[cfg(not(unix))]
-    let _ = expected_identity;
     let _ = fs::remove_file(path);
 }
 
@@ -1959,9 +2054,20 @@ impl Drop for PendingUploads {
             }
             return;
         }
-        for (idx, saved) in self.files.iter().take(self.published).enumerate() {
-            let expected = self.published_identities.get(idx).copied().flatten();
-            remove_published_file_if_exact(&self.data_dir, &self.directory, &saved.path, expected);
+        #[cfg(unix)]
+        {
+            if let Some(dir_fd) = self.published_dir_fd.as_ref() {
+                for (idx, saved) in self.files.iter().take(self.published).enumerate() {
+                    let expected = self.published_identities.get(idx).copied().flatten();
+                    remove_published_file_at_fd(dir_fd, &saved.path, expected);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            for saved in self.files.iter().take(self.published) {
+                remove_published_file_if_exact(&self.data_dir, &self.directory, &saved.path);
+            }
         }
     }
 }
@@ -2038,6 +2144,8 @@ fn stage_chat_attachments(
         committed: false,
         published: 0,
         published_identities: Vec::new(),
+        #[cfg(unix)]
+        published_dir_fd: None,
     };
     let mut metadata_values = Vec::with_capacity(prepared.len());
     for entry in prepared {
@@ -3375,8 +3483,33 @@ mod tests {
                 .expect("swap alpha to beta before drop");
             drop(pending_drop);
             assert_eq!(fs::read(&beta_decoy).unwrap(), b"beta-decoy");
+            assert!(!backup_a.join(&alpha_file_name).exists());
             fs::remove_file(v2_root.join(&hash_a)).unwrap();
             fs::rename(&backup_a, v2_root.join(&hash_a)).unwrap();
+
+            let (_, mut pending_parent_swap) =
+                stage_session_uploads(&swap_root, "alpha", &lower_body)
+                    .expect("stage alpha parent swap");
+            pending_parent_swap.publish().expect("publish alpha parent");
+            let parent_file_name = pending_parent_swap.files()[0]
+                .path
+                .file_name()
+                .unwrap()
+                .to_owned();
+            let fake_v2 = swap_root.join("fake-v2");
+            let fake_alpha = fake_v2.join(&hash_a);
+            fs::create_dir_all(&fake_alpha).unwrap();
+            let fake_decoy = fake_alpha.join(&parent_file_name);
+            fs::write(&fake_decoy, b"fake-decoy").unwrap();
+            let backup_v2 = swap_root.join("v2-backup");
+            fs::rename(&v2_root, &backup_v2).unwrap();
+            std::os::unix::fs::symlink(&fake_v2, &v2_root).expect("swap sessions-v2 before drop");
+            drop(pending_parent_swap);
+            assert_eq!(fs::read(&fake_decoy).unwrap(), b"fake-decoy");
+            assert!(!backup_v2.join(&hash_a).join(&parent_file_name).exists());
+            fs::remove_file(&v2_root).unwrap();
+            fs::rename(&backup_v2, &v2_root).unwrap();
+            fs::remove_dir_all(&fake_v2).unwrap();
 
             let (_, mut pending_ino) =
                 stage_session_uploads(&swap_root, "alpha", &lower_body).expect("stage alpha inode");
