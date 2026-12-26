@@ -426,6 +426,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "channels.receive.lastError": "최근 오류: {reason}",
   "channels.receive.label": "메시지 받기",
   "channels.receive.offHelp": "꺼져 있어요. 봇이 보내는 글만 올라가요.",
+  "channels.receive.noBotHelp": "연결된 봇이 없어 메시지를 받아도 전달할 대상이 없어요.",
   "channels.receive.failed": "바꾸지 못했어요: {reason}",
   "channels.inbound.title": "웹훅 및 테스트",
   "channels.inbound.endpoints": "웹훅 주소와 서명",

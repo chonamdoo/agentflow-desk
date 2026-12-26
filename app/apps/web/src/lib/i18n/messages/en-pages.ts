@@ -434,6 +434,7 @@ export const enPages = {
   "channels.receive.lastError": "Last error: {reason}",
   "channels.receive.label": "Receive messages",
   "channels.receive.offHelp": "It's off. Only what the bot sends goes out.",
+  "channels.receive.noBotHelp": "No bot is linked yet, so incoming messages have nowhere to go.",
   "channels.receive.failed": "Not changed: {reason}",
   "channels.inbound.title": "Webhooks & Test",
   "channels.inbound.endpoints": "Webhook URLs and signatures",

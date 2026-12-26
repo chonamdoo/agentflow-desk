@@ -4,6 +4,7 @@ import { Badge } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
 import { useI18n } from "@/lib/i18n";
 import {
+  type ConnectorGateState,
   configureChannelConnector,
   type ExternalConnectorStatus,
   MESSENGER_PROVIDER_LABELS,
@@ -19,9 +20,15 @@ function hasReceiveSwitch(connector: ExternalConnectorStatus): connector is Swit
   );
 }
 
-function receiveBadge({ autoReceive, pollingActive }: SwitchableConnector) {
+function receiveBadge(
+  { autoReceive, pollingActive, state }: SwitchableConnector,
+  gateBlocked: boolean,
+) {
   if (!autoReceive) {
     return { tone: "idle", icon: "idle", label: "channels.receive.off" } as const;
+  }
+  if (gateBlocked || state === "error") {
+    return { tone: "idle", icon: "queued", label: "channels.receive.notNow" } as const;
   }
   if (typeof pollingActive !== "boolean") return null;
   return pollingActive
@@ -31,14 +38,17 @@ function receiveBadge({ autoReceive, pollingActive }: SwitchableConnector) {
 
 export function TelegramReceiveSwitches({
   connectors,
+  gate,
   onReload,
 }: {
   readonly connectors: readonly ExternalConnectorStatus[];
+  readonly gate?: ConnectorGateState | null;
   readonly onReload: () => Promise<void>;
 }) {
   const { t } = useI18n();
   const [busyId, setBusyId] = useState<string | null>(null);
   const [failure, setFailure] = useState<{ id: string; reason: string } | null>(null);
+  const gateBlocked = Boolean(gate?.blocked);
   const rows = connectors.filter(hasReceiveSwitch);
   if (rows.length === 0) return null;
 
@@ -77,7 +87,12 @@ export function TelegramReceiveSwitches({
           ? `${account} · ${connector.id}`
           : account || (shared ? connector.id : null);
         const switchName = rows.length > 1 && detail ? `${name} (${detail})` : name;
-        const badge = receiveBadge(connector);
+        const badge = receiveBadge(connector, gateBlocked);
+        const help = !connector.autoReceive
+          ? t("channels.receive.offHelp")
+          : connector.boundBotCount === 0
+            ? t("channels.receive.noBotHelp")
+            : undefined;
         return (
           <div
             key={connector.id}
@@ -103,15 +118,12 @@ export function TelegramReceiveSwitches({
               ) : null}
             </div>
             <div className="card">
-              <SettingRow
-                label={t("channels.receive.label")}
-                help={connector.autoReceive ? undefined : t("channels.receive.offHelp")}
-              >
+              <SettingRow label={t("channels.receive.label")} help={help}>
                 <Switch
                   aria-label={`${switchName}: ${t("channels.receive.label")}`}
                   data-testid={`telegram-receive-switch-${connector.id}`}
                   checked={connector.autoReceive}
-                  disabled={busyId !== null}
+                  disabled={busyId !== null || gateBlocked}
                   onCheckedChange={(on) => void save(connector.id, on)}
                 />
               </SettingRow>

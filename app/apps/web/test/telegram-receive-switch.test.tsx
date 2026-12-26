@@ -44,6 +44,7 @@ interface PutCall {
 function serve(
   initial: ExternalConnectorStatus[],
   refusal?: { readonly status: number; readonly code: string; readonly message: string },
+  gateBlocked = false,
 ) {
   let connectors = initial;
   const puts: PutCall[] = [];
@@ -84,7 +85,12 @@ function serve(
       if (url.endsWith("/api/connectors")) {
         return jsonResponse({
           connectors,
-          gate: { blocked: false, code: null, hostMode: "owner", estop: false },
+          gate: {
+            blocked: gateBlocked,
+            code: gateBlocked ? "estop_active" : null,
+            hostMode: "owner",
+            estop: gateBlocked,
+          },
           mcpConnectors: [],
         });
       }
@@ -269,5 +275,34 @@ describe("Telegram receive switch", () => {
     expect(view.getByRole("switch").hasAttribute("disabled")).toBe(false);
     expect(view.getByText("Receiving")).toBeTruthy();
     expect(puts).toHaveLength(1);
+  });
+
+  it("shows not receiving and disables the switch when the channel gate is blocked", async () => {
+    const { puts } = serve([connector("tg-main", { pollingActive: true })], undefined, true);
+    renderPage();
+    const view = await row("tg-main");
+    const toggle = view.getByRole("switch");
+    expect(view.getByText("Not receiving right now")).toBeTruthy();
+    expect(view.queryByText("Receiving")).toBeNull();
+    expect(toggle.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(toggle);
+    expect(puts).toHaveLength(0);
+  });
+
+  it("shows not receiving when connector state is error even if pollingActive is true", async () => {
+    serve([connector("tg-err", { state: "error", pollingActive: true })]);
+    renderPage();
+    const view = await row("tg-err");
+    expect(view.getByText("Not receiving right now")).toBeTruthy();
+    expect(view.queryByText("Receiving")).toBeNull();
+  });
+
+  it("shows a help hint when receive is on and no bot is bound yet", async () => {
+    serve([connector("tg-unlinked", { pollingActive: true, boundBotCount: 0 })]);
+    renderPage();
+    const view = await row("tg-unlinked");
+    expect(
+      view.getByText("No bot is linked yet, so incoming messages have nowhere to go."),
+    ).toBeTruthy();
   });
 });
