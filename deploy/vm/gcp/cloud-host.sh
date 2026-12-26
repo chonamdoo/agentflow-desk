@@ -370,7 +370,7 @@ open_iap_session() {
 
 package_desk_source() {
   mkdir -p "$BUNDLE_ROOT/vm" "$BUNDLE_ROOT/desk"
-  git -C "$REPO_ROOT" archive HEAD server-rs skills | tar -C "$BUNDLE_ROOT/desk" -xf -
+  git -C "$REPO_ROOT" archive HEAD .cargo server-rs skills | tar -C "$BUNDLE_ROOT/desk" -xf -
   git -C "$REPO_ROOT" ls-files -z -- deploy/vm | COPYFILE_DISABLE=1 tar -C "$REPO_ROOT" --null -T - -cf - |
     tar -C "$BUNDLE_ROOT/vm" --strip-components=2 -xf -
 }
@@ -414,8 +414,8 @@ export CARGO_TARGET_DIR=/var/cache/afdesk/target
 export CARGO_PROFILE_DIST_LTO=false CARGO_PROFILE_DIST_CODEGEN_UNITS=16
 rustup toolchain install "$RUST_VERSION" --profile minimal >/dev/null
 
-cargo +"$RUST_VERSION" build --profile dist --locked --manifest-path "$WORK/desk/server-rs/Cargo.toml" \
-  -p af-desk-server --bin af-desk-server --bin af-desk-host
+(cd "$WORK/desk" && cargo +"$RUST_VERSION" build --profile dist --locked --manifest-path server-rs/Cargo.toml \
+  -p af-desk-server --bin af-desk-server --bin af-desk-host)
 RELEASE_BUNDLE_SHA=$(python3 -I "$WORK/vm/afdesk-release.py" pack \
   --server "$CARGO_TARGET_DIR/dist/af-desk-server" \
   --host-cli "$CARGO_TARGET_DIR/dist/af-desk-host" \

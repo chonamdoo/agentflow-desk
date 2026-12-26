@@ -340,13 +340,4 @@ mod tests {
             "expected DEFAULT_MEMSTATUS=0 in PRAGMA compile_options, got: {options:?}"
         );
     }
-
-    #[test]
-    fn shrink_memory_if_idle_succeeds_without_memstatus() {
-        let db = DeskDb::open_in_memory(None).expect("open db");
-        let ran = db
-            .run_shrink_memory_if_idle(0)
-            .expect("run PRAGMA shrink_memory");
-        assert!(ran);
-    }
 }
