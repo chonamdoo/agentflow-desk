@@ -467,7 +467,7 @@ class PersonalAssistantViewModel @Inject constructor(
                             contactPermissionStatus = current.contactPermissionStatus
                                 .takeUnless { it == DevicePermissionStatus.OFFLINE }
                                 ?: DevicePermissionStatus.EMPTY_NO_TARGET,
-                            webHandoffStatus = if (!webHandoffAvailable || current.webHandoffSessionInput.isBlank()) {
+                            webHandoffStatus = if (!webHandoffAvailable || !current.connected || !current.showWebHandoffCard || current.webHandoffSessionInput.isBlank()) {
                                 overview.webHandoffStatus
                             } else {
                                 current.webHandoffStatus
