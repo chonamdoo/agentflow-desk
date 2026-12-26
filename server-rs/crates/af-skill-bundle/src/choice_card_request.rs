@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+
+const MAX_CHOICE_CARD_SCAN_BYTES: usize = 16 * 1024;
 const PICK_AND_ANSWER: &[&str] = &[
     "골라서답",
     "골라답",
@@ -80,12 +83,12 @@ const PEOPLE: &[&str] = &[
     "응답자",
     "학생",
     "이용자",
+    "관리자",
     "사람들",
 ];
 const PLACES: &[&str] = &[
     "화면",
     "페이지",
-    "앱",
     "웹",
     "폼",
     "목록",
@@ -96,6 +99,7 @@ const PLACES: &[&str] = &[
     "팝업",
     "다이얼로그",
     "컴포넌트",
+    "버튼",
 ];
 
 fn names_a_product_user_or_place(word: &str) -> bool {
@@ -111,25 +115,60 @@ fn names_a_product_user_or_place(word: &str) -> bool {
     ) || (!word.starts_with("플랫폼") && ends_with(PLACES, &["에", "에서", "로", "으로"]))
 }
 
-fn someone_else_picks(sentence: &str, picking_starts_at: usize) -> bool {
+fn words_before_byte(sentence: &str, byte_in_compact: usize) -> Vec<&str> {
     let mut start = 0;
     let mut before = Vec::new();
     for word in sentence.split_whitespace() {
         let end = start + word.len();
-        if let Some(part) = word.get(..word.len().min(picking_starts_at.saturating_sub(start)))
+        if let Some(part) = word.get(..word.len().min(byte_in_compact.saturating_sub(start)))
             && !part.is_empty()
         {
             before.push(part);
         }
         start = end;
     }
+    before
+}
+
+fn is_pick_adverb(word: &str) -> bool {
+    matches!(
+        word,
+        "직접"
+            | "쉽게"
+            | "편하게"
+            | "바로"
+            | "간단히"
+            | "간편하게"
+            | "빠르게"
+            | "자유롭게"
+            | "미리"
+    )
+}
+
+fn someone_else_picks(before: &[&str]) -> bool {
     let mut nearest = before
-        .into_iter()
+        .iter()
+        .copied()
         .rev()
-        .filter(|word| *word != "직접")
+        .filter(|word| !is_pick_adverb(word))
         .peekable();
     nearest.next_if(|word| word.ends_with(['을', '를']));
     nearest.next().is_some_and(names_a_product_user_or_place)
+}
+
+fn why_frames_choice(before: &[&str], rest: &str) -> bool {
+    if rest.contains("왜") {
+        return true;
+    }
+    for word in before.iter().rev() {
+        if word.ends_with([',', '고']) {
+            break;
+        }
+        if *word == "왜" {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_direct_request(tail: &str) -> bool {
@@ -164,9 +203,6 @@ fn shows_or_asks(rest: &str) -> bool {
 
 fn korean_request(sentence: &str) -> bool {
     let compact = sentence.split_whitespace().collect::<String>();
-    if sentence.split_whitespace().any(|word| word == "왜") {
-        return false;
-    }
     if let Some((lead, _)) = sentence.split_once(':') {
         let lead_compact = lead.split_whitespace().collect::<String>();
         if [
@@ -181,6 +217,12 @@ fn korean_request(sentence: &str) -> bool {
             "바꿔주세요",
             "다듬어줘",
             "다듬어주세요",
+            "문구",
+            "라벨",
+            "레이블",
+            "텍스트",
+            "카피",
+            "예시",
         ]
         .iter()
         .any(|prefix| lead_compact.ends_with(prefix))
@@ -192,13 +234,23 @@ fn korean_request(sentence: &str) -> bool {
         phrases
             .iter()
             .find_map(|phrase| compact.split_once(phrase))
-            .filter(|(before, _)| !someone_else_picks(sentence, before.len()))
+            .map(|(before_compact, rest)| {
+                (
+                    words_before_byte(sentence, before_compact.len()),
+                    before_compact,
+                    rest,
+                )
+            })
+            .filter(|(before_words, _, rest)| {
+                !someone_else_picks(before_words) && !why_frames_choice(before_words, rest)
+            })
     };
-    if let Some(rest) = after(PICK_AND_ANSWER)
-        .and_then(|(_, rest)| ENABLED.iter().find_map(|ending| rest.strip_prefix(ending)))
+    if let Some((_, _, rest)) = after(PICK_AND_ANSWER)
+        && let Some(rest) = ENABLED.iter().find_map(|ending| rest.strip_prefix(ending))
     {
         if let Some(card) = rest.strip_prefix("카드로") {
             return is_direct_request(card)
+                || card.strip_prefix('해').is_some_and(is_direct_request)
                 || card.strip_prefix("만들어").is_some_and(is_direct_request)
                 || shows_or_asks(card);
         }
@@ -206,11 +258,21 @@ fn korean_request(sentence: &str) -> bool {
             || rest.strip_prefix('해').is_some_and(is_direct_request)
             || (!rest.starts_with(['하', '한']) && shows_or_asks(rest));
     }
-    if let Some((_, rest)) = after(PICK_ONLY) {
+    if let Some((before_words, _, rest)) = after(PICK_ONLY) {
+        if before_words
+            .last()
+            .is_some_and(|word| matches!(*word, "내가" | "제가"))
+            && rest.strip_prefix('해').is_some_and(is_direct_request)
+        {
+            return true;
+        }
         return !rest.starts_with(['하', '한', '해']) && shows_or_asks(rest);
     }
-    after(AS_CHOICES).is_some_and(|(before, rest)| {
+    after(AS_CHOICES).is_some_and(|(before_words, before, rest)| {
         !before.ends_with(['번', '째', '이', '그', '저'])
+            && !before_words
+                .last()
+                .is_some_and(|word| word.len() == 1 && word.as_bytes()[0].is_ascii_alphanumeric())
             && ["보여", "물어", "질문해", "제시해"]
                 .iter()
                 .find_map(|verb| rest.strip_prefix(verb))
@@ -267,11 +329,15 @@ const ENGLISH_PICK: &[&str] = &[
     "for me to pick",
     "for me to choose",
     "for me to select",
+    "to pick from",
+    "to choose from",
+    "to select from",
 ];
 
 const UI_THINGS: &[&str] = &[
     "app",
     "button",
+    "checkbox",
     "component",
     "dialog",
     "dropdown",
@@ -280,6 +346,7 @@ const UI_THINGS: &[&str] = &[
     "menu",
     "modal",
     "page",
+    "picker",
     "screen",
     "ui",
 ];
@@ -305,20 +372,44 @@ fn is_filler(word: &str) -> bool {
 
 fn wants_something_built(before_picking: &str) -> bool {
     let words = before_picking.split_whitespace().collect::<Vec<_>>();
-    let to_build = matches!(words.first(), Some(&"i" | &"i'd"))
-        && words
-            .iter()
-            .skip(2)
-            .find(|word| !matches!(**word, "you" | "it" | "to"))
-            .is_some_and(|word| ENGLISH_BUILD.contains(word));
-    let new_thing = words.iter().enumerate().any(|(at, word)| {
-        UI_THINGS.contains(word)
-            && words[at.saturating_sub(3)..at]
-                .iter()
-                .any(|word| matches!(*word, "a" | "an"))
-            && !words[..at].iter().any(|word| SEVERAL.contains(word))
-    });
-    to_build || new_thing
+    let first = words.first().copied();
+    let mut checked_to_build = false;
+    let mut seen_several = false;
+    let mut article_countdown = 0u8;
+    for (at, &word) in words.iter().enumerate() {
+        if at >= 2
+            && !checked_to_build
+            && matches!(first, Some("i" | "i'd"))
+            && !matches!(word, "you" | "it" | "to")
+        {
+            if ENGLISH_BUILD.contains(&word) {
+                return true;
+            }
+            checked_to_build = true;
+        }
+        if word == "checkboxes" && !seen_several {
+            return true;
+        }
+        if UI_THINGS.contains(&word) && article_countdown > 0 && !seen_several {
+            let is_options_container = matches!(word, "list" | "menu" | "page")
+                && words.get(at + 1) == Some(&"of")
+                && words
+                    .get(at + 2..words.len().min(at + 4))
+                    .is_some_and(|after_of| after_of.iter().any(|w| SEVERAL.contains(w)));
+            if !is_options_container {
+                return true;
+            }
+        }
+        if SEVERAL.contains(&word) {
+            seen_several = true;
+        }
+        if matches!(word, "a" | "an") {
+            article_countdown = 3;
+        } else {
+            article_countdown = article_countdown.saturating_sub(1);
+        }
+    }
+    false
 }
 
 fn english_request(sentence: &str) -> bool {
@@ -407,23 +498,67 @@ fn fence_marker(line: &str) -> Option<(char, usize)> {
     (count >= 3).then_some((ch, count))
 }
 
+fn backtick_close_positions(chars: &[char]) -> Vec<Option<usize>> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '`' {
+            let start = i;
+            while i < chars.len() && chars[i] == '`' {
+                i += 1;
+            }
+            runs.push((start, i - start));
+        } else {
+            i += 1;
+        }
+    }
+    let mut closes = vec![None; chars.len()];
+    if runs.is_empty() {
+        return closes;
+    }
+    let mut next_by_len: HashMap<usize, usize> = HashMap::new();
+    for (start, len) in runs.into_iter().rev() {
+        if let Some(&close_end) = next_by_len.get(&len) {
+            closes[start] = Some(close_end);
+        }
+        next_by_len.insert(len, start + len);
+    }
+    closes
+}
+
 fn strip_inline_quotes(line: &str) -> String {
     let chars = line.chars().collect::<Vec<_>>();
+    let has_backtick = chars.contains(&'`');
+    let backtick_closes = has_backtick.then(|| backtick_close_positions(&chars));
     let mut out = String::with_capacity(line.len());
+    let mut unclosed = [false; 5];
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
+        if ch == '`' {
+            if let Some(end_idx) = backtick_closes.as_ref().and_then(|closes| closes[i]) {
+                out.push(' ');
+                i = end_idx;
+                continue;
+            }
+            while i < chars.len() && chars[i] == '`' {
+                out.push('`');
+                i += 1;
+            }
+            continue;
+        }
         let prev = i.checked_sub(1).and_then(|idx| chars.get(idx).copied());
-        let close = match ch {
-            '`' => Some('`'),
-            '"' => Some('"'),
-            '“' => Some('”'),
-            '「' => Some('」'),
-            '『' => Some('』'),
-            '\'' if !prev.is_some_and(|c| c.is_ascii_alphanumeric()) => Some('\''),
+        let slot = match ch {
+            '"' => Some((0, '"')),
+            '“' => Some((1, '”')),
+            '「' => Some((2, '」')),
+            '『' => Some((3, '』')),
+            '\'' if !prev.is_some_and(|c| c.is_ascii_alphanumeric()) => Some((4, '\'')),
             _ => None,
         };
-        if let Some(end_ch) = close {
+        if let Some((slot_idx, end_ch)) = slot
+            && !unclosed[slot_idx]
+        {
             let mut j = i + 1;
             let mut found = None;
             while j < chars.len() {
@@ -443,6 +578,7 @@ fn strip_inline_quotes(line: &str) -> String {
                 i = end_idx + 1;
                 continue;
             }
+            unclosed[slot_idx] = true;
         }
         out.push(ch);
         i += 1;
@@ -460,10 +596,12 @@ fn strip_code_and_quotes(prompt: &str) -> String {
                 if ch == fc && count >= fcount && trimmed[count..].trim().is_empty() {
                     fence = None;
                 }
-            } else {
-                fence = Some((ch, count));
+                continue;
             }
-            continue;
+            if !(ch == '`' && trimmed[count..].contains('`')) {
+                fence = Some((ch, count));
+                continue;
+            }
         }
         if fence.is_some() || trimmed.starts_with('>') {
             continue;
@@ -474,8 +612,17 @@ fn strip_code_and_quotes(prompt: &str) -> String {
     out
 }
 
+fn bounded_prefix(prompt: &str, max_bytes: usize) -> &str {
+    let mut end = prompt.len().min(max_bytes);
+    while end > 0 && !prompt.is_char_boundary(end) {
+        end -= 1;
+    }
+    &prompt[..end]
+}
+
 pub fn requests_choice_card(prompt: &str) -> bool {
-    let normalized = prompt.to_lowercase().replace(['’', '‘'], "'");
+    let bounded = bounded_prefix(prompt, MAX_CHOICE_CARD_SCAN_BYTES);
+    let normalized = bounded.to_lowercase().replace(['’', '‘'], "'");
     strip_code_and_quotes(&normalized)
         .split(['.', '!', '?', '\n'])
         .any(|sentence| korean_request(sentence) || english_request(sentence))
@@ -550,6 +697,15 @@ mod tests {
             "I'd like 'Save' or 'Cancel', show me the options so I can pick one",
             "```rust\nlet x = 1;\n```\n어떻게 고칠지 골라서 답할 수 있게 보여 줘",
             "> 이전 제안은 길었어\n골라서 답할 수 있게 보여 줘",
+            "Give me a list of options so I can pick one",
+            "Give me a list of three options so I can pick one",
+            "Can you show me a menu of options so I can pick one",
+            "Give me options to choose from",
+            "```foo```\n골라서 답할 수 있게 보여 줘",
+            "골라서 답할 수 있게 카드로 해 줘",
+            "내가 고를 수 있게 해 줘",
+            "앱에서 골라서 답할 수 있게 보여 줘",
+            "왜 느린지 찾고 해결책을 고를 수 있게 보여 줘",
         ] {
             assert!(requests_choice_card(prompt), "{prompt}");
         }
@@ -655,8 +811,24 @@ mod tests {
             "Example: show me the options so I can pick one",
             "Explain how to let me pick from options",
             "Tell me how to let me pick from the options",
+            "``골라서 답할 수 있게 보여 줘``라는 문구를 고쳐 줘",
+            "I want a color picker so I can pick a color",
+            "I need checkboxes so I can select rows",
+            "build a dropdown menu so users can pick",
+            "관리자가 고를 수 있게 보여 줘",
+            "버튼으로 고를 수 있게 보여 줘",
+            "사용자가 쉽게 고를 수 있게 보여 줘",
+            "A 선택지로 보여 줘",
+            "버튼 문구: 골라서 답할 수 있게 보여 줘",
         ] {
             assert!(!requests_choice_card(prompt), "{prompt}");
         }
+    }
+
+    #[test]
+    fn oversized_unclosed_quotes_finish_quickly_without_matching() {
+        let start = std::time::Instant::now();
+        assert!(!requests_choice_card(&"“".repeat(256 * 1024)));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 }

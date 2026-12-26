@@ -3323,7 +3323,7 @@ pub fn infer_session_auto_skills_policy(
         let requested = [
             (turn_prompt.is_some_and(requests_behavior_qa), "qa"),
             (
-                turn_prompt.is_some_and(requests_choice_card),
+                enabled && turn_prompt.is_some_and(requests_choice_card),
                 "a2ui-express",
             ),
         ];
