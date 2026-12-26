@@ -1117,6 +1117,7 @@ fn exhaustive_mobile_read_routes_declare_project_scope_policy() {
         "/api/v1/responses",
         "/api/voice",
         "/api/ws/browser",
+        "/api/ws/live-surface",
     ];
     for known in ["/api/activity", "/api/snapshot", "/api/settings"] {
         assert!(

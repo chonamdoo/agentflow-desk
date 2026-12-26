@@ -800,6 +800,10 @@ impl ServerState {
         batch2_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_live_browser(live_browser.clone());
+        let live_surfaces_revoke = Arc::clone(&batch3_state.live_surfaces);
+        batch2_state.set_mobile_revoke_hook(Arc::new(move |device_id| {
+            live_surfaces_revoke.revoke_tickets_for_mobile_session(device_id);
+        }));
         batch3_state.set_lsp_manager(Some(Arc::clone(&lsp_manager)));
         if config.legacy_upstream.is_none() {
             power_gate.refresh().await;
@@ -2756,6 +2760,7 @@ where
     if let Some(manager) = &state.live_browser {
         manager.shutdown().await;
     }
+    state.batch3_state.live_surfaces.shutdown().await;
     state.batch3_state.work_tasks().stopped().await;
     state.lsp_manager.shutdown().await;
     state.batch4_state.pty_sessions.shutdown_all().await;
@@ -3846,6 +3851,58 @@ async fn handle_http_request(
 
     let ingress_mode = ctx.ingress_mode;
     let ticket_subscription = std::sync::OnceLock::new();
+    let live_surface_ticket = std::sync::OnceLock::new();
+    let live_surface_ticket_check = |ticket: &str,
+                                     surface_id: &str,
+                                     request_host: Option<&str>,
+                                     request_origin: Option<&str>|
+     -> Option<String> {
+        let expected_binding = match &ingress_mode {
+            IngressMode::Local => crate::live_surface_sessions::TicketBinding::Local,
+            IngressMode::TailscaleServe { host } => {
+                crate::live_surface_sessions::TicketBinding::TailscaleServe {
+                    bound_host: host.clone(),
+                }
+            }
+            IngressMode::SshAttach { .. } => {
+                crate::live_surface_sessions::TicketBinding::SshAttach {
+                    bound_origin: request_origin?.to_owned(),
+                }
+            }
+        };
+        let verified = state.batch3_state.live_surfaces.take_ticket_for_ingress(
+            ticket,
+            surface_id,
+            &expected_binding,
+            request_host,
+            |candidate| {
+                if candidate.actor.starts_with("mobile:") {
+                    let Some(mobile_sid) = candidate.mobile_session_id.as_deref() else {
+                        return false;
+                    };
+                    if state
+                        .batch2_state
+                        .verified_mobile_session_by_id(mobile_sid)
+                        .is_none()
+                    {
+                        return false;
+                    }
+                }
+                if let Some(attach_sid) = candidate.actor.strip_prefix("ssh_attach:")
+                    && state
+                        .ssh_attach
+                        .session_subscription(attach_sid)
+                        .is_none_or(|sub| !sub.is_active())
+                {
+                    return false;
+                }
+                true
+            },
+        )?;
+        let actor = verified.actor.clone();
+        live_surface_ticket.set(verified).ok()?;
+        Some(actor)
+    };
     let ticket_check = |ticket: &str| match &ingress_mode {
         IngressMode::TailscaleServe { host } => state
             .batch2_state
@@ -3871,12 +3928,14 @@ async fn handle_http_request(
     let verifiers = if state.upstream.is_none() && state.db.is_some() {
         AuthVerifiers {
             ws_ticket: Some(&ticket_check),
+            live_surface_ticket: Some(&live_surface_ticket_check),
             cds_bearer: Some(&cds_check),
             attach_cookie: Some(&attach_check),
         }
     } else if state.upstream.is_none() {
         AuthVerifiers {
             ws_ticket: None,
+            live_surface_ticket: None,
             cds_bearer: None,
             attach_cookie: Some(&attach_check),
         }
@@ -3947,7 +4006,10 @@ async fn handle_http_request(
                 drain_early_body(&parts.headers, body).await;
                 ctx.chunk_watch.prune_before(req_id + 1);
                 if is_ws_upgrade {
-                    if resp.status() == StatusCode::FORBIDDEN {
+                    if resp.status() == StatusCode::FORBIDDEN
+                        || (resp.status() == StatusCode::UNAUTHORIZED
+                            && decoded_path == af_protocol::live_surface::LIVE_SURFACE_WS_PATH)
+                    {
                         return Ok(ws_capability_rejected_response(
                             boxed_response(resp),
                             is_head,
@@ -4279,9 +4341,39 @@ async fn handle_http_request(
             }
             return Ok(resp);
         }
+        let live_surface_verified = live_surface_ticket.into_inner();
         let mobile_ticket = ticket_subscription.get().map(|(id, _)| id.clone());
-        let mobile_bearer = auth_parts.actor.starts_with("mobile:");
-        let ws_subscription = if mobile_bearer {
+        let mobile_bearer =
+            live_surface_verified.is_none() && auth_parts.actor.starts_with("mobile:");
+        let ws_subscription = if let Some(ref ls_ticket) = live_surface_verified {
+            if let Some(mobile_sid) = ls_ticket.mobile_session_id.as_deref() {
+                let Some(session) = state
+                    .batch2_state
+                    .mobile_subscription_by_id(mobile_sid)
+                    .filter(crate::auth::SessionSubscription::is_active)
+                else {
+                    return Ok(ws_rejected_response(
+                        empty_status_response(StatusCode::UNAUTHORIZED),
+                        is_head,
+                    ));
+                };
+                Some(session)
+            } else if let Some(attach_sid) = ls_ticket.actor.strip_prefix("ssh_attach:") {
+                let Some(session) = state
+                    .ssh_attach
+                    .session_subscription(attach_sid)
+                    .filter(crate::auth::SessionSubscription::is_active)
+                else {
+                    return Ok(ws_rejected_response(
+                        empty_status_response(StatusCode::UNAUTHORIZED),
+                        is_head,
+                    ));
+                };
+                Some(session)
+            } else {
+                None
+            }
+        } else if mobile_bearer {
             let Some(session) = bearer_token(&parts)
                 .and_then(|token| state.batch2_state.mobile_subscription(token))
                 .filter(crate::auth::SessionSubscription::is_active)
@@ -4320,7 +4412,22 @@ async fn handle_http_request(
                 None => None,
             }
         };
-        let ws_project_scope = if let Some(session_id) = mobile_ticket.as_deref() {
+        let ws_project_scope = if let Some(ref ls_ticket) = live_surface_verified {
+            if let Some(mobile_sid) = ls_ticket.mobile_session_id.as_deref() {
+                let Some(verified) = state.batch2_state.verified_mobile_session_by_id(mobile_sid)
+                else {
+                    return Ok(ws_rejected_response(
+                        empty_status_response(StatusCode::UNAUTHORIZED),
+                        is_head,
+                    ));
+                };
+                crate::approved_recall::RecallProjectScope::from_allowed(Some(
+                    verified.allowed_project_ids,
+                ))
+            } else {
+                crate::approved_recall::RecallProjectScope::Unrestricted
+            }
+        } else if let Some(session_id) = mobile_ticket.as_deref() {
             let Some(verified) = state.batch2_state.verified_mobile_session_by_id(session_id)
             else {
                 return Ok(ws_rejected_response(
@@ -4394,6 +4501,19 @@ async fn handle_http_request(
                 db,
                 realtime: &state.batch4_state,
                 live_browser: state.live_browser.as_ref(),
+                live_surfaces: &state.batch3_state.live_surfaces,
+                live_surface_subscription: (live_surface_verified.is_some())
+                    .then(|| ws_subscription.clone())
+                    .flatten(),
+                live_surface_allowed_projects: (live_surface_verified.is_some()).then(|| {
+                    let b2 = Arc::clone(&state.batch2_state);
+                    Arc::new(move |mobile_sid: &str| {
+                        b2.verified_mobile_session_by_id(mobile_sid)
+                            .map(|verified| verified.allowed_project_ids)
+                    })
+                        as crate::routes_batch4::live_surface_ws::AllowedProjectsResolver
+                }),
+                live_surface_ticket: live_surface_verified,
                 data_dir: state.data_dir.as_deref(),
                 server_version: &state.config.version,
                 on_upgrade,
