@@ -79,6 +79,9 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await main.getByRole("button", { name: "전송", exact: true }).click();
     const reply = main.getByText("정원에서 신청한 사람 수를 빼요.", { exact: true });
     await expect(reply).toBeVisible();
+    await expect(main.locator('[data-part="msg"][data-sender="user"]').first()).toBeVisible();
+    await expect(main.locator('[data-part="msg"][data-sender="assistant"]').first()).toBeVisible();
+    await expect(main.locator('[data-part="input"]').first()).toBeVisible();
     await expect.poll(async () => turnCount(session.id)).toBe(1);
 
     await reply.hover();

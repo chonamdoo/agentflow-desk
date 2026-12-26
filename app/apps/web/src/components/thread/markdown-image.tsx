@@ -76,7 +76,7 @@ export function MarkdownImage({ srcSet: _srcSet, sizes: _sizes, ...props }: Imag
           type="button"
           aria-label={t("markdownImage.loadFrom", { host: remote.host })}
           disabled={state === "loading"}
-          className="shrink-0 rounded px-1.5 py-0.5 font-medium text-primary hover:bg-primary/10 focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-60"
+          className="nara-focus-inset shrink-0 rounded-[var(--r-sm)] px-1.5 py-0.5 font-medium text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:opacity-60"
           onClick={() => void load(remote.url)}
         >
           {state === "loading"
