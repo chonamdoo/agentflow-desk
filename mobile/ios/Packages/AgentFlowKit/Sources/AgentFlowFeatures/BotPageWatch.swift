@@ -64,13 +64,24 @@ struct BotPageWatch: ViewModifier {
 
     private func listen() async {
         guard isActive, shown != nil, let source = client as? any BotPageSignalSource else { return }
+        var recheckTask: Task<Void, Never>?
+        defer { recheckTask?.cancel() }
         for await signal in source.pageSignals() {
+            if Task.isCancelled { break }
             switch signal {
             case .reconnected:
-                await recheck()
+                recheckTask?.cancel()
+                recheckTask = Task { @MainActor in await recheck() }
             case .changed(let botId, let changed, let revoked):
                 guard changed == pageId, botId == shown?.page.botId else { continue }
-                if revoked { hide(code: "page_revoked") } else { await recheck() }
+                if revoked {
+                    recheckTask?.cancel()
+                    recheckTask = nil
+                    hide(code: "page_revoked")
+                } else {
+                    recheckTask?.cancel()
+                    recheckTask = Task { @MainActor in await recheck() }
+                }
             }
         }
     }

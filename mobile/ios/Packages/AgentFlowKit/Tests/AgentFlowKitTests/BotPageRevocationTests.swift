@@ -1,7 +1,9 @@
 #if os(macOS)
 @testable import AgentFlowData
+@testable import AgentFlowDesignSystem
 @testable import AgentFlowDomain
 @testable import AgentFlowFeatures
+import AppKit
 import SwiftUI
 import XCTest
 
@@ -387,6 +389,80 @@ final class BotPageRevocationTests: XCTestCase {
         XCTAssertLessThanOrEqual(deadline.remaining(at: phone.addingTimeInterval(-3_600), instant: start + .seconds(120)), .zero)
         XCTAssertNil(BotPageDeadline(expiresAt: nil, serverDate: serverDate, requestedAt: phone, requestedInstant: start))
         XCTAssertEqual(BotPageDeadline.recheckInterval, .seconds(15))
+    }
+
+    func testRevokedSignalClosesImmediatelyEvenWhileRecheckIsHeld() async throws {
+        let opened = try await open(bundle("봄 모집 명단"))
+        defer { opened.screen.close() }
+        let held = "desk.tail.ts.net \(route)"
+        opened.desk.server.hold(held)
+        defer { opened.desk.server.release(held) }
+        opened.socket.push(action: "updated", pageId: "pg", seq: 1)
+        await waitForScreen("보류된 재확인") { opened.desk.server.waiting(held) == 1 }
+        opened.socket.push(action: "revoked", pageId: "pg", seq: 2)
+        await waitForRefusal(opened)
+        XCTAssertNil(opened.viewModel.selectedPageBundle)
+        XCTAssertEqual(opened.viewModel.pageBundleError, "철회된 문서입니다. 재접근이 거절되었습니다.")
+        opened.desk.server.release(held)
+        try await Task.sleep(for: .milliseconds(100))
+        opened.screen.settle()
+        XCTAssertNil(opened.viewModel.selectedPageBundle)
+        XCTAssertNotNil(opened.screen.element(refusal))
+    }
+
+    func testRevokedAndOpenPageRenderAt320InLightAndDark() async throws {
+        guard let outDir = ProcessInfo.processInfo.environment["AF_CAPTURE_PAGE_REVOKED_DIR"],
+              !outDir.isEmpty else {
+            return
+        }
+        try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+        let loaded = try await load(bundle("봄 모집 명단\\n\\n확인용 본문입니다."))
+        let summary = BotPageSummary(pageId: "pg", botId: "b", title: "주간 소식")
+
+        func capture(name: String, scheme: ColorScheme) throws {
+            let palette = AgentFlowPalette.resolved(for: scheme)
+            let root = BotPageBundleViewerSheet(
+                botName: "소식 봇",
+                pageSummary: summary,
+                canMutate: true,
+                mutationDisabledReason: nil,
+                viewModel: loaded.viewModel,
+                client: loaded.client
+            )
+            .environment(\.colorScheme, scheme)
+            .background(palette.bg)
+            let hosting = NSHostingView(rootView: root)
+            let frame = NSRect(x: 0, y: 0, width: 320, height: 600)
+            hosting.frame = frame
+            let window = NSWindow(
+                contentRect: frame,
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+            window.contentView = hosting
+            window.orderFrontRegardless()
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+                window.orderOut(nil)
+                XCTFail("Failed to allocate bitmap rep for \(name)")
+                return
+            }
+            hosting.cacheDisplay(in: hosting.bounds, to: rep)
+            window.orderOut(nil)
+            let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            let url = URL(fileURLWithPath: outDir).appendingPathComponent(name)
+            try png.write(to: url)
+            XCTAssertGreaterThan(png.count, 1000)
+        }
+
+        try capture(name: "page-open-light-320.png", scheme: .light)
+        try capture(name: "page-open-dark-320.png", scheme: .dark)
+        loaded.viewModel.hidePageBundle(pageId: "pg", reason: "철회된 문서입니다. 재접근이 거절되었습니다.")
+        try capture(name: "page-revoked-light-320.png", scheme: .light)
+        try capture(name: "page-revoked-dark-320.png", scheme: .dark)
     }
 }
 #endif
