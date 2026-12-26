@@ -218,6 +218,18 @@ public struct ApprovalsListResponseDTO: Decodable, Sendable {
         public let descriptor: DescriptorDTO?
         public let summary: ApprovalSummaryDTO?
         public let sendPreview: OutboundSendPreviewDTO?
+        public let status: String?
+        public let botId: String?
+        public let botName: String?
+        public let runId: String?
+        public let actionId: String?
+        public let actionClass: String?
+        public let payloadSha256: String?
+        public let reversible: Bool?
+        public let tainted: Bool?
+        public let policyEpoch: Int?
+        public let createdAt: FlexibleTimestamp?
+        public let expiresAt: FlexibleTimestamp?
     }
 
     public let approvals: [ApprovalItemDTO]
@@ -365,6 +377,14 @@ public struct InboxItemDTO: Decodable, Sendable {
     public let sessionId: String?
     public let requestId: String?
     public let createdAt: FlexibleTimestamp?
+    let resolution: JsonValue?
+
+    var runAction: RunActionTarget? {
+        let af = resolution?.objectValue?["af"]?.objectValue
+        return RunActionMapper.target(af?["body"]?.objectValue, action: af?["action"]?.objectValue)
+    }
+
+    var isRunApproval: Bool { resolution?.objectValue?["af"]?.objectValue != nil }
 }
 
 public struct RuntimeApprovalResponseDTO: Encodable, Sendable {
@@ -487,6 +507,7 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
     public let af: AfStateDTO?
     public let settings: DeskSettingsDTO?
     public let capabilities: CapabilitiesEnvelopeDTO?
+    public let providers: [ProviderDescriptorDTO]?
 }
 
 public struct SessionItemDTO: Decodable, Sendable {
@@ -527,6 +548,38 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
     public let session: SnapshotResponseDTO.SessionDTO?
     public let items: [SessionItemDTO]?
     public let queuedMessages: [QueuedMessageDTO]?
+    public let activeTodoPlan: ActiveTodoPlan?
+
+    private enum CodingKeys: String, CodingKey {
+        case session
+        case items
+        case queuedMessages
+        case activeTodoPlan
+    }
+
+    public init(
+        session: SnapshotResponseDTO.SessionDTO?,
+        items: [SessionItemDTO]?,
+        queuedMessages: [QueuedMessageDTO]?,
+        activeTodoPlan: ActiveTodoPlan? = nil
+    ) {
+        self.session = session
+        self.items = items
+        self.queuedMessages = queuedMessages
+        self.activeTodoPlan = activeTodoPlan
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.session = try container.decodeIfPresent(SnapshotResponseDTO.SessionDTO.self, forKey: .session)
+        self.items = try container.decodeIfPresent([SessionItemDTO].self, forKey: .items)
+        self.queuedMessages = try container.decodeIfPresent([QueuedMessageDTO].self, forKey: .queuedMessages)
+        do {
+            self.activeTodoPlan = try container.decodeIfPresent(ActiveTodoPlan.self, forKey: .activeTodoPlan)
+        } catch {
+            self.activeTodoPlan = nil
+        }
+    }
 
     static func isolatingGenuiBlocks(
         in data: Data, decode: (Data) throws -> SessionDetailResponseDTO
@@ -539,7 +592,12 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         guard var items, items.contains(where: { $0.item?.objectValue?["genuiBlocks"] != nil }) else { return self }
         let isAligned = sources.count == items.count
         for index in items.indices { items[index].genuiSource = .response(isAligned ? sources[index] : nil) }
-        return SessionDetailResponseDTO(session: session, items: items, queuedMessages: queuedMessages)
+        return SessionDetailResponseDTO(
+            session: session,
+            items: items,
+            queuedMessages: queuedMessages,
+            activeTodoPlan: activeTodoPlan
+        )
     }
 }
 
@@ -735,7 +793,9 @@ enum DtoMapper {
 
     static func mapApproval(
         _ dto: ApprovalsListResponseDTO.ApprovalItemDTO,
-        card: ApprovalsListResponseDTO.NeedsYouCardDTO? = nil
+        card: ApprovalsListResponseDTO.NeedsYouCardDTO? = nil,
+        previewWire: String? = nil,
+        awaitingSend: Bool = false
     ) -> ApprovalRequest {
         let createdAt = dto.createdAt?.date ?? Date()
         let expiresAt = dto.expiresAt?.date ?? createdAt.addingTimeInterval(300)
@@ -760,11 +820,12 @@ enum DtoMapper {
             createdAt: createdAt,
             expiresAt: expiresAt,
             summary: mapSummary(dto.summary ?? card?.summary),
-            sendPreview: (dto.sendPreview ?? card?.sendPreview).map(mapSendPreview)
+            sendPreview: (dto.sendPreview ?? card?.sendPreview).map { mapSendPreview($0, wireJson: previewWire) },
+            awaitingSend: awaitingSend
         )
     }
 
-    static func mapSendPreview(_ dto: OutboundSendPreviewDTO) -> OutboundSendPreview {
+    static func mapSendPreview(_ dto: OutboundSendPreviewDTO, wireJson: String? = nil) -> OutboundSendPreview {
         OutboundSendPreview(
             connectorId: dto.connectorId,
             kind: dto.kind,
@@ -775,7 +836,8 @@ enum DtoMapper {
             attachmentCount: dto.attachmentCount ?? (dto.attachmentSha256s?.count ?? 0),
             attachmentSha256s: dto.attachmentSha256s ?? [],
             threadId: dto.threadId,
-            payloadSha256: dto.payloadSha256
+            payloadSha256: dto.payloadSha256,
+            wireJson: wireJson
         )
     }
 
@@ -817,7 +879,9 @@ enum DtoMapper {
             tainted: false,
             policyEpoch: 1,
             createdAt: createdAt,
-            expiresAt: createdAt.addingTimeInterval(3600)
+            expiresAt: createdAt.addingTimeInterval(3600),
+            runAction: dto.runAction,
+            needsRunScreen: dto.isRunApproval && dto.runAction == nil
         )
     }
 
@@ -2035,6 +2099,7 @@ extension DtoMapper {
             session: session,
             messages: messages,
             reportedTodoLists: reportedTodoLists,
+            activeTodoPlan: dto.activeTodoPlan,
             observedSubagents: observedSubagents,
             userQuestions: mapSessionUserQuestions(sortedItems) { mapSessionItem($0)?.id },
             queuedMessages: queuedMessages
