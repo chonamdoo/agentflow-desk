@@ -1174,20 +1174,34 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     let sym_skill_link = data_dir.join("skill-sources/sym-ops-check");
     symlink(&outside_skill, &sym_skill_link).expect("symlink skill");
 
+    let installed_skill = data_dir.join("bots/bot-disk/skills/ops-check");
+    fs::create_dir_all(installed_skill.join("references")).expect("installed skill refs");
+    fs::copy(skill_src.join("SKILL.md"), installed_skill.join("SKILL.md"))
+        .expect("copy installed SKILL.md");
+    fs::copy(
+        skill_src.join("references/guide.md"),
+        installed_skill.join("references/guide.md"),
+    )
+    .expect("copy installed guide.md");
+
+    let data_dir_str = data_dir.to_string_lossy().to_string();
+    let outside_dir_str = outside_dir.to_string_lossy().to_string();
+
     let (st, outside_act) = http_req(
         base,
         token,
         Method::POST,
         "/api/bots/bot-disk/skills/activate",
         Some(json!({
-            "runId": disk_run_id,
             "skillId": "ops-check",
             "skillDir": outside_skill.to_string_lossy()
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-    assert_eq!(outside_act["error"]["code"], "path_escape");
+    assert_eq!(st, StatusCode::OK, "{outside_act}");
+    assert_eq!(outside_act["treeSha256"], disk_tree_sha);
+    assert!(!outside_act.to_string().contains(&data_dir_str));
+    assert!(!outside_act.to_string().contains(&outside_dir_str));
 
     let (st, traversal_act) = http_req(
         base,
@@ -1195,15 +1209,19 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         Method::POST,
         "/api/bots/bot-disk/skills/activate",
         Some(json!({
-            "runId": disk_run_id,
             "skillId": "ops-check",
             "skillDir": format!("{}/skill-sources/../outside/evil-skill", data_dir.display())
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-    assert_eq!(traversal_act["error"]["code"], "path_escape");
+    assert_eq!(st, StatusCode::OK, "{traversal_act}");
+    assert_eq!(traversal_act["treeSha256"], disk_tree_sha);
+    assert!(!traversal_act.to_string().contains(&data_dir_str));
+    assert!(!traversal_act.to_string().contains(&outside_dir_str));
 
+    let installed_backup = data_dir.join("bots/bot-disk/skills/.ops-check-backup");
+    fs::rename(&installed_skill, &installed_backup).expect("backup installed skill");
+    symlink(&outside_skill, &installed_skill).expect("symlink installed skill");
     let (st, sym_act) = http_req(
         base,
         token,
@@ -1211,15 +1229,18 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         "/api/bots/bot-disk/skills/activate",
         Some(json!({
             "runId": disk_run_id,
-            "skillId": "ops-check",
-            "skillDir": sym_skill_link.to_string_lossy()
+            "skillId": "ops-check"
         })),
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(sym_act["error"]["code"], "symlink_rejected");
+    assert!(!sym_act.to_string().contains(&data_dir_str));
+    assert!(!sym_act.to_string().contains(&outside_dir_str));
+    fs::remove_file(&installed_skill).expect("remove installed symlink");
+    fs::rename(&installed_backup, &installed_skill).expect("restore installed skill");
 
-    fs::write(skill_src.join("references/guide.md"), "Guide v2\n").expect("1-byte tamper");
+    fs::write(installed_skill.join("references/guide.md"), "Guide v2\n").expect("1-byte tamper");
     let (st, tamper_act) = http_req(
         base,
         token,
@@ -1227,14 +1248,14 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         "/api/bots/bot-disk/skills/activate",
         Some(json!({
             "runId": disk_run_id,
-            "skillId": "ops-check",
-            "skillDir": skill_src.to_string_lossy()
+            "skillId": "ops-check"
         })),
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(tamper_act["error"]["code"], "skill_tree_tampered");
-    fs::write(skill_src.join("references/guide.md"), "Guide v1\n").expect("restore guide.md");
+    assert!(!tamper_act.to_string().contains(&data_dir_str));
+    fs::write(installed_skill.join("references/guide.md"), "Guide v1\n").expect("restore guide.md");
 
     let (st, act_ok) = http_req(
         base,
@@ -1243,8 +1264,7 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         "/api/bots/bot-disk/skills/activate",
         Some(json!({
             "runId": disk_run_id,
-            "skillId": "ops-check",
-            "skillDir": skill_src.to_string_lossy()
+            "skillId": "ops-check"
         })),
     )
     .await;
@@ -1253,6 +1273,7 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     assert_eq!(act_ok["alreadyActive"], false);
     assert_eq!(act_ok["seq"], 1);
     assert_eq!(act_ok["treeSha256"], disk_tree_sha);
+    assert!(!act_ok.to_string().contains(&data_dir_str));
 
     let (st, bad_bots_root) = http_req(
         base,
@@ -1355,7 +1376,7 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     assert_eq!(mat_ok["skills"][0]["skillId"], "ops-check");
     assert_eq!(mat_ok["skills"][0]["treeSha256"], disk_tree_sha);
 
-    let materialized_skill_dir = mat_ok["skills"][0]["botSkillDir"]
+    let _ = mat_ok["skills"][0]["botSkillDir"]
         .as_str()
         .expect("botSkillDir");
     let (st, act_materialized) = http_req(
@@ -1365,14 +1386,14 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
         "/api/bots/bot-disk/skills/activate",
         Some(json!({
             "runId": disk_run_id,
-            "skillId": "ops-check",
-            "skillDir": materialized_skill_dir
+            "skillId": "ops-check"
         })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(act_materialized["alreadyActive"], true);
     assert_eq!(act_materialized["treeSha256"], disk_tree_sha);
+    assert!(!act_materialized.to_string().contains(&data_dir_str));
 
     let home_guide = data_dir.join("bots/bot-disk/skills/ops-check/references/guide.md");
     let claude_guide = session_dir.join(".claude/skills/ops-check/references/guide.md");
@@ -1416,6 +1437,7 @@ const SCRIPT_TOKEN: &str = "4axis-script-token-0123456789abcdef";
 
 struct ScriptRig {
     port: u16,
+    data_dir: PathBuf,
     skill_dir: PathBuf,
     text_skill_dir: PathBuf,
 }
@@ -1449,7 +1471,7 @@ impl ScriptRig {
             legacy_upstream: None,
             shadow_log: None,
             lock_home,
-            data_dir: Some(data_dir),
+            data_dir: Some(data_dir.clone()),
             web_dir: None,
             migrations_dir: Some(migrations_dir()),
             version: "0.2.0-test".to_string(),
@@ -1462,6 +1484,7 @@ impl ScriptRig {
         let srv = spawn_server(config, None).await.expect("spawn server");
         let rig = Self {
             port: srv.port(),
+            data_dir,
             skill_dir,
             text_skill_dir,
         };
@@ -1528,6 +1551,19 @@ impl ScriptRig {
 
     async fn pin(&self, bot: &str, skill_id: &str, skill_dir: &Path) {
         let (tree_sha256, files) = compute_skill_tree_sha256(skill_dir).expect("tree sha");
+        let dest = self
+            .data_dir
+            .join("bots")
+            .join(bot)
+            .join("skills")
+            .join(skill_id);
+        for file in &files {
+            let target = dest.join(&file.rel_path);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).expect("create skill parent");
+            }
+            fs::copy(skill_dir.join(&file.rel_path), &target).expect("copy skill file");
+        }
         self.ok(
             Method::POST,
             &format!("/api/bots/{bot}/skills"),
@@ -1575,17 +1611,10 @@ impl ScriptRig {
     }
 
     async fn activate(&self, token: &str, bot: &str) -> (StatusCode, Value) {
-        self.activate_skill(token, bot, "sk-script", &self.skill_dir)
-            .await
+        self.activate_skill(token, bot, "sk-script").await
     }
 
-    async fn activate_skill(
-        &self,
-        token: &str,
-        bot: &str,
-        skill_id: &str,
-        skill_dir: &Path,
-    ) -> (StatusCode, Value) {
+    async fn activate_skill(&self, token: &str, bot: &str, skill_id: &str) -> (StatusCode, Value) {
         let run = self
             .ok(
                 Method::POST,
@@ -1601,8 +1630,7 @@ impl ScriptRig {
             &format!("/api/bots/{bot}/skills/activate"),
             Some(json!({
                 "runId": run["runId"],
-                "skillId": skill_id,
-                "skillDir": skill_dir.to_string_lossy()
+                "skillId": skill_id
             })),
         )
         .await
@@ -1730,16 +1758,14 @@ async fn skill_script_approvals_follow_the_projects_of_the_phone() {
             StatusCode::FORBIDDEN,
             "project_forbidden",
             "project_forbidden",
-            StatusCode::OK,
-            None,
+            StatusCode::FORBIDDEN,
+            Some("project_forbidden"),
         ),
     ] {
         let (st, refused) = rig.activate(&limited, bot).await;
         assert_eq!(st, status, "{refused}");
         assert_eq!(refused["error"]["code"], by_bot, "{refused}");
-        let (st, text) = rig
-            .activate_skill(&limited, bot, "sk-text", &rig.text_skill_dir)
-            .await;
+        let (st, text) = rig.activate_skill(&limited, bot, "sk-text").await;
         assert_eq!(st, text_status, "a skill without scripts: {text}");
         assert_eq!(text["error"]["code"].as_str(), text_code, "{text}");
         let id = approval["approvalId"].as_str().expect("approvalId");

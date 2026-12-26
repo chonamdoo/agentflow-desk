@@ -1713,6 +1713,7 @@ gates:
 - **스크립트가 든 스킬의 승인 유지(#2714).** 실행 파일이나 스크립트가 든 스킬은 `status = 'approved'`인 승인이 있을 때만 활성화한다. 이 승인은 위 1회 소비의 예외다. 활성화해도 소비하지 않으며, 같은 봇·스킬·파일 내용(`payload_sha256`)과 정책 번호(`policy_epoch`)가 그대로인 동안 유지한다. 승인 요청의 만료 시각은 승인하기 전까지만 적용한다. 파일 내용이나 정책 번호가 바뀌면 다시 승인을 요청한다.
   - 승인 요청은 서버만 만든다. 승인이 없으면 `POST /api/bots/:id/skills/activate`는 스킬을 활성화하지 않고 `403 script_execution_not_approved`와 `approval`을 돌려준다. 승인 카드의 `skillScript`는 `{ skillId, skillName, treeSha256, files: [{ relPath, sha256, bytes }], keptUntil: "content_or_policy_change" }`이다.
   - 소유자와 `mobile:standard`가 승인할 수 있다. 프로젝트가 제한된 모바일 세션은 허용된 프로젝트에 속한 봇의 카드만 보고 결정한다. `mobile:readonly`는 결정할 수 없다.
+- **스킬 화면에서 켜기(`#2714`).** `POST /api/bots/:id/skills/activate`는 `skillId`로 켠다. 서버가 그 봇의 설치된 스킬 폴더를 스스로 찾고, `GET /api/bots/:id/skills`와 이 요청의 응답·오류에는 서버 PC의 경로를 싣지 않는다. 그래서 `skillDir`은 주지도 받지도 않는다. `runId`는 선택이다. 보내면 그 봇의 있는 실행만 받는다. 안 보내면 서버가 감사용 실행 기록을 만들어 묶고, 그 기록은 모델 호출이나 작업을 시작하지 않는다. 부를 수 있는 쪽은 소유자, `ssh-attach`, `mobile:standard`(허용된 프로젝트의 봇)이고 `mobile:readonly`는 `403`이다. 승인 소비 규칙은 위 항목 그대로다.
 - **일반 워크플로의 코딩 위임(#2328, B10).** `delegate_af`의 `approved=true`는 해당 단계의 코딩 위임 실행을 한 번 허가한다. 승인 소비만으로 `completed_steps`, `current_step_index`를 증가시키거나 단계 `succeeded`, 실행 `SUCCEEDED`를 기록하지 않는다.
   - 실행은 시작 시 `definition_version`과 `definition_sha256`을 고정한다. 승인 소비와 위임 완료 반영은 각각 같은 쓰기 트랜잭션 안에서 현재 정의, 봇, 단계 인덱스·종류·이름, 인계 세대의 일치를 검사한다. 정의 변경·삭제·재등록은 기존 인계의 실행 권한을 무효화한다.
   - `state_json`의 저장된 UTF-8 원문에 대한 SHA-256이 `state_sha256`과 일치해야 한다. 불일치, JSON 손상, 객체 형식 위반은 실행을 거절한다. 빈 객체 대체와 손상 상태의 재해싱을 금지한다.
@@ -4725,6 +4726,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-25 · #3409 저절로 나가는 줄 선 말의 권한 (§7.4)
 
 §7.4에 저절로 나가는 줄 선 말의 권한 항목을 더했다. 까닭: `#671`에서 정한 규칙(`§30.5`: 출처를 모르는 턴은 가장 좁은 값(`Absent`·무인)으로 판정한다)이 줄 선 말에도 적용되는데 §7.4에는 적혀 있지 않았다. 코드와 동작은 바꾸지 않았다. 닿는 패키지는 `af-desk-server`다.
+
+### 2026-12-25 · #2714 스킬 화면에서 켜기 (§26.2)
+
+`POST /api/bots/:id/skills/activate`가 `skillId`만으로 켜지게 했다. 까닭: 앱은 서버 PC의 폴더 경로를 모르고 실행 기록도 없어 스킬 화면에서 켤 수 없었다(`#2714`). `skillDir`은 받지 않고 `runId`는 선택이며, 부를 수 있는 쪽을 소유자·`ssh-attach`·`mobile:standard`로 정했다. 소유자 승인은 2026-12-25다. 닿는 패키지는 `af-desk-db`, `af-desk-server`다.
 
 ### 2026-12-23 · #2586 새 프로바이더의 봇 연결
 
