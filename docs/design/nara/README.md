@@ -1,6 +1,6 @@
 # Nara 시안
 
-네 앱(웹, Mac, iPhone, Android)이 따를 화면 기준입니다. [#3211](https://github.com/chonamdoo/agentflow-desk/issues/3211)에서 관리합니다. 새로 만들거나 크게 바꾸는 화면은 이 시안을 따릅니다. 앱에 아직 적용하지 않은 화면은 그때까지 [지금 시안](../../../design/ui/agentflow/index.html)이 기준입니다. `index.html`을 브라우저로 열면 오프라인에서도 봅니다.
+네 앱(웹, Mac, iPhone, Android)이 따를 유일한 화면 시안 기준입니다. [#3211](https://github.com/chonamdoo/agentflow-desk/issues/3211)에서 관리합니다. 모든 화면 기준은 이 폴더(`docs/design/nara/`)를 따릅니다. `index.html`을 브라우저로 열면 오프라인에서도 봅니다.
 
 | 파일 | 내용 |
 | --- | --- |

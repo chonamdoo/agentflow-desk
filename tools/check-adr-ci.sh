@@ -1183,8 +1183,8 @@ run_stage_10() {
   fi
 
   if [ "$run_all" -eq 1 ] || stage10_substep_is_selected gallery_tokens; then
-    if ! node "$REPO_ROOT/docs/design/agentflow-1215/generate-tokens.mjs" --check; then
-      echo "check-adr-ci.sh: Stage 10 failed (run node docs/design/agentflow-1215/generate-tokens.mjs)" >&2
+    if ! node "$REPO_ROOT/tools/generate-mobile-tokens.mjs" --check; then
+      echo "check-adr-ci.sh: Stage 10 failed (run node tools/generate-mobile-tokens.mjs)" >&2
       exit 1
     fi
   else
