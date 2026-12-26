@@ -464,6 +464,12 @@ screens! {
         frame: Center,
         required: [Typical, Empty, Dense, LongText, Blocked, Busy],
     },
+    NaraSettings => {
+        key: "nara.settings",
+        entries: fixtures::nara_settings::SETTINGS_ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText, Blocked, Busy],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

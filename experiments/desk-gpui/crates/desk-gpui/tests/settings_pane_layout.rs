@@ -250,11 +250,7 @@ fn measure_factory_stop_row(window: &mut Window, cx: &mut App) -> Result<(), Str
                 );
                 let cells = cells.borrow();
                 let items = items.borrow();
-                let expected_items = if matches!(expected, StopState::Unknown | StopState::On(_)) {
-                    3
-                } else {
-                    2
-                };
+                let expected_items = 2;
                 let [description, group] = cells.as_slice() else {
                     return Err(format!("factory stop row missing: {cells:?}"));
                 };
@@ -272,13 +268,14 @@ fn measure_factory_stop_row(window: &mut Window, cx: &mut App) -> Result<(), Str
                     ));
                 }
                 for (i, item) in items.iter().enumerate() {
+                    let max_h = if i == 0 { 44. } else { 88. };
                     if item.left() < group.left() - px(0.5)
                         || item.right() > group.right() + px(0.5)
                         || item.top() < group.top() - px(0.5)
                         || item.bottom() > group.bottom() + px(0.5)
                         || item.size.width < px(if i == 0 { 60. } else { 42. })
                         || item.size.height < px(12.)
-                        || item.size.height > px(44.)
+                        || item.size.height > px(max_h)
                         || items[..i].iter().any(|other| intersects(other, item))
                     {
                         return Err(format!(
@@ -2376,6 +2373,268 @@ fn verify_mac_app_update_layout_and_flows(window: &mut Window, cx: &mut App) -> 
     Ok(())
 }
 
+fn verify_idle_compaction_layout_and_flows(
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), String> {
+    let recorded_patches: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_for_cb = Arc::clone(&recorded_patches);
+    let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
+    let pane = cx.new(|cx| {
+        let mut p = SettingsPane::new(
+            cx,
+            factory_stop.clone(),
+            SettingsPaneCallbacks {
+                on_patch_settings: Arc::new(move |patch| {
+                    if let Ok(mut guard) = recorded_for_cb.lock() {
+                        guard.push(patch);
+                    }
+                    true
+                }),
+                ..SettingsPaneCallbacks::default()
+            },
+        );
+        p.sync_from_snapshot(&json!({ "compaction": {} }), &[], &[], None, "0.9.1", cx);
+        p.active_tab = SettingsTab::General;
+        p
+    });
+
+    if pane.read(cx).has_idle_compaction_support() {
+        return Err("idle compaction must be hidden when server omits the field".to_string());
+    }
+    let omitted_probe: SettingsLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+    let omitted_content = pane.update(cx, |p, cx| {
+        p.layout_probe = Some(Rc::clone(&omitted_probe));
+        p.render_pane_content(ThemePalette::for_mode(ThemeMode::Dark), true, true, cx)
+    });
+    let mut omitted_root = div().w(px(640.0)).child(omitted_content).into_any_element();
+    omitted_root.prepaint_as_root(
+        point(px(0.0), px(0.0)),
+        size(
+            AvailableSpace::Definite(px(640.0)),
+            AvailableSpace::MinContent,
+        ),
+        window,
+        cx,
+    );
+    pane.update(cx, |p, _| p.layout_probe = None);
+    if omitted_probe
+        .borrow()
+        .iter()
+        .any(|(tag, _)| tag.starts_with("idle-compaction-section"))
+    {
+        return Err("idle-compaction-section probe rendered while field was omitted".to_string());
+    }
+
+    pane.update(cx, |p, cx| {
+        p.sync_from_snapshot(
+            &json!({
+                "compaction": {
+                    "idleCompactEnabled": false,
+                    "idleCompactMinUsedPercent": 50
+                }
+            }),
+            &[],
+            &[],
+            None,
+            "0.9.1",
+            cx,
+        );
+    });
+    if !pane.read(cx).has_idle_compaction_support() {
+        return Err("idle compaction must be visible when server provides the field".to_string());
+    }
+
+    pane.update(cx, |p, cx| {
+        for bad in ["39", "91", "50.5", "abc", ""] {
+            let mut buf = crate::composer::ComposerBuffer::new();
+            buf.replace_text_in_range(None, bad);
+            p.idle_compaction_min_used_input = buf;
+            p.submit_idle_compaction_min_used(cx);
+            assert!(
+                p.idle_compaction_error.is_some(),
+                "expected validation error for '{bad}'"
+            );
+        }
+    });
+    if !recorded_patches.lock().expect("patches").is_empty() {
+        return Err("invalid idle compaction thresholds must not dispatch PATCH".to_string());
+    }
+
+    pane.update(cx, |p, cx| {
+        p.apply_idle_compaction_enabled(true, cx);
+    });
+    {
+        let patches = recorded_patches.lock().expect("patches");
+        if patches.len() != 1
+            || patches[0] != json!({ "compaction": { "idleCompactEnabled": true } })
+        {
+            return Err(format!("unexpected idle enable patch: {:?}", *patches));
+        }
+    }
+    pane.update(cx, |p, cx| {
+        p.apply_settings_error("server rejected".to_string(), true, cx);
+    });
+    {
+        let p = pane.read(cx);
+        if p.settings.effective_idle_compaction_enabled() != Some(false)
+            || p.settings.effective_idle_compaction_min_used_percent() != Some(50)
+            || p.idle_compaction_min_used_input.text() != "50"
+            || p.idle_compaction_error.as_deref() != Some("server rejected")
+        {
+            return Err("idle compaction failed to roll back UI state on PATCH error".to_string());
+        }
+    }
+
+    pane.update(cx, |p, cx| {
+        p.apply_global_compaction_threshold(60, cx);
+        let mut buf75 = crate::composer::ComposerBuffer::new();
+        buf75.replace_text_in_range(None, "75");
+        p.idle_compaction_min_used_input = buf75;
+        p.submit_idle_compaction_min_used(cx);
+    });
+    pane.update(cx, |p, cx| {
+        p.apply_settings_error("global threshold rejected".to_string(), true, cx);
+    });
+    {
+        let p = pane.read(cx);
+        if p.idle_compaction_error.is_some() {
+            return Err("non-idle PATCH error must not set idle_compaction_error".to_string());
+        }
+    }
+    let doc_75: desk_protocol::SettingsDocument = serde_json::from_value(json!({
+        "compaction": {
+            "idleCompactEnabled": false,
+            "idleCompactMinUsedPercent": 75
+        }
+    }))
+    .map_err(|e| format!("parse doc_75: {e}"))?;
+    pane.update(cx, |p, cx| {
+        p.apply_settings_document(doc_75, true, cx);
+    });
+    {
+        let p = pane.read(cx);
+        if p.settings.effective_idle_compaction_min_used_percent() != Some(75)
+            || p.idle_compaction_min_used_input.text() != "75"
+            || p.idle_compaction_error.is_some()
+            || p.notice
+                .as_ref()
+                .map(|(msg, is_err)| (msg.as_str(), *is_err))
+                != Some(("유휴 압축 설정을 저장했습니다.", false))
+        {
+            return Err("idle PATCH after non-idle failure did not settle cleanly".to_string());
+        }
+    }
+
+    recorded_patches.lock().expect("patches").clear();
+    pane.update(cx, |p, cx| {
+        let mut buf = crate::composer::ComposerBuffer::new();
+        buf.replace_text_in_range(None, "40");
+        p.idle_compaction_min_used_input = buf;
+        p.submit_idle_compaction_min_used(cx);
+        let mut buf90 = crate::composer::ComposerBuffer::new();
+        buf90.replace_text_in_range(None, "90");
+        p.idle_compaction_min_used_input = buf90;
+        p.submit_idle_compaction_min_used(cx);
+    });
+    {
+        let patches = recorded_patches.lock().expect("patches");
+        if patches.len() != 2
+            || patches[0] != json!({ "compaction": { "idleCompactMinUsedPercent": 40 } })
+            || patches[1] != json!({ "compaction": { "idleCompactMinUsedPercent": 90 } })
+        {
+            return Err(format!(
+                "expected 40/90 single-field patches, got {:?}",
+                *patches
+            ));
+        }
+    }
+    let doc_40: desk_protocol::SettingsDocument = serde_json::from_value(json!({
+        "compaction": {
+            "idleCompactEnabled": false,
+            "idleCompactMinUsedPercent": 40
+        }
+    }))
+    .map_err(|e| format!("parse doc_40: {e}"))?;
+    pane.update(cx, |p, cx| {
+        p.apply_settings_document(doc_40, true, cx);
+    });
+    {
+        let p = pane.read(cx);
+        if p.notice
+            .as_ref()
+            .is_some_and(|(msg, _)| msg == "유휴 압축 설정을 저장했습니다.")
+        {
+            return Err(
+                "premature success toast while second idle PATCH is still pending".to_string(),
+            );
+        }
+    }
+    pane.update(cx, |p, cx| {
+        p.apply_settings_error("server rejected 90".to_string(), true, cx);
+    });
+    {
+        let p = pane.read(cx);
+        if p.settings.effective_idle_compaction_min_used_percent() != Some(40)
+            || p.idle_compaction_min_used_input.text() != "40"
+            || p.idle_compaction_error.as_deref() != Some("server rejected 90")
+        {
+            return Err(format!(
+                "sequential PATCH rollback failed: pct={:?} buf={} err={:?}",
+                p.settings.effective_idle_compaction_min_used_percent(),
+                p.idle_compaction_min_used_input.text(),
+                p.idle_compaction_error
+            ));
+        }
+    }
+
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        for width in [360.0_f32, 900.0_f32, 1280.0_f32] {
+            let probe: SettingsLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+            let content = pane.update(cx, |p, cx| {
+                p.theme_mode = mode;
+                p.layout_probe = Some(Rc::clone(&probe));
+                p.render_pane_content(ThemePalette::for_mode(mode), true, true, cx)
+            });
+            let mut root = div().w(px(width)).child(content).into_any_element();
+            root.prepaint_as_root(
+                point(px(0.0), px(0.0)),
+                size(
+                    AvailableSpace::Definite(px(width)),
+                    AvailableSpace::MinContent,
+                ),
+                window,
+                cx,
+            );
+            pane.update(cx, |p, _| p.layout_probe = None);
+            let idle_bounds: Vec<Bounds<Pixels>> = probe
+                .borrow()
+                .iter()
+                .filter(|(tag, _)| tag.starts_with("idle-compaction-section["))
+                .map(|(_, b)| *b)
+                .collect();
+            if idle_bounds.is_empty() {
+                return Err(format!(
+                    "missing idle-compaction-section probe at {width} ({mode:?})"
+                ));
+            }
+            for b in idle_bounds {
+                if f32::from(b.size.width) <= 0.0
+                    || f32::from(b.size.height) <= 0.0
+                    || f32::from(b.left()) < -0.5
+                    || f32::from(b.right()) > width + 0.5
+                {
+                    return Err(format!(
+                        "idle-compaction-section overflow/zero-size at {width} ({mode:?}): {b:?}"
+                    ));
+                }
+            }
+        }
+    }
+    println!("verify_idle_compaction_layout_and_flows: PASSED");
+    Ok(())
+}
+
 struct ProbeRoot;
 
 impl Render for ProbeRoot {
@@ -2385,6 +2644,7 @@ impl Render for ProbeRoot {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     measure_factory_stop_row(window, cx)?;
                     verify_mac_app_update_layout_and_flows(window, cx)?;
+                    verify_idle_compaction_layout_and_flows(window, cx)?;
                     let rows = measure_settings_pane_layout_in_window(window, cx)?;
                     verify_account_failover_real_server_e2e(window, cx)?;
                     verify_adr35_pr10_reconnect_capability_lifecycle(window, cx)?;

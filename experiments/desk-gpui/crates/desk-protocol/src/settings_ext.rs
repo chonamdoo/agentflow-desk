@@ -72,6 +72,9 @@ where
 }
 
 pub const MAX_RESPONSE_STYLE_CUSTOM_CHARS: usize = 4000;
+pub const IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT: u8 = 50;
+pub const IDLE_COMPACTION_MIN_USED_PERCENT_FLOOR: u8 = 40;
+pub const IDLE_COMPACTION_MIN_USED_PERCENT_CEILING: u8 = 90;
 
 pub const RESPONSE_STYLE_PRESETS: &[(&str, &str, &str)] = &[
     (
@@ -717,6 +720,10 @@ pub struct VoiceSettings {
 pub struct CompactionSettings {
     #[serde(default)]
     pub auto_compact_threshold_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_compact_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_compact_min_used_percent: Option<u8>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -798,6 +805,29 @@ impl SettingsDocument {
             .auto_compact_threshold_percent
             .or(self.auto_compact_threshold_percent)
             .filter(|&pct| (1..=100).contains(&pct))
+    }
+
+    pub fn supports_idle_compaction(&self) -> bool {
+        self.compaction.idle_compact_enabled.is_some()
+    }
+
+    pub fn effective_idle_compaction_enabled(&self) -> Option<bool> {
+        self.compaction.idle_compact_enabled
+    }
+
+    pub fn effective_idle_compaction_min_used_percent(&self) -> Option<u8> {
+        let valid = self
+            .compaction
+            .idle_compact_min_used_percent
+            .filter(|&pct| {
+                (IDLE_COMPACTION_MIN_USED_PERCENT_FLOOR..=IDLE_COMPACTION_MIN_USED_PERCENT_CEILING)
+                    .contains(&pct)
+            });
+        if self.supports_idle_compaction() {
+            valid.or(Some(IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT))
+        } else {
+            valid
+        }
     }
 
     /// Returns the effective UI language (`"ko"` or `"en"`).
@@ -1799,6 +1829,65 @@ mod tests {
             "compaction": { "autoCompactThresholdPercent": null }
         }));
         assert_eq!(empty.effective_auto_compact_threshold_percent(), None);
+        assert!(!empty.supports_idle_compaction());
+        assert_eq!(empty.effective_idle_compaction_enabled(), None);
+        assert_eq!(empty.effective_idle_compaction_min_used_percent(), None);
+    }
+
+    #[test]
+    fn idle_compaction_settings_respect_presence_and_bounds() {
+        let omitted = SettingsDocument::from_snapshot_value(&json!({ "compaction": {} }));
+        assert!(!omitted.supports_idle_compaction());
+        assert_eq!(omitted.effective_idle_compaction_enabled(), None);
+        assert_eq!(omitted.effective_idle_compaction_min_used_percent(), None);
+
+        let nulled = SettingsDocument::from_snapshot_value(&json!({
+            "compaction": {
+                "idleCompactEnabled": null,
+                "idleCompactMinUsedPercent": null
+            }
+        }));
+        assert!(!nulled.supports_idle_compaction());
+        assert_eq!(nulled.effective_idle_compaction_enabled(), None);
+
+        let disabled_default = SettingsDocument::from_snapshot_value(&json!({
+            "compaction": { "idleCompactEnabled": false }
+        }));
+        assert!(disabled_default.supports_idle_compaction());
+        assert_eq!(
+            disabled_default.effective_idle_compaction_enabled(),
+            Some(false)
+        );
+        assert_eq!(
+            disabled_default.effective_idle_compaction_min_used_percent(),
+            Some(IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT)
+        );
+
+        let configured = SettingsDocument::from_snapshot_value(&json!({
+            "compaction": {
+                "idleCompactEnabled": true,
+                "idleCompactMinUsedPercent": 70
+            }
+        }));
+        assert!(configured.supports_idle_compaction());
+        assert_eq!(configured.effective_idle_compaction_enabled(), Some(true));
+        assert_eq!(
+            configured.effective_idle_compaction_min_used_percent(),
+            Some(70)
+        );
+
+        for invalid in [39, 91] {
+            let doc = SettingsDocument::from_snapshot_value(&json!({
+                "compaction": {
+                    "idleCompactEnabled": true,
+                    "idleCompactMinUsedPercent": invalid
+                }
+            }));
+            assert_eq!(
+                doc.effective_idle_compaction_min_used_percent(),
+                Some(IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT)
+            );
+        }
     }
 
     #[test]

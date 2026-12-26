@@ -5,7 +5,7 @@ use crate::ui_components::{
     render_wrap_row_between_tight_clamped, render_wrap_row_tight_clamped,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -13,14 +13,15 @@ use std::sync::{Arc, Mutex};
 use desk_protocol::{
     AfReviewApiError, AfReviewMutationResponse, AfReviewStatusResponse, AfState, Capabilities,
     CapabilityId, CapabilityState, ComputerStatusDto, CustomModelEntry, DeskClient,
-    GitHubConnectionResponse, ImageEnginesResponse, ImageTestResponse,
-    MAX_RESPONSE_STYLE_CUSTOM_CHARS, NetworkPutRequest, NetworkSettingsResponse, Project,
-    ProjectPatchResult, ProjectSettingsPatch, ProviderAccountWithStatus, ProviderInfo,
-    RESPONSE_STYLE_PRESETS, RateLimitWindow, RemoteDevice, ResponseStyleSettings,
-    SecretsListResponse, SettingsDocument, TokenSaverLevel, UpdateAfReviewFloorRequest,
-    UpdateAfReviewPolicyRequest, UpdateMode, UpdateNotesResponse, UpdateStatusResponse,
-    VoiceInventoryResponse, is_valid_http_endpoint_host, validate_network_password,
-    validate_secret_key,
+    GitHubConnectionResponse, IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT,
+    IDLE_COMPACTION_MIN_USED_PERCENT_CEILING, IDLE_COMPACTION_MIN_USED_PERCENT_FLOOR,
+    ImageEnginesResponse, ImageTestResponse, MAX_RESPONSE_STYLE_CUSTOM_CHARS, NetworkPutRequest,
+    NetworkSettingsResponse, Project, ProjectPatchResult, ProjectSettingsPatch,
+    ProviderAccountWithStatus, ProviderInfo, RESPONSE_STYLE_PRESETS, RateLimitWindow, RemoteDevice,
+    ResponseStyleSettings, SecretsListResponse, SettingsDocument, TokenSaverLevel,
+    UpdateAfReviewFloorRequest, UpdateAfReviewPolicyRequest, UpdateMode, UpdateNotesResponse,
+    UpdateStatusResponse, VoiceInventoryResponse, is_valid_http_endpoint_host,
+    validate_network_password, validate_secret_key,
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -46,6 +47,9 @@ use crate::theme::{
     primary_action_style, radius, space, status_pill, type_scale, well_surface,
 };
 use crate::ui_components::factory_stop::FactoryStopControl;
+use crate::ui_components::nara::{
+    NaraFormRow, PartState, RowState, apply_nara_row_style, nara_form_with_slot,
+};
 use crate::ui_components::{
     device_scope_summary_ko, format_remote_device_name, render_device_scope_pill,
 };
@@ -104,6 +108,7 @@ pub enum SettingsTextField {
     PersonalDraftBody,
     ResponseStyleCustom,
     GlobalCompactionThreshold,
+    IdleCompactionMinUsed,
     CustomModelId,
     CustomModelLabel,
     HttpEndpointHost,
@@ -645,6 +650,43 @@ pub fn parse_compaction_threshold_percent(raw: &str) -> Option<u8> {
     }
 }
 
+pub fn parse_idle_compaction_min_used_percent(raw: &str) -> Option<u8> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val = trimmed.parse::<u16>().ok()?;
+    if (u16::from(IDLE_COMPACTION_MIN_USED_PERCENT_FLOOR)
+        ..=u16::from(IDLE_COMPACTION_MIN_USED_PERCENT_CEILING))
+        .contains(&val)
+    {
+        Some(val as u8)
+    } else {
+        None
+    }
+}
+
+fn sync_idle_compaction_min_used_buffer(
+    active_field: Option<SettingsTextField>,
+    min_used_percent: Option<u8>,
+    force: bool,
+    buf: &mut ComposerBuffer,
+) {
+    let target = min_used_percent
+        .unwrap_or(IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT)
+        .to_string();
+    if (force || active_field != Some(SettingsTextField::IdleCompactionMinUsed))
+        && buf.text() != target
+    {
+        let mut next = ComposerBuffer::new();
+        next.replace_text_in_range(None, &target);
+        *buf = next;
+    }
+}
+
+pub(crate) const IDLE_COMPACTION_CLARIFICATION_KO: &str = "1시간 넘게 쉰 긴 대화에 다시 말하면 전체 대신 요약과 최근 대화만 보내요. AI가 읽어 둔 파일은 다시 읽어야 할 수 있어요. 지금은 1시간 캐시를 쓴 Claude 대화에만 적용돼요.";
+pub(crate) const IDLE_COMPACTION_RANGE_ERROR_KO: &str = "40부터 90까지의 정수를 넣어 주세요.";
+
 pub(crate) const COMPUTER_ADHOC_SIGNING_NOTICE: &str = "개발 빌드(임시 서명)라서 다시 빌드할 때마다 권한이 풀립니다. 권한이 풀렸다면 시스템 설정에서 Nara를 지운 뒤 다시 허용해 주시기 바랍니다. 임시 서명 빌드에서는 권한을 다시 허용해도 봇의 컴퓨터 제어 연결이 거부될 수 있으므로, 정식 서명으로 다시 빌드해 주시기 바랍니다.";
 
 pub(crate) fn computer_permission_badge(granted: bool) -> (&'static str, &'static str, StatusTone) {
@@ -784,6 +826,9 @@ pub struct SettingsPane {
     pub active_field: Option<SettingsTextField>,
     pub response_style_custom_input: ComposerBuffer,
     pub global_compaction_threshold_input: ComposerBuffer,
+    pub idle_compaction_min_used_input: ComposerBuffer,
+    pub idle_compaction_error: Option<String>,
+    pending_patch_is_idle_compaction: VecDeque<bool>,
     pub custom_model_id: ComposerBuffer,
     pub custom_model_label: ComposerBuffer,
     pub http_host_input: ComposerBuffer,
@@ -861,6 +906,16 @@ impl SettingsPane {
                 buf.replace_text_in_range(None, "50");
                 buf
             },
+            idle_compaction_min_used_input: {
+                let mut buf = ComposerBuffer::new();
+                buf.replace_text_in_range(
+                    None,
+                    &IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT.to_string(),
+                );
+                buf
+            },
+            idle_compaction_error: None,
+            pending_patch_is_idle_compaction: VecDeque::new(),
             custom_model_id: ComposerBuffer::default(),
             custom_model_label: ComposerBuffer::default(),
             http_host_input: ComposerBuffer::default(),
@@ -979,6 +1034,10 @@ impl SettingsPane {
             .effective_auto_compact_threshold_percent()
     }
 
+    pub fn has_idle_compaction_support(&self) -> bool {
+        self.settings.supports_idle_compaction()
+    }
+
     fn sync_compaction_input(&mut self) {
         sync_global_compaction_threshold_buffer(
             self.active_field,
@@ -987,21 +1046,39 @@ impl SettingsPane {
         );
     }
 
-    fn dispatch_settings_patch(&mut self, patch: Value) {
+    fn sync_idle_compaction_input(&mut self, force: bool) {
+        sync_idle_compaction_min_used_buffer(
+            self.active_field,
+            self.settings.effective_idle_compaction_min_used_percent(),
+            force,
+            &mut self.idle_compaction_min_used_input,
+        );
+    }
+
+    fn dispatch_settings_patch(&mut self, patch: Value) -> bool {
+        self.dispatch_settings_patch_kind(patch, false)
+    }
+
+    fn dispatch_settings_patch_kind(&mut self, patch: Value, is_idle_compaction: bool) -> bool {
         let dispatched = (self.callbacks.on_patch_settings)(patch);
         let accepted = self
             .settings_sync
             .apply_patch_dispatch(&mut self.settings, dispatched);
-        if !accepted {
+        if accepted {
+            self.pending_patch_is_idle_compaction
+                .push_back(is_idle_compaction);
+        } else {
             self.response_style_ui
                 .apply_settings_error(&mut self.settings.response_style);
             self.sync_compaction_input();
+            self.sync_idle_compaction_input(self.settings_sync.pending_patches == 0);
             self.busy = false;
             self.notice = Some((
                 "설정을 불러오는 중입니다. 잠시 후 다시 시도해 주세요.".to_string(),
                 true,
             ));
         }
+        accepted
     }
 
     /// Synchronizes snapshot settings, providers, projects, and `af` state into the pane.
@@ -1031,6 +1108,7 @@ impl SettingsPane {
         }
         if self.settings_sync.pending_patches == 0 {
             self.sync_compaction_input();
+            self.sync_idle_compaction_input(false);
         }
         self.raw_providers = parse_picker_providers(raw_providers);
         self.one_shot_provider_ids = Self::one_shot_provider_ids(raw_providers);
@@ -1178,12 +1256,25 @@ impl SettingsPane {
         } else {
             false
         };
-        if from_patch || self.settings_sync.pending_patches == 0 {
+        let popped_idle = from_patch
+            && self
+                .pending_patch_is_idle_compaction
+                .pop_front()
+                .unwrap_or(false);
+        let any_idle_remaining = self.pending_patch_is_idle_compaction.iter().any(|&v| v);
+        let settled = self.settings_sync.pending_patches == 0;
+        if popped_idle && !any_idle_remaining {
+            self.idle_compaction_error = None;
+        }
+        if from_patch || settled {
             self.sync_compaction_input();
+            self.sync_idle_compaction_input(popped_idle && settled);
             self.busy = false;
         }
         if from_patch && saved_style {
             self.notice = Some(("응답 말투를 저장했습니다.".to_string(), false));
+        } else if popped_idle && !any_idle_remaining {
+            self.notice = Some(("유휴 압축 설정을 저장했습니다.".to_string(), false));
         }
         cx.notify();
     }
@@ -1196,7 +1287,17 @@ impl SettingsPane {
                 .apply_settings_error(&mut self.settings, true);
             self.response_style_ui
                 .apply_settings_error(&mut self.settings.response_style);
+            let rolled_back_idle = self
+                .pending_patch_is_idle_compaction
+                .pop_front()
+                .unwrap_or(false);
             self.sync_compaction_input();
+            self.sync_idle_compaction_input(
+                rolled_back_idle && self.settings_sync.pending_patches == 0,
+            );
+            if rolled_back_idle {
+                self.idle_compaction_error = Some(err.clone());
+            }
             self.notify_sidebar_update_notice();
         }
         self.notice = Some((err, true));
@@ -1469,6 +1570,7 @@ impl SettingsPane {
             SettingsTextField::GlobalCompactionThreshold => {
                 Some(&self.global_compaction_threshold_input)
             }
+            SettingsTextField::IdleCompactionMinUsed => Some(&self.idle_compaction_min_used_input),
             SettingsTextField::CustomModelId => Some(&self.custom_model_id),
             SettingsTextField::CustomModelLabel => Some(&self.custom_model_label),
             SettingsTextField::HttpEndpointHost => Some(&self.http_host_input),
@@ -1488,6 +1590,9 @@ impl SettingsPane {
             SettingsTextField::ResponseStyleCustom => Some(&mut self.response_style_custom_input),
             SettingsTextField::GlobalCompactionThreshold => {
                 Some(&mut self.global_compaction_threshold_input)
+            }
+            SettingsTextField::IdleCompactionMinUsed => {
+                Some(&mut self.idle_compaction_min_used_input)
             }
             SettingsTextField::CustomModelId => Some(&mut self.custom_model_id),
             SettingsTextField::CustomModelLabel => Some(&mut self.custom_model_label),
@@ -1641,6 +1746,9 @@ impl SettingsPane {
                     }
                     SettingsTextField::GlobalCompactionThreshold => {
                         self.submit_global_compaction_threshold(cx);
+                    }
+                    SettingsTextField::IdleCompactionMinUsed => {
+                        self.submit_idle_compaction_min_used(cx);
                     }
                     SettingsTextField::CustomModelId | SettingsTextField::CustomModelLabel => {
                         self.submit_custom_model(cx);
@@ -2155,11 +2263,10 @@ impl SettingsPane {
             .min_w_0()
             .flex_shrink_0()
             .p(px(space::S4U))
-            .rounded(px(radius::XL))
-            .bg(rgb(palette.surface_card))
-            .border_1()
-            .border_color(rgba(palette.border_subtle))
-            .shadow(palette.lift_1())
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.s1))
+            .border(px(border::HAIRLINE))
+            .border_color(rgba(palette.line))
             .flex()
             .flex_col()
             .gap(px(space::S3U))
@@ -2169,19 +2276,21 @@ impl SettingsPane {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(space::legacy::PX3))
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_size(px(type_scale::legacy::T13_5))
+                            .text_size(px(type_scale::BODY))
+                            .line_height(px(type_scale::LH_BODY))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.text_primary))
+                            .text_color(rgb(palette.fg))
                             .child(title),
                     )
                     .when_some(description.map(ToOwned::to_owned), |d, desc| {
                         d.child(
                             div()
-                                .text_size(px(type_scale::legacy::T11_5))
-                                .text_color(rgb(palette.text_tertiary))
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .text_color(rgb(palette.fg3))
                                 .child(desc),
                         )
                     }),
@@ -2201,43 +2310,72 @@ impl SettingsPane {
         help: Option<String>,
         control: impl IntoElement,
     ) -> gpui::Div {
-        div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(space::S3U))
-            .child(
-                render_fill_column_wide()
-                    .child(
-                        div()
-                            .text_size(px(type_scale::UI))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.text_primary))
-                            .child(label.into()),
-                    )
-                    .when_some(help, |d, h| {
-                        d.child(
+        apply_nara_row_style(
+            div()
+                .w_full()
+                .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                .py(px(space::S1U))
+                .rounded(px(radius::SM))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S3U))
+                .child(
+                    render_fill_column_wide()
+                        .child(
                             div()
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.text_tertiary))
-                                .child(h),
+                                .text_size(px(type_scale::UI))
+                                .line_height(px(type_scale::LH_UI))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg))
+                                .child(label.into()),
                         )
-                    }),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .min_w_0()
-                    .max_w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(space::S1_5U))
-                    .child(control),
-            )
+                        .when_some(help, |d, h| {
+                            d.child(
+                                div()
+                                    .text_size(px(type_scale::XS2))
+                                    .line_height(px(type_scale::LH_XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(h),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::S1_5U))
+                        .child(control),
+                ),
+            RowState::Normal,
+            palette,
+        )
+    }
+
+    fn render_setting_row_with_error(
+        palette: &'static ThemePalette,
+        label: impl Into<String>,
+        help: Option<String>,
+        error: Option<String>,
+        focused: bool,
+        control: impl IntoElement,
+    ) -> gpui::Div {
+        nara_form_with_slot(
+            NaraFormRow {
+                label: label.into(),
+                value: String::new(),
+                error,
+                summary_sentence: help,
+                state: PartState::Idle,
+            },
+            focused,
+            Some(control.into_any_element()),
+            palette,
+        )
     }
 
     fn render_toggle_button(
@@ -2255,26 +2393,27 @@ impl SettingsPane {
             .flex_shrink_0()
             .whitespace_nowrap()
             .px(px(space::S2_5U))
-            .py(px(space::legacy::PX5))
+            .py(px(space::S1U))
             .rounded(px(radius::MD))
             .bg(if checked {
                 palette.tint_bg(palette.done)
             } else {
                 rgb(palette.s2)
             })
-            .border_1()
+            .border(px(border::FOCUS))
             .border_color(if checked {
                 palette.tint_border(palette.done)
             } else {
-                rgba(palette.line2)
+                rgba(palette.line)
             })
             .hover(|s| s.bg(rgb(palette.s3)))
-            .text_size(px(type_scale::legacy::T11_5))
+            .text_size(px(type_scale::XS2))
+            .line_height(px(type_scale::LH_XS2))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(if checked {
-                rgb(palette.done)
+                rgb(palette.fg)
             } else {
-                rgb(palette.fg2)
+                rgb(palette.fg3)
             })
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, win, cx| on_click(this, win, cx)))
@@ -2295,28 +2434,29 @@ impl SettingsPane {
             .flex_shrink_0()
             .whitespace_nowrap()
             .px(px(space::S2_5U))
-            .py(px(space::legacy::PX4_5))
+            .py(px(space::S1U))
             .rounded(px(radius::MD))
             .bg(if active {
-                palette.tint_bg(palette.ember)
+                rgba(palette.sel)
             } else {
                 rgb(palette.s2)
             })
-            .border_1()
+            .border(px(border::FOCUS))
             .border_color(if active {
-                palette.tint_border(palette.ember)
+                rgb(palette.ring)
             } else {
                 rgba(palette.line)
             })
             .hover(|s| s.bg(rgb(palette.s3)))
-            .text_size(px(type_scale::legacy::T11_5))
+            .text_size(px(type_scale::XS2))
+            .line_height(px(type_scale::LH_XS2))
             .font_weight(if active {
                 FontWeight::SEMIBOLD
             } else {
                 FontWeight::MEDIUM
             })
             .text_color(if active {
-                rgb(palette.ember)
+                rgb(palette.fg)
             } else {
                 rgb(palette.fg2)
             })
@@ -2339,24 +2479,21 @@ impl SettingsPane {
             .id(id_shared)
             .flex_shrink_0()
             .whitespace_nowrap()
-            .px(px(space::legacy::PX11))
-            .py(px(space::legacy::PX5_5))
+            .px(px(space::S2_5U))
+            .py(px(space::S1U))
             .rounded(px(radius::MD))
-            .bg(if primary {
-                p_bg
+            .bg(if primary { p_bg } else { rgb(palette.s2) })
+            .border(px(border::HAIRLINE))
+            .border_color(if primary {
+                rgba(palette.line2)
             } else {
-                rgb(palette.surface_elevated)
+                rgba(palette.line)
             })
-            .border_1()
-            .border_color(rgba(palette.border_strong))
-            .hover(|s| s.shadow(palette.lift_2()))
-            .text_size(px(type_scale::legacy::T11_5))
+            .hover(|s| if primary { s } else { s.bg(rgb(palette.s3)) })
+            .text_size(px(type_scale::XS2))
+            .line_height(px(type_scale::LH_XS2))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(if primary {
-                p_fg
-            } else {
-                rgb(palette.text_primary)
-            })
+            .text_color(if primary { p_fg } else { rgb(palette.fg) })
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, win, cx| on_click(this, win, cx)))
             .child(label.into())
@@ -2412,6 +2549,68 @@ impl SettingsPane {
         cx.notify();
     }
 
+    pub fn apply_idle_compaction_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if !self.has_idle_compaction_support() {
+            return;
+        }
+        self.settings.compaction.idle_compact_enabled = Some(enabled);
+        self.idle_compaction_error = None;
+        self.notice = None;
+        if !self.dispatch_settings_patch_kind(
+            json!({
+                "compaction": { "idleCompactEnabled": enabled }
+            }),
+            true,
+        ) {
+            self.idle_compaction_error =
+                Some("설정을 불러오는 중입니다. 잠시 후 다시 시도해 주세요.".to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn apply_idle_compaction_min_used(&mut self, pct: u8, cx: &mut Context<Self>) {
+        if !self.has_idle_compaction_support() {
+            return;
+        }
+        if !(IDLE_COMPACTION_MIN_USED_PERCENT_FLOOR..=IDLE_COMPACTION_MIN_USED_PERCENT_CEILING)
+            .contains(&pct)
+        {
+            self.idle_compaction_error = Some(IDLE_COMPACTION_RANGE_ERROR_KO.to_string());
+            self.notice = Some((IDLE_COMPACTION_RANGE_ERROR_KO.to_string(), true));
+            cx.notify();
+            return;
+        }
+        self.settings.compaction.idle_compact_min_used_percent = Some(pct);
+        let mut next = ComposerBuffer::new();
+        next.replace_text_in_range(None, &pct.to_string());
+        self.idle_compaction_min_used_input = next;
+        self.active_field = None;
+        self.idle_compaction_error = None;
+        self.notice = None;
+        if !self.dispatch_settings_patch_kind(
+            json!({
+                "compaction": { "idleCompactMinUsedPercent": pct }
+            }),
+            true,
+        ) {
+            self.idle_compaction_error =
+                Some("설정을 불러오는 중입니다. 잠시 후 다시 시도해 주세요.".to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn submit_idle_compaction_min_used(&mut self, cx: &mut Context<Self>) {
+        let Some(pct) =
+            parse_idle_compaction_min_used_percent(self.idle_compaction_min_used_input.text())
+        else {
+            self.idle_compaction_error = Some(IDLE_COMPACTION_RANGE_ERROR_KO.to_string());
+            self.notice = Some((IDLE_COMPACTION_RANGE_ERROR_KO.to_string(), true));
+            cx.notify();
+            return;
+        };
+        self.apply_idle_compaction_min_used(pct, cx);
+    }
+
     fn composer_for_field(&self, field: SettingsTextField) -> &ComposerBuffer {
         match field {
             SettingsTextField::PersonalExample => &self.personal.input,
@@ -2420,6 +2619,7 @@ impl SettingsPane {
             }
             SettingsTextField::ResponseStyleCustom => &self.response_style_custom_input,
             SettingsTextField::GlobalCompactionThreshold => &self.global_compaction_threshold_input,
+            SettingsTextField::IdleCompactionMinUsed => &self.idle_compaction_min_used_input,
             SettingsTextField::CustomModelId => &self.custom_model_id,
             SettingsTextField::CustomModelLabel => &self.custom_model_label,
             SettingsTextField::HttpEndpointHost => &self.http_host_input,
@@ -2437,6 +2637,25 @@ impl SettingsPane {
         caret_visible: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        self.render_input_box_with_min_w(
+            spec,
+            dim::legacy::D140,
+            palette,
+            is_focused,
+            caret_visible,
+            cx,
+        )
+    }
+
+    fn render_input_box_with_min_w(
+        &self,
+        spec: SettingsInputSpec,
+        min_w: f32,
+        palette: &'static ThemePalette,
+        is_focused: bool,
+        caret_visible: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let field = spec.field;
         let buf = self.composer_for_field(field);
         let is_active = self.active_field == Some(field);
@@ -2444,13 +2663,17 @@ impl SettingsPane {
         div()
             .id(spec.id)
             .w_full()
-            .min_w(px(dim::legacy::D140))
+            .min_w(px(min_w))
             .h(px(component_size::CONTROL_MD))
             .overflow_hidden()
             .rounded(px(radius::MD))
             .bg(rgb(palette.s2))
-            .border_1()
-            .border_color(palette.field_border(is_active && is_focused))
+            .border(px(border::FOCUS))
+            .border_color(if is_active && is_focused {
+                rgb(palette.ring)
+            } else {
+                rgba(palette.line)
+            })
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
@@ -3169,18 +3392,21 @@ impl SettingsPane {
                             .flex_wrap()
                             .items_center()
                             .gap(px(space::S1_5U))
-                            .child(div().w(px(space::S9U + space::S9U)).child(self.render_input_box(
-                                SettingsInputSpec {
-                                    id: "settings-global-compaction-input",
-                                    field: SettingsTextField::GlobalCompactionThreshold,
-                                    placeholder: "1~100",
-                                    masked: false,
-                                },
-                                palette,
-                                is_focused,
-                                caret_visible,
-                                cx,
-                            )))
+                            .child(div().w(px(space::S9U + space::S9U)).child(
+                                self.render_input_box_with_min_w(
+                                    SettingsInputSpec {
+                                        id: "settings-global-compaction-input",
+                                        field: SettingsTextField::GlobalCompactionThreshold,
+                                        placeholder: "1~100",
+                                        masked: false,
+                                    },
+                                    space::S9U + space::S9U,
+                                    palette,
+                                    is_focused,
+                                    caret_visible,
+                                    cx,
+                                ),
+                            ))
                             .child(Self::render_action_button(
                                 "settings-global-compaction-apply",
                                 "적용",
@@ -3215,6 +3441,91 @@ impl SettingsPane {
                     "자동 컨텍스트 압축",
                     Some(compact_help),
                     controls,
+                )
+            })
+            .when(self.has_idle_compaction_support(), |d| {
+                let idle_enabled = self
+                    .settings
+                    .effective_idle_compaction_enabled()
+                    .unwrap_or(false);
+                let idle_min_pct = self
+                    .settings
+                    .effective_idle_compaction_min_used_percent()
+                    .unwrap_or(IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT);
+                let idle_error = self.idle_compaction_error.clone();
+                let idle_input_focused =
+                    self.active_field == Some(SettingsTextField::IdleCompactionMinUsed)
+                        && is_focused;
+                let idle_controls = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .child(Self::render_toggle_button(
+                        "settings-idle-compaction-toggle",
+                        idle_enabled,
+                        "켜짐",
+                        "꺼짐",
+                        palette,
+                        |this, _, cx| {
+                            let next = !this
+                                .settings
+                                .effective_idle_compaction_enabled()
+                                .unwrap_or(false);
+                            this.apply_idle_compaction_enabled(next, cx);
+                        },
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .w(px(space::S9U + space::S9U))
+                            .child(self.render_input_box_with_min_w(
+                                SettingsInputSpec {
+                                    id: "settings-idle-compaction-min-input",
+                                    field: SettingsTextField::IdleCompactionMinUsed,
+                                    placeholder: "40~90",
+                                    masked: false,
+                                },
+                                space::S9U + space::S9U,
+                                palette,
+                                is_focused,
+                                caret_visible,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(format!("최소 {idle_min_pct}%")),
+                    )
+                    .child(Self::render_action_button(
+                        "settings-idle-compaction-min-apply",
+                        "적용",
+                        true,
+                        palette,
+                        |this, _, cx| {
+                            this.submit_idle_compaction_min_used(cx);
+                        },
+                        cx,
+                    ));
+                d.child(
+                    div().id("settings-idle-compaction-section").w_full().child(
+                        self.probe_children(
+                            "idle-compaction-section",
+                            div().w_full().child(Self::render_setting_row_with_error(
+                                palette,
+                                "쉬는 대화 미리 압축",
+                                Some(IDLE_COMPACTION_CLARIFICATION_KO.to_string()),
+                                idle_error,
+                                idle_input_focused,
+                                idle_controls,
+                            )),
+                        ),
+                    ),
                 )
             });
         col = col.child(behavior);
@@ -5930,11 +6241,10 @@ impl SettingsPane {
             .w_full()
             .min_w_0()
             .p(px(space::S1_5U))
-            .rounded(px(radius::XL))
+            .rounded(px(radius::LG))
             .bg(rgb(palette.s1))
-            .border_1()
+            .border(px(border::HAIRLINE))
             .border_color(rgba(palette.line))
-            .shadow(palette.lift_1())
             .flex()
             .flex_wrap()
             .items_center()
@@ -5980,9 +6290,10 @@ impl SettingsPane {
                 .py(px(space::S2U))
                 .rounded(px(radius::MD))
                 .bg(bg)
-                .border_1()
+                .border(px(border::HAIRLINE))
                 .border_color(border)
-                .text_size(px(type_scale::legacy::T11_5))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
                 .text_color(fg)
                 .child(msg.clone())
         });
@@ -7808,5 +8119,21 @@ mod tests {
         assert_eq!(parse_compaction_threshold_percent("50.5"), None);
         assert_eq!(parse_compaction_threshold_percent("abc"), None);
         assert_eq!(parse_compaction_threshold_percent(""), None);
+    }
+
+    #[test]
+    fn parse_idle_compaction_min_used_percent_accepts_only_integers_in_40_to_90() {
+        assert_eq!(parse_idle_compaction_min_used_percent("39"), None);
+        assert_eq!(parse_idle_compaction_min_used_percent("40"), Some(40));
+        assert_eq!(parse_idle_compaction_min_used_percent(" 50 "), Some(50));
+        assert_eq!(parse_idle_compaction_min_used_percent("90"), Some(90));
+        assert_eq!(parse_idle_compaction_min_used_percent("91"), None);
+        assert_eq!(parse_idle_compaction_min_used_percent("50.5"), None);
+        assert_eq!(parse_idle_compaction_min_used_percent("abc"), None);
+        assert_eq!(parse_idle_compaction_min_used_percent(""), None);
+        assert!(IDLE_COMPACTION_CLARIFICATION_KO.contains("Claude"));
+        assert!(IDLE_COMPACTION_CLARIFICATION_KO.contains("1시간 캐시"));
+        assert!(!IDLE_COMPACTION_CLARIFICATION_KO.contains("Codex"));
+        assert!(!IDLE_COMPACTION_CLARIFICATION_KO.contains("AGY"));
     }
 }

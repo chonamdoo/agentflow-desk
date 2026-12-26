@@ -1275,6 +1275,185 @@ fn verify_code_review_settings_real_server_journey(
     Ok(())
 }
 
+fn verify_idle_compaction_real_server_journey(cx: &mut App) -> Result<(), String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| format!("clock: {e}"))?
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("af-gpui-idle-compact-{stamp}"));
+    let data_dir = root.join("data");
+    let fake_home = root.join("home");
+    let empty_bin = root.join("empty-bin");
+    fs::create_dir_all(&data_dir).map_err(|e| format!("mkdir data: {e}"))?;
+    fs::create_dir_all(&fake_home).map_err(|e| format!("mkdir home: {e}"))?;
+    fs::create_dir_all(&empty_bin).map_err(|e| format!("mkdir empty-bin: {e}"))?;
+    let _dir_guard = TempDirGuard(root.clone());
+    let token = "idle-compact-journey-token-0123456789abcdef";
+    let (url, mut server) =
+        start_isolated_desk_server(&root, &data_dir, &fake_home, &empty_bin, token);
+    let cfg = DeskConfig::new(&url, token).map_err(|e| format!("config: {e}"))?;
+    let client = DeskClient::new(cfg).map_err(|e| format!("client: {e}"))?;
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("rt: {e}"))?,
+    );
+    let initial = rt
+        .block_on(client.get_settings_document())
+        .map_err(|e| format!("initial GET /api/settings: {e}"))?;
+    if !initial.supports_idle_compaction() {
+        return Err("real server must expose compaction.idleCompactEnabled".to_string());
+    }
+
+    let invalid_cfg = DeskConfig::new(&url, "invalid-token-0123456789abcdef0123456789")
+        .map_err(|e| format!("invalid config: {e}"))?;
+    let invalid_client =
+        DeskClient::new(invalid_cfg).map_err(|e| format!("invalid client: {e}"))?;
+    let use_invalid_client = Arc::new(AtomicBool::new(false));
+    let use_invalid_cb = Arc::clone(&use_invalid_client);
+
+    let dispatched: Arc<Mutex<Vec<(Value, Result<desk_protocol::SettingsDocument, DeskError>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let dispatched_cb = Arc::clone(&dispatched);
+    let client_cb = client.clone();
+    let rt_cb = Arc::clone(&rt);
+    let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
+    let pane = cx.new(|cx| {
+        let mut p = SettingsPane::new(
+            cx,
+            factory_stop,
+            SettingsPaneCallbacks {
+                on_patch_settings: Arc::new(move |patch| {
+                    let active_client = if use_invalid_cb.load(Ordering::Acquire) {
+                        &invalid_client
+                    } else {
+                        &client_cb
+                    };
+                    let result = rt_cb.block_on(active_client.patch_settings_document(&patch));
+                    if let Ok(mut guard) = dispatched_cb.lock() {
+                        guard.push((patch, result));
+                    }
+                    true
+                }),
+                ..SettingsPaneCallbacks::default()
+            },
+        );
+        p.apply_settings_document(initial.clone(), false, cx);
+        p
+    });
+
+    pane.update(cx, |p, cx| p.apply_idle_compaction_enabled(true, cx));
+    let (enable_patch, enable_res) = dispatched.lock().expect("dispatched").remove(0);
+    if enable_patch != json!({ "compaction": { "idleCompactEnabled": true } }) {
+        return Err(format!(
+            "expected only idleCompactEnabled patch, got {enable_patch}"
+        ));
+    }
+    let enable_doc = enable_res.map_err(|e| format!("PATCH idleCompactEnabled failed: {e}"))?;
+    pane.update(cx, |p, cx| p.apply_settings_document(enable_doc, true, cx));
+
+    pane.update(cx, |p, cx| {
+        let mut buf = crate::composer::ComposerBuffer::new();
+        buf.replace_text_in_range(None, "70");
+        p.idle_compaction_min_used_input = buf;
+        p.submit_idle_compaction_min_used(cx);
+    });
+    let (pct_patch, pct_res) = dispatched.lock().expect("dispatched").remove(0);
+    if pct_patch != json!({ "compaction": { "idleCompactMinUsedPercent": 70 } }) {
+        return Err(format!(
+            "expected only idleCompactMinUsedPercent patch, got {pct_patch}"
+        ));
+    }
+    let pct_doc = pct_res.map_err(|e| format!("PATCH idleCompactMinUsedPercent failed: {e}"))?;
+    pane.update(cx, |p, cx| p.apply_settings_document(pct_doc, true, cx));
+
+    let refetched = rt
+        .block_on(client.get_settings_document())
+        .map_err(|e| format!("re-fetch GET /api/settings: {e}"))?;
+    if refetched.effective_idle_compaction_enabled() != Some(true)
+        || refetched.effective_idle_compaction_min_used_percent() != Some(70)
+    {
+        return Err(format!(
+            "idle compaction did not persist across GET: {:?}",
+            refetched.compaction
+        ));
+    }
+
+    match rt.block_on(client.patch_settings_document(&json!({
+        "compaction": { "idleCompactMinUsedPercent": 91 }
+    }))) {
+        Ok(_) => return Err("server must reject idleCompactMinUsedPercent=91".to_string()),
+        Err(DeskError::HttpStatus { status, message }) => {
+            if status != 400 || !message.contains("invalid_compaction_threshold") {
+                return Err(format!(
+                    "expected HTTP 400 invalid_compaction_threshold, got status={status} message={message}"
+                ));
+            }
+        }
+        Err(other) => {
+            return Err(format!("expected HTTP 400 rejection for 91, got {other:?}"));
+        }
+    };
+
+    use_invalid_client.store(true, Ordering::Release);
+    pane.update(cx, |p, cx| p.apply_idle_compaction_min_used(85, cx));
+    use_invalid_client.store(false, Ordering::Release);
+    let (rejected_patch, rejected_res) = dispatched.lock().expect("dispatched").remove(0);
+    if rejected_patch != json!({ "compaction": { "idleCompactMinUsedPercent": 85 } }) {
+        return Err(format!(
+            "expected rejected idleCompactMinUsedPercent=85 patch, got {rejected_patch}"
+        ));
+    }
+    let rejected_err = match rejected_res {
+        Ok(_) => return Err("unauthorized PATCH must be rejected by real server".to_string()),
+        Err(DeskError::HttpStatus { status, message }) => {
+            if status != 401 && status != 403 {
+                return Err(format!(
+                    "expected HTTP 401/403 from rejected PATCH, got status={status} message={message}"
+                ));
+            }
+            message
+        }
+        Err(other) => {
+            return Err(format!(
+                "expected HTTP 401/403 error from rejected PATCH, got {other:?}"
+            ));
+        }
+    };
+    pane.update(cx, |p, cx| {
+        p.apply_settings_error(rejected_err.clone(), true, cx)
+    });
+    {
+        let p = pane.read(cx);
+        if p.settings.effective_idle_compaction_enabled() != Some(true)
+            || p.settings.effective_idle_compaction_min_used_percent() != Some(70)
+            || p.idle_compaction_min_used_input.text() != "70"
+            || p.idle_compaction_error.as_deref() != Some(rejected_err.as_str())
+        {
+            return Err(
+                "real-server PATCH rejection failed to roll back SettingsPane state".to_string(),
+            );
+        }
+    }
+
+    let after_rollback = rt
+        .block_on(client.get_settings_document())
+        .map_err(|e| format!("post-rollback GET /api/settings: {e}"))?;
+    if after_rollback.effective_idle_compaction_enabled() != Some(true)
+        || after_rollback.effective_idle_compaction_min_used_percent() != Some(70)
+    {
+        return Err(format!(
+            "real server state drifted after rejected PATCH: {:?}",
+            after_rollback.compaction
+        ));
+    }
+
+    server.shutdown();
+    println!("verify_idle_compaction_real_server_journey: PASSED");
+    Ok(())
+}
+
 struct JourneyRoot;
 
 impl Render for JourneyRoot {
@@ -1288,6 +1467,7 @@ impl Render for JourneyRoot {
                 }
                 *ran = true;
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    verify_idle_compaction_real_server_journey(cx)?;
                     verify_code_review_settings_real_server_journey(window, cx)
                 }));
                 match outcome {
