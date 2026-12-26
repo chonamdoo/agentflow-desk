@@ -62,8 +62,9 @@ fn git(root: &Path, args: &[&str]) {
 
 fn setup_minimal_audit_repo(root: &Path, test_attr: &str, assert_body: &str, include_cap: bool) {
     let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pkg_name = format!("af-journey-fixture-{seq}");
-    let target_name = format!("journey_{seq}");
+    let pid = std::process::id();
+    let pkg_name = format!("af-journey-fixture-{pid}-{seq}");
+    let target_name = format!("journey_{pid}_{seq}");
     let ws = workspace_root();
     let generated = "app/apps/web/src/generated/contracts";
     for entry in fs::read_dir(ws.join(generated)).expect("read generated contracts") {
