@@ -765,7 +765,7 @@ pub async fn handle_room_card_triangulate(
     }
 }
 
-fn build_genui_ws_content(merged: &Value) -> Value {
+pub fn build_genui_ws_content(merged: &Value) -> Value {
     let content_obj = merged.get("content").filter(|v| v.is_object());
     let payload_obj = merged.get("payload").filter(|v| v.is_object());
     let mut ws_c = content_obj

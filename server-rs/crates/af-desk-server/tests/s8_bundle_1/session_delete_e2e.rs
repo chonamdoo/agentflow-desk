@@ -1846,3 +1846,68 @@ async fn accepted_delete_hides_recorded_file_changes_before_the_purge_runs() {
     server.shutdown().await;
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn purge_writes_recall_invalidation_tombstone_and_preserves_revoked_status() {
+    let root = temp_root("recall-tombstone");
+    let migrations = af_desk_db::test_support::migrations_dir();
+    let db_path = root.join("data").join("agentflow.db");
+    let db = DeskDb::open(&db_path, Some(&migrations)).expect("open db");
+    db.close().expect("close initial db");
+
+    seed_conversation(&root, "s-recall");
+    database(&root)
+        .execute_batch(
+            "INSERT INTO approved_recall_memories
+                 (memory_id, approved_by, source_session_id, source_item_id, content_revision,
+                  content_sha256, target_kind, visibility_scope, approved_at, status,
+                  status_reason, updated_at)
+                 VALUES ('mem-s-recall-revoked', 'owner', 's-recall', 'item-1', 1, 'sha2',
+                         'project', 'project', '2026-12-01T00:00:00Z', 'revoked',
+                         'approval_revoked', '2026-12-01T00:00:00Z');
+             INSERT INTO bot_memory_tombstones (bot_id, note_id, rev, forgotten_at)
+                 VALUES ('recall:approved', 'mem-s-recall-revoked', 3, 1);",
+        )
+        .expect("seed revoked recall memory");
+
+    let db = DeskDb::open(&db_path, Some(&migrations)).expect("reopen db");
+    db.delete_session("s-recall", |_| None)
+        .expect("delete session");
+    db.close().expect("close db before purge");
+
+    finish_purge(&root);
+
+    assert_eq!(
+        count(
+            &root,
+            "SELECT COUNT(*) FROM approved_recall_memories
+             WHERE memory_id = 'mem-s-recall' AND status = 'invalidated'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &root,
+            "SELECT COUNT(*) FROM bot_memory_tombstones
+             WHERE bot_id = 'recall:approved' AND note_id = 'mem-s-recall' AND rev = 1"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &root,
+            "SELECT COUNT(*) FROM approved_recall_memories
+             WHERE memory_id = 'mem-s-recall-revoked' AND status = 'revoked'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &root,
+            "SELECT COUNT(*) FROM bot_memory_tombstones
+             WHERE bot_id = 'recall:approved' AND note_id = 'mem-s-recall-revoked' AND rev = 3"
+        ),
+        1
+    );
+    let _ = fs::remove_dir_all(root);
+}

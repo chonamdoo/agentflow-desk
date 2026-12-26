@@ -444,10 +444,28 @@ pub fn hide_deleted_session_on_conn(
         "DELETE FROM bot_genui_blocks WHERE conversation_id = ?1",
         [session_id],
     )?;
+    let mut active_memory_ids = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT memory_id FROM approved_recall_memories
+             WHERE source_session_id = ?1 AND status = 'active'",
+        )?;
+        let rows = stmt.query_map([session_id], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            active_memory_ids.push(row?);
+        }
+    }
+    for memory_id in &active_memory_ids {
+        crate::approved_recall::write_tombstone_on_conn(
+            conn,
+            memory_id,
+            crate::approved_recall::TOMBSTONE_REV_INVALIDATED,
+        )?;
+    }
     conn.execute(
         "UPDATE approved_recall_memories
          SET status = 'invalidated', status_reason = 'source_deleted', updated_at = ?2
-         WHERE source_session_id = ?1 AND status <> 'invalidated'",
+         WHERE source_session_id = ?1 AND status = 'active'",
         params![session_id, at],
     )?;
     Ok(())

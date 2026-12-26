@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,10 @@ use crate::bot_home_skills::{
     remove_tree_safe, set_file_readonly, validate_safe_id, validate_skill_md_file,
 };
 use crate::read_bots::{bot_flag_on_conn, get_bot_on_conn};
-use crate::write_bots::{PinBotSkillInput, inspect_text_clean};
+use crate::write_bots::{
+    PinBotSkillInput, ensure_bot_not_archived, inspect_text_clean, pin_bot_skill_on_tx,
+    validate_pin_bot_skill_input,
+};
 use af_desk_db_core::DbError;
 use af_desk_db_core::{
     append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx,
@@ -268,6 +271,7 @@ impl BotsDb<'_> {
         }
         let bot = self.get_bot(bot_id)?;
         let resolved_bot_id = bot["botId"].as_str().unwrap_or(bot_id).to_string();
+        ensure_bot_not_archived(&bot, &resolved_bot_id)?;
 
         let canonical_bots_root = ensure_real_dir(bots_root)?;
         let bot_home = ensure_contained_subdir(&canonical_bots_root, &resolved_bot_id)?;
@@ -319,10 +323,6 @@ impl BotsDb<'_> {
         };
 
         let dest_dir = bot_skills_root.join(&safe_skill_id);
-        if let Err(err) = self.with_conn(check_estop_on_conn) {
-            let _ = remove_tree_safe(&stage_dir);
-            return Err(err);
-        }
         if !dest_dir.starts_with(&bot_skills_root) {
             let _ = remove_tree_safe(&stage_dir);
             return Err(DbError::Forbidden {
@@ -330,31 +330,7 @@ impl BotsDb<'_> {
                 message: format!("Skill destination escapes root: {}", dest_dir.display()),
             });
         }
-        let mut backup_dir = None;
-        if let Ok(meta) = fs::symlink_metadata(&dest_dir) {
-            if meta.file_type().is_symlink() {
-                let _ = remove_tree_safe(&stage_dir);
-                return Err(DbError::Forbidden {
-                    code: "symlink_rejected",
-                    message: format!("Existing skill path is a symlink: {}", dest_dir.display()),
-                });
-            }
-            let bkp = bot_skills_root.join(format!(".old-{safe_skill_id}-{}", new_uuid()));
-            if let Err(err) = fs::rename(&dest_dir, &bkp) {
-                let _ = remove_tree_safe(&stage_dir);
-                return Err(err.into());
-            }
-            backup_dir = Some(bkp);
-        }
-        if let Err(err) = fs::rename(&stage_dir, &dest_dir) {
-            if let Some(ref bkp) = backup_dir {
-                let _ = fs::rename(bkp, &dest_dir);
-            }
-            let _ = remove_tree_safe(&stage_dir);
-            return Err(err.into());
-        }
-
-        let pin_res = self.pin_bot_skill(PinBotSkillInput {
+        let pin_input = PinBotSkillInput {
             bot_id: &resolved_bot_id,
             skill_id: &safe_skill_id,
             git_commit: IMPORTED_SKILL_GIT_COMMIT,
@@ -367,13 +343,78 @@ impl BotsDb<'_> {
             manifest: &manifest,
             instructions_bytes: input.instructions_bytes,
             origin: "imported",
+        };
+        if let Err(err) = validate_pin_bot_skill_input(&pin_input) {
+            let _ = remove_tree_safe(&stage_dir);
+            return Err(err);
+        }
+        let now = now_millis();
+
+        let swap_outcome = self.with_conn(|conn| {
+            let mut backup_dir: Option<PathBuf> = None;
+            let mut swapped = false;
+            let tx_res = with_write_tx(conn, |tx| {
+                let live_bot = get_bot_on_conn(tx, &resolved_bot_id)?;
+                ensure_bot_not_archived(&live_bot, &resolved_bot_id)?;
+                check_estop_on_conn(tx)?;
+                if let Ok(meta) = fs::symlink_metadata(&dest_dir) {
+                    if meta.file_type().is_symlink() {
+                        return Err(DbError::Forbidden {
+                            code: "symlink_rejected",
+                            message: format!(
+                                "Existing skill path is a symlink: {}",
+                                dest_dir.display()
+                            ),
+                        });
+                    }
+                    let bkp = bot_skills_root.join(format!(".old-{safe_skill_id}-{}", new_uuid()));
+                    fs::rename(&dest_dir, &bkp)?;
+                    backup_dir = Some(bkp);
+                }
+                fs::rename(&stage_dir, &dest_dir)?;
+                swapped = true;
+                pin_bot_skill_on_tx(tx, &pin_input, now)
+            });
+            match tx_res {
+                Ok(_) => Ok((Ok(()), backup_dir, None)),
+                Err(err) => {
+                    let rollback_dir = if swapped {
+                        let rb = bot_skills_root
+                            .join(format!(".rollback-{safe_skill_id}-{}", new_uuid()));
+                        if fs::rename(&dest_dir, &rb).is_ok() {
+                            Some(rb)
+                        } else {
+                            let _ = remove_tree_safe(&dest_dir);
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(bkp) = backup_dir {
+                        let _ = fs::rename(&bkp, &dest_dir);
+                    }
+                    Ok((Err(err), None, rollback_dir))
+                }
+            }
         });
 
-        match pin_res {
-            Ok(_) => {
-                if let Some(bkp) = backup_dir {
-                    let _ = remove_tree_safe(&bkp);
-                }
+        let (inner_res, backup_dir, rollback_dir) = match swap_outcome {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                let _ = remove_tree_safe(&stage_dir);
+                return Err(err);
+            }
+        };
+
+        if let Some(bkp) = backup_dir {
+            let _ = remove_tree_safe(&bkp);
+        }
+        if let Some(rb) = rollback_dir {
+            let _ = remove_tree_safe(&rb);
+        }
+
+        match inner_res {
+            Ok(()) => {
                 let skills = self.list_bot_skills(&resolved_bot_id)?;
                 let item = skills
                     .into_iter()
@@ -391,16 +432,7 @@ impl BotsDb<'_> {
                 Ok(item)
             }
             Err(err) => {
-                let rollback =
-                    bot_skills_root.join(format!(".rollback-{safe_skill_id}-{}", new_uuid()));
-                if fs::rename(&dest_dir, &rollback).is_ok() {
-                    let _ = remove_tree_safe(&rollback);
-                } else {
-                    let _ = remove_tree_safe(&dest_dir);
-                }
-                if let Some(bkp) = backup_dir {
-                    let _ = fs::rename(&bkp, &dest_dir);
-                }
+                let _ = remove_tree_safe(&stage_dir);
                 Err(err)
             }
         }
@@ -411,10 +443,13 @@ impl BotsDb<'_> {
         let safe_skill_id = validate_safe_id(skill_id, "invalid_skill_id", "skillId")?;
         let now = now_millis();
 
-        let (resolved_bot_id, _removed) = self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
+        let data_dir = self.data_dir().map(Path::to_path_buf);
+        let (resolved_bot_id, trash_dir) = self.with_conn(|conn| {
+            let mut moved_trash: Option<(PathBuf, PathBuf)> = None;
+            let tx_res = with_write_tx(conn, |tx| {
                 let bot = get_bot_on_conn(tx, bot_id)?;
                 let bid = bot["botId"].as_str().unwrap_or(bot_id).to_string();
+                ensure_bot_not_archived(&bot, &bid)?;
 
                 let in_pins: Option<i64> = tx
                     .query_row(
@@ -466,22 +501,69 @@ impl BotsDb<'_> {
                         "skillId": safe_skill_id,
                     }),
                 )?;
-                Ok((bid, true))
-            })
-        })?;
-
-        if let Some(data_dir) = self.data_dir() {
-            let bot_skills_dir = data_dir.join("bots").join(&resolved_bot_id).join("skills");
-            if let Ok(meta) = fs::symlink_metadata(&bot_skills_dir)
-                && !meta.file_type().is_symlink()
-                && meta.file_type().is_dir()
-                && let Ok(canon_skills_root) = fs::canonicalize(&bot_skills_dir)
-            {
-                let target = canon_skills_root.join(&safe_skill_id);
-                if target.starts_with(&canon_skills_root) {
-                    let _ = remove_tree_safe(&target);
+                if let Some(ref root_dir) = data_dir {
+                    let safe_bid = validate_safe_id(&bid, "invalid_bot_id", "botId")?;
+                    let bots_dir = root_dir.join("bots");
+                    let bot_dir = bots_dir.join(&safe_bid);
+                    let bot_skills_dir = bot_dir.join("skills");
+                    if ensure_no_symlink_dir(&bots_dir)?
+                        && ensure_no_symlink_dir(&bot_dir)?
+                        && ensure_no_symlink_dir(&bot_skills_dir)?
+                    {
+                        let canon_root = fs::canonicalize(root_dir)?;
+                        let canon_skills_root = fs::canonicalize(&bot_skills_dir)?;
+                        if !canon_skills_root.starts_with(&canon_root) {
+                            return Err(DbError::Forbidden {
+                                code: "path_escape",
+                                message: format!(
+                                    "Skill root escapes data directory: {}",
+                                    bot_skills_dir.display()
+                                ),
+                            });
+                        }
+                        let target = canon_skills_root.join(&safe_skill_id);
+                        if !target.starts_with(&canon_skills_root) {
+                            return Err(DbError::Forbidden {
+                                code: "path_escape",
+                                message: format!(
+                                    "Skill target escapes root: {}",
+                                    target.display()
+                                ),
+                            });
+                        }
+                        if ensure_no_symlink_dir(&target)? {
+                            let canon_target = fs::canonicalize(&target)?;
+                            if !canon_target.starts_with(&canon_skills_root) {
+                                return Err(DbError::Forbidden {
+                                    code: "path_escape",
+                                    message: format!(
+                                        "Skill target escapes root: {}",
+                                        target.display()
+                                    ),
+                                });
+                            }
+                            let trash = canon_skills_root
+                                .join(format!(".trash-{safe_skill_id}-{}", new_uuid()));
+                            fs::rename(&target, &trash)?;
+                            moved_trash = Some((target, trash));
+                        }
+                    }
+                }
+                Ok(bid)
+            });
+            match tx_res {
+                Ok(bid) => Ok((bid, moved_trash.map(|(_, trash)| trash))),
+                Err(err) => {
+                    if let Some((target, trash)) = moved_trash {
+                        let _ = fs::rename(&trash, &target);
+                    }
+                    Err(err)
                 }
             }
+        })?;
+
+        if let Some(trash) = trash_dir {
+            let _ = remove_tree_safe(&trash);
         }
 
         Ok(json!({
@@ -490,5 +572,21 @@ impl BotsDb<'_> {
             "skillId": safe_skill_id,
             "unpinned": true,
         }))
+    }
+}
+
+fn ensure_no_symlink_dir(path: &Path) -> Result<bool, DbError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(DbError::Forbidden {
+                    code: "symlink_rejected",
+                    message: format!("Skill path contains a symlink: {}", path.display()),
+                });
+            }
+            Ok(meta.file_type().is_dir())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
     }
 }

@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use crate::runtime_state::{ActiveBotTurnMap, ActiveRoomRunHandle, ExecEnvState};
 
+pub type WorkflowRunCancelMap = HashMap<String, Vec<(u64, tokio::sync::oneshot::Sender<()>)>>;
+
 pub trait RoomDeviceRoster: Send + Sync {
     fn has_room_mobile_sender(&self, valid: &dyn Fn(&str) -> bool) -> bool;
 }
@@ -25,6 +27,7 @@ pub struct BotRuntimeState {
     pub room_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub power_gate: Mutex<Option<Arc<crate::power_gate::PowerGate>>>,
     pub active_routine_run_ids: Mutex<HashSet<String>>,
+    pub workflow_run_cancels: Arc<Mutex<WorkflowRunCancelMap>>,
     pub workflow_notify: Arc<tokio::sync::Notify>,
     pub webhook_wake_notify: Arc<tokio::sync::Notify>,
     pub direct_api: Arc<crate::direct_api::DirectApiRuntimeState>,
@@ -57,6 +60,7 @@ impl BotRuntimeState {
             room_locks: Mutex::default(),
             power_gate: Mutex::default(),
             active_routine_run_ids: Mutex::default(),
+            workflow_run_cancels: Arc::default(),
             workflow_notify: Arc::default(),
             webhook_wake_notify: Arc::default(),
             direct_api: Arc::default(),

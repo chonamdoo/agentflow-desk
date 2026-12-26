@@ -33,7 +33,7 @@ pub const REASON_DUPLICATE_CONTENT: &str = "duplicate_content";
 pub const REASON_QUOTED_THIS_REQUEST: &str = "quoted_this_request";
 pub const REASON_NOT_FIRST_DELIVERY: &str = "not_first_delivery";
 
-const TOMBSTONE_REV_INVALIDATED: i64 = 1;
+pub(crate) const TOMBSTONE_REV_INVALIDATED: i64 = 1;
 const TOMBSTONE_REV_SUPERSEDED: i64 = 2;
 const TOMBSTONE_REV_REVOKED: i64 = 3;
 
@@ -287,7 +287,11 @@ fn load_memory_on_conn(
     }
 }
 
-fn write_tombstone_on_conn(conn: &Connection, memory_id: &str, rev: i64) -> Result<(), DbError> {
+pub(crate) fn write_tombstone_on_conn(
+    conn: &Connection,
+    memory_id: &str,
+    rev: i64,
+) -> Result<(), DbError> {
     conn.execute(
         "INSERT INTO bot_memory_tombstones (bot_id, note_id, rev, forgotten_at) \
          VALUES (?1, ?2, ?3, ?4) \

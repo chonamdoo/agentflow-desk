@@ -212,4 +212,181 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn g4_archived_bot_rejects_skill_mutations_and_concurrent_imports_stay_consistent() {
+        let (root, db) = test_db();
+        let bots_root = root.join("data").join("bots");
+        let bot = db
+            .create_bot(&json!({ "displayName": "Race Bot", "role": "researcher" }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+
+        let make_input = |tag: &str| {
+            let body =
+                format!("---\nname: race-skill\ndescription: Version {tag}\n---\n\n# Race {tag}\n");
+            let bytes = body.into_bytes();
+            ImportBotSkillInput {
+                skill_id: "race-skill".to_string(),
+                name: "race-skill".to_string(),
+                description: format!("Version {tag}"),
+                triggers: vec!["/skill:race-skill".to_string()],
+                allowed_tools: vec![],
+                version: Some(tag.to_string()),
+                instructions_bytes: bytes.len() as i64,
+                files: vec![ImportBotSkillFile {
+                    rel_path: "SKILL.md".to_string(),
+                    bytes,
+                }],
+            }
+        };
+
+        let a = make_input("1.0.0");
+        let b = make_input("2.0.0");
+        std::thread::scope(|s| {
+            let db1 = db.clone();
+            let r1 = bots_root.clone();
+            let id1 = bot_id.clone();
+            let t1 = s.spawn(move || db1.install_imported_bot_skill(&id1, &r1, a));
+
+            let db2 = db.clone();
+            let r2 = bots_root.clone();
+            let id2 = bot_id.clone();
+            let t2 = s.spawn(move || db2.install_imported_bot_skill(&id2, &r2, b));
+
+            t1.join().expect("join 1").expect("import 1");
+            t2.join().expect("join 2").expect("import 2");
+        });
+
+        let skills_dir = bots_root.join(&bot_id).join("skills");
+        let dest_dir = skills_dir.join("race-skill");
+        let (disk_tree, _) = af_desk_db::bot_home_skills::compute_skill_tree_sha256(&dest_dir)
+            .expect("compute disk tree");
+        let db_skills = db.list_bot_skills(&bot_id).expect("list skills");
+        let db_tree = db_skills
+            .iter()
+            .find(|s| s["skillId"] == "race-skill")
+            .and_then(|s| s["treeSha256"].as_str())
+            .expect("db tree");
+        assert_eq!(db_tree, disk_tree);
+        for entry in fs::read_dir(&skills_dir).expect("read skills dir") {
+            let name = entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .to_string();
+            assert!(!name.starts_with('.'), "leftover temp dir: {name}");
+        }
+
+        db.archive_bot(&bot_id).expect("archive bot");
+
+        assert!(matches!(
+            db.install_imported_bot_skill(&bot_id, &bots_root, make_input("3.0.0")),
+            Err(af_desk_db::DbError::Conflict {
+                code: "bot_archived",
+                ..
+            })
+        ));
+        assert!(matches!(
+            db.pin_bot_skill(af_desk_db::write_bots::PinBotSkillInput {
+                bot_id: &bot_id,
+                skill_id: "race-skill",
+                git_commit: IMPORTED_SKILL_GIT_COMMIT,
+                tree_sha256: &disk_tree,
+                name: "race-skill",
+                description: "Version 3",
+                triggers: &[],
+                allowed_tools: &[],
+                version: Some("3.0.0"),
+                manifest: &json!([]),
+                instructions_bytes: 32,
+                origin: "imported",
+            }),
+            Err(af_desk_db::DbError::Conflict {
+                code: "bot_archived",
+                ..
+            })
+        ));
+        assert!(matches!(
+            db.unpin_bot_skill(&bot_id, "race-skill"),
+            Err(af_desk_db::DbError::Conflict {
+                code: "bot_archived",
+                ..
+            })
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn g4_unpin_rejects_symlinked_parent_bot_dir_and_symlinked_skill_dir() {
+        let (root, db) = test_db();
+        let bots_root = root.join("data").join("bots");
+        let outside = root.join("outside-secret");
+        let outside_skill = outside.join("escape-skill");
+        fs::create_dir_all(&outside_skill).expect("outside skill dir");
+        fs::write(outside_skill.join("SKILL.md"), "keep me").expect("outside sentinel");
+
+        let bot = db
+            .create_bot(&json!({ "displayName": "Sym Bot", "role": "researcher" }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+
+        let skill_md = b"---\nname: escape-skill\ndescription: Sym test\n---\n\n# Escape\n";
+        db.install_imported_bot_skill(
+            &bot_id,
+            &bots_root,
+            ImportBotSkillInput {
+                skill_id: "escape-skill".to_string(),
+                name: "escape-skill".to_string(),
+                description: "Sym test".to_string(),
+                triggers: vec!["/skill:escape-skill".to_string()],
+                allowed_tools: vec![],
+                version: Some("1.0.0".to_string()),
+                instructions_bytes: skill_md.len() as i64,
+                files: vec![ImportBotSkillFile {
+                    rel_path: "SKILL.md".to_string(),
+                    bytes: skill_md.to_vec(),
+                }],
+            },
+        )
+        .expect("install skill");
+
+        let real_skill_dir = bots_root.join(&bot_id).join("skills").join("escape-skill");
+        let backup_skill_dir = bots_root.join(&bot_id).join("skills").join("backup-skill");
+        fs::rename(&real_skill_dir, &backup_skill_dir).expect("move real skill dir");
+        std::os::unix::fs::symlink(&outside_skill, &real_skill_dir).expect("symlink skill dir");
+        assert!(matches!(
+            db.unpin_bot_skill(&bot_id, "escape-skill"),
+            Err(af_desk_db::DbError::Forbidden {
+                code: "symlink_rejected",
+                ..
+            })
+        ));
+        assert!(outside_skill.join("SKILL.md").exists());
+        fs::remove_file(&real_skill_dir).expect("remove skill symlink");
+        fs::rename(&backup_skill_dir, &real_skill_dir).expect("restore real skill dir");
+
+        let bot_dir = bots_root.join(&bot_id);
+        let backup_bot_dir = root.join("backup-bot-dir");
+        let outside_bot = root.join("outside-bot");
+        let outside_bot_skill = outside_bot.join("skills").join("escape-skill");
+        fs::create_dir_all(&outside_bot_skill).expect("outside bot skill dir");
+        fs::write(outside_bot_skill.join("SKILL.md"), "keep bot").expect("outside bot sentinel");
+        fs::rename(&bot_dir, &backup_bot_dir).expect("move real bot dir");
+        std::os::unix::fs::symlink(&outside_bot, &bot_dir).expect("symlink bot dir");
+        assert!(matches!(
+            db.unpin_bot_skill(&bot_id, "escape-skill"),
+            Err(af_desk_db::DbError::Forbidden {
+                code: "symlink_rejected",
+                ..
+            })
+        ));
+        assert!(outside_bot_skill.join("SKILL.md").exists());
+        fs::remove_file(&bot_dir).expect("remove bot symlink");
+        fs::rename(&backup_bot_dir, &bot_dir).expect("restore real bot dir");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

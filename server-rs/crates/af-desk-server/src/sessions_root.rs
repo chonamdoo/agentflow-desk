@@ -101,7 +101,9 @@ pub mod role_turn_types;
 pub use af_desk_providers::root_instruction_fallback;
 pub use af_desk_providers::routes_wave0;
 pub mod runtime_state {
-    pub use crate::bot_runtime_state::{BotRuntimeState, RoomDeviceRoster, current_room_owner};
+    pub use crate::bot_runtime_state::{
+        BotRuntimeState, RoomDeviceRoster, WorkflowRunCancelMap, current_room_owner,
+    };
     pub use af_desk_providers::runtime_state::{
         ActiveBotTurnMap, ActiveRoomRunHandle, ActiveTurnHandle, EstopSweepSignal, ExecEnvState,
     };

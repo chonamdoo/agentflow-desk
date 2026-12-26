@@ -578,8 +578,23 @@ pub(crate) fn ensure_contained_subdir(
                 message: format!("Expected directory: {}", target.display()),
             });
         }
-    } else {
-        fs::create_dir(&target)?;
+    } else if let Err(err) = fs::create_dir(&target) {
+        if err.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(err.into());
+        }
+        let meta = fs::symlink_metadata(&target)?;
+        if meta.file_type().is_symlink() {
+            return Err(DbError::Forbidden {
+                code: "symlink_rejected",
+                message: format!("Directory cannot be a symlink: {}", target.display()),
+            });
+        }
+        if !meta.file_type().is_dir() {
+            return Err(DbError::InvalidInput {
+                code: "not_a_directory",
+                message: format!("Expected directory: {}", target.display()),
+            });
+        }
     }
     let resolved = fs::canonicalize(&target)?;
     validate_path_segments(&resolved)?;
