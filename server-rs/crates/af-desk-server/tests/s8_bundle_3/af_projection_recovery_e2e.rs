@@ -73,8 +73,7 @@ fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
     }
 }
 
-#[path = "../common/af_board.rs"]
-mod af_board;
+use super::af_board;
 use af_board::install_fake_af;
 
 fn write_credential_file(path: &Path, content: &str, mode: u32) -> PathBuf {

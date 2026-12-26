@@ -1,9 +1,7 @@
 #![forbid(unsafe_code)]
 
-#[path = "../common/personal.rs"]
-pub mod personal;
-#[path = "../common/codemode.rs"]
-pub mod support;
+pub use super::personal;
+pub use super::support;
 
 use af_desk_server::{
     routes_batch3::connectors_runtime::store_connector_secrets,

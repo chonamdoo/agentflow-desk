@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 
 #[cfg(unix)]
-#[path = "../common/af_board.rs"]
-mod af_board;
+use super::af_board;
 
 use std::fs;
 use std::path::{Path, PathBuf};

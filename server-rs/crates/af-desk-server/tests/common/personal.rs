@@ -1,5 +1,5 @@
 #[path = "personal_host.rs"]
-mod host;
+pub mod host;
 use super::support::http_req_with_bearer;
 use af_desk_server::server::RunningServer;
 pub use host::{TOKEN, spawn_test_server, temp_root};

@@ -1,9 +1,7 @@
 #![forbid(unsafe_code)]
 
-#[path = "../common/personal.rs"]
-pub mod personal;
-#[path = "../common/codemode.rs"]
-pub mod support;
+pub use super::personal;
+pub use super::support;
 
 use af_desk_server::{server::RunningServer, vault::InMemoryKeyStore};
 use hyper::{Method, StatusCode};

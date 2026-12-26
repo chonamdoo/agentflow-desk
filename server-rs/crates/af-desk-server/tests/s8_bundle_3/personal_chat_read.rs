@@ -1,13 +1,9 @@
 #![forbid(unsafe_code)]
 
-#[path = "../common/fake_provider.rs"]
-pub mod fake;
-#[path = "../common/gmail.rs"]
-mod gmail;
-#[path = "../common/personal.rs"]
-mod personal;
-#[path = "../common/codemode.rs"]
-pub mod support;
+pub use super::fake_provider as fake;
+use super::gmail;
+use super::personal;
+pub use super::support;
 
 use af_desk_server::{server::RunningServer, vault::InMemoryKeyStore};
 use hyper::{Method, StatusCode};

@@ -82,7 +82,7 @@ G1·G2가 덮지 못해 이 계획이 맡는 틈:
 | 나란히 | WP-8 D1 집계기와 문맥 효율 지표 | `af-desk-tools`의 새 부명령과 시험 자료 | Class B | 없음 | `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --test run_outcomes_cli` | 없음 |
 | 나란히 | WP-9 위임 종결 모델 | `design/model/src/bin/delegation_model.rs`, 출력, `coverage.tsv`, README | Class A의 설계 근거 | **이 조각이 모델이다** | `cargo run --release --manifest-path design/model/Cargo.toml --bin delegation_model` | 없음 |
 | 7 | WP-10 계약의 남은 표기와 변조 규칙 원전 | `CONTRACTS.md`, `P4-BOT-PLATFORM.md`, `M1.md`, 규칙 명세 노트 | 계약 문서 | WP-9가 반례 0을 낸 뒤 | `sh tools/lint-diff.sh --staged` | WP-9 |
-| 8 | WP-11 H1 제출 경로의 남은 것 | `delegation.rs`, `DB/write.rs`, 승인 CAS 호출 | Class A | WP-9 선행. 드리프트 점검 | `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --test af_delegation_and_room_reply_target_e2e` | WP-9, WP-10, WP-5 |
+| 8 | WP-11 H1 제출 경로의 남은 것 | `delegation.rs`, `DB/write.rs`, 승인 CAS 호출 | Class A | WP-9 선행. 드리프트 점검 | `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --test s8_bundle_3 -- af_delegation_and_room_reply_target_e2e::` | WP-9, WP-10, WP-5 |
 | 9 | WP-12 H1 완료 조건 1·2 | `delegation.rs`의 폴링·종결, 가짜 `af` | Class A | 같음 | 위와 같은 시험 대상 | WP-11 |
 | 10 | WP-13 H1 조건 3, 영수증, 봉인 | 변조 판정 모듈, `af_delegations`, 완료 알림 문구 | Class A | 같음 | `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --lib -- tamper_verdict` | WP-12 |
 | 11 | WP-14 CI에서 돌지 않는 시험의 축소 전용 목록 | `af-adr-lint` 규칙, 목록 파일 | 규칙은 영구, 목록은 이행기 | 없음 | `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-adr-lint` | WP-5 |
@@ -140,7 +140,7 @@ G1·G2가 덮지 못해 이 계획이 맡는 틈:
 
 ```sh
 cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --lib -- resolve_bot_turn_permission resolved_permission_for_bot_turn
-cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --test bot_write_scope_e2e
+cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --test s8_bundle_3 -- bot_write_scope_e2e::
 cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --test provider_conformance --test bot_resume_reseed_e2e
 cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --test s8_bundle_1 -- agy_ro_failclosed_e2e::
 cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-protocol --test bots_write_scope_real_server_e2e
@@ -273,8 +273,8 @@ sh tools/gallery-gate.sh
 | 권한 표: 저장소 cwd × (Direct, 쓰기 가능 Session, 단일 타깃 Room) × (Claude, Codex, AGY). Claude·Codex는 읽기 전용, AGY는 `capability_unavailable`. 격리 cwd에서는 아홉 칸 모두 기존대로 쓰기 | `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --lib -- resolved_permission_for_bot_turn`(기존 시험 `DS/providers/mod.rs:1728`을 넓힘) | 강등 분기를 지우면 저장소 cwd의 아홉 칸이 전부 `BotWorkspaceWrite`로 나와 실패한다 |
 | cwd 판정: 위 표의 여섯 경우와 심볼릭 링크 cwd | `... --lib -- classify_bot_cwd` | 이름 검사를 지우면 셋째 줄이 `Isolated`가 된다. `.agent-flow` 검사를 지우면 다섯째 줄이 `Isolated`가 된다 |
 | AGY 경로 거부: 경로 5종(`.git/hooks/x`, `.agent-flow/profiles/x`, `sub/.git/config`, `.git`을 가리키는 심볼릭 링크, worktree의 `.git` 파일) × 맥락 2. 보통 파일은 허용 | `... --lib -- bot_workspace_write`(기존 시험 `DS/agy_acp.rs:7340`을 넓힘) | 제외를 끄면 열 사례가 허용이 된다 |
-| 실서버: 저장소 연결 봇의 AGY 턴이 프로세스 0개, 대체 실행 0개로 거절되고 문구가 저장소용이다. Claude·Codex 가짜 CLI가 받은 인자가 읽기 전용이다 | `... --test provider_conformance --test bot_write_scope_e2e` 및 `... --test s8_bundle_1 -- agy_ro_failclosed_e2e::` | 강등을 끄면 가짜 CLI가 `sandbox_mode="workspace-write"`와 쓰기 규칙을 받는다. 이 시험이 보는 장치는 Desk 안의 강등이다. CLI의 집행을 본다고 적지 않는다(`A33:480`) |
-| 검사 자리: 저장소 cwd의 AGY 턴이 4번의 여섯 자리 각각에서 걸린다. 요청 시점에는 HTTP 거절이 돌아오고, failover 후보에서는 AGY가 빠지고, 그룹 룸 패스에서는 턴 오류가 난다 | `... --test bot_write_scope_e2e` 및 `... --test s8_bundle_1 -- agy_ro_failclosed_e2e::` | 자리 하나가 cwd 종류 없이 권한을 다시 계산하게 되돌리면 그 자리의 사례에서 AGY 턴이 통과한다 |
+| 실서버: 저장소 연결 봇의 AGY 턴이 프로세스 0개, 대체 실행 0개로 거절되고 문구가 저장소용이다. Claude·Codex 가짜 CLI가 받은 인자가 읽기 전용이다 | `... --test provider_conformance` 및 `... --test s8_bundle_3 -- bot_write_scope_e2e::` 및 `... --test s8_bundle_1 -- agy_ro_failclosed_e2e::` | 강등을 끄면 가짜 CLI가 `sandbox_mode="workspace-write"`와 쓰기 규칙을 받는다. 이 시험이 보는 장치는 Desk 안의 강등이다. CLI의 집행을 본다고 적지 않는다(`A33:480`) |
+| 검사 자리: 저장소 cwd의 AGY 턴이 4번의 여섯 자리 각각에서 걸린다. 요청 시점에는 HTTP 거절이 돌아오고, failover 후보에서는 AGY가 빠지고, 그룹 룸 패스에서는 턴 오류가 난다 | `... --test s8_bundle_3 -- bot_write_scope_e2e::` 및 `... --test s8_bundle_1 -- agy_ro_failclosed_e2e::` | 자리 하나가 cwd 종류 없이 권한을 다시 계산하게 되돌리면 그 자리의 사례에서 AGY 턴이 통과한다 |
 | 표지 판정(9번, 단위 수준): 표지 행의 상태가 `available`인 구성에서는 검사 함수가 같은 AGY 권한을 거절하지 않고, `disabled`에서는 거절한다. 이 시험은 첫 겹만 본다. 실제 턴이 풀리는지는 아래 줄이 본다 | `... --lib -- ensure_provider_supports_permission` | 검사를 이름 분기로 되돌리면 `available` 구성에서도 거절돼 실패한다 |
 | 다시 열 때의 실서버 시험(이 조각이 아니라 AGY 집행을 구현하는 변경이 더한다): 표지가 `available`인 서버에서 저장소 cwd의 AGY 봇 턴이 `capability_unavailable` 없이 AGY 전송 시작까지 가고, 전송이 받은 권한이 읽기 전용이다 | `... --test s8_bundle_1 -- agy_ro_failclosed_e2e::` | 둘째 겹(`DS/agy_acp.rs:3447-3455`)을 남겨 두면 턴이 거절돼 실패한다. 9번을 이름 분기로 되돌려도 실패한다. 표지가 `disabled`인 같은 서버에서는 지금처럼 거절돼야 한다 |
 | 재개 결속: 같은 봇이 격리 cwd와 저장소 cwd에서 해시가 다르다 | `... --test bot_resume_reseed_e2e` | 해시 계산이 cwd 종류를 넘기지 않으면 두 해시가 같다 |
@@ -360,7 +360,7 @@ origin, `stepId` 형식, `--host`는 닫혔다(N16). 남은 것은 넷이다.
   4. `af_delegate` 승인 소비를 현재 위임의 run과 step에 묶어 검증한다. CAS는 있으나 위임 제출이 부르지 않는다(`DB/write_bots.rs:2867`, 노트 §1.2).
 - **분류.** Class A.
 - **모델 의무.** WP-9의 A1(결속·선행 소비 포함), S1, P1, P2, E1, E2, E3(사람 승인(2026-12-08), 계약 반영은 WP-10), E4, H1, O1, O2, L1(승인만 소비된 상태 포함). 승인 CAS 소비·위임 행·request-id 영속은 한 SQLite 트랜잭션이고, `af start` 직전에 start-attempted 표지를 별도 영속 단계로 쓴다. `README` 위임 종결 모델 절의 "WP-11 의무"가 정본이다. `delegation.rs`를 고치므로 `delegation_model` 행의 `sync_commit`을 올린다. `features/af_cli/cli.rs`를 고치게 되면 `abort_model`과 `gates_model`에도 드리프트가 뜬다(N15). 인자 조립(`cli.rs`)을 건드리지 않고 값만 바꾸는 쪽으로 구현해 이를 피한다 `[추정: 가능]`.
-- **수락 명령.** `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --test af_delegation_and_room_reply_target_e2e`, `cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift -- --strict`.
+- **수락 명령.** `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --test s8_bundle_3 -- af_delegation_and_room_reply_target_e2e::`, `cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift -- --strict`.
 - **끄면 실패.** UUIDv4로 되돌리면 "영속 뒤 죽고 재기동해 다시 제출"한 사례에서 가짜 `af`가 request-id 둘을 받는다. 이 사례는 봇 출처와 카드 없는 룸 위임 둘 다에 둔다. run 키를 다시 request-id에서 만들면 그 갈래에서 같은 실패가 난다. estop 깃발 재확인을 지우면 "영속과 제출 사이에 estop을 켜 둔" 사례에서 `af start`가 나간다(E1). `estop_epoch` 비교를 지우면 "영속과 제출 사이에 estop을 켰다가 끈" 사례에서 `af start`가 나간다(E3). 이 둘째 사례는 깃발만 다시 읽는 구현으로는 통과하지 못해야 한다. 승인 결속 검증을 지우면 다른 위임의 승인으로 제출이 통과한다. 승인 CAS 직후에 서버를 죽여 재기동했을 때 위임 행이 없고 승인만 소진돼 있으면 실패한다(CAS와 행 영속을 한 트랜잭션에서 나누면 걸린다). start-attempted 표지를 `af start` 뒤에 쓰게 하면 "`af start` 뒤 죽고 재기동한" 사례에서 가짜 `af`에 run이 있는데 사유가 "부르지 않음"으로 남아 실패한다. 호스트 id가 없는 가짜 `af` 사례에서 `af start`가 불리면 실패한다. 같은 승인을 동시에 두 소비자가 소비하게 하면(가짜 `af`로 두 위임 제출을 겹침) 두 번째가 거절돼야 하고, CAS의 1회 소비 가드를 지우면 `af` run이 둘 생겨 실패한다. 가짜 `af`가 `busy`·`on_hold`·`queued`로 거절하면 위임은 실패로 끝나고, 재기동 재제출 때는 "부르지 않음"이 아니라 `unknown` 사유가 남아야 한다. estop이 사용자 취소 경로로 `af abort`를 보내면 실패한다(E2). 폴러와 부팅 재개가 estop 중에 상태를 바꾸면 실패한다.
 - **화면.** 새 요소 없음.
 

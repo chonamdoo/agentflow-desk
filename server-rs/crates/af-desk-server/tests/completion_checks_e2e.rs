@@ -579,14 +579,14 @@ async fn invariant_s1_usage_limit_and_unattended_write_unavailable() {
         TryStartCheckOutcome::Started(_)
     ));
     let failure = sample_failure(0, 1);
-    let sig = compute_failure_signature(&[failure.clone()]);
+    let sig = compute_failure_signature(std::slice::from_ref(&failure));
     let auto_tid = match db
         .finish_completion_check_and_enqueue_retry(EnqueueRetryTurnInput {
             chain_id: &chain_id,
             expected_returned_count: 0,
             code_fingerprint: "fp-1",
             failure_signature: &sig,
-            failures: &[failure.clone()],
+            failures: std::slice::from_ref(&failure),
             prompt: "retry",
             origin_thread_id: &thread_id,
             origin_elevation_grant: "owner",
@@ -1151,7 +1151,7 @@ async fn invariant_a1_n1_b1_p1_and_env_isolation() {
     let mut f_b = sample_failure(0, 1);
     f_b.log_tail_bytes = 999;
     assert_eq!(
-        compute_failure_signature(&[f_a.clone()]),
+        compute_failure_signature(std::slice::from_ref(&f_a)),
         compute_failure_signature(&[f_b])
     );
     assert_ne!(
@@ -1265,7 +1265,7 @@ async fn invariant_a1_n1_b1_p1_and_env_isolation() {
         TryStartCheckOutcome::Started(_)
     ));
     let f = sample_failure(0, 1);
-    let sig = compute_failure_signature(&[f.clone()]);
+    let sig = compute_failure_signature(std::slice::from_ref(&f));
     let auto_tid = match db
         .finish_completion_check_and_enqueue_retry(EnqueueRetryTurnInput {
             chain_id: &c_p1,
