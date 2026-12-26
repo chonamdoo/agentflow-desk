@@ -19,8 +19,10 @@ import com.agentflow.mobile.ui.components.CompactionPolicyUiAction
 import com.agentflow.mobile.ui.components.ComposerContextButton
 import com.agentflow.mobile.ui.components.ComposerUsageSource
 import com.agentflow.mobile.ui.components.LocalCompactionPolicyAction
+import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
 import java.io.File
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.jsonObject
@@ -202,5 +204,28 @@ class MobileParityWiringServerTest : WiringServerCase() {
             messagesBefore,
             runBlocking { standard.rooms.openThread(room.roomId).getOrThrow() }.room.messages.size,
         )
+
+        val roomVm = RoomThreadViewModel(standard.rooms)
+        try {
+            roomVm.openRoom(room.roomId)
+            await { roomVm.state.value.room?.roomId == room.roomId && !roomVm.state.value.isLoading }
+            assertFalse(roomVm.state.value.isConnectionLost)
+
+            val deskProcess = desks.first().process
+            deskProcess.destroy()
+            assertTrue(deskProcess.waitFor(10, TimeUnit.SECONDS))
+
+            roomVm.refresh()
+            await { roomVm.state.value.isConnectionLost && !roomVm.state.value.isLoading }
+            assertTrue(roomVm.state.value.isConnectionLost)
+
+            restartDesk()
+            roomVm.refresh()
+            await { !roomVm.state.value.isConnectionLost && !roomVm.state.value.isLoading }
+            assertFalse(roomVm.state.value.isConnectionLost)
+            assertEquals(room.roomId, roomVm.state.value.room?.roomId)
+        } finally {
+            roomVm.resetConnection()
+        }
     }
 }

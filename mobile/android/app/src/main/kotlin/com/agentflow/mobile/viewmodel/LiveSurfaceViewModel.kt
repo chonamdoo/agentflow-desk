@@ -346,7 +346,14 @@ class LiveSurfaceViewModel @Inject constructor(
         pendingControlClaim = false
         pendingControlAction = null
         if (activeStream?.releaseControl(active.controlEpoch) == true) {
-            _state.update { it.copy(holdsLocalControlLease = false, textInputOpen = false) }
+            pendingTextInput = null
+            _state.update {
+                it.copy(
+                    holdsLocalControlLease = false,
+                    textInputOpen = false,
+                    textInputDraft = "",
+                )
+            }
         }
     }
 

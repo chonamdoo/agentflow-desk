@@ -404,10 +404,27 @@ class LiveSurfaceRegressionTest {
         listener.onControlChanged("s-1", 2L, LiveSurfaceControlOwner.USER, null, true)
         runCurrent()
         vm.setTextInputOpen(true)
+        vm.editTextDraft("반납 전 초안")
+        vm.submitTextInput()
+        val staleInputId = requireNotNull(repo.lastSession).sentInputs.single().first
+        vm.releaseControl()
+        runCurrent()
+        assertFalse(vm.state.value.holdsLocalControlLease)
+        assertFalse(vm.state.value.textInputOpen)
+        assertEquals("", vm.state.value.textInputDraft)
+        val noticeAfterRelease = vm.state.value.noticeMessage
+        listener.onInputAck(staleInputId, 2L, accepted = true)
+        runCurrent()
+        assertEquals(noticeAfterRelease, vm.state.value.noticeMessage)
+
+        vm.claimControl()
+        listener.onControlChanged("s-1", 3L, LiveSurfaceControlOwner.USER, null, true)
+        runCurrent()
+        vm.setTextInputOpen(true)
         vm.editTextDraft("권한 상실 전 초안")
         runCurrent()
 
-        listener.onControlChanged("s-1", 3L, LiveSurfaceControlOwner.AGENT, "other", true)
+        listener.onControlChanged("s-1", 4L, LiveSurfaceControlOwner.AGENT, "other", true)
         runCurrent()
         assertFalse(vm.state.value.holdsLocalControlLease)
         assertFalse(vm.state.value.textInputOpen)

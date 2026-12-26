@@ -1604,4 +1604,75 @@ class RoomOwnerCardsViewModelAndReducerTest {
         runCurrent()
         assertFalse(vm.state.value.isConnectionLost)
     }
+
+    @Test
+    fun roomThreadViewModelUnifiesOfflineDetectionWithScreenContractsConnectivityMessages() = runTest(mainDispatcher) {
+        val room1 = RoomSummary(
+            roomId = "room-offline-unified",
+            name = "연결 판정 통일 방",
+            mode = "coordinator",
+            memberCount = 2,
+            turnSeq = 1,
+            maxHops = 6,
+            chainStatus = "idle",
+            state = "IDLE",
+            members = listOf("bot-a", "bot-b"),
+        )
+        var nextError: Throwable? = null
+        val repo = object : TestRoomRepository {
+            override suspend fun listRooms(): Result<List<RoomSummary>> = Result.success(listOf(room1))
+            override suspend fun getRoom(roomId: String): Result<RoomSummary> =
+                nextError?.let { Result.failure(it) } ?: Result.success(room1)
+            override suspend fun createRoom(
+                name: String,
+                botIds: List<String>,
+                mode: String,
+                maxHops: Int?,
+                coordinatorBotId: String?,
+                starterPrompt: String?,
+            ): Result<RoomSummary> = Result.success(room1)
+            override suspend fun updateRoom(
+                roomId: String,
+                name: String?,
+                botIds: List<String>?,
+                mode: String?,
+                maxHops: Int?,
+                coordinatorBotId: String?,
+            ): Result<RoomSummary> = nextError?.let { Result.failure(it) } ?: Result.success(room1)
+            override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> =
+                Result.success(RoomSendResult(room = room1))
+            override suspend fun stopRoom(roomId: String, reason: String?): Result<RoomSummary> = Result.success(room1)
+            override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+        }
+
+        val vm = RoomThreadViewModel(repo)
+        vm.openRoom(room1.roomId, room1)
+        runCurrent()
+        assertFalse(vm.state.value.isConnectionLost)
+
+        nextError = IllegalStateException("현재 오프라인 상태입니다")
+        vm.refresh()
+        runCurrent()
+        assertTrue(vm.state.value.isConnectionLost)
+
+        nextError = null
+        vm.refresh()
+        runCurrent()
+        assertFalse(vm.state.value.isConnectionLost)
+
+        nextError = IllegalStateException("요청 시간 초과가 발생했습니다")
+        vm.updateRoom(name = "시간 초과 확인")
+        runCurrent()
+        assertTrue(vm.state.value.isConnectionLost)
+
+        nextError = null
+        vm.refresh()
+        runCurrent()
+        assertFalse(vm.state.value.isConnectionLost)
+
+        nextError = IllegalStateException("권한이 없습니다")
+        vm.updateRoom(name = "비연결 오류")
+        runCurrent()
+        assertFalse(vm.state.value.isConnectionLost)
+    }
 }

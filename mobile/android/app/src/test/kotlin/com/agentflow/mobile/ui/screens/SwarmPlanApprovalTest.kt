@@ -721,8 +721,10 @@ class SwarmPlanApprovalTest {
 
         events.tryEmit(DeskRealtimeEvent.SwarmBatchUpdated(projectId = "proj-b", timestampEpochMs = 1L))
         events.tryEmit(DeskRealtimeEvent.SwarmBatchUpdated(projectId = "proj-a", timestampEpochMs = 2L))
-        events.tryEmit(DeskRealtimeEvent.SwarmBatchUpdated(projectId = "proj-b", timestampEpochMs = 3L))
-        events.tryEmit(DeskRealtimeEvent.Reconnected("ws_reconnected", 4L))
+        repeat(64) { idx ->
+            events.tryEmit(DeskRealtimeEvent.SwarmBatchUpdated(projectId = "proj-b", timestampEpochMs = 3L + idx))
+        }
+        events.tryEmit(DeskRealtimeEvent.Reconnected("ws_reconnected", 100L))
         advanceUntilIdle()
 
         var resyncCount = 0
@@ -732,7 +734,11 @@ class SwarmPlanApprovalTest {
         advanceUntilIdle()
 
         assertEquals(1, resyncCount)
-        assertEquals(listOf("proj-b", "proj-a", "proj-b", ""), swarmSignals)
+        assertEquals(listOf("proj-b", "proj-a", ""), swarmSignals)
+
+        events.tryEmit(DeskRealtimeEvent.SwarmBatchUpdated(projectId = "proj-a", timestampEpochMs = 101L))
+        advanceUntilIdle()
+        assertEquals(listOf("proj-b", "proj-a", "", "proj-a"), swarmSignals)
 
         resyncJob.cancel()
         swarmJob.cancel()
