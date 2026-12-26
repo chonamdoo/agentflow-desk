@@ -41,6 +41,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -103,6 +104,9 @@ data class PersonalAssistantUiState(
             hostMode = hostMode,
             connected = connected,
         )
+
+    val showWebHandoffCard: Boolean
+        get() = capabilities.verified && capabilities.webHandoff
 
     fun canDecideAction(action: PersonalActionSummaryModel): Boolean =
         PersonalAccessPolicy.canDecidePersonalAction(
@@ -220,9 +224,11 @@ class PersonalAssistantViewModel @Inject constructor(
         }
     }
 
-    fun onScreenVisible() {
+    fun onScreenVisible(triggerRefresh: Boolean = true) {
         screenVisible = true
-        refreshAll()
+        if (triggerRefresh) {
+            refreshAll()
+        }
         startForegroundPolling()
     }
 
@@ -323,6 +329,9 @@ class PersonalAssistantViewModel @Inject constructor(
                 busyQueryRequestIds = emptySet(),
                 calendarPermissionStatus = DevicePermissionStatus.OFFLINE,
                 contactPermissionStatus = DevicePermissionStatus.OFFLINE,
+                webHandoffStatus = PersonalAccessPolicy.defaultMobileHandoffStatus(
+                    PersonalAssistCapabilities.UNVERIFIED,
+                ),
                 notice = if (it.connected) "기기 연결이 해제되어 대기 중이던 응답을 폐기했습니다." else it.notice,
             )
         }
@@ -435,6 +444,11 @@ class PersonalAssistantViewModel @Inject constructor(
                         calendarPreviouslyGranted -> DevicePermissionStatus.GRANTED_THEN_REVOKED
                         else -> DevicePermissionStatus.DENIED
                     }
+                    val webHandoffAvailable =
+                        overview.capabilities.verified && overview.capabilities.webHandoff
+                    if (!webHandoffAvailable) {
+                        activeHandoffJob?.cancel()
+                    }
                     _state.update { current ->
                         val allIds = calendars.map { it.calendarId }.toSet()
                         val nextSelection = if (!calendarSelectionExplicitlyModified && current.selectedCalendarIds.isEmpty()) {
@@ -456,46 +470,56 @@ class PersonalAssistantViewModel @Inject constructor(
                             contactPermissionStatus = current.contactPermissionStatus
                                 .takeUnless { it == DevicePermissionStatus.OFFLINE }
                                 ?: DevicePermissionStatus.EMPTY_NO_TARGET,
-                            webHandoffStatus = if (current.webHandoffSessionInput.isBlank()) {
+                            webHandoffStatus = if (!webHandoffAvailable || !current.connected || !current.showWebHandoffCard || current.webHandoffSessionInput.isBlank()) {
                                 overview.webHandoffStatus
                             } else {
                                 current.webHandoffStatus
                             },
+                            notice = current.notice.takeUnless {
+                                !webHandoffAvailable && it == PersonalAccessPolicy.OWNER_HOST_HANDOFF_GUIDANCE
+                            },
                         )
                     }
-                    if (canShare) {
-                        sendPresenceSerialized(
-                            online = true,
-                            supportedKinds = supportedKindsNow(),
-                        )
-                        if (!isCurrentGeneration(gen)) return@launch
-                        when (val pendingRes = repository.fetchPendingDeviceQueries()) {
-                            is PersonalAssistResult.Success -> {
-                                if (!isCurrentGeneration(gen)) return@launch
-                                val fresh = pendingRes.value.filterNot { isRequestExpired(it.expiresAtIso) }
-                                _state.update { it.copy(pendingDeviceQueries = fresh) }
+                    supervisorScope {
+                        if (canShare) {
+                            launch {
+                                sendPresenceSerialized(
+                                    online = true,
+                                    supportedKinds = supportedKindsNow(),
+                                )
+                                if (isCurrentGeneration(gen) && screenVisible) {
+                                    startForegroundPolling()
+                                }
                             }
-                            else -> Unit
-                        }
-                        if (screenVisible) {
-                            startForegroundPolling()
-                        }
-                    } else {
-                        _state.update { it.copy(pendingDeviceQueries = emptyList(), consentPreview = null) }
-                    }
-                    if (MobileScope.isMobileOwner(overview.activeScope) &&
-                        overview.capabilities.verified &&
-                        overview.capabilities.action
-                    ) {
-                        when (val actionsRes = repository.listPersonalActions()) {
-                            is PersonalAssistResult.Success -> {
-                                if (!isCurrentGeneration(gen)) return@launch
-                                _state.update { it.copy(actions = actionsRes.value) }
+                            launch {
+                                when (val pendingRes = repository.fetchPendingDeviceQueries()) {
+                                    is PersonalAssistResult.Success -> {
+                                        if (!isCurrentGeneration(gen)) return@launch
+                                        val fresh = pendingRes.value.filterNot { isRequestExpired(it.expiresAtIso) }
+                                        _state.update { it.copy(pendingDeviceQueries = fresh) }
+                                    }
+                                    else -> Unit
+                                }
                             }
-                            else -> Unit
+                        } else {
+                            _state.update { it.copy(pendingDeviceQueries = emptyList(), consentPreview = null) }
                         }
-                    } else {
-                        _state.update { it.copy(actions = emptyList()) }
+                        if (MobileScope.isMobileOwner(overview.activeScope) &&
+                            overview.capabilities.verified &&
+                            overview.capabilities.action
+                        ) {
+                            launch {
+                                when (val actionsRes = repository.listPersonalActions()) {
+                                    is PersonalAssistResult.Success -> {
+                                        if (!isCurrentGeneration(gen)) return@launch
+                                        _state.update { it.copy(actions = actionsRes.value) }
+                                    }
+                                    else -> Unit
+                                }
+                            }
+                        } else {
+                            _state.update { it.copy(actions = emptyList()) }
+                        }
                     }
                 }
                 is PersonalAssistResult.Offline -> {
@@ -914,6 +938,15 @@ class PersonalAssistantViewModel @Inject constructor(
     }
 
     fun refreshWebHandoffStatus(sessionId: String = _state.value.webHandoffSessionInput) {
+        if (!_state.value.showWebHandoffCard) {
+            activeHandoffJob?.cancel()
+            _state.update {
+                it.copy(
+                    webHandoffStatus = PersonalAccessPolicy.defaultMobileHandoffStatus(it.capabilities),
+                )
+            }
+            return
+        }
         val gen = generation.get()
         activeHandoffJob?.cancel()
         activeHandoffJob = viewModelScope.launch {

@@ -10,7 +10,6 @@ import { SetupChecklist, useSetupStatus } from "@/components/setup/checklist";
 import { useClaudeSdkStatus, useInstallClaudeSdk } from "@/components/setup/claude-support";
 import { LocalWhisperCard } from "@/components/setup/local-whisper-card";
 import { NotificationsRow } from "@/components/setup/notifications-row";
-import { FirstRunAfBanner } from "@/components/shell/first-run-af-banner";
 import { Logo } from "@/components/shell/logo";
 import { Button } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
@@ -95,9 +94,9 @@ export function SetupPage() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [step, setStep] = useState(0);
-  const status = useSetupStatus();
+  const status = useSetupStatus({ staleTime: 60_000 });
   const ready = status.data?.ready ?? false;
-  const claudeInstalled = status.data?.checks.some((c) => c.id === "claude" && c.installed);
+  const claudeInstalled = status.data?.checks.some((c) => c.sdkRequired === true && c.installed);
   const sdk = useClaudeSdkStatus(claudeInstalled === true).data;
   const installSdk = useInstallClaudeSdk();
   const [waitingForSdk, setWaitingForSdk] = useState(false);
@@ -204,7 +203,6 @@ export function SetupPage() {
             })}
           </ol>
 
-          {step === 0 && <FirstRunAfBanner className="mb-4 px-0 pt-0" />}
           {step === 0 && <SetupChecklist />}
           {step === 1 && <Extras />}
           {step === 2 && (

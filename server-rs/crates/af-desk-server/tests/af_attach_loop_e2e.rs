@@ -1815,6 +1815,13 @@ async fn attach_skips_no_host_and_other_host() {
         "claude",
         &["--permission-mode", "auto"],
     );
+    let gone = fx.start_fake_run(
+        "card:t2gone",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    fs::remove_dir_all(fx.af.worktree(&gone)).expect("remove the work folder");
 
     let attach = fx.server().af_attach().expect("attach supervisor");
     let report = attach.tick_once().await;
@@ -1822,6 +1829,18 @@ async fn attach_skips_no_host_and_other_host() {
     assert!(fx.af.calls_of(("scope", "exec")).is_empty());
     assert_eq!(fx.af.board_run(&hostless)["turns"], 0);
     assert_eq!(fx.af.board_run(&other)["turns"], 0);
+    assert_eq!(
+        attach.settled_run_block(&hostless),
+        Some(Some("no_host".to_string()))
+    );
+    assert_eq!(
+        attach.settled_run_block(&other),
+        Some(Some("other_host".to_string()))
+    );
+    assert_eq!(
+        attach.settled_run_block(&gone),
+        Some(Some("missing_worktree".to_string()))
+    );
     fx.shutdown_server().await;
 }
 
@@ -4867,7 +4886,7 @@ async fn contract_s7_attach_retry_clears_stall_without_af() {
     let (_, before) = fx.get("/api/inbox").await;
     assert!(has_item(&before, &id), "{before}");
 
-    fx.af.knob("status_delay", "0.5");
+    fx.af.knob("status_hold", "");
     let calls_before = fx.af_calls_logged();
     let (st, body) = fx
         .request(
@@ -4877,7 +4896,7 @@ async fn contract_s7_attach_retry_clears_stall_without_af() {
         )
         .await;
     assert_eq!(fx.af_calls_logged(), calls_before);
-    let _ = fs::remove_file(fx.af.state.join("status_delay"));
+    fs::remove_file(fx.af.state.join("status_hold")).expect("release af status");
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body, json!({ "ok": true, "cleared": ["stalled"] }));
     let (_, after) = fx.get("/api/inbox").await;

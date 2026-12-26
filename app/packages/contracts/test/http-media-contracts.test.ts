@@ -428,6 +428,9 @@ describe("provider secret keys and SecretsStatus", () => {
         providerKeys: [{ key: "openai.apiKey", set: true }],
       }).success,
     ).toBe(false);
+
+    expect(SecretsStatus.parse({ backend: "file", keys: [] }).backend).toBe("file");
+    expect(SecretsStatus.parse({ backend: "future-vault", keys: [] }).backend).toBe("future-vault");
   });
 });
 

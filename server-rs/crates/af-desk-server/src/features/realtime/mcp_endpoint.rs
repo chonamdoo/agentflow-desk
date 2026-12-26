@@ -8,11 +8,7 @@ use af_desk_db::bot_policy::{
 };
 use af_desk_db::rusqlite::OptionalExtension;
 use af_desk_db::write_bots::{CreateBotApprovalBoundInput, QA_MOBILE_ACTION_ID_PREFIX};
-use af_redact::{
-    INVALID_IMAGE_MARKER, PngImageBlock, PngRejection, SecretVerdict, inspect_text_for_persistence,
-    is_sensitive_key, is_sensitive_key_value, redact_sensitive_text,
-    redact_text_secrets_untruncated_json, redacted_marker,
-};
+use af_redact::{INVALID_IMAGE_MARKER, PngImageBlock, PngRejection, redact_sensitive_text};
 use bytes::Bytes;
 use http::header::{ALLOW, AUTHORIZATION};
 use http::{HeaderValue, Method, StatusCode};
@@ -25,6 +21,7 @@ use uuid::Uuid;
 use crate::computer_use::protocol::ComputerActionRequest;
 use crate::computer_use::{ComputerRouteError, compute_action_payload_sha256};
 use crate::event_hub::sync_db_events_and_notify;
+pub use crate::mcp_caller::{McpCaller, redact_mcp_output};
 use crate::qa_browser::{QaError, mobile};
 use crate::routes_batch1::run_db;
 use crate::routes_batch4::Batch4HttpContext;
@@ -462,48 +459,6 @@ impl McpToolOutput {
     }
 }
 
-pub fn redact_mcp_output(val: Value) -> Value {
-    match val {
-        Value::Object(map) => {
-            let mut out = Map::new();
-            for (k, v) in map {
-                let sensitive = match &v {
-                    Value::String(s) => is_sensitive_key_value(&k, s),
-                    _ => is_sensitive_key(&k),
-                };
-                if sensitive {
-                    let has_secret_val = match &v {
-                        Value::Null | Value::Bool(_) => false,
-                        Value::String(s) => !s.trim().is_empty(),
-                        Value::Number(_) => true,
-                        Value::Array(arr) => !arr.is_empty(),
-                        Value::Object(obj) => !obj.is_empty(),
-                    };
-                    if has_secret_val {
-                        let serialized = serde_json::to_string(&v).unwrap_or_default();
-                        out.insert(k, Value::String(redacted_marker(&serialized)));
-                    } else {
-                        out.insert(k, v);
-                    }
-                } else {
-                    out.insert(k, redact_mcp_output(v));
-                }
-            }
-            Value::Object(out)
-        }
-        Value::Array(items) => Value::Array(items.into_iter().map(redact_mcp_output).collect()),
-        Value::String(s) => {
-            let scrubbed = redact_text_secrets_untruncated_json(&s);
-            if inspect_text_for_persistence(&scrubbed) == SecretVerdict::Clean {
-                Value::String(scrubbed)
-            } else {
-                Value::String(redacted_marker(&s))
-            }
-        }
-        other => other,
-    }
-}
-
 fn bearer_token(headers: &http::HeaderMap) -> Option<String> {
     let mut values = headers.get_all(AUTHORIZATION).iter();
     let raw = values.next()?.to_str().ok()?.trim();
@@ -517,28 +472,10 @@ fn bearer_token(headers: &http::HeaderMap) -> Option<String> {
     (!tok.is_empty()).then(|| tok.to_string())
 }
 
-/// Authenticated caller identity resolved from the `/mcp` HTTP `Authorization` header.
-#[derive(Debug, Clone)]
-pub enum McpCaller {
-    HostInstallToken,
-    ScopedToken { role: String, session_id: String },
-}
-
-impl McpCaller {
-    pub fn has_full_desk_scope(&self) -> bool {
-        match self {
-            Self::HostInstallToken => true,
-            Self::ScopedToken { role, .. } => {
-                role.eq_ignore_ascii_case("admin") || role.eq_ignore_ascii_case("host")
-            }
-        }
-    }
-
-    fn session_tool_scope(&self) -> Option<crate::work_items::SessionMcpScope> {
-        match self {
-            Self::ScopedToken { role, .. } => crate::work_items::SessionMcpScope::from_role(role),
-            Self::HostInstallToken => None,
-        }
+fn session_tool_scope(caller: &McpCaller) -> Option<crate::work_items::SessionMcpScope> {
+    match caller {
+        McpCaller::ScopedToken { role, .. } => crate::work_items::SessionMcpScope::from_role(role),
+        McpCaller::HostInstallToken => None,
     }
 }
 
@@ -567,7 +504,7 @@ fn require_full_desk_scope(caller: &McpCaller, tool: &str) -> Result<(), DbError
 /// Returns the `tools/list` payload filtered to the tools permitted for `caller`.
 pub fn mcp_tools_list_payload_for_caller(caller: &McpCaller) -> Value {
     let mut payload = mcp_tools_list_payload();
-    if let Some(scope) = caller.session_tool_scope() {
+    if let Some(scope) = session_tool_scope(caller) {
         let names = scope.tools();
         if let Some(tools) = payload["tools"].as_array_mut() {
             if scope == crate::work_items::SessionMcpScope::WorkTask {
@@ -1555,10 +1492,7 @@ async fn handle_tool_call(
         );
     };
 
-    if caller
-        .session_tool_scope()
-        .is_some_and(|scope| !scope.tools().contains(&tool))
-    {
+    if session_tool_scope(caller).is_some_and(|scope| !scope.tools().contains(&tool)) {
         return db_error_to_jsonrpc(
             id,
             DbError::Forbidden {
@@ -1571,7 +1505,7 @@ async fn handle_tool_call(
         );
     }
 
-    if caller.session_tool_scope().is_none()
+    if session_tool_scope(caller).is_none()
         && is_full_desk_scope_tool(tool)
         && let Err(err) = require_full_desk_scope(caller, tool)
     {
@@ -1602,7 +1536,7 @@ async fn handle_tool_call(
             let caller_token = bearer_token(ctx.headers).unwrap_or_default();
             let bound_session = match caller {
                 McpCaller::ScopedToken { session_id, .. }
-                    if caller.session_tool_scope().is_some() =>
+                    if session_tool_scope(caller).is_some() =>
                 {
                     Some(session_id.clone())
                 }
@@ -1637,7 +1571,7 @@ async fn handle_tool_call(
         .await
         .map(McpToolOutput::structured),
         "desk.bots.list" => {
-            let direct_api = Arc::clone(&ctx.batch3.direct_api);
+            let direct_api = Arc::clone(&ctx.batch3.bot.direct_api);
             run_db(ctx.db, move |db| {
                 let bots = crate::bot_write_scope::with_effective_write_scopes(
                     db,
@@ -1660,8 +1594,12 @@ async fn handle_tool_call(
             Ok(Some(flag)) => {
                 mutated = true;
                 let res = if flag {
-                    crate::policy_shadow::activate_estop_and_sweep(ctx.db, ctx.batch3, ctx.realtime)
-                        .await
+                    crate::policy_shadow::activate_estop_and_sweep(
+                        ctx.db,
+                        &ctx.batch3.session,
+                        ctx.realtime,
+                    )
+                    .await
                 } else {
                     let r = run_db(ctx.db, move |db| db.set_estop(false)).await;
                     if r.is_ok() {
@@ -1718,8 +1656,7 @@ async fn handle_tool_call(
         "qa_mobile_boot" => execute_qa_mobile_boot(&args, caller, ctx).await,
         _ => {
             if let McpCaller::ScopedToken { session_id, .. } = caller
-                && caller.session_tool_scope()
-                    == Some(crate::work_items::SessionMcpScope::WorkTask)
+                && session_tool_scope(caller) == Some(crate::work_items::SessionMcpScope::WorkTask)
                 && crate::orchestration::pm_work_tools::WORK_TASK_TOOLS.contains(&tool)
             {
                 mutated = true;
@@ -2281,6 +2218,7 @@ mod tests {
                 id: Some("wi-secret".to_string()),
                 title: "Session B private task".to_string(),
                 verbatim_constraint: Some("Keep private".to_string()),
+                expected_revision: Some(0),
                 ..Default::default()
             },
         )
@@ -2383,7 +2321,8 @@ mod tests {
                         "sessionId": sess_a.id,
                         "id": "wi-own",
                         "title": "Own session task",
-                        "verbatimConstraint": "Original constraint"
+                        "verbatimConstraint": "Original constraint",
+                        "expectedRevision": 0
                     }
                 }
             }),
@@ -2430,7 +2369,8 @@ mod tests {
                         "sessionId": sess_a.id,
                         "itemId": "wi-own",
                         "status": "verified_done",
-                        "evidenceRef": "user_confirmed"
+                        "evidenceRef": "user_confirmed",
+                        "expectedRevision": 1
                     }
                 }
             }),
@@ -2458,7 +2398,8 @@ mod tests {
                     "arguments": {
                         "sessionId": sess_a.id,
                         "itemId": "wi-own",
-                        "status": "dropped_by_user"
+                        "status": "dropped_by_user",
+                        "expectedRevision": 1
                     }
                 }
             }),
@@ -2484,7 +2425,8 @@ mod tests {
                         "sessionId": sess_a.id,
                         "id": "wi-own",
                         "title": "Own session task",
-                        "verbatimConstraint": "Tampered constraint"
+                        "verbatimConstraint": "Tampered constraint",
+                        "expectedRevision": 1
                     }
                 }
             }),
@@ -2513,7 +2455,8 @@ mod tests {
                         "sessionId": sess_a.id,
                         "itemId": "wi-own",
                         "status": "verified_done",
-                        "evidenceRef": "cargo test -p af-desk-db PASS"
+                        "evidenceRef": "cargo test -p af-desk-db PASS",
+                        "expectedRevision": 1
                     }
                 }
             }),
@@ -2543,7 +2486,8 @@ mod tests {
                         "id": "wi-self-done",
                         "title": "Self completed via MCP",
                         "status": "verified_done",
-                        "evidenceRef": "cargo test -p af-desk-db PASS"
+                        "evidenceRef": "cargo test -p af-desk-db PASS",
+                        "expectedRevision": 0
                     }
                 }
             }),
@@ -2564,6 +2508,7 @@ mod tests {
                 af_desk_db::TransitionSessionWorkItemInput {
                     status: Some(af_desk_db::WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
                     evidence_ref: Some(Some("user_confirmed".to_string())),
+                    expected_revision: Some(1),
                     actor: af_desk_db::WorkItemActor::UserHost,
                     ..Default::default()
                 },
@@ -2587,7 +2532,8 @@ mod tests {
                     "name": "desk.session.work_items.upsert",
                     "arguments": {
                         "id": "wi-own",
-                        "title": "Tampered after verified_done"
+                        "title": "Tampered after verified_done",
+                        "expectedRevision": 2
                     }
                 }
             }),
@@ -2615,7 +2561,8 @@ mod tests {
                     "arguments": {
                         "sessionId": sess_a.id,
                         "itemId": "wi-own",
-                        "status": "open"
+                        "status": "open",
+                        "expectedRevision": 2
                     }
                 }
             }),
@@ -2645,7 +2592,8 @@ mod tests {
                         "itemId": "wi-own",
                         "status": "verified_done",
                         "title": "Tampered title",
-                        "evidenceRef": "tampered"
+                        "evidenceRef": "tampered",
+                        "expectedRevision": 2
                     }
                 }
             }),
@@ -2674,7 +2622,8 @@ mod tests {
                         "sessionId": sess_a.id,
                         "id": "wi-own",
                         "title": "Tampered upsert title",
-                        "evidenceRef": "tampered"
+                        "evidenceRef": "tampered",
+                        "expectedRevision": 2
                     }
                 }
             }),
@@ -2876,11 +2825,11 @@ mod tests {
                     "name": "desk.session.work_items.upsert",
                     "arguments": {
                         "items": [
-                            { "id": "wi-1", "originTurnSeq": 1, "title": "Task 1", "verbatimConstraint": "Rule 1" },
-                            { "id": "wi-2", "originTurnSeq": 1, "title": "Task 2" },
-                            { "id": "wi-3", "originTurnSeq": 2, "title": "Task 3", "status": "blocked" },
-                            { "id": "wi-4", "originTurnSeq": 2, "title": "Task 4" },
-                            { "id": "wi-5", "originTurnSeq": 3, "title": "Task 5" }
+                            { "id": "wi-1", "originTurnSeq": 1, "title": "Task 1", "verbatimConstraint": "Rule 1", "expectedRevision": 0 },
+                            { "id": "wi-2", "originTurnSeq": 1, "title": "Task 2", "expectedRevision": 0 },
+                            { "id": "wi-3", "originTurnSeq": 2, "title": "Task 3", "status": "blocked", "expectedRevision": 0 },
+                            { "id": "wi-4", "originTurnSeq": 2, "title": "Task 4", "expectedRevision": 0 },
+                            { "id": "wi-5", "originTurnSeq": 3, "title": "Task 5", "expectedRevision": 0 }
                         ]
                     }
                 }
@@ -2907,8 +2856,8 @@ mod tests {
                     "name": "desk.session.work_items.upsert",
                     "arguments": {
                         "items": [
-                            { "id": "wi-rollback-1", "title": "Should roll back" },
-                            { "id": "wi-rollback-2", "title": "   " }
+                            { "id": "wi-rollback-1", "title": "Should roll back", "expectedRevision": 0 },
+                            { "id": "wi-rollback-2", "title": "   ", "expectedRevision": 0 }
                         ]
                     }
                 }
@@ -2938,7 +2887,8 @@ mod tests {
                     "name": "desk.session.work_items.transition",
                     "arguments": {
                         "itemId": "wi-5",
-                        "status": "in_progress"
+                        "status": "in_progress",
+                        "expectedRevision": 1
                     }
                 }
             }),

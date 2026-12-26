@@ -1476,7 +1476,11 @@ dependencies = [
  "chrono",
  "clap",
  "desk-gpui",
+ "desk-pane-bots",
+ "desk-pane-chat",
+ "desk-pane-ops",
  "desk-protocol",
+ "desk-ui-kit",
  "gpui",
  "image",
  "ring",
@@ -1485,6 +1489,36 @@ dependencies = [
  "signal-hook",
  "tokio",
  "unicode-width",
+]
+
+[[package]]
+name = "desk-pane-bots"
+version = "0.1.0"
+dependencies = [
+ "desk-protocol",
+ "desk-ui-kit",
+ "gpui",
+ "serde_json",
+]
+
+[[package]]
+name = "desk-pane-chat"
+version = "0.1.0"
+dependencies = [
+ "desk-protocol",
+ "desk-ui-kit",
+ "gpui",
+ "serde_json",
+]
+
+[[package]]
+name = "desk-pane-ops"
+version = "0.1.0"
+dependencies = [
+ "desk-protocol",
+ "desk-ui-kit",
+ "gpui",
+ "serde_json",
 ]
 
 [[package]]
@@ -1505,6 +1539,17 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "url",
+]
+
+[[package]]
+name = "desk-ui-kit"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gpui",
+ "image",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

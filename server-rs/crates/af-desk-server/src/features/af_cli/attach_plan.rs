@@ -239,7 +239,7 @@ pub enum AttachDecision {
     },
 }
 
-fn non_empty_str(val: &Value, key: &str) -> Option<String> {
+pub fn non_empty_str(val: &Value, key: &str) -> Option<String> {
     val.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -391,180 +391,11 @@ pub fn parse_all_board_snapshot(raw: &str) -> Result<BoardSnapshot, String> {
     Ok(BoardSnapshot { projects })
 }
 
-fn read_flag_value<'a>(
-    args: &'a [String],
-    index: usize,
-    names: &[&str],
-) -> Option<(&'a str, usize)> {
-    let token = args.get(index)?;
-    for name in names {
-        if token == name {
-            let value = args.get(index + 1)?;
-            return Some((value.as_str(), index + 1));
-        }
-        if let Some(rest) = token.strip_prefix(name)
-            && let Some(value) = rest.strip_prefix('=')
-        {
-            return Some((value, index));
-        }
-    }
-    None
-}
-
-fn unquote_toml_string(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        return &trimmed[1..trimmed.len() - 1];
-    }
-    trimmed
-}
-
-fn split_claude_tool_specs(raw: &str) -> Vec<&str> {
-    let mut specs = Vec::new();
-    let mut depth = 0usize;
-    let mut start: Option<usize> = None;
-    for (idx, ch) in raw.char_indices() {
-        match ch {
-            '(' => {
-                if start.is_none() {
-                    start = Some(idx);
-                }
-                depth += 1;
-            }
-            ')' => {
-                depth = depth.saturating_sub(1);
-            }
-            ',' | ' ' | '\t' | '\n' | '\r' if depth == 0 => {
-                if let Some(s) = start.take() {
-                    let piece = raw[s..idx].trim();
-                    if !piece.is_empty() {
-                        specs.push(piece);
-                    }
-                }
-            }
-            _ => {
-                if start.is_none() {
-                    start = Some(idx);
-                }
-            }
-        }
-    }
-    if let Some(s) = start {
-        let piece = raw[s..].trim();
-        if !piece.is_empty() {
-            specs.push(piece);
-        }
-    }
-    specs
-}
-
-fn is_claude_af_bash_tool_spec(spec: &str) -> bool {
-    if spec == "Bash" {
-        return true;
-    }
-    let Some(inner) = spec.strip_prefix("Bash(").and_then(|s| s.strip_suffix(')')) else {
-        return false;
-    };
-    matches!(inner.trim(), "*" | "af *" | "af:*")
-}
-
 pub fn exec_args_has_non_interactive_permission(
     provider: SupportedProvider,
     exec_args: &[String],
 ) -> bool {
-    match provider {
-        SupportedProvider::Claude => {
-            let mut permission_mode: Option<&str> = None;
-            let mut dangerously_skip = false;
-            let mut allows_bash_tool = false;
-            let mut i = 0usize;
-            while i < exec_args.len() {
-                let tok = exec_args[i].as_str();
-                if tok == "--dangerously-skip-permissions" {
-                    dangerously_skip = true;
-                    i += 1;
-                    continue;
-                }
-                if let Some((val, next)) = read_flag_value(exec_args, i, &["--permission-mode"]) {
-                    permission_mode = Some(val.trim());
-                    dangerously_skip = false;
-                    i = next + 1;
-                    continue;
-                }
-                if tok == "--allowedTools" || tok == "--allowed-tools" {
-                    i += 1;
-                    while i < exec_args.len() && !exec_args[i].starts_with('-') {
-                        if split_claude_tool_specs(&exec_args[i])
-                            .into_iter()
-                            .any(is_claude_af_bash_tool_spec)
-                        {
-                            allows_bash_tool = true;
-                        }
-                        i += 1;
-                    }
-                    continue;
-                }
-                if let Some(val) = tok
-                    .strip_prefix("--allowedTools=")
-                    .or_else(|| tok.strip_prefix("--allowed-tools="))
-                {
-                    if split_claude_tool_specs(val)
-                        .into_iter()
-                        .any(is_claude_af_bash_tool_spec)
-                    {
-                        allows_bash_tool = true;
-                    }
-                    i += 1;
-                    continue;
-                }
-                i += 1;
-            }
-            if dangerously_skip {
-                return true;
-            }
-            match permission_mode {
-                Some("auto" | "bypassPermissions") => true,
-                Some("acceptEdits" | "dontAsk") => allows_bash_tool,
-                _ => false,
-            }
-        }
-        SupportedProvider::Codex => {
-            let mut non_interactive = false;
-            let mut i = 0usize;
-            while i < exec_args.len() {
-                let tok = exec_args[i].as_str();
-                if tok == "--dangerously-bypass-approvals-and-sandbox" {
-                    non_interactive = true;
-                    i += 1;
-                    continue;
-                }
-                if let Some((val, next)) =
-                    read_flag_value(exec_args, i, &["--ask-for-approval", "-a"])
-                {
-                    non_interactive = val.trim() == "never";
-                    i = next + 1;
-                    continue;
-                }
-                if let Some((kv, next)) = read_flag_value(exec_args, i, &["--config", "-c"]) {
-                    if let Some((key, val)) = kv.split_once('=')
-                        && key.trim() == "approval_policy"
-                    {
-                        non_interactive = unquote_toml_string(val) == "never";
-                    }
-                    i = next + 1;
-                    continue;
-                }
-                i += 1;
-            }
-            non_interactive
-        }
-        SupportedProvider::Agy => false,
-        #[cfg(feature = "synthetic-provider")]
-        _ => false,
-    }
+    (provider.descriptor().af_worker.non_interactive_exec_args)(exec_args)
 }
 
 fn resolve_card_exec_args(
@@ -711,13 +542,13 @@ pub fn plan_attach(
                 continue;
             }
 
-            let provider_raw = run_row
-                .provider
-                .as_deref()
-                .or(card.provider.as_deref())
-                .unwrap_or("claude");
-            let provider = match SupportedProvider::from_id(provider_raw) {
-                Ok(p) if p.descriptor().capabilities.af_coding_delegation => p,
+            let recorded = run_row.provider.as_deref().or(card.provider.as_deref());
+            let worker = match recorded {
+                Some(raw) => SupportedProvider::from_id(raw).ok(),
+                None => SupportedProvider::unrecorded_worker(),
+            };
+            let provider = match worker {
+                Some(p) if p.descriptor().capabilities.af_coding_delegation => p,
                 _ => {
                     decisions.push(skip(AttachSkipReason::UnsupportedProvider));
                     continue;
@@ -846,6 +677,31 @@ mod tests {
             }
             other => panic!("expected two Attach decisions, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn run_without_a_recorded_provider_is_attached_by_the_one_declared_worker() {
+        let mut local = LocalAttachState::default();
+        local.existing_worktrees.insert("/wt/r1".to_string());
+        let mut run = sample_run("r1", Some(HOST_A), "", &["--permission-mode", "auto"]);
+        run.provider = None;
+        let board = BoardSnapshot {
+            projects: vec![BoardProject {
+                id: "proj-a".to_string(),
+                path: Some("/a".to_string()),
+                cards: vec![sample_card("card:a", "IDLE", Some(HOST_A), Some("r1"))],
+                runs: vec![run],
+                requests: vec![],
+            }],
+        };
+        let plan = plan_attach(&board, HOST_A, &local, 1_000);
+        let [AttachDecision::Attach(target)] = plan.as_slice() else {
+            panic!("expected one Attach decision, got {plan:?}");
+        };
+        assert_eq!(
+            Some(target.provider),
+            SupportedProvider::unrecorded_worker()
+        );
     }
 
     #[test]

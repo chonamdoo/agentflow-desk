@@ -113,6 +113,24 @@ test('native production files that mention fixtures are listed but native tests 
   assert.deepEqual(generate(root),[crate+'src/lib.rs','mobile/android/app/src/main/kotlin/Home.kt'].sort())
 })
 
+test('reviewed external fixture targets stay listed when fixture use moves to an external test', t => {
+  const src = 'server-rs/crates/af-desk-server/src/'
+  const conversation = src+'conversation_grounding.rs'
+  const decision = src+'decision_grounding.rs'
+  const {root} = repo(t,{
+    [conversation]:'pub fn verify() {}\n',
+    [decision]:'pub fn ground() {}\n',
+    [src+'plain.rs']:'pub fn plain() {}\n',
+    [src+'tests/moved_corpus.rs']:'const CORPUS: &str = "01-quote-verification.json";\n'
+  })
+  assert.deepEqual(generate(root),[conversation,decision])
+  const partial = repo(t,{
+    [decision]:'pub fn ground() {}\n',
+    [src+'tests/moved_corpus.rs']:'const CORPUS: &str = "01-quote-verification.json";\n'
+  })
+  assert.deepEqual(generate(partial.root),[decision])
+})
+
 test('open targets of the property mutation registry are listed', t => {
   const src = 'server-rs/crates/af-host/src/'
   const {root} = repo(t,{

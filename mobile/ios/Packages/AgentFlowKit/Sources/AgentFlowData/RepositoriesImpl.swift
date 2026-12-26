@@ -168,7 +168,7 @@ public actor RemoteProfileStore: ConnectionRepository {
         let resolvedScope = MobileScope(rawValue: response.scope) ?? payload.scope
         let canonicalId = RemoteHostProfile.canonicalProfileId(for: payload.primaryURL)
         let label = response.boundHost.isEmpty
-            ? (payload.primaryURL.host ?? "AgentFlow Desk")
+            ? (payload.primaryURL.host ?? "Nara")
             : response.boundHost
         let profile = RemoteHostProfile(
             id: canonicalId,
@@ -208,6 +208,10 @@ public actor RemoteProfileStore: ConnectionRepository {
 /// `{}` body for routes that take no fields.
 public struct EmptyBody: Encodable, Sendable {
     public init() {}
+}
+
+private protocol SessionUsageResponse: Decodable, Sendable {
+    var sessionId: String { get }
 }
 
 public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsageRepository, SessionCompactionPolicyRepository, BotRepository, InboxRepository, ProjectRepository, EstopRepository, Sendable {
@@ -1196,29 +1200,21 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         return DtoMapper.mapDiffFiles(dto)
     }
 
+    public func fetchCompletionCheckUsage(for scope: ComposerUsageScope) async throws -> CompletionCheckUsage? {
+        struct ChecksResponse: SessionUsageResponse {
+            let sessionId: String
+            let completionChecks: JsonValue?
+        }
+        let response: ChecksResponse = try await readSessionUsage(for: scope)
+        return CompletionCheckMapper.usage(response.completionChecks)
+    }
+
     public func fetchContextUsage(for scope: ComposerUsageScope) async throws -> ComposerUsage? {
-        struct UsageResponse: Decodable, Sendable {
+        struct ContextResponse: SessionUsageResponse {
             let sessionId: String
             let contextUsage: ComposerUsage?
         }
-        let sessionID = scope.sessionID
-        let (profile, token) = try await profileStore.roomCredentials()
-        guard ComposerUsageScope(profile: profile, sessionID: sessionID) == scope else {
-            throw DomainError.invalidInput("연결된 서버가 바뀌었어요.")
-        }
-        let key = try encodedSegment(sessionID, field: "sessionId").replacingOccurrences(of: "%3A", with: ":")
-        let response: UsageResponse = try await apiClient.get(
-            baseURL: profile.baseURL,
-            path: "/api/usage/sessions/\(key)",
-            bearerToken: token
-        )
-        guard response.sessionId == sessionID else {
-            throw DomainError.invalidInput("다른 대화의 사용량이 도착했어요.")
-        }
-        guard let active = await profileStore.activeProfile(),
-              ComposerUsageScope(profile: active, sessionID: sessionID) == scope else {
-            throw DomainError.invalidInput("연결된 서버가 바뀌었어요.")
-        }
+        let response: ContextResponse = try await readSessionUsage(for: scope)
         guard let usage = response.contextUsage else { return nil }
         let valid: Bool
         switch usage.usageStatus {
@@ -1233,6 +1229,28 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             throw DomainError.invalidInput("컨텍스트 사용량을 확인할 수 없어요.")
         }
         return usage
+    }
+
+    private func readSessionUsage<Response: SessionUsageResponse>(for scope: ComposerUsageScope) async throws -> Response {
+        let sessionID = scope.sessionID
+        let (profile, token) = try await profileStore.roomCredentials()
+        guard ComposerUsageScope(profile: profile, sessionID: sessionID) == scope else {
+            throw DomainError.invalidInput("연결된 서버가 바뀌었어요.")
+        }
+        let key = try encodedSegment(sessionID, field: "sessionId").replacingOccurrences(of: "%3A", with: ":")
+        let response: Response = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/usage/sessions/\(key)",
+            bearerToken: token
+        )
+        guard response.sessionId == sessionID else {
+            throw DomainError.invalidInput("다른 대화의 사용량이 도착했어요.")
+        }
+        guard let active = await profileStore.activeProfile(),
+              ComposerUsageScope(profile: active, sessionID: sessionID) == scope else {
+            throw DomainError.invalidInput("연결된 서버가 바뀌었어요.")
+        }
+        return response
     }
 
     public func updateCompactionPolicy(
@@ -1501,21 +1519,17 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     func fetchPendingApprovals(in context: HostRequestContext) async throws -> [ApprovalRequest] {
-        let dto: ApprovalsListResponseDTO = try await apiClient.get(
+        let answer = try await apiClient.getData(
             baseURL: context.profile.baseURL,
             path: "/api/bots/approvals",
             queryItems: [URLQueryItem(name: "status", value: "pending")],
             bearerToken: context.token,
+            accept: "application/json",
             classifyApprovalRead: true
         )
+        let dto = try apiClient.decode(ApprovalsListResponseDTO.self, from: answer.data)
         try await profileStore.verifyContextActive(context)
-        let cardByApprovalId: [String: ApprovalsListResponseDTO.NeedsYouCardDTO] =
-            (dto.cards ?? []).reduce(into: [:]) { acc, card in
-                acc[card.approvalId] = card
-            }
-        var results = dto.approvals.map { item in
-            DtoMapper.mapApproval(item, card: cardByApprovalId[item.approvalId])
-        }
+        var results = OutboundSendMapper.approvals(dto, body: answer.data)
         let openInbox: [InboxItemDTO]?
         do {
             openInbox = try await apiClient.get(
@@ -1557,10 +1571,21 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     ) async throws -> ApprovalOutcome {
         let (profile, token) = try await activeContext()
         switch approval.source {
+        case .stoppedRun:
+            return try await StoppedRunCancel.send(approval, decision: decision, api: apiClient, baseURL: profile.baseURL, token: token)
         case .sessionTool:
             guard decision != .approve || biometricAttested else { throw DomainError.biometricRequired }
             return try await submitToolDecision(approval, decision: decision, reason: Self.cleanedReason(denialReason))
         case .decisionInbox:
+            if let target = approval.runAction {
+                guard decision == .approve else {
+                    throw DomainError.serverRefused(code: "af_reject_unsupported", message: UserFacingCopy.runApprovalHasNoReject)
+                }
+                return try await approveRun(target, approvalId: approval.id)
+            }
+            guard !approval.needsRunScreen else {
+                throw DomainError.serverRefused(code: "af_action_missing", message: UserFacingCopy.runApprovalNeedsRunScreen)
+            }
             let encodedId = try encodedSegment(approval.id, field: "approvalId")
             let mappedDecision: String
             switch decision {
@@ -1589,7 +1614,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                     decision: decision,
                     acceptedByServer: response.status == "resolved" || response.id != nil,
                     refusalCode: nil,
-                    message: "Resolved on Desk; awaiting next authoritative snapshot."
+                    message: "Resolved on Nara; awaiting next authoritative snapshot."
                 )
             } catch DomainError.serverRefused(let code, let message) {
                 return ApprovalOutcome(
@@ -1690,7 +1715,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 ? "거절했고, 이유를 재작업 지시로 전달했습니다."
                 : "거절은 접수됐지만 이유는 전달되지 않았습니다. 진행 중인 run이 없습니다."
         }
-        return response.domainEffect ?? "Dispatched signed approval ticket to Desk."
+        return response.domainEffect ?? "Dispatched signed approval ticket to Nara."
     }
 
     public func submitGenUi(botId: String, blockId: String, values: [String: String]) async throws -> GenUiSubmission {
@@ -1875,7 +1900,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             baseURL: profile.baseURL,
             path: "/api/sessions/\(encodedSession)",
             bearerToken: token,
-            accept: "application/json"
+            accept: "application/json",
+            classifySessionRead: true
         ).data
         let dto = try SessionDetailResponseDTO.isolatingGenuiBlocks(in: body) {
             try apiClient.decode(SessionDetailResponseDTO.self, from: $0)
@@ -1887,7 +1913,12 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 messages: detail.messages,
                 hasResolvedCardState: detail.session.linkedCardState != nil,
                 reportedTodoLists: detail.reportedTodoLists,
-                observedSubagents: detail.observedSubagents
+                activeTodoPlan: detail.activeTodoPlan,
+                observedSubagents: detail.observedSubagents,
+                userQuestions: detail.userQuestions,
+                queuedMessages: detail.queuedMessages,
+                completionChecks: detail.completionChecks,
+                automaticReturns: detail.automaticReturns
             )
         }
         do {
@@ -1902,7 +1933,12 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 messages: detail.messages,
                 hasResolvedCardState: true,
                 reportedTodoLists: detail.reportedTodoLists,
-                observedSubagents: detail.observedSubagents
+                activeTodoPlan: detail.activeTodoPlan,
+                observedSubagents: detail.observedSubagents,
+                userQuestions: detail.userQuestions,
+                queuedMessages: detail.queuedMessages,
+                completionChecks: detail.completionChecks,
+                automaticReturns: detail.automaticReturns
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -1912,7 +1948,12 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 messages: detail.messages,
                 hasResolvedCardState: detail.session.linkedCardState != nil,
                 reportedTodoLists: detail.reportedTodoLists,
-                observedSubagents: detail.observedSubagents
+                activeTodoPlan: detail.activeTodoPlan,
+                observedSubagents: detail.observedSubagents,
+                userQuestions: detail.userQuestions,
+                queuedMessages: detail.queuedMessages,
+                completionChecks: detail.completionChecks,
+                automaticReturns: detail.automaticReturns
             )
         }
     }
@@ -1978,6 +2019,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         let canonicalQuotes = ConversationRecallPolicy.canonicalizeQuoteRefs(quoteRefs)
         let cleanExcludes = try ConversationRecallPolicy.validateExcludeMemoryIds(excludeMemoryIds)
         let usesRecall = !canonicalQuotes.isEmpty || !cleanExcludes.isEmpty
+        let resolvedClientMessageId = SessionClientMessageIdPolicy.resolve(clientMessageId)
         let response: SendSessionMessageResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/sessions/\(encodedSession)/messages",
@@ -1988,11 +2030,12 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 materialRef: materialRef,
                 quoteRefs: canonicalQuotes.isEmpty ? nil : canonicalQuotes,
                 excludeMemoryIds: cleanExcludes.isEmpty ? nil : cleanExcludes,
-                clientMessageId: clientMessageId
+                clientMessageId: resolvedClientMessageId
             ),
             bearerToken: token,
             classifyRecallSend: usesRecall
         )
+        SentSessionCapture.current?.record(response.sessionId)
         return response.status ?? "sent"
     }
 
@@ -2009,6 +2052,58 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             bearerToken: token
         )
         return response.status ?? "interrupted"
+    }
+
+    public func sendQueuedMessageNow(sessionId: String, messageId: String) async throws -> [QueuedSessionMessage]? {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 대기 말을 보낼 수 없습니다.")
+        }
+        let encodedSession = try encodedSegment(sessionId, field: "sessionId")
+        let encodedMessage = try encodedSegment(messageId, field: "messageId")
+        let response: QueueMutationResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/sessions/\(encodedSession)/queue/\(encodedMessage)/send-now",
+            body: EmptyBody(),
+            bearerToken: token
+        )
+        return response.messages?.map { DtoMapper.mapQueuedMessage($0, fallbackSessionId: sessionId) }
+    }
+
+    public func deleteQueuedMessage(sessionId: String, messageId: String) async throws -> [QueuedSessionMessage]? {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 대기 말을 취소할 수 없습니다.")
+        }
+        let encodedSession = try encodedSegment(sessionId, field: "sessionId")
+        let encodedMessage = try encodedSegment(messageId, field: "messageId")
+        let response: QueueMutationResponseDTO = try await apiClient.delete(
+            baseURL: profile.baseURL,
+            path: "/api/sessions/\(encodedSession)/queue/\(encodedMessage)",
+            bearerToken: token
+        )
+        return response.messages?.map { DtoMapper.mapQueuedMessage($0, fallbackSessionId: sessionId) }
+    }
+
+    public func respondToSessionQuestion(
+        sessionId: String,
+        requestId: String,
+        response: SessionQuestionResponse
+    ) async throws {
+        let (profile, token) = try await activeContext()
+        guard profile.scope == .standard else {
+            throw DomainError.serverRefused(
+                code: "mobile_readonly",
+                message: "보기 전용으로 연결된 기기에서는 질문에 답할 수 없습니다."
+            )
+        }
+        let encodedSession = try encodedSegment(sessionId, field: "sessionId")
+        let _: SendSessionMessageResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/sessions/\(encodedSession)/respond",
+            body: SessionQuestionResponseRequestDTO(requestId: requestId, response: response),
+            bearerToken: token
+        )
     }
 
     public func stopSubagent(
@@ -2112,17 +2207,19 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         }
         if let materialRef {
             let session = try await resolveOrchestratorSession()
-            let status = try await sendSessionMessage(
-                sessionId: session.id,
-                text: prompt,
-                model: model,
-                attachments: attachments,
-                materialRef: materialRef
-            )
+            let sent = try await SentSessionCapture.send(to: session.id) {
+                try await self.sendSessionMessage(
+                    sessionId: session.id,
+                    text: prompt,
+                    model: model,
+                    attachments: attachments,
+                    materialRef: materialRef
+                )
+            }
             return OrchestratorPromptReceipt(
-                sessionId: session.id,
+                sessionId: sent.movedTo ?? session.id,
                 turnId: nil,
-                status: status
+                status: sent.status
             )
         }
         let response: OrchestratorMessageResponseDTO = try await apiClient.post(

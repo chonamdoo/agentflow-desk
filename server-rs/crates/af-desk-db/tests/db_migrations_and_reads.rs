@@ -440,3 +440,619 @@ fn rate_limit_window_auth_scope_migration_preserves_legacy_rows_and_epochs() {
 
     let _ = fs::remove_dir_all(&temp);
 }
+
+#[test]
+fn drop_redundant_indexes_migration_removes_duplicates_and_keeps_covering_indexes() {
+    let all_mig_dir = migrations_dir();
+    let temp = unique_temp_dir("drop-redundant-indexes");
+    let pre_mig_dir = temp.join("pre_migrations");
+    fs::create_dir_all(&pre_mig_dir).expect("create pre_migrations");
+
+    let target_mig = "20261223070000_drop_redundant_indexes";
+    for entry in fs::read_dir(&all_mig_dir).expect("read migrations dir") {
+        let entry = entry.expect("entry");
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !entry.file_type().expect("type").is_dir() || name_str.as_ref() >= target_mig {
+            continue;
+        }
+        let dst = pre_mig_dir.join(&name);
+        fs::create_dir_all(&dst).expect("dst dir");
+        fs::copy(
+            entry.path().join("migration.sql"),
+            dst.join("migration.sql"),
+        )
+        .expect("copy migration.sql");
+    }
+
+    let dropped = [
+        "bot_external_effects_run_idx",
+        "idx_qa_artifacts_attempt",
+        "session_pr_feedback_pr_idx",
+        "sessions_project",
+        "personal_action_approval_idx",
+    ];
+    let kept = [
+        "sessions_work_key",
+        "idx_bot_chat_messages_open_phase",
+        "qa_requests_oncall_plan_uniq",
+        "workflow_handoffs_binding",
+        "idx_subagent_stop_requests_item",
+    ];
+
+    let db_path = temp.join("agentflow.db");
+    {
+        let pre_db = DeskDb::open(&db_path, Some(&pre_mig_dir)).expect("open pre-migration db");
+        pre_db
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS personal_action_approvals (
+                        action_id TEXT PRIMARY KEY NOT NULL,
+                        approval_id TEXT UNIQUE
+                    );
+                    CREATE INDEX IF NOT EXISTS personal_action_approval_idx
+                        ON personal_action_approvals(approval_id);",
+                )?;
+                for name in dropped {
+                    let count: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                        [name],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(count, 1, "expected pre-migration index {name}");
+                }
+                Ok(())
+            })
+            .expect("verify pre-migration indexes");
+        pre_db.close().expect("close pre db");
+    }
+
+    let upgraded = DeskDb::open(&db_path, Some(&all_mig_dir)).expect("upgrade db");
+    upgraded
+        .with_conn(|conn| {
+            for name in dropped {
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [name],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(count, 0, "expected redundant index {name} to be dropped");
+            }
+            for name in kept {
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [name],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(count, 1, "expected preserved index {name} to remain");
+            }
+            let fk_errors: i64 = conn
+                .prepare("PRAGMA foreign_key_check")?
+                .query_map([], |_| Ok(()))?
+                .count() as i64;
+            assert_eq!(fk_errors, 0);
+
+            let plans = [
+                (
+                    "SELECT * FROM bot_external_effects WHERE run_id = 'r1'",
+                    "sqlite_autoindex_bot_external_effects_2",
+                ),
+                (
+                    "SELECT artifact_id FROM qa_artifacts WHERE request_id = 'q1' AND platform = 'android' AND attempt = 1",
+                    "sqlite_autoindex_qa_artifacts_1",
+                ),
+                (
+                    "SELECT inbox_item_id FROM session_pr_feedback_deliveries WHERE session_id = 's1' AND repository = 'o/r' AND pr_number = 1",
+                    "sqlite_autoindex_session_pr_feedback_deliveries_1",
+                ),
+                (
+                    "SELECT COUNT(*) FROM sessions WHERE project_id = 'p1'",
+                    "sessions_work_key",
+                ),
+                (
+                    "SELECT COUNT(*) FROM bot_chat_messages WHERE phase NOT IN ('done', 'failed')",
+                    "idx_bot_chat_messages_open_phase",
+                ),
+                (
+                    "SELECT state FROM subagent_stop_requests WHERE session_id = 's1' AND item_id = 'i1' ORDER BY rowid DESC LIMIT 1",
+                    "idx_subagent_stop_requests_item",
+                ),
+            ];
+            for (sql, expected_index) in plans {
+                let details: Vec<String> = conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                    .query_map([], |r| r.get(3))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let joined = details.join(" | ");
+                assert!(
+                    joined.contains(expected_index),
+                    "expected {expected_index} for `{sql}`, got `{joined}`"
+                );
+                assert!(
+                    !joined.contains("USE TEMP B-TREE FOR ORDER BY"),
+                    "unexpected temp b-tree sort for `{sql}`: `{joined}`"
+                );
+            }
+            Ok(())
+        })
+        .expect("verify upgraded indexes and query plans");
+    upgraded.close().expect("close upgraded db");
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn assistant_and_room_message_events_omit_body_at_rest_and_hydrate_identically() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    let answer_text = "assistant-answer-unique-body-71b";
+    let room_text = "room-message-unique-body-71c";
+    let file_evidence = serde_json::json!({
+        "files": [{ "path": "src/lib.rs", "action": "edit", "state": "applied" }],
+        "truncated": false
+    });
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+             VALUES ('p-hyd', 'local', 'Hydrate', 'hydrate', '/tmp/hydrate', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+             VALUES ('s-hyd', 'p-hyd', 'agent', '{\"kind\":\"user\"}', 'Hydrate', 'wk-hyd', '{\"kind\":\"repo\"}', 'claude', 'assisted', 'running', '/tmp/hydrate', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO threads (session_id, id, created_at) VALUES ('s-hyd', 'th-hyd', '2026-12-01T00:00:00Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES ('s-hyd', 'tu-hyd', 'th-hyd', 'running', '2026-12-01T00:00:01Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES ('s-hyd', 'tu-int', 'th-hyd', 'interrupted', '2026-12-01T00:00:01Z')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed session");
+
+    let completed = db
+        .complete_session_turn(
+            "s-hyd",
+            "th-hyd",
+            "tu-hyd",
+            answer_text,
+            None,
+            Some(file_evidence.clone()),
+        )
+        .expect("complete turn");
+    let item_id = completed["itemId"]
+        .as_str()
+        .expect("assistant itemId")
+        .to_string();
+
+    db.record_interrupted_turn_files("s-hyd", "th-hyd", "tu-int", file_evidence.clone())
+        .expect("record interrupted files");
+
+    af_desk_db::test_support::seed_room_bots(&db, &["bot-hyd"]);
+    db.create_or_upsert_p4_room(&serde_json::json!({
+        "roomId": "room-hyd",
+        "name": "Hydrate Room",
+        "mode": "coordinator",
+        "memberBotIds": ["bot-hyd"]
+    }))
+    .expect("create room");
+    let sent = db
+        .send_p4_room_message("room-hyd", &serde_json::json!({ "content": room_text }))
+        .expect("send room message");
+    let msg_id = sent["message"]["messageId"]
+        .as_str()
+        .expect("room messageId")
+        .to_string();
+
+    let legacy_assistant_payload = serde_json::json!({
+        "type": "item.completed",
+        "sessionId": "s-hyd",
+        "threadId": "th-hyd",
+        "turnId": "tu-legacy",
+        "item": {
+            "id": "legacy-item-1",
+            "kind": "assistant_message",
+            "status": "completed",
+            "text": "legacy-inline-answer"
+        }
+    });
+    let legacy_room_payload = serde_json::json!({
+        "roomId": "room-legacy",
+        "chainId": "chain-legacy",
+        "state": "IDLE",
+        "turnSeq": 1,
+        "message": {
+            "messageId": "rmsg_legacy_1",
+            "msgId": "rmsg_legacy_1",
+            "roomId": "room-legacy",
+            "content": "legacy-inline-room-body",
+            "bodyText": "legacy-inline-room-body"
+        }
+    });
+    let empty_sid_col_payload = serde_json::json!({
+        "type": "item.completed",
+        "sessionId": "s-hyd",
+        "threadId": "th-hyd",
+        "turnId": "tu-hyd",
+        "itemId": item_id,
+        "bodyOmitted": true
+    });
+    let orphan_room_payload = serde_json::json!({
+        "roomId": "room-missing",
+        "chainId": "chain-missing",
+        "state": "IDLE",
+        "turnSeq": 1,
+        "messageId": "rmsg_missing_1",
+        "bodyOmitted": true
+    });
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO events (session_id, type, payload, ts) VALUES ('s-hyd', 'agent.item.completed', ?1, '2026-12-01T00:00:02Z')",
+            [legacy_assistant_payload.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO events (session_id, type, payload, ts) VALUES (NULL, 'room.message', ?1, '2026-12-01T00:00:03Z')",
+            [legacy_room_payload.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO events (session_id, type, payload, ts) VALUES ('', 'agent.item.completed', ?1, '2026-12-01T00:00:04Z')",
+            [empty_sid_col_payload.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO events (session_id, type, payload, ts) VALUES (NULL, 'room.message', ?1, '2026-12-01T00:00:05Z')",
+            [orphan_room_payload.to_string()],
+        )?;
+        Ok(())
+    })
+    .expect("insert legacy and edge rows");
+
+    let (raw_assistant, raw_interrupted, raw_room): (String, String, String) = db
+        .with_conn(|conn| {
+            let assistant: String = conn.query_row(
+                "SELECT payload FROM events WHERE type = 'agent.item.completed' AND json_extract(payload, '$.itemId') = ?1",
+                [&item_id],
+                |r| r.get(0),
+            )?;
+            let interrupted: String = conn.query_row(
+                "SELECT payload FROM events WHERE type = 'agent.item.completed' AND json_extract(payload, '$.itemId') = 'interrupted-files:tu-int'",
+                [],
+                |r| r.get(0),
+            )?;
+            let room: String = conn.query_row(
+                "SELECT payload FROM events WHERE type = 'room.message' AND json_extract(payload, '$.messageId') = ?1",
+                [&msg_id],
+                |r| r.get(0),
+            )?;
+            Ok((assistant, interrupted, room))
+        })
+        .expect("read raw events");
+
+    assert!(!raw_assistant.contains(answer_text));
+    assert!(!raw_room.contains(room_text));
+    let raw_assistant_val: serde_json::Value =
+        serde_json::from_str(&raw_assistant).expect("parse raw assistant");
+    assert_eq!(raw_assistant_val["bodyOmitted"], true);
+    assert_eq!(raw_assistant_val["itemId"], item_id);
+    assert!(raw_assistant_val.get("item").is_none());
+    let raw_interrupted_val: serde_json::Value =
+        serde_json::from_str(&raw_interrupted).expect("parse raw interrupted");
+    assert_eq!(raw_interrupted_val["bodyOmitted"], true);
+    assert_eq!(raw_interrupted_val["itemId"], "interrupted-files:tu-int");
+    assert!(raw_interrupted_val.get("item").is_none());
+    let raw_room_val: serde_json::Value = serde_json::from_str(&raw_room).expect("parse raw room");
+    assert_eq!(raw_room_val["bodyOmitted"], true);
+    assert_eq!(raw_room_val["messageId"], msg_id);
+    assert!(raw_room_val.get("message").is_none());
+
+    let events = db.list_events_after(0, 100).expect("list hydrated events");
+    let hydrated_assistant = events
+        .iter()
+        .find(|ev| {
+            ev.event_type == "agent.item.completed"
+                && ev
+                    .payload
+                    .pointer("/item/id")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(item_id.as_str())
+        })
+        .expect("hydrated assistant event");
+    let expected_assistant = serde_json::json!({
+        "type": "item.completed",
+        "sessionId": "s-hyd",
+        "threadId": "th-hyd",
+        "turnId": "tu-hyd",
+        "item": {
+            "id": item_id,
+            "kind": "assistant_message",
+            "status": "completed",
+            "text": answer_text,
+            "fileEvidence": file_evidence
+        }
+    });
+    assert_eq!(
+        serde_json::to_string(&hydrated_assistant.payload).expect("serialize hydrated assistant"),
+        serde_json::to_string(&expected_assistant).expect("serialize expected assistant"),
+    );
+
+    let fallback_sid_events = events
+        .iter()
+        .filter(|ev| {
+            ev.event_type == "agent.item.completed"
+                && ev.session_id.as_deref() == Some("")
+                && ev
+                    .payload
+                    .pointer("/item/id")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(item_id.as_str())
+        })
+        .count();
+    assert_eq!(fallback_sid_events, 1);
+
+    let hydrated_interrupted = events
+        .iter()
+        .find(|ev| {
+            ev.event_type == "agent.item.completed"
+                && ev
+                    .payload
+                    .pointer("/item/id")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("interrupted-files:tu-int")
+        })
+        .expect("hydrated interrupted event");
+    assert_eq!(
+        hydrated_interrupted.payload.pointer("/item/fileEvidence"),
+        Some(&file_evidence)
+    );
+    assert!(hydrated_interrupted.payload.get("bodyOmitted").is_none());
+
+    assert!(
+        !events
+            .iter()
+            .any(|ev| ev.event_type == "room.message" && ev.payload["roomId"] == "room-missing")
+    );
+
+    let hydrated_room = events
+        .iter()
+        .find(|ev| {
+            ev.event_type == "room.message"
+                && ev
+                    .payload
+                    .pointer("/message/messageId")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(msg_id.as_str())
+        })
+        .expect("hydrated room event");
+    let expected_room = serde_json::json!({
+        "roomId": "room-hyd",
+        "chainId": sent["activeChainId"],
+        "state": sent["state"],
+        "turnSeq": sent["turnSeq"],
+        "message": sent["message"]
+    });
+    assert_eq!(
+        serde_json::to_string(&hydrated_room.payload).expect("serialize hydrated room"),
+        serde_json::to_string(&expected_room).expect("serialize expected room"),
+    );
+
+    let legacy_assistant = events
+        .iter()
+        .find(|ev| {
+            ev.event_type == "agent.item.completed"
+                && ev
+                    .payload
+                    .pointer("/item/id")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("legacy-item-1")
+        })
+        .expect("legacy assistant event");
+    assert_eq!(
+        serde_json::to_string(&legacy_assistant.payload).expect("serialize legacy assistant"),
+        serde_json::to_string(&legacy_assistant_payload)
+            .expect("serialize expected legacy assistant"),
+    );
+
+    let legacy_room = events
+        .iter()
+        .find(|ev| {
+            ev.event_type == "room.message"
+                && ev
+                    .payload
+                    .pointer("/message/messageId")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("rmsg_legacy_1")
+        })
+        .expect("legacy room event");
+    assert_eq!(
+        serde_json::to_string(&legacy_room.payload).expect("serialize legacy room"),
+        serde_json::to_string(&legacy_room_payload).expect("serialize expected legacy room"),
+    );
+}
+
+#[test]
+fn deleted_room_and_session_events_never_resurrect_body_on_replay_and_page_past_gaps() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    let secret_body = "deleted-room-never-resurrect-71c";
+    let session_secret = "deleted-session-never-resurrect-71d";
+    af_desk_db::test_support::seed_room_bots(&db, &["bot-del"]);
+    db.create_or_upsert_p4_room(&serde_json::json!({
+        "roomId": "room-del",
+        "name": "Delete Room",
+        "mode": "coordinator",
+        "memberBotIds": ["bot-del"]
+    }))
+    .expect("create room");
+    db.send_p4_room_message("room-del", &serde_json::json!({ "content": secret_body }))
+        .expect("send room message");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+             VALUES ('p-del', 'local', 'Del', 'del', '/tmp/del', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+             VALUES ('s-del', 'p-del', 'agent', '{\"kind\":\"user\"}', 'Del', 'wk-del', '{\"kind\":\"repo\"}', 'claude', 'assisted', 'running', '/tmp/del', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO threads (session_id, id, created_at) VALUES ('s-del', 'th-del', '2026-12-01T00:00:00Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES ('s-del', 'tu-del', 'th-del', 'running', '2026-12-01T00:00:01Z')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed session for purge");
+    db.complete_session_turn("s-del", "th-del", "tu-del", session_secret, None, None)
+        .expect("complete purged turn");
+
+    let before = db.list_events_after(0, 100).expect("events before delete");
+    assert!(before.iter().any(|ev| {
+        ev.event_type == "room.message"
+            && ev
+                .payload
+                .pointer("/message/content")
+                .and_then(serde_json::Value::as_str)
+                == Some(secret_body)
+    }));
+    assert!(before.iter().any(|ev| {
+        ev.event_type == "agent.item.completed"
+            && ev
+                .payload
+                .pointer("/item/text")
+                .and_then(serde_json::Value::as_str)
+                == Some(session_secret)
+    }));
+
+    let raw_session_payload: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT payload FROM events WHERE type = 'agent.item.completed' AND session_id = 's-del'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("raw session event exists before delete");
+    assert!(!raw_session_payload.contains(session_secret));
+
+    db.enqueue_history_purge("room", "room-del")
+        .expect("enqueue room purge");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO history_purge (kind, owner_id, cursor_seq, requested_ms, done, finished_ms)
+             VALUES ('session', 's-del', -1, 0, 0, NULL)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed pending session purge marker");
+    let while_purging = db.list_events_after(0, 100).expect("events while purging");
+    assert!(
+        !while_purging
+            .iter()
+            .any(|ev| ev.event_type == "room.message" && ev.payload["roomId"] == "room-del")
+    );
+    assert!(
+        !while_purging
+            .iter()
+            .any(|ev| ev.event_type == "agent.item.completed"
+                && ev.session_id.as_deref() == Some("s-del"))
+    );
+    let while_purging_json =
+        serde_json::to_string(&while_purging).expect("serialize while purging");
+    assert!(!while_purging_json.contains(secret_body));
+    assert!(!while_purging_json.contains(session_secret));
+
+    db.delete_session("s-del", |_| None)
+        .expect("delete session");
+    let mut session_done = false;
+    for _ in 0..5 {
+        let (_session_deleted, done) = db
+            .try_run_session_purge_batch("s-del", 50)
+            .expect("try session purge")
+            .expect("session purge lock acquired");
+        if done {
+            session_done = true;
+            break;
+        }
+    }
+    assert!(session_done);
+    let purge = db.run_history_purge_batch(50).expect("run room purge");
+    assert_eq!(purge.deleted_rows, 1);
+    assert_eq!(purge.jobs_completed, 1);
+
+    let after_seq = db
+        .append_event(
+            None,
+            "project.created",
+            &serde_json::json!({ "project": { "id": "p-after", "slug": "after" } }),
+        )
+        .expect("append trailing event");
+
+    let room_event_seq: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT seq FROM events WHERE type = 'room.message' AND json_extract(payload, '$.roomId') = 'room-del'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("room event seq");
+    let paged = db
+        .list_events_in_range(room_event_seq - 1, i64::MAX, 1)
+        .expect("page past purged row");
+    assert_eq!(paged.len(), 1);
+    assert!(paged[0].seq > room_event_seq);
+
+    let after = db.list_events_after(0, 100).expect("events after purge");
+    assert!(
+        !after
+            .iter()
+            .any(|ev| ev.event_type == "room.message" && ev.payload["roomId"] == "room-del")
+    );
+    let after_json = serde_json::to_string(&after).expect("serialize after purge");
+    assert!(!after_json.contains(secret_body));
+    assert!(!after_json.contains(session_secret));
+    assert!(
+        after
+            .iter()
+            .any(|ev| ev.seq == after_seq && ev.event_type == "project.created")
+    );
+
+    let raw_room_payload: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT payload FROM events WHERE type = 'room.message' AND json_extract(payload, '$.roomId') = 'room-del'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("raw room event retained");
+    assert!(!raw_room_payload.contains(secret_body));
+
+    let remaining_session_events: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE type = 'agent.item.completed' AND session_id = 's-del'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("count remaining session events");
+    assert_eq!(remaining_session_events, 0);
+}

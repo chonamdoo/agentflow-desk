@@ -23,7 +23,9 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { useProviderChoices } from "@/lib/provider-choices";
+import { useOptionalSnapshotData } from "@/lib/queries";
 import { PROVIDER_LABELS } from "./agent-config-labels";
 import { emptyMcpForm, formToSpec, type McpForm, mcpFormValid, specToForm } from "./mcp-form";
 import { McpTestResultView, useMcpTest } from "./mcp-test-result";
@@ -70,8 +72,12 @@ export function McpServerDialog({
   existingServers?: readonly McpServerEntry[];
   onSaved: () => void;
 }) {
+  const { t } = useI18n();
   const client = useClient();
   const choices = useProviderChoices(PROVIDER_LABELS);
+  const providers = useOptionalSnapshotData((s) => s.providers, undefined) ?? [];
+  const supportsMcpSse = (id: string) =>
+    providers.find((entry) => entry.id === id)?.capabilities?.mcpSse === true;
   const [picked, setPicked] = useState<string | null>(null);
   const provider = picked ?? choices.first;
   const [scope, setScope] = useState<McpConfigScope>("user");
@@ -181,7 +187,7 @@ export function McpServerDialog({
                       resetTest();
                       setPicked(p);
                       setScope("user");
-                      if (p !== "claude" && form.type === "sse") set({ type: "http" });
+                      if (!supportsMcpSse(p) && form.type === "sse") set({ type: "http" });
                     }}
                     options={choices.ids.map((id) => ({ value: id, label: choices.label(id) }))}
                   />
@@ -224,7 +230,7 @@ export function McpServerDialog({
                 options={[
                   { value: "stdio", label: "Command" },
                   { value: "http", label: "HTTP" },
-                  ...(provider === "claude" ? [{ value: "sse" as const, label: "SSE" }] : []),
+                  ...(supportsMcpSse(provider) ? [{ value: "sse" as const, label: "SSE" }] : []),
                 ]}
               />
             </div>
@@ -326,7 +332,7 @@ export function McpServerDialog({
               Test
             </Button>
             <Button variant="ghost" onClick={() => onOpenChange(false)}>
-              Cancel
+              {t("ambient.cancel")}
             </Button>
             <Button disabled={!valid} onClick={() => void preview()}>
               Review & save

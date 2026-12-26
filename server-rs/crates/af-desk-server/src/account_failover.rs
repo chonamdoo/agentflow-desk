@@ -9,6 +9,7 @@ use af_desk_db::{
 };
 use af_protocol::providers::{provider_window_model_scope, window_covers_model};
 use chrono::DateTime;
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
@@ -72,6 +73,24 @@ pub struct ModelDowngradeEventInput<'a> {
     pub project_id: Option<&'a str>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnLatencyBreakdown {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_wait_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_wait_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_assembly_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spawn_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_output_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_ms: Option<u64>,
+    pub total_ms: u64,
+}
+
 pub struct TurnModelTelemetryInput<'a> {
     pub session_id: &'a str,
     pub turn_id: &'a str,
@@ -87,6 +106,9 @@ pub struct TurnModelTelemetryInput<'a> {
     pub downgraded: bool,
     pub limit_scope: Option<&'a RateLimitScope>,
     pub attempted_models: &'a [String],
+    pub invocation_id: Option<&'a str>,
+    pub parent_invocation_id: Option<&'a str>,
+    pub latency: Option<&'a TurnLatencyBreakdown>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -421,109 +443,11 @@ pub fn is_model_rate_limited(
         })
 }
 
-fn active_model_limit_resets_at(
-    windows: &[RateLimitWindowRecord],
-    provider: &str,
-    account_id: Option<&str>,
-    blocks: impl Fn(&str) -> bool,
-    now_ms: i64,
-) -> Option<String> {
-    active_limit_resets_at_filtered(windows, provider, account_id, now_ms, |w| {
-        is_account_wide_window_id(provider, &w.window_id) || blocks(&w.window_id)
-    })
-}
-
 pub fn select_next_fallback_model(req: &ModelDowngradeRequest<'_>) -> ModelDowngradeOutcome {
-    let norm = norm_provider(req.provider);
     if !req.settings.is_auto_downgrade_model_enabled() {
         return ModelDowngradeOutcome::OptInDisabled;
     }
-    let Some(policy) = req
-        .settings
-        .policy_for(&norm)
-        .filter(|p| p.auto_downgrade_model_on_limit)
-    else {
-        return ModelDowngradeOutcome::OptInDisabled;
-    };
-    use ModelDowngradeOutcome::*;
-    if req.class_b_disabled {
-        return ClassBDisabled;
-    }
-    let RateLimitScope::PerModel {
-        window_id: failed_window_id,
-    } = req.scope
-    else {
-        return UnsupportedScope;
-    };
-    if !req.zero_side_effects {
-        return SideEffectsPresent;
-    }
-    if policy.fallback_models.is_empty() {
-        return NoFallbackModelsConfigured;
-    }
-    let mut attempted = req.attempted_models.to_vec();
-    if let Some(req_m) = non_empty(req.model_requested)
-        && !attempted.iter().any(|m| m.eq_ignore_ascii_case(req_m))
-    {
-        attempted.push(req_m.to_string());
-    }
-    let (mut saw_limited, mut earliest, mut fallback_text) = (false, None, None);
-    for cand in policy
-        .fallback_models
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        if non_empty(req.model_requested).is_some_and(|m| m.eq_ignore_ascii_case(cand))
-            || attempted.iter().any(|m| m.eq_ignore_ascii_case(cand))
-        {
-            saw_limited = true;
-            continue;
-        }
-        let shares_failed_window = window_covers_model(&norm, failed_window_id, cand);
-        if shares_failed_window
-            || is_model_rate_limited(req.windows, &norm, req.account_id, cand, req.now_ms)
-        {
-            saw_limited = true;
-            attempted.push(cand.to_string());
-            let own_window = !shares_failed_window
-                && req
-                    .windows
-                    .iter()
-                    .any(|w| window_covers_model(&norm, &w.window_id, cand));
-            let r = active_model_limit_resets_at(
-                req.windows,
-                &norm,
-                req.account_id,
-                |window_id| {
-                    if own_window {
-                        window_covers_model(&norm, window_id, cand)
-                    } else {
-                        window_id == failed_window_id.as_str()
-                    }
-                },
-                req.now_ms,
-            );
-            merge_earliest_reset(r, &mut earliest, &mut fallback_text);
-            continue;
-        }
-        return Selected(cand.to_string());
-    }
-    if !saw_limited {
-        return NoEligibleFallbackModels;
-    }
-    let r = active_model_limit_resets_at(
-        req.windows,
-        &norm,
-        req.account_id,
-        |window_id| window_id == failed_window_id.as_str(),
-        req.now_ms,
-    );
-    merge_earliest_reset(r, &mut earliest, &mut fallback_text);
-    AllFallbackModelsLimited {
-        attempted_models: attempted,
-        earliest_resets_at: earliest.map(|(_, s)| s).or(fallback_text),
-    }
+    ModelDowngradeOutcome::OptInDisabled
 }
 
 pub fn build_model_downgrade_event_payload(input: &ModelDowngradeEventInput<'_>) -> Value {
@@ -573,7 +497,7 @@ pub fn build_model_downgrade_event_payload(input: &ModelDowngradeEventInput<'_>)
 }
 
 pub fn build_model_telemetry_payload(input: &TurnModelTelemetryInput<'_>) -> Value {
-    json!({
+    let mut payload = json!({
         "scope": "session", "sessionId": input.session_id, "turnId": input.turn_id,
         "threadId": input.thread_id, "projectId": input.project_id, "provider": input.provider,
         "accountId": input.account_id, "status": input.status, "errorCode": input.error_code,
@@ -583,7 +507,19 @@ pub fn build_model_telemetry_payload(input: &TurnModelTelemetryInput<'_>) -> Val
         "downgraded": input.downgraded,
         "limitScope": input.limit_scope.map(RateLimitScope::as_telemetry_str),
         "attemptedModels": input.attempted_models,
-    })
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(invocation_id) = non_empty(input.invocation_id) {
+            obj.insert("invocationId".to_string(), json!(invocation_id));
+        }
+        if let Some(parent_id) = non_empty(input.parent_invocation_id) {
+            obj.insert("parentInvocationId".to_string(), json!(parent_id));
+        }
+        if let Some(latency) = input.latency {
+            obj.insert("latency".to_string(), json!(latency));
+        }
+    }
+    payload
 }
 
 pub fn extract_reset_hint(resets_at: Option<&str>, message: &str) -> Option<String> {
@@ -786,21 +722,6 @@ pub struct SessionFailoverPlanInput<'a> {
     pub scope: &'a RateLimitScope,
 }
 
-pub struct ModelDowngradePlanInput<'a> {
-    pub data_dir: &'a Path,
-    pub provider: &'a str,
-    pub account_id: Option<&'a str>,
-    pub model_requested: Option<&'a str>,
-    pub attempted_models: &'a [String],
-    pub scope: &'a RateLimitScope,
-    pub zero_side_effects: bool,
-}
-
-pub struct ModelDowngradePlan {
-    pub outcome: ModelDowngradeOutcome,
-    pub account_label: Option<String>,
-}
-
 pub fn attach_model_telemetry_to_failover_payload(
     payload: &mut Value,
     model_requested: Option<&str>,
@@ -819,33 +740,6 @@ pub fn attach_model_telemetry_to_failover_payload(
         ] {
             obj.insert(k.to_string(), v);
         }
-    }
-}
-
-pub fn plan_model_downgrade_on_db(
-    db: &DeskDb,
-    input: &ModelDowngradePlanInput<'_>,
-) -> ModelDowngradePlan {
-    let accounts = db.list_provider_accounts().unwrap_or_default();
-    let windows = db.usage_limits().map(|r| r.windows).unwrap_or_default();
-    let settings = read_account_failover_settings_from_dir(input.data_dir);
-    let class_b_disabled = is_class_b_account_failover_disabled();
-    let account_label = lookup_account_label(&accounts, input.account_id);
-    let outcome = select_next_fallback_model(&ModelDowngradeRequest {
-        provider: input.provider,
-        settings: &settings,
-        windows: &windows,
-        account_id: input.account_id,
-        model_requested: input.model_requested,
-        attempted_models: input.attempted_models,
-        scope: input.scope,
-        zero_side_effects: input.zero_side_effects,
-        now_ms: chrono::Utc::now().timestamp_millis(),
-        class_b_disabled,
-    });
-    ModelDowngradePlan {
-        outcome,
-        account_label,
     }
 }
 
@@ -1000,9 +894,7 @@ pub fn apply_manual_session_switch_on_db(
             account["id"].as_str() == Some(target_account_id.as_str())
                 && account["authMode"].as_str() != Some("subscription_cli")
                 && account["archivedAt"].is_null()
-                && crate::routes_batch2::providers_secrets::account_matches_enabled_provider(
-                    account, &norm,
-                )
+                && crate::account_selection::account_matches_enabled_provider(account, &norm)
         });
     if !needs_login && !usable_without_login {
         return Err(DbError::InvalidInput {
@@ -1140,35 +1032,6 @@ pub fn lookup_account_label(accounts: &[Value], account_id: Option<&str>) -> Opt
     })
 }
 
-fn active_limit_resets_at_filtered<F>(
-    windows: &[RateLimitWindowRecord],
-    provider: &str,
-    account_id: Option<&str>,
-    now_ms: i64,
-    pred: F,
-) -> Option<String>
-where
-    F: Fn(&RateLimitWindowRecord) -> bool,
-{
-    let norm = norm_provider(provider);
-    let target = normalized_window_account_id(&norm, account_id);
-    let (mut best, mut fallback) = (None, None);
-    for w in windows {
-        if norm_provider(&w.provider) == norm
-            && w.account_id == target
-            && pred(w)
-            && is_window_unexpired_limited(w, now_ms)
-        {
-            merge_earliest_reset(
-                non_empty(w.resets_at.as_deref()).map(str::to_string),
-                &mut best,
-                &mut fallback,
-            );
-        }
-    }
-    best.map(|(_, s)| s).or(fallback)
-}
-
 fn trimmed_str(obj: &Value, key: &str) -> Option<String> {
     non_empty(obj.get(key).and_then(Value::as_str)).map(ToString::to_string)
 }
@@ -1204,24 +1067,6 @@ fn find_eligible_subscription_account(
             .then(|| subscription_account_candidate(acc, norm_provider))
             .flatten()
     })
-}
-
-fn merge_earliest_reset(
-    candidate: Option<String>,
-    best_rfc3339: &mut Option<(i64, String)>,
-    fallback_text: &mut Option<String>,
-) {
-    let Some(raw) = candidate else {
-        return;
-    };
-    if let Ok(dt) = DateTime::parse_from_rfc3339(&raw) {
-        let ts = dt.timestamp_millis();
-        if best_rfc3339.as_ref().is_none_or(|(cur, _)| ts < *cur) {
-            *best_rfc3339 = Some((ts, raw));
-        }
-    } else if fallback_text.is_none() {
-        *fallback_text = Some(raw);
-    }
 }
 
 #[cfg(test)]
@@ -2189,12 +2034,60 @@ mod tests {
             downgraded: false,
             limit_scope: None,
             attempted_models: &["claude-opus-5-5-high".to_string()],
+            invocation_id: None,
+            parent_invocation_id: None,
+            latency: None,
         });
         assert_eq!(
             telemetry_unobserved["modelRequested"],
             "claude-opus-5-5-high"
         );
         assert!(telemetry_unobserved["modelObserved"].is_null());
+        assert!(telemetry_unobserved.get("invocationId").is_none());
+        assert!(telemetry_unobserved.get("parentInvocationId").is_none());
+        assert!(telemetry_unobserved.get("latency").is_none());
+
+        let latency = TurnLatencyBreakdown {
+            queue_wait_ms: Some(12),
+            workspace_wait_ms: None,
+            prompt_assembly_ms: Some(34),
+            spawn_ms: Some(56),
+            first_output_ms: Some(78),
+            execution_ms: Some(190),
+            total_ms: 292,
+        };
+        let telemetry_with_latency = build_model_telemetry_payload(&TurnModelTelemetryInput {
+            session_id: "sess-1",
+            turn_id: "turn-2",
+            thread_id: "th-1",
+            project_id: Some("proj-1"),
+            provider: "claude",
+            account_id: Some("acc-c1"),
+            status: "completed",
+            error_code: None,
+            model_requested: Some("claude-opus-4-6"),
+            model_executed: Some("claude-opus-4-6"),
+            model_observed: Some("claude-opus-4-6"),
+            downgraded: false,
+            limit_scope: None,
+            attempted_models: &["claude-opus-4-6".to_string()],
+            invocation_id: Some("inv-child"),
+            parent_invocation_id: Some("inv-parent"),
+            latency: Some(&latency),
+        });
+        assert_eq!(telemetry_with_latency["invocationId"], "inv-child");
+        assert_eq!(telemetry_with_latency["parentInvocationId"], "inv-parent");
+        assert_eq!(
+            telemetry_with_latency["latency"],
+            json!({
+                "queueWaitMs": 12,
+                "promptAssemblyMs": 34,
+                "spawnMs": 56,
+                "firstOutputMs": 78,
+                "executionMs": 190,
+                "totalMs": 292,
+            })
+        );
 
         let downgrade_payload = build_model_downgrade_event_payload(&ModelDowngradeEventInput {
             provider: "claude",

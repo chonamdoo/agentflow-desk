@@ -81,7 +81,7 @@ fn live_repo_design_tokens_match_source_of_truth() {
         &root.join(PRIMITIVES_SOURCE_REL),
     )
     .expect("load live design token bundle");
-    assert_eq!(bundle.colors.tokens.len(), 39);
+    assert_eq!(bundle.colors.tokens.len(), 44);
     assert_eq!(bundle.primitives.radii.len(), 7);
     assert_eq!(bundle.primitives.typography.len(), 9);
     assert_eq!(bundle.primitives.borders.len(), 3);
@@ -109,7 +109,7 @@ fn live_repo_design_tokens_match_source_of_truth() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("gen-design-tokens: OK") && stdout.contains("39 colors"),
+        stdout.contains("gen-design-tokens: OK") && stdout.contains("44 colors"),
         "unexpected stdout: {stdout}"
     );
 }
@@ -147,10 +147,21 @@ fn color_token_single_injection_propagates_to_all_four_platforms_and_preserves_u
         fs::read_to_string(tmp.path().join(ANDROID_TOKENS_OUT_REL)).expect("android");
     let before_ios = fs::read_to_string(tmp.path().join(IOS_TOKENS_OUT_REL)).expect("ios");
 
-    let mutated_colors = colors_raw.replace(
-        "\"dark\": { \"web\": \"#bed6ff\", \"gpui\": \"#bed6ff\", \"android\": \"#70CFE8\", \"ios\": \"#70CFE8\" }",
-        "\"dark\": { \"web\": \"oklch(0.74 0.155 242)\", \"gpui\": \"#72d2eb\", \"android\": \"#72D2EB\", \"ios\": \"#72D2EB\" }",
-    );
+    let mut mutated_json: serde_json::Value =
+        serde_json::from_str(&colors_raw).expect("parse colors json");
+    let running_entry = mutated_json["tokens"]
+        .as_array_mut()
+        .expect("tokens array")
+        .iter_mut()
+        .find(|t| t["id"].as_str() == Some("running"))
+        .expect("running token");
+    running_entry["dark"] = serde_json::json!({
+        "web": "oklch(0.74 0.155 242)",
+        "gpui": "#72d2eb",
+        "android": "#72D2EB",
+        "ios": "#72D2EB"
+    });
+    let mutated_colors = serde_json::to_string_pretty(&mutated_json).expect("serialize colors");
     assert_ne!(mutated_colors, colors_raw, "color mutation must apply");
     fs::write(tmp.path().join(COLORS_SOURCE_REL), &mutated_colors).expect("write mutated colors");
 
@@ -273,8 +284,8 @@ fn size_token_single_injection_propagates_to_all_four_platforms_and_preserves_un
     let before_ios = fs::read_to_string(tmp.path().join(IOS_TOKENS_OUT_REL)).expect("ios");
 
     let mutated_primitives = primitives_raw.replace(
-        "\"id\": \"control_md\",\n      \"symbols\": { \"css\": \"--sz-control-md\", \"rust\": \"CONTROL_MD\", \"kotlin\": \"controlMd\", \"swift\": \"controlMd\" },\n      \"values\": { \"web\": 34, \"gpui\": 34, \"android\": 48, \"ios\": 48 }",
-        "\"id\": \"control_md\",\n      \"symbols\": { \"css\": \"--sz-control-md\", \"rust\": \"CONTROL_MD\", \"kotlin\": \"controlMd\", \"swift\": \"controlMd\" },\n      \"values\": { \"web\": 36, \"gpui\": 36, \"android\": 50, \"ios\": 50 }",
+        "\"id\": \"control_md\",\n      \"symbols\": { \"css\": \"--sz-control-md\", \"rust\": \"CONTROL_MD\", \"kotlin\": \"controlMd\", \"swift\": \"controlMd\" },\n      \"values\": { \"web\": 36, \"gpui\": 36, \"android\": 48, \"ios\": 44 }",
+        "\"id\": \"control_md\",\n      \"symbols\": { \"css\": \"--sz-control-md\", \"rust\": \"CONTROL_MD\", \"kotlin\": \"controlMd\", \"swift\": \"controlMd\" },\n      \"values\": { \"web\": 38, \"gpui\": 38, \"android\": 50, \"ios\": 46 }",
     );
     assert_ne!(
         mutated_primitives, primitives_raw,
@@ -318,13 +329,13 @@ fn size_token_single_injection_propagates_to_all_four_platforms_and_preserves_un
     assert_only_matching_lines_changed(
         &before_web,
         &after_web,
-        "--sz-control-md: 36px;",
+        "--sz-control-md: 38px;",
         "web size",
     );
     assert_only_matching_lines_changed(
         &before_gpui,
         &after_gpui,
-        "pub const CONTROL_MD: f32 = 36.0;",
+        "pub const CONTROL_MD: f32 = 38.0;",
         "gpui size",
     );
     assert_only_matching_lines_changed(
@@ -336,7 +347,7 @@ fn size_token_single_injection_propagates_to_all_four_platforms_and_preserves_un
     assert_only_matching_lines_changed(
         &before_ios,
         &after_ios,
-        "static let controlMd: CGFloat = 50",
+        "static let controlMd: CGFloat = 46",
         "ios size",
     );
 
@@ -1427,4 +1438,119 @@ fn required_tokens_cannot_be_restricted_and_unknown_targets_are_rejected() {
             "{err}"
         );
     }
+}
+
+#[test]
+fn rgba_and_var_web_color_values_validate_and_reject_invalid_or_cyclic_refs() {
+    let tmp = TempDir::new().expect("temp");
+    let root = repo_root();
+    let (colors_raw, _) = seed_sources(&root, tmp.path());
+    let colors_path = tmp.path().join(COLORS_SOURCE_REL);
+    let primitives_path = tmp.path().join(PRIMITIVES_SOURCE_REL);
+
+    let bundle = load_bundle(&colors_path, &primitives_path).expect("load live bundle");
+    let web_css = render_all(&bundle).expect("render")[WEB_TOKENS_OUT_REL].clone();
+    let (_, dark_block) = web_css
+        .split_once(".dark,\n[data-theme=\"dark\"] {\n")
+        .expect("dark block");
+    assert!(web_css.contains("  --hov: rgba(0, 0, 0, 0.045);\n"));
+    assert!(web_css.contains("  --hov: rgba(255, 255, 255, 0.06);\n"));
+    assert!(web_css.contains("  --sel: rgba(0, 0, 0, 0.08);\n"));
+    assert!(web_css.contains("  --sel: rgba(255, 255, 255, 0.1);\n"));
+    assert!(web_css.contains("  --tint: var(--sel);\n"));
+    assert!(dark_block.contains("  --tint: var(--sel);\n"));
+    assert!(web_css.contains("  --edge: rgba(0, 0, 0, 0.18);\n"));
+    assert!(web_css.contains("  --edge: rgba(255, 255, 255, 0.2);\n"));
+    assert!(web_css.contains("  --scrim: rgba(0, 0, 0, 0.32);\n"));
+    assert!(web_css.contains("  --scrim: rgba(0, 0, 0, 0.6);\n"));
+    assert!(web_css.contains("  --ring: var(--fg3);\n"));
+    assert!(dark_block.contains("  --ring: var(--fg3);\n"));
+
+    let bad_path = tmp.path().join("bad-colors-rgba-var.json");
+    let reject = |mutate: &dyn Fn(&mut serde_json::Value), needle: &str| {
+        let mut json: serde_json::Value =
+            serde_json::from_str(&colors_raw).expect("parse colors json");
+        mutate(&mut json);
+        fs::write(
+            &bad_path,
+            serde_json::to_string_pretty(&json).expect("serialize"),
+        )
+        .expect("write bad colors");
+        let err = load_bundle(&bad_path, &primitives_path).expect_err(needle);
+        assert!(err.contains(needle), "expected {needle:?} in {err:?}");
+    };
+    let set_web = |json: &mut serde_json::Value, id: &str, theme: &str, value: &str| {
+        let entry = json["tokens"]
+            .as_array_mut()
+            .expect("tokens array")
+            .iter_mut()
+            .find(|t| t["id"].as_str() == Some(id))
+            .expect("token entry");
+        entry[theme]["web"] = serde_json::Value::String(value.to_string());
+    };
+
+    reject(
+        &|json| set_web(json, "hov", "light", "rgba(0, 0, 0)"),
+        "4 components",
+    );
+    reject(
+        &|json| set_web(json, "hov", "light", "rgba(256, 0, 0, 0.1)"),
+        "0..=255",
+    );
+    reject(
+        &|json| set_web(json, "hov", "light", "rgba(0, 0, 0, 1.5)"),
+        "0..=1",
+    );
+    reject(
+        &|json| set_web(json, "hov", "light", "rgba(0, 0, 0, .5e0)"),
+        "is invalid",
+    );
+    reject(
+        &|json| set_web(json, "hov", "light", "rgba(0, 0, 0, 0.)"),
+        "is invalid",
+    );
+    reject(
+        &|json| set_web(json, "hov", "light", "rgba(0, 0, 0, 1.)"),
+        "is invalid",
+    );
+    reject(
+        &|json| set_web(json, "tint", "light", "var(--does-not-exist)"),
+        "undefined color css var",
+    );
+    reject(
+        &|json| set_web(json, "tint", "light", "var(--r-xs)"),
+        "undefined color css var",
+    );
+    reject(
+        &|json| set_web(json, "tint", "light", "var(--op-scrim)"),
+        "undefined color css var",
+    );
+    reject(
+        &|json| set_web(json, "tint", "light", "var(--term-blue)"),
+        "undefined color css var",
+    );
+    reject(
+        &|json| set_web(json, "tint", "light", "var(--sel, #000)"),
+        "invalid var",
+    );
+    reject(
+        &|json| {
+            set_web(json, "tint", "light", "var(--sel)");
+            set_web(json, "sel", "light", "var(--tint)");
+        },
+        "cyclic",
+    );
+    reject(
+        &|json| {
+            json["terminal"][4]["dark"]["web"] = serde_json::json!("var(--r-xs)");
+        },
+        "undefined color css var",
+    );
+    reject(
+        &|json| {
+            json["terminal"][4]["dark"]["web"] = serde_json::json!("var(--term-cyan)");
+            json["terminal"][6]["dark"]["web"] = serde_json::json!("var(--term-blue)");
+        },
+        "cyclic",
+    );
 }

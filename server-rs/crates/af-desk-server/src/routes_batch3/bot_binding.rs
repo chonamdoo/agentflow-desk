@@ -8,13 +8,14 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use crate::batch1_context::db_error_response;
 use crate::direct_api::DirectApiRuntimeState;
-use crate::routes_batch1::{db_error_response, run_db};
+use crate::http_primitives::{is_owner_approval_actor, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
 
 fn write_mode_actor(ctx: &Batch3Context<'_>) -> Option<String> {
-    (!crate::oncall_repro::is_owner_approval_actor(ctx.actor)).then(|| ctx.actor.trim().to_string())
+    (!is_owner_approval_actor(ctx.actor)).then(|| ctx.actor.trim().to_string())
 }
 
 fn answer_changes(
@@ -52,7 +53,7 @@ pub(crate) async fn handle_binding_switch(
     }
     let clear_bot_model = body["clearBotModel"].as_bool().unwrap_or(false);
     let actor = write_mode_actor(ctx);
-    let direct_api = Arc::clone(&ctx.state.direct_api);
+    let direct_api = Arc::clone(&ctx.state.bot.direct_api);
     let result = run_db(ctx.db, move |db| {
         let changes = db.write_bot_binding_switch(
             &BotBindingSwitch {
@@ -87,7 +88,7 @@ pub(crate) async fn handle_installed_binding_write(
 ) -> Response<Full<Bytes>> {
     let binding_id = binding_id.to_string();
     let actor = write_mode_actor(ctx);
-    let direct_api = Arc::clone(&ctx.state.direct_api);
+    let direct_api = Arc::clone(&ctx.state.bot.direct_api);
     let result = run_db(ctx.db, move |db| {
         let (binding, changes) =
             db.write_provider_binding(&binding_id, &body, actor.as_deref(), mode)?;

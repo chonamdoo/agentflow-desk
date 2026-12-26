@@ -1,8 +1,7 @@
-import {
-  AF_BUILTIN_COMPOSITION_SEEDS,
-  type AfCompositionDisposition,
-  type AfCompositionFinding,
-  type AfStartRefusalDiagnostic,
+import type {
+  AfCompositionDisposition,
+  AfCompositionFinding,
+  AfStartRefusalDiagnostic,
 } from "@codeden/contracts";
 
 export const AF_MODEL_PRIORITY_SUMMARY =
@@ -170,10 +169,6 @@ const ROUTE_KEY_LABELS: Readonly<Record<string, string>> = {
 export const AF_OUTCOME_KEY_OPTIONS: readonly { readonly key: string; readonly label: string }[] =
   Object.entries(ROUTE_KEY_LABELS).map(([key, label]) => ({ key, label }));
 
-const BUILTIN_LABEL_MAP: ReadonlyMap<string, string> = new Map(
-  AF_BUILTIN_COMPOSITION_SEEDS.map((seed) => [seed.id, seed.label]),
-);
-
 const STAGE_KIND_OPTION_MAP: ReadonlyMap<string, AfStageKindOption> = new Map(
   AF_STAGE_KIND_OPTIONS.map((opt) => [opt.kind, opt]),
 );
@@ -184,10 +179,6 @@ export function formatStageKindLabel(kind: string): string {
 
 export function formatRouteKeyLabel(key: string): string {
   return ROUTE_KEY_LABELS[key] ?? key;
-}
-
-export function formatBuiltinCompositionLabel(id: string): string {
-  return BUILTIN_LABEL_MAP.get(id) ?? id;
 }
 
 export function formatDispositionLabel(
@@ -575,12 +566,12 @@ function parseYamlBlock(
       } else {
         const colonIdx = findMappingColon(rest);
         if (colonIdx !== -1) {
-          const synthetic: YamlLine = {
+          const headLine: YamlLine = {
             lineNumber: cur.lineNumber,
             indent: expectedIndent + 2,
             text: rest,
           };
-          const combined: YamlLine[] = [synthetic];
+          const combined: YamlLine[] = [headLine];
           let lookahead = cursor + 1;
           while (lookahead < lines.length && (lines[lookahead]?.indent ?? 0) > expectedIndent) {
             combined.push(lines[lookahead] as YamlLine);
@@ -1100,10 +1091,10 @@ export function formatStartRefusal(
     }
     if (refusalCode === "managed_cost_unobserved") {
       return {
-        title: "Codex 관리 모드 시작이 거부되었습니다",
+        title: "관리 모드 시작이 거부되었습니다",
         summary:
           fallbackMessage ||
-          "codex 관리 모드 워커는 비용을 관측하지 않아 시작할 수 없습니다. 모델과 관리 모드 없이 codex로 시작해 주세요.",
+          "이 프로바이더의 관리 모드 워커는 비용을 관측하지 않아 시작할 수 없습니다. 모델과 관리 모드 없이 시작해 주세요.",
         actionKind: "none",
         findings: [],
       };

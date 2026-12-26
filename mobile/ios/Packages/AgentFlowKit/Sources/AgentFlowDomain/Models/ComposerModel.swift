@@ -242,9 +242,9 @@ public struct SessionCompactionPolicy: Codable, Equatable, Hashable, Sendable {
         case "provider_default":
             return "제공자 기본 위임"
         case "desk_bot_window":
-            return "Desk 직접 요약 (최근 \(recentMessagesWindow ?? 20)개)"
+            return "Nara 직접 요약 (최근 \(recentMessagesWindow ?? 20)개)"
         case "desk_bot_threshold":
-            return "Desk 봇 문맥 임계값"
+            return "Nara 봇 문맥 임계값"
         default:
             return source
         }
@@ -257,7 +257,7 @@ public struct SessionCompactionPolicy: Codable, Equatable, Hashable, Sendable {
         case "user", "global":
             return "전역 사용자 설정"
         case "desk":
-            return "Desk 직접 관리"
+            return "Nara 직접 관리"
         case "provider":
             return "제공자 기본 정책"
         default:
@@ -315,6 +315,7 @@ public struct ComposerUsage: Decodable, Equatable, Sendable {
 
 public protocol ComposerUsageRepository: Sendable {
     func fetchContextUsage(for scope: ComposerUsageScope) async throws -> ComposerUsage?
+    func fetchCompletionCheckUsage(for scope: ComposerUsageScope) async throws -> CompletionCheckUsage?
 }
 
 public protocol SessionCompactionPolicyRepository: Sendable {

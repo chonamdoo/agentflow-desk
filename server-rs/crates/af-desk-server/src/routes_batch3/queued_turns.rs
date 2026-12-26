@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use af_desk_db::models::SessionWireRole;
-use af_desk_db::write_sessions::ChatTurnModel;
+use af_desk_db::write_sessions::{ChatTurnModel, queued_owner_turn_id};
 use af_desk_db::{DbError, DeskDb, SessionRecord};
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -12,13 +12,14 @@ use serde_json::{Value, json};
 
 use super::Batch3Context;
 use super::sessions_inbox_orch::{agy_ro_conflict_err, session_violates_agy_read_only};
+use crate::batch1_context::db_error_response;
 use crate::chat_attachments::rehydrate_saved_attachments;
 use crate::config::HostMode;
 use crate::event_hub::sync_db_events_and_notify;
+use crate::http_primitives::run_db;
 use crate::orchestration::role_wake::authorize_session_turn_with_host_mode;
 use crate::policy_shadow::TurnProvenance;
 use crate::provider_update::ProviderUpdateManager;
-use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_wave0::json_response_opts;
 use crate::session_runner::{SpawnTurnParams, cancel_active_turn};
 
@@ -91,12 +92,25 @@ pub(super) fn check_send_now(
     Ok(())
 }
 
-async fn refuse_unless_owner_or_phone(
+pub(super) fn send_now_rights(
+    db: &DeskDb,
+    sid: &str,
+    message_id: &str,
+    clicked_by: TurnProvenance,
+) -> TurnProvenance {
+    let kept_under = queued_owner_turn_id(message_id).unwrap_or(message_id);
+    let sent_by = crate::policy_shadow::waiting_message_sender_db(db, sid, kept_under)
+        .unwrap_or_else(TurnProvenance::narrowest);
+    crate::policy_shadow::narrow_turn_provenance(sent_by, clicked_by)
+}
+
+pub(super) async fn refuse_unless_owner_or_phone(
     ctx: &Batch3Context<'_>,
     sid: &str,
-    turn_id: &str,
+    message_id: &str,
+    method: &Method,
 ) -> Option<Response<Full<Bytes>>> {
-    if crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+    if crate::http_primitives::is_owner_approval_actor(ctx.actor) {
         return None;
     }
     let owner_required = || {
@@ -106,15 +120,15 @@ async fn refuse_unless_owner_or_phone(
             "Only the owner can change this queued message",
         ))
     };
-    if ctx.actor != crate::routes_batch2::SCOPE_MOBILE_STANDARD {
+    if ctx.actor != crate::http_primitives::SCOPE_MOBILE_STANDARD {
         return owner_required();
     }
-    let scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+    let scope = match crate::routes_batch3::recall_scope_for_request(ctx) {
         Ok(scope) => scope,
         Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
     };
     let unseen = format!("No such session {sid}");
-    let (sid, turn_id) = (sid.to_string(), turn_id.to_string());
+    let (sid, message_id) = (sid.to_string(), message_id.to_string());
     let checked = run_db(ctx.db, move |db| {
         let session = db.get_session(&sid)?;
         let conversation = session.validate_wire_role()? != SessionWireRole::Orchestrator
@@ -128,14 +142,27 @@ async fn refuse_unless_owner_or_phone(
             Some(project) => scope.project_filter(db)?(&project),
             None => scope.allows_projectless(),
         };
-        let from_a_person = crate::policy_shadow::waiting_message_sender_db(db, &sid, &turn_id)
+        let turn_id = queued_owner_turn_id(&message_id);
+        let kept_under = turn_id.unwrap_or(&message_id);
+        let from_a_person = crate::policy_shadow::waiting_message_sender_db(db, &sid, kept_under)
             .is_some_and(|sender| sender.attended);
-        let waits = db.is_session_turn_queued(&sid, &turn_id)?;
+        let waits = match turn_id {
+            Some(turn_id) => db.is_session_turn_queued(&sid, turn_id)?,
+            None => db
+                .list_queued_messages(&sid)?
+                .iter()
+                .any(|message| message.id == message_id),
+        };
         let may_change = conversation && !owners_only && (from_a_person || !waits);
         Ok((allowed, may_change))
     })
     .await;
     match checked {
+        Ok((true, true)) if *method == Method::PATCH => Some(ctx.err(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Only the owner can edit this queued message",
+        )),
         Ok((true, true)) => None,
         Ok((true, false)) => owner_required(),
         Ok((false, _)) => Some(ctx.err(StatusCode::NOT_FOUND, "session_not_found", &unseen)),
@@ -145,6 +172,7 @@ async fn refuse_unless_owner_or_phone(
 
 fn delivery_has(ctx: &Batch3Context<'_>, sid: &str, turn_id: &str) -> bool {
     ctx.state
+        .session
         .active_turns
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -168,24 +196,24 @@ pub(super) async fn send_now(
 ) -> Response<Full<Bytes>> {
     let lock = ctx.state.session_lock(&sid);
     let _guard = lock.lock().await;
-    if let Some(denied) = refuse_unless_owner_or_phone(ctx, &sid, turn_id).await {
+    if let Some(denied) = refuse_unless_owner_or_phone(ctx, &sid, message_id, &Method::POST).await {
         return denied;
     }
     if delivery_has(ctx, &sid, turn_id) {
         return already_sent(ctx);
     }
+    crate::session_cli_process::refresh_unverified_for_session(ctx.db, &sid).await;
     let (sid_db, tid_db, mid_db) = (sid.clone(), turn_id.to_string(), message_id.to_string());
     let data_dir = ctx.data_dir.to_path_buf();
     let host_mode = ctx.host_state.current_mode();
     let clicked_by = TurnProvenance::for_actor(ctx.actor);
-    let provider_update = Arc::clone(&ctx.state.provider_update);
+    let provider_update = Arc::clone(&ctx.state.env.provider_update);
     let taken = run_db(ctx.db, move |db| {
         let session = db.get_session(&sid_db)?;
+        super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_db)?;
         let input = db.queued_owner_input(&sid_db, &tid_db)?;
         let selected = db.turn_subscription_model(&sid_db, &tid_db)?;
-        let sent_by = crate::policy_shadow::waiting_message_sender_db(db, &sid_db, &tid_db)
-            .unwrap_or_else(TurnProvenance::narrowest);
-        let provenance = crate::policy_shadow::narrow_turn_provenance(sent_by, clicked_by);
+        let provenance = send_now_rights(db, &sid_db, &mid_db, clicked_by);
         check_send_now(
             db,
             &data_dir,
@@ -241,12 +269,12 @@ pub(super) async fn send_now(
             "status": "running",
         },
     });
-    cancel_active_turn(ctx.state, &sid);
+    cancel_active_turn(&ctx.state.session, &sid);
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
     crate::session_runner::spawn_session_turn_with_provenance(
         SpawnTurnParams {
             db: Arc::clone(ctx.db),
-            state: Arc::clone(ctx.state),
+            state: Arc::clone(&ctx.state.session),
             realtime: Arc::clone(ctx.realtime),
             data_dir: ctx.data_dir.to_path_buf(),
             session,
@@ -271,15 +299,8 @@ pub(super) async fn change(
 ) -> Response<Full<Bytes>> {
     let lock = ctx.state.session_lock(&sid);
     let _guard = lock.lock().await;
-    if let Some(denied) = refuse_unless_owner_or_phone(ctx, &sid, turn_id).await {
+    if let Some(denied) = refuse_unless_owner_or_phone(ctx, &sid, message_id, method).await {
         return denied;
-    }
-    if *method == Method::PATCH && !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
-        return ctx.err(
-            StatusCode::FORBIDDEN,
-            "owner_required",
-            "Only the owner can edit this queued message",
-        );
     }
     let text = if *method == Method::PATCH {
         let body = match ctx.parse_json() {
@@ -308,6 +329,7 @@ pub(super) async fn change(
     let sid_db = sid.clone();
     let tid_db = turn_id.to_owned();
     let messages = match run_db(ctx.db, move |db| {
+        super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_db)?;
         let messages = db.change_queued_owner_turn(&sid_db, &tid_db, text.as_deref())?;
         if text.is_none() {
             crate::policy_shadow::take_queued_turn_provenance_db(db, &sid_db, &tid_db);

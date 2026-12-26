@@ -334,15 +334,10 @@ impl GenUiBreakdownState {
 
 /// Selects one of the 6 `theme.rs` series accent tokens for `0..6` and `palette.idle` muted fallback beyond 6 items.
 pub fn breakdown_series_color(palette: &ThemePalette, index: usize) -> u32 {
-    let series = [
-        palette.running,
-        palette.done,
-        palette.needs,
-        palette.sealed,
-        palette.merged,
-        palette.human,
-    ];
-    series.get(index).copied().unwrap_or(palette.idle)
+    palette.agents[..6]
+        .get(index)
+        .copied()
+        .unwrap_or(palette.idle)
 }
 
 const MAX_BREAKDOWN_CACHE_ENTRIES: usize = 64;
@@ -1506,6 +1501,10 @@ impl CoreInlineBlock {
     pub fn fence_index(&self) -> usize {
         self.source.fence_index
     }
+
+    pub fn source(&self) -> &InlineGenUiBlock {
+        &self.source
+    }
 }
 
 /// Stable id of the inline decision block at `fence_index` of an item.
@@ -1559,6 +1558,7 @@ pub fn resolve_inline_a2ui_block<'a>(
         .iter()
         .find(|entry| entry.fence_index() == fence_index)
     {
+        Some(entry) if desk_protocol::is_inline_report_entry(entry.source()) => None,
         Some(entry) => Some(ResolvedInlineA2UiBlock {
             block: Cow::Borrowed(entry.block.as_ref()?),
             choice_surface: entry.choice_surface.as_ref(),
@@ -1580,6 +1580,9 @@ pub fn resolve_host_inline_a2ui_block<'a>(
     let entry = core_blocks
         .iter()
         .find(|entry| entry.fence_index() == fence_index)?;
+    if desk_protocol::is_inline_report_entry(entry.source()) {
+        return None;
+    }
     let block = entry.block.as_ref()?;
     if matches!(block.kind, GenUiKind::Unsupported(_)) {
         return None;

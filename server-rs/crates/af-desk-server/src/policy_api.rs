@@ -76,7 +76,7 @@ enum Runtime {
 }
 
 impl Runtime {
-    fn resolve(raw: &str) -> Result<Self, DbError> {
+    pub fn resolve(raw: &str) -> Result<Self, DbError> {
         if let Ok(provider) = SupportedProvider::from_id(raw) {
             return Ok(Self::Installed(provider));
         }
@@ -125,7 +125,7 @@ impl Runtime {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DirectApiInputs<'a> {
-    pub(crate) probe: Option<capability::DirectApiCapabilityProbe>,
+    pub probe: Option<capability::DirectApiCapabilityProbe>,
     pub(crate) account_ready: bool,
     pub(crate) pricing: Option<&'a dyn crate::direct_api::DirectApiPricingCatalog>,
 }
@@ -262,8 +262,18 @@ impl Context<'_> {
             ..self.stop
         };
         let model_target = runtime.model_target(&self.read_only_support);
+        let requested_account = match runtime {
+            Runtime::Installed(_) => {
+                policy_shadow::precheck_account(self.db, runtime.id(), body["accountId"].as_str())
+            }
+            Runtime::DirectApi(_) => body["accountId"].as_str(),
+        };
         let account_ready = match runtime {
-            Runtime::Installed(_) => true,
+            Runtime::Installed(_) => policy_shadow::is_requested_account_ready_on_db(
+                self.db,
+                runtime.id(),
+                requested_account,
+            )?,
             Runtime::DirectApi(_) => self.direct_api.account_ready,
         };
         let input = policy_shadow::provider_policy_input(
@@ -275,7 +285,7 @@ impl Context<'_> {
                 data_dir: self.data_dir,
                 requested_provider: runtime.id(),
                 requested_model: body["model"].as_str(),
-                requested_account: body["accountId"].as_str(),
+                requested_account,
                 account_ready,
                 backup_accounts: Vec::new(),
                 write_targets,

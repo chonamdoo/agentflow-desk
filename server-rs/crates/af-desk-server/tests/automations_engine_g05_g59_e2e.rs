@@ -59,6 +59,7 @@ fn hold_test_turns(root: &Path, state: &ServerState) -> fs::File {
     gate.lock().expect("hold until server shutdown");
     *state
         .batch3_state
+        .env
         .test_provider_bin
         .lock()
         .expect("provider") = Some(cli);
@@ -288,7 +289,7 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
 
     let runtime = AutomationRuntime {
         db: Arc::clone(db),
-        state: Arc::clone(&state.batch3_state),
+        state: Arc::clone(&state.batch3_state.session),
         realtime: Arc::clone(&state.batch4_state),
         data_dir: data_dir.clone(),
     };
@@ -414,12 +415,19 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
         .as_str()
         .expect("event run id")
         .to_string();
+    let ev_turn_id = db
+        .list_turns(&ev_sid)
+        .expect("ev turns")
+        .last()
+        .expect("ev turn")
+        .id
+        .clone();
     state.batch4_state.publish_event(
         999_001,
         "agent.turn.completed",
         None,
         Some(ev_sid.clone()),
-        json!({ "sessionId": ev_sid }),
+        json!({ "sessionId": ev_sid, "turnId": ev_turn_id }),
     );
     let mut completed = false;
     for _ in 0..40 {
@@ -454,12 +462,19 @@ async fn g05_g59_automations_import_run_pause_cron_and_event_e2e() {
         .as_str()
         .expect("fail sid")
         .to_string();
+    let fail_turn_id = db
+        .list_turns(&fail_sid)
+        .expect("fail turns")
+        .last()
+        .expect("fail turn")
+        .id
+        .clone();
     state.batch4_state.publish_event(
         999_002,
         "agent.turn.failed",
         None,
         Some(fail_sid.clone()),
-        json!({ "sessionId": fail_sid, "error": { "message": "boom" } }),
+        json!({ "sessionId": fail_sid, "turnId": fail_turn_id, "error": { "message": "boom" } }),
     );
     let mut failed = false;
     for _ in 0..40 {
@@ -843,7 +858,12 @@ async fn g05_g59_manual_overlap_conflict_and_cancel_stops_session_turn_regressio
     let turn1_id = turn_val["turnId"].as_str().expect("turn1_id").to_string();
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     {
-        let mut guard = state.batch3_state.active_turns.lock().expect("lock");
+        let mut guard = state
+            .batch3_state
+            .session
+            .active_turns
+            .lock()
+            .expect("lock");
         guard.insert(
             sess1.id.clone(),
             ActiveTurnHandle {
@@ -967,7 +987,7 @@ async fn manual_and_two_scheduler_ticks_admit_one_session_and_replay_no_slot() {
         .expect("cron");
     let runtime = AutomationRuntime {
         db: Arc::clone(db),
-        state: Arc::clone(&state.batch3_state),
+        state: Arc::clone(&state.batch3_state.session),
         realtime: Arc::clone(&state.batch4_state),
         data_dir: state.data_dir.clone().expect("data dir"),
     };
@@ -977,12 +997,12 @@ async fn manual_and_two_scheduler_ticks_admit_one_session_and_replay_no_slot() {
     let mut second = AutomationSchedulerState::new(base);
     let independent = AutomationRuntime {
         db: Arc::new(af_desk_db::DeskDb::open(db.db_path().unwrap(), None).unwrap()),
-        state: Arc::new(Default::default()),
+        state: Arc::clone(&af_desk_server::routes_batch3::Batch3State::default().session),
         realtime: Arc::clone(&state.batch4_state),
         data_dir: runtime.data_dir.clone(),
     };
-    *independent.state.test_provider_bin.lock().unwrap() =
-        runtime.state.test_provider_bin.lock().unwrap().clone();
+    *independent.state.env.test_provider_bin.lock().unwrap() =
+        runtime.state.env.test_provider_bin.lock().unwrap().clone();
     let path = format!("/api/automations/{}/run", auto.id);
     let input = json!({ "projectId": pid });
     let ((status, reply), mut runs, other) = tokio::join!(
@@ -1039,12 +1059,22 @@ async fn manual_and_two_scheduler_ticks_admit_one_session_and_replay_no_slot() {
         db: Arc::new(
             af_desk_db::DeskDb::open(db.db_path().expect("db path"), None).expect("reopen db"),
         ),
-        state: Arc::new(Default::default()),
+        state: Arc::clone(&af_desk_server::routes_batch3::Batch3State::default().session),
         realtime: Arc::clone(&state.batch4_state),
         data_dir: runtime.data_dir,
     };
-    *runtime.state.test_provider_bin.lock().expect("provider") =
-        independent.state.test_provider_bin.lock().unwrap().clone();
+    *runtime
+        .state
+        .env
+        .test_provider_bin
+        .lock()
+        .expect("provider") = independent
+        .state
+        .env
+        .test_provider_bin
+        .lock()
+        .unwrap()
+        .clone();
     let mut restarted = AutomationSchedulerState::new(base);
     let replay =
         run_automation_scheduler_tick(&runtime, &gate, &mut restarted, base + 60_000).await;
@@ -1117,7 +1147,7 @@ async fn g05_failed_skip_record_survives_reopen_and_allows_separate_manual_runs(
     );
     let runtime = AutomationRuntime {
         db: Arc::new(reopened),
-        state: Arc::clone(&state.batch3_state),
+        state: Arc::clone(&state.batch3_state.session),
         realtime: Arc::clone(&state.batch4_state),
         data_dir: state.data_dir.clone().expect("data dir"),
     };
@@ -1199,7 +1229,7 @@ async fn g05_cron_overlap_skips_and_event_filter_placeholders_regression() {
 
     let runtime = AutomationRuntime {
         db: Arc::clone(db),
-        state: Arc::clone(&state.batch3_state),
+        state: Arc::clone(&state.batch3_state.session),
         realtime: Arc::clone(&state.batch4_state),
         data_dir: state.data_dir.clone().expect("data_dir"),
     };
@@ -1554,7 +1584,7 @@ async fn g05_catch_up_after_restart_executes_single_latest_slot_and_dedups() {
         .expect("create auto");
     let runtime = AutomationRuntime {
         db: Arc::clone(db),
-        state: Arc::clone(&state.batch3_state),
+        state: Arc::clone(&state.batch3_state.session),
         realtime: Arc::clone(&state.batch4_state),
         data_dir: state.data_dir.clone().expect("data_dir"),
     };
@@ -1624,7 +1654,7 @@ async fn g05_manual_run_bypasses_quiet_hours_while_cron_skips() {
         .expect("create auto");
     let runtime = AutomationRuntime {
         db: Arc::clone(db),
-        state: Arc::clone(&state.batch3_state),
+        state: Arc::clone(&state.batch3_state.session),
         realtime: Arc::clone(&state.batch4_state),
         data_dir: state.data_dir.clone().expect("data_dir"),
     };
@@ -1946,7 +1976,7 @@ async fn web_editor_guard_values_save_and_tick_matrix() {
     .expect("project timezone");
     let runtime = AutomationRuntime {
         db: Arc::clone(db),
-        state: Arc::clone(&state.batch3_state),
+        state: Arc::clone(&state.batch3_state.session),
         realtime: Arc::clone(&state.batch4_state),
         data_dir: state.data_dir.clone().expect("data_dir"),
     };
@@ -2104,7 +2134,7 @@ async fn shared_work_key_cron_run_blocks_manual_with_conflict_card() {
     }
     let runtime = AutomationRuntime {
         db: Arc::clone(db),
-        state: Arc::clone(&state.batch3_state),
+        state: Arc::clone(&state.batch3_state.session),
         realtime: Arc::clone(&state.batch4_state),
         data_dir: state.data_dir.clone().expect("data_dir"),
     };

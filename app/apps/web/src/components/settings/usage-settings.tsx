@@ -3,14 +3,15 @@ import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { useNow } from "@/components/factory-view/hooks";
+import { NaraNum } from "@/components/nara";
 import { Button } from "@/components/ui/button";
 import { Meter } from "@/components/ui/card";
 import { useRateLimits, useRefreshHostRateLimits } from "@/components/usage/api";
 import {
   isFiveHourWindow,
-  PROVIDER_NAMES,
   quotaPeriod,
   remainingLimit,
+  resolveProviderDisplayName,
 } from "@/components/usage/format";
 import {
   type Account,
@@ -19,7 +20,7 @@ import {
   summaryServices,
 } from "@/components/usage/summary-services";
 import { useI18n } from "@/lib/i18n";
-import { useSnapshotData } from "@/lib/queries";
+import { useCachedProviders, useSnapshotData } from "@/lib/queries";
 
 declare module "@tanstack/react-router" {
   interface HistoryState {
@@ -42,7 +43,7 @@ function Disclosure({
     <div>
       <button
         type="button"
-        className="group flex min-h-[var(--sz-control-lg)] w-full items-center gap-[var(--s2u)] rounded-[var(--r-md)] px-[var(--s2u)] text-left text-ui font-semibold text-fg2 hover:bg-s1 focus-visible:outline-ring [overflow-wrap:anywhere]"
+        className="nara-row nara-focus-inset group min-h-[var(--sz-control-lg)]! font-semibold text-[var(--fg2)] [overflow-wrap:anywhere]"
         aria-expanded={open}
         aria-controls={id}
         onClick={() => setOpen((v) => !v)}
@@ -80,12 +81,25 @@ function AccountLimits({ account, warnPercent }: { account: Account; warnPercent
     const pct = remainingLimit(w);
     return (
       <div key={w.windowId} className="space-y-[var(--s1u)]">
-        <div className="flex flex-wrap gap-x-[var(--s2u)] text-fg">
-          <span>{period}</span>
-          <strong>
-            {pct === null ? t("settings.usage.unavailable") : t("subscriptions.remaining", { pct })}
-          </strong>
-        </div>
+        <NaraNum
+          label={period}
+          value={
+            pct === null ? t("settings.usage.unavailable") : t("subscriptions.remaining", { pct })
+          }
+          measuredAt={
+            w.resetsAt
+              ? t("subscriptions.reset", {
+                  time: new Date(w.resetsAt).toLocaleString(lang, {
+                    month: "numeric",
+                    day: "numeric",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  }),
+                })
+              : t("settings.usage.noReset")
+          }
+          state="ready"
+        />
         {pct !== null && (
           <Meter
             value={pct}
@@ -100,18 +114,6 @@ function AccountLimits({ account, warnPercent }: { account: Account; warnPercent
             aria-valuetext={t("subscriptions.remaining", { pct })}
           />
         )}
-        <p className="text-xs">
-          {w.resetsAt
-            ? t("subscriptions.reset", {
-                time: new Date(w.resetsAt).toLocaleString(lang, {
-                  month: "numeric",
-                  day: "numeric",
-                  hour: "2-digit",
-                  minute: "2-digit",
-                }),
-              })
-            : t("settings.usage.noReset")}
-        </p>
       </div>
     );
   });
@@ -119,6 +121,7 @@ function AccountLimits({ account, warnPercent }: { account: Account; warnPercent
 
 function SubscriptionUsage() {
   const { t } = useI18n();
+  const providers = useCachedProviders();
   const sessionId = useLocation({ select: (l) => l.state.settingsSessionId });
   const session = useSnapshotData(
     (s) => s.sessions.find((row) => row.id === sessionId && !row.archivedAt),
@@ -141,7 +144,9 @@ function SubscriptionUsage() {
   if (!services.length) return <p>{t("settings.usage.unavailable")}</p>;
   const refreshableHosts = refreshableHostServices(services);
   const refreshHostLabel = refreshableHosts
-    .map((service) => service.displayName ?? PROVIDER_NAMES[service.provider] ?? service.provider)
+    .map(
+      (service) => service.displayName ?? resolveProviderDisplayName(service.provider, providers),
+    )
     .join(", ");
   const current = services.find(
     (s) => s.provider === session?.provider && s.accounts.some((a) => a.active),
@@ -181,7 +186,7 @@ function SubscriptionUsage() {
             label={
               <>
                 <ProviderMark provider={provider} />
-                <span>{displayName ?? PROVIDER_NAMES[provider] ?? provider}</span>
+                <span>{displayName ?? resolveProviderDisplayName(provider, providers)}</span>
                 <span>{t("settings.usage.accounts", { count: accounts.length })}</span>
               </>
             }
@@ -214,7 +219,7 @@ function SubscriptionUsage() {
 export function UsageSettings() {
   const { t } = useI18n();
   const linkClass =
-    "inline-flex min-h-[var(--sz-control-lg)] items-center gap-[var(--s1u)] rounded-[var(--r-md)] px-[var(--s2u)] text-ui font-semibold text-fg2 hover:bg-s1";
+    "nara-row nara-focus-inset inline-flex min-h-[var(--sz-control-lg)]! w-auto gap-[var(--s1u)] font-semibold text-[var(--fg2)]";
   return (
     <section className="min-w-0" data-testid="settings-usage">
       <h2 className="text-ui font-semibold text-[var(--tile-fg)]">

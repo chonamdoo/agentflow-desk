@@ -22,7 +22,7 @@ use crate::mcp_schema_compat::is_class_b_disabled;
 use crate::model_discovery::ModelDiscoveryCache;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{HostModeHandle, json_response_opts};
-use score::{Batch, Row, Summary};
+use score::{Axis, Batch, Bindings, Row, Summary};
 
 type Outcome<T> = Result<T, &'static str>;
 
@@ -99,28 +99,72 @@ impl Config {
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 struct Signals {
     skill: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qa: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<String>,
     cli: BTreeMap<Provider, String>,
     models: BTreeMap<Provider, Vec<String>>,
     failures: BTreeMap<Provider, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    confirmed_failures: BTreeMap<Provider, BTreeMap<String, i64>>,
 }
 
 impl Signals {
+    fn has_new_confirmed_failure(&self, previous: &Self) -> bool {
+        self.confirmed_failures.iter().any(|(provider, items)| {
+            let prev_items = previous.confirmed_failures.get(provider);
+            items.iter().any(|(id, &count)| {
+                prev_items
+                    .and_then(|map| map.get(id))
+                    .is_none_or(|&prev_count| count > prev_count)
+            })
+        })
+    }
     fn binding(&self) -> String {
         digest(&(&self.skill, &self.cli))
     }
 
+    fn cli_context(&self) -> String {
+        digest(&(
+            "cli",
+            &self.skill,
+            &self.qa,
+            &self.settings,
+            &self.cli,
+            &self.models,
+        ))
+    }
+
+    fn cli_binding(&self, epoch: u64) -> String {
+        digest(&("cli", epoch, self.cli_context()))
+    }
+
+    fn binding_for(&self, axis: Option<Axis>, cli_epoch: u64) -> String {
+        match axis {
+            None => self.binding(),
+            Some(Axis::Cli) => self.cli_binding(cli_epoch),
+        }
+    }
+
     fn changed(&self, previous: &Self, config: &Config) -> Option<Reason> {
-        if config.on_skill && self.skill != previous.skill {
+        if config.on_skill
+            && (self.skill != previous.skill || (previous.qa.is_some() && self.qa != previous.qa))
+        {
             Some(Reason::Skill)
-        } else if config.on_cli && self.cli != previous.cli {
+        } else if config.on_cli
+            && (self.cli != previous.cli
+                || (previous.settings.is_some() && self.settings != previous.settings))
+        {
             Some(Reason::Cli)
         } else if config.on_model && self.models != previous.models {
             Some(Reason::Model)
         } else if config.on_failure
-            && self
+            && (self
                 .failures
                 .iter()
                 .any(|(key, value)| previous.failures.get(key) != Some(value))
+                || self.has_new_confirmed_failure(previous))
         {
             Some(Reason::Failure)
         } else {
@@ -142,10 +186,21 @@ enum Reason {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunBindings {
+    skill: String,
+    cli: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qa: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Run {
     at: DateTime<Utc>,
     reason: Reason,
     results: Vec<Summary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bindings: Option<RunBindings>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -157,6 +212,14 @@ struct Plan {
     skill_hash: String,
     expires_at: DateTime<Utc>,
     binding: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    axis: Option<Axis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qa_hash: Option<String>,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -171,6 +234,8 @@ struct State {
     history: Vec<Run>,
     plan: Option<Plan>,
     batches: Vec<Batch>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    cli_epoch: u64,
 }
 
 #[derive(Deserialize)]
@@ -182,6 +247,8 @@ enum Action {
     Restore {},
     Evaluate {},
     Approve {},
+    #[serde(rename = "approveprofile")]
+    ApproveProfile {},
     Import {
         #[serde(rename = "planId")]
         plan_id: String,
@@ -208,10 +275,104 @@ impl State {
         }
     }
 
+    fn has_cli_state(&self) -> bool {
+        self.batches.iter().any(Batch::is_cli)
+            || self
+                .plan
+                .as_ref()
+                .is_some_and(|p| p.axis == Some(Axis::Cli))
+            || self
+                .history
+                .iter()
+                .any(|run| run.results.iter().any(Summary::is_cli))
+    }
+
+    fn retire_cli(&mut self) {
+        if self.has_cli_state() {
+            self.cli_epoch = self.cli_epoch.saturating_add(1);
+            retire_all_cli_history(&mut self.history);
+        }
+        if self
+            .plan
+            .as_ref()
+            .is_some_and(|p| p.axis == Some(Axis::Cli))
+        {
+            self.plan = None;
+        }
+    }
+
+    fn sync_signals(&mut self, signals: Signals) {
+        if self.signals.cli_context() != signals.cli_context() {
+            self.retire_cli();
+        }
+        self.signals = signals;
+    }
+
+    fn plan_matches_signals(&self, plan: &Plan, signals: &Signals) -> bool {
+        plan.providers == self.config.providers
+            && plan.binding == signals.binding_for(plan.axis, self.cli_epoch)
+            && (plan.axis != Some(Axis::Cli)
+                || (plan.qa_hash.as_deref().is_some_and(score::valid_hash)
+                    && plan.qa_hash == signals.qa))
+    }
+
+    #[cfg(test)]
     fn response(&self) -> Value {
-        json!({"revision":self.revision,"config":self.config,"canRestore":self.previous.is_some(),"used":self.used,
-            "pending":self.pending.is_some(),"disabled":is_class_b_disabled(),"planId":self.plan.as_ref().map(|p| &p.id),
-            "plan":self.plan,"history":self.history})
+        self.response_for(Some(&self.signals), Utc::now())
+    }
+
+    fn response_for(&self, current: Option<&Signals>, now: DateTime<Utc>) -> Value {
+        let plan = current.and_then(|signals| {
+            self.plan
+                .as_ref()
+                .filter(|plan| plan.expires_at > now && self.plan_matches_signals(plan, signals))
+        });
+        let active =
+            current.map(|signals| (signals.binding(), signals.cli_binding(self.cli_epoch)));
+        let history: Vec<Value> = self
+            .history
+            .iter()
+            .map(|run| {
+                let recorded = run.bindings.as_ref().map(|b| Bindings {
+                    skill: &b.skill,
+                    cli: &b.cli,
+                    qa: b.qa.as_deref(),
+                });
+                let results: Vec<Summary> = run
+                    .results
+                    .iter()
+                    .map(|summary| match (current, &active) {
+                        (Some(signals), Some((skill, cli))) => summary.projected(
+                            &self.config.providers,
+                            &signals.models,
+                            Bindings {
+                                skill,
+                                cli,
+                                qa: signals.qa.as_deref(),
+                            },
+                            recorded,
+                        ),
+                        _ => summary.without_recommendation(),
+                    })
+                    .collect();
+                json!({
+                    "at": run.at,
+                    "reason": run.reason,
+                    "results": results,
+                })
+            })
+            .collect();
+        json!({
+            "revision": self.revision,
+            "config": self.config,
+            "canRestore": self.previous.is_some(),
+            "used": self.used,
+            "pending": self.pending.is_some(),
+            "disabled": is_class_b_disabled(),
+            "planId": plan.map(|p| &p.id),
+            "plan": plan,
+            "history": history,
+        })
     }
 
     fn has_capacity(&self) -> bool {
@@ -222,11 +383,17 @@ impl State {
         if !self.has_capacity() {
             return Err("monthly_limit");
         }
+        let skill_binding = self.signals.binding();
+        let cli_binding = self.signals.cli_binding(self.cli_epoch);
         let results = score::evaluate(
             &self.config.providers,
             &self.signals.models,
             &self.batches,
-            &self.signals.binding(),
+            Bindings {
+                skill: &skill_binding,
+                cli: &cli_binding,
+                qa: self.signals.qa.as_deref(),
+            },
         );
         self.history.insert(
             0,
@@ -234,6 +401,11 @@ impl State {
                 at: now,
                 reason,
                 results,
+                bindings: Some(RunBindings {
+                    skill: skill_binding,
+                    cli: cli_binding,
+                    qa: self.signals.qa.clone(),
+                }),
             },
         );
         self.history.truncate(12);
@@ -243,10 +415,18 @@ impl State {
     }
 
     fn observe(&mut self, signals: Signals) {
+        let cli_changed = self.signals.cli_context() != signals.cli_context();
         if let Some(reason) = signals.changed(&self.signals, &self.config) {
             self.pending = Some(reason);
         }
-        if signals.binding() != self.signals.binding() {
+        if cli_changed {
+            self.retire_cli();
+        }
+        if self
+            .plan
+            .as_ref()
+            .is_some_and(|plan| !self.plan_matches_signals(plan, &signals))
+        {
             self.plan = None;
         }
         self.signals = signals;
@@ -282,6 +462,33 @@ impl State {
                     skill_hash: self.signals.skill.clone(),
                     expires_at: now + chrono::Duration::hours(24),
                     binding: self.signals.binding(),
+                    axis: None,
+                    qa_hash: None,
+                });
+                return Ok(());
+            }
+            Action::ApproveProfile {} => {
+                if self.used >= self.config.monthly_limit {
+                    return Err("monthly_limit");
+                }
+                if self.plan.is_some() {
+                    return Err("plan_already_open");
+                }
+                let qa_hash = self
+                    .signals
+                    .qa
+                    .clone()
+                    .filter(|hash| score::valid_hash(hash))
+                    .ok_or("qa_missing")?;
+                self.plan = Some(Plan {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    project_id: pid.into(),
+                    providers: self.config.providers.clone(),
+                    skill_hash: self.signals.skill.clone(),
+                    expires_at: now + chrono::Duration::hours(24),
+                    binding: self.signals.cli_binding(self.cli_epoch),
+                    axis: Some(Axis::Cli),
+                    qa_hash: Some(qa_hash),
                 });
                 return Ok(());
             }
@@ -291,18 +498,30 @@ impl State {
                     || plan.expires_at <= now
                     || plan.project_id != pid
                     || plan.providers != self.config.providers
-                    || plan.binding != self.signals.binding()
                 {
                     return Err("stale_plan");
                 }
-                let batch = Batch::new(plan.binding.clone(), rows);
-                if !batch.valid(&self.config, &self.batches) {
+                if plan.axis == Some(Axis::Cli)
+                    && !self.signals.qa.as_deref().is_some_and(score::valid_hash)
+                {
+                    return Err("qa_missing");
+                }
+                if !self.plan_matches_signals(plan, &self.signals) {
+                    return Err("stale_plan");
+                }
+                let batch = Batch::new_for_axis(plan.binding.clone(), plan.axis, rows);
+                if !batch.valid(&self.config, &self.batches, plan.qa_hash.as_deref()) {
                     return Err("invalid_evidence");
                 }
+                let is_cli = batch.is_cli();
                 self.batches.insert(0, batch);
-                self.batches.truncate(32);
+                retain_batches(&mut self.batches);
                 self.plan = None;
-                return self.run(Reason::Records, now);
+                self.run(Reason::Records, now)?;
+                if is_cli && let Some((_, prior)) = self.history.split_first_mut() {
+                    retire_cli_history(prior, &self.config.providers);
+                }
+                return Ok(());
             }
         }
         self.pending = self.config.enabled.then_some(Reason::Enabled);
@@ -311,18 +530,56 @@ impl State {
     }
 }
 
-fn skill_hash() -> Outcome<String> {
+fn retire_all_cli_history(history: &mut [Run]) {
+    for run in history {
+        for summary in &mut run.results {
+            if summary.is_cli() {
+                *summary = summary.without_recommendation();
+            }
+        }
+    }
+}
+
+fn retire_cli_history(history: &mut [Run], providers: &[Provider]) {
+    for run in history {
+        for summary in &mut run.results {
+            if summary.is_cli_for(providers) {
+                *summary = summary.without_recommendation();
+            }
+        }
+    }
+}
+
+fn retain_batches(batches: &mut Vec<Batch>) {
+    let mut legacy = 0usize;
+    let mut cli = 0usize;
+    batches.retain(|batch| {
+        let count = if batch.is_cli() {
+            &mut cli
+        } else {
+            &mut legacy
+        };
+        *count += 1;
+        *count <= 32
+    });
+}
+
+fn bundled_tree_hash(id: &str) -> Outcome<String> {
     let releases = af_skill_bundle::registry::reviewed_releases().map_err(|_| "skill_missing")?;
     let r = releases
         .iter()
         .rev()
-        .find(|r| {
-            r.id == af_skill_bundle::auto_resolve::MANDATORY_CODING_PRINCIPLES_SKILL_ID
-                && !r.release.revoked
-                && !r.release.purged
-        })
+        .find(|r| r.id == id && !r.release.revoked && !r.release.purged)
         .ok_or("skill_missing")?;
     Ok(r.release.tree.sha256.clone())
+}
+
+fn skill_hash() -> Outcome<String> {
+    bundled_tree_hash(af_skill_bundle::auto_resolve::MANDATORY_CODING_PRINCIPLES_SKILL_ID)
+}
+
+fn qa_hash() -> Outcome<String> {
+    bundled_tree_hash("qa").map_err(|_| "qa_missing")
 }
 
 fn discovery(cache: &ModelDiscoveryCache) -> Signals {
@@ -354,12 +611,21 @@ fn discovery(cache: &ModelDiscoveryCache) -> Signals {
     out
 }
 
+fn error_status(code: &str) -> StatusCode {
+    match code {
+        "project_missing" => StatusCode::NOT_FOUND,
+        "storage_error" | "skill_missing" | "qa_missing" => StatusCode::SERVICE_UNAVAILABLE,
+        "invalid_config" | "invalid_evidence" => StatusCode::BAD_REQUEST,
+        _ => StatusCode::CONFLICT,
+    }
+}
+
 pub(super) async fn handle(
     ctx: &Batch3Context<'_>,
     method: &Method,
     pid: &str,
 ) -> Response<Full<Bytes>> {
-    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+    if !crate::http_primitives::is_owner_approval_actor(ctx.actor) {
         return ctx.err(
             StatusCode::FORBIDDEN,
             "owner_approval_required",
@@ -406,26 +672,26 @@ pub(super) async fn handle(
     let dir = ctx.data_dir.to_owned();
     let pid = pid.to_owned();
     let observed = discovery(ctx.model_discovery);
+    let allow_get_write =
+        ctx.host_state.current_mode() == HostMode::Normal && !is_class_b_disabled();
+    let mode = match request {
+        Some(req) => evaluation_store::AccessMode::Request(req),
+        None => evaluation_store::AccessMode::Read {
+            persist_drift: allow_get_write,
+        },
+    };
     let result = tokio::task::spawn_blocking(move || {
-        evaluation_store::access(&dir, &db, &pid, observed, request, false)
+        evaluation_store::access_for_mode(&dir, &db, &pid, observed, mode)
     })
     .await
     .unwrap_or(Err("storage_error"));
     match result {
         Ok(value) => json_response_opts(StatusCode::OK, &value, ctx.csp_host, ctx.skip_csp),
-        Err(code) => {
-            let status = match code {
-                "project_missing" => StatusCode::NOT_FOUND,
-                "storage_error" | "skill_missing" => StatusCode::SERVICE_UNAVAILABLE,
-                "invalid_config" | "invalid_evidence" => StatusCode::BAD_REQUEST,
-                _ => StatusCode::CONFLICT,
-            };
-            ctx.err(status, code, code)
-        }
+        Err(code) => ctx.err(error_status(code), code, code),
     }
 }
 
-pub(crate) fn spawn(
+pub fn spawn(
     db: Arc<DeskDb>,
     dir: PathBuf,
     models: Arc<ModelDiscoveryCache>,
@@ -458,6 +724,11 @@ pub(crate) fn spawn(
         }
     });
 }
+
+pub use evaluation_store::{
+    notify_project_settings_changed, notify_settings_changed, retire_all_cli_after_tracked_write,
+    retire_cli_after_tracked_write, snapshot_project_settings, snapshot_tracked_settings,
+};
 
 #[cfg(test)]
 mod tests;

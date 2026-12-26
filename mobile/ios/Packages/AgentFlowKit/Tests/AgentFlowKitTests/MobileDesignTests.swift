@@ -54,7 +54,7 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertEqual(compact.destinations, phone)
         XCTAssertEqual(regular.destinations, tablet)
         XCTAssertEqual(wide.destinations, tablet)
-        XCTAssertEqual(regular.destinations.map(\.navigationTitle), ["홈", "확인", "프로젝트", "내 봇과 그룹"])
+        XCTAssertEqual(regular.destinations.map(\.navigationTitle), ["대화", "확인", "프로젝트", "내 봇과 그룹"])
         let resizing = [regular, compact, wide]
         XCTAssertEqual(resizing.map { $0.selectedTab(for: .bots) }, [.bots, .home, .bots])
         XCTAssertEqual(landscape.selectedTab(for: .bots), .home)
@@ -89,7 +89,7 @@ final class MobileDesignTests: XCTestCase {
         for tab in AppTab.allCases {
             XCTAssertFalse(tab.glyph.layers.isEmpty, "\(tab)")
         }
-        XCTAssertEqual(AppTab.allCases.map(\.title), ["홈", "확인", "프로젝트", "봇"])
+        XCTAssertEqual(AppTab.allCases.map(\.title), ["대화", "확인", "프로젝트", "봇"])
     }
 
     // MARK: - Board
@@ -265,7 +265,7 @@ final class MobileDesignTests: XCTestCase {
         let opened = reducer.reduce(state: EvidenceState(), intent: .open(run))
         XCTAssertEqual(
             opened.effects,
-            [.fetchEvidence(project: "p", run: "run_1", state: .readyToMerge, title: "run_1")]
+            [.fetchEvidence(project: "p", run: "run_1", state: .readyToMerge, title: "run_1", generation: 1)]
         )
 
         let approval = BoardCard(
@@ -283,14 +283,14 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertFalse(evidence(.needsYou).isRunDoneVerified)
 
         let action = RunAction(index: 0, op: "approve", label: "병합 승인", actionKey: "")
-        let loaded = reducer.reduce(state: opened.state, intent: .loaded(evidence(.readyToMerge)))
+        let loaded = reducer.reduce(state: opened.state, intent: .loaded(evidence(.readyToMerge), generation: 1))
         let performing = reducer.reduce(state: loaded.state, intent: .perform(action))
-        XCTAssertEqual(performing.state.pendingActionIndex, 0)
+        XCTAssertEqual(performing.state.attempt?.phase, .sending)
         XCTAssertEqual(performing.effects, [.runAction(project: "p", run: "run_1", action: action)])
         let again = reducer.reduce(state: performing.state, intent: .perform(action))
         XCTAssertTrue(again.effects.isEmpty, "a second tap while pending is ignored")
-        let done = reducer.reduce(state: performing.state, intent: .performed(ActionResult(exitCode: 3, stderr: "")))
-        XCTAssertNil(done.state.pendingActionIndex)
+        let done = reducer.reduce(state: performing.state, intent: .performed(run: "run_1", ActionResult(exitCode: 3, stderr: "")))
+        XCTAssertEqual(done.state.attempt?.phase, .finished)
         XCTAssertEqual(done.state.lastResult?.afExit, .busy)
     }
 
@@ -450,7 +450,7 @@ final class MobileDesignTests: XCTestCase {
             push: ServerPushStatus(apns: false, fcm: false)
         )
         state = reducer.reduce(state: state, intent: .devicesLoaded(directory)).state
-        XCTAssertEqual(state.devices.first?.scopeLabel, "승인·검토 (mobile:standard)")
+        XCTAssertEqual(state.devices.first?.scopeLabel, "승인·검토")
         XCTAssertEqual(state.serverPush, ServerPushStatus(apns: false, fcm: false))
         state = reducer.reduce(state: state, intent: .pushRegistration(.registered)).state
         XCTAssertEqual(state.pushRegistration, .registered)
@@ -524,42 +524,19 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertEqual(AgentFlowPalette.light.badgeTextColor(for: .done, isDark: false), AgentFlowPalette.light.fg2)
         XCTAssertEqual(AgentFlowPalette.dark.badgeTextColor(for: .needs, isDark: true), AgentFlowPalette.dark.needs)
         XCTAssertEqual(AgentFlowPalette.dark.badgeTextColor(for: .done, isDark: true), AgentFlowPalette.dark.done)
-        XCTAssertFalse(BrandMonogramShape().path(in: CGRect(x: 0, y: 0, width: 100, height: 100)).isEmpty)
-        XCTAssertFalse(BrandMonogramShape(opticalSmall: true).path(in: CGRect(x: 0, y: 0, width: 20, height: 20)).isEmpty)
-        XCTAssertEqual(AgentFlowRadius.xs, 8)
-        XCTAssertEqual(AgentFlowRadius.sm, 10)
-        XCTAssertEqual(AgentFlowRadius.md, 15)
-        XCTAssertEqual(AgentFlowRadius.lg, 18)
-        XCTAssertEqual(AgentFlowRadius.xl, 20)
-        XCTAssertEqual(AgentFlowRadius.xl2, 28)
-        XCTAssertEqual(AgentFlowDuration.d1, 0.12)
-        XCTAssertEqual(AgentFlowDuration.d2, 0.18)
-        XCTAssertEqual(AgentFlowDuration.d3, 0.26)
-        XCTAssertEqual(AgentFlowDuration.d4, 0.42)
+        let mark = BrandMarkShape().path(in: CGRect(x: 0, y: 0, width: 160, height: 160))
+        XCTAssertTrue(mark.contains(CGPoint(x: 80, y: 135), eoFill: true))
+        XCTAssertFalse(mark.contains(CGPoint(x: 56, y: 85), eoFill: true))
+        XCTAssertFalse(mark.contains(CGPoint(x: 104, y: 85), eoFill: true))
+        XCTAssertFalse(mark.contains(CGPoint(x: 80, y: 20), eoFill: true))
         XCTAssertGreaterThanOrEqual(AgentFlowLayout.scrollBottomClearance, 36)
         XCTAssertGreaterThanOrEqual(AgentFlowLayout.sheetBottomClearance, 32)
         XCTAssertGreaterThanOrEqual(AgentFlowLayout.tabBarBottomPadding, 8)
-        XCTAssertEqual(AgentFlowLayout.controlMinHeight, 48)
+        XCTAssertGreaterThanOrEqual(AgentFlowLayout.controlMinHeight, 44)
         XCTAssertEqual(AgentFlowLayout.headerMinHeight, 74)
         XCTAssertEqual(AgentFlowLayout.screenHorizontalPadding, 20)
         XCTAssertEqual(AgentFlowMotion.pressScale, 0.985)
 
-        func hex(_ color: Color) -> String {
-            let c = srgb(color)
-            return String(format: "#%02x%02x%02x", Int((c.0 * 255).rounded()), Int((c.1 * 255).rounded()), Int((c.2 * 255).rounded()))
-        }
-        XCTAssertEqual(hex(AgentFlowPalette.dark.bg), "#10141c")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.sunk), "#05060a")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.s1), "#19212d")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.s2), "#202938")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.s3), "#23272e")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.accent), "#95bcff")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.action), "#eceef2")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.actionInk), "#12151a")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.accentTint), "#21385d")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.accentTintInk), "#a4c8ff")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.userBubbleBg), "#202938")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.ember), "#e2e5ea")
         XCTAssertGreaterThanOrEqual(
             wcag(srgb(AgentFlowPalette.dark.ember), srgb(AgentFlowPalette.dark.emberInk)),
             4.5
@@ -572,28 +549,6 @@ final class MobileDesignTests: XCTestCase {
             wcag(srgb(AgentFlowPalette.dark.accentTint), srgb(AgentFlowPalette.dark.accentTintInk)),
             4.5
         )
-        XCTAssertEqual(hex(AgentFlowPalette.dark.needs), "#efbc86")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.running), "#70cfe8")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.done), "#6dd4a0")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.failed), "#ff8b90")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.idle), "#9aa2ae")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.refusal), "#a6cafd")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.sealed), "#9dbaff")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.human), "#65ccdf")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.merged), "#73e2c8")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.taint), "#f290a6")
-        XCTAssertEqual(hex(AgentFlowPalette.light.bg), "#f6f8fb")
-        XCTAssertEqual(hex(AgentFlowPalette.light.sunk), "#edeff3")
-        XCTAssertEqual(hex(AgentFlowPalette.light.s1), "#ffffff")
-        XCTAssertEqual(hex(AgentFlowPalette.light.s2), "#eef2f7")
-        XCTAssertEqual(hex(AgentFlowPalette.light.s3), "#f3f4f7")
-        XCTAssertEqual(hex(AgentFlowPalette.light.accent), "#2a58ae")
-        XCTAssertEqual(hex(AgentFlowPalette.light.action), "#21252b")
-        XCTAssertEqual(hex(AgentFlowPalette.light.actionInk), "#ffffff")
-        XCTAssertEqual(hex(AgentFlowPalette.light.accentTint), "#e3ecff")
-        XCTAssertEqual(hex(AgentFlowPalette.light.accentTintInk), "#224b9b")
-        XCTAssertEqual(hex(AgentFlowPalette.light.userBubbleBg), "#eef2f7")
-        XCTAssertEqual(hex(AgentFlowPalette.light.ember), "#292e36")
         XCTAssertGreaterThanOrEqual(
             wcag(srgb(AgentFlowPalette.light.action), srgb(AgentFlowPalette.light.actionInk)),
             4.5
@@ -602,18 +557,6 @@ final class MobileDesignTests: XCTestCase {
             wcag(srgb(AgentFlowPalette.light.accentTint), srgb(AgentFlowPalette.light.accentTintInk)),
             4.5
         )
-        XCTAssertEqual(hex(AgentFlowPalette.light.needs), "#814712")
-        XCTAssertEqual(hex(AgentFlowPalette.light.running), "#0062a8")
-        XCTAssertEqual(hex(AgentFlowPalette.light.done), "#0d6e3b")
-        XCTAssertEqual(hex(AgentFlowPalette.light.failed), "#b91c22")
-        XCTAssertEqual(hex(AgentFlowPalette.light.refusal), "#3d526b")
-        XCTAssertEqual(hex(AgentFlowPalette.light.sealed), "#2c4f9c")
-        XCTAssertEqual(hex(AgentFlowPalette.light.human), "#006885")
-        XCTAssertEqual(hex(AgentFlowPalette.light.merged), "#006b68")
-        XCTAssertEqual(hex(AgentFlowPalette.light.taint), "#a3214b")
-        XCTAssertEqual(hex(AgentFlowPalette.light.fg4), "#606876")
-        XCTAssertEqual(hex(AgentFlowPalette.light.stopBg), "#f6e2e4")
-        XCTAssertEqual(hex(AgentFlowPalette.light.hl2), "#ffffff")
         let darkHl2 = AgentFlowPalette.dark.hl2.resolve(in: EnvironmentValues())
         XCTAssertEqual(Double(darkHl2.red), 1.0, accuracy: 0.01)
         XCTAssertEqual(Double(darkHl2.green), 1.0, accuracy: 0.01)

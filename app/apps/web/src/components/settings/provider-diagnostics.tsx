@@ -1,3 +1,4 @@
+import type { SnapshotProviderDescriptor } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight, RefreshCw, ShieldCheck } from "lucide-react";
 import { type CSSProperties, useState } from "react";
@@ -5,8 +6,11 @@ import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import type { ProviderContract } from "@/lib/api/diagnostics-api";
 import { useI18n } from "@/lib/i18n";
+import { useOptionalSnapshotData } from "@/lib/queries";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { SettingRow, SettingsSection } from "./settings-ui";
+
+const EMPTY_PROVIDERS: readonly SnapshotProviderDescriptor[] = [];
 
 function BooleanFlag({ label, value }: { label: string; value: boolean }) {
   return (
@@ -122,64 +126,81 @@ function ProviderContractCard({
 }
 
 export function ProviderDiagnosticsSection({
-  selectedProvider = "agy",
+  selectedProvider,
   selectedAccountId,
+  defaultExpanded = true,
 }: {
   selectedProvider?: string;
   selectedAccountId?: string | null;
+  defaultExpanded?: boolean;
 }) {
   const client = useClient();
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const authEpoch = useComposerDraftAuthEpoch();
-  const [provider, setProvider] = useState(selectedProvider);
+  const snapshotProviders = useOptionalSnapshotData(
+    (s) => s.providers ?? EMPTY_PROVIDERS,
+    EMPTY_PROVIDERS,
+  );
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [provider, setProvider] = useState(selectedProvider ?? "");
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [scopeTracker, setScopeTracker] = useState({
-    selectedProvider,
+    selectedProvider: selectedProvider ?? "",
     selectedAccountId: selectedAccountId ?? null,
     authEpoch,
   });
 
   if (
-    scopeTracker.selectedProvider !== selectedProvider ||
+    scopeTracker.selectedProvider !== (selectedProvider ?? "") ||
     scopeTracker.selectedAccountId !== (selectedAccountId ?? null) ||
     scopeTracker.authEpoch !== authEpoch
   ) {
     setScopeTracker({
-      selectedProvider,
+      selectedProvider: selectedProvider ?? "",
       selectedAccountId: selectedAccountId ?? null,
       authEpoch,
     });
-    setProvider(selectedProvider);
+    setProvider(selectedProvider ?? "");
   }
 
   const effectiveAccountId =
     selectedAccountId && selectedAccountId.trim().length > 0 ? selectedAccountId.trim() : undefined;
 
-  const activeEnvQuery = useQuery({
-    queryKey: ["diagnostics", "active-env", provider, effectiveAccountId ?? "", authEpoch] as const,
-    queryFn: ({ signal }) =>
-      client.diagnostics.getActiveEnvSummary(
-        {
-          provider,
-          ...(effectiveAccountId ? { accountId: effectiveAccountId } : {}),
-        },
-        { signal },
-      ),
-    staleTime: 0,
-    gcTime: 0,
-    retry: false,
-  });
-
   const contractsQuery = useQuery({
     queryKey: ["diagnostics", "provider-contracts", authEpoch] as const,
     queryFn: ({ signal }) => client.diagnostics.getProviderContracts({ signal }),
+    enabled: expanded,
     staleTime: 30_000,
     retry: false,
   });
 
   const knownProviders = contractsQuery.data?.knownProviderIds.length
     ? contractsQuery.data.knownProviderIds
-    : ["agy", "claude", "codex"];
+    : snapshotProviders.map((entry) => entry.id);
+
+  const effectiveProvider = provider || knownProviders[0] || "";
+
+  const activeEnvQuery = useQuery({
+    queryKey: [
+      "diagnostics",
+      "active-env",
+      effectiveProvider,
+      effectiveAccountId ?? "",
+      authEpoch,
+    ] as const,
+    queryFn: ({ signal }) =>
+      client.diagnostics.getActiveEnvSummary(
+        {
+          provider: effectiveProvider,
+          ...(effectiveAccountId ? { accountId: effectiveAccountId } : {}),
+        },
+        { signal },
+      ),
+    enabled: expanded && effectiveProvider.length > 0,
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
+  });
 
   const toggleContract = (id: string) => {
     setExpandedIds((prev) => {
@@ -189,6 +210,33 @@ export function ProviderDiagnosticsSection({
       return next;
     });
   };
+
+  if (!expanded) {
+    return (
+      <div data-testid="provider-diagnostics-root">
+        <SettingsSection
+          testId="settings-diagnostics-collapsed"
+          title={t("settings.diagnostics.contracts")}
+          description={t("settings.diagnostics.activeEnvDesc")}
+        >
+          <div className="p-[var(--s4u)]">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              aria-expanded={false}
+              data-testid="provider-diagnostics-expand"
+              className="pointer-coarse:min-h-[var(--sz-control-lg)]"
+              onClick={() => setExpanded(true)}
+            >
+              <ChevronRight className="mr-1.5 size-3.5" aria-hidden="true" />
+              {t("settings.diagnostics.activeEnv")} · {t("settings.diagnostics.contracts")}
+            </Button>
+          </div>
+        </SettingsSection>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-[var(--s4u)]" data-testid="provider-diagnostics-root">
@@ -203,9 +251,9 @@ export function ProviderDiagnosticsSection({
             <select
               aria-label={t("settings.diagnostics.activeEnv")}
               data-testid="diagnostics-active-env-provider"
-              value={provider}
+              value={effectiveProvider}
               onChange={(event) => setProvider(event.target.value)}
-              className="in h-8 px-2.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
+              className="in nara-focus-inset h-8 px-2.5 text-xs outline-none"
             >
               {knownProviders.map((id) => (
                 <option key={id} value={id}>
@@ -218,7 +266,7 @@ export function ProviderDiagnosticsSection({
               size="sm"
               variant="outline"
               data-testid="diagnostics-active-env-refresh"
-              disabled={activeEnvQuery.isFetching}
+              disabled={activeEnvQuery.isFetching || effectiveProvider.length === 0}
               onClick={() => void activeEnvQuery.refetch()}
             >
               <RefreshCw className="mr-1.5 size-3.5" />
@@ -228,7 +276,19 @@ export function ProviderDiagnosticsSection({
         </SettingRow>
 
         <div className="px-[var(--s4u)] py-[var(--s3u)]">
-          {activeEnvQuery.isPending ? (
+          {effectiveProvider.length === 0 ? (
+            contractsQuery.isPending ? (
+              <p className="text-xs text-[var(--fg3)]" data-testid="diagnostics-active-env-loading">
+                {t("settings.diagnostics.loading")}
+              </p>
+            ) : (
+              <p className="text-xs text-[var(--fg3)]" data-testid="diagnostics-active-env-empty">
+                {lang === "ko"
+                  ? "조회할 프로바이더가 없습니다."
+                  : "No providers available to inspect."}
+              </p>
+            )
+          ) : activeEnvQuery.isPending ? (
             <p className="text-xs text-[var(--fg3)]" data-testid="diagnostics-active-env-loading">
               {t("settings.diagnostics.loading")}
             </p>

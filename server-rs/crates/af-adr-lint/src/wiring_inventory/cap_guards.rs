@@ -212,17 +212,15 @@ pub(super) enum CallTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct ClientGuardInventory {
-    rust_fns: BTreeMap<FnKey, Vec<Site>>,
-    rust_terminals: BTreeSet<FnKey>,
-    web_fns: BTreeMap<FnKey, Vec<Site>>,
+    pub(super) rust_fns: BTreeMap<FnKey, Vec<Site>>,
+    pub(super) rust_terminals: BTreeSet<FnKey>,
+    pub(super) web_fns: BTreeMap<FnKey, Vec<Site>>,
 }
 
 pub fn collect_repo_guard_inventory(repo_root: &Path) -> Result<ClientGuardInventory, String> {
-    let rs = [
-        "experiments/desk-gpui/crates/desk-protocol/src",
-        "experiments/desk-gpui/crates/desk-gpui/src",
-    ];
-    let mut files = collect_repo_sources(repo_root, &rs, &["rs"], is_skipped_rust_path)?;
+    let rs = super::collect_gpui_src_roots(repo_root)?;
+    let rs_refs: Vec<&str> = rs.iter().map(String::as_str).collect();
+    let mut files = collect_repo_sources(repo_root, &rs_refs, &["rs"], is_skipped_rust_path)?;
     files.extend(collect_repo_sources(
         repo_root,
         &["app/apps/web/src"],
@@ -323,10 +321,16 @@ fn is_bare_trait(s: &str) -> bool {
 impl ClientGuardInventory {
     pub fn from_sources(files: &BTreeMap<String, String>) -> Result<Self, String> {
         let mut inv = Self::default();
-        for (rel, src) in files {
-            if rel.ends_with(".rs") && !is_skipped_rust_path(rel) {
-                analyze_rust_file(src, rel, &mut inv)?;
-            }
+        let rust_files: Vec<(&str, &str)> = files
+            .iter()
+            .filter(|(rel, _)| rel.ends_with(".rs") && !is_skipped_rust_path(rel))
+            .map(|(rel, src)| (rel.as_str(), src.as_str()))
+            .collect();
+        let rust_parts = super::map_parallel_bounded(&rust_files, &|(rel, src)| {
+            analyze_rust_file_local(src, rel)
+        })?;
+        for (rust_fns, rust_terminals) in rust_parts {
+            merge_rust_guard_part(&mut inv, rust_fns, rust_terminals);
         }
         analyze_web_sources(files, &mut inv.web_fns)?;
         Ok(inv)
@@ -339,17 +343,6 @@ impl ClientGuardInventory {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
-    }
-
-    pub fn guard_bindings_for(
-        &self,
-        client: &str,
-        method: &str,
-        path: &str,
-        cap_id: &str,
-    ) -> Vec<CapabilityGuardBinding> {
-        self.audit_endpoint(client, method, path, cap_id)
-            .guard_bindings()
     }
 
     pub fn audit_endpoint(
@@ -438,18 +431,6 @@ impl ClientGuardInventory {
         Err(format!(
             "unguarded capability {cap_id} for {client} {method} {path}: {details}"
         ))
-    }
-
-    pub fn check_all(&self, reqs: &[(&str, &str, &str, &str)]) -> Result<(), String> {
-        let errs: Vec<_> = reqs
-            .iter()
-            .filter_map(|&(c, m, p, cap)| self.verify_guarded(c, m, p, cap).err())
-            .collect();
-        if errs.is_empty() {
-            Ok(())
-        } else {
-            Err(errs.join("\n"))
-        }
     }
 
     fn resolve_paths(
@@ -591,18 +572,40 @@ impl Tracker {
     }
 }
 
-fn analyze_rust_file(src: &str, sf: &str, inv: &mut ClientGuardInventory) -> Result<(), String> {
-    let file = syn::parse_file(src).map_err(|e| format!("parse {sf}: {e}"))?;
-    let consts = collect_rust_consts(&file.items);
+pub(super) fn merge_rust_guard_part(
+    inv: &mut ClientGuardInventory,
+    rust_fns: BTreeMap<FnKey, Vec<Site>>,
+    rust_terminals: BTreeSet<FnKey>,
+) {
+    for (k, v) in rust_fns {
+        inv.rust_fns.entry(k).or_default().extend(v);
+    }
+    inv.rust_terminals.extend(rust_terminals);
+}
+
+pub(super) type RustGuardPart = (BTreeMap<FnKey, Vec<Site>>, BTreeSet<FnKey>);
+
+pub(super) fn analyze_rust_ast_local(
+    file: &syn::File,
+    consts: &BTreeMap<String, Vec<String>>,
+    sf: &str,
+) -> RustGuardPart {
+    let mut inv = ClientGuardInventory::default();
     RsFileV {
         file: sf.into(),
-        consts,
+        consts: consts.clone(),
         fields: BTreeMap::new(),
         prefix: vec![],
-        inv,
+        inv: &mut inv,
     }
-    .visit_file(&file);
-    Ok(())
+    .visit_file(file);
+    (inv.rust_fns, inv.rust_terminals)
+}
+
+fn analyze_rust_file_local(src: &str, sf: &str) -> Result<RustGuardPart, String> {
+    let file = syn::parse_file(src).map_err(|e| format!("parse {sf}: {e}"))?;
+    let consts = collect_rust_consts(&file.items);
+    Ok(analyze_rust_ast_local(&file, &consts, sf))
 }
 
 fn field_type_ident(ty: &syn::Type) -> Option<String> {

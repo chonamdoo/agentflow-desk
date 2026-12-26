@@ -200,7 +200,7 @@ async fn wait_until_listed(port: u16, id: &str) {
             tokio::time::Instant::now() < deadline,
             "{id} is not listed: {projects}"
         );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
     }
 }
 
@@ -243,53 +243,68 @@ fn install_provider_without_mcp(server: &ChildSandbox, provider: SupportedProvid
 
 #[tokio::test]
 async fn every_provider_answers_the_first_message_in_a_project_made_from_a_name() {
-    for provider in SupportedProvider::ALL {
-        let server = ChildSandbox::start(&format!("empty-{}", provider.id()), &[]);
-        install_af(&server.root, ADDS);
-        install_git(&server.root, "");
-        install_provider_without_mcp(&server, provider);
-        let folder = default_place(&server).join("새 프로젝트");
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let server = ChildSandbox::start(&format!("empty-{}", provider.id()), &[]);
+                install_af(&server.root, ADDS);
+                install_git(&server.root, "");
+                install_provider_without_mcp(&server, provider);
+                let folder = default_place(&server).join("새 프로젝트");
 
-        let made = create(server.port, json!({ "name": " 새 프로젝트 " })).await;
-        assert_created(&made, &folder);
-        assert_eq!(added(&server.root), [folder.display().to_string()]);
-        let id = made.1["registration"]["project"]["id"]
-            .as_str()
-            .expect("project id");
-        wait_until_listed(server.port, id).await;
+                let made = create(server.port, json!({ "name": " 새 프로젝트 " })).await;
+                assert_created(&made, &folder);
+                assert_eq!(
+                    added(&server.root),
+                    [folder.display().to_string()],
+                    "{}",
+                    provider.id()
+                );
+                let id = made.1["registration"]["project"]["id"]
+                    .as_str()
+                    .expect("project id");
+                wait_until_listed(server.port, id).await;
 
-        let (status, session) = server
-            .request(
-                Method::POST,
-                "/api/sessions",
-                Some(json!({
-                    "provider": provider.id(),
-                    "role": "worker",
-                    "autonomy": "full",
-                    "projectId": id,
-                    "text": "hello",
-                })),
-            )
-            .await;
-        assert_eq!(status, StatusCode::CREATED, "{}: {session}", provider.id());
-        let snap = server
-            .wait_for_session_terminal(session["sessionId"].as_str().expect("session id"))
-            .await;
-        assert_eq!(snap["session"]["projectId"], id, "{snap}");
-        assert_eq!(
-            snap["turns"][0]["status"],
-            "completed",
-            "{}: {snap}",
-            provider.id()
-        );
-        assert!(
-            snap["items"].as_array().is_some_and(|items| items
-                .iter()
-                .any(|row| row["item"]["text"] == "conformance ok")),
-            "{}: {snap}",
-            provider.id()
-        );
-    }
+                let (status, session) = server
+                    .request(
+                        Method::POST,
+                        "/api/sessions",
+                        Some(json!({
+                            "provider": provider.id(),
+                            "role": "worker",
+                            "autonomy": "full",
+                            "projectId": id,
+                            "text": "hello",
+                        })),
+                    )
+                    .await;
+                assert_eq!(status, StatusCode::CREATED, "{}: {session}", provider.id());
+                let snap = server
+                    .wait_for_session_terminal(session["sessionId"].as_str().expect("session id"))
+                    .await;
+                assert_eq!(
+                    snap["session"]["projectId"],
+                    id,
+                    "{}: {snap}",
+                    provider.id()
+                );
+                assert_eq!(
+                    snap["turns"][0]["status"],
+                    "completed",
+                    "{}: {snap}",
+                    provider.id()
+                );
+                assert!(
+                    snap["items"].as_array().is_some_and(|items| items
+                        .iter()
+                        .any(|row| row["item"]["text"] == "conformance ok")),
+                    "{}: {snap}",
+                    provider.id()
+                );
+            }),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -508,6 +523,13 @@ async fn the_default_place_must_be_a_folder_and_keeps_what_was_in_it() {
         refusal(&refused),
         (StatusCode::BAD_REQUEST, "project_folder_unavailable")
     );
+    assert_eq!(
+        refused.1["error"]["message"],
+        format!(
+            "{}가 폴더가 아니라 파일이나 링크예요. 이름을 바꾸거나 이미 있는 폴더를 등록해 주세요.",
+            place.display()
+        )
+    );
     assert_eq!(fs::read_to_string(&place).expect("owner file"), "mine");
     fs::remove_file(&place).expect("remove file");
     for target in [&elsewhere, &missing] {
@@ -518,6 +540,13 @@ async fn the_default_place_must_be_a_folder_and_keeps_what_was_in_it() {
             (StatusCode::BAD_REQUEST, "project_folder_unavailable"),
             "{}",
             target.display()
+        );
+        assert_eq!(
+            refused.1["error"]["message"],
+            format!(
+                "{}가 폴더가 아니라 파일이나 링크예요. 이름을 바꾸거나 이미 있는 폴더를 등록해 주세요.",
+                place.display()
+            )
         );
         assert_eq!(&fs::read_link(&place).expect("owner link"), target);
         fs::remove_file(&place).expect("remove link");
@@ -551,6 +580,23 @@ async fn the_default_place_must_be_a_folder_and_keeps_what_was_in_it() {
         fs::read_to_string(place.join("note")).expect("owner file"),
         "keep"
     );
+}
+
+#[tokio::test]
+async fn without_a_home_folder_the_error_names_real_actions() {
+    let server = ChildSandbox::start("empty-no-home", &[("HOME", "")]);
+    install_af(&server.root, ADDS);
+    install_git(&server.root, "");
+    let refused = create(server.port, json!({ "name": "first" })).await;
+    assert_eq!(
+        refusal(&refused),
+        (StatusCode::BAD_REQUEST, "project_folder_unavailable")
+    );
+    assert_eq!(
+        refused.1["error"]["message"],
+        "이 컴퓨터의 홈 폴더를 찾지 못했어요. 이미 있는 폴더를 등록하거나 Git에서 복제해 주세요."
+    );
+    assert_eq!(added(&server.root), Vec::<String>::new());
 }
 
 #[tokio::test]

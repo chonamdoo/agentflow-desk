@@ -1,16 +1,21 @@
+import AgentFlowAGUI
 import AgentFlowDomain
 import Foundation
 
 public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtocol, Sendable {
     private let api: AgentFlowAPIClient
     private let profileStore: RemoteProfileStore
-    private let boundHost: RemoteHostProfile?
+    let boundHost: RemoteHostProfile?
+    let realtime: LiveDeskRoomRealtimeClient
+    private static let pageSignalSession = URLSessionAgUiStreamClient.makeStreamSession()
 
     public init(
         api: AgentFlowAPIClient,
         profileStore: RemoteProfileStore,
-        boundHost: RemoteHostProfile? = nil
+        boundHost: RemoteHostProfile? = nil,
+        realtime: LiveDeskRoomRealtimeClient? = nil
     ) {
+        self.realtime = realtime ?? LiveDeskRoomRealtimeClient(profileStore: profileStore, session: Self.pageSignalSession)
         self.api = api
         self.profileStore = profileStore
         self.boundHost = boundHost
@@ -231,47 +236,6 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
         }
     }
 
-    public func saveTone(botId: String, fileName: String, content: String) async throws -> BotToneFile {
-        struct RequestBody: Encodable, Sendable {
-            let fileName: String
-            let content: String
-        }
-        struct ResponseBody: Decodable, Sendable {
-            let tone: BotToneFile
-        }
-        let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedContent.isEmpty else {
-            throw DomainError.invalidInput("말투 지침 내용을 입력해 주세요.")
-        }
-        let cleanName = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedName = cleanName.isEmpty ? "tone.md" : cleanName
-        let encodedBot = try segment(botId, field: "botId")
-        return try await execute(requireWrite: true) { context in
-            let response: ResponseBody = try await api.put(
-                baseURL: context.profile.baseURL,
-                path: "/api/bots/\(encodedBot)/tone",
-                body: RequestBody(fileName: resolvedName, content: content),
-                bearerToken: context.token
-            )
-            return response.tone
-        }
-    }
-
-    public func deleteTone(botId: String) async throws -> Bool {
-        struct ResponseBody: Decodable, Sendable {
-            let removed: Bool?
-        }
-        let encodedBot = try segment(botId, field: "botId")
-        return try await execute(requireWrite: true) { context in
-            let response: ResponseBody = try await api.delete(
-                baseURL: context.profile.baseURL,
-                path: "/api/bots/\(encodedBot)/tone",
-                bearerToken: context.token
-            )
-            return response.removed ?? true
-        }
-    }
-
     public func listPages(botId: String) async throws -> [BotPageSummary] {
         struct ResponseBody: Decodable, Sendable {
             let pages: [BotPageSummary]?
@@ -293,12 +257,23 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
         let encodedBot = try segment(botId, field: "botId")
         let encodedPage = try segment(pageId, field: "pageId")
         return try await execute(requireWrite: false) { context in
-            try await api.get(
+            let requestedAt = Date()
+            let requestedInstant = ContinuousClock.now
+            let reply = try await api.getData(
                 baseURL: context.profile.baseURL,
                 path: "/api/bots/\(encodedBot)/pages/\(encodedPage)/bundle",
                 bearerToken: context.token,
+                accept: "application/json",
                 cachePolicy: .reloadIgnoringLocalCacheData
             )
+            var bundle = try api.decode(BotPageBundleResponse.self, from: reply.data)
+            bundle.deadline = BotPageDeadline(
+                expiresAt: bundle.page.expiresAt,
+                serverDate: reply.response.value(forHTTPHeaderField: "Date").flatMap(BotPageDeadline.serverDate),
+                requestedAt: requestedAt,
+                requestedInstant: requestedInstant
+            )
+            return bundle
         }
     }
 
@@ -400,6 +375,7 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
             let priority: Int
             let sourceRef: String?
             let scopeRef: String?
+            let expiresAt: Int64?
         }
         let cleanTitle = input.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanBody = input.body.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -419,7 +395,8 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
                     pinned: input.pinned,
                     priority: input.priority,
                     sourceRef: Self.normalizedOptional(input.sourceRef),
-                    scopeRef: Self.normalizedOptional(input.scopeRef)
+                    scopeRef: Self.normalizedOptional(input.scopeRef),
+                    expiresAt: input.expiresAt
                 ),
                 bearerToken: context.token
             )

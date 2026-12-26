@@ -16,10 +16,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.components.BackHeader
-import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
@@ -29,6 +27,7 @@ import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
+import com.agentflow.mobile.core.designsystem.components.nara.NaraStop
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
@@ -85,7 +84,7 @@ fun GlobalHaltScreen(
                             DsIcons.Warning,
                             contentDescription = null,
                             tint = tokens.accessibleToneTextColor(StatusTone.FAILED),
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(AgentFlowSpacing.s4u),
                         )
                         Text(
                             "눌린 채 고정",
@@ -118,7 +117,7 @@ fun GlobalHaltScreen(
                 BotAvatar(
                     seed = "agentflow-halt",
                     state = if (active) BotCharacterState.ESTOPPED else BotCharacterState.IDLE,
-                    size = 84.dp,
+                    size = AgentFlowSpacing.s9u + AgentFlowSpacing.s3u,
                     ground = tokens.bg,
                 )
                 if (active) {
@@ -148,12 +147,13 @@ fun GlobalHaltScreen(
                 )
             }
             item {
-                DangerActionButton(
-                    "전체 정지",
-                    onEngage,
-                    Modifier.fillMaxWidth(),
+                NaraStop(
+                    label = "전체 정지",
+                    isGlobalStop = true,
+                    onStop = onEngage,
                     enabled = !state.isSubmitting,
-                    icon = DsIcons.Stop,
+                    confirmBody = "모든 봇의 작업을 멈추고 대기 승인과 티켓을 폐기할까요?",
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         } else {

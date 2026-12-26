@@ -1,1091 +1,18 @@
+pub use af_desk_db_sessions::pm_swarm::work::*;
+#[path = "attempts.rs"]
+pub mod attempts;
+use super::{PmSwarmPlan, PmSwarmSlice};
+use crate::migrate::DeskDb;
+use af_desk_db_core::DbError;
+use af_desk_db_sessions::SessionsDb;
 use std::collections::HashSet;
-
-use serde_json::{Value, json};
-
-use super::*;
-use crate::limit_resume::{LimitResumeReason, end_limit_resume_on_conn};
-use crate::read::{get_inbox_item_on_conn, get_session_on_conn};
-use crate::write::append_event_on_conn;
-use crate::write_sessions::create_session_on_conn_with_data_dir;
-use crate::write_usage::UsageInitiatorKind;
-
-pub const WORK_REQUEST_PREFIX: &str = "wreq-";
-pub const WORK_SESSION_PURPOSE: &str = "work_task";
-pub const PAUSED_BY_USER: &str = "user";
-pub const PAUSED_BY_RESTART: &str = "server_restarted";
-pub const PAUSED_BY_INTERRUPT: &str = "turn_interrupted";
-pub const START_FAILED: &str = "start_failed";
-pub const COMPOSITION_CHANGED: &str = "composition_changed";
-
-const CONTINUE_TEXT: &str = "멈췄던 작업을 이어서 진행해 주세요.";
-const STOPPED_BEFORE_SEND: &str = "비상 정지 때문에 보내지 않았어요.";
-const SEND_SENT: &str = "sent";
-const SEND_NOT_SENT: &str = "not_sent";
-
-str_enum!("snake_case" WorkCompletion {
-    Checks => "checks",
-    HumanChoice => "human_choice",
-    HumanApproval => "human_approval",
-});
-
-impl WorkCompletion {
-    fn executor(self) -> &'static str {
-        match self {
-            Self::Checks => "af_run",
-            Self::HumanChoice | Self::HumanApproval => "desk_session",
-        }
-    }
-}
-
-str_enum!("snake_case" WorkRequestType {
-    Result => "result",
-    Question => "question",
-    Send => "send",
-    SendCheck => "send_check",
-});
-
-str_enum!("snake_case" WorkRequestPhase {
-    Open => "open",
-    Approved => "approved",
-    Sending => "sending",
-});
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewPmWorkTask {
-    pub slice: NewPmSwarmSlice,
-    pub completion: WorkCompletion,
-    pub kind: Option<String>,
-    pub title: Option<String>,
-    pub depends_on: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct PmWorkPlanInput<'a> {
-    pub parent_session_id: &'a str,
-    pub project_id: &'a str,
-    pub plan_id: &'a str,
-    pub plan_sha: &'a str,
-    pub body_json: &'a str,
-    pub tasks: &'a [NewPmWorkTask],
-}
-
-impl PmWorkPlanInput<'_> {
-    fn slices(&self) -> Vec<NewPmSwarmSlice> {
-        self.tasks.iter().map(|task| task.slice.clone()).collect()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkMessage {
-    pub key: String,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkOption {
-    pub id: String,
-    pub title: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkRequest {
-    pub id: String,
-    #[serde(rename = "type")]
-    pub request_type: WorkRequestType,
-    pub phase: WorkRequestPhase,
-    pub title: String,
-    pub content: Value,
-    pub options: Vec<WorkOption>,
-    pub created_at: String,
-    pub approved_epoch: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewWorkRequest {
-    pub request_type: WorkRequestType,
-    pub title: String,
-    pub body: String,
-    pub content: Value,
-    pub options: Vec<WorkOption>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkTurn {
-    pub id: String,
-    pub status: String,
-    pub started_at: String,
-    pub completed_at: Option<String>,
-    pub first_started_at: String,
-}
-
-impl WorkTurn {
-    pub fn is_active(&self) -> bool {
-        matches!(self.status.as_str(), "queued" | "starting" | "running")
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WorkSessionNotes {
-    pub todo_list: Option<Value>,
-    pub last_text: Option<String>,
-    pub last_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PmAnswerSummary {
-    pub count: i64,
-    pub latest_at: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkSendChannel {
-    pub connector_id: String,
-    pub kind: String,
-    pub label: String,
-    pub bot_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkOwnerMessage {
-    pub text: String,
-    pub at: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WorkSendOutcome {
-    Sent,
-    NotSent { reason: String },
-    Unknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PmWorkTask {
-    pub slice: PmSwarmSlice,
-    pub slice_ref: String,
-    pub attempt: u32,
-    pub completion: WorkCompletion,
-    pub kind: Option<String>,
-    pub title: Option<String>,
-    pub depends_on: Vec<String>,
-    pub parent_session_id: String,
-    pub session_id: Option<String>,
-    pub stopped_at: Option<String>,
-    pub stop_reason: Option<String>,
-    pub outbox: Vec<WorkMessage>,
-    pub request: Option<WorkRequest>,
-    pub result: Option<Value>,
-    pub accepted_at: Option<String>,
-    pub failure_code: Option<String>,
-    pub plan_approved: bool,
-    pub started_at: Option<String>,
-    pub turn: Option<WorkTurn>,
-    pub owner_message: Option<WorkOwnerMessage>,
-}
-
-impl PmWorkTask {
-    pub fn runs_in_session(&self) -> bool {
-        self.completion != WorkCompletion::Checks
-    }
-
-    pub fn is_accepted(&self) -> bool {
-        self.accepted_at.is_some()
-    }
-
-    pub fn has_active_turn(&self) -> bool {
-        self.turn.as_ref().is_some_and(WorkTurn::is_active)
-    }
-
-    pub fn open_request(&self) -> Option<&WorkRequest> {
-        self.request
-            .as_ref()
-            .filter(|request| request.phase == WorkRequestPhase::Open)
-    }
-
-    pub fn pause(&self) -> Option<&str> {
-        let stopped_at = self.stopped_at.as_deref()?;
-        let spoken_after = self
-            .owner_message
-            .as_ref()
-            .is_some_and(|message| message.at.as_str() > stopped_at);
-        (!spoken_after)
-            .then_some(self.stop_reason.as_deref())
-            .flatten()
-    }
-
-    pub fn is_paused_by_user(&self) -> bool {
-        self.pause() == Some(PAUSED_BY_USER)
-    }
-
-    fn was_interrupted_unnoticed(&self) -> bool {
-        self.runs_in_session()
-            && !self.is_accepted()
-            && self.request.is_none()
-            && self.outbox.is_empty()
-            && self.pause().is_none()
-            && self
-                .turn
-                .as_ref()
-                .is_some_and(|turn| turn.status == "interrupted")
-    }
-}
-
-fn require_text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-}
-
-fn needs_answer() -> DbError {
-    conflict(
-        "work_request_needs_answer",
-        "Work task requests close only with an owner answer on the task session",
-    )
-}
-
-pub(crate) fn refuse_direct_inbox_change<'a>(
-    ids: impl IntoIterator<Item = &'a str>,
-) -> Result<(), DbError> {
-    if ids
-        .into_iter()
-        .any(|id| id.trim().starts_with(WORK_REQUEST_PREFIX))
-    {
-        return Err(needs_answer());
-    }
-    Ok(())
-}
-
-fn work_columns() -> String {
-    let slice = SLICE_COLUMNS
-        .split(", ")
-        .map(|column| format!("s.{column}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "{slice}, s.completion_kind, s.task_kind, s.title, s.depends_on_json, \
-         s.parent_session_id, s.session_id, s.stopped_at, s.stop_reason, s.outbox_json, \
-         s.request_json, s.result_json, s.accepted_at, s.failure_code, \
-         n.approved_at IS NOT NULL AND n.consumed_at IS NOT NULL, s.started_at"
-    )
-}
-
-const WORK_FROM: &str = "FROM pm_swarm_slices s JOIN pm_swarm_notes n \
-     ON n.kind = 'plan' AND n.plan_id = s.plan_id AND n.project_id = s.project_id \
-     AND n.plan_sha = s.plan_sha WHERE s.parent_session_id IS NOT NULL";
-
-fn json_column<T: serde::de::DeserializeOwned>(
-    row: &Row<'_>,
-    idx: usize,
-) -> rusqlite::Result<Option<T>> {
-    let raw: Option<String> = row.get(idx)?;
-    raw.map(|text| serde_json::from_str(&text).map_err(|_| bad_column(idx, &text)))
-        .transpose()
-}
-
-fn row_to_work_task(row: &Row<'_>) -> rusqlite::Result<PmWorkTask> {
-    let slice = row_to_slice(row)?;
-    let plan_id = slice.plan_id.as_deref().unwrap_or_default();
-    let (slice_ref, attempt) = slice_attempt_for_plan(plan_id, &slice.request_id)
-        .map(|(slice_ref, attempt)| (slice_ref.to_string(), attempt))
-        .ok_or_else(|| bad_column(10, &slice.request_id))?;
-    Ok(PmWorkTask {
-        slice_ref,
-        attempt,
-        completion: parse_column(row, 18, WorkCompletion::parse)?,
-        kind: row.get(19)?,
-        title: row.get(20)?,
-        depends_on: json_column(row, 21)?.unwrap_or_default(),
-        parent_session_id: row.get(22)?,
-        session_id: row.get(23)?,
-        stopped_at: row.get(24)?,
-        stop_reason: row.get(25)?,
-        outbox: json_column(row, 26)?.unwrap_or_default(),
-        request: json_column(row, 27)?,
-        result: json_column(row, 28)?,
-        accepted_at: row.get(29)?,
-        failure_code: row.get(30)?,
-        plan_approved: row.get(31)?,
-        started_at: row.get(32)?,
-        turn: None,
-        owner_message: None,
-        slice,
-    })
-}
-
-fn session_is_deleted(conn: &Connection, session_id: &str) -> Result<bool, DbError> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND deleted_at IS NOT NULL)",
-        [session_id],
-        |r| r.get(0),
-    )?)
-}
-
-fn attach_session_facts(conn: &Connection, task: &mut PmWorkTask) -> Result<(), DbError> {
-    let Some(session_id) = task.session_id.as_deref() else {
-        return Ok(());
-    };
-    if session_is_deleted(conn, session_id)? {
-        return Ok(());
-    }
-    task.turn = conn
-        .query_row(
-            "SELECT id, status, started_at, completed_at, \
-             (SELECT MIN(started_at) FROM turns WHERE session_id = ?1) \
-             FROM turns WHERE session_id = ?1 \
-             ORDER BY status IN ('queued', 'starting', 'running') DESC, \
-             started_at DESC, rowid DESC LIMIT 1",
-            [session_id],
-            |r| {
-                Ok(WorkTurn {
-                    id: r.get(0)?,
-                    status: r.get(1)?,
-                    started_at: r.get(2)?,
-                    completed_at: r.get(3)?,
-                    first_started_at: r.get(4)?,
-                })
-            },
-        )
-        .optional()?;
-    task.owner_message = conn
-        .query_row(
-            "SELECT COALESCE(json_extract(data, '$.input.text'), ''), created_at FROM items \
-             WHERE session_id = ?1 AND kind = 'user_message' \
-             AND json_extract(data, '$.input.origin') = 'owner' \
-             ORDER BY position DESC LIMIT 1",
-            [session_id],
-            |r| {
-                Ok(WorkOwnerMessage {
-                    text: r.get(0)?,
-                    at: r.get(1)?,
-                })
-            },
-        )
-        .optional()?;
-    Ok(())
-}
-
-fn load_work_task(
-    conn: &Connection,
-    column: &str,
-    value: &str,
-) -> Result<Option<PmWorkTask>, DbError> {
-    let mut task = conn
-        .query_row(
-            &format!(
-                "SELECT {} {WORK_FROM} AND s.{column} = ?1 LIMIT 1",
-                work_columns()
-            ),
-            [value],
-            row_to_work_task,
-        )
-        .optional()?;
-    if let Some(task) = task.as_mut() {
-        attach_session_facts(conn, task)?;
-    }
-    Ok(task)
-}
-
-pub struct DeleteWork {
-    pub own_task: Option<String>,
-    pub tasks: Vec<PmWorkTask>,
-    pub estop: bool,
-    pub estop_epoch: i64,
-}
-
-pub(crate) fn delete_work_on_conn(
-    conn: &Connection,
-    session_id: &str,
-) -> Result<DeleteWork, DbError> {
-    let (parent, own_task) = match load_work_task(conn, "session_id", session_id)? {
-        Some(task) => (task.parent_session_id, Some(task.slice.slice_id)),
-        None => (session_id.to_string(), None),
-    };
-    Ok(DeleteWork {
-        own_task,
-        tasks: list_on_conn(conn, &parent)?,
-        estop: crate::write_realtime::read_estop_flag_on_conn(conn)?,
-        estop_epoch: crate::write_bots::estop_epoch_on_conn(conn)?,
-    })
-}
-
-fn require_work_task(conn: &Connection, task_id: &str) -> Result<PmWorkTask, DbError> {
-    load_work_task(conn, "slice_id", task_id)?.ok_or_else(|| DbError::NotFound {
-        code: "work_task_not_found",
-        message: "Work task not found".to_string(),
-    })
-}
-
-fn require_session_task(conn: &Connection, session_id: &str) -> Result<PmWorkTask, DbError> {
-    load_work_task(conn, "session_id", session_id)?.ok_or_else(|| DbError::NotFound {
-        code: "work_task_not_found",
-        message: "This session does not run a work task".to_string(),
-    })
-}
-
-fn list_on_conn(conn: &Connection, parent_session_id: &str) -> Result<Vec<PmWorkTask>, DbError> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {} {WORK_FROM} AND s.parent_session_id = ?1 \
-         AND NOT (n.consumed_at IS NOT NULL AND n.approved_at IS NULL) \
-         ORDER BY n.created_at ASC, n.rowid ASC, s.rowid ASC",
-        work_columns()
-    ))?;
-    let rows = stmt
-        .query_map([parent_session_id], row_to_work_task)?
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut tasks: Vec<PmWorkTask> = Vec::with_capacity(rows.len());
-    for row in rows {
-        match tasks
-            .iter_mut()
-            .find(|task| task.slice.plan_id == row.slice.plan_id && task.slice_ref == row.slice_ref)
-        {
-            Some(earlier) => *earlier = row,
-            None => tasks.push(row),
-        }
-    }
-    for task in &mut tasks {
-        attach_session_facts(conn, task)?;
-    }
-    Ok(tasks)
-}
-
-fn withdraw_waiting_on_conn(conn: &Connection, refused: &PmWorkTask) -> Result<(), DbError> {
-    let siblings = list_on_conn(conn, &refused.parent_session_id)?;
-    let mut over = HashSet::from([refused.slice_ref.clone()]);
-    loop {
-        let next: Vec<&PmWorkTask> = siblings
-            .iter()
-            .filter(|other| {
-                other.slice.plan_id == refused.slice.plan_id
-                    && !over.contains(&other.slice_ref)
-                    && other.depends_on.iter().any(|needed| over.contains(needed))
-            })
-            .collect();
-        if next.is_empty() {
-            return Ok(());
-        }
-        for other in next {
-            over.insert(other.slice_ref.clone());
-            if other.slice.state == SliceState::Approved {
-                transition_slice_on_conn(
-                    conn,
-                    &other.slice.slice_id,
-                    SliceState::Approved,
-                    SliceState::Withdrawn,
-                )?;
-            }
-        }
-    }
-}
-
-fn check_parent_on_conn(
-    conn: &Connection,
-    project_id: &str,
-    parent_session_id: &str,
-    allow_archived: bool,
-) -> Result<(), DbError> {
-    let matches: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND project_id = ?2 \
-         AND role = 'pm' AND deleted_at IS NULL AND (?3 OR archived_at IS NULL))",
-        params![parent_session_id, project_id, allow_archived],
-        |r| r.get(0),
-    )?;
-    if matches {
-        Ok(())
-    } else {
-        Err(conflict(
-            "parent_session_mismatch",
-            "The parent must be an open PM session of the same project",
-        ))
-    }
-}
-
-fn write_plan_columns(
-    conn: &Connection,
-    parent_session_id: &str,
-    tasks: &[NewPmWorkTask],
-) -> Result<(), DbError> {
-    for task in tasks {
-        conn.execute(
-            "UPDATE pm_swarm_slices SET executor = ?2, completion_kind = ?3, task_kind = ?4, \
-             title = ?5, depends_on_json = ?6, parent_session_id = ?7 WHERE slice_id = ?1",
-            params![
-                task.slice.slice_id,
-                task.completion.executor(),
-                task.completion.as_str(),
-                task.kind,
-                task.title,
-                serde_json::to_string(&task.depends_on)?,
-                parent_session_id,
-            ],
-        )?;
-    }
-    Ok(())
-}
-
-pub(super) fn copy_plan_columns_on_conn(
-    conn: &Connection,
-    plan_id: &str,
-    created: &PmSwarmSlice,
-) -> Result<(), DbError> {
-    let Some(slice_ref) = slice_ref_for_plan(plan_id, &created.request_id) else {
-        return Ok(());
-    };
-    let mut stmt = conn.prepare(
-        "SELECT slice_id, request_id FROM pm_swarm_slices \
-         WHERE plan_id = ?1 AND slice_id <> ?2 ORDER BY rowid DESC",
-    )?;
-    let earlier = stmt
-        .query_map(params![plan_id, created.slice_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let Some((from, _)) = earlier
-        .into_iter()
-        .find(|(_, request_id)| slice_ref_for_plan(plan_id, request_id) == Some(slice_ref))
-    else {
-        return Ok(());
-    };
-    conn.execute(
-        "UPDATE pm_swarm_slices SET (executor, completion_kind, task_kind, title, \
-         depends_on_json, parent_session_id) = (SELECT executor, completion_kind, task_kind, \
-         title, depends_on_json, parent_session_id FROM pm_swarm_slices WHERE slice_id = ?2) \
-         WHERE slice_id = ?1",
-        params![created.slice_id, from],
-    )?;
-    Ok(())
-}
-
-pub(super) fn refuse_plain_claim_on_conn(conn: &Connection, slice_id: &str) -> Result<(), DbError> {
-    let is_work_task: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pm_swarm_slices \
-         WHERE slice_id = ?1 AND parent_session_id IS NOT NULL)",
-        [slice_id],
-        |r| r.get(0),
-    )?;
-    if is_work_task {
-        return Err(conflict(
-            "work_task_claim_required",
-            "Work tasks start only through their own order and pause checks",
-        ));
-    }
-    Ok(())
-}
-
-fn check_place_on_conn(conn: &Connection, task: &PmWorkTask) -> Result<(), DbError> {
-    let (project_archived, session_archived): (bool, bool) = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND archived_at IS NOT NULL), \
-         EXISTS(SELECT 1 FROM sessions WHERE id = ?2 AND archived_at IS NOT NULL)",
-        params![task.slice.project_id, task.session_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    if project_archived {
-        return Err(conflict(
-            "project_archived",
-            "The project of this work task is archived",
-        ));
-    }
-    if session_archived {
-        return Err(conflict(
-            "work_session_archived",
-            "The session of this work task is archived. Restore it first",
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn is_work_task_closed_on_conn(
-    conn: &Connection,
-    session_id: &str,
-) -> Result<bool, DbError> {
-    let Some(task) = load_work_task(conn, "session_id", session_id)? else {
-        return Ok(false);
-    };
-    let is_project_removed: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND archived_at IS NOT NULL)",
-        [&task.slice.project_id],
-        |r| r.get(0),
-    )?;
-    Ok(is_project_removed
-        || task.pause().is_some()
-        || task.is_accepted()
-        || task.slice.state == SliceState::Withdrawn)
-}
-
-fn check_startable(
-    conn: &Connection,
-    task: &PmWorkTask,
-    done_checks: &[String],
-) -> Result<(), DbError> {
-    if task.pause().is_some() {
-        return Err(conflict("task_paused", "The work task is paused"));
-    }
-    check_place_on_conn(conn, task)?;
-    let siblings = list_on_conn(conn, &task.parent_session_id)?;
-    let waiting = task.depends_on.iter().any(|needed| {
-        !siblings.iter().any(|other| {
-            other.slice.plan_id == task.slice.plan_id
-                && other.slice_ref == *needed
-                && (other.is_accepted()
-                    || (other.completion == WorkCompletion::Checks
-                        && done_checks.contains(&other.slice.slice_id)))
-        })
-    });
-    if waiting {
-        return Err(conflict(
-            "task_dependency_waiting",
-            "An earlier work task is not complete",
-        ));
-    }
-    Ok(())
-}
-
-fn store_outbox(conn: &Connection, task_id: &str, outbox: &[WorkMessage]) -> Result<(), DbError> {
-    let raw = (!outbox.is_empty())
-        .then(|| serde_json::to_string(outbox))
-        .transpose()?;
-    conn.execute(
-        "UPDATE pm_swarm_slices SET outbox_json = ?2, updated_at = ?3 WHERE slice_id = ?1",
-        params![task_id, raw, now_iso()],
-    )?;
-    Ok(())
-}
-
-fn push_message(conn: &Connection, task: &PmWorkTask, text: String) -> Result<(), DbError> {
-    let mut outbox = task.outbox.clone();
-    outbox.push(WorkMessage {
-        key: format!("work-message-{}", Uuid::new_v4()),
-        text,
-    });
-    store_outbox(conn, &task.slice.slice_id, &outbox)?;
-    conn.execute(
-        "UPDATE pm_swarm_slices SET stopped_at = NULL, stop_reason = NULL \
-         WHERE slice_id = ?1 AND stop_reason IS NOT NULL AND stop_reason <> ?2",
-        params![task.slice.slice_id, PAUSED_BY_USER],
-    )?;
-    Ok(())
-}
-
-fn store_request(
-    conn: &Connection,
-    task_id: &str,
-    request: Option<&WorkRequest>,
-) -> Result<(), DbError> {
-    let raw = request.map(serde_json::to_string).transpose()?;
-    conn.execute(
-        "UPDATE pm_swarm_slices SET request_json = ?2, updated_at = ?3 WHERE slice_id = ?1",
-        params![task_id, raw, now_iso()],
-    )?;
-    Ok(())
-}
-
-fn accept(conn: &Connection, task: &PmWorkTask, result: &Value) -> Result<(), DbError> {
-    let changed = conn.execute(
-        "UPDATE pm_swarm_slices SET accepted_at = ?2, result_json = ?3, request_json = NULL, \
-         outbox_json = NULL, stopped_at = NULL, stop_reason = NULL, failure_code = NULL, \
-         updated_at = ?2 WHERE slice_id = ?1 AND accepted_at IS NULL \
-         AND state = 'submitted' AND executor = 'desk_session'",
-        params![
-            task.slice.slice_id,
-            now_iso(),
-            serde_json::to_string(result)?
-        ],
-    )?;
-    if changed == 1 {
-        Ok(())
-    } else {
-        Err(conflict(
-            "task_already_done",
-            "The work task is already complete",
-        ))
-    }
-}
-
-fn close_inbox_row(conn: &Connection, request_id: &str, resolution: &Value) -> Result<(), DbError> {
-    let now = now_iso();
-    conn.execute(
-        "UPDATE inbox_items SET status = 'dismissed', resolution = ?2, resolved_at = ?3, \
-         updated_at = ?3 WHERE id = ?1 AND status = 'open'",
-        params![request_id, resolution.to_string(), now],
-    )?;
-    let item = get_inbox_item_on_conn(conn, request_id)?;
-    append_event_on_conn(
-        conn,
-        None,
-        "inbox.updated",
-        &json!({ "id": request_id, "status": "dismissed", "item": item }),
-    )?;
-    Ok(())
-}
-
-fn open_request_on_conn(
-    conn: &Connection,
-    task: &PmWorkTask,
-    input: &NewWorkRequest,
-) -> Result<WorkRequest, DbError> {
-    let session_id = task
-        .session_id
-        .as_deref()
-        .ok_or_else(|| conflict("work_task_not_started", "The work task has no session"))?;
-    let session = get_session_on_conn(conn, session_id)?;
-    let request = WorkRequest {
-        id: format!("{WORK_REQUEST_PREFIX}{}", Uuid::new_v4()),
-        request_type: input.request_type,
-        phase: WorkRequestPhase::Open,
-        title: input.title.clone(),
-        content: input.content.clone(),
-        options: input.options.clone(),
-        created_at: now_iso(),
-        approved_epoch: None,
-    };
-    store_request(conn, &task.slice.slice_id, Some(&request))?;
-    conn.execute(
-        "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, project_id, \
-         session_id, thread_id, request_id, attempts, created_at, updated_at) \
-         VALUES (?1, ?2, 'open', 'high', 'needs_you', ?3, ?4, ?5, ?6, ?7, ?1, 1, ?8, ?8)",
-        params![
-            request.id,
-            inbox_kind(task.completion, input.request_type),
-            input.title,
-            input.body,
-            task.slice.project_id,
-            session_id,
-            session.root_thread_id,
-            request.created_at,
-        ],
-    )?;
-    let item = get_inbox_item_on_conn(conn, &request.id)?;
-    append_event_on_conn(conn, None, "inbox.created", &json!({ "item": item }))?;
-    Ok(request)
-}
-
-fn inbox_kind(completion: WorkCompletion, request_type: WorkRequestType) -> &'static str {
-    match request_type {
-        WorkRequestType::Send => "approval",
-        WorkRequestType::Result if completion == WorkCompletion::HumanApproval => "approval",
-        WorkRequestType::Result | WorkRequestType::Question | WorkRequestType::SendCheck => {
-            "question"
-        }
-    }
-}
-
-pub(crate) fn work_request_questions_on_conn(
-    conn: &Connection,
-    request_id: &str,
-) -> Result<Option<Vec<Value>>, DbError> {
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT request_json FROM pm_swarm_slices \
-             WHERE json_extract(request_json, '$.id') = ?1 LIMIT 1",
-            [request_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(request) = raw
-        .map(|text| serde_json::from_str::<WorkRequest>(&text))
-        .transpose()?
-    else {
-        return Ok(None);
-    };
-    let options: Vec<Value> = request
-        .options
-        .iter()
-        .map(|option| json!({ "id": option.id, "label": option.title }))
-        .collect();
-    let (id, free_text) = match request.request_type {
-        WorkRequestType::Question => ("answer", true),
-        WorkRequestType::Result | WorkRequestType::SendCheck => ("choice", false),
-        WorkRequestType::Send => return Ok(None),
-    };
-    Ok(Some(vec![json!({
-        "id": id,
-        "question": request.title,
-        "options": options,
-        "multiSelect": false,
-        "allowFreeText": free_text,
-    })]))
-}
-
-enum WorkAnswer<'a> {
-    Choice(&'a str),
-    Feedback(&'a str),
-    Text(&'a str),
-    Allow,
-    Deny(Option<&'a str>),
-}
-
-fn invalid_answer(message: &str) -> DbError {
-    DbError::InvalidInput {
-        code: "invalid_question_answer",
-        message: message.to_string(),
-    }
-}
-
-fn read_answer(response: &Value) -> Result<WorkAnswer<'_>, DbError> {
-    match response.get("kind").and_then(Value::as_str) {
-        Some("approval") => match response.get("decision").and_then(Value::as_str) {
-            Some("allow_once") => Ok(WorkAnswer::Allow),
-            Some("deny") => Ok(WorkAnswer::Deny(require_text(response, "message"))),
-            _ => Err(needs_answer()),
-        },
-        Some("answer") => {
-            let single = response
-                .get("answers")
-                .and_then(Value::as_object)
-                .filter(|answers| answers.len() == 1)
-                .and_then(|answers| answers.iter().next())
-                .and_then(|(key, values)| {
-                    let values = values.as_array().filter(|values| values.len() == 1)?;
-                    let text = values.first()?.as_str()?.trim();
-                    (!text.is_empty()).then_some((key.as_str(), text))
-                });
-            match single {
-                Some(("choice", text)) => Ok(WorkAnswer::Choice(text)),
-                Some(("feedback", text)) => Ok(WorkAnswer::Feedback(text)),
-                Some(("answer", text)) => Ok(WorkAnswer::Text(text)),
-                _ => Err(invalid_answer(
-                    "Answer exactly one of choice, feedback, or answer",
-                )),
-            }
-        }
-        _ => Err(needs_answer()),
-    }
-}
-
-fn accepted_result(request: &WorkRequest, choice: Option<&WorkOption>) -> Value {
-    json!({
-        "type": request.request_type.as_str(),
-        "title": request.title,
-        "content": request.content,
-        "choice": choice,
-    })
-}
-
-pub(crate) fn apply_work_answer_on_conn(
-    conn: &Connection,
-    session_id: &str,
-    request_id: &str,
-    response: &Value,
-) -> Result<(), DbError> {
-    let task = require_session_task(conn, session_id)?;
-    let task_id = task.slice.slice_id.as_str();
-    let request = task
-        .open_request()
-        .filter(|request| request.id == request_id)
-        .cloned()
-        .ok_or_else(|| {
-            conflict(
-                "request_already_settled",
-                "The work task request is no longer open",
-            )
-        })?;
-    let answer = read_answer(response)?;
-    match (request.request_type, answer) {
-        (WorkRequestType::Result, WorkAnswer::Choice(choice))
-            if task.completion == WorkCompletion::HumanChoice =>
-        {
-            let option = request
-                .options
-                .iter()
-                .find(|option| option.id == choice)
-                .ok_or_else(|| invalid_answer("The choice is not one of the offered results"))?;
-            accept(conn, &task, &accepted_result(&request, Some(option)))
-        }
-        (WorkRequestType::Result, WorkAnswer::Allow)
-            if task.completion == WorkCompletion::HumanApproval =>
-        {
-            accept(conn, &task, &accepted_result(&request, None))
-        }
-        (WorkRequestType::Result, WorkAnswer::Feedback(text))
-            if task.completion == WorkCompletion::HumanChoice =>
-        {
-            store_request(conn, task_id, None)?;
-            push_message(
-                conn,
-                &task,
-                format!("결과를 고쳐 주세요. 사용자의 말:\n{text}"),
-            )
-        }
-        (WorkRequestType::Result, WorkAnswer::Deny(message)) => {
-            store_request(conn, task_id, None)?;
-            push_message(
-                conn,
-                &task,
-                match message {
-                    Some(text) => format!("결과를 승인하지 않았어요. 사용자의 말:\n{text}"),
-                    None => "결과를 승인하지 않았어요. 무엇을 고칠지 물어봐 주세요.".to_string(),
-                },
-            )
-        }
-        (WorkRequestType::Question, WorkAnswer::Text(text)) => {
-            store_request(conn, task_id, None)?;
-            let shown = request
-                .options
-                .iter()
-                .find(|option| option.id == text)
-                .map_or(text, |option| option.title.as_str());
-            push_message(
-                conn,
-                &task,
-                format!("질문: {}\n사용자의 답: {shown}", request.title),
-            )
-        }
-        (WorkRequestType::Send, WorkAnswer::Allow) => {
-            if is_estop_on_conn(conn)? {
-                return Err(conflict("estop_active", "Desk emergency stop is active"));
-            }
-            let approved = WorkRequest {
-                phase: WorkRequestPhase::Approved,
-                approved_epoch: Some(estop_epoch_on_conn(conn)?),
-                ..request
-            };
-            store_request(conn, task_id, Some(&approved))
-        }
-        (WorkRequestType::Send, WorkAnswer::Deny(message)) => {
-            store_request(conn, task_id, None)?;
-            push_message(
-                conn,
-                &task,
-                match message {
-                    Some(text) => format!("발송을 승인하지 않았어요. 사용자의 말:\n{text}"),
-                    None => "발송을 승인하지 않았어요. 보내지 마세요.".to_string(),
-                },
-            )
-        }
-        (WorkRequestType::SendCheck, WorkAnswer::Choice(SEND_SENT)) => {
-            accept(conn, &task, &accepted_result(&request, None))
-        }
-        (WorkRequestType::SendCheck, WorkAnswer::Choice(SEND_NOT_SENT)) => {
-            store_request(conn, task_id, None)?;
-            push_message(
-                conn,
-                &task,
-                "사용자가 확인했어요. 발송은 되지 않았어요. 다시 보내려면 승인을 새로 요청하세요."
-                    .to_string(),
-            )
-        }
-        _ => Err(invalid_answer("This request does not accept that answer")),
-    }
-}
-
-fn finish_send_on_conn(
-    conn: &Connection,
-    task: &PmWorkTask,
-    outcome: &WorkSendOutcome,
-) -> Result<(), DbError> {
-    let request = task
-        .request
-        .as_ref()
-        .filter(|request| {
-            request.request_type == WorkRequestType::Send && request.phase != WorkRequestPhase::Open
-        })
-        .ok_or_else(|| conflict("send_not_approved", "No approved send is waiting"))?;
-    match outcome {
-        WorkSendOutcome::Sent => accept(conn, task, &accepted_result(request, None)),
-        WorkSendOutcome::NotSent { reason } => {
-            store_request(conn, &task.slice.slice_id, None)?;
-            push_message(
-                conn,
-                task,
-                format!("발송하지 못했어요. 이유: {reason}\n다시 보내려면 승인을 새로 요청하세요."),
-            )
-        }
-        WorkSendOutcome::Unknown => open_request_on_conn(
-            conn,
-            task,
-            &NewWorkRequest {
-                request_type: WorkRequestType::SendCheck,
-                title: format!("보냈는지 확인해 주세요: {}", request.title),
-                body: "발송 결과를 확인하지 못했어요. 다시 보내지 않고 기다리고 있어요."
-                    .to_string(),
-                content: request.content.clone(),
-                options: vec![
-                    WorkOption {
-                        id: SEND_SENT.to_string(),
-                        title: "보내졌어요".to_string(),
-                    },
-                    WorkOption {
-                        id: SEND_NOT_SENT.to_string(),
-                        title: "보내지지 않았어요".to_string(),
-                    },
-                ],
-            },
-        )
-        .map(|_| ()),
-    }
-}
-
-fn require_resumable(conn: &Connection, task_id: &str) -> Result<PmWorkTask, DbError> {
-    let task = require_work_task(conn, task_id)?;
-    ensure_unfinished(&task)?;
-    if is_estop_on_conn(conn)? {
-        return Err(conflict("estop_active", "Desk emergency stop is active"));
-    }
-    check_place_on_conn(conn, &task)?;
-    Ok(task)
-}
-
-fn ensure_unfinished(task: &PmWorkTask) -> Result<(), DbError> {
-    if task.is_accepted() {
-        return Err(conflict(
-            "task_already_done",
-            "The work task is already complete",
-        ));
-    }
-    if !task.plan_approved || task.slice.state == SliceState::Withdrawn {
-        return Err(conflict(
-            "work_task_not_running",
-            "The work task is not part of an approved plan",
-        ));
-    }
-    Ok(())
-}
-
-fn mark_paused(conn: &Connection, task_id: &str, at: &str, reason: &str) -> Result<(), DbError> {
-    conn.execute(
-        "UPDATE pm_swarm_slices SET stopped_at = ?2, stop_reason = ?3, updated_at = ?4 \
-         WHERE slice_id = ?1",
-        params![task_id, at, reason, now_iso()],
-    )?;
-    Ok(())
-}
-
-fn unfinished_session_tasks(conn: &Connection) -> Result<Vec<PmWorkTask>, DbError> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {} {WORK_FROM} AND s.session_id IS NOT NULL AND s.accepted_at IS NULL \
-         ORDER BY s.rowid ASC",
-        work_columns()
-    ))?;
-    let mut tasks = stmt
-        .query_map([], row_to_work_task)?
-        .collect::<Result<Vec<_>, _>>()?;
-    for task in &mut tasks {
-        attach_session_facts(conn, task)?;
-    }
-    Ok(tasks)
-}
 
 impl DeskDb {
     pub fn create_pm_work_plan(
         &self,
         input: &PmWorkPlanInput<'_>,
     ) -> Result<Vec<PmSwarmSlice>, DbError> {
-        self.with_write_tx(|conn| {
-            check_parent_on_conn(conn, input.project_id, input.parent_session_id, false)?;
-            let created = create_plan_on_conn(
-                conn,
-                input.project_id,
-                input.plan_id,
-                input.plan_sha,
-                input.body_json,
-                &input.slices(),
-            )?;
-            write_plan_columns(conn, input.parent_session_id, input.tasks)?;
-            Ok(created)
-        })
+        SessionsDb(&self.handle).create_pm_work_plan(input, super::validate_pinned_provider)
     }
 
     pub fn revise_pm_work_plan(
@@ -1093,164 +20,62 @@ impl DeskDb {
         input: &PmWorkPlanInput<'_>,
         expected_plan_sha: Option<&str>,
     ) -> Result<(PmSwarmPlan, Vec<PmSwarmSlice>), DbError> {
-        self.with_write_tx(|conn| {
-            check_parent_on_conn(conn, input.project_id, input.parent_session_id, false)?;
-            let revised = revise_plan_on_conn(
-                conn,
-                input.project_id,
-                input.plan_id,
-                expected_plan_sha,
-                input.plan_sha,
-                input.body_json,
-                input.slices(),
-            )?;
-            write_plan_columns(conn, input.parent_session_id, input.tasks)?;
-            Ok(revised)
-        })
+        SessionsDb(&self.handle).revise_pm_work_plan(
+            input,
+            expected_plan_sha,
+            super::validate_pinned_provider,
+        )
     }
 
     pub fn list_pm_work_tasks(&self, parent_session_id: &str) -> Result<Vec<PmWorkTask>, DbError> {
-        self.with_conn(|conn| list_on_conn(conn, parent_session_id))
+        SessionsDb(&self.handle).list_pm_work_tasks(parent_session_id)
     }
 
     pub fn pm_work_session_notes(&self, session_id: &str) -> Result<WorkSessionNotes, DbError> {
-        self.with_conn(|conn| {
-            if session_is_deleted(conn, session_id)? {
-                return Ok(WorkSessionNotes::default());
-            }
-            let latest = |kind: &str| -> Result<Option<Value>, DbError> {
-                let raw: Option<String> = conn
-                    .query_row(
-                        "SELECT data FROM items WHERE session_id = ?1 AND kind = ?2 \
-                         ORDER BY position DESC LIMIT 1",
-                        params![session_id, kind],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                Ok(raw.and_then(|text| serde_json::from_str(&text).ok()))
-            };
-            let error = latest("error")?;
-            Ok(WorkSessionNotes {
-                todo_list: latest("todo_list")?,
-                last_text: latest("assistant_message")?
-                    .as_ref()
-                    .and_then(|item| require_text(item, "text"))
-                    .map(str::to_string),
-                last_error: error
-                    .as_ref()
-                    .and_then(|item| item.get("error"))
-                    .and_then(|error| require_text(error, "message"))
-                    .map(str::to_string),
-            })
-        })
+        SessionsDb(&self.handle).pm_work_session_notes(session_id)
     }
 
     pub fn pm_answer_summary(&self, session_id: &str) -> Result<PmAnswerSummary, DbError> {
-        self.with_conn(|conn| {
-            Ok(conn.query_row(
-                "SELECT COUNT(DISTINCT i.turn_id), MAX(i.created_at) FROM items i \
-                 JOIN turns t ON t.session_id = i.session_id AND t.id = i.turn_id \
-                 WHERE i.session_id = ?1 AND i.kind = 'assistant_message' \
-                 AND t.status = 'completed'",
-                [session_id],
-                |r| {
-                    Ok(PmAnswerSummary {
-                        count: r.get(0)?,
-                        latest_at: r.get(1)?,
-                    })
-                },
-            )?)
-        })
+        SessionsDb(&self.handle).pm_answer_summary(session_id)
     }
 
     pub fn list_pm_work_send_channels(&self) -> Result<Vec<WorkSendChannel>, DbError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT c.id, c.kind, c.label, b.bot_id FROM external_connectors c \
-                 JOIN bot_channel_bindings b ON b.connector_id = c.id \
-                 JOIN bots o ON o.bot_id = b.bot_id AND o.state = 'active' \
-                 WHERE b.mode IN ('send_with_approval', 'owner_chat') \
-                 ORDER BY c.id ASC, b.bot_id ASC",
-            )?;
-            Ok(stmt
-                .query_map([], |r| {
-                    Ok(WorkSendChannel {
-                        connector_id: r.get(0)?,
-                        kind: r.get(1)?,
-                        label: r.get(2)?,
-                        bot_id: r.get(3)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?)
-        })
+        SessionsDb(&self.handle).list_pm_work_send_channels()
     }
 
     pub fn list_pm_work_parents(&self) -> Result<Vec<String>, DbError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT DISTINCT parent_session_id FROM pm_swarm_slices \
-                 WHERE parent_session_id IS NOT NULL \
-                 AND parent_session_id NOT IN (SELECT id FROM sessions WHERE deleted_at IS NOT NULL) \
-                 ORDER BY parent_session_id",
-            )?;
-            Ok(stmt
-                .query_map([], |r| r.get(0))?
-                .collect::<Result<Vec<_>, _>>()?)
-        })
+        SessionsDb(&self.handle).list_pm_work_parents()
     }
 
     pub fn pm_work_plan_parent(&self, plan_id: &str) -> Result<Option<String>, DbError> {
-        self.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT parent_session_id FROM pm_swarm_slices \
-                     WHERE plan_id = ?1 AND parent_session_id IS NOT NULL LIMIT 1",
-                    [plan_id],
-                    |r| r.get(0),
-                )
-                .optional()?)
-        })
+        SessionsDb(&self.handle).pm_work_plan_parent(plan_id)
+    }
+
+    pub fn live_pm_work_parent_for_run(
+        &self,
+        project_id: &str,
+        run_or_request_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        SessionsDb(&self.handle).live_pm_work_parent_for_run(project_id, run_or_request_id)
     }
 
     pub fn accepted_pm_work_slices(&self, plan_id: &str) -> Result<HashSet<String>, DbError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT slice_id FROM pm_swarm_slices \
-                 WHERE plan_id = ?1 AND accepted_at IS NOT NULL",
-            )?;
-            Ok(stmt
-                .query_map([plan_id], |r| r.get(0))?
-                .collect::<Result<HashSet<_>, _>>()?)
-        })
+        SessionsDb(&self.handle).accepted_pm_work_slices(plan_id)
     }
 
     pub fn get_pm_work_task(&self, task_id: &str) -> Result<Option<PmWorkTask>, DbError> {
-        self.with_conn(|conn| load_work_task(conn, "slice_id", task_id))
+        SessionsDb(&self.handle).get_pm_work_task(task_id)
     }
 
     pub fn pm_work_task_for_session(
         &self,
         session_id: &str,
     ) -> Result<Option<PmWorkTask>, DbError> {
-        self.with_conn(|conn| load_work_task(conn, "session_id", session_id))
+        SessionsDb(&self.handle).pm_work_task_for_session(session_id)
     }
 
     pub fn refuse_pm_slice_start(&self, slice_id: &str) -> Result<(), DbError> {
-        self.with_write_tx(|conn| {
-            let slice = require_slice(conn, slice_id)?;
-            if !matches!(slice.state, SliceState::Approved | SliceState::Unknown) {
-                return Ok(());
-            }
-            transition_slice_on_conn(conn, slice_id, slice.state, SliceState::Withdrawn)?;
-            conn.execute(
-                "UPDATE pm_swarm_slices SET failure_code = ?2 WHERE slice_id = ?1",
-                params![slice_id, COMPOSITION_CHANGED],
-            )?;
-            match load_work_task(conn, "slice_id", slice_id)? {
-                Some(task) => withdraw_waiting_on_conn(conn, &task),
-                None => Ok(()),
-            }
-        })
+        SessionsDb(&self.handle).refuse_pm_slice_start(slice_id)
     }
 
     pub fn claim_pm_work_run(
@@ -1258,24 +83,7 @@ impl DeskDb {
         task_id: &str,
         done_checks: &[String],
     ) -> Result<PmSwarmSlice, DbError> {
-        finish(self.with_write_tx(|conn| {
-            let task = require_work_task(conn, task_id)?;
-            if task.runs_in_session() {
-                return Err(conflict(
-                    "work_task_runs_in_session",
-                    "This work task does not start a run",
-                ));
-            }
-            check_startable(conn, &task, done_checks)?;
-            let claimed = claim_slot_on_conn(conn, task_id, None)?;
-            if matches!(claimed, Committed::Done(_)) {
-                conn.execute(
-                    "UPDATE pm_swarm_slices SET started_at = ?2 WHERE slice_id = ?1",
-                    params![task_id, now_iso()],
-                )?;
-            }
-            Ok(claimed)
-        }))
+        SessionsDb(&self.handle).claim_pm_work_run(task_id, done_checks)
     }
 
     pub fn start_pm_work_session(
@@ -1284,81 +92,20 @@ impl DeskDb {
         done_checks: &[String],
         first_message: &str,
     ) -> Result<PmWorkTask, DbError> {
-        let data_dir = self.data_dir().map(std::path::Path::to_path_buf);
-        finish(self.with_write_tx(|conn| {
-            let task = require_work_task(conn, task_id)?;
-            if !task.runs_in_session() {
-                return Err(conflict(
-                    "work_task_needs_run",
-                    "This work task completes with checks and starts as a run",
-                ));
-            }
-            check_parent_on_conn(conn, &task.slice.project_id, &task.parent_session_id, true)?;
-            check_startable(conn, &task, done_checks)?;
-            if let Committed::Refused(err) = claim_slot_on_conn(conn, task_id, None)? {
-                return Ok(Committed::Refused(err));
-            }
-            let (session, _) = create_session_on_conn_with_data_dir(
-                conn,
-                &json!({
-                    "projectId": task.slice.project_id,
-                    "role": "worker",
-                    "parentSessionId": task.parent_session_id,
-                    "startedBy": { "kind": "user" },
-                    "purpose": WORK_SESSION_PURPOSE,
-                    "workKey": format!("work-task:{task_id}"),
-                    "title": task.title.as_deref().unwrap_or(&task.slice_ref),
-                    "provider": task.slice.pinned_provider,
-                    "model": task.slice.pinned_model,
-                    "effort": task.slice.pinned_effort,
-                    "autonomy": "read_only",
-                }),
-                data_dir.as_deref(),
-                UsageInitiatorKind::Owner,
-            )?;
-            conn.execute(
-                "UPDATE pm_swarm_slices SET state = 'submitted', session_id = ?2, updated_at = ?3 \
-                 WHERE slice_id = ?1 AND state = 'submitting' AND session_id IS NULL",
-                params![task_id, session.id, now_iso()],
-            )?;
-            store_outbox(
-                conn,
-                task_id,
-                &[WorkMessage {
-                    key: format!("work-start-{task_id}"),
-                    text: first_message.to_string(),
-                }],
-            )?;
-            Ok(Committed::Done(require_work_task(conn, task_id)?))
-        }))
+        SessionsDb(&self.handle).start_pm_work_session(
+            task_id,
+            done_checks,
+            first_message,
+            crate::write_sessions::create_session_on_conn_with_data_dir,
+        )
     }
 
     pub fn finish_pm_work_message(&self, task_id: &str, key: &str) -> Result<(), DbError> {
-        self.with_write_tx(|conn| {
-            let task = require_work_task(conn, task_id)?;
-            let left: Vec<_> = task
-                .outbox
-                .into_iter()
-                .filter(|message| message.key != key)
-                .collect();
-            store_outbox(conn, task_id, &left)?;
-            conn.execute(
-                "UPDATE pm_swarm_slices SET failure_code = NULL WHERE slice_id = ?1",
-                [task_id],
-            )?;
-            Ok(())
-        })
+        SessionsDb(&self.handle).finish_pm_work_message(task_id, key)
     }
 
     pub fn fail_pm_work_message(&self, task_id: &str) -> Result<(), DbError> {
-        self.with_write_tx(|conn| {
-            conn.execute(
-                "UPDATE pm_swarm_slices SET failure_code = ?2, updated_at = ?3 \
-                 WHERE slice_id = ?1 AND accepted_at IS NULL",
-                params![task_id, START_FAILED, now_iso()],
-            )?;
-            Ok(())
-        })
+        SessionsDb(&self.handle).fail_pm_work_message(task_id)
     }
 
     pub fn open_pm_work_request(
@@ -1366,52 +113,15 @@ impl DeskDb {
         session_id: &str,
         input: &NewWorkRequest,
     ) -> Result<WorkRequest, DbError> {
-        self.with_write_tx(|conn| {
-            let task = require_session_task(conn, session_id)?;
-            ensure_unfinished(&task)?;
-            if let Some(current) = &task.request {
-                let replaces = current.phase == WorkRequestPhase::Open
-                    && current.request_type == WorkRequestType::Result
-                    && input.request_type == WorkRequestType::Result;
-                if !replaces {
-                    return Err(conflict(
-                        "request_already_open",
-                        "Another request of this work task is still open",
-                    ));
-                }
-                close_inbox_row(conn, &current.id, &json!({ "kind": "superseded" }))?;
-            }
-            open_request_on_conn(conn, &task, input)
-        })
+        SessionsDb(&self.handle).open_pm_work_request(
+            session_id,
+            input,
+            crate::read::get_inbox_item_on_conn,
+        )
     }
 
     pub fn begin_pm_work_send(&self, task_id: &str) -> Result<Option<WorkRequest>, DbError> {
-        self.with_write_tx(|conn| {
-            let task = require_work_task(conn, task_id)?;
-            let Some(request) = task.request.as_ref().filter(|request| {
-                request.request_type == WorkRequestType::Send
-                    && request.phase == WorkRequestPhase::Approved
-            }) else {
-                return Ok(None);
-            };
-            if is_estop_on_conn(conn)? || request.approved_epoch != Some(estop_epoch_on_conn(conn)?)
-            {
-                finish_send_on_conn(
-                    conn,
-                    &task,
-                    &WorkSendOutcome::NotSent {
-                        reason: STOPPED_BEFORE_SEND.to_string(),
-                    },
-                )?;
-                return Ok(None);
-            }
-            let sending = WorkRequest {
-                phase: WorkRequestPhase::Sending,
-                ..request.clone()
-            };
-            store_request(conn, task_id, Some(&sending))?;
-            Ok(Some(sending))
-        })
+        SessionsDb(&self.handle).begin_pm_work_send(task_id, crate::read::get_inbox_item_on_conn)
     }
 
     pub fn finish_pm_work_send(
@@ -1419,131 +129,40 @@ impl DeskDb {
         task_id: &str,
         outcome: &WorkSendOutcome,
     ) -> Result<(), DbError> {
-        self.with_write_tx(|conn| {
-            let task = require_work_task(conn, task_id)?;
-            if task
-                .request
-                .as_ref()
-                .is_none_or(|request| request.phase != WorkRequestPhase::Sending)
-            {
-                return Err(conflict("send_not_started", "No send is in progress"));
-            }
-            finish_send_on_conn(conn, &task, outcome)
-        })
+        SessionsDb(&self.handle).finish_pm_work_send(
+            task_id,
+            outcome,
+            crate::read::get_inbox_item_on_conn,
+        )
     }
 
     pub fn pause_pm_work_task(&self, task_id: &str) -> Result<PmWorkTask, DbError> {
-        self.with_write_tx(|conn| {
-            let task = require_work_task(conn, task_id)?;
-            ensure_unfinished(&task)?;
-            if !task.is_paused_by_user() {
-                mark_paused(conn, task_id, &now_iso(), PAUSED_BY_USER)?;
-            }
-            if let Some(session_id) = task.session_id.as_deref() {
-                end_limit_resume_on_conn(conn, session_id, LimitResumeReason::Stopped)?;
-            }
-            require_work_task(conn, task_id)
-        })
+        SessionsDb(&self.handle)
+            .pause_pm_work_task(task_id, crate::limit_resume::end_limit_resume_on_conn)
     }
 
     pub fn check_pm_work_task_resumable(&self, task_id: &str) -> Result<(), DbError> {
-        self.with_conn(|conn| require_resumable(conn, task_id).map(|_| ()))
+        SessionsDb(&self.handle).check_pm_work_task_resumable(task_id)
     }
 
     pub fn resume_pm_work_task(&self, task_id: &str) -> Result<PmWorkTask, DbError> {
-        self.with_write_tx(|conn| {
-            let task = require_resumable(conn, task_id)?;
-            let epoch = estop_epoch_on_conn(conn)?;
-            let now = now_iso();
-            conn.execute(
-                "UPDATE pm_swarm_slices SET stopped_at = NULL, stop_reason = NULL, \
-                 failure_code = NULL, authorized_estop_epoch = ?2, updated_at = ?3 \
-                 WHERE slice_id = ?1",
-                params![task_id, epoch, now],
-            )?;
-            conn.execute(
-                "UPDATE pm_swarm_notes SET approved_estop_epoch = ?3, updated_at = ?4 \
-                 WHERE kind = 'plan' AND plan_id = ?1 AND plan_sha = ?2 \
-                 AND approved_at IS NOT NULL AND consumed_at IS NOT NULL",
-                params![task.slice.plan_id, task.slice.plan_sha, epoch, now],
-            )?;
-            let idle = task.session_id.is_some()
-                && task.outbox.is_empty()
-                && task.request.is_none()
-                && !task.has_active_turn();
-            if idle {
-                push_message(conn, &task, CONTINUE_TEXT.to_string())?;
-            }
-            require_work_task(conn, task_id)
-        })
+        SessionsDb(&self.handle).resume_pm_work_task(task_id)
     }
 
     pub fn note_interrupted_pm_work_turns(&self) -> Result<usize, DbError> {
-        self.with_write_tx(|conn| note_interruptions(conn, PAUSED_BY_INTERRUPT))
+        SessionsDb(&self.handle).note_interrupted_pm_work_turns()
     }
 
     pub fn recover_pm_work_tasks_on_restart(&self) -> Result<Vec<PmSwarmSlice>, DbError> {
-        self.with_write_tx(|conn| {
-            let recovered = recover_slices_on_conn(conn, true)?;
-            note_interruptions(conn, PAUSED_BY_RESTART)?;
-            for task in unfinished_session_tasks(conn)? {
-                if task
-                    .request
-                    .as_ref()
-                    .is_some_and(|request| request.phase == WorkRequestPhase::Sending)
-                {
-                    finish_send_on_conn(conn, &task, &WorkSendOutcome::Unknown)?;
-                }
-            }
-            Ok(recovered)
-        })
+        SessionsDb(&self.handle)
+            .recover_pm_work_tasks_on_restart(crate::read::get_inbox_item_on_conn)
     }
 
     pub fn active_pm_work_sessions(&self) -> Result<Vec<(String, String)>, DbError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare("SELECT provider FROM sessions WHERE id = ?1")?;
-            unfinished_session_tasks(conn)?
-                .into_iter()
-                .filter(PmWorkTask::has_active_turn)
-                .filter_map(|task| task.session_id)
-                .map(|session_id| -> Result<(String, String), DbError> {
-                    let provider = stmt.query_row([&session_id], |r| r.get(0))?;
-                    Ok((session_id, provider))
-                })
-                .collect()
-        })
+        SessionsDb(&self.handle).active_pm_work_sessions()
     }
 
     pub fn pm_work_session_provider(&self, slice_id: &str) -> Result<Option<String>, DbError> {
-        self.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT s.provider FROM pm_swarm_slices p \
-                     JOIN sessions s ON s.id = p.session_id WHERE p.slice_id = ?1",
-                    [slice_id],
-                    |r| r.get(0),
-                )
-                .optional()?)
-        })
+        SessionsDb(&self.handle).pm_work_session_provider(slice_id)
     }
 }
-
-fn note_interruptions(conn: &Connection, reason: &str) -> Result<usize, DbError> {
-    let mut noted = 0;
-    for task in unfinished_session_tasks(conn)? {
-        if task.was_interrupted_unnoticed() {
-            let at = task
-                .turn
-                .as_ref()
-                .and_then(|turn| turn.completed_at.clone())
-                .unwrap_or_else(now_iso);
-            mark_paused(conn, &task.slice.slice_id, &at, reason)?;
-            noted += 1;
-        }
-    }
-    Ok(noted)
-}
-
-#[cfg(test)]
-#[path = "work_tests.rs"]
-mod tests;

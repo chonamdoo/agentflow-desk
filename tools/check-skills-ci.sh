@@ -127,17 +127,35 @@ TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/server-rs/target}"
 echo "==> [1/4] Verifying skill bundle tests and building overlap & MCP catalog binaries"
 if [[ "${SKIP_CARGO_TESTS}" -eq 0 ]]; then
   cargo test --locked --manifest-path "${CARGO_MANIFEST}" -p af-skill-bundle -p af-skills-mcp
-  cargo test --locked --manifest-path "${CARGO_MANIFEST}" -p af-desk-server --features test-support --lib -- skill_mcp:: prompt_compaction::
-  cargo test --locked --manifest-path "${CARGO_MANIFEST}" -p af-desk-server --features test-support \
-    --test skill_mcp_bridge_e2e --test room_skill_mcp_e2e --test skills_auto_loader_e2e \
-    --test bot_resume_reseed_e2e --test history_paging \
-    --test response_style_redelivery_e2e
+  cargo test --locked --manifest-path "${CARGO_MANIFEST}" \
+    -p af-desk-providers -p af-desk-sessions -p af-desk-server \
+    --features af-desk-server/test-support \
+    --lib -- skill_mcp:: prompt_compaction::
+  E2E_ARGS=(
+    --manifest-path "${CARGO_MANIFEST}"
+    -p af-desk-server --features test-support
+    --test skill_mcp_bridge_e2e --test skills_auto_loader_e2e --test history_paging
+  )
+  BUNDLE_E2E_ARGS=(
+    --manifest-path "${CARGO_MANIFEST}"
+    -p af-desk-server --features test-support
+    --test s8_bundle_4 -- room_skill_mcp_e2e:: bot_resume_reseed_e2e:: response_style_redelivery_e2e::
+  )
+  if [[ "${AF_NO_NEXTEST:-0}" != "1" ]] && command -v cargo-nextest >/dev/null 2>&1; then
+    cargo nextest run --locked --config-file "${REPO_ROOT}/server-rs/.config/nextest.toml" "${E2E_ARGS[@]}"
+    cargo nextest run --locked --config-file "${REPO_ROOT}/server-rs/.config/nextest.toml" "${BUNDLE_E2E_ARGS[@]}"
+  else
+    cargo test --locked "${E2E_ARGS[@]}"
+    cargo test --locked "${BUNDLE_E2E_ARGS[@]}"
+  fi
 fi
-cargo build --manifest-path "${CARGO_MANIFEST}" \
+cargo build --locked --manifest-path "${CARGO_MANIFEST}" \
   -p af-skills-mcp --bin desk-skills \
-  -p af-desk-server --bin dump-mcp-catalog \
   -p af-desk-tools --bin af-skills-ci-helper --bin af-feature-map-check \
   -p af-skill-bundle --bin af-skills
+cargo build --locked --manifest-path "${CARGO_MANIFEST}" \
+  -p af-desk-server --features test-support \
+  --bin dump-mcp-catalog --test skill_mcp_bridge_e2e
 
 DESK_SKILLS_BIN="${TARGET_DIR}/debug/desk-skills"
 DUMP_MCP_BIN="${TARGET_DIR}/debug/dump-mcp-catalog"

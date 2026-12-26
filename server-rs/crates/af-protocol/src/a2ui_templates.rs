@@ -3,8 +3,9 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Map, Value};
 
 use crate::a2ui_express::{
-    A2UI_MAX_IDENTIFIER_LEN, A2UiCompileOptions, A2UiExpressError, A2UiRejectionCode,
-    A2UiReplayMode, compile_a2ui_express, is_forbidden_trust_field_key, validate_wire_messages,
+    A2UI_MAX_COMPONENTS, A2UI_MAX_IDENTIFIER_LEN, A2UiCompileOptions, A2UiExpressError,
+    A2UiRejectionCode, A2UiReplayMode, compile_a2ui_express, is_forbidden_trust_field_key,
+    validate_wire_messages,
 };
 
 pub const A2UI_TEMPLATE_MAX_UNVERIFIED_TEXT_CHARS: usize = 4_000;
@@ -811,10 +812,9 @@ fn cell_display_text(value: &Value) -> String {
     }
 }
 
-pub fn compile_table_a2ui_express(
-    surface_id: &str,
+fn build_table_express_source(
     block: &Value,
-) -> Result<Option<Value>, A2UiExpressError> {
+) -> Result<Option<GeneratedSurfaceSource>, A2UiExpressError> {
     let Some((container, columns)) =
         container_with_non_empty_array(block, &["columns", "tableHeaders"])
     else {
@@ -824,7 +824,6 @@ pub fn compile_table_a2ui_express(
                 "table rows require non-empty columns",
             ));
         }
-        validate_empty_block_chrome(surface_id, block, false)?;
         return Ok(None);
     };
     let title = container_str(block, container, "title").unwrap_or("표");
@@ -910,11 +909,42 @@ pub fn compile_table_a2ui_express(
         col_children.join(", "),
         declarations.join("\n")
     );
-    let generated = GeneratedSurfaceSource {
+    Ok(Some(GeneratedSurfaceSource {
         source,
         component_count,
         data_entry_count,
         max_literal_bytes,
+    }))
+}
+
+pub(crate) fn inline_report_a2ui_options(surface_id: &str) -> A2UiCompileOptions {
+    let mut options = A2UiCompileOptions::for_untrusted_model(surface_id);
+    options.work_limits.max_branch_combinations = A2UI_MAX_COMPONENTS;
+    options.work_limits.max_evaluated_bytes = 512 * 1024;
+    options
+}
+
+pub(crate) fn compile_report_table_a2ui_express(
+    surface_id: &str,
+    block: &Value,
+) -> Result<Value, A2UiExpressError> {
+    let Some(generated) = build_table_express_source(block)? else {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::InvalidProps,
+            "inline report table requires non-empty columns",
+        ));
+    };
+    let options = inline_report_a2ui_options(surface_id);
+    finalize_compiled_surface(&generated.source, &options, &HashMap::new())
+}
+
+pub fn compile_table_a2ui_express(
+    surface_id: &str,
+    block: &Value,
+) -> Result<Option<Value>, A2UiExpressError> {
+    let Some(generated) = build_table_express_source(block)? else {
+        validate_empty_block_chrome(surface_id, block, false)?;
+        return Ok(None);
     };
     let options = A2UiCompileOptions::for_untrusted_model(surface_id);
     compile_or_validate_full_surface(&generated, &options, &HashMap::new(), true)

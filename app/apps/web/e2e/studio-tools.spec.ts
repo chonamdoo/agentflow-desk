@@ -92,6 +92,7 @@ test.describe("Studio tools real server E2E", () => {
   test("imports recipe, runs bot create/run/approve, checks 409 digest conflict, and verifies valid & tampered backups", async ({
     page,
   }) => {
+    test.setTimeout(120_000);
     await openAppAndNavigateToStudios(page, server);
 
     await page.getByRole("tab", { name: "레시피" }).click();
@@ -159,8 +160,18 @@ test.describe("Studio tools real server E2E", () => {
     const runResp = await runRespPromise;
     expect(runResp.status()).toBe(201);
     const runBody = (await runResp.json()) as {
+      session?: { id: string; status: string };
       artifacts: Array<{ id: string; artifactId?: string; sha256: string }>;
     };
+    expect(runBody.session?.status).toBe("not_executed");
+    const runSessionId = runBody.session?.id ?? "";
+    expect(runSessionId).toBeTruthy();
+    await expect(page.getByTestId("studio-command-dialog")).toContainText(
+      "세션이 아직 실행되지 않았습니다.",
+    );
+    await expect(page.getByTestId("studio-command-dialog")).not.toContainText(
+      "세션이 시작되었습니다.",
+    );
     const firstArtifact = runBody.artifacts[0];
     expect(firstArtifact).toBeTruthy();
     const artifactId = firstArtifact?.artifactId ?? firstArtifact?.id ?? "";
@@ -177,6 +188,15 @@ test.describe("Studio tools real server E2E", () => {
     await expect(page.getByTestId("studio-command-error")).toBeVisible();
 
     await page.keyboard.press("Escape");
+    await page.getByRole("tab", { name: "스튜디오" }).click();
+    await page.getByTestId(`studio-card-${studioId}`).getByRole("button").click();
+    await expect(page.getByRole("tab", { name: "세션" })).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("studio-session-view")).toBeVisible();
+    await expect(page.getByTestId("studio-session-view")).toContainText("실행되지 않음");
+    await expect(page.getByTestId("context-window-pill")).toHaveCount(0);
+    await expect(page.getByLabel("모델 선택")).toHaveCount(0);
+    await expect(page.getByLabel("추론 강도")).toHaveCount(0);
+
     await page.getByRole("tab", { name: "창고" }).click();
     await expect(page.getByTestId("studio-vault-tab")).toBeVisible();
     await page.getByRole("button", { name: "확인 완료" }).first().click();
@@ -230,5 +250,158 @@ test.describe("Studio tools real server E2E", () => {
     const verifyFail = await verifyFailPromise;
     expect(verifyFail.status()).toBe(422);
     await expect(page.getByTestId("studio-backup-verify-invalid")).toBeVisible();
+
+    const evidenceDir = process.env.AF_EVIDENCE_DIR ?? process.env.AF_CAPTURE_DIR;
+    if (evidenceDir) {
+      await page.keyboard.press("Escape");
+      let expectedSessionCount = 1;
+      for (const theme of ["light", "dark"] as const) {
+        await page.setViewportSize({ width: 1280, height: 800 });
+        await page.evaluate(async (nextTheme) => {
+          await fetch("/api/settings", {
+            method: "PATCH",
+            credentials: "include",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ appearance: { theme: nextTheme, language: "ko" } }),
+          });
+        }, theme);
+        await page.reload();
+        await expect(page.locator("html")).toHaveClass(theme === "dark" ? /dark/ : /^(?!.*dark)/);
+        await expect(page.getByTestId("studio-hub")).toBeVisible();
+        await page.getByRole("tab", { name: "스튜디오" }).click();
+        const studioCard = page.getByTestId(`studio-card-${studioId}`);
+        await expect(studioCard).toBeVisible();
+        await studioCard.getByRole("button").click();
+        await expect(page.getByRole("tab", { name: "세션" })).toHaveAttribute(
+          "aria-selected",
+          "true",
+        );
+        await expect(page.getByTestId("studio-session-view")).toContainText("실행되지 않음");
+        await expect(page.getByTestId("context-window-pill")).toHaveCount(0);
+        await expect(page.getByLabel("모델 선택")).toHaveCount(0);
+        await expect(page.getByLabel("추론 강도")).toHaveCount(0);
+        for (const width of [320, 1440]) {
+          await page.setViewportSize({ width, height: 800 });
+          const overflow = await page.evaluate(
+            () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          );
+          expect(overflow, `session ${theme} ${width}px overflow`).toBe(0);
+          await page.screenshot({
+            path: `${evidenceDir}/session-${theme}-${width}.png`,
+            fullPage: false,
+            animations: "disabled",
+          });
+        }
+
+        await page.getByTestId("studio-open-command-btn").click();
+        await expect(page.getByTestId("studio-command-dialog")).toBeVisible();
+        await page.getByTestId("studio-command-input").fill(`/bot status ${studioId}`);
+        await page.getByTestId("studio-command-submit").click();
+        await expect(page.getByTestId("studio-command-result")).toContainText(
+          `E2E Launch Studio (${studioId}) — ${expectedSessionCount}`,
+        );
+
+        await page
+          .getByTestId("studio-command-input")
+          .fill(`/bot run ${studioId} Capture Episode ${theme}`);
+        await page.getByTestId("studio-command-submit").click();
+        await expect(page.getByTestId("studio-command-confirm-panel")).toBeVisible();
+        const captureRunRespPromise = page.waitForResponse(
+          (res) =>
+            res.url().endsWith("/api/studios/bot/command") && res.request().method() === "POST",
+        );
+        await page.getByTestId("studio-command-confirm-submit").click();
+        const captureRunResp = await captureRunRespPromise;
+        expect(captureRunResp.status()).toBe(201);
+        const captureRunBody = (await captureRunResp.json()) as {
+          session?: { id: string; status: string };
+        };
+        expect(captureRunBody.session?.status).toBe("not_executed");
+        expectedSessionCount += 1;
+        await expect(page.getByTestId("studio-command-dialog")).toContainText(
+          "세션이 아직 실행되지 않았습니다.",
+        );
+        await expect(page.getByTestId("studio-command-dialog")).not.toContainText(
+          "세션이 시작되었습니다.",
+        );
+        for (const width of [320, 1440]) {
+          await page.setViewportSize({ width, height: 800 });
+          const overflow = await page.evaluate(
+            () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          );
+          expect(overflow, `command ${theme} ${width}px overflow`).toBe(0);
+          await page.screenshot({
+            path: `${evidenceDir}/command-${theme}-${width}.png`,
+            fullPage: false,
+            animations: "disabled",
+          });
+        }
+        await page.keyboard.press("Escape");
+      }
+    }
+  });
+
+  test("resolves Nara SSOT tokens without overflow across light/dark and 320/1280px", async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    const unexpectedHttpErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    page.on("response", (res) => {
+      if (res.status() >= 400) {
+        unexpectedHttpErrors.push(`${res.status()} ${new URL(res.url()).pathname}`);
+      }
+    });
+    await openAppAndNavigateToStudios(page, server);
+    const outDir = process.env.AF_CAPTURE_DIR;
+    for (const theme of ["light", "dark"] as const) {
+      await page.evaluate(async (nextTheme) => {
+        await fetch("/api/settings", {
+          method: "PATCH",
+          credentials: "include",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ appearance: { theme: nextTheme, language: "ko" } }),
+        });
+      }, theme);
+      await page.reload();
+      await expect(page.getByTestId("studio-hub")).toBeVisible();
+      await expect(page.locator("html")).toHaveClass(theme === "dark" ? /dark/ : /^(?!.*dark)/);
+      const tokens = await page.evaluate(() => {
+        const s = getComputedStyle(document.documentElement);
+        return {
+          hl: s.getPropertyValue("--hl").trim(),
+          hl2: s.getPropertyValue("--hl-2").trim(),
+          sealed: s.getPropertyValue("--sealed").trim(),
+          lift1: s.getPropertyValue("--lift-1").trim(),
+          lift2: s.getPropertyValue("--lift-2").trim(),
+          lift3: s.getPropertyValue("--lift-3").trim(),
+        };
+      });
+      for (const [k, v] of Object.entries(tokens)) {
+        expect(v, `${theme} token --${k}`).not.toBe("");
+      }
+      for (const width of [320, 1280]) {
+        await page.setViewportSize({ width, height: 800 });
+        await expect(page.getByTestId("studio-hub")).toBeVisible();
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        );
+        expect(overflow, `${theme} ${width}px overflow`).toBe(0);
+        if (outDir) {
+          await page.screenshot({
+            path: `${outDir}/studios-${theme}-${width}.png`,
+            fullPage: false,
+            animations: "disabled",
+          });
+        }
+      }
+    }
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    expect(unexpectedHttpErrors).toEqual([]);
   });
 });

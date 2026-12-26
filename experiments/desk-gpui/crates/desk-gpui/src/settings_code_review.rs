@@ -1995,7 +1995,7 @@ pub fn render_code_review_settings<T: 'static>(
                     StatusTone::Idle,
                     "병렬 코드 리뷰 설정이 아직 열려 있지 않습니다",
                     Some(format!(
-                        "연결된 Desk에서 af.parallel_review 기능이 활성화되면 이 화면에서 프로젝트별 리뷰 정책을 구성할 수 있습니다. ({reason_text})"
+                        "연결된 Nara에서 af.parallel_review 기능이 활성화되면 이 화면에서 프로젝트별 리뷰 정책을 구성할 수 있습니다. ({reason_text})"
                     )),
                     palette,
                 )),

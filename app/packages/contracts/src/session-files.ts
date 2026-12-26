@@ -11,6 +11,7 @@ export const SessionFileEntry = z.object({
   path: z.string().min(1),
   kind: z.enum(["file", "dir"]),
   sizeBytes: z.int().nonnegative().optional(),
+  isExecutable: z.boolean().optional(),
 });
 export type SessionFileEntry = z.infer<typeof SessionFileEntry>;
 
@@ -39,5 +40,6 @@ export const SessionFileContent = z.object({
   binary: z.boolean(),
   /** True when only the first part of a large file was returned. */
   truncated: z.boolean(),
+  isExecutable: z.boolean().optional(),
 });
 export type SessionFileContent = z.infer<typeof SessionFileContent>;

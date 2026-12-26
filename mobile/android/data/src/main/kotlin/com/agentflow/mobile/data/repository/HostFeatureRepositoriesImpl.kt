@@ -303,7 +303,7 @@ class DeviceRepositoryImpl @Inject constructor(
     override suspend fun revokeCurrent(): Result<Unit> = runCatching {
         val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
         val response = api.revokeCurrentDevice()
-        if (!response.isSuccessful || response.body()?.revoked != true) {
+        if (response.code() != 401 && (!response.isSuccessful || response.body()?.revoked != true)) {
             val code = parseApiError(response.errorBody()?.string())?.code
             throw IllegalStateException("연결 해제 요청 실패 (HTTP ${response.code()}${code?.let { " · $it" }.orEmpty()})")
         }

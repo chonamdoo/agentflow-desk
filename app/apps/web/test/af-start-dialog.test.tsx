@@ -79,9 +79,29 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+function makeCodingClient() {
+  const client = createMockClient();
+  const origSnapshot = client.getSnapshot.bind(client);
+  vi.spyOn(client, "getSnapshot").mockImplementation(async () => {
+    const snap = await origSnapshot();
+    return {
+      ...snap,
+      providers: snap.runner.providers.map((entry) => ({
+        id: entry.id,
+        displayName: entry.displayName,
+        enabled: true,
+        capabilities: {
+          afCodingDelegation: entry.id === "claude" || entry.id === "codex",
+        },
+      })),
+    };
+  });
+  return client;
+}
+
 describe("AfStartDialog custom workflows, model/effort, and structured refusals", () => {
   it("loads compositions, previews stages, and sends selected custom composition + worker model/effort + managed", async () => {
-    const client = createMockClient();
+    const client = makeCodingClient();
     const customSelector = ".agent-flow/compositions/fast-flow.yaml";
     vi.spyOn(client, "listAfCompositions").mockResolvedValue(
       makeListResponse([
@@ -178,7 +198,7 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
   it.each([false, null, true])(
     "hides unsupported workflows with differsFromMachine=%s",
     async (differsFromMachine) => {
-      const client = createMockClient();
+      const client = makeCodingClient();
       const list = makeListResponse();
       const selector = ".agent-flow/compositions/team-flow.yaml";
       const builtin = list.builtins[0];
@@ -242,7 +262,7 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
       runs: [],
       cards: [],
     };
-    const baseSnapshot = await createMockClient().getSnapshot();
+    const baseSnapshot = await makeCodingClient().getSnapshot();
     const snapshot = {
       ...baseSnapshot,
       af: { projects: [projectState], cards: [], runs: [] },
@@ -343,7 +363,7 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
   it.each(startRefusalSamples)(
     "keeps the dialog open and explains a start the core refused: $name",
     async ({ exitCode, stdout, stderr, shows }) => {
-      const baseSnapshot = await createMockClient().getSnapshot();
+      const baseSnapshot = await makeCodingClient().getSnapshot();
       const snapshot = {
         ...baseSnapshot,
         af: {
@@ -398,7 +418,7 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
 
   it("auto-applies workflow defaults on open and workflow switch, shows badges, and preserves manual overrides", async () => {
     const customSelector = ".agent-flow/compositions/fast-flow.yaml";
-    const baseSnapshot = await createMockClient().getSnapshot();
+    const baseSnapshot = await makeCodingClient().getSnapshot();
     const snapshot = {
       ...baseSnapshot,
       settings: {
@@ -461,7 +481,9 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
     expect(screen.getByTestId("af-start-model-source-badge").textContent).toBe(
       "흐름 기본값 적용됨",
     );
-    expect(screen.getByTestId("af-start-flow-badge-core-stage1").textContent).toBe("Claude · Opus");
+    expect(screen.getByTestId("af-start-flow-badge-core-stage1").textContent).toBe(
+      "Claude Code · Opus",
+    );
     expect(screen.getByTestId("af-start-flow-badge-fast-flow").textContent).toBe("Codex");
 
     fireEvent.change(screen.getByTestId("af-task-model-select"), {
@@ -554,6 +576,12 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
     ];
     const snapshot = {
       ...baseSnapshot,
+      providers: providers.map((entry) => ({
+        id: entry.id,
+        displayName: entry.displayName,
+        enabled: true,
+        capabilities: { afCodingDelegation: true },
+      })),
       runner: {
         ...baseSnapshot.runner,
         providers,

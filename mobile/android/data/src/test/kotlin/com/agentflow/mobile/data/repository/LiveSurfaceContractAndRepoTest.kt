@@ -1,0 +1,163 @@
+package com.agentflow.mobile.data.repository
+
+import com.agentflow.mobile.core.model.LiveSurfaceFrameCodec
+import com.agentflow.mobile.core.model.LiveSurfaceInputAction
+import com.agentflow.mobile.core.model.LiveSurfaceKind
+import com.agentflow.mobile.core.model.decodeLiveSurfaceFrame
+import com.agentflow.mobile.core.model.validateLiveSurfaceText
+import com.agentflow.mobile.core.model.validateNormalizedPoint
+import com.agentflow.mobile.core.network.api.LiveSurfaceApi
+import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.core.network.realtime.LiveSurfaceServerEvent
+import com.agentflow.mobile.core.network.realtime.LiveSurfaceWsClient
+import com.agentflow.mobile.core.network.realtime.parseServerEvent
+import java.io.File
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LiveSurfaceContractAndRepoTest {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private fun fixture(name: String): JsonObject {
+        val candidates = listOf(
+            File("../../../design/fixtures/live-surface/v1/$name"),
+            File("design/fixtures/live-surface/v1/$name"),
+            File("../../design/fixtures/live-surface/v1/$name"),
+        )
+        val file = candidates.firstOrNull { it.isFile }
+            ?: error("Fixture not found: $name (cwd=${File(".").absolutePath})")
+        return json.parseToJsonElement(file.readText()).jsonObject
+    }
+
+    private fun hexToBytes(hex: String): ByteArray {
+        val len = hex.length
+        return ByteArray(len / 2) { index ->
+            hex.substring(index * 2, index * 2 + 2).toInt(16).toByte()
+        }
+    }
+
+    @Test
+    fun fixture05BinaryFrameHeaderVectorsDecodeAndRejectInvalidHeaders() {
+        val root = fixture("05-binary-frame-header.json")
+        val validHeaders = root.getValue("validHeaders").jsonArray
+        assertEquals(2, validHeaders.size)
+        validHeaders.forEach { el ->
+            val obj = el.jsonObject
+            val name = obj.getValue("name").jsonPrimitive.content
+            val headerBytes = hexToBytes(obj.getValue("hex").jsonPrimitive.content)
+            assertNull("$name empty payload", decodeLiveSurfaceFrame(headerBytes))
+            val payload = byteArrayOf(0x01, 0x02, 0x03)
+            val decoded = requireNotNull(decodeLiveSurfaceFrame(headerBytes + payload)) { name }
+            val exp = obj.getValue("header").jsonObject
+            assertEquals(name, exp.getValue("version").jsonPrimitive.int, decoded.header.version)
+            assertEquals(
+                name,
+                LiveSurfaceFrameCodec.entries.first { it.wire == exp.getValue("codec").jsonPrimitive.content },
+                decoded.header.codec,
+            )
+            assertEquals(name, exp.getValue("rotationDeg").jsonPrimitive.int, decoded.header.rotationDeg)
+            assertEquals(name, exp.getValue("generation").jsonPrimitive.long, decoded.header.generation)
+            assertEquals(name, exp.getValue("frameSeq").jsonPrimitive.long, decoded.header.frameSeq)
+            assertEquals(name, exp.getValue("timestampMs").jsonPrimitive.long, decoded.header.timestampMs)
+            assertEquals(name, exp.getValue("width").jsonPrimitive.int, decoded.header.width)
+            assertEquals(name, exp.getValue("height").jsonPrimitive.int, decoded.header.height)
+            assertTrue(name, payload.contentEquals(decoded.payload))
+        }
+
+        val invalidHeaders = root.getValue("invalidHeaders").jsonArray
+        assertEquals(7, invalidHeaders.size)
+        invalidHeaders.forEach { el ->
+            val obj = el.jsonObject
+            val name = obj.getValue("name").jsonPrimitive.content
+            assertNull(name, decodeLiveSurfaceFrame(hexToBytes(obj.getValue("hex").jsonPrimitive.content)))
+        }
+    }
+
+    @Test
+    fun inputValidationRejectsOutOfBoundsCoordinatesComposingAndOversizedText() {
+        val wsClient = LiveSurfaceWsClient(NetworkModule.provideUnauthenticatedOkHttpClient())
+        assertTrue(validateNormalizedPoint(0.5, 0.85))
+        assertFalse(validateNormalizedPoint(1.2, 0.5))
+        assertFalse(validateNormalizedPoint(0.5, -0.05))
+        assertFalse(validateNormalizedPoint(Double.NaN, 0.5))
+
+        assertNull(wsClient.encodeInputAction(LiveSurfaceInputAction.Tap(1.2, 0.5)))
+        assertNull(wsClient.encodeInputAction(LiveSurfaceInputAction.Swipe(0.2, 0.2, 0.2, 1.01, 200)))
+        assertNull(wsClient.encodeInputAction(LiveSurfaceInputAction.Text("한", composing = true)))
+        assertNotNull(validateLiveSurfaceText("한", isComposing = true))
+        assertNotNull(validateLiveSurfaceText("a".repeat(4_097), isComposing = false))
+        assertNotNull(wsClient.encodeInputAction(LiveSurfaceInputAction.Text("오늘의 운동", composing = false)))
+    }
+
+    @Test
+    fun fixture01ListAndTicketEnforceTicketScope() = runTest {
+        val root = fixture("01-rest-and-ticket.json")
+        val listJson = root.getValue("listResponse").toString()
+        val ticketJson = root.getValue("ticketResponse").toString()
+
+        val server = MockWebServer()
+        server.start()
+        try {
+            val hosts = FakeHostRepository()
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            hosts.activeProfile.value = requireNotNull(hosts.activeProfile.value).copy(baseUrl = baseUrl)
+            val registry = ActiveHostRegistry().apply { update(baseUrl, "tok-1") }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideRetrofit(client, json).create(LiveSurfaceApi::class.java)
+            val repo = LiveSurfaceRepositoryImpl(hosts, api, LiveSurfaceWsClient(client))
+
+            server.enqueue(MockResponse().setResponseCode(200).setBody(listJson))
+            val surfaces = repo.listSurfaces("sess-001").getOrThrow()
+            val listReq = server.takeRequest()
+            assertEquals("GET /api/sessions/sess-001/live-surfaces", "${listReq.method} ${listReq.path}")
+            assertEquals(3, surfaces.size)
+            assertEquals(LiveSurfaceKind.ANDROID, surfaces[0].kind)
+            assertTrue(surfaces[0].actions.back)
+            assertFalse(surfaces[1].actions.back)
+            assertTrue(surfaces[2].actions.back)
+
+            val readyEvent = parseServerEvent(
+                """{"type":"ready","surfaceId":"surf-and-001","state":"live","generation":1,"controlEpoch":2,"controlOwner":"agent","canControl":true,"actions":{"tap":true,"swipe":true,"unicodeText":false,"home":true,"back":false,"enter":true}}""",
+                json,
+            ) as LiveSurfaceServerEvent.Ready
+            val parsedActions = requireNotNull(readyEvent.actions)
+            assertTrue(parsedActions.tap)
+            assertTrue(parsedActions.swipe)
+            assertFalse(parsedActions.unicodeText)
+            assertTrue(parsedActions.home)
+            assertFalse(parsedActions.back)
+            assertTrue(parsedActions.enter)
+
+            server.enqueue(MockResponse().setResponseCode(200).setBody(ticketJson))
+            val ticket = repo.issueTicket("surf-and-001").getOrThrow()
+            val ticketReq = server.takeRequest()
+            assertEquals("POST /api/live-surfaces/surf-and-001/ticket", "${ticketReq.method} ${ticketReq.path}")
+            assertEquals("live_surface", ticket.ticketScope)
+
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"surfaceId":"surf-and-001","ticket":"bad","wsPath":"/ws","expiresAt":"","ttlSecs":30,"ticketScope":"general_ws","canControl":false}""",
+                ),
+            )
+            assertTrue(repo.issueTicket("surf-and-001").isFailure)
+        } finally {
+            server.shutdown()
+        }
+    }
+}

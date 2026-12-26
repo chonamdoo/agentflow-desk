@@ -223,7 +223,7 @@ class NotificationDeepLinkFlowAndNotifierTest {
         assertEquals(NotificationCompat.VISIBILITY_PRIVATE, posted.visibility)
         assertNotNull(posted.publicVersion)
         assertEquals(
-            "AgentFlow · 확인 필요",
+            "Nara · 확인 필요",
             posted.publicVersion.extras.getCharSequence(NotificationCompat.EXTRA_TITLE)?.toString(),
         )
         val pendingIntent = Shadows.shadowOf(posted.contentIntent).savedIntent

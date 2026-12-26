@@ -21,6 +21,7 @@ import com.agentflow.mobile.data.repository.EvidenceImageRepositoryImpl
 import com.agentflow.mobile.data.repository.GenUiRepositoryImpl
 import com.agentflow.mobile.data.repository.HealthStudioRepositoryImpl
 import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
+import com.agentflow.mobile.data.repository.OutboundSendRepositoryImpl
 import com.agentflow.mobile.data.repository.PushRegistrationRepositoryImpl
 import com.agentflow.mobile.data.repository.QuickInstructionRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionRecoveryRepositoryImpl
@@ -40,10 +41,12 @@ import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
 import com.agentflow.mobile.data.repository.EstopRepositoryImpl
 import com.agentflow.mobile.data.repository.HostConnectionRepositoryImpl
 import com.agentflow.mobile.data.repository.HostModeRepositoryImpl
+import com.agentflow.mobile.data.repository.LiveSurfaceRepositoryImpl
 import com.agentflow.mobile.data.repository.QaRepositoryImpl
 import com.agentflow.mobile.data.repository.RoomRepositoryImpl
 import com.agentflow.mobile.data.repository.SharedPrefsGenUiHoldArchive
 import com.agentflow.mobile.data.repository.SharedPrefsQaResumeStore
+import com.agentflow.mobile.domain.approval.OutboundSendRepository
 import com.agentflow.mobile.domain.repository.AccountFailoverRepository
 import com.agentflow.mobile.domain.repository.AfActionRepository
 import com.agentflow.mobile.domain.repository.ApprovalRepository
@@ -68,6 +71,7 @@ import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.EstopRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostModeRepository
+import com.agentflow.mobile.domain.repository.LiveSurfaceRepository
 import com.agentflow.mobile.domain.repository.PersonalAssistRepository
 import com.agentflow.mobile.domain.repository.QaRepository
 import com.agentflow.mobile.domain.repository.QaResumeStore
@@ -103,6 +107,10 @@ abstract class DataModule {
     abstract fun bindApprovalRepository(
         impl: ApprovalRepositoryImpl,
     ): ApprovalRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindOutboundSendRepository(impl: OutboundSendRepositoryImpl): OutboundSendRepository
 
     @Binds
     @Singleton
@@ -249,4 +257,8 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindAfParityRepository(impl: AfParityRepositoryImpl): AfParityRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindLiveSurfaceRepository(impl: LiveSurfaceRepositoryImpl): LiveSurfaceRepository
 }

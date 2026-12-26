@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.SessionMessageTurnState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.WaitingKind
 import com.agentflow.mobile.core.network.dto.AfCardDto
@@ -24,7 +25,9 @@ import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
 import com.agentflow.mobile.core.network.dto.UsageReportDto
 import com.agentflow.mobile.core.network.dto.ProjectDto
+import com.agentflow.mobile.core.network.dto.QueuedMessageDto
 import com.agentflow.mobile.core.network.dto.SessionDto
+import com.agentflow.mobile.core.network.dto.SessionWindowResponseDto
 import kotlinx.serialization.json.Json
 import java.time.ZoneOffset
 import org.junit.Assert.assertEquals
@@ -34,6 +37,76 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DeskMappersTest {
+    private fun message(id: String, position: Int, thread: String = "t-root") =
+        """{"sessionId":"s1","threadId":"$thread","turnId":"turn-$id","position":$position,""" +
+            """"item":{"id":"$id","kind":"user_message","input":{"text":"$id"}}}"""
+
+    private fun window(older: List<String>, latest: List<String>, earlierTurns: Int, hasMore: Boolean) =
+        DeskMappers.mapSessionWindow(
+            Json { ignoreUnknownKeys = true }.decodeFromString(
+                SessionWindowResponseDto.serializer(),
+                """{"session":{"id":"s1","provider":"zz-local-llm"},"items":[${latest.joinToString(",")}],""" +
+                    """"focused":{"items":[${older.joinToString(",")}]},"earlierTurns":$earlierTurns,"hasMoreTurns":$hasMore}""",
+            ),
+            "s1",
+        )
+
+    @Test
+    fun aFarSearchHitComesWithAGapBeforeTheRecentTurns() {
+        val detail = window(listOf(message("old", 1)), listOf(message("new1", 50), message("new2", 51)), 5, true)
+        assertEquals(listOf("old", "new1", "new2"), detail.messages.map { it.messageId })
+        assertEquals("new1", detail.resumesAtMessageId)
+        assertTrue(detail.hasEarlierTurns)
+    }
+
+    @Test
+    fun noGapLineWhenNoTurnWasSkipped() {
+        val onlyOne = window(listOf(message("old", 1)), listOf(message("new", 9)), 1, true)
+        assertNull(onlyOne.resumesAtMessageId)
+        assertFalse(onlyOne.hasEarlierTurns)
+        val touching = window(listOf(message("old", 8)), listOf(message("new", 9)), 3, true)
+        assertNull(touching.resumesAtMessageId)
+        assertTrue(touching.hasEarlierTurns)
+        val recentOnly = window(emptyList(), listOf(message("new", 9)), 0, false)
+        assertNull(recentOnly.resumesAtMessageId)
+        assertFalse(recentOnly.hasEarlierTurns)
+    }
+
+    @Test
+    fun aHitInsideAHelpersTurnComesWithItsTurn() {
+        val older = listOf(message("root", 1), message("child-hit", 2, "t-child"))
+        val detail = window(older, listOf(message("new", 90)), 4, true)
+        assertTrue(detail.messages.any { it.messageId == "child-hit" })
+        assertEquals("new", detail.resumesAtMessageId)
+    }
+
+    @Test
+    fun sessionWindowMergesFocusedAndRecentTurnsAndQueuedMessages() {
+        val dto = Json { ignoreUnknownKeys = true }.decodeFromString(
+            SessionWindowResponseDto.serializer(),
+            """{"session":{"id":"s1","provider":"zz-local-llm"},""" +
+                """"turns":[{"id":"turn-q","status":"queued"}],""" +
+                """"items":[${message("q", 10)}],""" +
+                """"focused":{"turns":[{"id":"turn-old","status":"cancelled"}],"items":[${message("old", 1)}]},""" +
+                """"earlierTurns":4,"hasMoreTurns":true}""",
+        )
+        val queued = listOf(
+            QueuedMessageDto(
+                id = "qm-1",
+                sessionId = "s1",
+                input = Json.parseToJsonElement("""{"text":"대기 중 질문"}"""),
+                sender = "owner",
+                createdAt = "2026-12-26T00:00:00Z",
+                editable = true,
+            ),
+        )
+        val detail = DeskMappers.mapSessionWindow(dto, "s1", queued)
+        assertEquals(SessionMessageTurnState.CANCELLED, detail.messages.first { it.messageId == "old" }.turnState)
+        assertEquals(SessionMessageTurnState.QUEUED, detail.messages.first { it.messageId == "q" }.turnState)
+        assertEquals(listOf("qm-1"), detail.queuedMessages.map { it.messageId })
+        assertEquals("대기 중 질문", detail.queuedMessages.single().text)
+    }
+
     @Test
     fun missingAndUnpricedCostsStayUnknownButReportedZeroIsReal() {
         fun usage(totals: String) = DeskMappers.mapUsage(
@@ -50,24 +123,30 @@ class DeskMappersTest {
 
     @Test
     fun identicalNamesDoNotMixSessionsOrResurfaceArchivedWork() {
+        val sessions = listOf(
+            SessionDto("one", "a", role = "agent"),
+            SessionDto("two", "b", role = "pm"),
+            SessionDto("three", "a", status = "archived"),
+            SessionDto("four", "b", archivedAt = "2026-11-20"),
+            SessionDto("five", "c"),
+            SessionDto("   ", "a"),
+        )
         val projects = DeskMappers.mapRegisteredProjects(
             listOf(
                 ProjectDto("a", "같은 이름", pinned = true),
                 ProjectDto("b", "같은 이름"),
                 ProjectDto("c", "같은 이름", archivedAt = "2026-11-20"),
             ),
-            listOf(
-                SessionDto("one", "a", role = "agent"),
-                SessionDto("two", "b", role = "pm"),
-                SessionDto("three", "a", status = "archived"),
-                SessionDto("four", "b", archivedAt = "2026-11-20"),
-                SessionDto("five", "c"),
-            ),
+            sessions,
         ).associateBy { it.projectId }
         assertEquals(setOf("a", "b"), projects.keys)
         assertTrue(projects.getValue("a").pinned)
         assertEquals("one", projects.getValue("a").sessions.single().sessionId)
         assertEquals("two", projects.getValue("b").sessions.single().sessionId)
+        assertEquals(
+            setOf("one", "two", "three", "four", "five"),
+            DeskMappers.mapKnownSessionIds(sessions),
+        )
     }
 
     @Test
@@ -167,6 +246,10 @@ class DeskMappersTest {
         assertFalse(busy.accepted)
         assertEquals("잠시 바쁨 · 잠시 후 다시 시도하세요", busy.detail)
         assertEquals(AfExitCode.BUSY, DeskMappers.mapAfExit("a", 0, timedOut = true).exitCode)
+        val missingTimedOut = DeskMappers.mapAfExit("a", null, timedOut = true)
+        assertFalse(missingTimedOut.accepted)
+        assertTrue(missingTimedOut.awaitingSnapshot)
+        assertEquals("결과를 확인하지 못했어요. 접수됐을 수 있으니 새 상태를 확인해 주세요.", missingTimedOut.detail)
         assertEquals(AfExitCode.CONFIG_ERROR, DeskMappers.mapAfExit("a", 78, timedOut = false).exitCode)
         assertTrue(DeskMappers.mapAfExit("a", 4, timedOut = false).accepted)
         assertFalse(DeskMappers.mapAfExit("a", 2, timedOut = false).accepted)
@@ -575,6 +658,20 @@ class DeskMappersTest {
     }
 
     @Test
+    fun factoryWorkerRefusalTitleIsShownForAProviderTheAppHasNeverSeen() {
+        val title = "데모: 등록되지 않은 프로바이더예요: provider-from-the-future. 다른 프로바이더를 골라 주세요."
+        val dto = Json { ignoreUnknownKeys = true }.decodeFromString(
+            InboxItemDto.serializer(),
+            """{"id":"factory:p1:worker:provider-from-the-future:unknown_provider","kind":"message","status":"open","title":"$title","body":"공장이 새 작업을 시작하지 않아요.","projectId":"p1","createdAt":"2026-12-22T00:00:00Z"}""",
+        )
+        val entry = DeskMappers.mapNotification(dto)
+        assertEquals(title, entry.title)
+        assertTrue(entry.isOpen)
+        assertFalse(entry.isError)
+        assertTrue(entry.kindTag.isNotBlank())
+    }
+
+    @Test
     fun attachStalledInboxItemDecodesToNeedsYouToneAndUnknownKindFallsBackSafely() {
         val json = Json { ignoreUnknownKeys = true }
         val stalledDto = json.decodeFromString(
@@ -598,5 +695,75 @@ class DeskMappersTest {
         assertEquals("알림", unknown.kindTag)
         assertEquals("알림", unknown.title)
         assertFalse(unknown.isError)
+    }
+
+    @Test
+    fun skillScriptApprovalDecodesServerPayloadAndKeepsPlainApprovalUnchanged() {
+        val json = Json { ignoreUnknownKeys = true }
+        val payloadSha = "d".repeat(64)
+        val treeSha = "e".repeat(64)
+        val fileSha = "f".repeat(64)
+        val scriptDto = json.decodeFromString(
+            com.agentflow.mobile.core.network.dto.BotApprovalDto.serializer(),
+            """
+            {
+              "approvalId": "apr-script-1",
+              "cardId": "apr:apr-script-1",
+              "kind": "approval",
+              "botId": "bot-a",
+              "botName": "Script Bot",
+              "runId": "run-1",
+              "actionId": "skill_script:sk-script",
+              "actionClass": "write_scoped",
+              "descriptor": {
+                "tool": "skill_script",
+                "actionClass": "write_scoped",
+                "target": "Script Skill"
+              },
+              "reversible": false,
+              "tainted": true,
+              "payloadSha256": "$payloadSha",
+              "policyEpoch": 3,
+              "status": "pending",
+              "createdAt": 1797077379232,
+              "expiresAt": "2026-12-12T12:24:39.232Z",
+              "approvedAt": null,
+              "consumedAt": null,
+              "approvedBy": null,
+              "channel": null,
+              "source": "bot_approval",
+              "isAfItem": false,
+              "questionOptions": [],
+              "skillScript": {
+                "skillId": "sk-script",
+                "skillName": "Script Skill",
+                "treeSha256": "$treeSha",
+                "files": [
+                  { "relPath": "scripts/run.sh", "sha256": "$fileSha", "bytes": 7 }
+                ],
+                "keptUntil": "content_or_policy_change"
+              }
+            }
+            """.trimIndent(),
+        )
+        val mapped = DeskMappers.mapApproval(scriptDto, null)
+        val script = mapped.skillScript!!
+        assertEquals("sk-script", script.skillId)
+        assertEquals("Script Skill", script.skillName)
+        assertEquals(treeSha, script.treeSha256)
+        assertEquals("content_or_policy_change", script.keptUntil)
+        assertEquals(1, script.files.size)
+        assertEquals("scripts/run.sh", script.files[0].relPath)
+        assertEquals(fileSha, script.files[0].sha256)
+        assertEquals(7L, script.files[0].bytes)
+        assertEquals(ActionClass.WRITE_LOCAL, mapped.descriptor.actionClass)
+
+        val card = DeskMappers.mapBoard(null, listOf(mapped), now).single()
+        assertEquals("Script Skill", card.title)
+        assertEquals("스크립트 스킬", card.kindTag)
+        assertFalse(card.title.contains("skill_script"))
+
+        val plain = DeskMappers.mapApproval(scriptDto.copy(skillScript = null), null)
+        assertNull(plain.skillScript)
     }
 }

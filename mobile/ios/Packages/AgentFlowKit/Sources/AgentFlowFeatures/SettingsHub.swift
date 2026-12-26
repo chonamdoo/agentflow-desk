@@ -58,6 +58,27 @@ enum DeskPreference: String, CaseIterable, Identifiable {
         }
     }
 
+    var symbolName: String {
+        switch self {
+        case .general: "slider.horizontal.3"
+        case .notifications: "bell"
+        case .shortcuts: "keyboard"
+        case .accounts: "person.crop.circle"
+        case .codeReview: "chevron.left.forwardslash.chevron.right"
+        case .approvedMemory: "brain"
+        case .personalDevice: "iphone"
+        case .images: "photo"
+        case .permissions: "lock.shield"
+        case .bots: "person.2"
+        case .connectors: "link"
+        case .flow: "arrow.triangle.branch"
+        case .usage: "chart.bar"
+        case .device: "desktopcomputer"
+        case .diagnostics: "wrench.and.screwdriver"
+        case .about: "info.circle"
+        }
+    }
+
     func title(utilityModelAvailable: Bool) -> String {
         self == .images && utilityModelAvailable ? "이미지와 보조 모델" : rawValue
     }
@@ -130,7 +151,7 @@ final class SettingsModelLoader {
             } catch {
                 guard !Task.isCancelled, self?.current == request,
                       request.scope == DirectoryScope(connection.state), request.session.accepts(connection, error: error) else { return }
-                self?.outcome = .failed((error as? DomainError)?.userFacingMessageKo ?? "Desk 연결을 확인하세요.")
+                self?.outcome = .failed((error as? DomainError)?.userFacingMessageKo ?? "Nara 연결을 확인하세요.")
             }
         }
         task = next
@@ -198,7 +219,13 @@ struct SettingsHub: View {
                     if matches.count == 1, let first = matches.first { select(first) }
                 }
                 if matches.isEmpty {
-                    EmptyStateCard(title: "검색 결과가 없습니다", detail: "다른 설정 이름을 입력하세요.", actionTitle: "검색어 지우기") { query = "" }
+                    NaraNote(
+                        message: "검색 결과가 없습니다",
+                        reason: "다른 설정 이름을 입력하세요.",
+                        tone: .neutral,
+                        actionTitle: "검색어 지우기",
+                        onAction: { query = "" }
+                    )
                 }
                 ForEach(DeskPreference.Group.allCases, id: \.self) { group in
                     let rows = matches.filter { $0.group == group }
@@ -206,11 +233,16 @@ struct SettingsHub: View {
                         SectionHeading(text: group.rawValue)
                         VStack(spacing: 0) {
                             ForEach(rows) { item in
-                                Button { select(item) } label: {
-                                    NavRowLabel(title: item.title(utilityModelAvailable: images.utilityModelAvailable), subtitle: item.detail)
+                                NaraRow(
+                                    title: item.title(utilityModelAvailable: images.utilityModelAvailable),
+                                    subtitle: item.detail,
+                                    action: { select(item) }
+                                ) {
+                                    Image(systemName: item.symbolName)
+                                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                                        .foregroundStyle(palette.fg2)
                                 }
-                                .buttonStyle(TactileCardButtonStyle())
-                                if item != rows.last { Divider() }
+                                if item != rows.last { Divider().overlay(palette.line) }
                             }
                         }
                         .agentFlowCard()
@@ -276,16 +308,28 @@ struct PreferenceControls: View {
     @ViewBuilder var body: some View {
         switch page {
         case .general:
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                Picker("테마", selection: $appearance) {
-                    Text("시스템").tag("system")
-                    Text("밝게").tag("light")
-                    Text("어둡게").tag("dark")
-                }.pickerStyle(.segmented)
-                LabeledContent("표시 언어", value: "한국어")
-                Toggle("후속 제안 표시", isOn: $suggestions)
-                Text("예시를 선택하면 입력창에만 채워지고 보내기 전까지 전송되지 않습니다.").font(.footnote).foregroundStyle(.secondary)
-            }.padding().agentFlowCard()
+            NaraForm(
+                summaryLine: "예시를 선택하면 입력창에만 채워지고 보내기 전까지 전송되지 않습니다.",
+                saveTitle: nil
+            ) {
+                NaraFormRow(label: "테마") {
+                    Picker("테마", selection: $appearance) {
+                        Text("시스템").tag("system")
+                        Text("밝게").tag("light")
+                        Text("어둡게").tag("dark")
+                    }
+                    .pickerStyle(.segmented)
+                }
+                NaraFormRow(label: "표시 언어") {
+                    Text("한국어")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(.secondary)
+                }
+                NaraFormRow(label: "후속 제안 표시") {
+                    Toggle("후속 제안 표시", isOn: $suggestions)
+                        .labelsHidden()
+                }
+            }
         case .accounts:
             Picker("모델 및 계정 탭", selection: $accountsSubTab) {
                 Text("연결 계정").tag("accounts")
@@ -376,6 +420,7 @@ struct PreferenceControls: View {
 }
 
 struct ImagePreferences: View {
+    @Environment(\.providerDirectory) private var providers
     let settings: WorkspaceClient.ModelSettings?
     let failure: String?
     let retry: () -> Void
@@ -405,7 +450,7 @@ struct ImagePreferences: View {
                 ])
                 if utilityModelAvailable {
                     KeyValueCard(rows: [
-                        ("보조 모델 제공자", settings.utilityModel?.provider ?? "정보 없음"),
+                        ("보조 모델 제공자", settings.utilityModel?.provider.map { providers.name(for: $0) } ?? "정보 없음"),
                         ("보조 모델", settings.utilityModel?.model ?? "지정 안 됨")
                     ])
                 }

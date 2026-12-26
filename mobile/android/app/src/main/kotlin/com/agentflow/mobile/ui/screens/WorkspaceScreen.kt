@@ -16,7 +16,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -31,23 +30,27 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.Dp
 import com.agentflow.mobile.core.designsystem.components.AgentFlowSegmentedTabs
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.FilterPill
-import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
-import com.agentflow.mobile.core.designsystem.components.NoticeBox
-import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
-import com.agentflow.mobile.core.designsystem.components.SettingsRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowProjectMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionSummary
@@ -57,14 +60,12 @@ import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.navigation.ProjectStart
-import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.ui.components.NavigationGroupRow
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private enum class ProjectList(val label: String) { ALL("전체"), RECENT("최근"), PINNED("고정") }
 private enum class ProjectTab(val label: String) {
     OVERVIEW("개요"), TASKS("이슈 · PR"), BOTS("담당 봇"),
     RECORDS("Git · 터미널"), ARCHIVE("보관함"), ENV("환경 설정"), GIT("연결"),
@@ -73,7 +74,7 @@ private val projectTabs = listOf(ProjectTab.OVERVIEW, ProjectTab.TASKS, ProjectT
 private val projectTools = ProjectTab.entries.filterNot { it in projectTabs }
 internal enum class ProjectForm(val label: String) {
     ADD("프로젝트 추가"), NAME("프로젝트 이름 변경"), START("새 작업"), RENAME("대화 이름 변경"),
-    ARCHIVE("대화 보관"), RESTORE("대화 복원"), ENV("프로젝트 환경"), DISCONNECT("GitHub 연결 해제"), VISION("프로젝트 비전"),
+    ARCHIVE("대화 보관"), ENV("프로젝트 환경"), DISCONNECT("GitHub 연결 해제"), VISION("프로젝트 비전"),
 }
 
 @Composable
@@ -90,6 +91,9 @@ internal fun WorkspaceScreen(
     onSearch: () -> Unit,
     onRequest: (String) -> Unit,
     onSession: (String, String) -> Unit,
+    onOpenArchivedSession: (ProjectSessionSummary, String) -> Unit = { session, projectName ->
+        onSession(session.sessionId, projectName)
+    },
     onEvidence: (String) -> Unit,
     onModels: suspend (String) -> Result<List<ChatModelOption>>,
     modifier: Modifier = Modifier,
@@ -99,23 +103,34 @@ internal fun WorkspaceScreen(
     onAllWork: () -> Unit,
     selectedNewChatAccounts: Map<ProviderId, String> = emptyMap(),
     onAddProjectAf: (suspend (String) -> Result<String>)? = null,
+    onCreateEmptyProject: (suspend (String, String?) -> Result<EmptyProjectOutcome>)? = null,
+    lastReadEpochMs: Long,
 ) {
-    val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
+    val tokens = AgentFlowTokens.colors
+    val canRefreshModels = MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
+    val writable = online && canRefreshModels
     var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
     var managing by rememberSaveable { mutableStateOf(false) }
     var showTools by rememberSaveable { mutableStateOf(false) }
-    var filter by rememberSaveable { mutableStateOf(ProjectList.ALL) }
+    var filter by rememberSaveable { mutableStateOf(ProjectListFilter.ALL) }
+    var conversationFilter by rememberSaveable { mutableStateOf(ConversationFilter.ALL) }
+    var expandNeedsYou by rememberSaveable { mutableStateOf(false) }
+    var expandRunning by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var pins by remember(host.id) { mutableStateOf(workspace.pins(host)) }
     var form by remember { mutableStateOf<ProjectForm?>(null) }
     var target by remember { mutableStateOf<ProjectSessionSummary?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var busyEmptyProject by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var emptyConflict by remember { mutableStateOf<EmptyProjectOutcome.AlreadyExists?>(null) }
+    var createdProject by remember(host.id) { mutableStateOf<Pair<String, String>?>(null) }
     var revision by remember { mutableStateOf(0) }
     var kept by remember(host.id, selected) { mutableStateOf<String?>(null) }
     val coroutine = rememberCoroutineScope()
     val project = snapshot.projects.find { it.projectId == selected }
     fun open(id: String?) {
+        if (createdProject?.first != id) createdProject = null
         onSelectProject(id)
         tab = ProjectTab.OVERVIEW
         managing = false
@@ -125,11 +140,56 @@ internal fun WorkspaceScreen(
         target = session
         form = next
         error = null
+        emptyConflict = null
+    }
+    fun createEmptyProject(name: String) {
+        val create = onCreateEmptyProject ?: return
+        if (busy || !writable) return
+        busy = true
+        busyEmptyProject = true
+        error = null
+        emptyConflict = null
+        kept = null
+        coroutine.launch {
+            try {
+                create(name, null).onSuccess { outcome ->
+                    when (outcome) {
+                        is EmptyProjectOutcome.Created -> {
+                            val receipt = outcome.receipt
+                            createdProject = receipt.projectId to receipt.projectPath
+                            show(null)
+                            revision++
+                            onRefresh()
+                            query = ""
+                            filter = ProjectListFilter.ALL
+                            conversationFilter = ConversationFilter.ALL
+                            open(receipt.projectId)
+                        }
+                        is EmptyProjectOutcome.AlreadyExists -> {
+                            emptyConflict = outcome
+                            if (outcome.snapshotChecked) onRefresh()
+                        }
+                    }
+                }.onFailure { error = it.message }
+            } finally {
+                busy = false
+                busyEmptyProject = false
+            }
+        }
+    }
+    fun openExistingProject(id: String) {
+        show(null)
+        query = ""
+        filter = ProjectListFilter.ALL
+        conversationFilter = ConversationFilter.ALL
+        open(id)
     }
     fun apply(change: WorkspaceEdit) {
         if (busy || !writable) return
         busy = true
+        busyEmptyProject = false
         error = null
+        emptyConflict = null
         kept = null
         coroutine.launch {
             try {
@@ -143,7 +203,13 @@ internal fun WorkspaceScreen(
                     revision++
                     onRefresh()
                     when (change) {
-                        is WorkspaceEdit.Add -> { query = ""; filter = ProjectList.ALL; open(id) }
+                        is WorkspaceEdit.Add -> {
+                            createdProject = null
+                            query = ""
+                            filter = ProjectListFilter.ALL
+                            conversationFilter = ConversationFilter.ALL
+                            open(id)
+                        }
                         is WorkspaceEdit.Start -> onSession(id, project?.name.orEmpty())
                         else -> Unit
                     }
@@ -157,48 +223,167 @@ internal fun WorkspaceScreen(
         if (selected == null) onBack() else open(null)
     }
     BackHandler(selected != null, onBack = ::back)
-    val projects = remember(snapshot.projects, query, filter, pins) {
-        val term = query.trim()
-        val matched = snapshot.projects.map { p -> p to p.activeProjectSessions() }.filter { (p, sessions) ->
-            p.name.contains(term, true) || sessions.any { it.title.contains(term, true) }
-        }
-        when (filter) {
-            ProjectList.ALL -> matched.sortedByDescending { it.first.pinned }
-            ProjectList.RECENT -> matched.filter { it.second.isNotEmpty() }.sortedByDescending { it.second.maxOf { session -> session.updatedAtEpochMs } }
-            ProjectList.PINNED -> matched.filter { (p, sessions) -> p.pinned || sessions.any { it.sessionId in pins } }
-        }
+    val projection = remember(
+        snapshot.projects,
+        snapshot.notifications,
+        snapshot.approvals,
+        query,
+        conversationFilter,
+        filter,
+        pins,
+        lastReadEpochMs,
+    ) {
+        projectWorkspaceSessions(
+            projects = snapshot.projects,
+            notifications = snapshot.notifications,
+            approvals = snapshot.approvals,
+            query = query,
+            conversationFilter = conversationFilter,
+            projectFilter = filter,
+            pins = pins,
+            lastReadEpochMs = lastReadEpochMs,
+        )
     }
+    val projects = projection.filteredProjects
     Box(modifier.fillMaxSize()) {
         Row(Modifier.fillMaxSize()) {
             if (splitProjects || selected == null) {
                 ScreenList(
                     if (splitProjects) Modifier.width(AgentFlowProjectMetrics.listWidth) else Modifier.weight(1f),
-                    spacing = androidx.compose.ui.unit.Dp.Hairline,
+                    spacing = Dp.Hairline,
                 ) {
                     item {
-                        if (start == ProjectStart.LIST) ProjectListHeader(onOpenDrawer)
-                        else BackHeader(onBack = ::back, title = start.title, subtitle = "${snapshot.projects.size}개")
+                        if (start == ProjectStart.LIST) {
+                            ProjectListHeader(onOpenDrawer)
+                        } else {
+                            BackHeader(onBack = ::back, title = start.title, subtitle = "${snapshot.projects.size}개")
+                        }
                         SearchInput("프로젝트 · 대화 이름 검색", query, { query = it })
+                        NaraConversationFilterCapsules(
+                            selectedFilter = conversationFilter,
+                            counts = projection.counts,
+                            onSelect = { conversationFilter = it },
+                            modifier = Modifier.padding(top = AgentFlowSpacing.s2u),
+                        )
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             TextButton(onSearch) { Text("전체 대화 검색") }
                             TextButton(
                                 onClick = { showTools = !showTools },
                                 modifier = Modifier.semantics { stateDescription = if (showTools) "펼쳐짐" else "접힘" },
                             ) {
-                                Text(if (filter == ProjectList.ALL) "필터 및 작업" else "필터 · ${filter.label}")
+                                Text(if (filter == ProjectListFilter.ALL) "필터 및 작업" else "필터 · ${filter.label}")
                             }
                         }
                         if (showTools) {
-                            WorkspaceChoices(ProjectList.entries, filter, { it.label }, { filter = it })
+                            WorkspaceChoices(ProjectListFilter.entries, filter, { it.label }, { filter = it })
                             Row(Modifier.horizontalScroll(rememberScrollState())) {
                                 TextButton({ show(ProjectForm.ADD) }, enabled = writable && !busy) { Text("프로젝트 추가") }
                                 TextButton(onAllWork) { Text("전체 작업 · PR") }
                             }
                         }
-                        if (!online) TextButton(onRefresh) { Text("연결 오류 · 다시 시도") }
+                        if (!online) {
+                            NaraNote(
+                                title = "연결 오류",
+                                reason = "읽던 목록은 그대로 남아 있어요.",
+                                actionLabel = "다시 시도",
+                                onAction = onRefresh,
+                                isError = true,
+                            )
+                        }
+                    }
+                    if (projection.needsYou.isNotEmpty()) {
+                        val shown = if (expandNeedsYou) projection.needsYou else projection.needsYou.take(PRIORITY_GROUP_LIMIT)
+                        val hiddenCount = projection.needsYou.size - shown.size
+                        item(key = "group-needs-you-header") {
+                            SectionLabel(
+                                "확인 필요 ${projection.needsYou.size}",
+                                Modifier.padding(top = AgentFlowSpacing.s2u, bottom = AgentFlowSpacing.s1u)
+                                    .testTag("project-group-needs-you"),
+                            )
+                        }
+                        items(shown, key = { "need:${it.session.sessionId}" }) { item ->
+                            val subtitle = listOfNotNull(item.project.name, item.requestTitle).joinToString(" · ")
+                            NaraRow(
+                                title = item.session.title,
+                                subtitle = subtitle,
+                                trailing = "확인 필요",
+                                trailingIsWaitingCount = true,
+                                state = NaraLoadState.WAITING,
+                                onClick = { onSession(item.session.sessionId, item.project.name) },
+                                modifier = Modifier.testTag("priority-need-${item.session.sessionId}"),
+                            )
+                        }
+                        if (projection.needsYou.size > PRIORITY_GROUP_LIMIT) {
+                            item(key = "group-needs-you-more") {
+                                TextButton(
+                                    onClick = { expandNeedsYou = !expandNeedsYou },
+                                    modifier = Modifier.testTag("project-group-needs-you-toggle"),
+                                ) {
+                                    Text(if (expandNeedsYou) "접기" else "${hiddenCount}개 더 보기")
+                                }
+                            }
+                        }
+                    }
+                    if (projection.running.isNotEmpty()) {
+                        val shown = if (expandRunning) projection.running else projection.running.take(PRIORITY_GROUP_LIMIT)
+                        val hiddenCount = projection.running.size - shown.size
+                        item(key = "group-running-header") {
+                            SectionLabel(
+                                "진행 중 ${projection.running.size}",
+                                Modifier.padding(top = AgentFlowSpacing.s2u, bottom = AgentFlowSpacing.s1u)
+                                    .testTag("project-group-running"),
+                            )
+                        }
+                        items(shown, key = { "run:${it.session.sessionId}" }) { item ->
+                            NaraRow(
+                                title = item.session.title,
+                                subtitle = item.project.name,
+                                trailing = item.session.statusLabelKo,
+                                state = NaraLoadState.RUNNING,
+                                onClick = { onSession(item.session.sessionId, item.project.name) },
+                                modifier = Modifier.testTag("priority-run-${item.session.sessionId}"),
+                            )
+                        }
+                        if (projection.running.size > PRIORITY_GROUP_LIMIT) {
+                            item(key = "group-running-more") {
+                                TextButton(
+                                    onClick = { expandRunning = !expandRunning },
+                                    modifier = Modifier.testTag("project-group-running-toggle"),
+                                ) {
+                                    Text(if (expandRunning) "접기" else "${hiddenCount}개 더 보기")
+                                }
+                            }
+                        }
+                    }
+                    item {
                         SectionLabel("프로젝트 ${projects.size}개", Modifier.padding(vertical = AgentFlowSpacing.s2u))
                     }
-                    if (projects.isEmpty()) item { Text(if (snapshot.projects.isEmpty()) "등록된 프로젝트가 없습니다" else "검색 결과가 없습니다") }
+                    if (conversationFilter != ConversationFilter.ALL && projection.matchedSessionCount == 0) {
+                        item(key = "empty-filtered-conversations") {
+                            NaraNote(
+                                title = "맞는 대화가 없어요.",
+                                actionLabel = "전체 보기",
+                                onAction = { conversationFilter = ConversationFilter.ALL },
+                                modifier = Modifier.testTag("project-filter-empty"),
+                            )
+                        }
+                    } else if (projects.isEmpty()) {
+                        item {
+                            if (snapshot.projects.isEmpty()) {
+                                Text("등록된 프로젝트가 없습니다", color = tokens.fg3)
+                            } else {
+                                NaraNote(
+                                    title = "검색 결과가 없습니다",
+                                    actionLabel = if (conversationFilter != ConversationFilter.ALL) "전체 보기" else null,
+                                    onAction = if (conversationFilter != ConversationFilter.ALL) {
+                                        { conversationFilter = ConversationFilter.ALL }
+                                    } else {
+                                        null
+                                    },
+                                )
+                            }
+                        }
+                    }
                     itemsIndexed(projects, key = { _, entry -> entry.first.projectId }) { index, (p, sessions) ->
                         NavigationGroupRow(
                             title = p.name,
@@ -210,7 +395,9 @@ internal fun WorkspaceScreen(
                             modifier = Modifier.testTag("project-${p.projectId}"),
                             onClick = {
                                 open(p.projectId)
-                                if ((start == ProjectStart.NEW_CHAT || start == ProjectStart.TASK) && writable && !busy) show(ProjectForm.START)
+                                if ((start == ProjectStart.NEW_CHAT || start == ProjectStart.TASK) && writable && !busy) {
+                                    show(ProjectForm.START)
+                                }
                             },
                         )
                     }
@@ -220,8 +407,11 @@ internal fun WorkspaceScreen(
                 key(host, scope, selected, online) {
                     var showNote by remember { mutableStateOf(false) }
                     if (showNote && project != null) {
-                        @OptIn(ExperimentalMaterial3Api::class)
-                        AgentFlowModalBottomSheet(onDismissRequest = { showNote = false }) {
+                        NaraSheet(
+                            title = "생각 정리",
+                            sheetId = "project-note:${project.projectId}",
+                            onDismiss = { showNote = false },
+                        ) {
                             TextButton({ showNote = false }, Modifier.testTag("project-note-close")) { Text("닫기") }
                             Column(Modifier.verticalScroll(rememberScrollState())) {
                                 when {
@@ -236,28 +426,64 @@ internal fun WorkspaceScreen(
                     LaunchedEffect(kept) { if (kept != null) detailState.animateScrollToItem(0) }
                     ScreenList(Modifier.weight(1f).testTag("project-detail-list"), state = detailState) {
                         item {
+                            val backLabel = when {
+                                splitProjects && start != ProjectStart.LIST -> null
+                                start == ProjectStart.LIST -> "프로젝트 목록"
+                                else -> "뒤로"
+                            }
                             ProjectDetailHeader(
+                                title = project?.name ?: "프로젝트",
+                                backLabel = backLabel,
                                 onBack = if (splitProjects && start != ProjectStart.LIST) null else ::back,
                                 onSearch = onSearch,
                                 onAllWork = onAllWork,
                             )
                         }
+                        val createdPath = createdProject?.takeIf { it.first == selected }?.second
+                        if (createdPath != null) {
+                            item {
+                                NaraNote(
+                                    title = "빈 프로젝트를 만들었어요",
+                                    reason = createdPath,
+                                    modifier = Modifier.testTag("project-created-path-notice"),
+                                )
+                            }
+                        }
                         if (project == null) {
-                            item { SettingsRow("프로젝트를 확인할 수 없습니다", subtitle = "목록 새로 고침", onClick = onRefresh) }
+                            item {
+                                NaraRow(
+                                    title = "프로젝트를 확인할 수 없습니다",
+                                    subtitle = "목록 새로 고침",
+                                    onClick = onRefresh,
+                                )
+                            }
                             return@ScreenList
                         }
                         val active = project.activeProjectSessions()
                         val selectedTab = if (tab in projectTools) ProjectTab.OVERVIEW else tab
                         item {
-                            ScreenTitle(project.name)
-                            AgentFlowSegmentedTabs(projectTabs, selectedTab, { it.label }, {
-                                tab = it
-                                managing = false
-                            }, Modifier.testTag("project-detail-chip-row"))
-                            if (!online) TextButton(onRefresh) { Text("연결 오류 · 다시 시도") }
-                            else if (!writable) Text("읽기 전용")
-                            if (form == null) error?.let { NoticeBox("요청 실패", it) }
-                            if (form == null) kept?.let { NoticeBox("보관 결과", it, tone = NoticeTone.WARN, icon = DsIcons.Folder) }
+                            AgentFlowSegmentedTabs(
+                                projectTabs,
+                                selectedTab,
+                                { it.label },
+                                {
+                                    tab = it
+                                    managing = false
+                                },
+                                Modifier.testTag("project-detail-chip-row"),
+                            )
+                            if (!online) {
+                                NaraNote(
+                                    title = "연결 오류",
+                                    actionLabel = "다시 시도",
+                                    onAction = onRefresh,
+                                    isError = true,
+                                )
+                            } else if (!writable) {
+                                Text("읽기 전용", color = tokens.fg3)
+                            }
+                            if (form == null) error?.let { NaraNote("요청 실패", reason = it, isError = true) }
+                            if (form == null) kept?.let { NaraNote("보관 결과", reason = it) }
                         }
                         if (tab == ProjectTab.OVERVIEW) {
                             item {
@@ -273,14 +499,19 @@ internal fun WorkspaceScreen(
                         }
                         if (selectedTab == ProjectTab.OVERVIEW) {
                             item {
-                                SettingsRow(
-                                    "프로젝트 관리",
-                                    Modifier.testTag("project-manage-toggle").semantics { stateDescription = if (managing) "펼침" else "접힘" },
+                                NaraRow(
+                                    title = "프로젝트 관리",
+                                    trailing = if (managing) "접기" else "펼치기",
                                     onClick = {
                                         managing = !managing
                                         if (!managing) tab = ProjectTab.OVERVIEW
                                     },
-                                    trailing = { Icon(if (managing) DsIcons.ChevronUp else DsIcons.ChevronDown, null) },
+                                    modifier = Modifier.testTag("project-manage-toggle").semantics {
+                                        stateDescription = if (managing) "펼침" else "접힘"
+                                    },
+                                    leading = {
+                                        Icon(if (managing) DsIcons.ChevronUp else DsIcons.ChevronDown, null, tint = tokens.fg3)
+                                    },
                                 )
                                 if (managing) {
                                     FlowRow(
@@ -306,24 +537,37 @@ internal fun WorkspaceScreen(
                                     TextButton({ onRequest(project.projectId) }, enabled = writable && !busy) { Text("담당 PM에게 요청") }
                                     TextButton({ show(ProjectForm.START) }, enabled = writable && !busy) { Text("새 작업") }
                                 }
-                                SettingsRow("활성 대화 ${active.size}개", onClick = { tab = ProjectTab.TASKS })
+                                NaraRow(title = "활성 대화 ${active.size}개", onClick = { tab = ProjectTab.TASKS })
                             }
                             ProjectTab.TASKS, ProjectTab.BOTS -> {
-                                val sessions = active.filter { tab != ProjectTab.BOTS || it.role == "pm" }.sortedByDescending { it.sessionId in pins }
+                                val sessions = active
+                                    .filter { tab != ProjectTab.BOTS || it.role == "pm" }
+                                    .sortedByDescending { it.sessionId in pins }
                                 if (tab == ProjectTab.BOTS) {
                                     item {
-                                        SettingsRow("담당 봇 목록", subtitle = "—", modifier = Modifier.semantics { stateDescription = "정보 미제공" })
+                                        NaraRow(
+                                            title = "담당 봇 목록",
+                                            subtitle = "—",
+                                            modifier = Modifier.semantics { stateDescription = "정보 미제공" },
+                                        )
                                         SectionLabel("담당 PM 대화")
                                     }
-                                } else item { SectionLabel("활성 대화") }
-                                if (sessions.isEmpty()) item { Text("활성 대화가 없습니다") }
+                                } else {
+                                    item { SectionLabel("활성 대화") }
+                                }
+                                if (sessions.isEmpty()) item { Text("활성 대화가 없습니다", color = tokens.fg3) }
                                 items(sessions, key = { it.sessionId }) { session ->
                                     val pinned = session.sessionId in pins
                                     DsCard {
-                                        SettingsRow(session.title, subtitle = listOfNotNull(session.provider, session.model, session.statusLabelKo).joinToString(" · "),
-                                            onClick = { onSession(session.sessionId, project.name) })
+                                        NaraRow(
+                                            title = session.title,
+                                            subtitle = listOfNotNull(session.provider, session.model, session.statusLabelKo).joinToString(" · "),
+                                            onClick = { onSession(session.sessionId, project.name) },
+                                        )
                                         Row(Modifier.horizontalScroll(rememberScrollState())) {
-                                            TextButton({ pins = workspace.pin(host, session.sessionId, !pinned) }) { Text(if (pinned) "고정 해제" else "이 기기에 고정") }
+                                            TextButton({ pins = workspace.pin(host, session.sessionId, !pinned) }) {
+                                                Text(if (pinned) "고정 해제" else "이 기기에 고정")
+                                            }
                                             if (writable) {
                                                 TextButton({ show(ProjectForm.RENAME, session) }, enabled = !busy) { Text("이름 변경") }
                                                 TextButton({ show(ProjectForm.ARCHIVE, session) }, enabled = !busy) { Text("보관") }
@@ -334,10 +578,10 @@ internal fun WorkspaceScreen(
                                 if (tab == ProjectTab.TASKS) {
                                     item { SectionLabel("변경 사항 · PR") }
                                     val evidence = snapshot.evidence.filter { it.projectId == project.projectId }
-                                    if (evidence.isEmpty()) item { Text("등록된 변경 증거가 없습니다") }
+                                    if (evidence.isEmpty()) item { Text("등록된 변경 증거가 없습니다", color = tokens.fg3) }
                                     items(evidence, key = { "run:${it.runId}" }) { run ->
                                         Column {
-                                            SettingsRow(run.title, onClick = { onEvidence(run.runId) })
+                                            NaraRow(title = run.title, onClick = { onEvidence(run.runId) })
                                             run.stopReason?.let { AttachStopReasonText(it) }
                                         }
                                     }
@@ -352,20 +596,48 @@ internal fun WorkspaceScreen(
                             }
                             ProjectTab.ARCHIVE -> item {
                                 key(revision) {
-                                    ArchiveList(host, project.projectId, workspace, writable && !busy) { show(ProjectForm.RESTORE, it) }
+                                    ArchiveList(
+                                        host = host,
+                                        project = project.projectId,
+                                        workspace = workspace,
+                                        writable = writable && !busy,
+                                        onOpen = { onOpenArchivedSession(it, project.name) },
+                                        onUnarchived = onRefresh,
+                                    )
                                 }
                             }
                             ProjectTab.ENV -> item {
                                 SectionLabel("새 세션 기본값")
-                                SettingsRow("기본 브랜치", subtitle = project.defaultBranch ?: "자동")
-                                SettingsRow("기본 모델", subtitle = listOfNotNull(project.defaultProvider, project.defaultModel, project.defaultEffort).joinToString(" · ").ifBlank { "기본값" })
-                                SettingsRow("실행 권한", subtitle = project.autonomy ?: "기본값", locked = true)
+                                NaraRow(title = "기본 브랜치", subtitle = project.defaultBranch ?: "자동")
+                                NaraRow(
+                                    title = "기본 모델",
+                                    subtitle = listOfNotNull(project.defaultProvider, project.defaultModel, project.defaultEffort)
+                                        .joinToString(" · ")
+                                        .ifBlank { "기본값" },
+                                )
+                                NaraRow(
+                                    title = "실행 권한",
+                                    subtitle = project.autonomy ?: "기본값",
+                                    trailing = "잠김",
+                                    leading = {
+                                        Icon(
+                                            imageVector = DsIcons.Lock,
+                                            contentDescription = "잠김",
+                                            tint = tokens.fg3,
+                                        )
+                                    },
+                                    modifier = Modifier.semantics { stateDescription = "데스크톱에서만 변경" },
+                                )
                                 TextButton({ show(ProjectForm.ENV) }, enabled = writable && !busy) { Text("환경 편집") }
                             }
                             ProjectTab.GIT -> item {
-                                SettingsRow("GitHub", subtitle = if (project.githubConnected) "연결됨" else "연결 안 됨")
-                                TextButton({ apply(WorkspaceEdit.Git(project.projectId, false)) }, enabled = writable && !busy) { Text("원격 저장소 다시 확인") }
-                                if (project.githubConnected) TextButton({ show(ProjectForm.DISCONNECT) }, enabled = writable && !busy) { Text("연결 해제") }
+                                NaraRow(title = "GitHub", subtitle = if (project.githubConnected) "연결됨" else "연결 안 됨")
+                                TextButton({ apply(WorkspaceEdit.Git(project.projectId, false)) }, enabled = writable && !busy) {
+                                    Text("원격 저장소 다시 확인")
+                                }
+                                if (project.githubConnected) {
+                                    TextButton({ show(ProjectForm.DISCONNECT) }, enabled = writable && !busy) { Text("연결 해제") }
+                                }
                             }
                         }
                     }
@@ -376,30 +648,56 @@ internal fun WorkspaceScreen(
     form?.let { current ->
         if (current == ProjectForm.ADD || project != null) {
             ProjectEditor(
-                current,
-                project,
-                target,
-                writable,
-                busy,
-                error,
-                onModels,
+                form = current,
+                project = project,
+                session = target,
+                writable = writable,
+                busy = busy,
+                error = error,
+                onModels = onModels,
                 loadVision = { workspace.vision(host, it) },
                 onClose = { show(null) },
                 submit = ::apply,
                 selectedNewChatAccounts = if (writable) selectedNewChatAccounts else emptyMap(),
+                onLoadStarterIssues = workspace::starterIssues,
+                onRevalidateStarterIssue = workspace::revalidateStarterIssue,
+                onRefreshModels = if (canRefreshModels) {
+                    { ids, names -> workspace.refreshProviderModels(host, ids, names) }
+                } else {
+                    null
+                },
+                onCreateEmptyProject = if (onCreateEmptyProject != null) ::createEmptyProject else null,
+                emptyProjectConflict = emptyConflict,
+                onOpenExistingProject = ::openExistingProject,
+                onEmptyNameChange = {
+                    emptyConflict = null
+                    error = null
+                },
+                busyEmptyProject = busyEmptyProject,
             )
         }
     }
 }
 
 @Composable
-private fun ArchiveList(host: HostProfile, project: String, workspace: WorkspaceViewModel, writable: Boolean, restore: (ProjectSessionSummary) -> Unit) {
+internal fun ArchiveList(
+    host: HostProfile,
+    project: String,
+    workspace: WorkspaceViewModel,
+    writable: Boolean,
+    onOpen: (ProjectSessionSummary) -> Unit,
+    onUnarchived: () -> Unit = {},
+) {
     var rows by remember { mutableStateOf(emptyList<ProjectSessionSummary>()) }
     var cursor by remember { mutableStateOf<String?>(null) }
     var next by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var retry by remember { mutableStateOf(0) }
     var loading by remember { mutableStateOf(true) }
+    var restoringId by remember { mutableStateOf<String?>(null) }
+    var unarchiveNotice by remember { mutableStateOf<String?>(null) }
+    var unarchiveError by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val coroutine = rememberCoroutineScope()
     LaunchedEffect(cursor, retry) {
         loading = true
         error = null
@@ -409,16 +707,106 @@ private fun ArchiveList(host: HostProfile, project: String, workspace: Workspace
         }.onFailure { error = it.message }
         loading = false
     }
-    Column {
+    fun unarchive(session: ProjectSessionSummary) {
+        if (!writable || restoringId != null) return
+        restoringId = session.sessionId
+        unarchiveNotice = null
+        unarchiveError = null
+        coroutine.launch {
+            try {
+                workspace.apply(host, WorkspaceEdit.Archive(session.sessionId, restore = true))
+                    .onSuccess {
+                        rows = rows.filterNot { row -> row.sessionId == session.sessionId }
+                        unarchiveNotice = "${session.title} 대화의 보관을 해제했어요."
+                        onUnarchived()
+                    }
+                    .onFailure { failure ->
+                        unarchiveError = session.sessionId to (failure.message ?: "보관을 해제하지 못했어요.")
+                    }
+            } finally {
+                restoringId = null
+            }
+        }
+    }
+    ArchiveListContent(
+        rows = rows,
+        loading = loading,
+        error = error,
+        hasMore = next != null,
+        writable = writable,
+        restoringId = restoringId,
+        unarchiveNotice = unarchiveNotice,
+        unarchiveError = unarchiveError,
+        onOpen = onOpen,
+        onUnarchive = ::unarchive,
+        onRetry = { retry++ },
+        onLoadMore = { cursor = next },
+    )
+}
+
+@Composable
+internal fun ArchiveListContent(
+    rows: List<ProjectSessionSummary>,
+    loading: Boolean,
+    error: String?,
+    hasMore: Boolean,
+    writable: Boolean,
+    restoringId: String?,
+    unarchiveNotice: String?,
+    unarchiveError: Pair<String, String>?,
+    onOpen: (ProjectSessionSummary) -> Unit,
+    onUnarchive: (ProjectSessionSummary) -> Unit,
+    onRetry: () -> Unit,
+    onLoadMore: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+        unarchiveNotice?.let { notice ->
+            NaraNote(
+                title = "보관을 해제했어요",
+                reason = notice,
+                modifier = Modifier.testTag("archive-unarchive-notice"),
+            )
+        }
         rows.forEach { session ->
-            SettingsRow(session.title, subtitle = "보관됨", trailing = {
-                TextButton({ restore(session) }, enabled = writable) { Text("복원") }
-            })
+            val isRestoring = restoringId == session.sessionId
+            val rowError = unarchiveError?.takeIf { it.first == session.sessionId }?.second
+            DsCard(Modifier.testTag("archive-row-${session.sessionId}")) {
+                NaraRow(
+                    title = session.title,
+                    subtitle = "보관됨",
+                    onClick = { onOpen(session) },
+                )
+                rowError?.let { reason ->
+                    NaraNote(
+                        title = "보관을 해제하지 못했어요",
+                        reason = reason,
+                        isError = true,
+                        modifier = Modifier.testTag("archive-unarchive-error-${session.sessionId}"),
+                    )
+                }
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    TextButton(
+                        onClick = { onOpen(session) },
+                        modifier = Modifier.testTag("archive-open-${session.sessionId}"),
+                    ) {
+                        Text("열기")
+                    }
+                    if (writable) {
+                        TextButton(
+                            onClick = { onUnarchive(session) },
+                            enabled = restoringId == null,
+                            modifier = Modifier.testTag("archive-unarchive-${session.sessionId}"),
+                        ) {
+                            Text(if (isRestoring) "처리 중" else "보관 해제")
+                        }
+                    }
+                }
+            }
         }
         when {
             loading -> Text("보관함을 불러오는 중")
-            error != null -> SettingsRow(error.orEmpty(), subtitle = "다시 시도", onClick = { retry++ })
-            next != null -> TextButton({ cursor = next }) { Text("더 보기") }
+            error != null -> NaraRow(title = error.orEmpty(), subtitle = "다시 시도", onClick = onRetry, state = NaraLoadState.FAILED)
+            hasMore -> TextButton(onLoadMore) { Text("더 보기") }
             rows.isEmpty() -> Text("보관된 대화가 없습니다")
         }
     }
@@ -432,6 +820,7 @@ internal fun TranscriptSearchScreen(
     onBack: () -> Unit,
     onSession: (String, String) -> Unit,
     modifier: Modifier = Modifier,
+    onHit: (sessionId: String, projectName: String, itemId: String) -> Unit = { id, name, _ -> onSession(id, name) },
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     var projectId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -484,16 +873,16 @@ internal fun TranscriptSearchScreen(
             }
         }
         items(titles, key = { "title:${it.second.sessionId}" }) { (name, session) ->
-            SettingsRow(session.title, subtitle = name, onClick = { onSession(session.sessionId, name) })
+            NaraRow(title = session.title, subtitle = name, onClick = { onSession(session.sessionId, name) })
         }
         items(hits, key = { "hit:${it.sessionId}:${it.itemId}" }) { hit ->
             val (name, session) = sessions.getValue(hit.sessionId)
-            SettingsRow("$name · ${session.title}", subtitle = hit.snippet, onClick = { onSession(session.sessionId, name) })
+            NaraRow(title = "$name · ${session.title}", subtitle = hit.snippet, onClick = { onHit(session.sessionId, name, hit.itemId) })
         }
         item {
             when {
                 loading -> Text("검색 중")
-                error != null -> SettingsRow(error.orEmpty(), subtitle = "다시 시도", onClick = { retry++ })
+                error != null -> NaraRow(title = error.orEmpty(), subtitle = "다시 시도", onClick = { retry++ }, state = NaraLoadState.FAILED)
                 result?.cursor != null -> TextButton({ cursor = result?.cursor }) { Text("더 보기") }
                 result != null && titles.isEmpty() && hits.isEmpty() -> Text("검색 결과가 없습니다")
             }

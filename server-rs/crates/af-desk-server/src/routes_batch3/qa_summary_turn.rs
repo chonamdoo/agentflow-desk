@@ -77,15 +77,7 @@ impl TextOnlyModelExecutor for UnwiredModelExecutor {
     }
 }
 
-pub(crate) fn parse_leading_slash_skill(content: &str) -> Option<&str> {
-    let trimmed = content.trim_start();
-    let rest = trimmed.strip_prefix("/skill:")?;
-    let end = rest
-        .find(|ch: char| ch.is_ascii_whitespace())
-        .unwrap_or(rest.len());
-    let name = &rest[..end];
-    (!name.is_empty()).then_some(name)
-}
+pub use crate::slash_skill::parse_leading_slash_skill;
 
 /// Harmonized skill selector parser shared by `POST /bots/:id/messages` and `POST /bots/:id/runs` (`D18`).
 pub fn parse_turn_skill_selection(

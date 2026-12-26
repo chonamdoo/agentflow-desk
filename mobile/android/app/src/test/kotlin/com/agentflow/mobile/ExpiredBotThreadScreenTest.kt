@@ -6,6 +6,7 @@ import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.ui.screens.ExpiredBotThreadScreen
 import org.junit.Assert.assertEquals
@@ -29,9 +30,9 @@ class ExpiredBotThreadScreenTest {
                 ExpiredBotThreadScreen(onBack = { calls += "back" }, onReconnect = { calls += "reconnect" })
             }
         }
-        compose.onNodeWithText("기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.").assertIsDisplayed()
+        compose.onNodeWithText(NaraReconnectionCopy.COMPOSER_CLEARED).assertIsDisplayed()
         compose.onAllNodes(hasSetTextAction()).assertCountEquals(0)
-        compose.onNodeWithText("기기 다시 연결").performClick()
+        compose.onNodeWithText(NaraReconnectionCopy.ACTION_RECONNECT).performClick()
         compose.onNodeWithText("봇").performClick()
         compose.runOnIdle { assertEquals(listOf("reconnect", "back"), calls) }
     }

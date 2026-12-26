@@ -27,6 +27,7 @@ import { approveAndCommitPackInstall } from "../src/components/bots/bots-api";
 import { RoutineEditor } from "../src/components/bots/routine-editor";
 import { WorkBoardPanel } from "../src/components/bots/work-board-panel";
 import { BotsPage } from "../src/routes/bots";
+import { useLocaleStore } from "../src/stores/locale";
 import { ClientWrapper } from "./utils";
 
 const PROHIBITED_PRIMARY_UI_RE =
@@ -450,11 +451,11 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
     const hostSelect = screen.getByTestId("bot-exec-host-select") as HTMLSelectElement;
     const remoteOption = Array.from(hostSelect.options).find((o) => o.value === "remote-1");
     expect(remoteOption?.disabled).toBe(true);
-    expect(remoteOption?.textContent).toContain("AgentFlow 서버 필요");
+    expect(remoteOption?.textContent).toContain("Nara 서버 필요");
 
     fireEvent.click(screen.getByTestId("blocked-host-resolve-remote-1"));
     expect(screen.getByTestId("blocked-hosts-list").textContent).toContain(
-      "대상 컴퓨터에서 AgentFlow 서버를 시작한 뒤 다시 선택하세요.",
+      "대상 컴퓨터에서 Nara 서버를 시작한 뒤 다시 선택하세요.",
     );
 
     fireEvent.click(screen.getByTestId("nl-chip-PR 체크리스트 정리"));
@@ -1126,9 +1127,10 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
         ],
         nextCursor: null,
       });
+      useLocaleStore.setState({ language: "ko" });
       render(<WorkBoardPanel projection={proj} />);
       const sealedRow = screen.getByTestId("work-board-row-bot:run-sealed-1");
-      expect(sealedRow.textContent).toContain("봇 작업 · DONE");
+      expect(sealedRow.textContent).toContain("봇 작업 · 완료");
       expect(sealedRow.innerHTML).toContain("--done");
     } finally {
       fetchSpy.mockRestore();

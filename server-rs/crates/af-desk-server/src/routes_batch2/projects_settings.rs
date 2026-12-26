@@ -27,7 +27,7 @@ pub async fn handle(
     let b1 = ctx.as_batch1();
 
     if path == "/projects" && *method == Method::POST {
-        if let Some(refusal) = access::refuse_new_project(ctx).await {
+        if let Some(refusal) = access::refuse_new_project(&ctx.as_af()).await {
             return Some(refusal);
         }
         let body = match parse_json_body(ctx.body, ctx) {
@@ -39,7 +39,7 @@ pub async fn handle(
                 return Some(json_error_opts(
                     StatusCode::FORBIDDEN,
                     "owner_required",
-                    "Only the Desk owner can modify project autonomy settings.",
+                    "Only the Nara owner can modify project autonomy settings.",
                     ctx.csp_host,
                     ctx.skip_csp,
                 ));
@@ -59,6 +59,9 @@ pub async fn handle(
             }
         }
         if let Some(resp) = validate_project_bool_fields(&body, ctx) {
+            return Some(resp);
+        }
+        if let Some(resp) = validate_project_github_field(&body, ctx) {
             return Some(resp);
         }
         let has_source = body.get("source").is_some();
@@ -129,7 +132,7 @@ pub async fn handle(
     }
 
     if path == "/projects/clone" && *method == Method::POST {
-        if let Some(refusal) = access::refuse_new_project(ctx).await {
+        if let Some(refusal) = access::refuse_new_project(&ctx.as_af()).await {
             return Some(refusal);
         }
         let body = match parse_json_body(ctx.body, ctx) {
@@ -315,7 +318,7 @@ pub async fn handle(
                             return Some(json_error_opts(
                                 StatusCode::FORBIDDEN,
                                 "owner_required",
-                                "Only the Desk owner can modify project autonomy settings.",
+                                "Only the Nara owner can modify project autonomy settings.",
                                 ctx.csp_host,
                                 ctx.skip_csp,
                             ));
@@ -340,7 +343,7 @@ pub async fn handle(
                         return Some(json_error_opts(
                             StatusCode::FORBIDDEN,
                             "owner_required",
-                            "Only the Desk owner can modify project default accounts.",
+                            "Only the Nara owner can modify project default accounts.",
                             ctx.csp_host,
                             ctx.skip_csp,
                         ));
@@ -373,8 +376,17 @@ pub async fn handle(
                     };
                     let set_kill_switch_true =
                         body.get("killSwitch").and_then(Value::as_bool) == Some(true);
+                    let data_dir = ctx.data_dir.to_path_buf();
                     let res = run_db(ctx.db, move |db| {
+                        let before_settings =
+                            crate::skill_evaluation::snapshot_project_settings(&data_dir, db, &id);
                         let proj = db.update_project_as(&id, &body, limits_writer)?;
+                        crate::skill_evaluation::notify_project_settings_changed(
+                            &data_dir,
+                            db,
+                            &proj.id,
+                            before_settings,
+                        );
                         if let Some(Value::Object(ref map)) = audit_default_accounts {
                             for (provider, acc) in map {
                                 let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
@@ -400,7 +412,7 @@ pub async fn handle(
                     {
                         crate::completion_checks::abort_running_checks_if_stopped(
                             ctx.db,
-                            &srv.batch3_state,
+                            &srv.batch3_state.session,
                         )
                         .await;
                         crate::event_hub::sync_db_events_and_notify(ctx.db, &srv.batch4_state)
@@ -595,7 +607,7 @@ pub async fn handle(
             return Some(json_error_opts(
                 StatusCode::FORBIDDEN,
                 "owner_required",
-                "Only the Desk owner can modify provider or autonomy policy settings.",
+                "Only the Nara owner can modify provider or autonomy policy settings.",
                 ctx.csp_host,
                 ctx.skip_csp,
             ));
@@ -650,6 +662,8 @@ pub async fn handle(
                     usage,
                 );
             }
+            let tracked_before =
+                crate::skill_evaluation::snapshot_tracked_settings(&data_dir_for_write, db);
             let settings = crate::personal_access::change_owner_settings(
                 db,
                 &personal_state,
@@ -657,6 +671,11 @@ pub async fn handle(
                 &body,
                 writer,
             )?;
+            crate::skill_evaluation::notify_settings_changed(
+                &data_dir_for_write,
+                db,
+                &tracked_before,
+            );
             if saves_budgets {
                 crate::budget_store::follow_settings_budgets(
                     &data_dir_for_write,
@@ -695,7 +714,7 @@ pub async fn handle(
                 if let Some(ref srv) = ctx.server_state {
                     crate::completion_checks::abort_running_checks_if_stopped(
                         ctx.db,
-                        &srv.batch3_state,
+                        &srv.batch3_state.session,
                     )
                     .await;
                     crate::event_hub::sync_db_events_and_notify(ctx.db, &srv.batch4_state).await;
@@ -1014,6 +1033,35 @@ fn validate_project_bool_fields(
         }
     }
     None
+}
+
+fn validate_project_github_field(
+    body: &Value,
+    ctx: &Batch2Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let val = body.get("github")?;
+    if val.is_null() {
+        return None;
+    }
+    let valid = val.as_object().is_some_and(|map| {
+        ["owner", "repo", "remoteUrl", "defaultBranch"]
+            .iter()
+            .all(|key| {
+                map.get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            })
+    });
+    if valid {
+        return None;
+    }
+    Some(json_error_opts(
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        "Field 'github' must be an object with non-empty owner, repo, remoteUrl, and defaultBranch strings",
+        ctx.csp_host,
+        ctx.skip_csp,
+    ))
 }
 
 fn is_slug_segment(seg: &str) -> bool {

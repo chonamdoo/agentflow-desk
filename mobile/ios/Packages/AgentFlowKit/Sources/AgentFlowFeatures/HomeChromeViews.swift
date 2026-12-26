@@ -36,7 +36,7 @@ struct WorkspaceMenuButton: View {
 
 struct HomeTopChrome: View {
     @Environment(\.colorScheme) private var colorScheme
-    var title: String = "AgentFlow"
+    var title: String = "Nara"
     let pillState: HomeConnectionPillState
     let hasAttentionDot: Bool
     let estopActive: Bool
@@ -499,7 +499,7 @@ struct HomeIdleHero: View {
         let isDark = colorScheme == .dark
 
         VStack(spacing: AgentFlowSpace.u4) {
-            BrandLogoView(size: 38, showTile: false)
+            BrandLogoView(size: 38, showTile: true)
             Text(greeting)
                 .font(AgentFlowFont.display)
                 .foregroundStyle(palette.fg)
@@ -589,9 +589,10 @@ struct HomeAssistantProse: View {
             fromCoreGenuiBlocksJson: genuiBlocksJson,
             agentName: UserFacingCopy.homeAssistantName
         )
+        let partitioned = NaraInlineReportParser.partition(coreBlocks)
         let segments = MarkdownBlockParser.splitting(
             text,
-            replacingA2UiFences: Set(coreBlocks.map(\.fenceIndex))
+            replacingA2UiFences: Set(partitioned.others.map(\.fenceIndex))
         )
         let matchedFenceIndices = Set(
             segments.compactMap { segment -> Int? in
@@ -599,14 +600,17 @@ struct HomeAssistantProse: View {
                 return nil
             }
         )
-        let trailingBlocks = coreBlocks.filter { !matchedFenceIndices.contains($0.fenceIndex) }
+        let trailingBlocks = partitioned.others.filter { !matchedFenceIndices.contains($0.fenceIndex) }
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(spacing: AgentFlowSpace.u1_5) {
-                BrandLogoView(size: 14, showTile: false)
+                BrandLogoView(size: 14, showTile: true)
                 Text(UserFacingCopy.homeAssistantName)
                     .font(AgentFlowFont.xxs.weight(.semibold))
                     .foregroundStyle(palette.fg3)
+            }
+            if !partitioned.reports.isEmpty {
+                NaraInlineReportGroupView(blocks: partitioned.reports.map(\.block))
             }
             ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
                 switch segment {
@@ -621,7 +625,7 @@ struct HomeAssistantProse: View {
                         .textSelection(.enabled)
                     }
                 case .fence(let fenceIndex):
-                    if let core = coreBlocks.first(where: { $0.fenceIndex == fenceIndex }) {
+                    if let core = partitioned.others.first(where: { $0.fenceIndex == fenceIndex }) {
                         genUiCard(for: core)
                     }
                 }
@@ -812,7 +816,7 @@ struct HomeQuickAccessSheet: View {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                     HStack(spacing: AgentFlowSpace.u2) {
                         BrandLogoView(size: AgentFlowComponentSize.avatarSm, showTile: true)
-                        Text("AgentFlow")
+                        Text("Nara")
                             .font(AgentFlowFont.title)
                         Spacer()
                         Button(action: onClose) {
@@ -855,7 +859,7 @@ struct HomeQuickAccessSheet: View {
                                 WorkspaceSearchField(text: $query, prompt: "메뉴와 프로젝트 검색") {
                                     if matches.count == 1, let match = matches.first { onTarget?(match) }
                                 }
-                                ForEach(matchingItems.filter { ![.settings, .usage].contains($0.id) && !HomeQuickAccessItem.navigation.contains($0.id) && !HomeQuickAccessItem.tools.contains($0.id) }) { item in
+                                ForEach(matchingItems.filter { ![.settings, .usage, .halt].contains($0.id) && !HomeQuickAccessItem.navigation.contains($0.id) && !HomeQuickAccessItem.tools.contains($0.id) }) { item in
                                     entry(item, palette: palette)
                                 }
                             }
@@ -904,6 +908,9 @@ struct HomeQuickAccessSheet: View {
                     }
                     .scrollDismissesKeyboard(.interactively)
                     Divider()
+                    if let halt = items.first(where: { $0.id == .halt }) {
+                        entry(halt, palette: palette)
+                    }
                     if let settings = items.first(where: { $0.id == .settings }) {
                         HStack(spacing: AgentFlowSpace.u1) {
                             entry(settings, palette: palette)

@@ -22,6 +22,7 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use crate::auth::try_decode_uri_component;
+use crate::batch1_context::db_error_response;
 use crate::chat_attachments::{
     AttachmentError, PendingUploads, SavedChatAttachment, ingest_chat_attachments,
     register_saved_attachments_as_artifacts_on_db, rehydrate_saved_attachments,
@@ -33,16 +34,17 @@ use crate::features::af_cli::attach_inbox::{
     AF_INBOX_READ_ONLY_CODE, af_inbox_read_only_message, is_af_inbox_id, split_af_inbox_ids,
 };
 use crate::features::read_api::registry::Registry;
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::orchestration::home_binding::{
     AmbiguityReason, TargetCandidate, TargetResolution, ambiguous_target_card, message_text,
     raw_message_sha256, resolve_named_target,
 };
 use crate::orchestration::role_wake::{
-    RoleTarget, RoleWakePort, TurnWake, WakeGrant, WakeOrigin, WakeProvenance, WakeRequest,
-    authorize_role_wake_with_host_mode, authorize_session_turn_with_host_mode, wake_role,
+    HomeRelayFuture, HomeWakePort, RoleTarget, RoleWakePort, SessionInboxHost, TurnWake, WakeGrant,
+    WakeOrigin, WakeProvenance, WakeRequest, authorize_role_wake_with_host_mode,
+    authorize_session_turn_with_host_mode, relay_to_existing_pm, wake_role,
 };
 use crate::project_materials::MaterialSendTarget;
-use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::session_runner::{SpawnTurnParams, cancel_active_turn};
@@ -154,7 +156,7 @@ async fn handle_get_session_worktree_removal(
     ctx: &Batch3Context<'_>,
     sid: String,
 ) -> Response<Full<Bytes>> {
-    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+    if !crate::http_primitives::is_owner_approval_actor(ctx.actor) {
         return json_error_opts(
             StatusCode::FORBIDDEN,
             "owner_required",
@@ -254,7 +256,7 @@ async fn handle_post_session_worktree_removal(
     ctx: &Batch3Context<'_>,
     sid: String,
 ) -> Response<Full<Bytes>> {
-    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+    if !crate::http_primitives::is_owner_approval_actor(ctx.actor) {
         return json_error_opts(
             StatusCode::FORBIDDEN,
             "owner_required",
@@ -486,7 +488,7 @@ fn extract_prompt_text(body: &Value) -> Option<String> {
 }
 
 #[derive(Debug)]
-pub(crate) enum SessionTurnDispatchError {
+pub enum SessionTurnDispatchError {
     Db(DbError),
     Attachment(AttachmentError),
     CapabilityUnavailable,
@@ -509,7 +511,7 @@ impl From<DbError> for SessionTurnDispatchError {
 fn session_turn_error_response(
     ctx: &Batch3Context<'_>,
     err: SessionTurnDispatchError,
-    b1: &crate::routes_batch1::Batch1Context<'_>,
+    b1: &crate::batch1_context::Batch1Context<'_>,
 ) -> Response<Full<Bytes>> {
     match err {
         SessionTurnDispatchError::Db(db_err) => db_error_response(db_err, b1),
@@ -542,33 +544,32 @@ pub(crate) fn session_violates_agy_read_only(
     session: &SessionRecord,
     provider_override: Option<&str>,
 ) -> bool {
-    if crate::providers::read_only_supported(
-        Some(data_dir),
-        crate::providers::SupportedProvider::Agy,
-    ) {
+    let effective_provider = provider_override.unwrap_or(&session.provider);
+    let Ok(resolved_provider) = crate::providers::SupportedProvider::from_id(effective_provider)
+    else {
+        return false;
+    };
+    if crate::providers::read_only_supported(Some(data_dir), resolved_provider) {
         return false;
     }
     let settings = af_desk_db::read_settings_json(data_dir);
     let (enforced_autonomy, enforced_ask) =
         crate::policy_shadow::evaluate_session_autonomy_on_db(db, &settings, session, None, None);
-    let effective_provider = provider_override.unwrap_or(&session.provider);
     let permission = crate::providers::ResolvedPermission::from_session_policy(
         session,
         enforced_autonomy,
         enforced_ask,
     );
-    crate::providers::SupportedProvider::from_id(effective_provider).ok()
-        == Some(crate::providers::SupportedProvider::Agy)
-        && (crate::providers::is_read_only_or_unattended_permission(
-            permission.profile(),
-            permission.policy(),
-        ) || crate::providers::is_agy_read_only_session_input(
-            data_dir,
-            effective_provider,
-            &session.role,
-            Some(enforced_autonomy.as_str()),
-            session.plan_mode,
-        ))
+    crate::providers::is_read_only_or_unattended_permission(
+        permission.profile(),
+        permission.policy(),
+    ) || crate::providers::is_agy_read_only_session_input(
+        data_dir,
+        effective_provider,
+        &session.role,
+        Some(enforced_autonomy.as_str()),
+        session.plan_mode,
+    )
 }
 
 async fn dispatch_session_turn_action(
@@ -597,7 +598,7 @@ async fn dispatch_granted_role_turn(
     body: Value,
     origin: TurnOrigin,
 ) -> Result<Value, SessionTurnDispatchError> {
-    let recall_scope = crate::approved_recall::recall_scope_for_request(ctx)
+    let recall_scope = crate::routes_batch3::recall_scope_for_request(ctx)
         .map_err(SessionTurnDispatchError::Recall)?;
     let mut val = dispatch_session_turn_action_inner(
         ctx,
@@ -626,6 +627,7 @@ async fn dispatch_session_turn_action_inner(
     let sid_role_check = sid.clone();
     run_db(ctx.db, move |db| {
         db.get_session(&sid_role_check)?.validate_wire_role()?;
+        super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_role_check)?;
         Ok(())
     })
     .await?;
@@ -708,10 +710,11 @@ async fn dispatch_session_turn_action_inner(
 
 struct TurnDispatchEnv<'a> {
     db: &'a Arc<DeskDb>,
-    state: &'a Arc<Batch3State>,
+    state: &'a Arc<crate::session_state::SessionRuntimeState>,
     realtime: &'a Arc<Batch4State>,
     data_dir: &'a Path,
     actor: &'a str,
+    provenance: crate::policy_shadow::TurnProvenance,
     recall_scope: crate::approved_recall::RecallProjectScope,
 }
 
@@ -722,10 +725,11 @@ impl<'a> TurnDispatchEnv<'a> {
     ) -> Self {
         Self {
             db: ctx.db,
-            state: ctx.state,
+            state: &ctx.state.session,
             realtime: ctx.realtime,
             data_dir: ctx.data_dir,
             actor: ctx.actor,
+            provenance: crate::policy_shadow::TurnProvenance::for_actor(ctx.actor),
             recall_scope,
         }
     }
@@ -758,7 +762,7 @@ fn apply_start_meta_policy_fields(
 
 pub(crate) async fn deliver_user_message_to_session(
     db: &Arc<DeskDb>,
-    state: &Arc<Batch3State>,
+    state: &Arc<crate::session_state::SessionRuntimeState>,
     realtime: &Arc<Batch4State>,
     data_dir: &Path,
     session_id: &str,
@@ -791,7 +795,7 @@ pub(crate) async fn deliver_work_message_to_session(
     });
     deliver_host_turn(
         db,
-        state,
+        &state.session,
         realtime,
         data_dir,
         (session_id, "messages"),
@@ -808,12 +812,12 @@ pub(crate) async fn interrupt_work_session(
     session_id: &str,
 ) -> Result<Value, (String, String)> {
     let action = (session_id, "interrupt");
-    deliver_host_turn(db, state, realtime, data_dir, action, json!({})).await
+    deliver_host_turn(db, &state.session, realtime, data_dir, action, json!({})).await
 }
 
 async fn deliver_host_turn(
     db: &Arc<DeskDb>,
-    state: &Arc<Batch3State>,
+    state: &Arc<crate::session_state::SessionRuntimeState>,
     realtime: &Arc<Batch4State>,
     data_dir: &Path,
     (session_id, action): (&str, &str),
@@ -825,6 +829,7 @@ async fn deliver_host_turn(
         realtime,
         data_dir,
         actor: "bot:pm_runtime",
+        provenance: crate::policy_shadow::TurnProvenance::for_actor("bot:pm_runtime"),
         recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
     };
     let sid = session_id.to_string();
@@ -896,10 +901,14 @@ async fn dispatch_session_turn_action_locked(
     let recall_scope_for_db = env.recall_scope.clone();
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let interrupts_queued = action_interrupts_queued_turns(&action, &body);
+    super::prior_work_attempt::reject_if_prior_attempt(env.db, &sid).await?;
 
     let stopped_a_turn = is_control && cancel_active_turn(env.state, &sid);
     if is_control && interrupts_queued {
         env.state.clear_queued_turn_wakes(&sid);
+    }
+    if !is_control {
+        crate::session_cli_process::refresh_unverified_for_session(env.db, &sid).await;
     }
     let act = action.clone();
     let sid_c = sid.clone();
@@ -909,14 +918,15 @@ async fn dispatch_session_turn_action_locked(
     let granted = grant.cloned();
     let metrics_enabled = crate::decision_metrics::is_enabled();
     let host_mode = env.state.current_host_mode();
-    let turn_provenance = crate::policy_shadow::TurnProvenance::for_actor(env.actor);
-    let provider_update_action = Arc::clone(&env.state.provider_update);
+    let turn_provenance = env.provenance;
+    let provider_update_action = Arc::clone(&env.state.env.provider_update);
     let state_for_concurrency = Arc::clone(env.state);
     let reserved_account_turn: Arc<
         std::sync::Mutex<Option<crate::routes_batch3::ActiveAccountTurnReservation>>,
     > = Arc::new(std::sync::Mutex::new(None));
     let reserved_account_turn_db = Arc::clone(&reserved_account_turn);
     let (val, spawn_info) = match run_db(env.db, move |db| {
+        super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_c)?;
         if is_control && interrupts_queued {
             crate::policy_shadow::clear_queued_turn_provenance_db(db, &sid_c);
         }
@@ -956,22 +966,76 @@ async fn dispatch_session_turn_action_locked(
             );
             let write_targets =
                 crate::policy_shadow::resolve_session_write_targets_on_db(db, &current, &autonomy);
-            if let Err(reason) = crate::policy_shadow::enforce_provider_policy_for_parent(
-                crate::policy_shadow::ProviderPolicyParams {
+            let picks_host_login = selection.as_ref().is_some_and(|s| s.picks_host_login());
+            let effective_account = if picks_host_login {
+                req_account.map(ToString::to_string)
+            } else {
+                crate::session_runner::effective_chat_account_id(
                     db,
+                    &sid_c,
+                    req_provider,
+                    req_account,
+                )?
+            };
+            let policy_account = crate::policy_shadow::precheck_account(
+                db,
+                req_provider,
+                effective_account.as_deref(),
+            );
+            let chat_account_unavailable = !picks_host_login
+                && crate::session_runner::chat_account_is_unavailable(
+                    db,
+                    &sid_c,
+                    req_provider,
+                    effective_account.as_deref(),
+                )?;
+            let skip_chat_account_readiness = chat_account_unavailable
+                && !crate::policy_shadow::account_belongs_to_other_provider_on_db(
+                    db,
+                    req_provider,
+                    policy_account,
+                )
+                && (db.session_has_client_message(&sid_c, &body)?
+                    || crate::session_runner::calls_a_bot(db, &body)?);
+            let account_ready = if skip_chat_account_readiness {
+                true
+            } else {
+                crate::policy_shadow::is_requested_account_ready_on_db(
+                    db,
+                    req_provider,
+                    policy_account,
+                )?
+            };
+            crate::policy_shadow::seed_provider_policy_logged(
+                db,
+                &data_dir_for_db,
+                "provider_policy",
+            );
+            let provider_contract =
+                crate::policy_shadow::provider_contract_input_for_accounts_on_db(
+                    db,
+                    req_provider,
+                    &[policy_account],
+                    cross_parent_control,
+                );
+            if let Err(reason) = crate::policy_shadow::enforce_provider_policy_with_stop(
+                crate::policy_shadow::ProviderPolicyStopParams {
+                    provider_contract,
+                    stop: af_protocol::policy::StopInput {
+                        host_mode,
+                        estop: crate::policy_shadow::read_estop_fail_closed(db),
+                        scope_paused: false,
+                        project_paused: false,
+                    },
                     data_dir: &data_dir_for_db,
-                    host_mode,
-                    scope_paused: false,
-                    project_paused: false,
                     requested_provider: req_provider,
                     requested_model: req_model,
-                    requested_account: crate::policy_shadow::precheck_account(db, req_provider, req_account),
-                    account_ready: true,
+                    requested_account: policy_account,
+                    account_ready,
                     backup_accounts: Vec::new(),
                     write_targets,
                     autonomy,
                 },
-                cross_parent_control,
             ) {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
             }
@@ -980,16 +1044,7 @@ async fn dispatch_session_turn_action_locked(
             {
                 return Err(crate::provider_update::provider_update_in_progress_db_error());
             }
-            if !selection.as_ref().is_some_and(|s| s.picks_host_login())
-                && crate::session_runner::chat_account_is_unavailable(
-                    db,
-                    &sid_c,
-                    req_provider,
-                    req_account,
-                )?
-                && !db.session_has_client_message(&sid_c, &body)?
-                && !crate::session_runner::calls_a_bot(db, &body)?
-            {
+            if chat_account_unavailable && !skip_chat_account_readiness {
                 return Err(DbError::Conflict {
                     code: "account_unavailable",
                     message: crate::session_runner::CHAT_ACCOUNT_UNAVAILABLE.to_string(),
@@ -1048,9 +1103,8 @@ async fn dispatch_session_turn_action_locked(
                         }
                     }
                     let allow_concurrent =
-                        crate::providers::SupportedProvider::from_id(req_provider)
-                            .ok()
-                            .is_none_or(|p| p.multi_account_capabilities().concurrent_multi_account);
+                        crate::providers::account_capabilities_for_provider_id(req_provider)
+                            .supports_concurrent_multi_account();
                     match state_for_concurrency.try_reserve_active_account_turn(
                         req_provider,
                         &sid_c,
@@ -1498,12 +1552,9 @@ fn ensure_role_session_with_enabled_provider(
         let (session, seq, archived) =
             db.ensure_role_session_with_archived(role, project_id, false, body, initiator)?;
         if is_write_request
-            && !crate::providers::read_only_supported(
-                Some(data_dir),
-                crate::providers::SupportedProvider::Agy,
-            )
-            && crate::providers::SupportedProvider::from_id(&session.provider).ok()
-                == Some(crate::providers::SupportedProvider::Agy)
+            && let Ok(resolved_provider) =
+                crate::providers::SupportedProvider::from_id(&session.provider)
+            && !crate::providers::read_only_supported(Some(data_dir), resolved_provider)
         {
             return Err(agy_ro_conflict_err());
         }
@@ -1577,7 +1628,7 @@ impl RoleWakePort for RouteRoleWakePort<'_, '_> {
     }
 
     fn provider_update(&self) -> Option<&crate::provider_update::ProviderUpdateManager> {
-        Some(&self.ctx.state.provider_update)
+        Some(&self.ctx.state.env.provider_update)
     }
 }
 
@@ -1588,11 +1639,97 @@ fn wake_turn_origin(provenance: WakeProvenance) -> TurnOrigin {
     }
 }
 
-pub(crate) struct EnvRoleWakePort {
+pub struct EnvRoleWakePort {
     pub db: Arc<DeskDb>,
-    pub state: Arc<Batch3State>,
+    pub state: Arc<crate::session_state::SessionRuntimeState>,
     pub realtime: Arc<Batch4State>,
     pub data_dir: PathBuf,
+}
+
+impl HomeWakePort for EnvRoleWakePort {
+    fn orchestration(&self) -> &crate::orchestration::fleet_runtime::OrchestrationRuntime {
+        self.state.orchestration()
+    }
+
+    fn session_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.state.session_lock(session_id)
+    }
+
+    fn relay_to_pm<'a>(
+        &'a self,
+        parent: &'a TurnWake,
+        home_session: String,
+        project_id: String,
+        message: String,
+    ) -> HomeRelayFuture<'a> {
+        Box::pin(async move {
+            relay_to_existing_pm(self, &self.db, parent, home_session, project_id, message)
+                .await
+                .map_err(dispatch_error_pair)
+        })
+    }
+}
+
+pub(crate) struct RouteSessionInbox;
+
+impl SessionInboxHost for RouteSessionInbox {
+    fn home_wake_port(
+        &self,
+        state: &Arc<crate::session_state::SessionRuntimeState>,
+        db: &Arc<DeskDb>,
+        realtime: &Arc<Batch4State>,
+        data_dir: &Path,
+    ) -> Box<dyn HomeWakePort> {
+        Box::new(EnvRoleWakePort {
+            db: Arc::clone(db),
+            state: Arc::clone(state),
+            realtime: Arc::clone(realtime),
+            data_dir: data_dir.to_owned(),
+        })
+    }
+
+    fn deliver_user_message<'a>(
+        &'a self,
+        state: &'a Arc<crate::session_state::SessionRuntimeState>,
+        db: &'a Arc<DeskDb>,
+        realtime: &'a Arc<Batch4State>,
+        data_dir: &'a Path,
+        session_id: &'a str,
+        message: &'a str,
+    ) -> crate::orchestration::role_wake::InboxDeliveryFuture<'a> {
+        Box::pin(deliver_user_message_to_session(
+            db, state, realtime, data_dir, session_id, message,
+        ))
+    }
+}
+
+type BoxedPmTurnFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Option<Box<dyn crate::session_runner::PmTurnHandle>>>
+            + Send
+            + 'a,
+    >,
+>;
+
+pub fn start_boxed_pm_turn<'a>(
+    state: &'a Arc<crate::session_state::SessionRuntimeState>,
+    db: &'a Arc<DeskDb>,
+    realtime: &'a Arc<Batch4State>,
+    data_dir: &'a Path,
+    spec: crate::role_turn_types::PmTurnSpec<'a>,
+) -> BoxedPmTurnFuture<'a> {
+    Box::pin(async move {
+        crate::orchestration::pm_runtime::start_pm_turn_mcp(
+            db,
+            state,
+            realtime,
+            data_dir,
+            spec,
+            &RouteSessionInbox,
+        )
+        .await
+        .map(|turn| Box::new(turn) as Box<dyn crate::session_runner::PmTurnHandle>)
+    })
 }
 
 impl RoleWakePort for EnvRoleWakePort {
@@ -1603,7 +1740,7 @@ impl RoleWakePort for EnvRoleWakePort {
     }
 
     fn provider_update(&self) -> Option<&crate::provider_update::ProviderUpdateManager> {
-        Some(&self.state.provider_update)
+        Some(&self.state.env.provider_update)
     }
 
     fn ensure_role_session(
@@ -1666,6 +1803,7 @@ impl RoleWakePort for EnvRoleWakePort {
                 realtime: &realtime,
                 data_dir: &data_dir,
                 actor: "system:role_wake",
+                provenance: crate::policy_shadow::TurnProvenance::for_actor("system:role_wake"),
                 recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
             };
             let mut val = dispatch_session_turn_action_locked(
@@ -1689,6 +1827,7 @@ impl RoleWakePort for EnvRoleWakePort {
 fn user_wake(target: RoleTarget, body: Value) -> WakeRequest {
     WakeRequest {
         target,
+        session_id: None,
         provenance: WakeProvenance::User,
         binding_id: None,
         raw_sha256: None,
@@ -1699,7 +1838,7 @@ fn user_wake(target: RoleTarget, body: Value) -> WakeRequest {
 
 async fn wake_response(
     ctx: &Batch3Context<'_>,
-    b1: &crate::routes_batch1::Batch1Context<'_>,
+    b1: &crate::batch1_context::Batch1Context<'_>,
     request: WakeRequest,
     registry: &Registry,
 ) -> Response<Full<Bytes>> {
@@ -1792,7 +1931,7 @@ async fn accept_session_material(
 
 async fn handle_home_project_request(
     ctx: &Batch3Context<'_>,
-    b1: &crate::routes_batch1::Batch1Context<'_>,
+    b1: &crate::batch1_context::Batch1Context<'_>,
 ) -> Response<Full<Bytes>> {
     let mut body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
@@ -1898,7 +2037,7 @@ async fn handle_home_project_request(
 
 async fn handle_home_project_confirm(
     ctx: &Batch3Context<'_>,
-    b1: &crate::routes_batch1::Batch1Context<'_>,
+    b1: &crate::batch1_context::Batch1Context<'_>,
     binding_id: String,
 ) -> Response<Full<Bytes>> {
     let mut body = match ctx.parse_json_or_empty() {
@@ -1964,7 +2103,7 @@ async fn handle_home_project_confirm(
 
 async fn deliver_home_binding(
     ctx: &Batch3Context<'_>,
-    b1: &crate::routes_batch1::Batch1Context<'_>,
+    b1: &crate::batch1_context::Batch1Context<'_>,
     binding: HomeTargetBinding,
     project_id: String,
     public_id: String,
@@ -1973,6 +2112,7 @@ async fn deliver_home_binding(
 ) -> Response<Full<Bytes>> {
     let request = WakeRequest {
         target: RoleTarget::Pm(project_id),
+        session_id: None,
         provenance: WakeProvenance::User,
         binding_id: Some(binding.binding_id.clone()),
         raw_sha256: Some(raw_sha256),
@@ -2011,8 +2151,8 @@ fn swarm_batch_decision_denial(
     owner_message: &'static str,
     require_normal_host_mode: bool,
 ) -> Option<(StatusCode, &'static str, &'static str)> {
-    if !crate::oncall_repro::is_owner_approval_actor(actor)
-        && actor != crate::routes_batch2::SCOPE_MOBILE_STANDARD
+    if !crate::http_primitives::is_owner_approval_actor(actor)
+        && actor != crate::http_primitives::SCOPE_MOBILE_STANDARD
     {
         return Some((StatusCode::FORBIDDEN, "owner_required", owner_message));
     }
@@ -2038,7 +2178,7 @@ async fn authorize_swarm_batch_decision(
     owner_message: &'static str,
     require_normal_host_mode: bool,
 ) -> Option<Response<Full<Bytes>>> {
-    if ctx.actor == crate::routes_batch2::SCOPE_MOBILE_STANDARD {
+    if ctx.actor == crate::http_primitives::SCOPE_MOBILE_STANDARD {
         let mut id = project.to_string();
         let found = run_db(ctx.db, move |db| {
             Registry::aliases(db)?.storage_id(&mut id);
@@ -2129,11 +2269,12 @@ pub async fn handle(
                 }
                 let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
                     Arc::clone(ctx.db),
-                    Arc::clone(ctx.state),
+                    Arc::clone(&ctx.state.session),
                     Arc::clone(ctx.realtime),
                     ctx.data_dir.to_owned(),
                     id,
                     None,
+                    &RouteSessionInbox,
                 );
                 let state_filter = (filter != "all").then(|| filter.to_string());
                 let listed = tokio::spawn(async move {
@@ -2201,10 +2342,7 @@ pub async fn handle(
             model: String,
             #[serde(default, deserialize_with = "sent")]
             effort: Option<Option<String>>,
-            #[serde(
-                default,
-                deserialize_with = "crate::orchestration::pm_workflow::sent_choice"
-            )]
+            #[serde(default, deserialize_with = "sent")]
             composition: Option<Option<String>>,
         }
         #[derive(serde::Deserialize)]
@@ -2257,11 +2395,12 @@ pub async fn handle(
         }
         let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
             Arc::clone(ctx.db),
-            Arc::clone(ctx.state),
+            Arc::clone(&ctx.state.session),
             Arc::clone(ctx.realtime),
             ctx.data_dir.to_owned(),
             id,
             None,
+            &RouteSessionInbox,
         );
         let batch_id = batch.to_string();
         let outcome = tokio::spawn(async move {
@@ -2319,11 +2458,12 @@ pub async fn handle(
         }
         let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
             Arc::clone(ctx.db),
-            Arc::clone(ctx.state),
+            Arc::clone(&ctx.state.session),
             Arc::clone(ctx.realtime),
             ctx.data_dir.to_owned(),
             id,
             None,
+            &RouteSessionInbox,
         );
         let batch_id = batch.to_string();
         let detail = tokio::spawn(async move { backend.inspect_batch(batch_id).await })
@@ -2381,11 +2521,12 @@ pub async fn handle(
         }
         let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
             Arc::clone(ctx.db),
-            Arc::clone(ctx.state),
+            Arc::clone(&ctx.state.session),
             Arc::clone(ctx.realtime),
             ctx.data_dir.to_owned(),
             id,
             None,
+            &RouteSessionInbox,
         );
         let batch_id = batch.to_string();
         let outcome = tokio::spawn(async move {
@@ -2463,11 +2604,12 @@ pub async fn handle(
         }
         let backend = crate::orchestration::pm_runtime::DeskPmBackend::new(
             Arc::clone(ctx.db),
-            Arc::clone(ctx.state),
+            Arc::clone(&ctx.state.session),
             Arc::clone(ctx.realtime),
             ctx.data_dir.to_owned(),
             id,
             None,
+            &RouteSessionInbox,
         );
         let batch_id = batch.to_string();
         let decision = tokio::spawn(async move {
@@ -2506,7 +2648,7 @@ pub async fn handle(
         .and_then(|tail| tail.strip_suffix("/resolve"))
         .filter(|id| !id.is_empty() && !id.contains('/'));
     if (path == "/sessions" || resolution_id.is_some()) && *method == Method::POST {
-        let create_recall_scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+        let create_recall_scope = match crate::routes_batch3::recall_scope_for_request(ctx) {
             Ok(scope) => scope,
             Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
         };
@@ -2607,7 +2749,7 @@ pub async fn handle(
                 body.get("startMeta").or_else(|| body.get("start_meta")),
             );
         crate::policy_shadow::strip_client_policy_start_meta(&mut body_create);
-        let provider_update_create = Arc::clone(&ctx.state.provider_update);
+        let provider_update_create = Arc::clone(&ctx.state.env.provider_update);
         let resolved_res = run_db(ctx.db, move |db| {
             if has_initial_turn
                 && let Err(reason) =
@@ -2871,6 +3013,7 @@ pub async fn handle(
             ) {
                 return Err(agy_ro_conflict_err());
             }
+            crate::session_runner::require_start_folder(db, role, &resolved)?;
             let initial_guard = if has_initial_turn {
                 authorize_session_turn_with_host_mode(db, host_mode_create, role, project_id)?
             } else {
@@ -3027,7 +3170,7 @@ pub async fn handle(
             .ok()
             .map(|()| ctx.actor.to_owned());
         let headroom_data_dir = ctx.data_dir.to_path_buf();
-        let checks_enabled = crate::completion_checks::is_feature_enabled(ctx.state);
+        let checks_enabled = crate::completion_checks::is_feature_enabled(&ctx.state.session);
         let created_res = run_db(ctx.db, move |db| {
             if let Some(applied) = &applied_headroom {
                 applied.verify_on_db(db, &headroom_data_dir, chrono::Utc::now())?;
@@ -3178,7 +3321,7 @@ pub async fn handle(
                         crate::session_runner::spawn_session_turn_with_provenance(
                             SpawnTurnParams {
                                 db: Arc::clone(ctx.db),
-                                state: Arc::clone(ctx.state),
+                                state: Arc::clone(&ctx.state.session),
                                 realtime: Arc::clone(ctx.realtime),
                                 data_dir: ctx.data_dir.to_path_buf(),
                                 session: session.clone(),
@@ -3369,7 +3512,7 @@ pub async fn handle(
             let disabled = read_disabled_providers(ctx.data_dir);
             let data_dir_patch = ctx.data_dir.to_path_buf();
             let patch_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
-            let checks_enabled = crate::completion_checks::is_feature_enabled(ctx.state);
+            let checks_enabled = crate::completion_checks::is_feature_enabled(&ctx.state.session);
             let res = run_db(ctx.db, move |db| {
                 let current = db.get_session(&sid)?;
                 current.validate_wire_role()?;
@@ -3555,9 +3698,13 @@ pub async fn handle(
         }
 
         if let Some(action) = sub {
-            if let Some(resp) =
-                crate::work_items::handle_session_work_items_route(method, sid.clone(), action, ctx)
-                    .await
+            if let Some(resp) = crate::work_items::handle_session_work_items_route(
+                method,
+                sid.clone(),
+                action,
+                &ctx.route_request(),
+            )
+            .await
             {
                 return Some(resp);
             }
@@ -3567,8 +3714,10 @@ pub async fn handle(
             if action == "resume-recovery" && *method == Method::POST {
                 let lock = ctx.state.session_lock(&sid);
                 let _guard = lock.lock().await;
+                crate::session_cli_process::refresh_unverified_for_session(ctx.db, &sid).await;
                 let has_live_runner = ctx
                     .state
+                    .session
                     .active_turns
                     .lock()
                     .ok()
@@ -3577,16 +3726,23 @@ pub async fn handle(
                 let data_dir_for_rec = ctx.data_dir.to_path_buf();
                 let host_mode_rec = ctx.host_state.current_mode();
                 let rec_provenance = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
-                let provider_update_rec = Arc::clone(&ctx.state.provider_update);
+                let provider_update_rec = Arc::clone(&ctx.state.env.provider_update);
                 let res = run_db(ctx.db, move |db| {
                     let current = db.get_session(&sid_c)?;
                     current.validate_wire_role()?;
+                    super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_c)?;
                     let settings = af_desk_db::read_settings_json(&data_dir_for_rec);
                     let raw = crate::session_runner::resolve_raw_session_autonomy_on_db(
                         db, &settings, &current,
                     );
-                    let (last_prompt, last_attachments, last_sender) =
-                        find_last_user_prompt(db, &sid_c, &data_dir_for_rec);
+                    let ((last_prompt, last_attachments, last_sender), recovery_source) =
+                        crate::restart_resume::input_after_restart(
+                            db,
+                            &sid_c,
+                            &data_dir_for_rec,
+                            find_last_user_prompt(db, &sid_c, &data_dir_for_rec),
+                            extract_prompt_text,
+                        )?;
                     let preview_stored_prov = if let Some((_, ref q_tid, _, _)) =
                         db.next_queued_session_turn_with_attachments(&sid_c)?
                     {
@@ -3668,7 +3824,14 @@ pub async fn handle(
                         &current.role,
                         current.project_id.as_deref(),
                     )?;
-                    let val = db.resume_session_recovery(&sid_c)?;
+                    let val = match recovery_source {
+                        crate::restart_resume::RecoverySource::Unchanged => {
+                            db.resume_session_recovery(&sid_c)?
+                        }
+                        crate::restart_resume::RecoverySource::Turn(source_turn_id) => {
+                            db.resume_session_recovery_for_turn(&sid_c, source_turn_id.as_deref())?
+                        }
+                    };
                     if has_live_runner {
                         return Ok((val, None));
                     }
@@ -3735,7 +3898,7 @@ pub async fn handle(
                             crate::session_runner::spawn_session_turn_with_provenance(
                                 SpawnTurnParams {
                                     db: Arc::clone(ctx.db),
-                                    state: Arc::clone(ctx.state),
+                                    state: Arc::clone(&ctx.state.session),
                                     realtime: Arc::clone(ctx.realtime),
                                     data_dir: ctx.data_dir.to_path_buf(),
                                     session,
@@ -3774,7 +3937,7 @@ pub async fn handle(
                 "messages" | "steer" | "interrupt" | "compact" | "respond" | "stop"
             ) && *method == Method::POST
             {
-                let recall_scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+                let recall_scope = match crate::routes_batch3::recall_scope_for_request(ctx) {
                     Ok(scope) => scope,
                     Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
                 };
@@ -3820,7 +3983,8 @@ pub async fn handle(
                     );
                 crate::policy_shadow::strip_client_policy_start_meta(&mut body);
                 af_desk_db::settings::canonicalize_requested_autonomy(&mut body);
-                let checks_enabled = crate::completion_checks::is_feature_enabled(ctx.state);
+                let checks_enabled =
+                    crate::completion_checks::is_feature_enabled(&ctx.state.session);
                 let res = run_db(ctx.db, move |db| {
                     let source = db.get_session(&sid)?;
                     source.validate_wire_role()?;
@@ -3961,7 +4125,7 @@ pub async fn handle(
                 };
                 let terminal_was_open = if archive {
                     let had_open = ctx.realtime.pty_sessions.has_live_terminal(&sid);
-                    cancel_active_turn(ctx.state, &sid);
+                    cancel_active_turn(&ctx.state.session, &sid);
                     ctx.state.clear_queued_turn_wakes(&sid);
                     ctx.realtime.pty_sessions.kill_for_session(&sid).await;
                     had_open
@@ -3970,7 +4134,8 @@ pub async fn handle(
                 };
                 let sid_c = sid.clone();
                 let data_dir_archive = ctx.data_dir.to_path_buf();
-                let checks_enabled = crate::completion_checks::is_feature_enabled(ctx.state);
+                let checks_enabled =
+                    crate::completion_checks::is_feature_enabled(&ctx.state.session);
                 let res = run_db(ctx.db, move |db| {
                     let had_open_turn = archive && db.has_active_session_turn(&sid_c)?;
                     if archive {
@@ -4026,8 +4191,11 @@ pub async fn handle(
                     }
                 };
                 if archive {
-                    crate::completion_checks::abort_running_checks_if_stopped(ctx.db, ctx.state)
-                        .await;
+                    crate::completion_checks::abort_running_checks_if_stopped(
+                        ctx.db,
+                        &ctx.state.session,
+                    )
+                    .await;
                 }
                 let worktree_result = match worktree {
                     ArchivedWorktree::None => WorktreeRemovalOutcome::none(),
@@ -4095,7 +4263,7 @@ pub async fn handle(
     }
 
     if let Some(rest) = path.strip_prefix("/inbox/") {
-        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let scope = crate::routes_batch3::request_read_scope(ctx);
         if (rest == "dismiss" || rest == "restore") && *method == Method::POST {
             let body = match ctx.parse_json() {
                 Ok(v) => v,
@@ -4446,6 +4614,7 @@ async fn handle_session_switch_account(
     };
     if ctx
         .state
+        .session
         .active_turns
         .lock()
         .ok()
@@ -4457,6 +4626,7 @@ async fn handle_session_switch_account(
     let lock_guard = lock.lock().await;
     if ctx
         .state
+        .session
         .active_turns
         .lock()
         .ok()
@@ -4533,7 +4703,7 @@ async fn handle_session_switch_account(
     let sid_db = sid.clone();
     let switch_host_mode = ctx.host_state.current_mode();
     let switch_provenance = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
-    let provider_update_switch = Arc::clone(&ctx.state.provider_update);
+    let provider_update_switch = Arc::clone(&ctx.state.env.provider_update);
     let actor_label = ctx.actor.to_string();
     let mobile_device_id = mobile_verified.as_ref().map(|v| v.session_id.clone());
     let mobile_allowed_projects = mobile_verified
@@ -4783,11 +4953,17 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
     let question_for_create = question.clone();
     let turn_id_for_create = turn_id_ref.clone();
     let side_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
-    let provider_update_side = Arc::clone(&ctx.state.provider_update);
-    let checks_enabled = crate::completion_checks::is_feature_enabled(ctx.state);
+    let provider_update_side = Arc::clone(&ctx.state.env.provider_update);
+    let checks_enabled = crate::completion_checks::is_feature_enabled(&ctx.state.session);
     let create_res = run_db(ctx.db, move |db| {
         let source = db.get_session(&sid_create)?;
         source.validate_wire_role()?;
+        if source.archived_at.is_some() || source.status == "archived" {
+            return Err(DbError::Conflict {
+                code: "session_archived",
+                message: "Cannot start a side chat on an archived session".to_string(),
+            });
+        }
         new_session_provider_id(&source.provider)?;
         let norm_provider = normalize_session_provider_id(&source.provider)
             .unwrap_or_else(|| source.provider.clone());
@@ -4919,7 +5095,7 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
                     crate::session_runner::spawn_session_turn_with_provenance(
                         SpawnTurnParams {
                             db: Arc::clone(ctx.db),
-                            state: Arc::clone(ctx.state),
+                            state: Arc::clone(&ctx.state.session),
                             realtime: Arc::clone(ctx.realtime),
                             data_dir: ctx.data_dir.to_path_buf(),
                             session: side_session.clone(),
@@ -4971,14 +5147,18 @@ async fn handle_queue(
     qrest: &str,
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
-    let queue_recall_scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+    let queue_recall_scope = match crate::routes_batch3::recall_scope_for_request(ctx) {
         Ok(scope) => scope,
         Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
     };
     let b1 = ctx.as_batch1();
+    let is_write = matches!(*method, Method::POST | Method::PATCH | Method::DELETE);
     let sid_role_check = sid.clone();
     if let Err(err) = run_db(ctx.db, move |db| {
         db.get_session(&sid_role_check)?.validate_wire_role()?;
+        if is_write {
+            super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_role_check)?;
+        }
         Ok(())
     })
     .await
@@ -5023,14 +5203,24 @@ async fn handle_queue(
             }
         };
         let data_dir_for_db = ctx.data_dir.to_path_buf();
+        let sent_by = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
+        let lock = ctx.state.session_lock(&sid);
+        let _guard = lock.lock().await;
         let res = run_db(ctx.db, move |db| {
             let mut pending = saved_attachments;
+            let mut added = false;
             let result = db.enqueue_session_message(
                 &sid,
                 &input,
                 sender.as_deref(),
-                Some(&mut || pending.publish()),
+                Some(&mut || {
+                    added = true;
+                    pending.publish()
+                }),
             )?;
+            if added {
+                crate::policy_shadow::remember_turn_sender_db(db, &sid, &result.0.id, sent_by);
+            }
             let saved_attachments = pending.finish();
             if !saved_attachments.is_empty() {
                 let project_id = db.get_session(&sid).ok().and_then(|s| s.project_id);
@@ -5067,15 +5257,31 @@ async fn handle_queue(
         }
         let lock = ctx.state.session_lock(&sid);
         let _guard = lock.lock().await;
+        if let Some(denied) =
+            super::queued_turns::refuse_unless_owner_or_phone(ctx, &sid, mid, method).await
+        {
+            return Some(denied);
+        }
         let mid_peek = mid.to_string();
         let sid_peek = sid.clone();
         let data_dir_peek = ctx.data_dir.to_path_buf();
         let host_mode_peek = ctx.host_state.current_mode();
-        let send_now_provenance = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
-        let provider_update_peek = Arc::clone(&ctx.state.provider_update);
-        let peeked = match run_db(ctx.db, move |db| {
+        let clicked_by = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
+        let provider_update_peek = Arc::clone(&ctx.state.env.provider_update);
+        let (peeked, rights) = match run_db(ctx.db, move |db| {
             let current = db.get_session(&sid_peek)?;
+            if current.archived_at.is_some() || current.status == "archived" {
+                return Err(DbError::Conflict {
+                    code: if matches!(current.role.as_str(), "orchestrator" | "pm") {
+                        "role_session_archived"
+                    } else {
+                        "session_archived"
+                    },
+                    message: format!("Session {sid_peek} is archived"),
+                });
+            }
             let queued = db.peek_queued_message(&sid_peek, &mid_peek)?;
+            let rights = super::queued_turns::send_now_rights(db, &sid_peek, &mid_peek, clicked_by);
             super::queued_turns::check_send_now(
                 db,
                 &data_dir_peek,
@@ -5085,14 +5291,14 @@ async fn handle_queue(
                 &queued.input,
                 &super::queued_turns::SendNowAs {
                     selected: None,
-                    provenance: send_now_provenance,
+                    provenance: rights,
                 },
             )?;
-            Ok(queued)
+            Ok((queued, rights))
         })
         .await
         {
-            Ok(msg) => msg,
+            Ok(found) => found,
             Err(DbError::Conflict { code, .. })
                 if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
             {
@@ -5149,13 +5355,16 @@ async fn handle_queue(
             }
         };
         let dispatched = match dispatch_session_turn_action_locked(
-            &TurnDispatchEnv::with_scope(ctx, queue_recall_scope),
+            &TurnDispatchEnv {
+                provenance: rights,
+                ..TurnDispatchEnv::with_scope(ctx, queue_recall_scope)
+            },
             sid.clone(),
             "steer".to_string(),
             ingested_body,
             (None, effort_patch),
             saved_attachments,
-            (None, true, TurnOrigin::Owner),
+            (None, rights.attended, TurnOrigin::Owner),
         )
         .await
         {
@@ -5191,6 +5400,14 @@ async fn handle_queue(
             && let Some(turn_id) = af_desk_db::write_sessions::queued_owner_turn_id(msg_part)
         {
             return Some(super::queued_turns::change(ctx, sid, msg_part, turn_id, method).await);
+        }
+        let lock = ctx.state.session_lock(&sid);
+        let _guard = lock.lock().await;
+        if (*method == Method::PATCH || *method == Method::DELETE)
+            && let Some(denied) =
+                super::queued_turns::refuse_unless_owner_or_phone(ctx, &sid, msg_part, method).await
+        {
+            return Some(denied);
         }
         let mid_owned = msg_part.to_string();
         if *method == Method::PATCH {
@@ -5510,7 +5727,7 @@ async fn handle_orchestration(
         }
     }
     if sub == "/overview" && *method == Method::GET {
-        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let scope = crate::routes_batch3::request_read_scope(ctx);
         let actor = ctx.actor.to_owned();
         let res = run_db(ctx.db, move |db| {
             let (orch, mut pms) = db.role_session_refs()?;
@@ -5544,7 +5761,7 @@ async fn handle_orchestration(
         });
     }
     if sub == "/roles" && *method == Method::GET {
-        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let scope = crate::routes_batch3::request_read_scope(ctx);
         let res = run_db(ctx.db, move |db| {
             let (orch, mut pms) = db.role_session_refs()?;
             let registry = Registry::aliases(db)?;
@@ -5561,7 +5778,7 @@ async fn handle_orchestration(
         });
     }
     if sub == "/notices" && *method == Method::GET {
-        let scope = crate::mobile_project_guard::request_read_scope(ctx);
+        let scope = crate::routes_batch3::request_read_scope(ctx);
         let q = parse_query_map(ctx.raw_query);
         let pid = q.get("projectId").cloned();
         let res = run_db(ctx.db, move |db| {
@@ -5868,10 +6085,10 @@ mod tests {
         use serde_json::{Value, json};
 
         use crate::auth::IngressMode;
+        use crate::batch2_state::Batch2State;
         use crate::config::HostMode;
         use crate::event_hub::Batch4State;
         use crate::model_discovery::ModelDiscoveryCache;
-        use crate::routes_batch2::Batch2State;
         use crate::routes_batch3::{Batch3Context, Batch3State};
         use crate::routes_wave0::HostRuntimeState;
 
@@ -5973,7 +6190,11 @@ mod tests {
         }
 
         assert!(
-            b3.active_turns.lock().expect("active_turns").is_empty(),
+            b3.session
+                .active_turns
+                .lock()
+                .expect("active_turns")
+                .is_empty(),
             "fail-closed route must not spawn a parent turn"
         );
         assert_eq!(
@@ -5999,7 +6220,7 @@ mod tests {
         assert_eq!(db.list_items(&session.id).expect("items").len(), 2);
 
         let no_cli = std::env::temp_dir().join(format!("af-compact-no-cli-{}", session.id));
-        *b3.test_provider_exec_env.lock().expect("exec env") =
+        *b3.env.test_provider_exec_env.lock().expect("exec env") =
             Some(crate::providers::drivers::TestProviderExecEnv {
                 bin_dir: no_cli.clone(),
                 home_dir: no_cli,
@@ -6130,10 +6351,10 @@ mod tests {
         use serde_json::{Value, json};
 
         use crate::auth::IngressMode;
+        use crate::batch2_state::Batch2State;
         use crate::config::HostMode;
         use crate::event_hub::Batch4State;
         use crate::model_discovery::ModelDiscoveryCache;
-        use crate::routes_batch2::Batch2State;
         use crate::routes_batch3::{Batch3Context, Batch3State};
         use crate::routes_wave0::HostRuntimeState;
 
@@ -6372,10 +6593,10 @@ mod tests {
             .expect("lookup")
             .expect("pm session id");
         let state = Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
         let port = EnvRoleWakePort {
             db: Arc::clone(&db),
-            state,
+            state: Arc::clone(&state.session),
             realtime: Arc::new(crate::event_hub::Batch4State::default()),
             data_dir: dir.clone(),
         };
@@ -6492,22 +6713,30 @@ mod tests {
                 .expect("db"),
         );
         let state = Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
         let realtime = Arc::new(crate::event_hub::Batch4State::default());
 
         let host_sid = seed_decision_card_session(&db, &dir);
-        super::deliver_user_message_to_session(&db, &state, &realtime, &dir, &host_sid, "Alpha")
-            .await
-            .expect("host delivery");
+        super::deliver_user_message_to_session(
+            &db,
+            &state.session,
+            &realtime,
+            &dir,
+            &host_sid,
+            "Alpha",
+        )
+        .await
+        .expect("host delivery");
         assert_eq!(selected_cards(&db), 0, "host text is not a selection");
 
         let owner_sid = seed_decision_card_session(&db, &dir);
         let env = super::TurnDispatchEnv {
             db: &db,
-            state: &state,
+            state: &state.session,
             realtime: &realtime,
             data_dir: &dir,
             actor: "owner",
+            provenance: crate::policy_shadow::TurnProvenance::for_actor("owner"),
             recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
         };
         super::dispatch_session_turn_action_locked(
@@ -6528,10 +6757,10 @@ mod tests {
     async fn mobile_token_revalidation_failure_terminates_messages_and_send_now_with_401_before_db_access()
      {
         use crate::auth::IngressMode;
+        use crate::batch2_state::Batch2State;
         use crate::config::HostMode;
         use crate::event_hub::Batch4State;
         use crate::model_discovery::ModelDiscoveryCache;
-        use crate::routes_batch2::Batch2State;
         use crate::routes_batch3::{Batch3Context, Batch3State};
         use crate::routes_wave0::HostRuntimeState;
         use http::{Method, StatusCode};
@@ -6629,7 +6858,7 @@ mod tests {
         let issued =
             b2.issue_pair_code("localhost".into(), "test".into(), "mobile:standard".into());
         let phone = b2
-            .exchange_pair_code(crate::routes_batch2::PairExchangeInput {
+            .exchange_pair_code(crate::batch2_state::PairExchangeInput {
                 code: issued.code,
                 device_name: "phone".into(),
                 platform: Some("ios".into()),
@@ -6688,5 +6917,29 @@ mod tests {
         );
         assert!(db.list_recall_audit(50).expect("audit").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_multi_account_guard_fails_closed_for_unknown_and_unverified_providers() {
+        for provider in crate::providers::SupportedProvider::ALL {
+            let expected = provider
+                .account_capabilities()
+                .supports_concurrent_multi_account();
+            let actual = crate::providers::account_capabilities_for_provider_id(provider.id())
+                .supports_concurrent_multi_account();
+            assert_eq!(actual, expected, "provider={}", provider.id());
+        }
+        assert!(
+            !crate::providers::account_capabilities_for_provider_id("unknown-future-provider")
+                .supports_concurrent_multi_account()
+        );
+        assert!(
+            !crate::providers::account_capabilities_for_provider_id("ollama")
+                .supports_concurrent_multi_account()
+        );
+        assert!(
+            !crate::providers::account_capabilities_for_provider_id("")
+                .supports_concurrent_multi_account()
+        );
     }
 }

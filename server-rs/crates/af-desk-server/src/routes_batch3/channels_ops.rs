@@ -17,8 +17,10 @@ use sha2::{Digest, Sha256};
 
 use crate::approved_recall::RecallProjectScope;
 use crate::auth::IngressMode;
+use crate::batch1_context::db_error_response;
+use crate::event_hub::sync_db_events_and_notify;
 use crate::features::read_api::registry::Registry;
-use crate::routes_batch1::{db_error_response, run_db};
+use crate::http_primitives::run_db;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::connectors_runtime::{
     WEBHOOK_SIGNING_NAMES, hydrate_connector_status, load_connector_secrets, messenger_account,
@@ -203,7 +205,7 @@ fn visible_channel_tickets(
 pub async fn handle_channel_ingress_or_status(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
     let vault = resolve_vault(ctx);
-    let scope = crate::mobile_project_guard::request_read_scope(ctx);
+    let scope = crate::routes_batch3::request_read_scope(ctx);
     let res = run_db(ctx.db, move |db| {
         let connectors = visible_connectors(db, &scope)?;
         let pairings = visible_channel_pairings(db, &scope)?;
@@ -242,7 +244,7 @@ pub async fn handle_channel_tickets(
     let b1 = ctx.as_batch1();
     if sub == "/tickets" || sub == "/tickets/" {
         if *method == Method::GET {
-            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let scope = crate::routes_batch3::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| visible_channel_tickets(db, &scope)).await;
             return Some(match res {
                 Ok(tickets) => json_response_opts(
@@ -258,7 +260,7 @@ pub async fn handle_channel_tickets(
             if let Err((st, code, msg)) = require_local_owner_ingress(
                 ctx.ingress_mode,
                 ctx.actor,
-                "Channel action tickets must be issued from a local Desk owner session",
+                "Channel action tickets must be issued from a local Nara owner session",
             ) {
                 return Some(ctx.err(st, code, &msg));
             }
@@ -353,7 +355,7 @@ pub async fn handle_channel_tickets(
             if let Err((st, code, msg)) = require_local_owner_ingress(
                 ctx.ingress_mode,
                 ctx.actor,
-                "Channel action ticket revocation requires a local Desk owner session",
+                "Channel action ticket revocation requires a local Nara owner session",
             ) {
                 return Some(ctx.err(st, code, &msg));
             }
@@ -567,7 +569,7 @@ pub(crate) async fn hand_over_channel_text(
     })
     .await;
     if matches!(handoff, Ok(ChannelHandoff::Queued(_))) {
-        ctx.state.webhook_wake_notify.notify_one();
+        ctx.state.bot.webhook_wake_notify.notify_one();
     }
     handoff
 }
@@ -889,7 +891,7 @@ pub async fn handle_channel_connector_delivery(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("AgentFlow Desk test message");
+                .unwrap_or("Nara test message");
             let dry_run = match body.get("dryRun") {
                 None | Some(Value::Null) => true,
                 Some(Value::Bool(v)) => *v,
@@ -928,7 +930,7 @@ pub async fn handle_channel_connector_delivery(
             if let Err((st, code, msg)) = require_local_owner_ingress(
                 ctx.ingress_mode,
                 ctx.actor,
-                "Channel connector test delivery requires a local Desk owner session",
+                "Channel connector test delivery requires a local Nara owner session",
             ) {
                 return Some(ctx.err(st, code, &msg));
             }
@@ -942,7 +944,7 @@ pub async fn handle_channel_connector_delivery(
             if let Err((st, code, msg)) = require_local_owner_ingress(
                 ctx.ingress_mode,
                 ctx.actor,
-                "Channel action ticket delivery requires a local Desk owner session",
+                "Channel action ticket delivery requires a local Nara owner session",
             ) {
                 return Some(ctx.err(st, code, &msg));
             }
@@ -2104,7 +2106,7 @@ async fn handle_signed_webhook(
         return db_error_response(err, &b1);
     }
     if any_fresh {
-        ctx.state.webhook_wake_notify.notify_one();
+        ctx.state.bot.webhook_wake_notify.notify_one();
     }
     let status = if failed_bots.is_empty() {
         StatusCode::OK
@@ -2225,7 +2227,7 @@ pub async fn handle_bot_ticket_route(
             if let Err((st, code, msg)) = require_local_owner_ingress(
                 ctx.ingress_mode,
                 ctx.actor,
-                "Channel action ticket creation requires a local Desk owner session",
+                "Channel action ticket creation requires a local Nara owner session",
             ) {
                 return ctx.err(st, code, &msg);
             }
@@ -2393,6 +2395,7 @@ pub async fn handle_bot_ticket_route(
                 .await
                 {
                     Ok(mut v) => {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                         if let Some(aid) = v
                             .get("approvalId")
                             .and_then(Value::as_str)
@@ -2432,7 +2435,7 @@ pub async fn handle_bot_ticket_route(
                 if let Err((st, code, msg)) = require_local_owner_ingress(
                     ctx.ingress_mode,
                     ctx.actor,
-                    "Channel action ticket dispatch requires a local Desk owner session",
+                    "Channel action ticket dispatch requires a local Nara owner session",
                 ) {
                     return ctx.err(st, code, &msg);
                 }

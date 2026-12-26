@@ -15,7 +15,7 @@ import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 export function ComposerFrame({ className, ...props }: ComponentProps<"fieldset">) {
-  return <fieldset className={cn("message-box", className)} {...props} />;
+  return <fieldset data-part="input" className={cn("message-box", className)} {...props} />;
 }
 
 export function ComposerToolbar({ className, ...props }: ComponentProps<"div">) {
@@ -58,7 +58,7 @@ export function ComposerAttachButton({
             type="button"
             variant="ghost"
             size="icon"
-            className="message-attach"
+            className="message-attach nara-focus-inset"
             aria-label={label ?? t("composer.attachAria")}
             {...props}
           >
@@ -141,7 +141,7 @@ export function ComposerToolsMenu({
       type="button"
       variant="ghost"
       size="icon"
-      className="message-attach"
+      className="message-attach nara-focus-inset"
       aria-label={t("composer.inputTools")}
       disabled={triggerDisabled}
       data-testid={testId}
@@ -282,7 +282,7 @@ export function ComposerSubmitButton({
       size="icon-sm"
       data-composer-submit=""
       className={cn(
-        "rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90 disabled:bg-[var(--s3)] disabled:text-[var(--fg4)] disabled:opacity-100",
+        "nara-focus-inset rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90 disabled:bg-[var(--s3)] disabled:text-[var(--fg4)] disabled:opacity-100",
         className,
       )}
       aria-label={label ?? t("role.send")}

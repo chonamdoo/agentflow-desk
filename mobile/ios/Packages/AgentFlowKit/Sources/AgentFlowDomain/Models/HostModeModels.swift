@@ -34,6 +34,8 @@ public struct HostStatus: Codable, Sendable, Equatable, Hashable {
     public let desktopConnected: Bool?
     public let qaNodeOnline: Bool?
     public let activeRunCount: Int?
+    public let hostResources: HostResourcesSnapshot?
+    public let servers: [HostLocalServer]?
 
     public init(
         mode: HostMode,
@@ -42,7 +44,9 @@ public struct HostStatus: Codable, Sendable, Equatable, Hashable {
         instanceId: String,
         desktopConnected: Bool? = nil,
         qaNodeOnline: Bool? = nil,
-        activeRunCount: Int? = nil
+        activeRunCount: Int? = nil,
+        hostResources: HostResourcesSnapshot? = nil,
+        servers: [HostLocalServer]? = nil
     ) {
         self.mode = mode
         self.headlessHost = headlessHost
@@ -51,6 +55,8 @@ public struct HostStatus: Codable, Sendable, Equatable, Hashable {
         self.desktopConnected = desktopConnected
         self.qaNodeOnline = qaNodeOnline
         self.activeRunCount = activeRunCount
+        self.hostResources = hostResources
+        self.servers = servers
     }
 }
 
@@ -120,6 +126,7 @@ public struct HostModeState: Sendable, Equatable {
 
 public enum HostModeIntent: Sendable, Equatable {
     case updateScope(MobileScope?)
+    case resetForConnectionChange
     case setDesktopDisconnected(Bool)
     case load
     case statusLoaded(HostStatus)
@@ -147,6 +154,9 @@ public struct HostModeReducer: MviReducer {
         case .updateScope(let scope):
             next.sessionScope = scope
             return ReduceResult(state: next)
+
+        case .resetForConnectionChange:
+            return ReduceResult(state: HostModeState(sessionScope: next.sessionScope))
 
         case .setDesktopDisconnected(let disconnected):
             next.isDesktopDisconnected = disconnected
@@ -199,7 +209,12 @@ public struct HostModeReducer: MviReducer {
                     mode: response.mode,
                     headlessHost: current.headlessHost,
                     canResume: response.mode == .bootHold,
-                    instanceId: current.instanceId
+                    instanceId: current.instanceId,
+                    desktopConnected: current.desktopConnected,
+                    qaNodeOnline: current.qaNodeOnline,
+                    activeRunCount: current.activeRunCount,
+                    hostResources: current.hostResources,
+                    servers: current.servers
                 )
             }
             next.errorMessage = nil
@@ -217,56 +232,6 @@ public struct HostModeReducer: MviReducer {
             next.refusalCode = nil
             next.restartingNotice = false
             return ReduceResult(state: next)
-        }
-    }
-}
-
-/// Stop/abort handoff copy that keeps exit code 75 (`remote_unreachable`) strictly unknown.
-public enum RemoteStopHandoffCopy {
-    public struct Banner: Sendable, Equatable {
-        public let title: String
-        public let detail: String
-        public let tone: StatusTone
-
-        public init(title: String, detail: String, tone: StatusTone) {
-            self.title = title
-            self.detail = detail
-            self.tone = tone
-        }
-    }
-
-    public static func banner(forExitCode exitCode: Int) -> Banner {
-        switch AfExitCode(rawValue: exitCode) {
-        case .remoteUnreachable?:
-            return Banner(
-                title: "접수 여부 미확인",
-                detail: "원격 호스트와 연결이 끊어져 중단 접수 여부를 확인하지 못했습니다. 연결이 돌아오면 최신 상태를 다시 확인하세요.",
-                tone: .needs
-            )
-        case .cleanupPending?:
-            return Banner(
-                title: "접수됨 · 정리 남음",
-                detail: "중단 요청이 접수되었으며 남은 정리와 기록을 이어서 처리합니다.",
-                tone: .needs
-            )
-        case .completed?:
-            return Banner(
-                title: "요청 처리됨",
-                detail: "서버 응답이 도착했습니다. 최신 카드 상태는 다음 스냅숏에서 반영됩니다.",
-                tone: .done
-            )
-        case .refused?, .busy?:
-            return Banner(
-                title: "이번 요청 거절됨",
-                detail: "요청한 작업은 실행되지 않았습니다. 잠시 후 상태를 확인하고 다시 시도하세요.",
-                tone: .refusal
-            )
-        case .error?, .configError?, nil:
-            return Banner(
-                title: "요청을 완료하지 못했습니다",
-                detail: "데스크톱이나 터미널에서 대상 실행의 상태를 직접 확인해 주세요.",
-                tone: .failed
-            )
         }
     }
 }

@@ -5,6 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::validation::truncate_utf8_chars;
+use af_protocol::pm_delegation::{
+    ModelOrchestrationMode, OrchestrationCapability, PM_CONSULT_TOOL_NAME,
+};
 use af_redact::{
     is_sensitive_json_key, redact_sensitive_text_untruncated, redacted_marker, scan_secret_spans,
 };
@@ -24,22 +27,26 @@ use crate::agy_routing::{
 use crate::chat_attachments::{
     MAX_SINGLE_ATTACHMENT_BYTES, SavedChatAttachment, collect_attachment_parent_dirs, encode_base64,
 };
+use crate::cli_output::{
+    MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL,
+    format_auth_required_message, format_usage_limit_message, push_activity_event,
+    summarize_tool_input, text_indicates_rate_limit,
+};
+use crate::cli_turn_types::{
+    CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ParsedCliOutput,
+    ProviderCliOutput, ToolProfile, TurnPermissionPolicy, UsageSnapshotSink,
+    pgid_reap_grace_duration, turn_timeout_duration,
+};
 use crate::providers::acp_todos::AcpTodoReader;
 use crate::providers::acp_tool_calls::AcpToolCallReader;
 use crate::providers::agy_usage_probe::AgyProvenanceUsageCache;
-use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
+pub use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
+use crate::providers::drivers::{append_capped_chunk, finalize_capped_stream_bytes};
 use crate::providers::login_dirs::LoginDirs;
 use crate::providers::{
-    ExternalMcpAttachment, ProviderError, ReadOnlyMcpAttachment, SessionWorkItemsMcpAttachment,
+    ExternalMcpAttachment, ModelOrchestrationQuery, ObservedNativeOrchestrationSignal,
+    OrchestrationTransport, ProviderError, ReadOnlyMcpAttachment, SessionWorkItemsMcpAttachment,
     SkillMcpAttachment, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
-};
-use crate::session_runner::{
-    CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, MAX_CLI_STDERR_BYTES,
-    MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL, ParsedCliOutput, ProviderCliOutput,
-    ToolProfile, TurnPermissionPolicy, UsageSnapshotSink, append_capped_chunk,
-    finalize_capped_stream_bytes, format_auth_required_message, format_usage_limit_message,
-    pgid_reap_grace_duration, push_activity_event, summarize_tool_input, text_indicates_rate_limit,
-    turn_timeout_duration,
 };
 
 /// Arguments that start the agy agent as an ACP v1 stdio JSON-RPC server with one process per session.
@@ -57,7 +64,7 @@ pub const ACP_PROTOCOL_VERSION: u64 = 1;
 
 const ACP_PROVIDER: &str = SupportedProvider::Agy.id();
 pub(crate) const ACP_CLIENT_NAME: &str = "agentflow-desk";
-pub(crate) const ACP_CLIENT_TITLE: &str = "AgentFlow Desk";
+pub(crate) const ACP_CLIENT_TITLE: &str = "Nara";
 pub(crate) const ACP_CLIENT_VERSION: &str = "0.7.14";
 pub(crate) const MAX_ACP_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_ACP_ERROR_CHARS: usize = 2000;
@@ -152,6 +159,7 @@ pub struct AcpTurnPlan {
     pub readonly_mcp: Option<Box<ReadOnlyMcpAttachment>>,
     pub session_work_items_mcp: Option<Box<SessionWorkItemsMcpAttachment>>,
     pub lsp_bridge_mcp: Option<Box<crate::lsp_manager::bridge::LspBridgeMcpAttachment>>,
+    pub inline_report_mcp: Option<Box<crate::inline_report_mcp::InlineReportMcpAttachment>>,
     pub skill_mcp: Option<Box<SkillMcpAttachment>>,
     pub external_mcp: Option<Box<ExternalMcpAttachment>>,
     pub attachments: Vec<SavedChatAttachment>,
@@ -174,6 +182,7 @@ pub(crate) struct AcpTurnRequest<'a, 'g> {
     pub(crate) clear_inherited_env: bool,
     pub(crate) auth_records: &'a AgyProvenanceUsageCache,
     pub(crate) chat_id: Option<String>,
+    pub(crate) cli_process_tracker: Option<crate::providers::drivers::CliProcessTracker>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -578,7 +587,7 @@ pub fn classify_acp_error_code(raw: &str) -> &'static str {
     classify_acp_error_text(raw).code
 }
 
-pub(crate) fn classify_acp_error_text(raw: &str) -> CliTurnError {
+pub fn classify_acp_error_text(raw: &str) -> CliTurnError {
     let redacted = redact_sensitive_text_untruncated(raw.trim());
     let reason = truncate_utf8_chars(&redacted, MAX_ACP_ERROR_CHARS).to_string();
     let reason = if reason.is_empty() {
@@ -1972,7 +1981,7 @@ struct RoutingAttachment {
 }
 
 impl RoutingAttachment {
-    fn new(server: &RoutingMcpServer) -> Self {
+    pub fn new(server: &RoutingMcpServer) -> Self {
         Self {
             server_entry: server.acp_server_entry(),
             control_tools: server.control_tool_names(),
@@ -2013,6 +2022,7 @@ struct TurnState<F> {
     readonly_mcp: Option<ReadOnlyMcpAttachment>,
     session_work_items_mcp: Option<SessionWorkItemsMcpAttachment>,
     lsp_bridge_mcp: Option<crate::lsp_manager::bridge::LspBridgeMcpAttachment>,
+    inline_report_mcp: Option<crate::inline_report_mcp::InlineReportMcpAttachment>,
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     last_permission_denied_by_user: bool,
     skill_mcp: Option<SkillMcpAttachment>,
@@ -2055,7 +2065,7 @@ struct TurnState<F> {
 }
 
 impl<F: FnMut(CliProgressSignal)> TurnState<F> {
-    fn new(
+    pub fn new(
         tool_profile: ToolProfile,
         sink: UsageSnapshotSink,
         heartbeat_interval: Duration,
@@ -2075,6 +2085,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             tool_approval: None,
             last_permission_denied_by_user: false,
             skill_mcp: None,
@@ -2262,10 +2273,33 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 .is_some_and(|tool| allowed_tool_names.iter().any(|allowed| allowed == tool))
     }
 
+    fn pre_connect_pm_mcp_guard(&self, requested_model: Option<&str>) -> PreConnectPmMcpGuard {
+        evaluate_pre_connect_pm_mcp_guard(&PreConnectModelBinding {
+            requested_model,
+            observed_active_model: self.active_model.as_deref(),
+            observed_config_model: self.active_config_model.as_deref(),
+            cli_version: None,
+            fingerprint_matched: false,
+            probe_ok: false,
+            observed_signal: ObservedNativeOrchestrationSignal::None,
+        })
+    }
+
     fn is_role_or_brief_mcp_permission(&self, params: &Value) -> bool {
         self.readonly_mcp.as_ref().is_some_and(|ro| {
             self.matches_allowed_mcp_tool(params, &ro.server_name, &ro.allowed_tool_names)
                 || ro.pm_swarm.as_ref().is_some_and(|pm| {
+                    let has_consult = pm
+                        .allowed_tool_names
+                        .iter()
+                        .any(|tool| tool == PM_CONSULT_TOOL_NAME);
+                    if has_consult
+                        && !self
+                            .pre_connect_pm_mcp_guard(None)
+                            .allows_pm_mcp_attachment()
+                    {
+                        return false;
+                    }
                     self.matches_allowed_mcp_tool(params, &pm.server_name, &pm.allowed_tool_names)
                 })
         })
@@ -2288,6 +2322,17 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         }
         self.lsp_bridge_mcp.as_ref().is_some_and(|lsp| {
             self.matches_allowed_mcp_tool(params, &lsp.server_name, &lsp.allowed_tool_names)
+        })
+    }
+
+    fn is_inline_report_mcp_permission(&self, params: &Value) -> bool {
+        if self.tool_profile == ToolProfile::NoTools
+            || self.permission_policy == TurnPermissionPolicy::UnattendedReject
+        {
+            return false;
+        }
+        self.inline_report_mcp.as_ref().is_some_and(|ir| {
+            self.matches_allowed_mcp_tool(params, &ir.server_name, &ir.allowed_tool_names)
         })
     }
 
@@ -2384,6 +2429,25 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     }
 
     fn build_session_mcp_fields(&self, init: &Value) -> Result<Value, AcpFailure> {
+        let pm_guard = self.pre_connect_pm_mcp_guard(None);
+        self.build_session_mcp_fields_inner(init, pm_guard, true)
+    }
+
+    #[cfg(test)]
+    fn build_session_mcp_fields_with_pre_connect_guard(
+        &self,
+        init: &Value,
+        pm_guard: PreConnectPmMcpGuard,
+    ) -> Result<Value, AcpFailure> {
+        self.build_session_mcp_fields_inner(init, pm_guard, false)
+    }
+
+    fn build_session_mcp_fields_inner(
+        &self,
+        init: &Value,
+        pm_guard: PreConnectPmMcpGuard,
+        allow_legacy_pm_without_consult: bool,
+    ) -> Result<Value, AcpFailure> {
         let mut servers = Vec::new();
         let mut eager = Vec::new();
         if let Some(routing) = &self.routing {
@@ -2412,8 +2476,16 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             servers.push(ro.acp_server_entry());
             eager.push(Value::String(ro.server_name.clone()));
             if let Some(pm) = &ro.pm_swarm {
-                servers.push(pm.acp_server_entry());
-                eager.push(Value::String(pm.server_name.clone()));
+                let has_consult = pm
+                    .allowed_tool_names
+                    .iter()
+                    .any(|tool| tool == PM_CONSULT_TOOL_NAME);
+                let attach_pm = pm_guard.allows_pm_mcp_attachment()
+                    || (allow_legacy_pm_without_consult && !has_consult);
+                if attach_pm {
+                    servers.push(pm.acp_server_entry());
+                    eager.push(Value::String(pm.server_name.clone()));
+                }
             }
         }
         if let Some(wi) = &self.session_work_items_mcp
@@ -2432,6 +2504,14 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         {
             servers.push(lsp.acp_server_entry());
             eager.push(Value::String(lsp.server_name.clone()));
+        }
+        if let Some(ir) = &self.inline_report_mcp
+            && http_supported
+            && self.tool_profile != ToolProfile::NoTools
+            && self.permission_policy != TurnPermissionPolicy::UnattendedReject
+        {
+            servers.push(ir.acp_server_entry());
+            eager.push(Value::String(ir.server_name.clone()));
         }
         if let Some(sm) = &self.skill_mcp
             && self.tool_profile != ToolProfile::NoTools
@@ -2552,6 +2632,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             && !self.is_role_or_brief_mcp_permission(params)
             && !self.is_session_work_items_mcp_permission(params)
             && !self.is_lsp_bridge_mcp_permission(params)
+            && !self.is_inline_report_mcp_permission(params)
             && !self.is_skill_mcp_permission(params)
             && !self.is_readable_dir_read_permission(params)
         {
@@ -2633,6 +2714,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     || self.is_role_or_brief_mcp_permission(params)
                     || self.is_session_work_items_mcp_permission(params)
                     || self.is_lsp_bridge_mcp_permission(params)
+                    || self.is_inline_report_mcp_permission(params)
                     || self.is_skill_mcp_permission(params)
                     || self.is_external_readonly_bot_mcp_permission(params)
                     || self.is_readable_dir_read_permission(params)
@@ -2908,7 +2990,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         error
     }
 
-    fn finish(self, stop_reason: &str) -> Result<ProviderCliOutput, CliTurnError> {
+    pub fn finish(self, stop_reason: &str) -> Result<ProviderCliOutput, CliTurnError> {
         match stop_reason {
             "refusal" => Err(self.attach_usage(CliTurnError::new(
                 "refusal",
@@ -3052,7 +3134,7 @@ struct AcpConnection<W, R> {
 }
 
 impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
-    fn new(writer: W, reader: R, heartbeat_interval: Duration) -> Self {
+    pub fn new(writer: W, reader: R, heartbeat_interval: Duration) -> Self {
         let effective = heartbeat_interval.max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
         let mut heartbeat =
             tokio::time::interval_at(tokio::time::Instant::now() + effective, effective);
@@ -3107,7 +3189,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         state: &mut TurnState<F>,
         on_match: impl FnOnce(&mut TurnState<F>),
     ) -> Result<Value, AcpFailure> {
-        let inactivity_limit = crate::session_runner::inactivity_timeout_duration();
+        let inactivity_limit = crate::cli_output::inactivity_timeout_duration();
         let mut last_activity = tokio::time::Instant::now();
         loop {
             let remaining = inactivity_limit.saturating_sub(last_activity.elapsed());
@@ -3843,6 +3925,86 @@ fn effective_model_for_state<F>(
         .or_else(|| effective_model(plan, setup))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PreConnectModelBinding<'a> {
+    pub requested_model: Option<&'a str>,
+    pub observed_active_model: Option<&'a str>,
+    pub observed_config_model: Option<&'a str>,
+    pub cli_version: Option<&'a str>,
+    pub fingerprint_matched: bool,
+    pub probe_ok: bool,
+    pub observed_signal: ObservedNativeOrchestrationSignal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreConnectPmMcpGuard {
+    WithholdModelUnconfirmed,
+    WithholdModelBindingMismatch,
+    WithholdOrchestrationUnverified(OrchestrationCapability),
+    Verified(OrchestrationCapability),
+}
+
+impl PreConnectPmMcpGuard {
+    pub(crate) const fn allows_pm_mcp_attachment(self) -> bool {
+        match self {
+            Self::Verified(cap) => cap.allows_host_exclusive(),
+            Self::WithholdModelUnconfirmed
+            | Self::WithholdModelBindingMismatch
+            | Self::WithholdOrchestrationUnverified(_) => false,
+        }
+    }
+}
+
+pub(crate) fn observed_active_model_for_orchestration<'a>(
+    active_model: Option<&'a str>,
+    active_config_model: Option<&'a str>,
+) -> Option<&'a str> {
+    active_model
+        .map(str::trim)
+        .filter(|id| {
+            !id.is_empty() && !id.eq_ignore_ascii_case("default") && !is_placeholder_model_key(id)
+        })
+        .or_else(|| {
+            active_config_model.map(str::trim).filter(|id| {
+                !id.is_empty()
+                    && !id.eq_ignore_ascii_case("default")
+                    && !is_placeholder_model_key(id)
+            })
+        })
+}
+
+pub(crate) fn evaluate_pre_connect_pm_mcp_guard(
+    binding: &PreConnectModelBinding<'_>,
+) -> PreConnectPmMcpGuard {
+    let Some(observed) = observed_active_model_for_orchestration(
+        binding.observed_active_model,
+        binding.observed_config_model,
+    ) else {
+        return PreConnectPmMcpGuard::WithholdModelUnconfirmed;
+    };
+    if let Some(requested) = binding
+        .requested_model
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case("default"))
+        && (is_placeholder_model_key(requested) || requested != observed)
+    {
+        return PreConnectPmMcpGuard::WithholdModelBindingMismatch;
+    }
+    let capability = SupportedProvider::Agy.resolve_model_orchestration(&ModelOrchestrationQuery {
+        model_id: Some(observed),
+        resolved_model_id: Some(observed),
+        cli_version: binding.cli_version,
+        fingerprint_matched: binding.fingerprint_matched,
+        transport: OrchestrationTransport::AcpStdio,
+        probe_ok: binding.probe_ok,
+        observed_signal: binding.observed_signal,
+    });
+    if !capability.evidence.is_trusted() || capability.mode == ModelOrchestrationMode::Unknown {
+        return PreConnectPmMcpGuard::WithholdOrchestrationUnverified(capability);
+    }
+    PreConnectPmMcpGuard::Verified(capability)
+}
+
 async fn build_acp_prompt_blocks(
     guarded_prompt: &str,
     attachments: &[SavedChatAttachment],
@@ -4201,6 +4363,7 @@ async fn run_agy_acp_turn_with_identity_guard(
             clear_inherited_env: false,
             auth_records: &AgyProvenanceUsageCache::default(),
             chat_id: None,
+            cli_process_tracker: None,
         },
         None,
         support,
@@ -4239,6 +4402,7 @@ pub async fn run_agy_pm_turn_with_sandbox_config(
             clear_inherited_env: false,
             auth_records: crate::providers::agy::process_agy_auth_records(),
             chat_id: None,
+            cli_process_tracker: None,
         },
         Some(config),
         support,
@@ -4277,6 +4441,7 @@ pub async fn run_agy_pm_turn_with_default_sandbox_and_host(
             clear_inherited_env,
             auth_records: crate::providers::agy::process_agy_auth_records(),
             chat_id: None,
+            cli_process_tracker: None,
         },
         None,
         support,
@@ -4564,6 +4729,24 @@ fn filter_sandbox_lsp_bridge_mcp(
     }
 }
 
+fn filter_sandbox_inline_report_mcp(
+    inline_report: Option<&crate::inline_report_mcp::InlineReportMcpAttachment>,
+    sandbox_session: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxSession>,
+) -> Option<crate::inline_report_mcp::InlineReportMcpAttachment> {
+    let attachment = inline_report?;
+    let Some(session) = sandbox_session else {
+        return Some(attachment.clone());
+    };
+    let port_allowed =
+        crate::providers::agy_sandbox_profile::extract_loopback_http_port(&attachment.url)
+            .is_some_and(|port| session.allows_loopback_port(port));
+    if port_allowed {
+        Some(attachment.clone())
+    } else {
+        None
+    }
+}
+
 async fn run_agy_acp_turn_with_sandbox<F>(
     command: Command,
     request: AcpTurnRequest<'_, '_>,
@@ -4778,6 +4961,14 @@ where
         {
             allowed_loopback_ports.push(port);
         }
+        if let Some(ir) = request.plan.inline_report_mcp.as_deref()
+            && request.plan.tool_profile != ToolProfile::NoTools
+            && request.plan.permission_policy != TurnPermissionPolicy::UnattendedReject
+            && let Some(port) =
+                crate::providers::agy_sandbox_profile::extract_loopback_http_port(&ir.url)
+        {
+            allowed_loopback_ports.push(port);
+        }
         let turn_inputs = crate::providers::agy_sandbox_profile::AgyPmSandboxTurnInputs {
             attachment_paths: request
                 .plan
@@ -4884,6 +5075,24 @@ where
             "agy acp 표준 입출력을 열 수 없습니다",
         ));
     };
+    let tracked_process = match crate::providers::drivers::record_spawned_cli_process(
+        request.cli_process_tracker.as_ref(),
+        child_pgid,
+    )
+    .await
+    {
+        Ok(tracked) => tracked,
+        Err(err) => {
+            drop(stdin);
+            drop(stdout);
+            let wait_limit = reap_grace + Duration::from_secs(1);
+            tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
+                let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+            });
+            pgid_guard.disarm();
+            return Err(err);
+        }
+    };
     let stderr_task = child
         .stderr
         .take()
@@ -4942,6 +5151,10 @@ where
         request.plan.lsp_bridge_mcp.as_deref(),
         sandbox_session.as_ref(),
     );
+    state.inline_report_mcp = filter_sandbox_inline_report_mcp(
+        request.plan.inline_report_mcp.as_deref(),
+        sandbox_session.as_ref(),
+    );
     state.tool_approval = request.tool_approval.clone();
     if let Some(context) = &mut state.tool_approval {
         context.execution_cwd = Some(abs_cwd.clone());
@@ -4984,6 +5197,7 @@ where
         Ok(stop_reason) => {
             settle_child(&mut child, child_pgid, reap_grace).await;
             pgid_guard.disarm();
+            crate::providers::drivers::clear_spawned_cli_process_if_gone(tracked_process).await;
             let routing_call = state
                 .routing
                 .as_mut()
@@ -5004,6 +5218,7 @@ where
         Err(TurnInterrupt::Failure(AcpFailure::SessionNotFound { detail })) => {
             settle_child(&mut child, child_pgid, reap_grace).await;
             pgid_guard.disarm();
+            crate::providers::drivers::clear_spawned_cli_process_if_gone(tracked_process).await;
             let _ = collect_stderr(stderr_task).await;
             let provider_err = ProviderError::SessionNotFound {
                 provider: ACP_PROVIDER,
@@ -5026,6 +5241,7 @@ where
             }
             settle_child(&mut child, child_pgid, reap_grace).await;
             pgid_guard.disarm();
+            crate::providers::drivers::clear_spawned_cli_process_if_gone(tracked_process).await;
             let _ = collect_stderr(stderr_task).await;
             Err(state.attach_usage(CliTurnError::new(
                 reason.error_code(),
@@ -5035,6 +5251,7 @@ where
         Err(TurnInterrupt::Failure(failure)) => {
             settle_child(&mut child, child_pgid, reap_grace).await;
             pgid_guard.disarm();
+            crate::providers::drivers::clear_spawned_cli_process_if_gone(tracked_process).await;
             let stderr = collect_stderr(stderr_task).await;
             let raw_desc = failure.describe(&stderr);
             let attributed = state
@@ -5057,16 +5274,24 @@ where
             Err(state.attach_usage(classified))
         }
         Err(TurnInterrupt::Cancelled) => {
-            reap_child_process_group(child_pgid, reap_grace).await;
+            let wait_limit = reap_grace + Duration::from_secs(1);
+            tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
+                let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+            });
             pgid_guard.disarm();
+            crate::providers::drivers::clear_spawned_cli_process_if_gone(tracked_process).await;
             Err(state.attach_usage(CliTurnError::new(
                 "turn_cancelled",
                 "Antigravity 응답이 취소되었습니다.",
             )))
         }
         Err(TurnInterrupt::TimedOut) => {
-            reap_child_process_group(child_pgid, reap_grace).await;
+            let wait_limit = reap_grace + Duration::from_secs(1);
+            tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
+                let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+            });
             pgid_guard.disarm();
+            crate::providers::drivers::clear_spawned_cli_process_if_gone(tracked_process).await;
             Err(state.attach_usage(CliTurnError::new(
                 "cli_timeout",
                 format!(
@@ -5111,6 +5336,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments,
@@ -5141,6 +5367,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: Vec::new(),
@@ -5229,7 +5456,7 @@ mod tests {
     #[test]
     fn client_info_identifies_honestly_as_agentflow_desk() {
         assert_eq!(ACP_CLIENT_NAME, "agentflow-desk");
-        assert_eq!(ACP_CLIENT_TITLE, "AgentFlow Desk");
+        assert_eq!(ACP_CLIENT_TITLE, "Nara");
         assert!(!ACP_CLIENT_VERSION.trim().is_empty());
 
         let init = acp_initialize_params();
@@ -5241,7 +5468,7 @@ mod tests {
             .as_str()
             .expect("clientInfo.title must be a string");
         assert_eq!(name, "agentflow-desk");
-        assert_eq!(title, "AgentFlow Desk");
+        assert_eq!(title, "Nara");
         assert_eq!(client_info["version"].as_str(), Some(ACP_CLIENT_VERSION));
 
         let lower_name = name.to_ascii_lowercase();
@@ -5838,6 +6065,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: Vec::new(),
@@ -6719,6 +6947,7 @@ done
                 sandbox_host: None,
                 clear_inherited_env: true,
                 auth_records: &AgyProvenanceUsageCache::default(),
+                cli_process_tracker: None,
             },
             |_| {},
         )
@@ -6820,6 +7049,7 @@ done
                 clear_inherited_env: false,
                 auth_records: &AgyProvenanceUsageCache::default(),
                 chat_id: None,
+                cli_process_tracker: None,
             },
             |_| {},
         )
@@ -6908,6 +7138,7 @@ done
                 clear_inherited_env: false,
                 auth_records: &AgyProvenanceUsageCache::default(),
                 chat_id: None,
+                cli_process_tracker: None,
             },
             |_| {},
         )
@@ -8477,7 +8708,7 @@ done
 
         let fresh_with_turn_context = crate::providers::drivers::frame_prompt(
             resumed_turn_context,
-            Some("You are the AgentFlow Home Orchestrator."),
+            Some("You are the Nara Home Orchestrator."),
             None,
         );
         assert_eq!(
@@ -8729,6 +8960,7 @@ done
                 clear_inherited_env: false,
                 auth_records,
                 chat_id: None,
+                cli_process_tracker: None,
             },
             |_| {},
         )
@@ -8898,6 +9130,7 @@ done
                 live_progress: None,
                 subagent_control: None,
                 chat_id: None,
+                cli_process_tracker: None,
             },
             auth_records,
             |_| {},
@@ -8987,6 +9220,7 @@ done
                 clear_inherited_env: false,
                 auth_records: &AgyProvenanceUsageCache::default(),
                 chat_id: None,
+                cli_process_tracker: None,
             },
             |_| {},
         )
@@ -9239,9 +9473,9 @@ done
         let attachment = SessionWorkItemsMcpAttachment {
             url: "http://127.0.0.1:45123/mcp".to_string(),
             token: "unit-test-token".to_string(),
-            server_name: crate::work_items::SESSION_WORK_ITEMS_MCP_SERVER_NAME.to_string(),
-            token_env_var: crate::work_items::SESSION_WORK_ITEMS_TOKEN_ENV_VAR.to_string(),
-            allowed_tool_names: crate::work_items::SESSION_WORK_ITEMS_MCP_TOOLS
+            server_name: crate::mcp_contract::SESSION_WORK_ITEMS_MCP_SERVER_NAME.to_string(),
+            token_env_var: crate::mcp_contract::SESSION_WORK_ITEMS_TOKEN_ENV_VAR.to_string(),
+            allowed_tool_names: crate::mcp_contract::SESSION_WORK_ITEMS_MCP_TOOLS
                 .iter()
                 .map(|tool| (*tool).to_string())
                 .collect(),
@@ -9276,11 +9510,14 @@ done
         readonly_state.capture_updates = true;
         readonly_state.session_work_items_mcp = Some(attachment.clone());
 
-        for tool in crate::work_items::SESSION_WORK_ITEMS_MCP_TOOLS {
+        for tool in crate::mcp_contract::SESSION_WORK_ITEMS_MCP_TOOLS {
             let reply: Value = serde_json::from_str(&readonly_state.answer_request(
                 &json!(1),
                 "session/request_permission",
-                &make_perm_req(crate::work_items::SESSION_WORK_ITEMS_MCP_SERVER_NAME, tool),
+                &make_perm_req(
+                    crate::mcp_contract::SESSION_WORK_ITEMS_MCP_SERVER_NAME,
+                    tool,
+                ),
             ))
             .expect("json reply");
             assert_eq!(
@@ -9294,7 +9531,7 @@ done
             &json!(2),
             "session/request_permission",
             &make_perm_req(
-                crate::work_items::SESSION_WORK_ITEMS_MCP_SERVER_NAME,
+                crate::mcp_contract::SESSION_WORK_ITEMS_MCP_SERVER_NAME,
                 "desk.bots.estop",
             ),
         ))
@@ -9310,7 +9547,7 @@ done
             "session/request_permission",
             &make_perm_req(
                 "other_mcp_server",
-                crate::work_items::MCP_TOOL_WORK_ITEMS_LIST,
+                crate::mcp_contract::MCP_TOOL_WORK_ITEMS_LIST,
             ),
         ))
         .expect("json reply");
@@ -9360,11 +9597,14 @@ done
             restricted.capture_updates = true;
             restricted.session_work_items_mcp = Some(attachment.clone());
 
-            for tool in crate::work_items::SESSION_WORK_ITEMS_MCP_TOOLS {
+            for tool in crate::mcp_contract::SESSION_WORK_ITEMS_MCP_TOOLS {
                 let reply: Value = serde_json::from_str(&restricted.answer_request(
                     &json!(4),
                     "session/request_permission",
-                    &make_perm_req(crate::work_items::SESSION_WORK_ITEMS_MCP_SERVER_NAME, tool),
+                    &make_perm_req(
+                        crate::mcp_contract::SESSION_WORK_ITEMS_MCP_SERVER_NAME,
+                        tool,
+                    ),
                 ))
                 .expect("json reply");
                 assert_eq!(
@@ -10864,7 +11104,7 @@ done
         assert_eq!(ev.usage.input_tokens, 0);
         assert_eq!(ev.usage.output_tokens, 0);
         assert!(ev.is_side_effect_free());
-        assert!(crate::bot_chat_runner::should_retry_bot_session_not_found(
+        assert!(crate::providers::should_retry_bot_session_not_found(
             &ev,
             &ProviderError::SessionNotFound {
                 provider: ACP_PROVIDER,
@@ -11076,7 +11316,7 @@ done
                 "case {session_id}"
             );
             assert_eq!(
-                crate::bot_chat_runner::should_retry_bot_session_not_found(
+                crate::providers::should_retry_bot_session_not_found(
                     &ev,
                     &ProviderError::SessionNotFound {
                         provider: ACP_PROVIDER,
@@ -11470,6 +11710,7 @@ done
                     clear_inherited_env: false,
                     auth_records: &AgyProvenanceUsageCache::default(),
                     chat_id: None,
+                    cli_process_tracker: None,
                 },
                 None,
                 AgyPmSandboxSupport::Unsupported(reason),
@@ -11746,5 +11987,160 @@ for line in sys.stdin:
         assert_eq!(ok_match.text, "unit-ok");
 
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn pre_connect_pm_mcp_guard_distinguishes_requested_from_observed_and_withholds_unconfirmed() {
+        let sink = Arc::new(std::sync::Mutex::new(None));
+        let mut state = TurnState::new(
+            ToolProfile::ReadOnlyExplorer,
+            sink,
+            Duration::from_secs(5),
+            |_| {},
+        );
+        let plan = AcpTurnPlan {
+            provider: SupportedProvider::Agy,
+            prompt: "hi".to_string(),
+            resume_session_id: None,
+            fallback_prompt: None,
+            model: Some("gemini-pro-orchestrator-neon".to_string()),
+            effort: None,
+            tool_profile: ToolProfile::ReadOnlyExplorer,
+            permission_policy: TurnPermissionPolicy::ReadOnly,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            inline_report_mcp: None,
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: Vec::new(),
+            extra_readable_dirs: Vec::new(),
+            web_url: false,
+            surface_session_not_found: false,
+        };
+        assert_eq!(
+            effective_model_for_state(&plan, &state, &json!({})).as_deref(),
+            Some("gemini-pro-orchestrator-neon")
+        );
+        assert_eq!(
+            observed_active_model_for_orchestration(
+                state.active_model.as_deref(),
+                state.active_config_model.as_deref(),
+            ),
+            None
+        );
+        assert_eq!(
+            state.pre_connect_pm_mcp_guard(plan.model.as_deref()),
+            PreConnectPmMcpGuard::WithholdModelUnconfirmed
+        );
+        assert!(
+            !state
+                .pre_connect_pm_mcp_guard(plan.model.as_deref())
+                .allows_pm_mcp_attachment()
+        );
+
+        let mismatch = evaluate_pre_connect_pm_mcp_guard(&PreConnectModelBinding {
+            requested_model: Some("gemini-pro-orchestrator-neon"),
+            observed_active_model: Some("gemini-4-neon"),
+            observed_config_model: None,
+            cli_version: None,
+            fingerprint_matched: true,
+            probe_ok: true,
+            observed_signal: ObservedNativeOrchestrationSignal::None,
+        });
+        assert_eq!(mismatch, PreConnectPmMcpGuard::WithholdModelBindingMismatch);
+        assert!(!mismatch.allows_pm_mcp_attachment());
+
+        let candidate_unverified = evaluate_pre_connect_pm_mcp_guard(&PreConnectModelBinding {
+            requested_model: Some("gemini-pro-orchestrator-neon"),
+            observed_active_model: Some("gemini-pro-orchestrator-neon"),
+            observed_config_model: None,
+            cli_version: None,
+            fingerprint_matched: true,
+            probe_ok: true,
+            observed_signal: ObservedNativeOrchestrationSignal::None,
+        });
+        assert!(matches!(
+            candidate_unverified,
+            PreConnectPmMcpGuard::WithholdOrchestrationUnverified(cap)
+                if cap.mode == ModelOrchestrationMode::Unknown
+                    && cap.evidence == af_protocol::pm_delegation::OrchestrationEvidenceKind::Candidate
+        ));
+        assert!(!candidate_unverified.allows_pm_mcp_attachment());
+
+        assert_eq!(
+            observed_active_model_for_orchestration(Some("MODEL_PLACEHOLDER_1"), Some("default"),),
+            None
+        );
+
+        let init_http = json!({
+            "agentCapabilities": { "mcpCapabilities": { "http": true } }
+        });
+        state.readonly_mcp = Some(ReadOnlyMcpAttachment {
+            url: "http://127.0.0.1:4100/ro".to_string(),
+            token: "ro-tok".to_string(),
+            server_name: "afdesk_ro".to_string(),
+            allowed_tool_names: vec!["read_file".to_string()],
+            mcp_config_path: None,
+            pm_swarm: Some(crate::providers::PmSwarmMcpAttachment {
+                url: "http://127.0.0.1:4101/pm".to_string(),
+                token: "pm-tok".to_string(),
+                server_name: "afdesk_pm".to_string(),
+                allowed_tool_names: vec![
+                    "get_project_status".to_string(),
+                    PM_CONSULT_TOOL_NAME.to_string(),
+                ],
+                mcp_config_path: None,
+            }),
+        });
+        let fields_with_consult = state
+            .build_session_mcp_fields(&init_http)
+            .expect("build mcp fields");
+        let names: Vec<&str> = fields_with_consult["mcpServers"]
+            .as_array()
+            .expect("mcpServers")
+            .iter()
+            .filter_map(|srv| srv["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["afdesk_ro"]);
+        assert_eq!(
+            fields_with_consult["_meta"]["antigravity"]["eagerMcpServers"],
+            json!(["afdesk_ro"])
+        );
+
+        let guarded_fields = state
+            .build_session_mcp_fields_with_pre_connect_guard(
+                &init_http,
+                PreConnectPmMcpGuard::WithholdModelUnconfirmed,
+            )
+            .expect("guarded fields");
+        assert_eq!(
+            guarded_fields["_meta"]["antigravity"]["eagerMcpServers"],
+            json!(["afdesk_ro"])
+        );
+
+        if let Some(ro) = &mut state.readonly_mcp
+            && let Some(pm) = &mut ro.pm_swarm
+        {
+            pm.allowed_tool_names = vec!["get_project_status".to_string()];
+        }
+        let legacy_fields = state
+            .build_session_mcp_fields(&init_http)
+            .expect("legacy fields");
+        assert_eq!(
+            legacy_fields["_meta"]["antigravity"]["eagerMcpServers"],
+            json!(["afdesk_ro", "afdesk_pm"])
+        );
+        let legacy_strict = state
+            .build_session_mcp_fields_with_pre_connect_guard(
+                &init_http,
+                PreConnectPmMcpGuard::WithholdModelUnconfirmed,
+            )
+            .expect("legacy strict fields");
+        assert_eq!(
+            legacy_strict["_meta"]["antigravity"]["eagerMcpServers"],
+            json!(["afdesk_ro"])
+        );
     }
 }

@@ -210,7 +210,7 @@ test("UX #1 & UX #3: model picker connect shortcut and inline tool-call error di
       await expect(inlineErrors.first()).toBeVisible();
       await expect(page.getByText("timeout: Upstream request timed out")).toBeVisible();
 
-      await page.getByRole("button", { name: /Ran 1 command/ }).click();
+      await page.getByRole("button", { name: /Ran 1 command|명령 1개 실행/ }).click();
       await expect(page.getByText("error[E0425]: cannot find value `missing`")).toBeVisible();
       await expect(page.getByText("Compiling demo v0.1.0")).toBeHidden();
     });

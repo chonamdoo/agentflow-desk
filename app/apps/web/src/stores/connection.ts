@@ -1,6 +1,12 @@
 import type { HealthResponse, RunnerConnectionStatus, RunnerRecord } from "@codeden/contracts";
 import { create } from "zustand";
-import type { HostMode, HostStatusResponse } from "@/generated/contracts";
+import type {
+  HostLocalServer,
+  HostMode,
+  HostResourcesChangedPayload,
+  HostResourcesSnapshot,
+  HostStatusResponse,
+} from "@/generated/contracts";
 
 export type SocketState = "connecting" | "open" | "closed";
 export type AuthState = "unknown" | "ok" | "unauthorized";
@@ -26,6 +32,9 @@ interface ConnectionState {
   hostCanResume: boolean;
   headlessHost: boolean;
   hostInstanceId: string | null;
+  hostResources: HostResourcesSnapshot | null;
+  hostServers: HostLocalServer[];
+  hostServersLoaded: boolean;
   draftScope: DraftScope | null;
   checkingDrafts: boolean;
   accountScope: string | null;
@@ -43,6 +52,7 @@ interface ConnectionState {
   markDisconnected: (timestampMs: number) => void;
   setHostMode: (mode: HostMode, instanceId?: string) => void;
   setHostStatus: (status: HostStatusResponse) => void;
+  setHostResources: (payload: HostResourcesChangedPayload) => void;
   resetHostConnection: () => void;
 }
 
@@ -64,6 +74,9 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
   hostCanResume: false,
   headlessHost: false,
   hostInstanceId: null,
+  hostResources: null,
+  hostServers: [],
+  hostServersLoaded: false,
   draftScope: null,
   checkingDrafts: false,
   accountScope: null,
@@ -92,7 +105,14 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
         : {
             draftScope: null,
             checkingDrafts: false,
-            accountScope: auth === "unauthorized" ? null : state.accountScope,
+            ...(auth === "unauthorized"
+              ? {
+                  accountScope: null,
+                  hostResources: null,
+                  hostServers: [],
+                  hostServersLoaded: false,
+                }
+              : { accountScope: state.accountScope }),
           }),
     })),
   setAccountScope: (accountScope) => set({ accountScope }),
@@ -137,12 +157,23 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
       ...(instanceId !== undefined ? { hostInstanceId: instanceId } : {}),
     })),
   setHostStatus: (status) =>
-    set({
+    set((state) => ({
       hostMode: status.mode,
       hostCanResume: status.canResume,
       headlessHost: status.headlessHost,
       hostInstanceId: status.instanceId,
-    }),
+      ...(status.hostResources !== undefined ? { hostResources: status.hostResources } : {}),
+      ...(status.servers !== undefined
+        ? { hostServers: status.servers, hostServersLoaded: true }
+        : { hostServers: state.hostServers, hostServersLoaded: state.hostServersLoaded }),
+    })),
+  setHostResources: (payload) =>
+    set((state) => ({
+      hostResources: payload.hostResources,
+      ...(payload.servers !== undefined
+        ? { hostServers: payload.servers, hostServersLoaded: true }
+        : { hostServers: state.hostServers, hostServersLoaded: state.hostServersLoaded }),
+    })),
   resetHostConnection: () =>
     set((state) => ({
       disconnected: false,
@@ -153,6 +184,9 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
       hostCanResume: false,
       headlessHost: false,
       hostInstanceId: null,
+      hostResources: null,
+      hostServers: [],
+      hostServersLoaded: false,
       draftScope: null,
       checkingDrafts: false,
       accountScope: null,

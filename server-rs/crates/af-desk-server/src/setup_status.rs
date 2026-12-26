@@ -12,12 +12,12 @@ use serde_json::Value;
 use tokio::process::Command;
 
 use crate::agy_account::resolve_user_home_dir;
-use crate::providers::agy_usage_probe::HostAgyObservation;
+pub use crate::providers::agy_usage_probe::HostAgyObservation;
 use crate::providers::drivers::build_enriched_path_with_system_dirs;
 use crate::providers::{LoginVerification, ProviderDescriptor, SupportedProvider};
 
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(300);
-pub(crate) const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const LOGIN_EXPIRY_WARNING_DAYS: i64 = 3;
 const MIN_NODE_MAJOR: u64 = 24;
 const MAX_DETAIL_CHARS: usize = 300;
@@ -48,6 +48,8 @@ pub struct SetupCheck {
     pub login_expires_at: Option<String>,
     #[serde(default)]
     pub login_deferred_to_session: bool,
+    #[serde(default)]
+    pub sdk_required: bool,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -245,6 +247,12 @@ pub struct SetupStatusCache {
     refresh_lock: tokio::sync::Mutex<()>,
 }
 
+impl crate::event_hub::ProviderLoginStatusCache for SetupStatusCache {
+    fn invalidate_provider(&self, provider_id: &str) {
+        SetupStatusCache::invalidate_provider(self, provider_id);
+    }
+}
+
 impl SetupStatusCache {
     pub fn configure_for_test(&self, env: Option<SetupProbeEnv>, ttl: Option<Duration>) {
         let mut guard = self
@@ -260,7 +268,7 @@ impl SetupStatusCache {
         guard.stale_providers.clear();
     }
 
-    pub(crate) fn probe_env(&self, data_dir: &Path) -> SetupProbeEnv {
+    pub fn probe_env(&self, data_dir: &Path) -> SetupProbeEnv {
         let guard = self
             .inner
             .lock()
@@ -378,7 +386,7 @@ impl SetupStatusCache {
             .cloned()
     }
 
-    pub(crate) fn cached_host_provider_ready(&self, provider: SupportedProvider) -> Option<bool> {
+    pub fn cached_host_provider_ready(&self, provider: SupportedProvider) -> Option<bool> {
         let guard = self.inner.lock().ok()?;
         let (_, status) = guard.cached.as_ref()?;
         let check = status
@@ -416,7 +424,7 @@ pub fn login_command_spec(tool: &str) -> Option<(&'static str, Vec<&'static str>
     }
 }
 
-pub(crate) fn login_command_refusal(provider: &str, unknown: &str) -> String {
+pub fn login_command_refusal(provider: &str, unknown: &str) -> String {
     SupportedProvider::from_id(provider).map_or_else(
         |_| unknown.to_string(),
         |known| {
@@ -538,6 +546,7 @@ pub(crate) fn base_provider_check(desc: &ProviderDescriptor) -> SetupCheck {
         LoginVerification::CliStatusCommand | LoginVerification::NotRequired => false,
         LoginVerification::DeferredToSession => true,
     };
+    check.sdk_required = desc.setup.sdk_required;
     check
 }
 
@@ -554,6 +563,7 @@ fn base_check(id: &str, label: &str) -> SetupCheck {
         account: None,
         login_expires_at: None,
         login_deferred_to_session: false,
+        sdk_required: false,
         message: String::new(),
         detail: None,
         fix: None,
@@ -758,7 +768,7 @@ fn git_install_command(os: &str) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn find_executable(bin_name: &str, env: &SetupProbeEnv) -> Option<PathBuf> {
+pub fn find_executable(bin_name: &str, env: &SetupProbeEnv) -> Option<PathBuf> {
     probe_search_path(bin_name, env).executable
 }
 
@@ -1583,6 +1593,7 @@ mod tests {
             .find(|c| c.id == "claude")
             .expect("claude");
         assert_eq!(claude.state, "ok");
+        assert!(claude.sdk_required);
         assert_eq!(claude.logged_in, Some(true));
         assert_eq!(claude.version.as_deref(), Some("2.1.300"));
         assert_eq!(claude.account.as_deref(), Some("dev@example.com"));
@@ -1593,6 +1604,7 @@ mod tests {
             .find(|c| c.id == "codex")
             .expect("codex");
         assert_eq!(codex.state, "missing");
+        assert!(!codex.sdk_required);
         assert!(codex.installed);
         assert_eq!(codex.logged_in, Some(false));
         assert_eq!(
@@ -1602,10 +1614,12 @@ mod tests {
 
         let agy = first.checks.iter().find(|c| c.id == "agy").expect("agy");
         assert_eq!(agy.state, "missing");
+        assert!(!agy.sdk_required);
         assert!(!agy.installed);
 
         let gh = first.checks.iter().find(|c| c.id == "gh").expect("gh");
         assert_eq!(gh.state, "ok");
+        assert!(!gh.sdk_required);
         assert_eq!(gh.account.as_deref(), Some("octocat"));
 
         let git = first.checks.iter().find(|c| c.id == "git").expect("git");

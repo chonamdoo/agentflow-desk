@@ -385,7 +385,8 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
                 "id": id,
                 "originTurnSeq": seq,
                 "title": title,
-                "verbatimConstraint": constraint
+                "verbatimConstraint": constraint,
+                "expectedRevision": 0
             })),
         )
         .await
@@ -408,7 +409,8 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
                     "id": "wi-5",
                     "originTurnSeq": 1,
                     "title": "스레드 체크리스트 바",
-                    "verbatimConstraint": "raw hex 0건 + nowrap 필수"
+                    "verbatimConstraint": "raw hex 0건 + nowrap 필수",
+                    "expectedRevision": 0
                 }
             }
         })),
@@ -445,7 +447,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
         srv.port,
         Method::PATCH,
         &format!("/api/sessions/{sid}/work-items/wi-1"),
-        Some(json!({ "status": "verified_done" })),
+        Some(json!({ "status": "verified_done", "expectedRevision": 1 })),
     )
     .await
     .expect("attempt false completion via REST");
@@ -469,7 +471,8 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
                     "sessionId": sid,
                     "itemId": "wi-1",
                     "status": "verified_done",
-                    "evidenceRef": "cargo test -p af-desk-db PASS"
+                    "evidenceRef": "cargo test -p af-desk-db PASS",
+                    "expectedRevision": 1
                 }
             }
         })),
@@ -498,7 +501,8 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
                     "sessionId": sid,
                     "itemId": "wi-1",
                     "status": "verified_done",
-                    "evidenceRef": "user_confirmed"
+                    "evidenceRef": "user_confirmed",
+                    "expectedRevision": 1
                 }
             }
         })),
@@ -526,7 +530,8 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
                 "arguments": {
                     "sessionId": sid,
                     "itemId": "wi-2",
-                    "status": "dropped_by_user"
+                    "status": "dropped_by_user",
+                    "expectedRevision": 1
                 }
             }
         })),
@@ -555,7 +560,8 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
                     "sessionId": sid,
                     "id": "wi-5",
                     "title": "스레드 체크리스트 바",
-                    "verbatimConstraint": "완화된 제약"
+                    "verbatimConstraint": "완화된 제약",
+                    "expectedRevision": 1
                 }
             }
         })),
@@ -576,12 +582,78 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
         &format!("/api/sessions/{sid}/work-items/wi-1"),
         Some(json!({
             "status": "verified_done",
-            "evidenceRef": "cargo test -p af-desk-db PASS"
+            "evidenceRef": "cargo test -p af-desk-db PASS",
+            "expectedRevision": 1
         })),
     )
     .await
     .expect("verify wi-1 with evidence");
     assert_eq!(st_done, StatusCode::OK);
+
+    let (st_reopen_missing_mcp, reopen_missing_mcp) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1131,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "sessionId": sid,
+                    "itemId": "wi-1",
+                    "status": "open"
+                }
+            }
+        })),
+    )
+    .await
+    .expect("attempt terminal reopen without expectedRevision via MCP");
+    assert_eq!(
+        st_reopen_missing_mcp,
+        StatusCode::OK,
+        "resp={reopen_missing_mcp}"
+    );
+    assert!(reopen_missing_mcp.get("result").is_none());
+    assert_eq!(reopen_missing_mcp["error"]["code"], -32009);
+    assert_eq!(
+        reopen_missing_mcp["error"]["data"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
+
+    let (st_reopen_stale_mcp, reopen_stale_mcp) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1132,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "sessionId": sid,
+                    "itemId": "wi-1",
+                    "status": "open",
+                    "expectedRevision": 1
+                }
+            }
+        })),
+    )
+    .await
+    .expect("attempt terminal reopen with stale expectedRevision via MCP");
+    assert_eq!(
+        st_reopen_stale_mcp,
+        StatusCode::OK,
+        "resp={reopen_stale_mcp}"
+    );
+    assert!(reopen_stale_mcp.get("result").is_none());
+    assert_eq!(reopen_stale_mcp["error"]["code"], -32009);
+    assert_eq!(
+        reopen_stale_mcp["error"]["data"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
 
     let (st_reopen_mcp, reopen_mcp) = http_req(
         srv.port,
@@ -596,7 +668,8 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
                 "arguments": {
                     "sessionId": sid,
                     "itemId": "wi-1",
-                    "status": "open"
+                    "status": "open",
+                    "expectedRevision": 2
                 }
             }
         })),
@@ -608,6 +681,104 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     assert_eq!(reopen_mcp["error"]["code"], -32003, "resp={reopen_mcp}");
     assert_eq!(
         reopen_mcp["error"]["data"]["code"].as_str(),
+        Some("mcp_terminal_status_locked")
+    );
+
+    let (st_upsert_term_missing_mcp, upsert_term_missing_mcp) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1141,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.upsert",
+                "arguments": {
+                    "sessionId": sid,
+                    "id": "wi-1",
+                    "title": "Missing revision terminal upsert"
+                }
+            }
+        })),
+    )
+    .await
+    .expect("attempt terminal upsert without expectedRevision via MCP");
+    assert_eq!(
+        st_upsert_term_missing_mcp,
+        StatusCode::OK,
+        "resp={upsert_term_missing_mcp}"
+    );
+    assert!(upsert_term_missing_mcp.get("result").is_none());
+    assert_eq!(upsert_term_missing_mcp["error"]["code"], -32009);
+    assert_eq!(
+        upsert_term_missing_mcp["error"]["data"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
+
+    let (st_upsert_term_stale_mcp, upsert_term_stale_mcp) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1142,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.upsert",
+                "arguments": {
+                    "sessionId": sid,
+                    "id": "wi-1",
+                    "title": "Stale revision terminal upsert",
+                    "expectedRevision": 1
+                }
+            }
+        })),
+    )
+    .await
+    .expect("attempt terminal upsert with stale expectedRevision via MCP");
+    assert_eq!(
+        st_upsert_term_stale_mcp,
+        StatusCode::OK,
+        "resp={upsert_term_stale_mcp}"
+    );
+    assert!(upsert_term_stale_mcp.get("result").is_none());
+    assert_eq!(upsert_term_stale_mcp["error"]["code"], -32009);
+    assert_eq!(
+        upsert_term_stale_mcp["error"]["data"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
+
+    let (st_upsert_term_match_mcp, upsert_term_match_mcp) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1143,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.upsert",
+                "arguments": {
+                    "sessionId": sid,
+                    "id": "wi-1",
+                    "title": "Matching revision terminal upsert",
+                    "expectedRevision": 2
+                }
+            }
+        })),
+    )
+    .await
+    .expect("attempt terminal upsert with matching expectedRevision via MCP");
+    assert_eq!(
+        st_upsert_term_match_mcp,
+        StatusCode::OK,
+        "resp={upsert_term_match_mcp}"
+    );
+    assert!(upsert_term_match_mcp.get("result").is_none());
+    assert_eq!(upsert_term_match_mcp["error"]["code"], -32003);
+    assert_eq!(
+        upsert_term_match_mcp["error"]["data"]["code"].as_str(),
         Some("mcp_terminal_status_locked")
     );
 
@@ -626,7 +797,8 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
                     "id": "wi-1",
                     "title": "Overwritten terminal title",
                     "status": "verified_done",
-                    "evidenceRef": "tampered"
+                    "evidenceRef": "tampered",
+                    "expectedRevision": 2
                 }
             }
         })),
@@ -652,7 +824,8 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
         Method::PATCH,
         &format!("/api/sessions/{sid}/work-items/wi-2"),
         Some(json!({
-            "status": "dropped_by_user"
+            "status": "dropped_by_user",
+            "expectedRevision": 1
         })),
     )
     .await
@@ -663,7 +836,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
         srv.port,
         Method::PATCH,
         &format!("/api/sessions/{sid}/work-items/wi-3"),
-        Some(json!({ "status": "in_progress" })),
+        Some(json!({ "status": "in_progress", "expectedRevision": 1 })),
     )
     .await
     .expect("set wi-3 in_progress");
@@ -673,7 +846,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
         srv.port,
         Method::PATCH,
         &format!("/api/sessions/{sid}/work-items/wi-4"),
-        Some(json!({ "status": "blocked" })),
+        Some(json!({ "status": "blocked", "expectedRevision": 1 })),
     )
     .await
     .expect("set wi-4 blocked");
@@ -717,7 +890,8 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
                 "id": id,
                 "originTurnSeq": 2,
                 "title": title,
-                "verbatimConstraint": constraint
+                "verbatimConstraint": constraint,
+                "expectedRevision": 0
             })),
         )
         .await
@@ -735,7 +909,6 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("trigger /compact");
     assert_eq!(st_compact, StatusCode::OK);
 
-    fs::write(&mode_file, "auto_compact_token_drop").expect("set token drop mode");
     let (st_t2, _) = http_req(
         srv.port,
         Method::POST,
@@ -813,6 +986,23 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
 
     assert_prompt_matches_open_ledger("post-manual-compact", &post_compact_prompt);
 
+    fs::write(&mode_file, "auto_compact_token_drop").expect("set token drop mode");
+    let (st_drop_turn, _) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Resumed turn whose context tokens drop" })),
+    )
+    .await
+    .expect("send resumed turn with token drop");
+    assert_eq!(st_drop_turn, StatusCode::OK);
+    let token_drop_turn_prompt = wait_for_prompt_file(&calls_dir, 5).await;
+    wait_for_session_idle(srv.port, &sid, false).await;
+    assert!(
+        !token_drop_turn_prompt.contains("[Open Work Items]"),
+        "an unchanged resumed turn must inject 0 bytes: {token_drop_turn_prompt}"
+    );
+
     fs::write(&mode_file, "auto_compact_boundary").expect("set compact_boundary mode");
     let (st_t3, _) = http_req(
         srv.port,
@@ -823,7 +1013,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .await
     .expect("send turn 3 after token drop");
     assert_eq!(st_t3, StatusCode::OK);
-    let post_token_drop_prompt = wait_for_prompt_file(&calls_dir, 5).await;
+    let post_token_drop_prompt = wait_for_prompt_file(&calls_dir, 6).await;
     let snap_after_t3 = wait_for_session_idle(srv.port, &sid, false).await;
     assert_eq!(
         snap_after_t3["session"]["resumeToken"].as_str(),
@@ -842,7 +1032,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .await
     .expect("send turn 4 after compact_boundary");
     assert_eq!(st_t4, StatusCode::OK);
-    let post_boundary_prompt = wait_for_prompt_file(&calls_dir, 6).await;
+    let post_boundary_prompt = wait_for_prompt_file(&calls_dir, 7).await;
     let final_snap = wait_for_session_idle(srv.port, &sid, false).await;
     assert_prompt_matches_open_ledger("post-compact-boundary", &post_boundary_prompt);
     assert_eq!(
@@ -866,7 +1056,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .await
     .expect("send unchanged resumed turn 5");
     assert_eq!(st_t5_unchanged, StatusCode::OK);
-    let turn5_unchanged_prompt = wait_for_prompt_file(&calls_dir, 7).await;
+    let turn5_unchanged_prompt = wait_for_prompt_file(&calls_dir, 8).await;
     wait_for_session_idle(srv.port, &sid, false).await;
     assert!(
         turn5_unchanged_prompt.contains("Unchanged resumed turn should skip redundant block"),
@@ -883,7 +1073,8 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
         &format!("/api/sessions/{sid}/work-items/wi-3"),
         Some(json!({
             "status": "verified_done",
-            "evidenceRef": "user_confirmed"
+            "evidenceRef": "user_confirmed",
+            "expectedRevision": 2
         })),
     )
     .await
@@ -899,7 +1090,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .await
     .expect("send turn 6 after work item change");
     assert_eq!(st_t6_changed, StatusCode::OK);
-    let turn6_prompt = wait_for_prompt_file(&calls_dir, 8).await;
+    let turn6_prompt = wait_for_prompt_file(&calls_dir, 9).await;
     wait_for_session_idle(srv.port, &sid, false).await;
     let turn6_block = extract_open_work_items_block(&turn6_prompt);
     assert!(!turn6_block.contains("wi-3"));
@@ -915,7 +1106,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .await
     .expect("send unchanged turn 7");
     assert_eq!(st_t7_unchanged, StatusCode::OK);
-    let turn7_prompt = wait_for_prompt_file(&calls_dir, 9).await;
+    let turn7_prompt = wait_for_prompt_file(&calls_dir, 10).await;
     wait_for_session_idle(srv.port, &sid, false).await;
     assert!(
         turn7_prompt.contains("Another unchanged resumed turn"),
@@ -936,7 +1127,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .await
     .expect("send failing boundary turn 8");
     assert_eq!(st_t8_fail, StatusCode::OK);
-    let _ = wait_for_prompt_file(&calls_dir, 10).await;
+    let _ = wait_for_prompt_file(&calls_dir, 11).await;
     wait_for_session_idle(srv.port, &sid, true).await;
 
     fs::write(&mode_file, "normal").expect("restore normal mode");
@@ -949,7 +1140,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .await
     .expect("send recovery turn 9");
     assert_eq!(st_t9_recover, StatusCode::OK);
-    let turn9_prompt = wait_for_prompt_file(&calls_dir, 11).await;
+    let turn9_prompt = wait_for_prompt_file(&calls_dir, 12).await;
     wait_for_session_idle(srv.port, &sid, false).await;
     let turn9_block = extract_open_work_items_block(&turn9_prompt);
     assert!(turn9_block.contains("wi-4"));
@@ -1080,7 +1271,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
         srv.port,
         Method::POST,
         &format!("/api/sessions/{psid}/work-items"),
-        Some(json!({ "id": "wi-p1", "title": "Project item" })),
+        Some(json!({ "id": "wi-p1", "title": "Project item", "expectedRevision": 0 })),
     )
     .await
     .expect("create project work item");
@@ -1111,7 +1302,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
         srv.port,
         Method::PATCH,
         &format!("/api/sessions/{psid}/work-items/wi-p1"),
-        Some(json!({ "status": "in_progress" })),
+        Some(json!({ "status": "in_progress", "expectedRevision": 1 })),
     )
     .await
     .expect("patch archived project work item");
@@ -1179,7 +1370,8 @@ async fn class_b_off_suppresses_work_item_reinjection_while_preserving_class_a_a
             "id": "wi-b-off",
             "originTurnSeq": 1,
             "title": "Class A must still persist",
-            "verbatimConstraint": "CLASS_B_OFF_SENTINEL_CONSTRAINT"
+            "verbatimConstraint": "CLASS_B_OFF_SENTINEL_CONSTRAINT",
+            "expectedRevision": 0
         })),
     )
     .await
@@ -1190,7 +1382,7 @@ async fn class_b_off_suppresses_work_item_reinjection_while_preserving_class_a_a
         srv.port,
         Method::PATCH,
         &format!("/api/sessions/{sid}/work-items/wi-b-off"),
-        Some(json!({ "status": "verified_done" })),
+        Some(json!({ "status": "verified_done", "expectedRevision": 1 })),
     )
     .await
     .expect("false completion check under AFDESK_B_OFF=1");
@@ -1314,9 +1506,9 @@ def run_work_items_mcp_roundtrip(url, token, other_sid):
             "name": "desk.session.work_items.upsert",
             "arguments": {
                 "items": [
-                    {"id": "wi-1", "originTurnSeq": 1, "title": "First open step", "verbatimConstraint": "Preserve constraint 1"},
-                    {"id": "wi-2", "originTurnSeq": 1, "title": "Blocked step", "status": "blocked"},
-                    {"id": "wi-3", "originTurnSeq": 2, "title": "Third step to prioritize"},
+                    {"id": "wi-1", "originTurnSeq": 1, "title": "First open step", "verbatimConstraint": "Preserve constraint 1", "expectedRevision": 0},
+                    {"id": "wi-2", "originTurnSeq": 1, "title": "Blocked step", "status": "blocked", "expectedRevision": 0},
+                    {"id": "wi-3", "originTurnSeq": 2, "title": "Third step to prioritize", "expectedRevision": 0},
                 ]
             },
         },
@@ -1332,8 +1524,8 @@ def run_work_items_mcp_roundtrip(url, token, other_sid):
             "name": "desk.session.work_items.upsert",
             "arguments": {
                 "items": [
-                    {"id": "wi-rollback", "title": "Must roll back"},
-                    {"id": "wi-empty", "title": "   "},
+                    {"id": "wi-rollback", "title": "Must roll back", "expectedRevision": 0},
+                    {"id": "wi-empty", "title": "   ", "expectedRevision": 0},
                 ]
             },
         },
@@ -1348,7 +1540,7 @@ def run_work_items_mcp_roundtrip(url, token, other_sid):
         "method": "tools/call",
         "params": {
             "name": "desk.session.work_items.transition",
-            "arguments": {"itemId": "wi-3", "status": "in_progress"},
+            "arguments": {"itemId": "wi-3", "status": "in_progress", "expectedRevision": 1},
         },
     })
     assert st_trans == 200, f"transition status={st_trans} resp={trans_resp}"
@@ -1359,7 +1551,7 @@ def run_work_items_mcp_roundtrip(url, token, other_sid):
         "method": "tools/call",
         "params": {
             "name": "desk.session.work_items.transition",
-            "arguments": {"itemId": "wi-3", "status": "verified_done", "evidenceRef": "self-claimed"},
+            "arguments": {"itemId": "wi-3", "status": "verified_done", "evidenceRef": "self-claimed", "expectedRevision": 2},
         },
     })
     assert st_self_done == 200, f"verified_done status={st_self_done} resp={self_done_resp}"
@@ -1600,8 +1792,8 @@ print(json.dumps({"type": "result", "subtype": "success", "result": "claude mcp 
             &format!("/api/sessions/{sid}/work-items"),
             Some(json!({
                 "items": [
-                    { "id": "wi-rest-1", "title": "REST batch item 1" },
-                    { "id": "wi-rest-2", "title": "REST batch item 2" }
+                    { "id": "wi-rest-1", "title": "REST batch item 1", "expectedRevision": 0 },
+                    { "id": "wi-rest-2", "title": "REST batch item 2", "expectedRevision": 0 }
                 ]
             })),
         )
@@ -2052,6 +2244,7 @@ async fn c52_compaction_restart_device_switch_concurrency_idempotency_and_zero_s
             "assignee": "device-b-reviewer",
             "dependsOn": ["wi-base"],
             "verbatimConstraint": "Zero side effects on stale retry",
+            "expectedRevision": 0,
             "idempotencyKey": "c52-dep-create-1"
         })),
     )
@@ -2318,7 +2511,8 @@ async fn c52_compaction_restart_device_switch_concurrency_idempotency_and_zero_s
         Some(json!({
             "id": "wi-base",
             "title": "Revive completed after resume",
-            "status": "open"
+            "status": "open",
+            "expectedRevision": 3
         })),
     )
     .await
@@ -2462,7 +2656,7 @@ async fn c52_compaction_restart_device_switch_concurrency_idempotency_and_zero_s
         srv2.port,
         Method::POST,
         &format!("/api/sessions/{enc_sid}/work-items"),
-        Some(json!({ "id": "wi:encoded-1", "title": "Colon ID item" })),
+        Some(json!({ "id": "wi:encoded-1", "title": "Colon ID item", "expectedRevision": 0 })),
     )
     .await
     .expect("create colon id item");
@@ -2529,6 +2723,7 @@ def run_c52_mcp_checks(url, token, provider_tag):
                 "id": f"wi-{provider_tag}-1",
                 "title": f"{provider_tag} tracked work item",
                 "assignee": f"{provider_tag}-agent",
+                "expectedRevision": 0,
                 "idempotencyKey": f"idem-{provider_tag}-1"
             }
         }
@@ -2546,6 +2741,7 @@ def run_c52_mcp_checks(url, token, provider_tag):
                 "id": f"wi-{provider_tag}-1",
                 "title": f"{provider_tag} tracked work item",
                 "assignee": f"{provider_tag}-agent",
+                "expectedRevision": 0,
                 "idempotencyKey": f"idem-{provider_tag}-1"
             }
         }
@@ -2562,7 +2758,8 @@ def run_c52_mcp_checks(url, token, provider_tag):
             "arguments": {
                 "itemId": f"wi-{provider_tag}-1",
                 "status": "verified_done",
-                "evidenceRef": "user_confirmed"
+                "evidenceRef": "user_confirmed",
+                "expectedRevision": 1
             }
         }
     })
@@ -3322,5 +3519,516 @@ printf '{{"type":"result","subtype":"success","result":"%s","usage":{{"input_tok
     }
 
     drop(srv2);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn d23_s1b_work_items_human_protection_pinning_cas_and_idempotency_e2e() {
+    let root = unique_temp_dir("d23-s1b-protection");
+    let cwd = root.join("workspace");
+    fs::create_dir_all(&cwd).expect("workspace dir");
+    let (fake_claude, _, _) = write_recording_fake_claude(&root);
+    let srv = spawn_server_subprocess(&root, &fake_claude, false).await;
+
+    let (st_sess, created) = http_req(
+        srv.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "role": "worker",
+            "cwd": cwd.to_str().unwrap(),
+            "title": "D23 S1B protection session"
+        })),
+    )
+    .await
+    .expect("create session");
+    assert_eq!(st_sess, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().unwrap().to_string();
+
+    let (st_create, create_resp) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "id": "wi-protected",
+            "title": "Owner locked requirement",
+            "expectedRevision": 0,
+            "idempotencyKey": "d23-s1b-create-1"
+        })),
+    )
+    .await
+    .expect("human creates item");
+    assert_eq!(st_create, StatusCode::CREATED, "resp={create_resp}");
+    assert_eq!(create_resp["workItem"]["revision"], json!(1));
+    assert_eq!(create_resp["protection"]["humanProtected"], json!(true));
+    assert_eq!(create_resp["protection"]["pinned"], json!(false));
+    assert_eq!(create_resp["protection"]["aiEditAllowed"], json!(false));
+    assert_eq!(create_resp["protection"]["lastEditor"], json!("human"));
+    assert!(create_resp["protection"]["lastHumanEditAt"].is_string());
+
+    let (st_replay, replay_resp) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "id": "wi-protected",
+            "title": "Owner locked requirement",
+            "expectedRevision": 0,
+            "idempotencyKey": "d23-s1b-create-1"
+        })),
+    )
+    .await
+    .expect("idempotent replay");
+    assert_eq!(st_replay, StatusCode::OK, "resp={replay_resp}");
+    assert_eq!(replay_resp["deduplicated"], json!(true));
+
+    let (st_idem_mismatch, idem_mismatch) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "id": "wi-protected",
+            "title": "Owner locked requirement",
+            "expectedRevision": 0,
+            "pinned": true,
+            "idempotencyKey": "d23-s1b-create-1"
+        })),
+    )
+    .await
+    .expect("idempotency mismatch");
+    assert_eq!(
+        st_idem_mismatch,
+        StatusCode::CONFLICT,
+        "resp={idem_mismatch}"
+    );
+    assert_eq!(
+        idem_mismatch["error"]["code"].as_str(),
+        Some("work_item_idempotency_conflict")
+    );
+
+    let (st_dup_create, dup_create) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "id": "wi-protected",
+            "title": "Overwrite attempt",
+            "expectedRevision": 0
+        })),
+    )
+    .await
+    .expect("duplicate create");
+    assert_eq!(st_dup_create, StatusCode::CONFLICT, "resp={dup_create}");
+    assert_eq!(
+        dup_create["error"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
+
+    let (st_mcp_block, mcp_block) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 301,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "sessionId": sid,
+                    "itemId": "wi-protected",
+                    "status": "in_progress",
+                    "expectedRevision": 1
+                }
+            }
+        })),
+    )
+    .await
+    .expect("mcp blocked on human protected row");
+    assert_eq!(st_mcp_block, StatusCode::OK, "resp={mcp_block}");
+    assert!(mcp_block.get("result").is_none());
+    assert_eq!(mcp_block["error"]["code"], -32003);
+    assert_eq!(
+        mcp_block["error"]["data"]["code"].as_str(),
+        Some("work_item_human_protected")
+    );
+
+    let (st_mcp_flag, mcp_flag) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 302,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "sessionId": sid,
+                    "itemId": "wi-protected",
+                    "status": "in_progress",
+                    "aiEditAllowed": true
+                }
+            }
+        })),
+    )
+    .await
+    .expect("mcp rejected on unknown protection arg");
+    assert_eq!(st_mcp_flag, StatusCode::OK, "resp={mcp_flag}");
+    assert!(mcp_flag.get("result").is_none());
+    assert_eq!(
+        mcp_flag["error"]["data"]["code"].as_str(),
+        Some("unknown_mcp_argument")
+    );
+
+    let (st_grant, grant_resp) = http_req(
+        srv.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-protected"),
+        Some(json!({
+            "aiEditAllowed": true,
+            "expectedRevision": 1
+        })),
+    )
+    .await
+    .expect("human grants aiEditAllowed");
+    assert_eq!(st_grant, StatusCode::OK, "resp={grant_resp}");
+    assert_eq!(grant_resp["workItem"]["revision"], json!(2));
+    assert_eq!(grant_resp["protection"]["aiEditAllowed"], json!(true));
+    assert_eq!(grant_resp["protection"]["humanProtected"], json!(false));
+
+    let (st_mcp_ok, mcp_ok) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 303,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "sessionId": sid,
+                    "itemId": "wi-protected",
+                    "status": "in_progress",
+                    "expectedRevision": 2
+                }
+            }
+        })),
+    )
+    .await
+    .expect("mcp allowed after human grant");
+    assert_eq!(st_mcp_ok, StatusCode::OK, "resp={mcp_ok}");
+    assert_eq!(
+        mcp_ok["result"]["structuredContent"]["workItem"]["revision"],
+        json!(3)
+    );
+
+    let (st_stale, stale_resp) = http_req(
+        srv.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-protected"),
+        Some(json!({
+            "title": "Stale human edit",
+            "expectedRevision": 2
+        })),
+    )
+    .await
+    .expect("stale revision rejected");
+    assert_eq!(st_stale, StatusCode::CONFLICT, "resp={stale_resp}");
+    assert_eq!(
+        stale_resp["error"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
+    assert!(
+        stale_resp["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("current revision is 3")
+    );
+
+    let (st_pin, pin_resp) = http_req(
+        srv.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-protected"),
+        Some(json!({
+            "pinned": true,
+            "expectedRevision": 3
+        })),
+    )
+    .await
+    .expect("human pins item");
+    assert_eq!(st_pin, StatusCode::OK, "resp={pin_resp}");
+    assert_eq!(pin_resp["workItem"]["revision"], json!(4));
+    assert_eq!(pin_resp["protection"]["pinned"], json!(true));
+
+    let (st_mcp_pin_block, mcp_pin_block) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 304,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "sessionId": sid,
+                    "itemId": "wi-protected",
+                    "status": "blocked",
+                    "expectedRevision": 4
+                }
+            }
+        })),
+    )
+    .await
+    .expect("mcp blocked by pin");
+    assert_eq!(st_mcp_pin_block, StatusCode::OK, "resp={mcp_pin_block}");
+    assert!(mcp_pin_block.get("result").is_none());
+    assert_eq!(
+        mcp_pin_block["error"]["data"]["code"].as_str(),
+        Some("work_item_human_protected")
+    );
+
+    let (st_list, list_resp) = http_req(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/work-items"),
+        None,
+    )
+    .await
+    .expect("list with protections");
+    assert_eq!(st_list, StatusCode::OK);
+    assert_eq!(
+        list_resp["protections"]["wi-protected"]["pinned"],
+        json!(true)
+    );
+
+    let (st_hist, hist_resp) = http_req(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/work-items/wi-protected/history"),
+        None,
+    )
+    .await
+    .expect("history with protection");
+    assert_eq!(st_hist, StatusCode::OK);
+    assert_eq!(hist_resp["protection"]["pinned"], json!(true));
+    assert_eq!(hist_resp["history"].as_array().map(Vec::len), Some(4));
+
+    let (st_missing_create, missing_create) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "id": "wi-missing-rev",
+            "title": "Missing revision on caller ID create"
+        })),
+    )
+    .await
+    .expect("missing expectedRevision on caller-chosen create");
+    assert_eq!(
+        st_missing_create,
+        StatusCode::CONFLICT,
+        "resp={missing_create}"
+    );
+    assert_eq!(
+        missing_create["error"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
+
+    let (st_missing_patch, missing_patch) = http_req(
+        srv.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-protected"),
+        Some(json!({ "title": "Missing revision on patch" })),
+    )
+    .await
+    .expect("missing expectedRevision on patch");
+    assert_eq!(
+        st_missing_patch,
+        StatusCode::CONFLICT,
+        "resp={missing_patch}"
+    );
+    assert_eq!(
+        missing_patch["error"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
+
+    let (st_zero_existing, zero_existing) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "id": "wi-protected",
+            "title": "Zero rev on existing",
+            "expectedRevision": 0
+        })),
+    )
+    .await
+    .expect("expectedRevision 0 on existing row");
+    assert_eq!(
+        st_zero_existing,
+        StatusCode::CONFLICT,
+        "resp={zero_existing}"
+    );
+    assert_eq!(
+        zero_existing["error"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
+
+    let (st_nonzero_missing, nonzero_missing) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "id": "wi-does-not-exist",
+            "title": "Nonzero rev on missing row",
+            "expectedRevision": 1
+        })),
+    )
+    .await
+    .expect("non-zero expectedRevision on missing row");
+    assert_eq!(
+        st_nonzero_missing,
+        StatusCode::CONFLICT,
+        "resp={nonzero_missing}"
+    );
+    assert_eq!(
+        nonzero_missing["error"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
+
+    let (st_snap_replay, snap_replay) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "id": "wi-protected",
+            "title": "Owner locked requirement",
+            "expectedRevision": 0,
+            "idempotencyKey": "d23-s1b-create-1"
+        })),
+    )
+    .await
+    .expect("replay rev 1 create after rev 4 pin");
+    assert_eq!(st_snap_replay, StatusCode::OK, "resp={snap_replay}");
+    assert_eq!(snap_replay["deduplicated"], json!(true));
+    assert_eq!(snap_replay["workItem"]["revision"], json!(1));
+    assert_eq!(snap_replay["protection"]["pinned"], json!(false));
+
+    let (st_batch, batch_resp) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "idempotencyKey": "d23-r3-batch-key-1",
+            "items": [{
+                "id": "wi-batch-prot",
+                "title": "Batch protection item",
+                "humanProtected": false,
+                "expectedRevision": 0
+            }]
+        })),
+    )
+    .await
+    .expect("batch create with humanProtected=false");
+    assert_eq!(st_batch, StatusCode::CREATED, "resp={batch_resp}");
+    assert_eq!(
+        batch_resp["protections"]["wi-batch-prot"]["humanProtected"],
+        json!(false)
+    );
+    assert_eq!(
+        batch_resp["protections"]["wi-batch-prot"]["aiEditAllowed"],
+        json!(true)
+    );
+    assert_eq!(
+        batch_resp["itemProtections"]["wi-batch-prot"]["humanProtected"],
+        json!(false)
+    );
+    assert_eq!(
+        batch_resp["protections"]["wi-protected"]["pinned"],
+        json!(true)
+    );
+
+    let (st_mcp_delegated, mcp_delegated) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 305,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "sessionId": sid,
+                    "itemId": "wi-batch-prot",
+                    "status": "in_progress",
+                    "expectedRevision": 1
+                }
+            }
+        })),
+    )
+    .await
+    .expect("mcp edits item created with humanProtected=false");
+    assert_eq!(st_mcp_delegated, StatusCode::OK, "resp={mcp_delegated}");
+    assert_eq!(
+        mcp_delegated["result"]["structuredContent"]["workItem"]["revision"],
+        json!(2)
+    );
+
+    let (st_pin_batch, pin_batch) = http_req(
+        srv.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-batch-prot"),
+        Some(json!({
+            "pinned": true,
+            "expectedRevision": 2
+        })),
+    )
+    .await
+    .expect("pin batch item at rev 3");
+    assert_eq!(st_pin_batch, StatusCode::OK, "resp={pin_batch}");
+    assert_eq!(pin_batch["protection"]["pinned"], json!(true));
+
+    let (st_batch_replay, batch_replay) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "idempotencyKey": "d23-r3-batch-key-1",
+            "items": [{
+                "id": "wi-batch-prot",
+                "title": "Batch protection item",
+                "humanProtected": false,
+                "expectedRevision": 0
+            }]
+        })),
+    )
+    .await
+    .expect("replay batch create after pin");
+    assert_eq!(st_batch_replay, StatusCode::OK, "resp={batch_replay}");
+    assert_eq!(batch_replay["deduplicated"], json!(true));
+    assert_eq!(batch_replay["items"][0]["revision"], json!(1));
+    assert_eq!(
+        batch_replay["itemProtections"]["wi-batch-prot"]["pinned"],
+        json!(false)
+    );
+    assert_eq!(
+        batch_replay["protections"]["wi-batch-prot"]["pinned"],
+        json!(true)
+    );
+    assert_eq!(
+        batch_replay["protections"]["wi-protected"]["pinned"],
+        json!(true)
+    );
+    assert_eq!(
+        batch_replay["protections"].as_object().map(|m| m.len()),
+        batch_replay["workItems"].as_array().map(Vec::len)
+    );
+
+    drop(srv);
     let _ = fs::remove_dir_all(&root);
 }

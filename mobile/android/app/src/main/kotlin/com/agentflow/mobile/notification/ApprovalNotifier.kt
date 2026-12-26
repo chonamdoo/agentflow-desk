@@ -12,6 +12,7 @@ import androidx.core.app.NotificationManagerCompat
 import com.agentflow.mobile.MainActivity
 import com.agentflow.mobile.R
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.isStoppedRunWithoutRecord
 import com.agentflow.mobile.core.model.NotificationDeepLinkParser
 import com.agentflow.mobile.core.model.NotificationProjection
 import com.agentflow.mobile.push.approvalAlertWording
@@ -34,6 +35,7 @@ class ApprovalNotifier @Inject constructor(
         environmentId: String? = null,
         deviceId: String? = null,
     ): Boolean {
+        if (item.isStoppedRunWithoutRecord) return false
         val posted = context.postNotificationIfPermitted(item.approvalId.hashCode()) {
             ensureChannel()
             val intent = buildApprovalIntent(
@@ -51,7 +53,7 @@ class ApprovalNotifier @Inject constructor(
             )
             val publicVersion = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_agentflow)
-                .setContentTitle("AgentFlow · 확인 필요")
+                .setContentTitle("Nara · 확인 필요")
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .build()

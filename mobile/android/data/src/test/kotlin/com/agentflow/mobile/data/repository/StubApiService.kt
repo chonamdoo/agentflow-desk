@@ -13,6 +13,8 @@ import com.agentflow.mobile.core.network.dto.RoomMessagesPageResponseDto
 import com.agentflow.mobile.core.network.dto.RoomsResponseDto
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
 import com.agentflow.mobile.core.network.dto.DiffResultDto
+import com.agentflow.mobile.core.network.dto.DismissInboxRequestDto
+import com.agentflow.mobile.core.network.dto.DismissInboxResponseDto
 import com.agentflow.mobile.core.network.dto.HarnessRunProgressDto
 import com.agentflow.mobile.core.network.dto.QaEvidenceListDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
@@ -21,6 +23,8 @@ import com.agentflow.mobile.core.network.dto.HomeProjectRequestDto
 import com.agentflow.mobile.core.network.dto.ConfirmHomeProjectRequestDto
 import com.agentflow.mobile.core.network.dto.HomeProjectRequestResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
+import com.agentflow.mobile.core.network.dto.SessionQueueResponseDto
+import com.agentflow.mobile.core.network.dto.SessionWindowResponseDto
 import com.agentflow.mobile.core.network.dto.CommitRoomCardRequestDto
 import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
 import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
@@ -36,6 +40,7 @@ import com.agentflow.mobile.core.network.dto.AfOperationRequestDto
 import com.agentflow.mobile.core.network.dto.AfOperationResponseDto
 import com.agentflow.mobile.core.network.dto.AuthStatusDto
 import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
+import com.agentflow.mobile.core.network.dto.CancelStoppedRunRequestDto
 import com.agentflow.mobile.core.network.dto.BotGenUiBlocksResponseDto
 import com.agentflow.mobile.core.network.dto.ChatModelsResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
@@ -136,6 +141,8 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getBotsStatus(): Response<BotsStatusDto> = Response.success(BotsStatusDto())
     override suspend fun getBotApprovals(): Response<BotApprovalsResponseDto> =
         Response.success(BotApprovalsResponseDto(approvals = emptyList()))
+    override suspend fun cancelStoppedRun(request: CancelStoppedRunRequestDto): Response<TicketDispatchResponseDto> =
+        unused()
     override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
         Response.success(IssueBotTicketResponseDto(ticket = null))
     override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> =
@@ -144,6 +151,7 @@ open class StubApiService : AgentFlowApiService {
         Response.success(EstopResponseDto())
     override suspend fun resolveInboxItem(id: String, request: ResolveInboxRequestDto): Response<Unit> =
         Response.success(Unit)
+    override suspend fun dismissInboxItems(request: DismissInboxRequestDto): Response<DismissInboxResponseDto> = unused()
     override suspend fun invokeAfOp(op: String, request: AfOperationRequestDto): Response<AfOperationResponseDto> =
         Response.success(AfOperationResponseDto())
     // Paths under test must not reach these endpoints; fail loudly if they do.
@@ -168,9 +176,13 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getHarnessProgress(runId: String): Response<HarnessRunProgressDto> = unused()
     override suspend fun getQaEvidence(runId: String): Response<QaEvidenceListDto> = unused()
     override suspend fun getRecentSessionTurn(sessionId: String, binding: HostBinding): Response<SessionDetailResponseDto> = unused()
+    override suspend fun getSessionWindow(sessionId: String, itemId: String): Response<SessionWindowResponseDto> = unused()
+    override suspend fun getSessionQueue(sessionId: String): Response<SessionQueueResponseDto> = Response.success(SessionQueueResponseDto())
     override suspend fun getSessionDetail(sessionId: String): Response<SessionDetailResponseDto> = unused()
     override suspend fun sendSessionMessage(sessionId: String, request: SendMessageRequestDto): Response<SendMessageResponseDto> = unused()
     override suspend fun interruptSession(sessionId: String, body: EmptyJsonBodyDto): Response<SendMessageResponseDto> = unused()
+    override suspend fun sendQueuedMessageNow(sessionId: String, messageId: String, body: EmptyJsonBodyDto): Response<JsonObject> = unused()
+    override suspend fun deleteQueuedMessage(sessionId: String, messageId: String): Response<JsonObject> = unused()
     override suspend fun stopSubagent(sessionId: String, request: StopSubagentRequestDto): Response<StopSubagentResponseDto> = unused()
     override suspend fun getOrchestratorSession(): Response<OrchestratorSessionResponseDto> = unused()
     override suspend fun sendOrchestratorMessage(request: SendMessageRequestDto): Response<SendMessageResponseDto> = unused()
@@ -253,6 +265,10 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getSetupStatus(refresh: Int?): Response<SetupStatusResponseDto> = unused()
     override suspend fun getProviderCliUpdate(providerId: String): Response<ProviderCliUpdateStatusDto> = unused()
     override suspend fun triggerProviderCliUpdate(providerId: String, body: EmptyJsonBodyDto): Response<ProviderCliUpdateStatusDto> = unused()
+    override suspend fun createSideChat(
+        sessionId: String,
+        body: com.agentflow.mobile.core.network.dto.SideChatRequestDto,
+    ): Response<com.agentflow.mobile.core.network.dto.SideChatResponseDto> = unused()
 
     private fun <T> unused(): T = throw UnsupportedOperationException("endpoint not used by this test")
 }

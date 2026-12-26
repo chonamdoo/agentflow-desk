@@ -706,7 +706,7 @@ pub fn validate_and_build_claude_session_isolation(
     }
 
     let ask_tools: &[&str] =
-        if request.permission.policy() == crate::session_runner::TurnPermissionPolicy::Supervised {
+        if request.permission.policy() == crate::cli_turn_types::TurnPermissionPolicy::Supervised {
             crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS
         } else {
             &[]

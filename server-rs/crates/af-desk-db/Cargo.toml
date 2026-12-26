@@ -3,15 +3,23 @@ name = "af-desk-db"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+autotests = false
 
 [lints]
 workspace = true
 
 [features]
-synthetic-provider = ["af-protocol/synthetic-provider"]
-test-support = ["rusqlite/functions"]
+synthetic-provider = ["af-protocol/synthetic-provider", "af-desk-db-core/synthetic-provider", "af-desk-db-base/synthetic-provider", "af-desk-db-sessions/synthetic-provider", "af-desk-db-bots/synthetic-provider", "af-desk-db-usage/synthetic-provider", "af-desk-db-access/synthetic-provider", "af-desk-db-delivery/synthetic-provider"]
+test-support = ["rusqlite/functions", "af-desk-db-core/test-support", "af-desk-db-base/test-support", "af-desk-db-sessions/test-support", "af-desk-db-bots/test-support", "af-desk-db-usage/test-support", "af-desk-db-access/test-support", "af-desk-db-delivery/test-support"]
 
 [dependencies]
+af-desk-db-core = { path = "../af-desk-db-core" }
+af-desk-db-base = { path = "../af-desk-db-base" }
+af-desk-db-sessions = { path = "../af-desk-db-sessions" }
+af-desk-db-bots = { path = "../af-desk-db-bots" }
+af-desk-db-usage = { path = "../af-desk-db-usage" }
+af-desk-db-access = { path = "../af-desk-db-access" }
+af-desk-db-delivery = { path = "../af-desk-db-delivery" }
 af-factory-core = { path = "../af-factory-core" }
 af-protocol = { path = "../af-protocol" }
 af-redact = { path = "../af-redact" }
@@ -30,4 +38,15 @@ af-desk-db = { path = ".", features = ["test-support"] }
 [[test]]
 name = "all"
 path = "tests/suite/all.rs"
-test = false
+
+[[test]]
+name = "db_bots"
+path = "tests/db_bots/main.rs"
+
+[[test]]
+name = "db_sessions"
+path = "tests/db_sessions/main.rs"
+
+[[test]]
+name = "db_access_ops"
+path = "tests/db_access_ops/main.rs"

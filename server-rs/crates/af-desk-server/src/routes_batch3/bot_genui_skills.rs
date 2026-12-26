@@ -21,18 +21,19 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use crate::batch1_context::db_error_response;
 use crate::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, apply_direct_turn_options, prepare_bot_chat_turn,
     prepare_direct_chat_turn, resolve_account_runtime_env, spawn_bot_chat_turn,
 };
 use crate::chat_attachments::PendingUploads;
 use crate::event_hub::sync_db_events_and_notify;
+use crate::http_primitives::run_db;
 use crate::providers::{
     AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
     SupportedProvider, TurnInstructions, TurnRequest,
     drivers::{ProviderCli, TurnHandles, run_turn},
 };
-use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::qa_summary_turn::{
     ModelOneShotRequest, ModelOneShotResponse, ProposedQaToolCall, QaSummaryTurnParams,
     TextOnlyModelExecutor, TextOnlyProviderTarget, execute_qa_summary_turn, is_non_chat_mode,
@@ -452,7 +453,12 @@ pub async fn handle_bot_genui_route(
         && *method == Method::POST
     {
         return Some(
-            crate::triangulation::handle_bot_genui_triangulate(&bot_id, block_id, ctx).await,
+            crate::triangulation::handle_bot_genui_triangulate(
+                &bot_id,
+                block_id,
+                &ctx.as_triangulation(),
+            )
+            .await,
         );
     }
 
@@ -629,7 +635,7 @@ pub async fn handle_genui_approval_outcome(
         spawn_bot_chat_turn(
             BotChatRuntime {
                 db: ctx.db.clone(),
-                state: ctx.state.clone(),
+                state: ctx.state.bot.clone(),
                 realtime: ctx.realtime.clone(),
                 data_dir: ctx.data_dir.to_path_buf(),
             },
@@ -774,13 +780,14 @@ impl HostTextOnlyModelExecutor {
             crate::policy_shadow::resolved_model_for_cli(&policy_resolved.resolved_model);
         let _provider_turn_guard = self
             .state
+            .env
             .provider_update
             .try_acquire_turn_guard(provider)
             .map_err(|_| crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE)?;
 
         let cwd = ensure_bot_workspace_dir(&self.data_dir, &self.bot_id)
             .map_err(|_| "model_unreachable")?;
-        let cli = ProviderCli::resolve(&self.state, provider, &self.data_dir, &cwd)
+        let cli = ProviderCli::resolve(&self.state.env, provider, &self.data_dir, &cwd)
             .map_err(|_| "capability_unavailable")?;
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -881,6 +888,7 @@ impl HostTextOnlyModelExecutor {
                         readonly_mcp: None,
                         session_work_items_mcp: None,
                         lsp_bridge_mcp: None,
+                        inline_report_mcp: None,
                         skill_mcp: None,
                         external_mcp: None,
                         attachments: &[],
@@ -1077,7 +1085,7 @@ pub async fn handle_pinned_release_skill_turn(
                 spawn_bot_chat_turn(
                     BotChatRuntime {
                         db: ctx.db.clone(),
-                        state: ctx.state.clone(),
+                        state: ctx.state.bot.clone(),
                         realtime: ctx.realtime.clone(),
                         data_dir: ctx.data_dir.to_path_buf(),
                     },

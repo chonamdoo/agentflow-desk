@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionComposer } from "@/components/composer/composer";
 import { PastSideChats } from "@/components/composer/side-chat-item";
 import { AppShell } from "@/components/shell/app-shell";
+import { AssistantMessage } from "@/components/thread/messages";
 import { ThreadHeader } from "@/components/thread/thread-header";
 import { DropdownMenu, DropdownMenuContent } from "@/components/ui/dropdown-menu";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -25,6 +26,7 @@ import { useSideChatClosedNote } from "@/lib/side-chat";
 import { FactoryViewPage } from "@/routes/factory-view";
 import { ProjectPage } from "@/routes/project";
 import { useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
 import { useLocaleStore } from "@/stores/locale";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -182,6 +184,7 @@ beforeEach(() => {
   localStorage.clear();
   act(() => useLocaleStore.getState().setLanguage("ko"));
   useComposerStore.setState({ drafts: {}, pendingFocus: null });
+  useConnectionStore.setState({ viewOnly: false });
   useLayoutStore.setState({
     sidebarWidth: null,
     sidebarCollapsed: false,
@@ -201,6 +204,7 @@ afterEach(() => {
   toast.mockReset();
   act(() => useUiStore.getState().setPaletteOpen(false));
   useTranscriptsStore.setState({ byId: {} });
+  useConnectionStore.setState({ viewOnly: false });
   for (const history of histories.splice(0)) history.destroy();
   window.history.replaceState(null, "", "/");
   vi.restoreAllMocks();
@@ -625,6 +629,12 @@ it("shows the tab picked between the side chat and a subagent", async () => {
   fireEvent.click(screen.getByRole("tab", { name: "서브에이전트" }));
   expect(await screen.findByText(helper.title)).toBeTruthy();
   expect(panel()).toBeNull();
+
+  act(() => {
+    useLayoutStore.getState().closeSideChat();
+    useLayoutStore.getState().openRightTab("diff");
+  });
+  expect(screen.getByText(helper.title)).toBeTruthy();
 });
 
 it("shows the summary of a subagent that wrote no text", async () => {
@@ -934,4 +944,128 @@ describe("screens that already had a side chat", () => {
     await showSideChat(parent.id);
     expect(panel()).toBeTruthy();
   });
+
+  it("returns focus to the main composer when Escape closes a phone side chat opened from the answer menu, and keeps returning to a visible opener", async () => {
+    const heightSpy = vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(800);
+    const widthSpy = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(800);
+    const opener = document.createElement("button");
+    opener.textContent = "reopen";
+    document.body.appendChild(opener);
+    try {
+      const { client } = await world(askedChat);
+      renderApp(client, `/projects/${PROJECT}`, 390);
+      const composer = await screen.findByRole("combobox", { name: "메시지" });
+      await openAnswerMenu();
+      const menuItem = await screen.findByRole("menuitem", {
+        name: new RegExp(QUESTION.slice(0, -1)),
+      });
+      menuItem.focus();
+      fireEvent.click(menuItem);
+      const side = await screen.findByTestId("side-chat-panel");
+      expect(side.closest('[role="dialog"]')).not.toBeNull();
+      fireEvent.keyDown(side, { key: "Escape" });
+      await waitFor(() => expect(panel()).toBeNull());
+      await waitFor(() => expect(document.activeElement).toBe(composer));
+
+      opener.focus();
+      act(() => useLayoutStore.getState().openSideChat(PM, SIDE));
+      const reopened = await screen.findByTestId("side-chat-panel");
+      fireEvent.keyDown(reopened, { key: "Escape" });
+      await waitFor(() => expect(panel()).toBeNull());
+      await waitFor(() => expect(document.activeElement).toBe(opener));
+    } finally {
+      opener.remove();
+      heightSpy.mockRestore();
+      widthSpy.mockRestore();
+    }
+  });
+});
+
+it("reopens the side chat sheet on the first shortcut press after adding an answer on a narrow screen, and keeps the inline panel open on desktop", async () => {
+  const reply = "정원에서 신청한 사람 수를 빼요.";
+  const made = await world(askedChat);
+  const sideSession = made.chats[0] as Session;
+  const repliedSnapshot: SessionSnapshot = {
+    ...snapshotOf(sideSession, 1),
+    items: [
+      {
+        sessionId: SIDE,
+        threadId: sideSession.rootThreadId as string,
+        turnId: `${SIDE}-turn-0`,
+        position: 0,
+        item: {
+          id: "i-side-reply",
+          kind: "assistant_message",
+          status: "completed",
+          text: reply,
+        },
+        createdAt: day(2),
+        updatedAt: day(2),
+      },
+    ],
+  };
+  const client: CodeDenClient = {
+    ...made.client,
+    getSessionSnapshot: async (id, query) =>
+      id === SIDE ? repliedSnapshot : made.client.getSessionSnapshot(id, query),
+  };
+
+  const narrow = renderApp(client, `/sessions/${made.parent.id}`, 390);
+  await showSideChat(made.parent.id);
+  useComposerStore.getState().setText(made.parent.id, "기존 초안");
+  const sheet = screen.getByTestId("side-chat-panel").closest('[role="dialog"]') as HTMLElement;
+  fireEvent.click(await within(sheet).findByRole("button", { name: "본 대화에 넣기" }));
+  await waitFor(() => expect(panel()).toBeNull());
+  expect(useLayoutStore.getState()).toMatchObject({ rightOpen: false, rightSheetOpen: false });
+  expect(useLayoutStore.getState().dismissedRightForSession[made.parent.id]).toBe(true);
+  const narrowBox = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
+  expect(narrowBox.value).toBe(`기존 초안\n\n${reply}`);
+  await waitFor(() => expect(document.activeElement).toBe(narrowBox));
+
+  pressToggle();
+  expect(await screen.findByTestId("side-chat-panel")).toBeTruthy();
+  expect(screen.getByTestId("side-chat-panel").closest('[role="dialog"]')).not.toBeNull();
+  narrow.unmount();
+
+  useComposerStore.setState({ drafts: {}, pendingFocus: null });
+  useLayoutStore.setState({
+    rightOpen: true,
+    rightSheetOpen: false,
+    sideChat: null,
+    activeRightSessionId: null,
+    shellSessionId: null,
+    dismissedRightForSession: {},
+  });
+
+  renderApp(client, `/sessions/${made.parent.id}`, 1440);
+  await showSideChat(made.parent.id);
+  useComposerStore.getState().setText(made.parent.id, "데스크톱 초안");
+  const sidePanel = screen.getByTestId("side-chat-panel");
+  fireEvent.click(await within(sidePanel).findByRole("button", { name: "본 대화에 넣기" }));
+  expect(panel()).not.toBeNull();
+  expect(useLayoutStore.getState().rightOpen).toBe(true);
+  const wideBox = screen
+    .getAllByRole("combobox", { name: "메시지" })
+    .find((box) => !sidePanel.contains(box)) as HTMLTextAreaElement;
+  expect(wideBox.value).toBe(`데스크톱 초안\n\n${reply}`);
+  await waitFor(() => expect(document.activeElement).toBe(wideBox));
+});
+
+it("still opens past side chats from the answer menu on a view-only connection", async () => {
+  const { client, parent } = await world(askedChat);
+  useConnectionStore.setState({ viewOnly: true });
+  renderWithClient(
+    <AssistantMessage
+      item={{ id: "a1", kind: "assistant_message", status: "completed", text: "답" }}
+      streaming={false}
+      sessionId={parent.id}
+      menuTurnId="turn-1"
+    />,
+    client,
+    { withRouter: true },
+  );
+  fireEvent.keyDown(await screen.findByRole("button", { name: "답변 더 보기" }), { key: "Enter" });
+  expect(screen.queryByRole("menuitem", { name: "하던 일은 두고 잠깐 물어보기" })).toBeNull();
+  fireEvent.click(await screen.findByRole("menuitem", { name: new RegExp(QUESTION.slice(0, 3)) }));
+  expect(useLayoutStore.getState().sideChat?.sessionId).toBe(SIDE);
 });

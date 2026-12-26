@@ -7,6 +7,8 @@ import { EmptyState, ProviderMark } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
+import { APP_SENDER } from "@/lib/app-sender";
+import { APP_TITLE } from "@/lib/attention/title";
 import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
@@ -17,11 +19,7 @@ import { McpTestResultView, useMcpTest } from "./mcp-test-result";
 import { PatchDialog } from "./patch-dialog";
 
 const scopeChip = "chip px-2 py-px text-3xs capitalize";
-const providerLabel = { claude: "Claude Code", codex: "Codex", codeden: "AgentFlow" };
-const fullProviderLabel: Record<McpServerEntry["provider"], string> = {
-  ...providerLabel,
-  agy: "Antigravity",
-};
+const builtinProviderLabels: Readonly<Record<string, string>> = { [APP_SENDER]: APP_TITLE };
 
 const entryKey = (s: McpServerEntry) => `${s.provider}:${s.scope}:${s.projectId ?? ""}:${s.name}`;
 
@@ -165,7 +163,7 @@ function McpServerRow({
         <span className="flex items-center gap-1.5 text-2xs text-fg3">
           <ProviderMark provider={s.provider} className="size-5" />
           <span className="hidden lg:inline">
-            {providerName(providers, s.provider, fullProviderLabel)}
+            {providerName(providers, s.provider, builtinProviderLabels)}
           </span>
         </span>
         {s.provider !== "codeden" && (

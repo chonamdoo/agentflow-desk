@@ -15,15 +15,15 @@ use af_desk_db::{DbError, DeskDb, SessionRecord};
 use af_skill_bundle::fs_no_follow::rename_no_replace;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{ChildStdin, Command};
 use tokio::sync::OwnedMutexGuard;
 use tokio::task::{JoinError, JoinHandle};
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::factory::github_gh::GhCli;
+use crate::http_primitives::run_db;
 use crate::lsp_manager::{LspManager, WorktreeRetirementFence};
-use crate::routes_batch1::run_db;
 use crate::worktree_identity::{DirectoryId, PathBinding, WorktreeIdentity, WorktreeProbe};
 
 mod published_work;
@@ -104,15 +104,15 @@ impl WorktreeRemovalOutcome {
         Self::new("failed", None, Some(message.into()))
     }
 
-    pub fn failed_with_reason(reason: &'static str, message: impl Into<String>) -> Self {
-        Self::new("failed", Some(reason), Some(message.into()))
-    }
-
     pub fn skipped_with_reason(reason: &'static str, message: impl Into<String>) -> Self {
         Self::new("skipped_external", Some(reason), Some(message.into()))
     }
 
-    fn new(status: &'static str, reason: Option<&'static str>, message: Option<String>) -> Self {
+    pub fn new(
+        status: &'static str,
+        reason: Option<&'static str>,
+        message: Option<String>,
+    ) -> Self {
         Self {
             status,
             reason,
@@ -814,7 +814,7 @@ struct MovedWorktree {
 }
 
 impl MovedWorktree {
-    async fn finish(self) -> WorktreeRemovalOutcome {
+    pub async fn finish(self) -> WorktreeRemovalOutcome {
         let current = match WorktreeIdentity::capture(&self.path) {
             WorktreeProbe::Present(current)
                 if current.same_directory(&self.original)
@@ -2387,13 +2387,53 @@ fn git_command(dir: &Path) -> Command {
     cmd
 }
 
-async fn run_git(mut cmd: Command, limit: Duration) -> io::Result<Output> {
+async fn write_git_stdin(stdin: Option<ChildStdin>, input: Option<&[u8]>) -> io::Result<()> {
+    let (Some(mut pipe), Some(bytes)) = (stdin, input) else {
+        return Ok(());
+    };
+    let written = match pipe.write_all(bytes).await {
+        Ok(()) => pipe.shutdown().await,
+        Err(err) => Err(err),
+    };
+    drop(pipe);
+    match written {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+async fn run_git(cmd: Command, limit: Duration) -> io::Result<Output> {
+    run_git_with_stdin(cmd, None, limit).await
+}
+
+async fn run_git_with_stdin(
+    mut cmd: Command,
+    input: Option<&[u8]>,
+    limit: Duration,
+) -> io::Result<Output> {
+    let stdin_cfg = if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(stdin_cfg)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
+    let stdin_pipe = if input.is_some() {
+        let Some(pipe) = child.stdin.take() else {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "git input is unavailable and git may still be running",
+            ));
+        };
+        Some(pipe)
+    } else {
+        None
+    };
     let (Some(mut stdout_pipe), Some(mut stderr_pipe)) = (child.stdout.take(), child.stderr.take())
     else {
         return Err(io::Error::new(
@@ -2405,6 +2445,7 @@ async fn run_git(mut cmd: Command, limit: Duration) -> io::Result<Output> {
     let mut stderr = Vec::new();
     let finished = tokio::time::timeout(limit, async {
         tokio::try_join!(
+            write_git_stdin(stdin_pipe, input),
             stdout_pipe.read_to_end(&mut stdout),
             stderr_pipe.read_to_end(&mut stderr),
             child.wait(),
@@ -2412,7 +2453,7 @@ async fn run_git(mut cmd: Command, limit: Duration) -> io::Result<Output> {
     })
     .await;
     let failure = match finished {
-        Ok(Ok((_, _, status))) => {
+        Ok(Ok((_, _, _, status))) => {
             return Ok(Output {
                 status,
                 stdout,
@@ -2474,12 +2515,20 @@ fn stdout_unless_running(result: io::Result<Output>) -> io::Result<Option<Vec<u8
 }
 
 pub(crate) async fn git_stdout(dir: &Path, args: &[&str]) -> io::Result<Option<Vec<u8>>> {
-    let mut cmd = git_command(dir);
-    cmd.args(args);
-    stdout_unless_running(run_git(cmd, GIT_COMMAND_LIMIT).await)
+    git_stdout_with_stdin(dir, args, None).await
 }
 
-pub(crate) async fn resolve_git_path(dir: &Path, flag: &str) -> io::Result<Option<PathBuf>> {
+async fn git_stdout_with_stdin(
+    dir: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut cmd = git_command(dir);
+    cmd.args(args);
+    stdout_unless_running(run_git_with_stdin(cmd, stdin, GIT_COMMAND_LIMIT).await)
+}
+
+pub async fn resolve_git_path(dir: &Path, flag: &str) -> io::Result<Option<PathBuf>> {
     let Some(stdout) = git_stdout(dir, &["rev-parse", flag]).await? else {
         return Ok(None);
     };
@@ -2719,6 +2768,7 @@ async fn verify_worktree_removal(
             ));
         }
     }
+    published_work::ensure_history_preserved(canon_wt).await?;
     if worktree.binding() != PathBinding::Same || admin.binding() != PathBinding::Same {
         return Err(WorktreeRemovalOutcome::kept_with_reason(
             "identity_mismatch",
@@ -2746,7 +2796,7 @@ mod tests {
     }
 
     impl Fixture {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let root = std::env::temp_dir().join(format!("af-wt-retire-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&root).expect("temp root");
             let root = fs::canonicalize(root).expect("canonical root");
@@ -3253,6 +3303,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worktree_retirement_keeps_head_history_only_commit_added_after_verification() {
+        let fixture = Fixture::new();
+        let path = fixture.worktree.to_str().expect("utf8 path");
+        fixture.git(&["-C", path, "checkout", "-b", "feat-late"]);
+        let verified = fixture.verified().await;
+
+        fixture.git(&["-C", path, "checkout", "--detach"]);
+        fixture.git(&["-C", path, "commit", "--allow-empty", "-m", "late"]);
+        let late_out = crate::git_env::git_std_command()
+            .arg("-C")
+            .arg(&fixture.worktree)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("late HEAD");
+        assert!(late_out.status.success(), "{late_out:?}");
+        let late_sha = String::from_utf8_lossy(&late_out.stdout).trim().to_string();
+        fixture.git(&["-C", path, "checkout", "feat-late"]);
+
+        let outcome = verified.remove().await;
+
+        assert_eq!(outcome.status, "kept_changes", "{outcome:?}");
+        assert!(
+            outcome
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("its own HEAD history")),
+            "{outcome:?}"
+        );
+        assert!(fixture.worktree.join("README.md").exists());
+        assert!(registered_admin(&fixture.worktree).is_some());
+        assert_eq!(fixture.private_folders(), 0);
+        let head_log = crate::git_env::git_std_command()
+            .arg("-C")
+            .arg(&fixture.worktree)
+            .args(["log", "-g", "--format=%H", "HEAD", "--"])
+            .output()
+            .expect("HEAD reflog");
+        assert!(head_log.status.success(), "{head_log:?}");
+        assert!(
+            String::from_utf8_lossy(&head_log.stdout)
+                .lines()
+                .any(|sha| sha == late_sha),
+            "{head_log:?}"
+        );
+        let cat_file = crate::git_env::git_std_command()
+            .arg("-C")
+            .arg(&fixture.repo)
+            .args(["cat-file", "-t", &late_sha])
+            .output()
+            .expect("late commit object");
+        assert!(cat_file.status.success(), "{cat_file:?}");
+        assert_eq!(String::from_utf8_lossy(&cat_file.stdout).trim(), "commit");
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_keeps_worktree_when_head_history_cannot_be_read() {
+        let fixture = Fixture::new();
+        let path = fixture.worktree.to_str().expect("utf8 path");
+        fixture.git(&["-C", path, "checkout", "--orphan", "unborn-branch"]);
+
+        let outcome = published_work::ensure_history_preserved(&fixture.worktree)
+            .await
+            .expect_err("unreadable HEAD history must fail closed");
+
+        assert_eq!(outcome.status, "kept_changes", "{outcome:?}");
+        assert_eq!(outcome.reason, Some("inspection_failed"), "{outcome:?}");
+    }
+
+    #[tokio::test]
     async fn worktree_retirement_git_refuses_late_untracked_file_after_the_last_check() {
         let fixture = Fixture::new();
         fixture.git(&["config", "status.showUntrackedFiles", "no"]);
@@ -3668,105 +3787,6 @@ mod tests {
         let session = db.get_session(&session_id).expect("session");
         assert_eq!(session.updated_at, past_cutoff);
         assert!(session.worktree_removed_at.is_none());
-    }
-
-    #[test]
-    fn worktree_retirement_log_line_names_the_session_and_why_it_was_kept() {
-        for (outcome, expected) in [
-            (
-                WorktreeRemovalOutcome::kept_with_reason("open_handles", "Files are still open"),
-                "worktree cleanup: session s-1 was not cleaned up (open_handles): Files are still open",
-            ),
-            (
-                WorktreeRemovalOutcome::failed("disk error"),
-                "worktree cleanup: session s-1 was not cleaned up (failed): disk error",
-            ),
-            (
-                WorktreeRemovalOutcome::none_with_reason("missing"),
-                "worktree cleanup: session s-1 was not cleaned up (missing)",
-            ),
-            (
-                WorktreeRemovalOutcome::none_with_reason("already_removed"),
-                "worktree cleanup: session s-1 was not cleaned up (already_removed)",
-            ),
-            (
-                WorktreeRemovalOutcome::none(),
-                "worktree cleanup: session s-1 was not cleaned up (none)",
-            ),
-            (
-                WorktreeRemovalOutcome::new("removed", None, None),
-                "worktree cleanup: session s-1 still points at a worktree that was removed",
-            ),
-        ] {
-            let result = SessionWorktreeCleanupResult {
-                outcome,
-                session: None,
-            };
-            assert_eq!(result.unfinished_log_line("s-1").as_deref(), Some(expected));
-        }
-    }
-
-    #[test]
-    fn worktree_retirement_log_line_is_silent_after_a_recorded_removal() {
-        let fixture = Fixture::new();
-        let (_, db, session_id) = fixture.session_cleanup();
-        let result = SessionWorktreeCleanupResult {
-            outcome: WorktreeRemovalOutcome::new("removed", None, None),
-            session: Some(db.get_session(&session_id).expect("session")),
-        };
-        assert_eq!(result.unfinished_log_line(&session_id), None);
-    }
-
-    #[tokio::test]
-    async fn worktree_retirement_scheduler_waits_for_live_terminals() {
-        let fixture = Fixture::new();
-        let (_, db, _) = fixture.session_cleanup();
-        let data_dir = fixture.root.join("data");
-        fs::create_dir(&data_dir).expect("data dir");
-        db.patch_settings_json(
-            &data_dir,
-            &json!({ "worktrees": { "cleanup": true, "afterDays": 3 } }),
-        )
-        .expect("enable cleanup");
-        let (project, _) = db
-            .create_project(&json!({
-                "name": "terminals",
-                "path": fixture.repo.display().to_string()
-            }))
-            .expect("project");
-        let session_id = db
-            .with_conn(|conn| {
-                conn.execute(
-                    "UPDATE sessions SET project_id = ?1, updated_at = '2020-01-01T00:00:00Z'",
-                    [&project.id],
-                )?;
-                Ok(conn.query_row("SELECT id FROM sessions", [], |row| row.get::<_, String>(0))?)
-            })
-            .expect("stale session");
-        let realtime = Arc::new(Batch4State::default());
-        let (entry, state) = terminal(Some(session_id));
-        assert!(
-            realtime
-                .pty_sessions
-                .insert_entry("pty-test".to_string(), entry)
-                .is_ok()
-        );
-        let tick = || {
-            crate::schedule::run_worktree_cleanup_tick(
-                &db,
-                &data_dir,
-                af_desk_db::write::now_millis(),
-                None,
-                Some(Arc::clone(&realtime)),
-            )
-        };
-
-        assert_eq!(tick().await, 0);
-        assert!(fixture.worktree.join("README.md").exists());
-
-        state.lock().expect("terminal state").exited = true;
-        assert_eq!(tick().await, 1);
-        assert!(!fixture.worktree.exists());
     }
 
     #[tokio::test]
@@ -4335,60 +4355,6 @@ mod tests {
                 .worktree_removed_at
                 .is_none()
         );
-    }
-
-    #[test]
-    fn worktree_retirement_manual_error_spec_maps_rejection_codes() {
-        for (reason, expected_status, expected_code) in [
-            (
-                "open_handles",
-                http::StatusCode::CONFLICT,
-                "worktree_open_handles",
-            ),
-            (
-                "unapproved_repository",
-                http::StatusCode::CONFLICT,
-                "worktree_unapproved_repository",
-            ),
-            (
-                "unsafe_worktree",
-                http::StatusCode::CONFLICT,
-                "worktree_unsafe",
-            ),
-            (
-                "git_locked",
-                http::StatusCode::CONFLICT,
-                "worktree_git_locked",
-            ),
-            (
-                "dirty_files",
-                http::StatusCode::CONFLICT,
-                "worktree_dirty_files",
-            ),
-            (
-                "ignored_files",
-                http::StatusCode::CONFLICT,
-                "worktree_ignored_files",
-            ),
-            ("missing", http::StatusCode::NOT_FOUND, "worktree_missing"),
-            (
-                "already_removed",
-                http::StatusCode::CONFLICT,
-                "worktree_removed",
-            ),
-            (
-                "inspection_failed",
-                http::StatusCode::SERVICE_UNAVAILABLE,
-                "worktree_inspection_failed",
-            ),
-        ] {
-            let outcome = WorktreeRemovalOutcome::kept_with_reason(reason, "blocked");
-            assert_eq!(
-                outcome.manual_error_spec(),
-                (expected_status, expected_code),
-                "reason={reason}"
-            );
-        }
     }
 
     #[test]

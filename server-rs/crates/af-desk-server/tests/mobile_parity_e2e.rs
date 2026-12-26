@@ -867,6 +867,18 @@ async fn a_script_approval_is_pushed_only_to_phones_that_may_see_it() {
             StatusCode::CREATED,
         )
         .await;
+        let installed = h
+            .root()
+            .join("data/bots")
+            .join(bot)
+            .join("skills/sk-script");
+        fs::create_dir_all(installed.join("scripts")).expect("installed skill dir");
+        fs::copy(skill_dir.join("SKILL.md"), installed.join("SKILL.md")).expect("copy SKILL.md");
+        fs::copy(
+            skill_dir.join("scripts/run.sh"),
+            installed.join("scripts/run.sh"),
+        )
+        .expect("copy run.sh");
         owner(
             "POST",
             &format!("/api/bots/{bot}/skills"),
@@ -935,8 +947,7 @@ async fn a_script_approval_is_pushed_only_to_phones_that_may_see_it() {
             &format!("/api/bots/{bot}/skills/activate"),
             json!({
                 "runId": run["runId"],
-                "skillId": "sk-script",
-                "skillDir": skill_dir.to_string_lossy()
+                "skillId": "sk-script"
             }),
             StatusCode::FORBIDDEN,
         )

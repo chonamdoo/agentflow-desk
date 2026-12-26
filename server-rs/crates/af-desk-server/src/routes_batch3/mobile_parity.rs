@@ -23,13 +23,14 @@ use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use crate::approved_recall::RecallProjectScope;
+use crate::batch1_context::db_error_response;
+use crate::batch2_state::Batch2State;
 use crate::event_hub::Batch4State;
 use crate::features::read_api::registry::Registry;
+use crate::http_primitives::is_owner_approval_actor;
+use crate::http_primitives::run_db;
 use crate::mobile_project_scope::bot_in_scope;
-use crate::oncall_repro::is_owner_approval_actor;
-use crate::routes_batch1::{db_error_response, run_db};
-use crate::routes_batch2::Batch2State;
-use crate::routes_batch2::network_mobile_config::{read_network_json, sanitize_network_response};
+pub use crate::network_config_file::{read_network_json, sanitize_network_response};
 use crate::routes_batch3::channels_ops::{BotTicketOp, handle_bot_ticket_route};
 use crate::routes_batch3::mobile_crypto::{
     is_valid_p256_spki_b64, sign_jwt_es256, sign_jwt_rs256, verify_p256_der_signature,
@@ -708,9 +709,11 @@ impl PushDispatcher {
             match outcome {
                 PushSendOutcome::Sent => sent += 1,
                 PushSendOutcome::InvalidToken => {
+                    let device_id = entry.device_id;
+                    let platform = entry.platform;
                     let token_val = entry.token;
                     let _ = run_db(db, move |conn_db| {
-                        conn_db.delete_mobile_push_token_by_value(&token_val)
+                        conn_db.delete_mobile_push_token_entry(&device_id, &platform, &token_val)
                     })
                     .await;
                 }
@@ -993,7 +996,7 @@ fn resolve_push_target_device_id(
 
 async fn handle_get_mobile_devices(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     let caller_id = verified_mobile_session_id(ctx);
-    let is_scoped = crate::mobile_project_guard::request_read_scope(ctx).is_restricted();
+    let is_scoped = crate::routes_batch3::request_read_scope(ctx).is_restricted();
     let mut net = sanitize_network_response(read_network_json(ctx.data_dir, ctx.port));
     if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
         for dev in arr {
@@ -1160,8 +1163,12 @@ async fn handle_estop_post(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         .unwrap_or(true);
     if enabled {
         ctx.b2.personal_device_queries.revoke_all();
-        return match crate::policy_shadow::activate_estop_and_sweep(ctx.db, ctx.state, ctx.realtime)
-            .await
+        return match crate::policy_shadow::activate_estop_and_sweep(
+            ctx.db,
+            &ctx.state.session,
+            ctx.realtime,
+        )
+        .await
         {
             Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),
@@ -1675,5 +1682,96 @@ mod tests {
                 .expect_err("owner without deviceId must fail");
         assert_eq!(owner_missing.0, StatusCode::BAD_REQUEST);
         assert_eq!(owner_missing.1, "device_id_required");
+    }
+
+    struct ApnsBadDeviceToken;
+
+    impl PushHttpClient for ApnsBadDeviceToken {
+        fn post<'a>(
+            &'a self,
+            _url: &'a str,
+            _headers: &'a [(&'a str, String)],
+            _body: &'a [u8],
+            _http2: bool,
+        ) -> PushHttpFuture<'a> {
+            Box::pin(async { Ok((400, r#"{"reason":"BadDeviceToken"}"#.to_string())) })
+        }
+    }
+
+    struct TempPem(std::path::PathBuf);
+
+    impl Drop for TempPem {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_token_deletes_only_matching_device_platform_and_token() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        db.upsert_mobile_push_token("device-a", "fcm", "shared-tok")
+            .expect("device a fcm");
+        db.upsert_mobile_push_token("device-c", "apns", "shared-tok")
+            .expect("device c apns");
+        let target_b = db
+            .upsert_mobile_push_token("device-b", "apns", "shared-tok")
+            .expect("device b apns");
+        assert!(
+            !db.delete_mobile_push_token_entry("device-b", "apns", "other-tok")
+                .expect("mismatch token"),
+            "different token must not delete device-b"
+        );
+        let key = TempPem(std::env::temp_dir().join(format!(
+            "af-push-invalid-token-{}.pem",
+            uuid::Uuid::new_v4()
+        )));
+        let made = std::process::Command::new("openssl")
+            .args([
+                "ecparam",
+                "-name",
+                "prime256v1",
+                "-genkey",
+                "-noout",
+                "-out",
+            ])
+            .arg(&key.0)
+            .output()
+            .expect("openssl");
+        assert!(made.status.success());
+        let cfg = PushConfig {
+            apns: Some(ApnsConfig {
+                key_path: key.0.display().to_string(),
+                key_id: "KEY".to_string(),
+                team_id: "TEAM".to_string(),
+                topic: "ai.agentflow.ios".to_string(),
+                sandbox: false,
+                base_url_override: None,
+            }),
+            fcm: None,
+        };
+        let dispatcher = PushDispatcher::new(Arc::new(ApnsBadDeviceToken));
+        let sent = dispatcher
+            .deliver(
+                &db,
+                &cfg,
+                vec![target_b],
+                &PushMessage {
+                    body: "test".to_string(),
+                    data: vec![],
+                },
+            )
+            .await;
+        assert_eq!(sent, 0);
+        let remaining = db.list_mobile_push_tokens().expect("list tokens");
+        let remaining_keys: Vec<(&str, &str, &str)> = remaining
+            .iter()
+            .map(|r| (r.device_id.as_str(), r.platform.as_str(), r.token.as_str()))
+            .collect();
+        assert_eq!(remaining_keys.len(), 2, "{remaining:?}");
+        assert!(remaining_keys.contains(&("device-a", "fcm", "shared-tok")));
+        assert!(remaining_keys.contains(&("device-c", "apns", "shared-tok")));
     }
 }

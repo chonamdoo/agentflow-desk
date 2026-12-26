@@ -338,8 +338,39 @@ fn is_sha256_hex(raw: &str) -> bool {
 }
 
 pub fn file_sha256_hex(path: &Path) -> Result<String, String> {
+    use std::collections::VecDeque;
+    use std::sync::{Mutex, OnceLock};
+
+    const MAX_CACHE_ENTRIES: usize = 4;
+    type CacheEntry = (PathBuf, Vec<u8>, String);
+    static CACHE: OnceLock<Mutex<VecDeque<CacheEntry>>> = OnceLock::new();
+
     let bytes = fs::read(path).map_err(|e| format!("read binary '{}': {e}", path.display()))?;
-    Ok(af_redact::sha256_hex(&bytes))
+    let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+    if let Ok(mut guard) = cache.lock()
+        && let Some(pos) = guard.iter().position(|(cached_path, cached_bytes, _)| {
+            cached_path == path && cached_bytes.as_slice() == bytes.as_slice()
+        })
+        && let Some(entry) = guard.remove(pos)
+    {
+        let hex = entry.2.clone();
+        guard.push_back(entry);
+        return Ok(hex);
+    }
+    let hex = af_redact::sha256_hex(&bytes);
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(pos) = guard
+            .iter()
+            .position(|(cached_path, _, _)| cached_path == path)
+        {
+            guard.remove(pos);
+        }
+        while guard.len() >= MAX_CACHE_ENTRIES {
+            guard.pop_front();
+        }
+        guard.push_back((path.to_path_buf(), bytes, hex.clone()));
+    }
+    Ok(hex)
 }
 
 fn resolve_git_head_sha() -> Result<String, String> {
@@ -624,15 +655,6 @@ impl ProvenanceSigningKey {
             }
         };
         Self::new(key_id, raw.into_bytes()).map(Some)
-    }
-
-    pub fn from_env_strict() -> Result<Self, StateModelError> {
-        Self::try_from_env()?.ok_or_else(|| {
-            StateModelError::provenance(
-                ERR_PROVENANCE_KEY_MISSING,
-                format!("{PROVENANCE_SIGNING_KEY_ENV} is required for ClassARunner trust mode"),
-            )
-        })
     }
 
     pub fn scrub_from_text(&self, text: &str) -> String {
@@ -1856,15 +1878,6 @@ fn check_raw_schema_version(raw: &str) -> Result<(), StateModelError> {
 }
 
 impl CounterexampleArtifact {
-    pub fn from_shrink(
-        cfg: &GeneratorConfig,
-        shrink: &ShrinkResult,
-        provenance: ExecutionProvenance,
-    ) -> Result<Self, StateModelError> {
-        let key = ProvenanceSigningKey::from_env_strict()?;
-        Self::from_shrink_signed(cfg, shrink, provenance, &key)
-    }
-
     pub fn from_shrink_signed(
         cfg: &GeneratorConfig,
         shrink: &ShrinkResult,
@@ -2002,19 +2015,6 @@ impl CounterexampleArtifact {
         payload.extend_from_slice(PROVENANCE_MAC_DOMAIN_V2);
         payload.extend_from_slice(&body);
         Ok(hmac_sha256_hex(&key.secret, &payload))
-    }
-
-    pub fn verify_for_build(
-        &self,
-        expected: &RuntimeBuildContext,
-    ) -> Result<VerifiedProvenance, StateModelError> {
-        let env_key = ProvenanceSigningKey::try_from_env()?;
-        self.verify_with_policy(
-            expected,
-            ReplayBuildPolicy::SameBuildOnly,
-            None,
-            env_key.as_ref(),
-        )
     }
 
     pub fn verify_with_policy(
@@ -2223,21 +2223,6 @@ impl CounterexampleArtifact {
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
         fs::write(&path, bytes).map_err(|e| e.to_string())?;
         Ok(path)
-    }
-
-    pub fn load_and_verify(
-        path: &Path,
-        expected: &RuntimeBuildContext,
-    ) -> Result<Self, StateModelError> {
-        let env_key = ProvenanceSigningKey::try_from_env()?;
-        Self::load_and_verify_with_policy(
-            path,
-            expected,
-            ReplayBuildPolicy::SameBuildOnly,
-            None,
-            env_key.as_ref(),
-        )
-        .map(|(artifact, _)| artifact)
     }
 
     pub fn load_and_verify_with_policy(
@@ -5737,16 +5722,6 @@ pub async fn verify_live_browser_replay_server_effect_and_restart(
     outcome
 }
 
-pub async fn execute_and_shrink_real_server(
-    cfg: &GeneratorConfig,
-    guard: GuardControl,
-    paths: &RunnerPaths,
-    artifact_dir: Option<&Path>,
-) -> Result<StateModelRunReport, StateModelError> {
-    let env_key = ProvenanceSigningKey::try_from_env()?;
-    execute_and_shrink_real_server_with_key(cfg, guard, paths, artifact_dir, env_key.as_ref()).await
-}
-
 pub async fn execute_and_shrink_real_server_with_key(
     cfg: &GeneratorConfig,
     guard: GuardControl,
@@ -5864,28 +5839,6 @@ pub async fn execute_and_shrink_real_server_with_key(
             redact_text_with_key(&err, Some(key)),
         )),
     }
-}
-
-pub async fn replay_counterexample_against_real_server(
-    artifact_path: &Path,
-    expected: &RuntimeBuildContext,
-    class_b_off: bool,
-    guard: GuardControl,
-    paths: &RunnerPaths,
-) -> Result<ReplayVerdict, StateModelError> {
-    let env_key = ProvenanceSigningKey::try_from_env()?;
-    replay_counterexample_with_options(
-        artifact_path,
-        expected,
-        paths,
-        ReplayExecutionOptions {
-            policy: ReplayBuildPolicy::SameBuildOnly,
-            class_b_off,
-            guard,
-            signing_key: env_key.as_ref(),
-        },
-    )
-    .await
 }
 
 #[derive(Clone, Copy)]
@@ -7428,5 +7381,58 @@ mod tests {
         assert_eq!(sig.http_method.as_deref(), Some("PATCH"));
         assert_eq!(sig.http_path.as_deref(), Some("/api/settings"));
         assert_eq!(sig.http_status, Some(200));
+    }
+
+    #[test]
+    fn file_sha256_hex_detects_in_place_same_length_overwrite() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("af-sha256-cache-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let server_bin = dir.join("fake-server");
+        let runner_bin = dir.join("fake-runner");
+        let original = b"#!/bin/sh\necho original\n";
+        let tampered = b"#!/bin/sh\necho tampered\n";
+        assert_eq!(original.len(), tampered.len());
+        fs::write(&server_bin, original).expect("write server");
+        fs::write(&runner_bin, b"#!/bin/sh\nexit 0\n").expect("write runner");
+        let paths = RunnerPaths {
+            server_bin: server_bin.clone(),
+            runner_bin,
+            migrations_dir: dir.clone(),
+            ui_cache_dir: None,
+            fixtures_dir: None,
+        };
+        let orig_sha = file_sha256_hex(&server_bin).expect("orig sha");
+        assert_eq!(orig_sha, af_redact::sha256_hex(original));
+        assert_eq!(file_sha256_hex(&server_bin).expect("cached sha"), orig_sha);
+        let build =
+            RuntimeBuildContext::from_runtime(&paths, Some(&"a".repeat(40)), Some("cache-test"))
+                .expect("build");
+
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(&server_bin)
+            .expect("open server rw");
+        file.seek(SeekFrom::Start(0)).expect("seek");
+        file.write_all(tampered).expect("overwrite");
+        file.sync_all().expect("sync");
+        drop(file);
+
+        let new_sha = file_sha256_hex(&server_bin).expect("new sha");
+        assert_eq!(new_sha, af_redact::sha256_hex(tampered));
+        assert_ne!(new_sha, orig_sha);
+        let err = build
+            .verify_matches_paths(&paths)
+            .expect_err("tampered binary must fail verification");
+        assert_eq!(err.code(), ERR_SERVER_BINARY_IDENTITY_MISMATCH);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

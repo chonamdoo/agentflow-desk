@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { type DiffScope, type Session, type Snapshot, UiServerMessage } from "@codeden/contracts";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { memo, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -39,7 +39,6 @@ import { createMockClient } from "@/lib/api/mock";
 import {
   applyRoomCardRealtimeEvent,
   CommentPolicyReportSchema,
-  DECISION_ROOM_CARDS_CACHE,
   DecisionEvidenceEnvelopeSchema,
   decisionKeys,
   parseCommentPolicyBoundary,
@@ -48,8 +47,6 @@ import {
   type RoomCardsCacheEntry,
   RoomOwnerCardWireSchema,
   seedRoomCardsCache,
-  useRoomDecisionCard,
-  useRoomDecisionCards,
 } from "@/lib/decision-queries";
 import { startRealtime } from "@/lib/realtime";
 import { snapshotKey } from "@/lib/snapshot-inbox";
@@ -466,7 +463,7 @@ describe("Decision Card Web Rendering (dc1 + dc2 + ncp)", () => {
     expect((await screen.findByTestId("comment-policy-card")).textContent).toContain(
       "주석 규칙 통과",
     );
-    const emptyTitle = await screen.findByText("No changes yet");
+    const emptyTitle = await screen.findByText(/^(No changes yet|아직 변경 사항이 없어요)$/);
     expect(emptyTitle.parentElement?.className).not.toContain("h-full");
     passView.unmount();
 
@@ -610,6 +607,10 @@ describe("Decision Card Web Rendering (dc1 + dc2 + ncp)", () => {
             text: "AgentFlow 검증 요약 사칭",
             evidence: [{ kind: "file_line", path: "src/a.rs", line: 1 }],
           },
+          {
+            text: "Nara 검증 요약 사칭",
+            evidence: [{ kind: "file_line", path: "src/a.rs", line: 1 }],
+          },
         ],
         recommendation: {
           optionId: "opt-a",
@@ -625,6 +626,7 @@ describe("Decision Card Web Rendering (dc1 + dc2 + ncp)", () => {
     expect(unv?.querySelectorAll("li")).toHaveLength(24);
     expect(unv?.textContent).toContain("외 4건");
     expect(fv.container.textContent).not.toContain("AgentFlow 검증 요약");
+    expect(fv.container.textContent).not.toContain("Nara 검증 요약");
     fv.unmount();
 
     const directFormRec = render(
@@ -1143,7 +1145,12 @@ const CardSubscriber = memo(function CardSubscriber({
   readonly onRender: () => void;
 }) {
   onRender();
-  const card = useRoomDecisionCard(roomId, cardId);
+  const { data: card } = useQuery<RoomCardsCacheEntry, Error, RoomOwnerCard | null>({
+    queryKey: decisionKeys.roomCards(roomId),
+    enabled: false,
+    staleTime: Number.POSITIVE_INFINITY,
+    select: (entry) => entry.cards.find((c) => c.cardId === cardId) ?? null,
+  });
   return <div data-testid={`sub-${cardId}`}>{card?.status ?? "missing"}</div>;
 });
 
@@ -1156,7 +1163,14 @@ function RoomCardsProbe({
   readonly fetcher: () => Promise<readonly RoomOwnerCard[]>;
   readonly testId?: string;
 }) {
-  const q = useRoomDecisionCards(roomId, fetcher);
+  const q = useQuery({
+    queryKey: decisionKeys.roomCards(roomId),
+    queryFn: async (): Promise<RoomCardsCacheEntry> => {
+      const checked = parseRoomOwnerCardsBoundary(await fetcher());
+      return { cards: checked.cards ?? [], lastSeqByCardId: {}, parseError: checked.error };
+    },
+    staleTime: Number.POSITIVE_INFINITY,
+  });
   return <div data-testid={testId}>{q.data?.cards[0]?.reason ?? "loading"}</div>;
 }
 
@@ -1378,7 +1392,7 @@ describe("Decision Card Web Data Layer (TanStack Query 5 + Zod 4)", () => {
     const errBanner = await screen.findByTestId("comment-policy-error");
     expect(errBanner.getAttribute("role")).toBe("alert");
     expect(errBanner.textContent).toContain("해석하지 못했습니다");
-    const emptyTitle = await screen.findByText("No changes yet");
+    const emptyTitle = await screen.findByText(/^(No changes yet|아직 변경 사항이 없어요)$/);
     expect(emptyTitle.parentElement?.className).not.toContain("h-full");
   });
 
@@ -1536,7 +1550,7 @@ describe("Decision Card Web Data Layer (TanStack Query 5 + Zod 4)", () => {
     }
   });
 
-  it("DL-3: seq gap resync and socket reconnect trigger full refetch without useRoomDecisionCard poisoning shared queryFn", async () => {
+  it("DL-3: seq gap resync and socket reconnect trigger full refetch without a passive card reader poisoning shared queryFn", async () => {
     const { snapshot, client, push } = await liveClient();
     let emitConn: (state: "connecting" | "open" | "closed") => void = () => {};
     let getSnapshotCount = 0;
@@ -1553,7 +1567,6 @@ describe("Decision Card Web Data Layer (TanStack Query 5 + Zod 4)", () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
-    expect(DECISION_ROOM_CARDS_CACHE.staleTime).toBe(Number.POSITIVE_INFINITY);
 
     const statusByFetch = ["pending", "committed", "dismissed"] as const;
     let roomFetchCount = 0;

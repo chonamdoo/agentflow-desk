@@ -665,7 +665,7 @@ final class CodeReviewSettingsTests: XCTestCase {
         XCTAssertEqual(decoded.policy?.slots.first?.backups.first?.accountId, "acc-x1")
         XCTAssertEqual(decoded.units[1].accountIds, [])
 
-        let draft = ReviewPolicyLogic.draft(from: decoded)
+        let draft = ReviewPolicyLogic.draft(from: decoded, providers: knownProviders)
         let request = ReviewPolicyLogic.buildUpdatePayload(projectId: "proj-alpha", draft: draft)
         let encoded = try JSONEncoder().encode(request)
         let wire = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
@@ -705,7 +705,7 @@ final class CodeReviewSettingsTests: XCTestCase {
         XCTAssertEqual(status.revision, "rev-1")
         XCTAssertEqual(status.parsedFloor, .crossProvider)
 
-        var draft = ReviewPolicyLogic.draft(from: status, accounts: context.accounts)
+        var draft = ReviewPolicyLogic.draft(from: status, accounts: context.accounts, providers: knownProviders)
         draft.maxRounds = 3
         draft.parallel = false
         let updated = try await client.updateReviewConfig(
@@ -744,7 +744,7 @@ final class CodeReviewSettingsTests: XCTestCase {
         let server = ReviewServerStub()
         let writeClient = try await makeLiveClient(server: server, scope: .standard)
         let status = try await writeClient.fetchReviewStatus(projectId: "proj-1", refresh: false)
-        let payload = ReviewPolicyLogic.buildUpdatePayload(projectId: "proj-1", draft: ReviewPolicyLogic.draft(from: status))
+        let payload = ReviewPolicyLogic.buildUpdatePayload(projectId: "proj-1", draft: ReviewPolicyLogic.draft(from: status, providers: knownProviders))
 
         await server.setNextConfigOk(false)
         do {
@@ -799,10 +799,10 @@ final class CodeReviewSettingsTests: XCTestCase {
         XCTAssertEqual(ReviewPolicyLogic.subscriptionSummary(usableAccountCount: 3).tier, .multi)
 
         let status = sampleStatus()
-        var draft = ReviewPolicyLogic.draft(from: status)
+        var draft = ReviewPolicyLogic.draft(from: status, providers: knownProviders)
         XCTAssertEqual(draft.slots.count, 2)
 
-        draft = ReviewPolicyLogic.addReviewerSlot(to: draft, status: status, accounts: [])
+        draft = ReviewPolicyLogic.addReviewerSlot(to: draft, status: status, accounts: [], providers: knownProviders)
         XCTAssertEqual(draft.slots.count, 3)
         XCTAssertEqual(draft.slots[2].id, "slot-3")
 
@@ -812,13 +812,14 @@ final class CodeReviewSettingsTests: XCTestCase {
             model: .some("claude-sonnet-4-6"),
             effort: .some("high"),
             status: status,
-            accounts: []
+            accounts: [],
+            providers: knownProviders
         )
         XCTAssertEqual(draft.slots[0].primary.model, "claude-sonnet-4-6")
         XCTAssertNil(draft.slots[0].primary.effort)
 
-        draft = ReviewPolicyLogic.addSlotBackup(to: draft, slotIndex: 0, status: status, accounts: [])
-        draft = ReviewPolicyLogic.addSlotBackup(to: draft, slotIndex: 0, status: status, accounts: [])
+        draft = ReviewPolicyLogic.addSlotBackup(to: draft, slotIndex: 0, status: status, accounts: [], providers: knownProviders)
+        draft = ReviewPolicyLogic.addSlotBackup(to: draft, slotIndex: 0, status: status, accounts: [], providers: knownProviders)
         XCTAssertEqual(draft.slots[0].backups.count, 2)
         let firstBackupBefore = draft.slots[0].backups[0]
         let secondBackupBefore = draft.slots[0].backups[1]
@@ -853,8 +854,8 @@ final class CodeReviewSettingsTests: XCTestCase {
                 ReviewUnit(provider: "claude", pinned: true, usable: true, accountCount: 0, accountLabels: [], accountIds: [])
             ]
         )
-        let blockedDraft = ReviewPolicyLogic.draft(from: blockedStatus)
-        let blockers = ReviewPolicyLogic.accountBlockers(draft: blockedDraft, status: blockedStatus)
+        let blockedDraft = ReviewPolicyLogic.draft(from: blockedStatus, providers: knownProviders)
+        let blockers = ReviewPolicyLogic.accountBlockers(draft: blockedDraft, status: blockedStatus, providers: knownProviders)
         XCTAssertEqual(blockers, ["slot-1 (claude)"])
         XCTAssertFalse(
             ReviewPolicyLogic.canSaveDraft(
@@ -862,7 +863,8 @@ final class CodeReviewSettingsTests: XCTestCase {
                 draft: blockedDraft,
                 baseline: blockedDraft,
                 canEditWorkspace: true,
-                isSaving: false
+                isSaving: false,
+                providers: knownProviders
             )
         )
     }
@@ -886,7 +888,8 @@ final class CodeReviewSettingsTests: XCTestCase {
             accounts: accounts,
             windows: windows,
             projectHeld: false,
-            activeRunSlots: runSlots
+            activeRunSlots: runSlots,
+            providers: knownProviders
         )
         let kinds = Set(badges.map(\.kind))
         XCTAssertTrue(kinds.contains(.quota5h))
@@ -902,7 +905,8 @@ final class CodeReviewSettingsTests: XCTestCase {
             accounts: [],
             windows: [],
             projectHeld: false,
-            activeRunSlots: []
+            activeRunSlots: [],
+            providers: knownProviders
         )
         XCTAssertEqual(authLostBadges.map(\.kind), [.authLost])
 
@@ -912,7 +916,8 @@ final class CodeReviewSettingsTests: XCTestCase {
             accounts: [],
             windows: [],
             projectHeld: false,
-            activeRunSlots: []
+            activeRunSlots: [],
+            providers: knownProviders
         )
         XCTAssertEqual(resumeBadges.map(\.kind), [.resume])
 
@@ -922,7 +927,8 @@ final class CodeReviewSettingsTests: XCTestCase {
             accounts: [],
             windows: [],
             projectHeld: false,
-            activeRunSlots: []
+            activeRunSlots: [],
+            providers: knownProviders
         )
         XCTAssertEqual(unusableBadges.map(\.kind), [.unavailable])
         XCTAssertTrue(unusableBadges.first?.detail?.contains("custom_sandbox_lock_42") == true)
@@ -933,7 +939,8 @@ final class CodeReviewSettingsTests: XCTestCase {
             accounts: [],
             windows: [ReviewRateLimitWindow(provider: "codex", windowId: "5h_window", status: "limited", usedPercent: 100)],
             projectHeld: true,
-            activeRunSlots: []
+            activeRunSlots: [],
+            providers: knownProviders
         )
         XCTAssertTrue(combinedBadges.contains(where: { $0.kind == .quota5h }))
         XCTAssertTrue(combinedBadges.contains(where: { $0.kind == .held }))
@@ -1025,7 +1032,7 @@ final class CodeReviewSettingsTests: XCTestCase {
         )
         let vm = CodeReviewSettingsViewModel(canEditWorkspace: true)
         await vm.loadInitial(client: stub)
-        XCTAssertEqual(vm.loadError, "temporary outage")
+        XCTAssertEqual(vm.loadError, "네트워크 오류로 요청을 처리하지 못했습니다.")
 
         await stub.setContextResult(.success(ReviewWorkspaceContext(parallelReviewAvailable: true, projects: [ReviewProjectOption(id: "proj-1", name: "Alpha")])))
         await stub.setFloorResult(.success(ReviewMutationResponse(ok: true, status: singleFloorStatus)))
@@ -1100,7 +1107,7 @@ final class CodeReviewSettingsTests: XCTestCase {
         await vm.loadInitial(client: hostBStub)
         XCTAssertNil(vm.status)
         XCTAssertNil(vm.activeDraft)
-        XCTAssertEqual(vm.loadError, "host B unreachable")
+        XCTAssertEqual(vm.loadError, "네트워크 오류로 요청을 처리하지 못했습니다.")
         await vm.savePolicy(client: hostBStub)
         let hostBMutations = await hostBStub.updateCalls.count
         XCTAssertEqual(hostBMutations, 0)

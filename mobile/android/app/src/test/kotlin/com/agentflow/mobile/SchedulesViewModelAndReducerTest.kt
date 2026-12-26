@@ -1,6 +1,7 @@
 package com.agentflow.mobile
 
 import com.agentflow.mobile.core.model.BotRoutineSummary
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.ParsedScheduleDraft
 import com.agentflow.mobile.core.model.RoutineWriteSpec
 import com.agentflow.mobile.core.model.ScheduleCalendarSnapshot
@@ -10,11 +11,13 @@ import com.agentflow.mobile.domain.mvi.BotLiveUiState
 import com.agentflow.mobile.domain.repository.BotOperationsRepository
 import com.agentflow.mobile.viewmodel.SchedulesViewModel
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -115,5 +118,61 @@ class SchedulesViewModelAndReducerTest {
         assertEquals(2, parsedTexts.size)
         assertEquals("매일 밤 10시 딥드릴로 수정된 점검", submittedSpec?.title)
         assertEquals(false, submittedSpec?.deepDrill)
+    }
+
+    @Test
+    fun overlappingRefreshDiscardsStaleResponseAndRealtimeRefreshesAfterInitialLoad() = runTest {
+        val firstGate = CompletableDeferred<Result<ScheduleCalendarSnapshot>>()
+        var calls = 0
+        val repo = object : TestBotOperationsRepository {
+            override suspend fun loadBotDetail(botId: String) = error("unused")
+            override suspend fun toggleBotPaused(botId: String, paused: Boolean) = error("unused")
+            override suspend fun toggleRoutinePaused(botId: String, routineId: String, paused: Boolean) = error("unused")
+            override suspend fun completeWorkflowHandoff(runId: String, handoffId: String, approved: Boolean, reason: String?) = error("unused")
+            override suspend fun loadTemplates() = error("unused")
+            override suspend fun loadConnectors() = error("unused")
+            override suspend fun loadScheduleCalendar(tzOffsetMinutes: Int): Result<ScheduleCalendarSnapshot> {
+                calls += 1
+                return when (calls) {
+                    1 -> firstGate.await()
+                    2 -> Result.success(
+                        ScheduleCalendarSnapshot(
+                            timezone = "Asia/Seoul",
+                            routines = persistentListOf(BotRoutineSummary(routineId = "rt-new", botId = "b1", title = "새 예약")),
+                        ),
+                    )
+                    else -> Result.success(
+                        ScheduleCalendarSnapshot(
+                            timezone = "UTC",
+                            routines = persistentListOf(BotRoutineSummary(routineId = "rt-rt", botId = "b1", title = "실시간 예약")),
+                        ),
+                    )
+                }
+            }
+        }
+
+        val vm = SchedulesViewModel(repo)
+        vm.onRealtimeEvent(DeskRealtimeEvent.ScheduleUpdated("routine_updated", "b1", "rt-1", null, 1L))
+        advanceUntilIdle()
+        assertEquals(0, calls)
+
+        vm.refresh()
+        runCurrent()
+        vm.refresh()
+        firstGate.complete(
+            Result.success(
+                ScheduleCalendarSnapshot(
+                    timezone = "Asia/Seoul",
+                    routines = persistentListOf(BotRoutineSummary(routineId = "rt-old", botId = "b1", title = "옛 예약")),
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(listOf("rt-new"), vm.state.value.routines.map { it.routineId })
+
+        vm.onRealtimeEvent(DeskRealtimeEvent.BotRoutineChanged("b1", "rt-rt", "bot.routine.updated", 2L))
+        advanceUntilIdle()
+        assertEquals(3, calls)
+        assertEquals(listOf("rt-rt"), vm.state.value.routines.map { it.routineId })
     }
 }

@@ -157,7 +157,8 @@ export function DiffLinePicker({
                 className={cn(
                   "flex cursor-pointer gap-2 px-1.5",
                   inRange(i) && "bg-primary/15",
-                  i === active && "outline-1 -outline-offset-1 outline-primary",
+                  i === active &&
+                    "outline-[length:var(--border-focus)] outline-solid -outline-offset-[length:var(--border-focus)] outline-[var(--fg3)]",
                 )}
               >
                 <span className="w-8 shrink-0 text-right text-muted-foreground tabular-nums select-none">

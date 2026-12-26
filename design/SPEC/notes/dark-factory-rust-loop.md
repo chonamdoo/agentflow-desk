@@ -79,7 +79,7 @@ method: 소스 읽기와 `git show HEAD:<path>`. 실행해서 확인한 것은 �
 
 | 길 | 영향 범위 | 장점 | 단점 |
 |---|---|---|---|
-| **(가) `af` run (채택)** | `server:features/af_cli/`의 argv 조립·호출기·board 해석을 다시 쓴다. 새 코드는 루프와 포트다 | 완료가 `run.done` 하나다. 격리·중단·리뷰·상한이 코어에 있다. 가짜 `af` 스크립트로 시험하는 선례가 있다(`tests/af_delegation_and_room_reply_target_e2e.rs:88`) | Rust 서버가 띄운 run을 `run.done`까지 미는 주체가 확인되지 않았다(§9 R1). 리뷰어를 다른 프로바이더로 두는 것은 코어 조합의 능력에 달렸다 `[미확인]` |
+| **(가) `af` run (채택)** | `server:features/af_cli/`의 argv 조립·호출기·board 해석을 다시 쓴다. 새 코드는 루프와 포트다 | 완료가 `run.done` 하나다. 격리·중단·리뷰·상한이 코어에 있다. 가짜 `af` 스크립트로 시험하는 선례가 있다(`tests/s8_bundle_3/af_delegation_and_room_reply_target_e2e.rs:88`) | Rust 서버가 띄운 run을 `run.done`까지 미는 주체가 확인되지 않았다(§9 R1). 리뷰어를 다른 프로바이더로 두는 것은 코어 조합의 능력에 달렸다 `[미확인]` |
 | (나) 프로바이더 세션 직접 실행 | `session_runner.rs`, `providers/` | 지금도 돈다. `AFDESK_TEST_PROVIDER_BIN`으로 시험할 수 있다 | 완료가 세션의 자기 신고가 된다. Desk 안에 두 번째 코어가 생긴다. AGENTS.md 3항과 어긋난다 |
 
 (가) 안에서 위임 모듈을 어디까지 다시 쓸지도 정한다. `start_af_delegation`을 통째로 부르지 않는다. 그 함수는 룸·봇 회신, 프리필 폴백, run마다의 폴러를 함께 한다. 공장은 argv 조립(`build_af_op_argv`), 호출기(`invoke_af_with_options`), board 해석(`parse_af_status_board_for_run`)만 쓰고, pass마다 `af status --board` 한 번으로 프로젝트의 모든 run을 읽는다. `af`를 실행하는 곳이 호출기 하나라는 규칙(`CONTRACTS.md:608-` §7.1)은 그대로다.

@@ -592,15 +592,19 @@ impl DiffPane {
     }
 
     pub fn tree_rows(&self) -> Vec<TreeRow> {
+        let changed = self.changed_files();
+        self.tree_rows_for_changed(&changed)
+    }
+
+    fn tree_rows_for_changed(&self, changed: &[ChangedFileSummary]) -> Vec<TreeRow> {
         let entries = self
             .file_list
             .as_ref()
             .map(|l| l.entries.as_slice())
             .unwrap_or(&[]);
-        let changed = self.changed_files();
         build_tree_rows(
             entries,
-            &changed,
+            changed,
             &self.expanded_dirs,
             self.filter_composer.text(),
             self.only_changed,
@@ -656,6 +660,7 @@ impl DiffPane {
         self.file_loading = true;
         self.file_error = None;
         self.md_preview = is_markdown_path(&norm);
+        self.viewer_md_scroll.set_offset(Point::default());
         if let Some(sid) = self.session_id.clone() {
             (self.callbacks.on_read_file)(sid, norm);
         }
@@ -672,11 +677,15 @@ impl DiffPane {
         self.loaded_file = None;
         self.file_loading = false;
         self.file_error = None;
+        self.viewer_md_scroll.set_offset(Point::default());
         cx.notify();
     }
 
     pub fn toggle_md_preview(&mut self, preview: bool, cx: &mut Context<Self>) {
         self.md_preview = preview;
+        if !preview {
+            self.viewer_md_scroll.set_offset(Point::default());
+        }
         cx.notify();
     }
 
@@ -2154,10 +2163,12 @@ impl Render for DiffPane {
         let git_summary = summarize_git_status(self.git_status.as_ref(), &self.files);
         let pr_header = self.render_pr_header(
             palette,
-            total_add,
-            total_del,
-            file_count,
-            changed_count,
+            PrHeaderStats {
+                total_add,
+                total_del,
+                file_count,
+                changed_count,
+            },
             &git_summary,
             cx,
         );
@@ -2216,11 +2227,9 @@ impl Render for DiffPane {
 
         let show_status_strip =
             matches!(self.active_tab, InspectorTab::Files | InspectorTab::Changes);
-        let tree_count = if self.active_tab == InspectorTab::Files {
-            self.tree_rows().len()
-        } else {
-            0
-        };
+        let tree_rows = (self.active_tab == InspectorTab::Files)
+            .then(|| self.tree_rows_for_changed(&changed_files));
+        let tree_count = tree_rows.as_ref().map_or(0, Vec::len);
 
         workspace_body = match self.active_tab {
             InspectorTab::Files => {
@@ -2231,6 +2240,7 @@ impl Render for DiffPane {
                         window,
                         palette,
                         &changed_files,
+                        tree_rows.unwrap_or_default(),
                         cx,
                     ))
                 }
@@ -2305,6 +2315,13 @@ impl Render for DiffPane {
     }
 }
 
+struct PrHeaderStats {
+    total_add: u64,
+    total_del: u64,
+    file_count: usize,
+    changed_count: usize,
+}
+
 impl DiffPane {
     fn select_file_from_picker(&mut self, file_ix: usize, cx: &mut Context<Self>) {
         self.file_picker_open = false;
@@ -2312,17 +2329,19 @@ impl DiffPane {
         self.select_file(file_ix, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_pr_header(
         &self,
         palette: &'static ThemePalette,
-        total_add: u64,
-        total_del: u64,
-        file_count: usize,
-        changed_count: usize,
+        stats: PrHeaderStats,
         git_summary: &GitStatusStripSummary,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let PrHeaderStats {
+            total_add,
+            total_del,
+            file_count,
+            changed_count,
+        } = stats;
         let repo_label = self.resolved_repo_label();
         let branch = self.resolved_branch();
         let has_worktree = self.has_worktree();
@@ -2713,6 +2732,7 @@ impl DiffPane {
         window: &mut Window,
         palette: &'static ThemePalette,
         changed_files: &[ChangedFileSummary],
+        tree_rows: Vec<TreeRow>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let query = self.filter_composer.text().to_string();
@@ -2905,7 +2925,6 @@ impl DiffPane {
                 container.child(self.render_changed_summary_card(palette, changed_files, cx));
         }
 
-        let tree_rows = self.tree_rows();
         let tree_count = tree_rows.len();
 
         if self.files_loading && self.file_list.is_none() && tree_count == 0 {
@@ -2941,28 +2960,28 @@ impl DiffPane {
         }
 
         let highlighted = self.highlighted_changed_paths.clone();
-        container.child(
-            div().flex_1().min_h_0().w_full().py(px(space::S1U)).child(
-                uniform_list(
-                    "workspace-file-tree",
-                    tree_count,
-                    cx.processor(move |_this: &mut Self, range: Range<usize>, _window, cx| {
-                        let mut items = Vec::with_capacity(range.len());
-                        for ix in range {
-                            let Some(row) = tree_rows.get(ix) else {
-                                continue;
-                            };
-                            let is_highlighted = highlighted.contains(&row.path);
-                            items.push(render_tree_row(ix, row, is_highlighted, palette, cx));
-                        }
-                        items
-                    }),
-                )
-                .track_scroll(self.tree_scroll.clone())
-                .pb(px(space::S6U))
-                .size_full(),
-            ),
-        )
+        let tree_scroll_base = self.tree_scroll.0.borrow().base_handle.clone();
+        let tree_area = div().flex_1().min_h_0().w_full().py(px(space::S1U)).child(
+            uniform_list(
+                "workspace-file-tree",
+                tree_count,
+                cx.processor(move |_this: &mut Self, range: Range<usize>, _window, cx| {
+                    let mut items = Vec::with_capacity(range.len());
+                    for ix in range {
+                        let Some(row) = tree_rows.get(ix) else {
+                            continue;
+                        };
+                        let is_highlighted = highlighted.contains(&row.path);
+                        items.push(render_tree_row(ix, row, is_highlighted, palette, cx));
+                    }
+                    items
+                }),
+            )
+            .track_scroll(self.tree_scroll.clone())
+            .pb(px(space::S6U))
+            .size_full(),
+        );
+        container.child(wrap_scroll_fade(tree_area, &tree_scroll_base, palette))
     }
 
     fn render_changed_summary_card(
@@ -3330,16 +3349,13 @@ impl DiffPane {
         }
 
         if is_md && self.md_preview {
-            return root.child(render_markdown_preview(
-                &file.content,
-                palette,
-                &self.viewer_md_scroll,
-            ));
+            let preview = render_markdown_preview(&file.content, palette, &self.viewer_md_scroll);
+            return root.child(wrap_scroll_fade(preview, &self.viewer_md_scroll, palette));
         }
 
-        let analysis_enabled =
-            self.is_capability_available(desk_protocol::CapabilityId::LspManager)
-                && self.analysis_enabled();
+        let analysis_enabled = self
+            .is_capability_available(desk_protocol::CapabilityId::LspManager)
+            && self.analysis_enabled();
         if analysis_enabled {
             root = root.child(
                 div()
@@ -3358,37 +3374,37 @@ impl DiffPane {
         }
         let lines: Vec<String> = file.content.lines().map(str::to_string).collect();
         let line_count = lines.len();
-        root.child(
-            div().flex_1().min_h_0().w_full().child(
-                uniform_list(
-                    "file-viewer-lines",
-                    line_count,
-                    cx.processor(move |_this: &mut Self, range: Range<usize>, _window, cx| {
-                        let mut out = Vec::with_capacity(range.len());
-                        for ix in range {
-                            let Some(line) = lines.get(ix) else {
-                                continue;
-                            };
-                            out.push(render_code_line_row(ix, line, palette).when(
-                                analysis_enabled,
-                                |row| {
-                                    row.cursor_pointer()
-                                        .hover(|s| s.bg(rgb(palette.s2)))
-                                        .on_click(cx.listener(move |pane, _, window, cx| {
-                                            pane.select_analysis_row(ix);
-                                            pane.focus_filter(window, cx);
-                                        }))
-                                },
-                            ));
-                        }
-                        out
-                    }),
-                )
-                .track_scroll(self.viewer_lines_scroll.clone())
-                .pb(px(space::legacy::PX36))
-                .size_full(),
-            ),
-        )
+        let viewer_scroll_base = self.viewer_lines_scroll.0.borrow().base_handle.clone();
+        let lines_area = div().flex_1().min_h_0().w_full().child(
+            uniform_list(
+                "file-viewer-lines",
+                line_count,
+                cx.processor(move |_this: &mut Self, range: Range<usize>, _window, cx| {
+                    let mut out = Vec::with_capacity(range.len());
+                    for ix in range {
+                        let Some(line) = lines.get(ix) else {
+                            continue;
+                        };
+                        out.push(render_code_line_row(ix, line, palette).when(
+                            analysis_enabled,
+                            |row| {
+                                row.cursor_pointer()
+                                    .hover(|s| s.bg(rgb(palette.s2)))
+                                    .on_click(cx.listener(move |pane, _, window, cx| {
+                                        pane.select_analysis_row(ix);
+                                        pane.focus_filter(window, cx);
+                                    }))
+                            },
+                        ));
+                    }
+                    out
+                }),
+            )
+            .track_scroll(self.viewer_lines_scroll.clone())
+            .pb(px(space::legacy::PX36))
+            .size_full(),
+        );
+        root.child(wrap_scroll_fade(lines_area, &viewer_scroll_base, palette))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3888,15 +3904,45 @@ impl DiffPane {
             .size_full(),
         };
 
-        root.child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_hidden()
-                .child(viewport),
-        )
+        let lines_scroll_base = self.lines_scroll.0.borrow().base_handle.clone();
+        let viewport_area = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .child(viewport);
+        root.child(wrap_scroll_fade(viewport_area, &lines_scroll_base, palette))
     }
+}
+
+fn read_scroll_handle_metrics(handle: &ScrollHandle, viewport_height: f32) -> (f32, f32) {
+    let vp = viewport_height.max(0.0);
+    let offset_y = (-f32::from(handle.offset().y)).max(0.0);
+    let max_scroll = f32::from(handle.max_offset().height).max(0.0);
+    (offset_y, vp + max_scroll)
+}
+
+fn wrap_scroll_fade(
+    content: impl IntoElement,
+    handle: &ScrollHandle,
+    palette: &'static ThemePalette,
+) -> gpui::Div {
+    let (offset_y, content_height) = read_scroll_handle_metrics(handle, 1.0);
+    let fade_edges = crate::theme::nara_layout::scroll_fade_edges(offset_y, content_height, 1.0);
+    let mut container = div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(content);
+    for overlay in crate::ui_components::nara::render_scroll_fade_overlay(fade_edges, palette) {
+        container = container.child(overlay);
+    }
+    container
 }
 
 fn render_tree_row(

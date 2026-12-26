@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.BotRoutineSummary
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.ParsedScheduleDraft
 import com.agentflow.mobile.core.model.RoutineWriteSpec
 import com.agentflow.mobile.core.model.ScheduleUpcomingItem
@@ -17,6 +18,8 @@ import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableSet
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,14 +57,37 @@ class SchedulesViewModel @Inject constructor(
     private val effectChannel = Channel<String>(Channel.BUFFERED)
     val effects: Flow<String> = effectChannel.receiveAsFlow()
 
+    private var refreshJob: Job? = null
+    private var refreshGeneration: Long = 0L
+    private var hasLoadedOnce: Boolean = false
+
     private fun localTzOffsetMinutes(): Int =
         TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000
 
+    fun onRealtimeEvent(event: DeskRealtimeEvent) {
+        if (!hasLoadedOnce) return
+        val shouldRefresh = when (event) {
+            is DeskRealtimeEvent.ScheduleUpdated,
+            is DeskRealtimeEvent.BotRoutineChanged,
+            is DeskRealtimeEvent.AutomationChanged,
+            -> true
+            is DeskRealtimeEvent.Reconnected -> event.reason != "ws_connected"
+            else -> false
+        }
+        if (shouldRefresh) refresh()
+    }
+
     fun refresh() {
+        hasLoadedOnce = true
+        val generation = ++refreshGeneration
+        refreshJob?.cancel()
         mutableState.value = mutableState.value.copy(isLoading = true, errorMessage = null)
-        viewModelScope.launch {
-            botOperations.loadScheduleCalendar(localTzOffsetMinutes())
+        refreshJob = viewModelScope.launch {
+            val result = botOperations.loadScheduleCalendar(localTzOffsetMinutes())
+            if (generation != refreshGeneration) return@launch
+            result
                 .onSuccess { snapshot ->
+                    if (generation != refreshGeneration) return@onSuccess
                     mutableState.value = mutableState.value.copy(
                         isLoading = false,
                         errorMessage = null,
@@ -71,6 +97,8 @@ class SchedulesViewModel @Inject constructor(
                     )
                 }
                 .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    if (generation != refreshGeneration) return@onFailure
                     mutableState.value = mutableState.value.copy(
                         isLoading = false,
                         errorMessage = err.message ?: "스케줄을 불러오지 못했습니다",

@@ -23,16 +23,28 @@ import {
   Radio,
   RefreshCw,
   Smartphone,
+  Trash2,
   X,
 } from "lucide-react";
 import { type CSSProperties, useState } from "react";
 import { toast } from "sonner";
 import { QrCode } from "@/components/common/qr-code";
 import { useNow } from "@/components/factory-view/hooks";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
+import { fetchRawAuthStatus } from "@/lib/api/ws-ticket";
 import { copyWithFeedback } from "@/lib/copy";
 import { ago, messageTimestamp } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
@@ -341,6 +353,17 @@ function PairingCard({
         <dl className="kv">
           <dt>{t("settings.network.tsHost")}</dt>
           <dd>{pairing.host}</dd>
+          {!command && pairing.verificationCode && (
+            <>
+              <dt>{t("settings.network.tsVerificationCode")}</dt>
+              <dd
+                className="font-mono font-semibold tracking-wider"
+                data-testid="tailscale-verification-code"
+              >
+                {pairing.verificationCode}
+              </dd>
+            </>
+          )}
           {command && (
             <>
               <dt>{t("settings.qaNodes.projects")}</dt>
@@ -400,12 +423,14 @@ function PairingCard({
 }
 
 function TailscaleMobileSection({
-  remote,
+  canManageTailscale,
+  canRevokeDevices,
   devices,
   onRevokeDevice,
   revoking,
 }: {
-  remote: boolean;
+  canManageTailscale: boolean;
+  canRevokeDevices: boolean;
   devices: RemoteDevice[];
   onRevokeDevice: (id: string) => void;
   revoking: boolean;
@@ -428,7 +453,7 @@ function TailscaleMobileSection({
   } = useQuery({
     queryKey: TAILSCALE_KEY,
     queryFn: () => client.network.tailscale.status(),
-    enabled: !remote,
+    enabled: canManageTailscale,
     refetchInterval: 15_000,
     retry: false,
   });
@@ -436,7 +461,7 @@ function TailscaleMobileSection({
   const { data: vpnProbe, refetch: recheckVpn } = useQuery({
     queryKey: TAILSCALE_PROBE_KEY,
     queryFn: ({ signal }) => fetchTailscaleProbe(signal),
-    enabled: !remote && client.kind === "http",
+    enabled: canManageTailscale && client.kind === "http",
     retry: false,
   });
 
@@ -516,7 +541,8 @@ function TailscaleMobileSection({
               size="sm"
               variant="outline"
               data-testid="tailscale-revoke-device"
-              disabled={revoking}
+              disabled={revoking || !canRevokeDevices}
+              title={!canRevokeDevices ? t("settings.network.revokeLocalOnly") : undefined}
               onClick={() => onRevokeDevice(device.id)}
             >
               <LogOut /> {t("settings.network.tsRevoke")}
@@ -524,10 +550,19 @@ function TailscaleMobileSection({
           </div>
         ))
       )}
+      {!canRevokeDevices && devices.length > 0 && (
+        <p
+          role="status"
+          data-testid="tailscale-revoke-readonly-notice"
+          className="px-4 pb-3 text-2xs text-muted-foreground"
+        >
+          {t("settings.network.revokeLocalOnly")}
+        </p>
+      )}
     </div>
   );
 
-  if (remote) {
+  if (!canManageTailscale) {
     return (
       <SettingsSection
         title={t("settings.network.tsTitle")}
@@ -568,7 +603,7 @@ function TailscaleMobileSection({
   const nodeCommand = pairing && qaNodeCommand(pairing, tsStatus.baseUrl);
   const mobilePairUri =
     pairing && !nodeCommand
-      ? buildAgentFlowPairUri(pairing, tsStatus.baseUrl, serverVersion)
+      ? (pairing.pairUri ?? buildAgentFlowPairUri(pairing, tsStatus.baseUrl, serverVersion))
       : null;
 
   return (
@@ -770,11 +805,26 @@ export function NetworkSettings() {
   const client = useClient();
   const queryClient = useQueryClient();
   const { t } = useI18n();
+  const [confirmDeletePw, setConfirmDeletePw] = useState(false);
+  const [deletePwError, setDeletePwError] = useState<string | null>(null);
   const { data: status, error } = useQuery({
     queryKey: NETWORK_KEY,
     queryFn: () => client.network.status(),
     refetchInterval: 15_000,
   });
+  const draftOrigin = client.draftIdentity?.origin;
+  const { data: authStatus } = useQuery({
+    queryKey: ["auth", "status", draftOrigin ?? ""],
+    queryFn: ({ signal }) => fetchRawAuthStatus(draftOrigin ?? "", signal),
+    enabled: Boolean(status?.remote && draftOrigin),
+    retry: false,
+    staleTime: 30_000,
+  });
+  const invalidateDeviceQueries = () => {
+    void queryClient.invalidateQueries({ queryKey: NETWORK_KEY });
+    void queryClient.invalidateQueries({ queryKey: TAILSCALE_KEY });
+    void queryClient.invalidateQueries({ queryKey: QA_NODES_KEY });
+  };
   const qaNodes = useConnectedQaNodes(status);
   const apply = (next: NetworkStatus) => {
     queryClient.setQueryData(NETWORK_KEY, next);
@@ -788,6 +838,24 @@ export function NetworkSettings() {
     },
     onError: (e) => toast.error(t("settings.network.changeError"), { description: e.message }),
   });
+  const deletePassword = useMutation({
+    mutationFn: () => client.network.deletePassword(),
+    onSuccess: () => {
+      setDeletePwError(null);
+      setConfirmDeletePw(false);
+      toast.success(t("settings.network.pw.deletedToast"));
+      void queryClient.invalidateQueries({ queryKey: NETWORK_KEY });
+    },
+    onError: (e) => {
+      const unsupported = e instanceof ApiRequestError && (e.status === 404 || e.status === 405);
+      const message = unsupported
+        ? t("settings.network.pw.deleteUnsupported")
+        : t("settings.network.pw.deleteFailed");
+      const detail = unsupported ? undefined : e instanceof Error ? e.message : String(e);
+      setDeletePwError(detail ? `${message} (${detail})` : message);
+      toast.error(message, detail ? { description: detail } : undefined);
+    },
+  });
   const signOut = useMutation({
     mutationFn: async (id: string | null) => {
       const devices = status?.devices ?? [];
@@ -796,8 +864,12 @@ export function NetworkSettings() {
         const res = await (isCurrent
           ? client.network.signOutDevice(id, { isCurrent: true })
           : client.network.signOutDevice(id));
-        if (!res.ok || !res.revoked || res.id !== id) {
+        if (!res.ok || res.id !== id) {
           throw new Error(t("settings.network.signOutError"));
+        }
+        if (!res.revoked) {
+          invalidateDeviceQueries();
+          throw new Error(t("settings.network.alreadySignedOut"));
         }
         return res;
       }
@@ -811,9 +883,7 @@ export function NetworkSettings() {
       return res;
     },
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: NETWORK_KEY });
-      void queryClient.invalidateQueries({ queryKey: TAILSCALE_KEY });
-      void queryClient.invalidateQueries({ queryKey: QA_NODES_KEY });
+      invalidateDeviceQueries();
     },
     onError: (e) => toast.error(t("settings.network.signOutError"), { description: e.message }),
   });
@@ -827,6 +897,10 @@ export function NetworkSettings() {
   }
   if (!status) return null;
   const remote = status.remote;
+  const isSshAttach =
+    remote && (authStatus?.mode === "ssh-attach" || authStatus?.scope === "desktop:attach");
+  const canManageTailscale = !remote || isSshAttach;
+  const canRevokeDevices = !remote;
   const addresses = status.addresses.filter((a) => a.kind !== "lan");
   const qaNodeSessions = new Set(qaNodes.map((node) => node.sessionId));
   const devices = status.devices.filter((d) => !qaNodeSessions.has(d.id));
@@ -834,11 +908,13 @@ export function NetworkSettings() {
   const sshAttachDevices = devices.filter((d) => classifyRemoteDevice(d) === "ssh-attach");
   const lanDevices = devices.filter((d) => classifyRemoteDevice(d) === "lan");
   const nonMobileDevices = [...sshAttachDevices, ...lanDevices];
+  const hasAnyRevocableDevice = nonMobileDevices.length + qaNodes.length + mobileDevices.length > 0;
 
   return (
     <div data-testid="network-settings">
       <TailscaleMobileSection
-        remote={remote}
+        canManageTailscale={canManageTailscale}
+        canRevokeDevices={canRevokeDevices}
         devices={mobileDevices}
         revoking={signOut.isPending}
         onRevokeDevice={(id) => signOut.mutate(id)}
@@ -869,6 +945,77 @@ export function NetworkSettings() {
             )}
           >
             <NetworkPassword passwordSet={status.passwordSet} off />
+            {status.passwordSet && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
+                <p className="min-w-0 flex-1 text-2xs text-muted-foreground">
+                  {t("settings.network.pw.unprotected")}
+                </p>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="destructive"
+                  className="pointer-coarse:min-h-11"
+                  data-testid="network-password-delete-btn"
+                  disabled={deletePassword.isPending}
+                  onClick={() => {
+                    setDeletePwError(null);
+                    setConfirmDeletePw(true);
+                  }}
+                >
+                  <Trash2 /> {t("settings.network.pw.delete")}
+                </Button>
+              </div>
+            )}
+            <AlertDialog
+              open={confirmDeletePw && status.passwordSet}
+              onOpenChange={(open) => {
+                if (deletePassword.isPending) return;
+                setConfirmDeletePw(open);
+                if (!open) setDeletePwError(null);
+              }}
+            >
+              <AlertDialogContent data-testid="network-password-delete-dialog">
+                <AlertDialogHeader>
+                  <AlertDialogTitle>{t("settings.network.pw.deleteTitle")}</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    {t("settings.network.pw.deleteDesc")}
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                {deletePwError && (
+                  <p
+                    role="alert"
+                    className="text-sm text-destructive"
+                    data-testid="network-password-delete-error"
+                  >
+                    {deletePwError}
+                  </p>
+                )}
+                <AlertDialogFooter>
+                  <AlertDialogCancel
+                    className="pointer-coarse:min-h-11"
+                    data-testid="network-password-delete-cancel"
+                    disabled={deletePassword.isPending}
+                  >
+                    {t("settings.network.pw.deleteCancel")}
+                  </AlertDialogCancel>
+                  <AlertDialogAction
+                    variant="destructive"
+                    className="pointer-coarse:min-h-11"
+                    data-testid="network-password-delete-confirm"
+                    disabled={deletePassword.isPending}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      if (deletePassword.isPending) return;
+                      setDeletePwError(null);
+                      deletePassword.mutate();
+                    }}
+                  >
+                    {deletePassword.isPending && <Loader2 className="animate-spin" />}
+                    {t("settings.network.pw.deleteConfirm")}
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
           </SettingRow>
         )}
       </SettingsSection>
@@ -898,18 +1045,22 @@ export function NetworkSettings() {
         {nonMobileDevices.length === 0 && (
           <p className="px-4 py-3.5 text-[13px] text-muted-foreground">
             {t(
-              qaNodes.length === 0 ? "settings.network.noDevices" : "settings.qaNodes.othersAbove",
+              qaNodes.length > 0
+                ? "settings.qaNodes.othersAbove"
+                : mobileDevices.length > 0
+                  ? "settings.network.mobileDevicesAbove"
+                  : "settings.network.noDevices",
             )}
           </p>
         )}
-        {nonMobileDevices.length + qaNodes.length > 0 && (
+        {hasAnyRevocableDevice && (
           <>
             {sshAttachDevices.map((d) => (
               <DeviceRow
                 key={d.id}
                 device={d}
                 testId="ssh-attach-device"
-                pending={signOut.isPending}
+                pending={signOut.isPending || !canRevokeDevices}
                 onSignOut={() => signOut.mutate(d.id)}
               />
             ))}
@@ -917,16 +1068,26 @@ export function NetworkSettings() {
               <DeviceRow
                 key={d.id}
                 device={d}
-                pending={signOut.isPending}
+                pending={signOut.isPending || !canRevokeDevices}
                 onSignOut={() => signOut.mutate(d.id)}
               />
             ))}
-            <div className="flex justify-end px-4 py-3">
+            <div className="flex flex-wrap items-center justify-end gap-2 px-4 py-3">
+              {!canRevokeDevices && (
+                <span
+                  role="status"
+                  data-testid="network-revoke-readonly-notice"
+                  className="mr-auto text-2xs text-muted-foreground"
+                >
+                  {t("settings.network.revokeLocalOnly")}
+                </span>
+              )}
               <Button
                 size="sm"
                 variant="destructive"
                 onClick={() => signOut.mutate(null)}
-                disabled={signOut.isPending}
+                disabled={signOut.isPending || !canRevokeDevices}
+                title={!canRevokeDevices ? t("settings.network.revokeLocalOnly") : undefined}
               >
                 <LogOut /> {t("settings.network.signOutAll")}
               </Button>

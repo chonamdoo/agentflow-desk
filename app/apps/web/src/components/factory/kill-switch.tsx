@@ -35,6 +35,7 @@ import {
 } from "@/components/ui/select";
 import { useClient } from "@/lib/api";
 import { factoryKeys, latestGlobalStopSetting } from "@/lib/factory";
+import { useI18n } from "@/lib/i18n";
 import { snapshotKey } from "@/lib/queries";
 
 type Scope = { projectId: string } | "global";
@@ -116,6 +117,7 @@ export function KillSwitchButton({
   paused?: boolean;
   size?: "sm" | "xs";
 }) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const global = scope === "global";
@@ -269,7 +271,12 @@ export function KillSwitchButton({
   }
 
   return (
-    <>
+    <span
+      data-part="stop"
+      data-scope={global ? "all" : "task"}
+      data-state={on ? "stopped" : drain ? "stopping" : "idle"}
+      className="inline-flex items-center gap-1"
+    >
       {controls}
       <AlertDialog open={confirm !== null} onOpenChange={(open) => !open && setPrompt(null)}>
         {confirm && (
@@ -302,7 +309,7 @@ export function KillSwitchButton({
               </div>
             )}
             <AlertDialogFooter>
-              <AlertDialogCancel>Cancel</AlertDialogCancel>
+              <AlertDialogCancel>{t("ambient.cancel")}</AlertDialogCancel>
               <AlertDialogAction
                 onClick={() => act(confirm)}
                 variant={confirm === "now" ? "destructive" : "default"}
@@ -317,6 +324,6 @@ export function KillSwitchButton({
           </AlertDialogContent>
         )}
       </AlertDialog>
-    </>
+    </span>
   );
 }

@@ -17,7 +17,7 @@ function Segmented<T extends string>({
   label: string;
 }) {
   return (
-    <div role="tablist" aria-label={label} className="seg">
+    <div role="tablist" aria-label={label} className="seg max-w-full overflow-x-auto scroll-thin">
       {options.map((o) => {
         const active = value === o.id;
         return (
@@ -28,9 +28,9 @@ function Segmented<T extends string>({
             aria-selected={active}
             onClick={() => onChange(o.id)}
             className={cn(
-              "transition-colors hover:text-fg",
+              "nara-focus-inset shrink-0 transition-colors hover:bg-[var(--hov)] hover:text-[var(--fg)]",
               active &&
-                "bg-s2 font-semibold text-fg shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]",
+                "bg-[var(--sel)] font-semibold text-[var(--fg)] shadow-[inset_0_1px_0_var(--hl)]",
             )}
           >
             {o.label}

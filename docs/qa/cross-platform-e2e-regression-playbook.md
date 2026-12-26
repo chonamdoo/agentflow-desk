@@ -18,10 +18,11 @@ cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features tes
   --test mobile_pair_e2e --test mobile_bot_chat_tailscale_e2e --test mobile_qa_contract \
   --test host_boot_hold_and_adopt --test security_fs_cors_repairing --test tailscale_serve_pairing \
   --test session_chat_runner --test user_regression_cases --test pm_session_perf_and_display \
-  --test bot_message_phase_e2e --test bot_resume_reseed_e2e --test bot_runner_mcp_4axis \
+  --test bot_message_phase_e2e --test bot_runner_mcp_4axis \
   --test bot_runtime_4axis_routes --test bot_skill_health_api --test batch4_realtime_cutover \
   --test desk_ux_reliability_wave_b --test oncall_repro_e2e --test qa_browser_cdp \
   --test qa_mobile_local_e2e --test qa_summary_e2e --test runtime_reliability_hardening
+cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test s8_bundle_4 -- bot_resume_reseed_e2e::
 cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features skills-sync,test-support --test skills_sync_e2e
 cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml --tests
 cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml --test pane_layout_audit
