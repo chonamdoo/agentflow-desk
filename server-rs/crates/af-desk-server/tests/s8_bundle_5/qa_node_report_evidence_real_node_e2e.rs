@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
-#[path = "support/child_server.rs"]
+#[path = "../support/child_server.rs"]
 mod child_server;
-#[path = "support/prebuilt_bin.rs"]
+#[path = "../support/prebuilt_bin.rs"]
 mod prebuilt_bin;
 
 use std::fs;

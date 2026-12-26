@@ -51,11 +51,9 @@ function planBefore(transcript: TranscriptState, itemId: string): string | undef
 
 function MirroredFallback({ item }: { item: InboxItem }) {
   return (
-    <div className="rounded-xl border border-border bg-card px-4 py-3">
-      <h3 className="text-[length:var(--t-body)] font-medium">{item.title}</h3>
-      {item.body && (
-        <p className="mt-1 text-[length:var(--t-ui)] text-muted-foreground">{item.body}</p>
-      )}
+    <div className="rounded-[var(--r-xl)] bg-[var(--card)] px-4 py-3 shadow-[var(--lift-1)]">
+      <h3 className="text-[length:var(--t-body)] font-medium text-[var(--fg)]">{item.title}</h3>
+      {item.body && <p className="mt-1 text-[length:var(--t-ui)] text-[var(--fg3)]">{item.body}</p>}
     </div>
   );
 }
@@ -160,7 +158,7 @@ export function inboxEntryId(itemId: string): string {
 }
 
 export const FOCUSED_ENTRY =
-  "rounded-xl ring-2 ring-primary/50 ring-offset-4 ring-offset-background";
+  "relative rounded-[var(--r-xl)] bg-[var(--sel)] after:pointer-events-none after:absolute after:inset-0 after:z-10 after:rounded-[var(--r-xl)] after:shadow-[inset_0_0_0_var(--border-focus)_var(--fg3)]";
 
 export interface InboxKindMeta {
   tone: DsStatusTone;
@@ -362,9 +360,7 @@ export function InboxEntry({
       className={cn(
         resolved ? "opacity-60" : "ds-card-enter",
         focused && FOCUSED_ENTRY,
-        selected &&
-          !focused &&
-          "rounded-[var(--r-xl,16px)] ring-1 ring-[color-mix(in_oklch,var(--fg)_26%,transparent)] ring-offset-2 ring-offset-background",
+        selected && !focused && "rounded-[var(--r-xl)] bg-[var(--hov)]",
       )}
       data-kind={item.kind}
       data-source={isAfItem ? "af" : "agent"}
@@ -405,9 +401,9 @@ export function InboxEntry({
                 e.stopPropagation();
                 onOpenDetail();
               }}
-              className="min-h-11 xl:hidden"
+              className="nara-focus-inset min-h-11 xl:hidden"
             >
-              상세 검토
+              {lang === "ko" ? "상세 검토" : "Review details"}
             </Button>
           )}
           {item.issue && (
@@ -457,8 +453,10 @@ export function InboxEntry({
       ) : (
         <div
           className={cn(
-            "space-y-2.5 rounded-[var(--r-xl,16px)] bg-[var(--s1,var(--card))] px-4 py-3.5 transition-[background-color,transform,box-shadow] duration-[var(--dur-2)] ease-[var(--e-spring)] hover:-translate-y-px hover:bg-[var(--s2)]/45 hover:shadow-[var(--lift-2)]",
-            kindMeta.tone === "needs" && !resolved ? "ds-amber-rim" : "ds-lift-1",
+            "space-y-2.5 rounded-[var(--r-xl)] bg-[var(--card)] px-4 py-3.5 transition-colors duration-[var(--dur-1)] hover:bg-[var(--hov)]",
+            kindMeta.tone === "needs" && !resolved
+              ? "shadow-[var(--lift-2)]"
+              : "shadow-[var(--lift-1)]",
           )}
         >
           <h3 className="text-[14px] font-semibold tracking-tight text-foreground">{item.title}</h3>

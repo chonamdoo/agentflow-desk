@@ -9,20 +9,28 @@ use syn::visit::{self, Visit};
 
 use crate::Violation;
 use crate::lexer::{ByteRange, LexedFile};
-use crate::rules::is_test_path;
+use crate::rules::{is_gpui_ui_crate_src_path, is_test_path};
 use crate::text::is_word_start;
 
 pub const RULE_ID: &str = "gpui-direct-design-value";
 
-const GPUI_SRC_PREFIX: &str = "experiments/desk-gpui/crates/desk-gpui/src/";
-const SSOT_FILES: [&str; 4] = [
-    "theme.rs",
-    "ui_components.rs",
-    "generated_spacing.rs",
-    "generated_tokens.rs",
+const SSOT_EXEMPT_PATHS: [&str; 7] = [
+    "experiments/desk-gpui/crates/desk-gpui/src/theme.rs",
+    "experiments/desk-gpui/crates/desk-ui-kit/src/theme.rs",
+    "experiments/desk-gpui/crates/desk-gpui/src/generated_spacing.rs",
+    "experiments/desk-gpui/crates/desk-ui-kit/src/generated_spacing.rs",
+    "experiments/desk-gpui/crates/desk-gpui/src/generated_tokens.rs",
+    "experiments/desk-gpui/crates/desk-ui-kit/src/generated_tokens.rs",
+    "experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs",
 ];
-const EXEMPT_DIRS: [&str; 2] = ["ui_components/", "gallery/"];
-const DESIGN_TOKENS_FILE: &str = "design_tokens.rs";
+const EXEMPT_DIR_PREFIXES: [&str; 2] = [
+    "experiments/desk-gpui/crates/desk-gpui/src/ui_components/",
+    "experiments/desk-gpui/crates/desk-gpui/src/gallery/",
+];
+const DESIGN_TOKENS_PATHS: [&str; 2] = [
+    "experiments/desk-gpui/crates/desk-gpui/src/design_tokens.rs",
+    "experiments/desk-gpui/crates/desk-ui-kit/src/design_tokens.rs",
+];
 const DIM_MODULE: &str = "dim";
 
 const DESIGN_ARG_CALLS: [&str; 8] = [
@@ -234,13 +242,13 @@ impl Parse for MacroRepeat {
 }
 
 pub fn is_direct_design_value_target(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix(GPUI_SRC_PREFIX) else {
-        return false;
-    };
-    if is_test_path(path) || !path.ends_with(".rs") {
+    if !is_gpui_ui_crate_src_path(path) || is_test_path(path) {
         return false;
     }
-    !(SSOT_FILES.contains(&rest) || EXEMPT_DIRS.iter().any(|dir| rest.starts_with(dir)))
+    !(SSOT_EXEMPT_PATHS.contains(&path)
+        || EXEMPT_DIR_PREFIXES
+            .iter()
+            .any(|prefix| path.starts_with(prefix)))
 }
 
 pub fn check_gpui_direct_design_values(
@@ -294,7 +302,7 @@ fn collect_findings(path: &str, lexed: &LexedFile) -> Option<Vec<Finding>> {
     if !is_direct_design_value_target(path) {
         return None;
     }
-    let is_design_tokens = path.strip_prefix(GPUI_SRC_PREFIX) == Some(DESIGN_TOKENS_FILE);
+    let is_design_tokens = DESIGN_TOKENS_PATHS.contains(&path);
     let mut exempt = lexed.test_ranges.clone();
     if is_design_tokens {
         exempt.extend(module_body_range(&lexed.code_no_strings, DIM_MODULE));

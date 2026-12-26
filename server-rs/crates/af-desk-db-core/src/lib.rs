@@ -27,5 +27,5 @@ pub use validation::{
 pub use work_item_record::{
     SessionWorkItemRecord, WORK_ITEM_STATUS_BLOCKED, WORK_ITEM_STATUS_DROPPED_BY_USER,
     WORK_ITEM_STATUS_IN_PROGRESS, WORK_ITEM_STATUS_OPEN, WORK_ITEM_STATUS_VERIFIED_DONE,
-    default_work_item_revision, is_terminal_work_item_status,
+    is_terminal_work_item_status,
 };

@@ -47,7 +47,7 @@ export function WebRefreshGuideDialog({
             aria-label={t("settings.updates.guideClose")}
             data-testid="web-refresh-guide-close"
             onClick={() => onOpenChange(false)}
-            className="size-[var(--sz-control-lg)] rounded-[var(--r-md)] text-[var(--fg3,var(--muted-foreground))] hover:bg-[var(--s2,var(--muted))] focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ember,var(--ring))]"
+            className="nara-focus-inset size-[var(--sz-control-lg)] rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)]"
           >
             <X className="size-[var(--sz-icon-lg)]" strokeWidth={1.8} />
           </Button>

@@ -139,7 +139,7 @@ mutation M03 "server-rs/crates/af-desk-db/migrations/20261212000000_reclassify_l
 mutation M04 "$db/write.rs" \
     '                    disabled.retain(|x| x != &canonical);' \
     '                    disabled.clear();' \
-    "$server" af-desk-server provider_conformance property_routes::property_p04_provider_commands
+    "$server" af-desk-server s8_bundle_4 provider_conformance::property_routes::property_p04_provider_commands
 mutation M05 "$db/room_summary.rs" \
     '                    record_room_queue_flag_tx(tx, flags, &pair.0, now)?;' \
     '                    let _ = record_room_queue_flag_tx(tx, flags, &pair.0, now);' \

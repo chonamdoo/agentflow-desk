@@ -1315,7 +1315,9 @@ impl WriteUsageExt for DbHandle {
         if normalized_scope.provider != expected_provider {
             return Err(DbError::InvalidInput {
                 code: "rate_limit_scope_mismatch",
-                message: format!("quota probe scope requires provider '{expected_provider}'"),
+                message: format!(
+                    "{expected_provider} quota probe scope requires provider '{expected_provider}'"
+                ),
             });
         }
         require_rfc3339(started, "started")?;

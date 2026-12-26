@@ -182,5 +182,5 @@ Single-owner dedicated Linux VM deployment for always-on personal assistant sche
 
 ### Static Checks vs Live Restore Measurements
 
-- **Static / offline contract checks** (`bash deploy/vm/test-static.sh`, `bash deploy/vm/test-bk1.sh`, `python3 tools/dev-check.py --parallel server -p af-desk-server --test personal_host_recovery`): run locally in seconds with no cloud API or EBS I/O; they verify unit policies, host-mode state machine, startup protection boundaries, single-host fencing, and offline DB sanitization.
+- **Static / offline contract checks** (`bash deploy/vm/test-static.sh`, `bash deploy/vm/test-bk1.sh`, `python3 tools/dev-check.py --parallel server -p af-desk-server --test s8_bundle_5 -- personal_host_recovery::`): run locally in seconds with no cloud API or EBS I/O; they verify unit policies, host-mode state machine, startup protection boundaries, single-host fencing, and offline DB sanitization.
 - **Live restore drill measurements** (`RESTORE-DRILL.md` EV-3): measure real cloud snapshot creation, encrypted volume creation/attach, `quarantine` boot, read-only `cmp`, `adopt --commit`, and `resume-after-restore` end-to-end wall-clock duration (typically several minutes) and record actual timings in `docs/evidence/135/`. Never report offline test durations as live restore timings.

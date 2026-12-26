@@ -19,8 +19,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
-#[path = "common/af_board.rs"]
-mod af_board;
+use super::af_board;
 use af_board::install_fake_af;
 
 const TEST_TOKEN: &str = "hot-journal-token-0123456789abcdef";

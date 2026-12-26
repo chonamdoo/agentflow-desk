@@ -12,7 +12,6 @@ use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 pub use af_desk_db_core::{
     SessionWorkItemRecord, WORK_ITEM_STATUS_BLOCKED, WORK_ITEM_STATUS_DROPPED_BY_USER,
     WORK_ITEM_STATUS_IN_PROGRESS, WORK_ITEM_STATUS_OPEN, WORK_ITEM_STATUS_VERIFIED_DONE,
-    default_work_item_revision,
 };
 /// Canonical `evidence_ref` recorded when a user confirms completion from the UI.
 pub const WORK_ITEM_USER_CONFIRMED_EVIDENCE: &str = "user_confirmed";

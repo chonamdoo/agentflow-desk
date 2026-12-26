@@ -64,7 +64,9 @@ export function QuestionCard({
   if (!pending) {
     return (
       <div
-        className="space-y-2 rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-2.5 text-[13px] shadow-[var(--lift-1)]"
+        data-part="ask"
+        data-state="done"
+        className="space-y-2 rounded-[var(--r-md)] bg-[var(--s2)] px-3.5 py-2.5 text-[length:var(--t-body)] text-[var(--fg3)]"
         data-testid="answered-question-card"
       >
         {item.questions.map((q) => (
@@ -120,10 +122,14 @@ export function QuestionCard({
   const invalid = item.questions.some((q) => problem(q) !== undefined);
 
   return (
-    <div className="overflow-hidden rounded-[var(--r-xl,14px)] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_42%,transparent)] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] animate-rise">
-      <div className="flex items-center gap-2 border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_22%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-3.5 py-2">
-        <MessageCircleQuestion className="size-4 text-[var(--needs,var(--status-waiting))]" />
-        <span className="text-2xs font-semibold tracking-wider text-[var(--needs,var(--status-waiting))] uppercase">
+    <div
+      data-part="ask"
+      data-state="waiting"
+      className="overflow-hidden rounded-[var(--r-xl)] bg-[var(--card)] shadow-[var(--lift-2)] animate-rise"
+    >
+      <div className="flex items-center gap-2 border-b border-[var(--line)] bg-[var(--s2)] px-3.5 py-2">
+        <MessageCircleQuestion className="size-4 text-[var(--needs)]" />
+        <span className="text-2xs font-semibold tracking-wider text-[var(--needs)] uppercase">
           {item.questions.length > 1 ? `${item.questions.length} questions` : "Question"}
         </span>
       </div>
@@ -149,10 +155,10 @@ export function QuestionCard({
                     onClick={() => toggle(q.id, o.label, q.multiSelect)}
                     aria-pressed={selected}
                     className={cn(
-                      "flex min-w-0 items-start gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-colors",
+                      "nara-focus-inset flex min-w-0 items-start gap-2.5 rounded-[var(--r-md)] px-2.5 py-2 text-left transition-colors",
                       selected
-                        ? "border-chart-2/50 bg-chart-2/[0.08]"
-                        : "border-border hover:bg-accent/50",
+                        ? "bg-[var(--sel)] text-[var(--fg)]"
+                        : "bg-[var(--s2)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
                     )}
                   >
                     <span

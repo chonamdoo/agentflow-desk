@@ -6,7 +6,7 @@ pub const WORK_ITEM_STATUS_BLOCKED: &str = "blocked";
 pub const WORK_ITEM_STATUS_VERIFIED_DONE: &str = "verified_done";
 pub const WORK_ITEM_STATUS_DROPPED_BY_USER: &str = "dropped_by_user";
 
-pub fn default_work_item_revision() -> i64 {
+fn default_work_item_revision() -> i64 {
     1
 }
 
