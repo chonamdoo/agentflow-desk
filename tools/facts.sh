@@ -72,7 +72,7 @@ else
 fi
 
 if command -v sccache >/dev/null 2>&1; then
-  if pgrep -x sccache >/dev/null 2>&1; then
+  if pgrep -u "$(id -u)" -x sccache >/dev/null 2>&1; then
     sccache_stats="$(sccache --show-stats 2>/dev/null || true)"
     hit_rate="$(printf '%s\n' "$sccache_stats" | awk -F'Cache hits rate' 'NF>1{gsub(/^[ \t]+|[ \t]+$/,"",$2); gsub(/[ \t]+/,"",$2); print $2; exit}')"
     max_cache="$(printf '%s\n' "$sccache_stats" | awk -F'Max cache size' 'NF>1{gsub(/^[ \t]+|[ \t]+$/,"",$2); gsub(/[ \t]+/,"",$2); print $2; exit}')"
@@ -92,14 +92,27 @@ fi
 
 target_dir="${CARGO_TARGET_DIR:-$repo_dir/server-rs/target}"
 if [ -d "$target_dir" ]; then
+  timeout_bin=""
   if command -v timeout >/dev/null 2>&1; then
-    if target_out="$(timeout 1 du -sh "$target_dir" 2>/dev/null)"; then
-      server_target_size="$(printf '%s' "$target_out" | awk '{print $1}')"
-    else
-      server_target_size="timeout"
-    fi
+    timeout_bin="timeout"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    timeout_bin="gtimeout"
+  fi
+  du_rc=0
+  if [ -n "$timeout_bin" ]; then
+    target_out="$("$timeout_bin" 1 du -sh "$target_dir" 2>/dev/null)" || du_rc=$?
   else
-    server_target_size="$(du -sh "$target_dir" 2>/dev/null | awk '{print $1}' || printf 'unknown')"
+    target_out="$(du -sh "$target_dir" 2>/dev/null)" || du_rc=$?
+  fi
+  if [ "$du_rc" -eq 0 ]; then
+    server_target_size="$(printf '%s' "$target_out" | awk '{print $1}')"
+    if [ -z "$server_target_size" ]; then
+      server_target_size="error"
+    fi
+  elif [ -n "$timeout_bin" ] && [ "$du_rc" -eq 124 ]; then
+    server_target_size="timeout"
+  else
+    server_target_size="error"
   fi
 else
   server_target_size="missing"

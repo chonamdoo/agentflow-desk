@@ -66,16 +66,16 @@ if [ "$check_only" -eq 0 ] && [ "$#" -eq 0 ]; then
 fi
 
 is_busy() {
-  ps -eo pid=,comm= 2>/dev/null | awk -v self="$$" '
+  ps_out="$(ps -eo pid=,comm= 2>/dev/null)" || return 0
+  printf '%s\n' "$ps_out" | awk -v self="$$" -v parent="$PPID" '
     {
       pid = $1
-      if (pid == self) next
+      if (pid == self || pid == parent) next
       $1 = ""
       sub(/^[ \t]+/, "", $0)
       sub(/.*\//, "", $0)
       if ($0 == "cargo" || $0 == "rustc" || $0 == "cargo-nextest") {
         found = 1
-        exit 0
       }
     }
     END { exit found ? 0 : 1 }
