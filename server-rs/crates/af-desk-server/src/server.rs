@@ -2755,6 +2755,11 @@ where
     state.batch4_state.pty_sessions.shutdown_all().await;
     state.computer_use.terminate_all_helpers().await;
     state.provider_update.shutdown().await;
+    state
+        .batch2_state
+        .provider_login_sessions
+        .shutdown_async()
+        .await;
     state.ssh_attach.shutdown().await;
     state.tailscale_serve.shutdown().await;
     state.release_lock();

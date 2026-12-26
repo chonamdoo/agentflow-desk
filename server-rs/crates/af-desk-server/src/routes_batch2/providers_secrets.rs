@@ -5035,6 +5035,20 @@ fn build_login_spec_from_payload(
     })
 }
 
+fn build_db_auth_generation_reader(
+    db: &std::sync::Arc<af_desk_db::DeskDb>,
+    account_id: &str,
+) -> crate::provider_login_sessions::AuthGenerationReader {
+    let gen_db = std::sync::Arc::clone(db);
+    let gen_id = account_id.to_string();
+    std::sync::Arc::new(move || {
+        gen_db
+            .get_provider_account(&gen_id)
+            .ok()
+            .and_then(|acc| acc.get("authGeneration").and_then(Value::as_u64))
+    })
+}
+
 async fn handle_provider_login_session(
     ctx: &Batch2Context<'_>,
     b1: &crate::routes_batch1::Batch1Context<'_>,
@@ -5105,6 +5119,18 @@ async fn handle_provider_login_session(
             if let Some(rejection) = direct_api_account_capability_rejection(&kind, ctx).await {
                 return rejection;
             }
+            if let Some(ref acc) = account_opt {
+                let auth_mode = acc
+                    .get("authMode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("subscription_cli");
+                if auth_mode != "subscription_cli" {
+                    let (status, code, msg) =
+                        crate::provider_login_sessions::ProviderLoginError::Unsupported
+                            .status_and_code();
+                    return json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp);
+                }
+            }
             let Ok(provider) = SupportedProvider::from_id(&kind) else {
                 let (status, code, msg) =
                     crate::provider_login_sessions::ProviderLoginError::Unsupported
@@ -5149,33 +5175,53 @@ async fn handle_provider_login_session(
                     .status_and_code();
                 return json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp);
             };
-            let effective_gen = if rebind == Some(true) && account_opt.is_some() {
-                let rebind_id = acc_id.clone();
-                let bumped = match run_db(ctx.db, move |db| {
-                    db.bump_provider_account_auth_generation(&rebind_id)
-                })
-                .await
-                {
-                    Ok(g) => g,
-                    Err(err) => return db_error_response(err, b1),
+            let generation_reader = account_opt
+                .as_ref()
+                .map(|_| build_db_auth_generation_reader(ctx.db, &acc_id));
+            let before_new_spawn: Option<crate::provider_login_sessions::BeforeNewSpawnHook> =
+                if rebind == Some(true) && account_opt.is_some() {
+                    let bump_db = std::sync::Arc::clone(ctx.db);
+                    let bump_state = std::sync::Arc::clone(ctx.state);
+                    let bump_data_dir = ctx.data_dir.to_path_buf();
+                    let bump_id = acc_id.clone();
+                    Some(Box::new(move || {
+                        Box::pin(async move {
+                            let lookup_id = bump_id.clone();
+                            let bumped = run_db(&bump_db, move |db| {
+                                db.bump_provider_account_auth_generation(&lookup_id)
+                            })
+                            .await
+                            .map_err(|_| {
+                                crate::provider_login_sessions::ProviderLoginError::SpawnFailed(
+                                    "Failed to advance account auth generation.",
+                                )
+                            })?;
+                            bump_state.auth_checks.invalidate_account(&bump_id, bumped);
+                            bump_state.usage_cache.invalidate_account(&bump_id);
+                            clear_probe_bound_identity(&bump_data_dir, &bump_id, bumped);
+                            Ok(bumped.max(0) as u64)
+                        })
+                    }))
+                } else {
+                    None
                 };
-                ctx.state.auth_checks.invalidate_account(&acc_id, bumped);
-                ctx.state.usage_cache.invalidate_account(&acc_id);
-                clear_probe_bound_identity(ctx.data_dir, &acc_id, bumped);
-                bumped.max(0) as u64
-            } else {
-                auth_generation
-            };
             let start_ctx = crate::provider_login_sessions::ProviderLoginStartContext {
                 account_id: acc_id.clone(),
                 owner_session: ctx.actor.to_string(),
-                auth_generation: effective_gen,
+                auth_generation,
                 spec,
             };
             match ctx
                 .state
                 .provider_login_sessions
-                .start(start_ctx, request_id, None)
+                .start_with_options(
+                    start_ctx,
+                    request_id,
+                    crate::provider_login_sessions::ProviderLoginStartOptions {
+                        generation_reader,
+                        before_new_spawn,
+                    },
+                )
                 .await
             {
                 Ok(resp) => {
@@ -6875,7 +6921,10 @@ exit 1
         ));
         std::fs::create_dir_all(&dir).expect("data dir");
         let db_path = dir.join("desk.db");
-        let db = std::sync::Arc::new(af_desk_db::DeskDb::open(&db_path, None).expect("open db"));
+        let migrations_dir = af_desk_db::test_support::migrations_dir();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&db_path, Some(&migrations_dir)).expect("open db"),
+        );
         let state = std::sync::Arc::new(crate::batch2_state::Batch2State::default());
         let host_state =
             crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
@@ -7018,6 +7067,41 @@ exit 1
         )
         .await;
         assert_eq!(cancel_resp.status(), http::StatusCode::NOT_FOUND);
+
+        let api_key_provider = crate::providers::SupportedProvider::ALL[0].id();
+        let created = db
+            .create_provider_account(&serde_json::json!({
+                "id": "acc-api-key-login-test",
+                "providerKind": api_key_provider,
+                "label": "API Key Account",
+                "authMode": "api_key",
+                "profileIsolation": "host_default",
+                "enabled": true,
+            }))
+            .expect("create api_key account");
+        let api_key_id = created["id"].as_str().expect("id");
+        let gen_reader = super::build_db_auth_generation_reader(&db, api_key_id);
+        let initial_gen = gen_reader().expect("initial gen");
+        let api_key_start = call(
+            "desktop_owner:local-human",
+            br#"{"action":"start","requestId":"req-api-key-1","rebind":true}"#,
+            "acc-api-key-login-test",
+        )
+        .await;
+        assert_eq!(api_key_start.status(), http::StatusCode::CONFLICT);
+        let api_key_bytes = http_body_util::BodyExt::collect(api_key_start.into_body())
+            .await
+            .expect("body")
+            .to_bytes();
+        let api_key_json: serde_json::Value = serde_json::from_slice(&api_key_bytes).expect("json");
+        assert_eq!(api_key_json["error"]["code"], "login_unsupported");
+        assert_eq!(gen_reader(), Some(initial_gen));
+        let bumped = db
+            .bump_provider_account_auth_generation(api_key_id)
+            .expect("bump gen")
+            .max(0) as u64;
+        assert_eq!(gen_reader(), Some(bumped));
+        assert!(bumped > initial_gen);
 
         let _ = db.close();
         let _ = std::fs::remove_dir_all(&dir);

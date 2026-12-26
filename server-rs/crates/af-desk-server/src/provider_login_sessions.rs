@@ -1,5 +1,4 @@
-use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -13,11 +12,12 @@ use af_protocol::provider_login::{
     ProviderLoginInteraction, ProviderLoginSessionResponse, ProviderLoginVerificationState,
 };
 use chrono::{SecondsFormat, Utc};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::process_group::{
-    is_process_group_alive, is_safe_child_pgid, reap_child_process_group, signal_process_group,
+    is_process_group_alive, is_safe_child_pgid, reap_child_process_group, reap_held_process_group,
+    signal_process_group,
 };
 
 pub const PROVIDER_LOGIN_DEFAULT_POLL_INTERVAL_MS: u64 = 1_500;
@@ -66,6 +66,16 @@ pub struct ProviderLoginSpawned {
 }
 
 pub type AuthGenerationReader = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+pub type BeforeNewSpawnHook = Box<
+    dyn FnOnce() -> Pin<Box<dyn Future<Output = Result<u64, ProviderLoginError>> + Send>> + Send,
+>;
+
+#[derive(Default)]
+pub struct ProviderLoginStartOptions {
+    pub generation_reader: Option<AuthGenerationReader>,
+    pub before_new_spawn: Option<BeforeNewSpawnHook>,
+}
 
 pub trait ProviderLoginRunner: Send + Sync {
     fn spawn_login(
@@ -164,7 +174,7 @@ impl ProviderLoginRunner for ProcessLoginRunner {
         let child = cmd.spawn().map_err(|_| {
             ProviderLoginError::SpawnFailed("Failed to launch official CLI login process.")
         })?;
-        let pgid = child.id().filter(|&id| is_safe_child_pgid(id));
+        let pgid = derive_safe_login_pgid(Some(&child), None);
         Ok(ProviderLoginSpawned {
             interaction: ctx.spec.interaction,
             verification_state: ProviderLoginVerificationState::NeedsLogin,
@@ -188,6 +198,27 @@ impl ProviderLoginRunner for ProcessLoginRunner {
                 ),
             }
         })
+    }
+}
+
+pub fn derive_safe_login_pgid(
+    child: Option<&tokio::process::Child>,
+    reported_pgid: Option<u32>,
+) -> Option<u32> {
+    match child {
+        Some(c) => {
+            let child_pid = c.id()?;
+            if !is_safe_child_pgid(child_pid) {
+                return None;
+            }
+            if let Some(reported) = reported_pgid
+                && reported != child_pid
+            {
+                return None;
+            }
+            Some(child_pid)
+        }
+        None => reported_pgid.filter(|&id| is_safe_child_pgid(id)),
     }
 }
 
@@ -262,6 +293,13 @@ struct RequestDedupKey {
     request_id: String,
 }
 
+struct ReapWaitHandle {
+    cancel_tx: watch::Sender<bool>,
+    done_rx: watch::Receiver<bool>,
+    has_watcher: bool,
+    fallback_pgid: Option<u32>,
+}
+
 struct AttemptRecord {
     attempt_id: String,
     account_id: String,
@@ -278,7 +316,9 @@ struct AttemptRecord {
     message: Option<String>,
     recheck_required: Option<bool>,
     pgid: Option<u32>,
-    cancel_notify: Arc<Notify>,
+    has_watcher: bool,
+    cancel_tx: watch::Sender<bool>,
+    done_rx: watch::Receiver<bool>,
     generation_reader: Option<AuthGenerationReader>,
     completed_order: u64,
 }
@@ -312,6 +352,16 @@ impl AttemptRecord {
     }
 }
 
+struct DoneSignalGuard {
+    done_tx: watch::Sender<bool>,
+}
+
+impl Drop for DoneSignalGuard {
+    fn drop(&mut self) {
+        self.done_tx.send_replace(true);
+    }
+}
+
 struct ManagerInner {
     attempts: HashMap<String, AttemptRecord>,
     by_request_id: HashMap<RequestDedupKey, String>,
@@ -338,7 +388,7 @@ impl ManagerInner {
         reason_code: Option<String>,
         message: Option<String>,
         recheck_required: Option<bool>,
-    ) -> Option<(Option<u32>, Arc<Notify>)> {
+    ) -> Option<ReapWaitHandle> {
         let record = self.attempts.get_mut(attempt_id)?;
         if !record.transition_to(next_state) {
             return None;
@@ -350,16 +400,44 @@ impl ManagerInner {
         self.terminal_order_seq = self.terminal_order_seq.saturating_add(1);
         record.completed_order = self.terminal_order_seq;
         let account_id = record.account_id.clone();
-        let pgid = record.pgid.take().filter(|&id| is_safe_child_pgid(id));
-        let notify = Arc::clone(&record.cancel_notify);
+        let has_watcher = record.has_watcher;
+        let fallback_pgid = if has_watcher {
+            None
+        } else {
+            record.pgid.take().filter(|&id| is_safe_child_pgid(id))
+        };
+        let cancel_tx = record.cancel_tx.clone();
+        let done_rx = record.done_rx.clone();
+        cancel_tx.send_replace(true);
         if self.active_by_account.get(&account_id).map(String::as_str) == Some(attempt_id) {
             self.active_by_account.remove(&account_id);
         }
         self.prune_terminal_records();
-        Some((pgid, notify))
+        Some(ReapWaitHandle {
+            cancel_tx,
+            done_rx,
+            has_watcher,
+            fallback_pgid,
+        })
     }
 
-    fn sweep_expired(&mut self, now: Instant) -> Vec<(Option<u32>, Arc<Notify>)> {
+    fn remove_failed_before_running(&mut self, attempt_id: &str, dedup_key: &RequestDedupKey) {
+        if self
+            .by_request_id
+            .get(dedup_key)
+            .is_some_and(|existing| existing == attempt_id)
+        {
+            self.by_request_id.remove(dedup_key);
+        }
+        if let Some(rec) = self.attempts.get(attempt_id) {
+            let account_id = rec.account_id.clone();
+            if self.active_by_account.get(&account_id).map(String::as_str) == Some(attempt_id) {
+                self.active_by_account.remove(&account_id);
+            }
+        }
+    }
+
+    fn sweep_expired(&mut self, now: Instant) -> Vec<ReapWaitHandle> {
         let expired_ids: Vec<String> = self
             .active_by_account
             .values()
@@ -372,14 +450,14 @@ impl ManagerInner {
             .collect();
         let mut to_reap = Vec::with_capacity(expired_ids.len());
         for attempt_id in expired_ids {
-            if let Some(reap_item) = self.mark_terminal(
+            if let Some(handle) = self.mark_terminal(
                 &attempt_id,
                 ProviderLoginAttemptState::Expired,
                 Some("login_expired".to_owned()),
                 Some("Login session expired. Recheck account status before retrying.".to_owned()),
                 Some(true),
             ) {
-                to_reap.push(reap_item);
+                to_reap.push(handle);
             }
         }
         to_reap
@@ -402,7 +480,7 @@ impl ManagerInner {
             .collect();
         terminals.sort_by_key(|(order, _)| *order);
         let drop_count = terminal_count - PROVIDER_LOGIN_MAX_TERMINAL_RECORDS;
-        let drop_ids: std::collections::HashSet<String> = terminals
+        let drop_ids: HashSet<String> = terminals
             .into_iter()
             .take(drop_count)
             .map(|(_, id)| id)
@@ -412,6 +490,36 @@ impl ManagerInner {
         }
         self.by_request_id.retain(|_, id| !drop_ids.contains(id));
     }
+}
+
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    while cancel_rx.changed().await.is_ok() {
+        if *cancel_rx.borrow() {
+            return;
+        }
+    }
+}
+
+async fn wait_for_reap_done(done_rx: &mut watch::Receiver<bool>) {
+    if *done_rx.borrow() {
+        return;
+    }
+    while done_rx.changed().await.is_ok() {
+        if *done_rx.borrow() {
+            return;
+        }
+    }
+}
+
+async fn read_auth_generation(reader: &AuthGenerationReader) -> Option<u64> {
+    let reader = Arc::clone(reader);
+    tokio::task::spawn_blocking(move || reader())
+        .await
+        .ok()
+        .flatten()
 }
 
 pub struct ProviderLoginSessionManager {
@@ -463,6 +571,27 @@ impl ProviderLoginSessionManager {
         request_id: String,
         generation_reader: Option<AuthGenerationReader>,
     ) -> Result<ProviderLoginSessionResponse, ProviderLoginError> {
+        self.start_with_options(
+            ctx,
+            request_id,
+            ProviderLoginStartOptions {
+                generation_reader,
+                before_new_spawn: None,
+            },
+        )
+        .await
+    }
+
+    pub async fn start_with_options(
+        &self,
+        mut ctx: ProviderLoginStartContext,
+        request_id: String,
+        options: ProviderLoginStartOptions,
+    ) -> Result<ProviderLoginSessionResponse, ProviderLoginError> {
+        let ProviderLoginStartOptions {
+            generation_reader,
+            before_new_spawn,
+        } = options;
         let now = Instant::now();
         let (expired_reaps, stale_reap, placeholder_or_done) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -520,7 +649,8 @@ impl ProviderLoginSessionManager {
                         (expired, stale_to_reap, done)
                     } else {
                         let attempt_id = format!("att-{}", Uuid::new_v4().simple());
-                        let cancel_notify = Arc::new(Notify::new());
+                        let (cancel_tx, cancel_rx) = watch::channel(false);
+                        let (done_tx, done_rx) = watch::channel(false);
                         let record = AttemptRecord {
                             attempt_id: attempt_id.clone(),
                             account_id: ctx.account_id.clone(),
@@ -537,37 +667,94 @@ impl ProviderLoginSessionManager {
                             message: None,
                             recheck_required: None,
                             pgid: None,
-                            cancel_notify: Arc::clone(&cancel_notify),
+                            has_watcher: false,
+                            cancel_tx,
+                            done_rx,
                             generation_reader,
                             completed_order: 0,
                         };
-                        inner.by_request_id.insert(dedup_key, attempt_id.clone());
+                        inner
+                            .by_request_id
+                            .insert(dedup_key.clone(), attempt_id.clone());
                         inner
                             .active_by_account
                             .insert(ctx.account_id.clone(), attempt_id.clone());
                         inner.attempts.insert(attempt_id.clone(), record);
-                        (expired, stale_to_reap, Ok(Ok((attempt_id, cancel_notify))))
+                        (
+                            expired,
+                            stale_to_reap,
+                            Ok(Ok((attempt_id, dedup_key, cancel_rx, done_tx))),
+                        )
                     }
                 }
             }
         };
 
-        self.reap_batch(expired_reaps).await;
-        if let Some((pgid, notify)) = stale_reap {
-            notify.notify_waiters();
-            reap_child_process_group(pgid, self.reap_grace).await;
+        self.wait_reap_batch(expired_reaps).await;
+        if let Some(handle) = stale_reap {
+            self.wait_single_reap(handle).await;
         }
 
-        let (attempt_id, cancel_notify) = match placeholder_or_done {
+        let (attempt_id, mut dedup_key, cancel_rx, done_tx) = match placeholder_or_done {
             Ok(Ok(p)) => p,
             Ok(Err(resp)) => return Ok(resp),
             Err(err) => return Err(err),
         };
+
+        if let Some(hook) = before_new_spawn {
+            match hook().await {
+                Ok(new_gen) => {
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if inner.shutting_down
+                        || inner
+                            .attempts
+                            .get(&attempt_id)
+                            .is_none_or(|rec| rec.state.is_terminal())
+                    {
+                        inner.remove_failed_before_running(&attempt_id, &dedup_key);
+                        done_tx.send_replace(true);
+                        return Err(ProviderLoginError::ShuttingDown);
+                    }
+                    let old_key = dedup_key.clone();
+                    dedup_key.auth_generation = new_gen;
+                    ctx.auth_generation = new_gen;
+                    if inner
+                        .by_request_id
+                        .get(&old_key)
+                        .is_some_and(|existing| existing == &attempt_id)
+                    {
+                        inner.by_request_id.remove(&old_key);
+                    }
+                    inner
+                        .by_request_id
+                        .insert(dedup_key.clone(), attempt_id.clone());
+                    if let Some(rec) = inner.attempts.get_mut(&attempt_id) {
+                        rec.auth_generation = new_gen;
+                    }
+                }
+                Err(err) => {
+                    let (_, _, msg) = err.status_and_code();
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.remove_failed_before_running(&attempt_id, &dedup_key);
+                    let _ = inner.mark_terminal(
+                        &attempt_id,
+                        ProviderLoginAttemptState::Failed,
+                        Some("login_rebind_failed".to_owned()),
+                        Some(msg.to_owned()),
+                        Some(true),
+                    );
+                    done_tx.send_replace(true);
+                    return Err(err);
+                }
+            }
+        }
+
         let spawned = match self.runner.spawn_login(&ctx) {
             Ok(spawned) => spawned,
             Err(err) => {
                 let (_, _, msg) = err.status_and_code();
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.remove_failed_before_running(&attempt_id, &dedup_key);
                 let _ = inner.mark_terminal(
                     &attempt_id,
                     ProviderLoginAttemptState::Failed,
@@ -575,11 +762,12 @@ impl ProviderLoginSessionManager {
                     Some(msg.to_owned()),
                     Some(true),
                 );
+                done_tx.send_replace(true);
                 return Err(err);
             }
         };
 
-        let safe_pgid = spawned.pgid.filter(|&id| is_safe_child_pgid(id));
+        let safe_pgid = derive_safe_login_pgid(spawned.child.as_ref(), spawned.pgid);
         let mut child = spawned.child;
         let deadline;
         let early_reap;
@@ -591,13 +779,13 @@ impl ProviderLoginSessionManager {
                     .get(&attempt_id)
                     .is_none_or(|rec| rec.state.is_terminal());
             if should_abort {
-                early_reap = Some(safe_pgid);
+                early_reap = true;
                 deadline = Instant::now();
                 inner.attempts.get(&attempt_id).map(|rec| {
                     sanitize_response_for_actor(rec.to_response(Some(false)), &ctx.owner_session)
                 })
             } else {
-                early_reap = None;
+                early_reap = false;
                 let rec = inner
                     .attempts
                     .get_mut(&attempt_id)
@@ -606,6 +794,7 @@ impl ProviderLoginSessionManager {
                 rec.verification_state = spawned.verification_state;
                 rec.device_user_code = spawned.device_user_code;
                 rec.pgid = safe_pgid;
+                rec.has_watcher = true;
                 let _ = rec.transition_to(ProviderLoginAttemptState::AwaitingUser);
                 deadline = rec.deadline;
                 Some(sanitize_response_for_actor(
@@ -615,25 +804,29 @@ impl ProviderLoginSessionManager {
             }
         };
 
-        if let Some(pgid_to_reap) = early_reap {
-            reap_child_process_group(pgid_to_reap, self.reap_grace).await;
-            if let Some(mut c) = child.take() {
+        if early_reap {
+            if let (Some(mut c), Some(pgid)) = (child.take(), safe_pgid) {
+                reap_held_process_group(&mut c, pgid, self.reap_grace).await;
+            } else if let Some(mut c) = child.take() {
+                let _ = c.kill().await;
                 let _ = c.wait().await;
+            } else if let Some(pgid) = safe_pgid {
+                reap_child_process_group(Some(pgid), self.reap_grace).await;
             }
+            done_tx.send_replace(true);
             return response.ok_or(ProviderLoginError::ShuttingDown);
         }
 
-        let inner_arc = Arc::clone(&self.inner);
-        let runner_arc = Arc::clone(&self.runner);
         let watch_args = WatchAttemptArgs {
-            inner: inner_arc,
-            runner: runner_arc,
-            attempt_id: attempt_id.clone(),
+            inner: Arc::clone(&self.inner),
+            runner: Arc::clone(&self.runner),
+            attempt_id,
             ctx,
             child,
             pgid: safe_pgid,
             deadline,
-            cancel_notify,
+            cancel_rx,
+            done_tx,
             reap_grace: self.reap_grace,
         };
         tokio::spawn(async move {
@@ -690,10 +883,9 @@ impl ProviderLoginSessionManager {
             };
             (expired, outcome_and_reap.0, outcome_and_reap.1)
         };
-        self.reap_batch(expired).await;
-        if let Some((pgid, notify)) = stale_reap {
-            notify.notify_waiters();
-            reap_child_process_group(pgid, self.reap_grace).await;
+        self.wait_reap_batch(expired).await;
+        if let Some(handle) = stale_reap {
+            self.wait_single_reap(handle).await;
         }
         outcome
     }
@@ -755,40 +947,28 @@ impl ProviderLoginSessionManager {
             };
             (expired, outcome_and_reap.0, outcome_and_reap.1)
         };
-        self.reap_batch(expired).await;
-        if let Some((pgid, notify)) = reap_target {
-            notify.notify_waiters();
-            reap_child_process_group(pgid, self.reap_grace).await;
+        self.wait_reap_batch(expired).await;
+        if let Some(handle) = reap_target {
+            self.wait_single_reap(handle).await;
         }
         outcome
     }
 
+    pub async fn shutdown_async(&self) {
+        let targets = self.begin_shutdown();
+        self.wait_reap_batch(targets).await;
+    }
+
     pub fn shutdown(&self) {
-        let targets = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.shutting_down = true;
-            let active_ids: Vec<String> = inner.active_by_account.values().cloned().collect();
-            let mut collected = Vec::with_capacity(active_ids.len());
-            for attempt_id in active_ids {
-                if let Some(target) = inner.mark_terminal(
-                    &attempt_id,
-                    ProviderLoginAttemptState::Cancelled,
-                    Some("server_shutdown".to_owned()),
-                    Some(
-                        "Login attempt ended during server shutdown. Recheck account status."
-                            .to_owned(),
-                    ),
-                    Some(true),
-                ) {
-                    collected.push(target);
-                }
+        let targets = self.begin_shutdown();
+        let has_runtime = tokio::runtime::Handle::try_current().is_ok();
+        for handle in targets {
+            handle.cancel_tx.send_replace(true);
+            if handle.has_watcher && has_runtime {
+                continue;
             }
-            collected
-        };
-        for (pgid, notify) in targets {
-            notify.notify_waiters();
             #[cfg(unix)]
-            if let Some(pgid) = pgid.filter(|&id| is_safe_child_pgid(id)) {
+            if let Some(pgid) = handle.fallback_pgid.filter(|&id| is_safe_child_pgid(id)) {
                 let _ = signal_process_group(pgid, "TERM");
                 if is_process_group_alive(pgid) {
                     let grace = self.reap_grace;
@@ -806,15 +986,43 @@ impl ProviderLoginSessionManager {
                         });
                 }
             }
-            #[cfg(not(unix))]
-            let _ = pgid;
         }
     }
 
-    async fn reap_batch(&self, items: Vec<(Option<u32>, Arc<Notify>)>) {
-        for (pgid, notify) in items {
-            notify.notify_waiters();
-            reap_child_process_group(pgid, self.reap_grace).await;
+    fn begin_shutdown(&self) -> Vec<ReapWaitHandle> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.shutting_down = true;
+        let active_ids: Vec<String> = inner.active_by_account.values().cloned().collect();
+        let mut collected = Vec::with_capacity(active_ids.len());
+        for attempt_id in active_ids {
+            if let Some(handle) = inner.mark_terminal(
+                &attempt_id,
+                ProviderLoginAttemptState::Cancelled,
+                Some("server_shutdown".to_owned()),
+                Some(
+                    "Login attempt ended during server shutdown. Recheck account status."
+                        .to_owned(),
+                ),
+                Some(true),
+            ) {
+                collected.push(handle);
+            }
+        }
+        collected
+    }
+
+    async fn wait_single_reap(&self, mut handle: ReapWaitHandle) {
+        handle.cancel_tx.send_replace(true);
+        if handle.has_watcher {
+            wait_for_reap_done(&mut handle.done_rx).await;
+        } else if let Some(pgid) = handle.fallback_pgid {
+            reap_child_process_group(Some(pgid), self.reap_grace).await;
+        }
+    }
+
+    async fn wait_reap_batch(&self, items: Vec<ReapWaitHandle>) {
+        for handle in items {
+            self.wait_single_reap(handle).await;
         }
     }
 
@@ -827,9 +1035,12 @@ impl ProviderLoginSessionManager {
             mut child,
             pgid,
             deadline,
-            cancel_notify,
+            mut cancel_rx,
+            done_tx,
             reap_grace,
         } = args;
+        let _done_guard = DoneSignalGuard { done_tx };
+
         enum WaitOutcome {
             Exited(bool),
             Cancelled,
@@ -841,14 +1052,14 @@ impl ProviderLoginSessionManager {
                 status = c.wait() => {
                     WaitOutcome::Exited(status.is_ok_and(|s| s.success()))
                 }
-                () = cancel_notify.notified() => WaitOutcome::Cancelled,
+                () = wait_for_cancel(&mut cancel_rx) => WaitOutcome::Cancelled,
                 () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
                     WaitOutcome::Expired
                 }
             }
         } else {
             tokio::select! {
-                () = cancel_notify.notified() => WaitOutcome::Cancelled,
+                () = wait_for_cancel(&mut cancel_rx) => WaitOutcome::Cancelled,
                 () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
                     WaitOutcome::Expired
                 }
@@ -857,15 +1068,23 @@ impl ProviderLoginSessionManager {
 
         match outcome {
             WaitOutcome::Cancelled => {
-                reap_child_process_group(pgid, reap_grace).await;
-                if let Some(mut c) = child.take() {
+                if let (Some(mut c), Some(pgid)) = (child.take(), pgid) {
+                    reap_held_process_group(&mut c, pgid, reap_grace).await;
+                } else if let Some(mut c) = child.take() {
+                    let _ = c.kill().await;
                     let _ = c.wait().await;
+                } else if let Some(pgid) = pgid {
+                    reap_child_process_group(Some(pgid), reap_grace).await;
+                }
+                let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = guard.attempts.get_mut(&attempt_id) {
+                    rec.pgid = None;
                 }
             }
             WaitOutcome::Expired => {
-                let target = {
+                {
                     let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.mark_terminal(
+                    let _ = guard.mark_terminal(
                         &attempt_id,
                         ProviderLoginAttemptState::Expired,
                         Some("login_expired".to_owned()),
@@ -874,40 +1093,56 @@ impl ProviderLoginSessionManager {
                                 .to_owned(),
                         ),
                         Some(true),
-                    )
-                };
-                if let Some((to_reap, notify)) = target {
-                    notify.notify_waiters();
-                    reap_child_process_group(to_reap.or(pgid), reap_grace).await;
-                } else {
-                    reap_child_process_group(pgid, reap_grace).await;
+                    );
                 }
-                if let Some(mut c) = child.take() {
+                if let (Some(mut c), Some(pgid)) = (child.take(), pgid) {
+                    reap_held_process_group(&mut c, pgid, reap_grace).await;
+                } else if let Some(mut c) = child.take() {
+                    let _ = c.kill().await;
                     let _ = c.wait().await;
+                } else if let Some(pgid) = pgid {
+                    reap_child_process_group(Some(pgid), reap_grace).await;
+                }
+                let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = guard.attempts.get_mut(&attempt_id) {
+                    rec.pgid = None;
                 }
             }
             WaitOutcome::Exited(exit_ok) => {
-                let generation_reader = {
+                child = None;
+                let (expected_gen, generation_reader) = {
+                    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(rec) = guard.attempts.get_mut(&attempt_id) else {
+                        return;
+                    };
+                    rec.pgid = None;
+                    if rec.state.is_terminal() {
+                        return;
+                    }
+                    (rec.auth_generation, rec.generation_reader.clone())
+                };
+                if let Some(ref reader) = generation_reader
+                    && read_auth_generation(reader).await != Some(expected_gen)
+                {
+                    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = guard.mark_terminal(
+                        &attempt_id,
+                        ProviderLoginAttemptState::Cancelled,
+                        Some("auth_generation_changed".to_owned()),
+                        Some(
+                            "Login attempt completion discarded after auth generation change."
+                                .to_owned(),
+                        ),
+                        Some(true),
+                    );
+                    return;
+                }
+                {
                     let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(rec) = guard.attempts.get_mut(&attempt_id) else {
                         return;
                     };
                     if rec.state.is_terminal() {
-                        return;
-                    }
-                    if let Some(ref reader) = rec.generation_reader
-                        && reader() != Some(rec.auth_generation)
-                    {
-                        let _ = guard.mark_terminal(
-                            &attempt_id,
-                            ProviderLoginAttemptState::Cancelled,
-                            Some("auth_generation_changed".to_owned()),
-                            Some(
-                                "Login attempt completion discarded after auth generation change."
-                                    .to_owned(),
-                            ),
-                            Some(true),
-                        );
                         return;
                     }
                     if !exit_ok {
@@ -924,12 +1159,11 @@ impl ProviderLoginSessionManager {
                         return;
                     }
                     rec.device_user_code = None;
-                    rec.generation_reader.clone()
-                };
+                }
 
                 let verification = tokio::select! {
                     result = runner.verify_after_exit(&ctx) => Some(result),
-                    () = cancel_notify.notified() => None,
+                    () = wait_for_cancel(&mut cancel_rx) => None,
                     () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
                         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                         let _ = guard.mark_terminal(
@@ -947,16 +1181,10 @@ impl ProviderLoginSessionManager {
                     return;
                 };
 
-                let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(rec) = guard.attempts.get_mut(&attempt_id) else {
-                    return;
-                };
-                if rec.state != ProviderLoginAttemptState::Verifying {
-                    return;
-                }
                 if let Some(ref reader) = generation_reader
-                    && reader() != Some(rec.auth_generation)
+                    && read_auth_generation(reader).await != Some(expected_gen)
                 {
+                    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = guard.mark_terminal(
                         &attempt_id,
                         ProviderLoginAttemptState::Cancelled,
@@ -967,6 +1195,14 @@ impl ProviderLoginSessionManager {
                         ),
                         Some(true),
                     );
+                    return;
+                }
+
+                let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(rec) = guard.attempts.get_mut(&attempt_id) else {
+                    return;
+                };
+                if rec.state != ProviderLoginAttemptState::Verifying {
                     return;
                 }
                 if result.verified
@@ -1003,6 +1239,7 @@ impl ProviderLoginSessionManager {
                 );
             }
         }
+        drop(child);
     }
 }
 
@@ -1020,7 +1257,8 @@ struct WatchAttemptArgs {
     child: Option<tokio::process::Child>,
     pgid: Option<u32>,
     deadline: Instant,
-    cancel_notify: Arc<Notify>,
+    cancel_rx: watch::Receiver<bool>,
+    done_tx: watch::Sender<bool>,
     reap_grace: Duration,
 }
 
@@ -1037,6 +1275,7 @@ mod tests {
         interaction: ProviderLoginInteraction,
         device_user_code: Option<String>,
         spawn_shell_sleep: Option<u64>,
+        fail_spawn: bool,
         last_pgid: Mutex<Option<u32>>,
     }
 
@@ -1050,6 +1289,7 @@ mod tests {
                 interaction: ProviderLoginInteraction::HostBrowser,
                 device_user_code: None,
                 spawn_shell_sleep: None,
+                fail_spawn: false,
                 last_pgid: Mutex::new(None),
             }
         }
@@ -1064,6 +1304,11 @@ mod tests {
             self.device_user_code = Some(code.to_owned());
             self
         }
+
+        fn with_fail_spawn(mut self) -> Self {
+            self.fail_spawn = true;
+            self
+        }
     }
 
     impl ProviderLoginRunner for FakeRunner {
@@ -1075,6 +1320,9 @@ mod tests {
                 return Err(ProviderLoginError::Unsupported);
             }
             self.spawn_count.fetch_add(1, Ordering::SeqCst);
+            if self.fail_spawn {
+                return Err(ProviderLoginError::SpawnFailed("fake spawn failure"));
+            }
             let mut cmd = if let Some(secs) = self.spawn_shell_sleep {
                 let mut c = tokio::process::Command::new("/bin/sh");
                 c.args(["-c", &format!("sleep {secs} & wait")]);
@@ -1092,7 +1340,7 @@ mod tests {
             let child = cmd
                 .spawn()
                 .map_err(|_| ProviderLoginError::SpawnFailed("fake spawn failed"))?;
-            let pgid = child.id().filter(|&id| is_safe_child_pgid(id));
+            let pgid = derive_safe_login_pgid(Some(&child), None);
             *self.last_pgid.lock().unwrap_or_else(|e| e.into_inner()) = pgid;
             Ok(ProviderLoginSpawned {
                 interaction: self.interaction,
@@ -1362,14 +1610,7 @@ mod tests {
             .expect("cancel");
         assert_eq!(cancelled.state, ProviderLoginAttemptState::Cancelled);
         assert_eq!(cancelled.recheck_required, Some(true));
-        let cancel_deadline = Instant::now() + Duration::from_secs(2);
-        while is_process_group_alive(pgid) {
-            assert!(
-                Instant::now() < cancel_deadline,
-                "cancelled login process group still alive"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        assert!(!is_process_group_alive(pgid));
 
         let exp_runner = Arc::new(
             FakeRunner::new(true, ProviderLoginVerificationState::Verified).with_sleep(30),
@@ -1393,26 +1634,276 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .expect("exp pgid");
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let expired = exp_mgr
-            .status(
-                "acc-e",
-                &exp_started.attempt_id,
-                "desktop_owner:local-human",
-                1,
-            )
-            .await
-            .expect("expired status");
-        assert_eq!(expired.state, ProviderLoginAttemptState::Expired);
-        assert_eq!(expired.recheck_required, Some(true));
         let exp_deadline = Instant::now() + Duration::from_secs(2);
-        while is_process_group_alive(exp_pgid) {
+        let expired = loop {
+            let st = exp_mgr
+                .status(
+                    "acc-e",
+                    &exp_started.attempt_id,
+                    "desktop_owner:local-human",
+                    1,
+                )
+                .await
+                .expect("expired status");
+            if st.state.is_terminal() && !is_process_group_alive(exp_pgid) {
+                break st;
+            }
             assert!(
                 Instant::now() < exp_deadline,
                 "expired login process group still alive"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(expired.state, ProviderLoginAttemptState::Expired);
+        assert_eq!(expired.recheck_required, Some(true));
+        assert!(!is_process_group_alive(exp_pgid));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verifying_cancel_and_shutdown_never_signal_external_or_stale_pgid() {
+        let mut bystander_cmd = tokio::process::Command::new("/bin/sh");
+        bystander_cmd
+            .args(["-c", "sleep 30 & wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut bystander = bystander_cmd.spawn().expect("bystander");
+        let bystander_pgid = bystander.id().expect("bystander pgid");
+
+        let (entered_tx, entered_rx) = watch::channel(false);
+        let (release_tx, release_rx) = watch::channel(false);
+
+        struct VerifyingRunner {
+            entered_tx: watch::Sender<bool>,
+            release_rx: watch::Receiver<bool>,
+            bystander_pgid: u32,
         }
+
+        impl ProviderLoginRunner for VerifyingRunner {
+            fn spawn_login(
+                &self,
+                _ctx: &ProviderLoginStartContext,
+            ) -> Result<ProviderLoginSpawned, ProviderLoginError> {
+                let mut cmd = tokio::process::Command::new("/bin/sh");
+                cmd.args(["-c", "exit 0"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .process_group(0);
+                let child = cmd.spawn().expect("spawn short child");
+                Ok(ProviderLoginSpawned {
+                    interaction: ProviderLoginInteraction::HostBrowser,
+                    verification_state: ProviderLoginVerificationState::NeedsLogin,
+                    device_user_code: None,
+                    pgid: Some(self.bystander_pgid),
+                    child: Some(child),
+                })
+            }
+
+            fn verify_after_exit(
+                &self,
+                _ctx: &ProviderLoginStartContext,
+            ) -> Pin<Box<dyn Future<Output = ProviderLoginVerificationResult> + Send + '_>>
+            {
+                self.entered_tx.send_replace(true);
+                let mut rx = self.release_rx.clone();
+                Box::pin(async move {
+                    wait_for_cancel(&mut rx).await;
+                    ProviderLoginVerificationResult {
+                        verified: true,
+                        verification_state: ProviderLoginVerificationState::Verified,
+                        reason_code: None,
+                        message: None,
+                    }
+                })
+            }
+        }
+
+        let runner = Arc::new(VerifyingRunner {
+            entered_tx,
+            release_rx: release_rx.clone(),
+            bystander_pgid,
+        });
+        let mgr = ProviderLoginSessionManager::new(
+            runner,
+            Duration::from_secs(30),
+            Duration::from_millis(200),
+            1_500,
+        );
+        let started = mgr
+            .start(
+                make_ctx("acc-v", "desktop_owner:local-human", 1, true),
+                "req-v".to_owned(),
+                None,
+            )
+            .await
+            .expect("start");
+        let mut entered_rx = entered_rx;
+        wait_for_cancel(&mut entered_rx).await;
+
+        let verifying_pgid = mgr
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .attempts
+            .get(&started.attempt_id)
+            .and_then(|rec| rec.pgid);
+        assert_eq!(verifying_pgid, None);
+        assert!(is_process_group_alive(bystander_pgid));
+
+        let cancelled = mgr
+            .cancel("acc-v", &started.attempt_id, "desktop_owner:local-human", 1)
+            .await
+            .expect("cancel during verifying");
+        assert_eq!(cancelled.state, ProviderLoginAttemptState::Cancelled);
+        assert_eq!(cancelled.recheck_required, Some(true));
+        assert!(is_process_group_alive(bystander_pgid));
+
+        let (entered2_tx, mut entered2_rx) = watch::channel(false);
+        let mgr2 = ProviderLoginSessionManager::new(
+            Arc::new(VerifyingRunner {
+                entered_tx: entered2_tx,
+                release_rx,
+                bystander_pgid,
+            }),
+            Duration::from_secs(30),
+            Duration::from_millis(200),
+            1_500,
+        );
+        let _s2 = mgr2
+            .start(
+                make_ctx("acc-v2", "desktop_owner:local-human", 1, true),
+                "req-v2".to_owned(),
+                None,
+            )
+            .await
+            .expect("start 2");
+        wait_for_cancel(&mut entered2_rx).await;
+        mgr2.shutdown_async().await;
+        release_tx.send_replace(true);
+        assert!(is_process_group_alive(bystander_pgid));
+
+        assert_eq!(
+            derive_safe_login_pgid(Some(&bystander), Some(bystander_pgid + 1)),
+            None
+        );
+        assert_eq!(
+            derive_safe_login_pgid(Some(&bystander), Some(bystander_pgid)),
+            Some(bystander_pgid)
+        );
+        reap_held_process_group(&mut bystander, bystander_pgid, Duration::from_millis(200)).await;
+        assert!(!is_process_group_alive(bystander_pgid));
+    }
+
+    #[tokio::test]
+    async fn rebind_hook_runs_only_for_new_attempt_and_spawn_failure_clears_dedup() {
+        let runner = Arc::new(
+            FakeRunner::new(true, ProviderLoginVerificationState::Verified).with_sleep(30),
+        );
+        let mgr = ProviderLoginSessionManager::new(
+            runner.clone(),
+            Duration::from_secs(30),
+            Duration::from_millis(200),
+            1_500,
+        );
+        let bumps = Arc::new(AtomicUsize::new(0));
+        let make_hook = |bumps: Arc<AtomicUsize>, target_gen: u64| -> BeforeNewSpawnHook {
+            Box::new(move || {
+                Box::pin(async move {
+                    bumps.fetch_add(1, Ordering::SeqCst);
+                    Ok(target_gen)
+                })
+            })
+        };
+
+        let first = mgr
+            .start_with_options(
+                make_ctx("acc-rb", "desktop_owner:local-human", 1, true),
+                "req-rb-1".to_owned(),
+                ProviderLoginStartOptions {
+                    generation_reader: None,
+                    before_new_spawn: Some(make_hook(Arc::clone(&bumps), 2)),
+                },
+            )
+            .await
+            .expect("first rebind start");
+        assert_eq!(first.auth_generation, Some(2));
+        assert_eq!(bumps.load(Ordering::SeqCst), 1);
+
+        let retry = mgr
+            .start_with_options(
+                make_ctx("acc-rb", "desktop_owner:local-human", 2, true),
+                "req-rb-1".to_owned(),
+                ProviderLoginStartOptions {
+                    generation_reader: None,
+                    before_new_spawn: Some(make_hook(Arc::clone(&bumps), 3)),
+                },
+            )
+            .await
+            .expect("retry dedup");
+        assert_eq!(retry.attempt_id, first.attempt_id);
+        assert_eq!(retry.deduplicated, Some(true));
+        assert_eq!(retry.auth_generation, Some(2));
+        assert_eq!(bumps.load(Ordering::SeqCst), 1);
+
+        let conflict = mgr
+            .start_with_options(
+                make_ctx("acc-rb", "ssh_attach:other", 2, true),
+                "req-rb-2".to_owned(),
+                ProviderLoginStartOptions {
+                    generation_reader: None,
+                    before_new_spawn: Some(make_hook(Arc::clone(&bumps), 4)),
+                },
+            )
+            .await
+            .expect_err("other owner conflict");
+        assert_eq!(
+            conflict,
+            ProviderLoginError::Conflict("login_already_in_progress")
+        );
+        assert_eq!(bumps.load(Ordering::SeqCst), 1);
+        assert_eq!(runner.spawn_count.load(Ordering::SeqCst), 1);
+
+        let _ = mgr
+            .cancel("acc-rb", &first.attempt_id, "desktop_owner:local-human", 2)
+            .await;
+
+        let fail_runner = Arc::new(
+            FakeRunner::new(true, ProviderLoginVerificationState::Verified).with_fail_spawn(),
+        );
+        let fail_mgr = ProviderLoginSessionManager::new(
+            fail_runner.clone(),
+            Duration::from_secs(30),
+            Duration::from_millis(200),
+            1_500,
+        );
+        let err1 = fail_mgr
+            .start(
+                make_ctx("acc-sf", "desktop_owner:local-human", 1, true),
+                "req-sf".to_owned(),
+                None,
+            )
+            .await
+            .expect_err("first spawn fails");
+        assert_eq!(
+            err1.status_and_code().0,
+            http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let err2 = fail_mgr
+            .start(
+                make_ctx("acc-sf", "desktop_owner:local-human", 1, true),
+                "req-sf".to_owned(),
+                None,
+            )
+            .await
+            .expect_err("retry attempts spawn again");
+        assert_eq!(
+            err2.status_and_code().0,
+            http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(fail_runner.spawn_count.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -1484,7 +1975,7 @@ mod tests {
                 let child = cmd
                     .spawn()
                     .map_err(|_| ProviderLoginError::SpawnFailed("spawn failed"))?;
-                let pgid = child.id().filter(|&id| is_safe_child_pgid(id));
+                let pgid = derive_safe_login_pgid(Some(&child), None);
                 Ok(ProviderLoginSpawned {
                     interaction: ProviderLoginInteraction::HostBrowser,
                     verification_state: ProviderLoginVerificationState::NeedsLogin,
@@ -1578,15 +2069,8 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .expect("pgid");
         assert!(is_process_group_alive(pgid));
-        mgr.shutdown();
-        let shutdown_deadline = Instant::now() + Duration::from_secs(2);
-        while is_process_group_alive(pgid) {
-            assert!(
-                Instant::now() < shutdown_deadline,
-                "shutdown login process group still alive"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        mgr.shutdown_async().await;
+        assert!(!is_process_group_alive(pgid));
         let err = mgr
             .start(
                 make_ctx("acc-s2", "desktop_owner:local-human", 1, true),
