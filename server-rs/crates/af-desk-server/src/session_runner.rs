@@ -26,6 +26,7 @@ use af_redact::redact_sensitive_text_untruncated;
 use af_skill_bundle::auto_resolve::{
     AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MAX_AUTO_SKILLS_LIMIT, requests_behavior_qa,
 };
+use af_skill_bundle::choice_card_request::requests_choice_card;
 use af_skill_bundle::verify::LoadedSkillReceiptEntry;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -3319,11 +3320,19 @@ pub fn infer_session_auto_skills_policy(
         } else {
             purpose_part.map(ToString::to_string)
         };
-        if turn_prompt.is_some_and(requests_behavior_qa) {
-            Some(hint.map_or_else(|| "qa".to_owned(), |value| format!("{value} qa")))
-        } else {
-            hint
-        }
+        let requested = [
+            (turn_prompt.is_some_and(requests_behavior_qa), "qa"),
+            (
+                enabled && turn_prompt.is_some_and(requests_choice_card),
+                "a2ui-express",
+            ),
+        ];
+        requested
+            .into_iter()
+            .filter(|(wanted, _)| *wanted)
+            .fold(hint, |hint, (_, skill)| {
+                Some(hint.map_or_else(|| skill.to_owned(), |value| format!("{value} {skill}")))
+            })
     };
 
     AutoSkillsPolicy {
