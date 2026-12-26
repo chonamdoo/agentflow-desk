@@ -60,7 +60,6 @@ pub fn adaptive_incremental_vacuum_pages(
     budget.clamp(1, max_pages).min(freelist_pages)
 }
 pub const TEMP_ATTACHMENT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
-pub const UPLOAD_PART_TTL_MS: i64 = 60 * 60 * 1000;
 pub const BOT_SCREENSHOT_TTL_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 const ALLOWED_TEMP_ROOTS: [&str; 3] = ["chat-attachments", "uploads", "bots"];
 

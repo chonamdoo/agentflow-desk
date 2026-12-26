@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.SessionMessageTurnState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.WaitingKind
 import com.agentflow.mobile.core.network.dto.AfCardDto
@@ -24,7 +25,9 @@ import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
 import com.agentflow.mobile.core.network.dto.UsageReportDto
 import com.agentflow.mobile.core.network.dto.ProjectDto
+import com.agentflow.mobile.core.network.dto.QueuedMessageDto
 import com.agentflow.mobile.core.network.dto.SessionDto
+import com.agentflow.mobile.core.network.dto.SessionWindowResponseDto
 import kotlinx.serialization.json.Json
 import java.time.ZoneOffset
 import org.junit.Assert.assertEquals
@@ -34,6 +37,76 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DeskMappersTest {
+    private fun message(id: String, position: Int, thread: String = "t-root") =
+        """{"sessionId":"s1","threadId":"$thread","turnId":"turn-$id","position":$position,""" +
+            """"item":{"id":"$id","kind":"user_message","input":{"text":"$id"}}}"""
+
+    private fun window(older: List<String>, latest: List<String>, earlierTurns: Int, hasMore: Boolean) =
+        DeskMappers.mapSessionWindow(
+            Json { ignoreUnknownKeys = true }.decodeFromString(
+                SessionWindowResponseDto.serializer(),
+                """{"session":{"id":"s1","provider":"zz-local-llm"},"items":[${latest.joinToString(",")}],""" +
+                    """"focused":{"items":[${older.joinToString(",")}]},"earlierTurns":$earlierTurns,"hasMoreTurns":$hasMore}""",
+            ),
+            "s1",
+        )
+
+    @Test
+    fun aFarSearchHitComesWithAGapBeforeTheRecentTurns() {
+        val detail = window(listOf(message("old", 1)), listOf(message("new1", 50), message("new2", 51)), 5, true)
+        assertEquals(listOf("old", "new1", "new2"), detail.messages.map { it.messageId })
+        assertEquals("new1", detail.resumesAtMessageId)
+        assertTrue(detail.hasEarlierTurns)
+    }
+
+    @Test
+    fun noGapLineWhenNoTurnWasSkipped() {
+        val onlyOne = window(listOf(message("old", 1)), listOf(message("new", 9)), 1, true)
+        assertNull(onlyOne.resumesAtMessageId)
+        assertFalse(onlyOne.hasEarlierTurns)
+        val touching = window(listOf(message("old", 8)), listOf(message("new", 9)), 3, true)
+        assertNull(touching.resumesAtMessageId)
+        assertTrue(touching.hasEarlierTurns)
+        val recentOnly = window(emptyList(), listOf(message("new", 9)), 0, false)
+        assertNull(recentOnly.resumesAtMessageId)
+        assertFalse(recentOnly.hasEarlierTurns)
+    }
+
+    @Test
+    fun aHitInsideAHelpersTurnComesWithItsTurn() {
+        val older = listOf(message("root", 1), message("child-hit", 2, "t-child"))
+        val detail = window(older, listOf(message("new", 90)), 4, true)
+        assertTrue(detail.messages.any { it.messageId == "child-hit" })
+        assertEquals("new", detail.resumesAtMessageId)
+    }
+
+    @Test
+    fun sessionWindowMergesFocusedAndRecentTurnsAndQueuedMessages() {
+        val dto = Json { ignoreUnknownKeys = true }.decodeFromString(
+            SessionWindowResponseDto.serializer(),
+            """{"session":{"id":"s1","provider":"zz-local-llm"},""" +
+                """"turns":[{"id":"turn-q","status":"queued"}],""" +
+                """"items":[${message("q", 10)}],""" +
+                """"focused":{"turns":[{"id":"turn-old","status":"cancelled"}],"items":[${message("old", 1)}]},""" +
+                """"earlierTurns":4,"hasMoreTurns":true}""",
+        )
+        val queued = listOf(
+            QueuedMessageDto(
+                id = "qm-1",
+                sessionId = "s1",
+                input = Json.parseToJsonElement("""{"text":"대기 중 질문"}"""),
+                sender = "owner",
+                createdAt = "2026-12-26T00:00:00Z",
+                editable = true,
+            ),
+        )
+        val detail = DeskMappers.mapSessionWindow(dto, "s1", queued)
+        assertEquals(SessionMessageTurnState.CANCELLED, detail.messages.first { it.messageId == "old" }.turnState)
+        assertEquals(SessionMessageTurnState.QUEUED, detail.messages.first { it.messageId == "q" }.turnState)
+        assertEquals(listOf("qm-1"), detail.queuedMessages.map { it.messageId })
+        assertEquals("대기 중 질문", detail.queuedMessages.single().text)
+    }
+
     @Test
     fun missingAndUnpricedCostsStayUnknownButReportedZeroIsReal() {
         fun usage(totals: String) = DeskMappers.mapUsage(
@@ -50,24 +123,30 @@ class DeskMappersTest {
 
     @Test
     fun identicalNamesDoNotMixSessionsOrResurfaceArchivedWork() {
+        val sessions = listOf(
+            SessionDto("one", "a", role = "agent"),
+            SessionDto("two", "b", role = "pm"),
+            SessionDto("three", "a", status = "archived"),
+            SessionDto("four", "b", archivedAt = "2026-11-20"),
+            SessionDto("five", "c"),
+            SessionDto("   ", "a"),
+        )
         val projects = DeskMappers.mapRegisteredProjects(
             listOf(
                 ProjectDto("a", "같은 이름", pinned = true),
                 ProjectDto("b", "같은 이름"),
                 ProjectDto("c", "같은 이름", archivedAt = "2026-11-20"),
             ),
-            listOf(
-                SessionDto("one", "a", role = "agent"),
-                SessionDto("two", "b", role = "pm"),
-                SessionDto("three", "a", status = "archived"),
-                SessionDto("four", "b", archivedAt = "2026-11-20"),
-                SessionDto("five", "c"),
-            ),
+            sessions,
         ).associateBy { it.projectId }
         assertEquals(setOf("a", "b"), projects.keys)
         assertTrue(projects.getValue("a").pinned)
         assertEquals("one", projects.getValue("a").sessions.single().sessionId)
         assertEquals("two", projects.getValue("b").sessions.single().sessionId)
+        assertEquals(
+            setOf("one", "two", "three", "four", "five"),
+            DeskMappers.mapKnownSessionIds(sessions),
+        )
     }
 
     @Test

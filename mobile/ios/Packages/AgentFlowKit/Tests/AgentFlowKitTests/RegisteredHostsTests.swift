@@ -359,7 +359,7 @@ final class RegisteredHostsTests: XCTestCase {
             XCTAssertEqual(stores.notifications.state.items, [])
             XCTAssertEqual(stores.usage.state, UsageState())
             XCTAssertEqual(stores.incidents.state, IncidentsState())
-            XCTAssertEqual(stores.evidence.state, EvidenceState())
+            XCTAssertEqual(stores.evidence.state, EvidenceState(generation: 1))
             XCTAssertEqual(
                 stores.qaEffects.effects,
                 next == nil ? [.clearResumeAnchor] : [.clearResumeAnchor, .fetchQaRequests(projectId: nil, afRun: nil), .fetchQaNodes]
@@ -376,7 +376,7 @@ final class RegisteredHostsTests: XCTestCase {
         XCTAssertTrue(first.hostMode.state.isLoading)
         XCTAssertEqual(first.usage.state, UsageState())
         XCTAssertEqual(first.incidents.state, IncidentsState())
-        XCTAssertEqual(first.evidence.state, EvidenceState())
+        XCTAssertEqual(first.evidence.state, EvidenceState(generation: 1))
         let same = ComputerStores()
         same.change(from: "desk", to: "desk")
         XCTAssertTrue(same.halt.state.estop.active)

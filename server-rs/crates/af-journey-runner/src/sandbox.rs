@@ -1214,17 +1214,6 @@ impl OutOfProcessSandbox {
         }
     }
 
-    pub async fn wait_for_bot_terminal(
-        &self,
-        bot_id: &str,
-        conv_id: &str,
-        msg_id: &str,
-    ) -> Result<Value, String> {
-        self.wait_for_bot_terminal_classified(bot_id, conv_id, msg_id)
-            .await
-            .map_err(CheckError::into_message)
-    }
-
     pub async fn wait_for_bot_terminal_classified(
         &self,
         bot_id: &str,
@@ -1253,16 +1242,6 @@ impl OutOfProcessSandbox {
             }
             sleep(Duration::from_millis(25)).await;
         }
-    }
-
-    pub async fn wait_for_bot_run_terminal(
-        &self,
-        bot_id: &str,
-        run_id: &str,
-    ) -> Result<Value, String> {
-        self.wait_for_bot_run_terminal_classified(bot_id, run_id)
-            .await
-            .map_err(CheckError::into_message)
     }
 
     pub async fn wait_for_bot_run_terminal_classified(
@@ -1319,12 +1298,6 @@ impl OutOfProcessSandbox {
             }
             sleep(Duration::from_millis(100)).await;
         }
-    }
-
-    pub async fn wait_for_room_terminal(&self, room_id: &str) -> Result<Value, String> {
-        self.wait_for_room_terminal_classified(room_id)
-            .await
-            .map_err(CheckError::into_message)
     }
 
     pub async fn wait_for_room_terminal_classified(

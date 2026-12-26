@@ -1770,12 +1770,19 @@ pub fn evaluate_provider_site_shadow(params: ProviderShadowParams<'_>) -> Option
             &contract_accounts,
             false,
         );
+        let account_ready = params.account_ready
+            && is_requested_account_ready_on_db(
+                params.db,
+                &norm_provider,
+                params.requested_account,
+            )
+            .unwrap_or(false);
         let model_input = build_model_resolution_input(
             &settings,
             &norm_provider,
             params.requested_model,
             params.requested_account,
-            params.account_ready,
+            account_ready,
             params.backup_accounts,
         );
         let protected_paths = build_protected_path_input(
@@ -2281,6 +2288,16 @@ fn account_provider_kind_on_db(db: &DeskDb, account_id: Option<&str>) -> Account
     }
 }
 
+fn account_kind_belongs_to_other_provider(norm_provider: &str, kind: &AccountKindOnDb) -> bool {
+    match kind {
+        AccountKindOnDb::Absent => false,
+        AccountKindOnDb::Unreadable => true,
+        AccountKindOnDb::Known(owner) => {
+            norm_provider.is_empty() || normalize_provider_key(owner) != norm_provider
+        }
+    }
+}
+
 enum AccountKindOnDb {
     Absent,
     Known(String),
@@ -2318,11 +2335,18 @@ pub fn provider_contract_input_for_accounts_on_db(
         .iter()
         .map(AccountKindOnDb::as_contract_kind)
         .collect();
-    crate::providers::contract::provider_contract_policy_input(
+    let mut input = crate::providers::contract::provider_contract_policy_input(
         requested_provider,
         &contract_kinds,
         cross_parent_control,
-    )
+    );
+    if !input.forwards_credentials {
+        let norm_provider = normalize_provider_key(requested_provider);
+        input.forwards_credentials = kinds
+            .iter()
+            .any(|kind| account_kind_belongs_to_other_provider(&norm_provider, kind));
+    }
+    input
 }
 
 pub fn provider_contract_input_on_db(
@@ -2331,6 +2355,45 @@ pub fn provider_contract_input_on_db(
     requested_account: Option<&str>,
 ) -> ProviderContractInput {
     provider_contract_input_for_accounts_on_db(db, requested_provider, &[requested_account], false)
+}
+
+pub fn account_belongs_to_other_provider_on_db(
+    db: &DeskDb,
+    requested_provider: &str,
+    requested_account: Option<&str>,
+) -> bool {
+    let norm_provider = normalize_provider_key(requested_provider);
+    let kind = account_provider_kind_on_db(db, requested_account);
+    account_kind_belongs_to_other_provider(&norm_provider, &kind)
+}
+
+pub fn is_requested_account_ready_on_db(
+    db: &DeskDb,
+    requested_provider: &str,
+    requested_account: Option<&str>,
+) -> Result<bool, DbError> {
+    let Some(id) = requested_account.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(true);
+    };
+    let norm_provider = normalize_provider_key(requested_provider);
+    if norm_provider.is_empty() {
+        return Ok(false);
+    }
+    match db.get_provider_account(id) {
+        Ok(account) => {
+            Ok(crate::bot_account_gate::usable_account(Some(&account), id, &norm_provider).is_ok())
+        }
+        Err(DbError::NotFound { .. }) => {
+            let is_host_login_alias = id.eq_ignore_ascii_case("default")
+                || (crate::capability::Capability::for_direct_api_runtime(&norm_provider)
+                    .is_none()
+                    && (id.strip_prefix("default:") == Some(norm_provider.as_str())
+                        || crate::providers::SupportedProvider::from_id(&norm_provider)
+                            .is_ok_and(|p| p.descriptor().setup.matches_legacy_account_alias(id))));
+            Ok(is_host_login_alias)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub fn account_row_exists(db: &DeskDb, account_id: &str) -> bool {
@@ -2359,11 +2422,7 @@ pub fn precheck_account_with<'a>(
             && crate::capability::Capability::for_direct_api_runtime(&provider).is_none()
             && !is_stored(id)
     });
-    if names_host_login {
-        Some("default")
-    } else {
-        account
-    }
+    if names_host_login { None } else { account }
 }
 
 pub fn session_target_model_not_allowed(
@@ -2403,6 +2462,13 @@ pub fn enforce_provider_policy_for_parent(
         &accounts,
         cross_parent_control,
     );
+    let account_ready = params.account_ready
+        && is_requested_account_ready_on_db(
+            params.db,
+            params.requested_provider,
+            params.requested_account,
+        )
+        .unwrap_or(false);
     enforce_provider_policy_with_stop(ProviderPolicyStopParams {
         provider_contract,
         stop: StopInput {
@@ -2415,7 +2481,7 @@ pub fn enforce_provider_policy_for_parent(
         requested_provider: params.requested_provider,
         requested_model: params.requested_model,
         requested_account: params.requested_account,
-        account_ready: params.account_ready,
+        account_ready,
         backup_accounts: params.backup_accounts,
         write_targets: params.write_targets,
         autonomy: params.autonomy,
@@ -2691,6 +2757,10 @@ mod tests {
             let foreign = format!("default:{other}");
             assert_eq!(
                 super::precheck_account_with(|_| false, provider, Some(&own)),
+                None
+            );
+            assert_eq!(
+                super::precheck_account_with(|_| false, provider, Some("default")),
                 Some("default")
             );
             assert_eq!(
@@ -2905,6 +2975,147 @@ mod tests {
         let dir = tempfile_dir::TempDir::new("policy-shadow");
         let db = DeskDb::open(&dir.path.join("agentflow.db"), None).expect("open db");
         (dir, db)
+    }
+
+    #[test]
+    fn account_belongs_to_other_provider_checks_registered_and_unseen_providers() {
+        let dir = tempfile_dir::TempDir::new("other-provider-check");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open(&dir.path.join("agentflow.db"), Some(&migrations)).expect("open db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO provider_accounts \
+                 (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+                  profile_dir, created_at, updated_at, archived_at) \
+                 VALUES ('acc-codex', 'codex', 'Codex', 'subscription_cli', 1, 'host_default', \
+                         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO provider_accounts \
+                 (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+                  profile_dir, created_at, updated_at, archived_at) \
+                 VALUES ('acc-acme-off', 'acme-local', 'Acme', 'local_none', 0, 'host_default', \
+                         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed accounts");
+
+        assert!(super::account_belongs_to_other_provider_on_db(
+            &db,
+            "claude",
+            Some("acc-codex")
+        ));
+        assert!(super::account_belongs_to_other_provider_on_db(
+            &db,
+            "acme-local",
+            Some("acc-codex")
+        ));
+        assert!(!super::account_belongs_to_other_provider_on_db(
+            &db,
+            "acme-local",
+            Some("acc-acme-off")
+        ));
+        assert!(!super::account_belongs_to_other_provider_on_db(
+            &db,
+            "acme-local",
+            Some("acc-deleted")
+        ));
+        assert!(!super::account_belongs_to_other_provider_on_db(
+            &db,
+            "claude",
+            Some("default")
+        ));
+        assert!(
+            super::provider_contract_input_on_db(&db, "acme-local", Some("acc-codex"))
+                .forwards_credentials
+        );
+        assert!(
+            !super::provider_contract_input_on_db(&db, "acme-local", Some("acc-acme-off"))
+                .forwards_credentials
+        );
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO provider_accounts \
+                 (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+                  profile_dir, created_at, updated_at, archived_at) \
+                 VALUES ('default', 'codex', 'Default Codex', 'subscription_cli', 0, 'host_default', \
+                         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed stored default account");
+        assert!(super::account_belongs_to_other_provider_on_db(
+            &db,
+            "claude",
+            Some("default")
+        ));
+        assert!(
+            super::provider_contract_input_on_db(&db, "claude", Some("default"))
+                .forwards_credentials
+        );
+        assert!(
+            !super::is_requested_account_ready_on_db(&db, "codex", Some("default"))
+                .expect("stored disabled default")
+        );
+        assert!(
+            !super::is_requested_account_ready_on_db(&db, "claude", Some("default"))
+                .expect("stored foreign default")
+        );
+        assert!(
+            super::is_requested_account_ready_on_db(&db, "claude", Some("default:claude"))
+                .expect("unstored host login alias ignores stored default row")
+        );
+        assert!(
+            !super::account_belongs_to_other_provider_on_db(&db, "claude", None),
+            "implicit None ignores stored default row"
+        );
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO provider_accounts \
+                 (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+                  profile_dir, created_at, updated_at, archived_at) \
+                 VALUES ('__default_account__', 'codex', 'Sentinel Codex', 'subscription_cli', 0, 'host_default', \
+                         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed stored sentinel account");
+        assert!(super::account_belongs_to_other_provider_on_db(
+            &db,
+            "claude",
+            Some(super::IMPLICIT_DEFAULT_ACCOUNT)
+        ));
+        assert!(
+            super::provider_contract_input_on_db(
+                &db,
+                "claude",
+                Some(super::IMPLICIT_DEFAULT_ACCOUNT)
+            )
+            .forwards_credentials
+        );
+        assert!(
+            !super::is_requested_account_ready_on_db(
+                &db,
+                "codex",
+                Some(super::IMPLICIT_DEFAULT_ACCOUNT)
+            )
+            .expect("stored disabled sentinel")
+        );
+        assert!(
+            !super::is_requested_account_ready_on_db(
+                &db,
+                "claude",
+                Some(super::IMPLICIT_DEFAULT_ACCOUNT)
+            )
+            .expect("stored foreign sentinel")
+        );
     }
 
     mod tempfile_dir {

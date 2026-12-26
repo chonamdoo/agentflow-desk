@@ -125,18 +125,39 @@ export function announceArchive(
     requestRemoval: () => void;
     forceContainer: () => void;
     push: () => void;
+    archiveDone?: {
+      title: string;
+      openArchive?: () => void;
+    };
   },
 ): void {
   const undo = { label: "Undo", onClick: actions.undo };
+  const archiveDone = actions.archiveDone;
+  const openArchive = archiveDone?.openArchive
+    ? { label: t("sidebar.openArchive"), onClick: archiveDone.openArchive }
+    : undefined;
   const { status, reason, message: detail, unpushed } = result.worktree;
   if (status === "removed") {
-    toast.success(
-      unpushed
-        ? "Session archived and its container deleted"
-        : "Session archived and its worktree removed",
-      { action: undo, description: brief(detail) },
-    );
+    const cleanup = unpushed
+      ? "Session archived and its container deleted"
+      : "Session archived and its worktree removed";
+    if (archiveDone) {
+      toast.success(archiveDone.title, {
+        description: [cleanup, brief(detail)].filter(Boolean).join(" · "),
+        action: openArchive ?? undo,
+        ...(openArchive ? { cancel: undo } : {}),
+      });
+      return;
+    }
+    toast.success(cleanup, { action: undo, description: brief(detail) });
   } else if (status === "none") {
+    if (archiveDone) {
+      toast.success(archiveDone.title, {
+        action: openArchive ?? undo,
+        ...(openArchive ? { cancel: undo } : {}),
+      });
+      return;
+    }
     toast.success("Session archived", { action: undo });
   } else if (status === "kept_changes" && unpushed) {
     const work = describeUnpushedWork(unpushed);

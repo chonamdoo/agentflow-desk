@@ -45,12 +45,7 @@ export async function decisionModels(origin: string, botId: string, signal: Abor
   const { models } = BrowserDecisionModels.parse(
     await request(origin, `/${encodeURIComponent(botId)}/chat-models`, signal),
   );
-  return models.filter(
-    (m) =>
-      m.provider === "codex" ||
-      m.provider === "claude" ||
-      (m.provider === "agy" && m.model === "gemini-4-neon"),
-  );
+  return models.filter((m) => Boolean(m.supportsBoxing || m.supportsHorizontal));
 }
 
 function waitFor<T extends "state" | "decision.observed" | "decision.applied">(
@@ -92,7 +87,7 @@ async function answerFor(selection: Selection, frame: Observed, signal: AbortSig
     await request(origin, path, signal, {
       clientMessageId: crypto.randomUUID(),
       content: goal,
-      visualDecision: model.provider === "agy" ? "boxing" : "horizontal",
+      visualDecision: model.supportsBoxing ? "boxing" : "horizontal",
       modelSelection: {
         provider: model.provider,
         accountId: model.accountId,
@@ -137,7 +132,7 @@ export async function runBoxing(
   live = false,
 ) {
   cancel.throwIfAborted();
-  if (subscription && (live || subscription.model.provider !== "agy"))
+  if (subscription && (live || !subscription.model.supportsBoxing))
     throw new Error("invalid_model");
   const channel = api.openChannel(target.sessionId, { native: !live });
   const stop = new AbortController();

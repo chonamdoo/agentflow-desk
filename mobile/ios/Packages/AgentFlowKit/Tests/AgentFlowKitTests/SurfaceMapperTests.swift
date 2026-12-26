@@ -69,8 +69,8 @@ final class SurfaceMapperTests: XCTestCase {
         XCTAssertEqual(snapshot.pullRequests, [RunPullRequest(run: "run_a", sha: "9f2a18c4d1", url: "https://x/pr/142", merged: false)])
 
         // Only server-listed approve-style actions become `af act` buttons; argv is never built here.
-        let actions = SurfaceMapper.actions(from: state.projects?.first?.runs?.first)
-        XCTAssertEqual(actions.map(\.label), ["병합 승인"])
+        let actions = RunActionMapper.map(state.projects?.first?.runs?.first?.actions ?? [])
+        XCTAssertEqual(actions.map(\.label), ["병합 승인", "decide"])
         XCTAssertEqual(actions.first?.index, 0)
         XCTAssertEqual(actions.first?.op, "approve")
     }
@@ -280,5 +280,40 @@ final class SurfaceMapperTests: XCTestCase {
         let withModel = OrchestratorMessageRequestDTO(input: OrchestratorInput(text: "모델 지정"), whenBusy: "queue", model: model)
         let withModelJson = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(withModel)) as? [String: Any]
         XCTAssertEqual(withModelJson?["modelSelection"] as? [String: String], ["accountId": "acc-1", "model": "gpt-5"])
+    }
+
+    func testSkillScriptApprovalDecodesRealServerShapeAndKeepsBoardTitle() throws {
+        let payloadSha = String(repeating: "a", count: 64)
+        let treeSha = String(repeating: "b", count: 64)
+        let fileSha = String(repeating: "c", count: 64)
+        let cardJson = """
+        {"approvalId":"apr_script_1","cardId":"apr:apr_script_1","kind":"approval","botId":"bot-allowed","botName":"Bot Allowed",
+         "runId":"run_1","actionId":"skill_script:sk-script","actionClass":"write_scoped",
+         "descriptor":{"tool":"skill_script","actionClass":"write_scoped","target":"Script Skill"},
+         "reversible":false,"tainted":true,"payloadSha256":"\(payloadSha)","policyEpoch":3,"status":"pending",
+         "createdAt":1764000000000,"expiresAt":"2026-12-25T08:30:00.000Z","approvedAt":null,"consumedAt":null,
+         "approvedBy":null,"channel":null,
+         "actions":[{"id":"approve","action":"approve","label":"Approve","variant":"primary"},
+                    {"id":"deny","action":"deny","label":"Deny","variant":"danger"}],
+         "source":"bot_approval","isAfItem":false,"questionOptions":[],
+         "skillScript":{"skillId":"sk-script","skillName":"Script Skill","treeSha256":"\(treeSha)",
+                        "files":[{"relPath":"scripts/run.sh","sha256":"\(fileSha)","bytes":128}],
+                        "keptUntil":"content_or_policy_change"}}
+        """
+        let response = try decode(ApprovalsListResponseDTO.self, #"{"cards":[\#(cardJson)],"approvals":[\#(cardJson)],"items":[\#(cardJson)]}"#)
+        let cardById = Dictionary(uniqueKeysWithValues: (response.cards ?? []).map { ($0.approvalId, $0) })
+        let mapped = response.approvals.map { DtoMapper.mapApproval($0, card: cardById[$0.approvalId]) }
+        XCTAssertEqual(mapped.count, 1)
+        let approval = mapped[0]
+        XCTAssertEqual(approval.title, "스크립트가 든 스킬을 쓸까요?")
+        XCTAssertEqual(approval.skillScript?.skillId, "sk-script")
+        XCTAssertEqual(approval.skillScript?.skillName, "Script Skill")
+        XCTAssertEqual(approval.skillScript?.treeSha256, treeSha)
+        XCTAssertEqual(approval.skillScript?.keptUntil, "content_or_policy_change")
+        XCTAssertEqual(approval.skillScript?.files, [SkillScriptFile(relPath: "scripts/run.sh", sha256: fileSha, bytes: 128)])
+        XCTAssertTrue(approval.requiresBiometric)
+
+        let board = SurfaceMapper.board(state: try decode(AfStateDTO.self, #"{"projects":[]}"#), approvals: mapped)
+        XCTAssertEqual(board.cards.first { $0.id == "approval:apr_script_1" }?.title, "스크립트가 든 스킬을 쓸까요?")
     }
 }

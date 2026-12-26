@@ -25,8 +25,9 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -34,18 +35,23 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
+import com.agentflow.mobile.core.designsystem.components.AgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
+import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
+import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
@@ -54,6 +60,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ProviderDirectory
+import kotlinx.coroutines.ensureActive
 
 internal fun formatProviderDisplayName(
     provider: String,
@@ -155,12 +162,21 @@ internal fun ChatModelPicker(
     onSelect: (ChatModelOption?) -> Unit,
     modifier: Modifier = Modifier,
     showEffortChip: Boolean = true,
+    onRefreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
-    var open by remember(threadId) { mutableStateOf(false) }
-    var effortSheetOpen by remember(threadId) { mutableStateOf(false) }
-    var reloadNonce by remember(threadId) { mutableIntStateOf(0) }
+    val host = LocalComposerUsage.current
+    val cacheKey = listOf(host?.hostId, host?.baseUrl, host?.pairedAt, threadId)
+    var open by remember(cacheKey) { mutableStateOf(false) }
+    var effortSheetOpen by remember(cacheKey) { mutableStateOf(false) }
+    var reloadNonce by remember(cacheKey) { mutableIntStateOf(0) }
+    var result by remember(cacheKey) { mutableStateOf<Result<List<ChatModelOption>>?>(null) }
+    val latestSelected by rememberUpdatedState(selected)
+    val latestOnSelect by rememberUpdatedState(onSelect)
+    val latestOnLoad by rememberUpdatedState(onLoad)
+    val latestOnRefreshModels by rememberUpdatedState(onRefreshModels)
+    val snackbar = remember(cacheKey) { SnackbarHostState() }
     val chipEnabled = enabled && threadId.isNotBlank()
     val labelText = selected?.label ?: currentModel?.takeIf { it.isNotBlank() } ?: "기본 모델"
 
@@ -216,15 +232,72 @@ internal fun ChatModelPicker(
     }
 
     if (open) {
-        var result by remember(threadId) { mutableStateOf<Result<List<ChatModelOption>>?>(null) }
-        LaunchedEffect(threadId, reloadNonce) {
-            result = null
-            val loaded = onLoad(threadId)
+        var refreshing by remember(cacheKey) { mutableStateOf(false) }
+        var refreshNonce by remember(cacheKey) { mutableIntStateOf(0) }
+        var loadEpoch by remember(cacheKey) { mutableIntStateOf(0) }
+        var refreshRequest by remember(cacheKey) { mutableStateOf<Pair<List<String>, Map<String, String>>?>(null) }
+        LaunchedEffect(cacheKey, reloadNonce) {
+            val epoch = ++loadEpoch
+            if (result?.isFailure == true) {
+                result = null
+            }
+            val loaded = latestOnLoad(threadId)
+            ensureActive()
+            if (epoch != loadEpoch) return@LaunchedEffect
             result = loaded
             val choices = loaded.getOrNull()
             if (choices != null) {
-                reconcileSelectedModelWithCatalog(selected, choices)?.let(onSelect)
+                reconcileSelectedModelWithCatalog(latestSelected, choices)?.let(latestOnSelect)
             }
+        }
+        LaunchedEffect(cacheKey, refreshNonce) {
+            val request = refreshRequest ?: return@LaunchedEffect
+            val refreshFn = latestOnRefreshModels ?: run {
+                refreshing = false
+                refreshRequest = null
+                return@LaunchedEffect
+            }
+            val (refreshIds, refreshNames) = request
+            val epoch = ++loadEpoch
+            refreshing = true
+            val outcome = try {
+                val failures = refreshFn(refreshIds, refreshNames)
+                ensureActive()
+                val reloadError = if (failures.size < refreshIds.size) {
+                    val reloaded = latestOnLoad(threadId)
+                    ensureActive()
+                    if (reloaded.isSuccess) {
+                        if (epoch == loadEpoch) {
+                            result = reloaded
+                            reloaded.getOrNull()?.let { list ->
+                                reconcileSelectedModelWithCatalog(latestSelected, list)?.let(latestOnSelect)
+                            }
+                        }
+                        null
+                    } else {
+                        reloaded.exceptionOrNull()?.message?.trim()?.ifEmpty { null }
+                    }
+                } else {
+                    null
+                }
+                when {
+                    failures.isNotEmpty() -> {
+                        val names = failures.joinToString(", ") { it.first }
+                        val reason = failures.firstNotNullOfOrNull { it.second }
+                        val base = "$names 모델 목록을 다시 불러오지 못했어요"
+                        (if (reason != null) "$base · $reason" else base) to SnackbarTone.ERROR
+                    }
+                    reloadError != null -> "모델 목록을 다시 불러오지 못했어요 · $reloadError" to SnackbarTone.ERROR
+                    refreshIds.size == 1 -> "${refreshNames.getValue(refreshIds.first())} 모델 목록을 다시 불러왔어요." to SnackbarTone.SUCCESS
+                    else -> "모델 목록을 다시 불러왔어요." to SnackbarTone.SUCCESS
+                }
+            } finally {
+                refreshing = false
+                refreshRequest = null
+            }
+            ensureActive()
+            snackbar.currentSnackbarData?.dismiss()
+            snackbar.showAgentFlowSnackbar(message = outcome.first, tone = outcome.second)
         }
         AgentFlowModalBottomSheet(onDismissRequest = { open = false }) {
             Column(
@@ -236,6 +309,52 @@ internal fun ChatModelPicker(
                 HorizontalDivider(thickness = 1.dp, color = tokens.line)
                 val currentResult = result
                 val choices = currentResult?.getOrNull().orEmpty()
+                if (onRefreshModels != null) {
+                    val refreshNames = remember(choices, providers) {
+                        buildMap {
+                            choices.forEach {
+                                val id = it.provider.trim().lowercase()
+                                if (id.isNotEmpty()) put(id, formatProviderDisplayName(it.provider, it.providerLabel, providers))
+                            }
+                            providers.entries.forEach { entry ->
+                                val id = entry.id.wire.trim().lowercase()
+                                if (id.isNotEmpty() && id !in this) put(id, entry.displayName)
+                            }
+                        }
+                    }
+                    val refreshIds = refreshNames.keys.toList()
+                    val refreshEnabled = enabled && !refreshing && refreshRequest == null && currentResult != null
+                    if (refreshIds.isNotEmpty()) {
+                        val refreshLabel = when {
+                            refreshing -> "불러오는 중…"
+                            refreshIds.size == 1 -> "${refreshNames.getValue(refreshIds.first())} 모델 다시 불러오기"
+                            else -> "모든 모델 다시 불러오기"
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = AgentFlowComponentSize.composerButton)
+                                .testTag("model-picker-refresh-all")
+                                .clickable(enabled = refreshEnabled, role = Role.Button) {
+                                    if (refreshing || refreshRequest != null) return@clickable
+                                    refreshing = true
+                                    refreshRequest = refreshIds to refreshNames
+                                    refreshNonce += 1
+                                }
+                                .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (refreshing) {
+                                CircularProgressIndicator(Modifier.size(AgentFlowComponentSize.iconMd), strokeWidth = AgentFlowBorder.thick, color = tokens.fg2)
+                            } else {
+                                Icon(DsIcons.Retry, contentDescription = null, tint = if (refreshEnabled) tokens.fg2 else tokens.fg4, modifier = Modifier.size(AgentFlowComponentSize.iconMd))
+                            }
+                            Text(refreshLabel, style = MaterialTheme.typography.labelLarge, color = if (refreshEnabled) tokens.fg2 else tokens.fg4, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                        HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+                    }
+                }
                 val groupedChoices = remember(choices, providers) { groupModelsByProvider(choices, providers) }
                 val activeOption = remember(selected, choices) {
                     if (selected == null) {
@@ -320,13 +439,14 @@ internal fun ChatModelPicker(
                                         body = currentResult.exceptionOrNull()?.message.orEmpty(),
                                         tone = NoticeTone.DANGER,
                                     )
+                                    val retryEnabled = enabled && !refreshing && refreshRequest == null
                                     Text(
                                         text = "다시 시도",
                                         style = MaterialTheme.typography.labelLarge,
-                                        color = tokens.ember,
+                                        color = if (retryEnabled) tokens.ember else tokens.fg3,
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(AgentFlowRadius.md))
-                                            .clickable(role = Role.Button) { reloadNonce += 1 }
+                                            .clickable(enabled = retryEnabled, role = Role.Button) { reloadNonce += 1 }
                                             .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u),
                                     )
                                 }
@@ -387,6 +507,7 @@ internal fun ChatModelPicker(
                         }
                     }
                 }
+                SnackbarHost(snackbar) { AgentFlowSnackbar(it) }
             }
         }
     }

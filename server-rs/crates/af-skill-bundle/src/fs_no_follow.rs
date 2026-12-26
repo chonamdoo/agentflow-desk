@@ -1101,27 +1101,6 @@ impl PinnedDirHandle {
         }
     }
 
-    pub fn open_exact_no_follow(path: &Path) -> Result<Self, SkillBundleError> {
-        #[cfg(unix)]
-        {
-            let fd = open_dir_fd_no_follow(path)?;
-            Ok(Self { fd })
-        }
-        #[cfg(not(unix))]
-        {
-            let (_, meta) = open_dir_no_follow(path)?;
-            if !meta.file_type().is_dir() {
-                return Err(SkillBundleError::rejected(
-                    "not_a_directory",
-                    format!("Path is not a directory: {}", path.display()),
-                ));
-            }
-            Ok(Self {
-                path: path.to_path_buf(),
-            })
-        }
-    }
-
     pub fn try_clone_cloexec(&self) -> Result<Self, SkillBundleError> {
         #[cfg(unix)]
         {
