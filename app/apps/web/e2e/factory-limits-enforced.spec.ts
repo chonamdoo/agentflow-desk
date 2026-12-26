@@ -321,6 +321,59 @@ test("limits saved in the settings change what the factory lets through", async 
     const clearedDialog = page.getByRole("dialog");
     await expect(clearedDialog.getByLabel("Daily budget (USD)", { exact: true })).toHaveValue("");
     await expect(clearedDialog.getByLabel("Per-item cap (USD)", { exact: true })).toHaveValue("");
+    await expect(
+      clearedDialog.getByRole("button", { name: /^(Switch to|Save settings)/ }),
+    ).toBeDisabled();
+    const evidenceDir = process.env.AF_EVIDENCE_DIR;
+    if (evidenceDir) {
+      mkdirSync(evidenceDir, { recursive: true });
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await clearedDialog.getByLabel("Daily budget (USD)", { exact: true }).scrollIntoViewIfNeeded();
+      await page.evaluate(() => {
+        document.documentElement.classList.remove("dark");
+        document.documentElement.dataset.theme = "light";
+      });
+      await page.waitForTimeout(350);
+      await page.screenshot({ path: join(evidenceDir, "budget-cleared-light-1440.png") });
+      await page.evaluate(() => {
+        document.documentElement.classList.add("dark");
+        document.documentElement.dataset.theme = "dark";
+      });
+      await page.waitForTimeout(350);
+      await page.screenshot({ path: join(evidenceDir, "budget-cleared-dark-1440.png") });
+      await page.evaluate(() => {
+        document.documentElement.classList.remove("dark");
+        document.documentElement.dataset.theme = "light";
+      });
+    }
+    await page.keyboard.press("Escape");
+
+    const seededRes = await page.request.put(`${api}/autonomy`, {
+      headers,
+      data: {
+        mode: "software_factory",
+        limits: { dailyBudgetUsd: 15, dailyBudget: { usd: 15 } },
+      },
+    });
+    expect(seededRes.status(), await seededRes.text()).toBe(200);
+    await page.goto(`${server.url}/projects/${project.id}?tab=chat`);
+    await page.getByTestId("autonomy-mode-button").click();
+    const liveDialog = page.getByRole("dialog");
+    await expect(liveDialog.getByLabel("Daily budget (USD)", { exact: true })).toHaveValue("15");
+    const liveClearedRes = await page.request.put(`${api}/autonomy`, {
+      headers,
+      data: {
+        mode: "manual",
+        limits: { dailyBudget: { usd: 15 } },
+      },
+    });
+    expect(liveClearedRes.status(), await liveClearedRes.text()).toBe(200);
+    await expect(liveDialog.getByRole("button", { name: /^Software factory/ })).toBeVisible();
+    await liveDialog.getByRole("button", { name: /^Software factory/ }).click();
+    await expect(liveDialog.getByLabel("Daily budget (USD)", { exact: true })).toHaveValue("");
+    await expect(
+      liveDialog.getByRole("button", { name: /^(Switch to|Save settings)/ }),
+    ).toBeDisabled();
     await page.keyboard.press("Escape");
   } finally {
     await server.stop();

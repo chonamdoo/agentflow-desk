@@ -18,7 +18,6 @@ import {
   FeatureStatusResponseSchema,
   ForkSessionResponse,
   FsListResponse,
-  fromServerLimitsPayload,
   GitCommitResponse,
   GitPushResponse,
   GitStatusResponse,
@@ -289,35 +288,10 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     return rankMentions(list, query);
   };
 
-  function normalizeProjectLimits(value: unknown): unknown {
-    if (typeof value !== "object" || value === null || !("factoryLimits" in value)) {
-      return value;
-    }
-    return {
-      ...value,
-      factoryLimits: fromServerLimitsPayload(value.factoryLimits),
-    };
-  }
-
-  function parseSnapshotWithCanonicalLimits(value: unknown) {
-    if (
-      typeof value === "object" &&
-      value !== null &&
-      "projects" in value &&
-      Array.isArray(value.projects)
-    ) {
-      return Snapshot.parse({
-        ...value,
-        projects: value.projects.map(normalizeProjectLimits),
-      });
-    }
-    return Snapshot.parse(value);
-  }
-
   return {
     kind: "http",
     draftIdentity: httpDraftIdentity(origin),
-    getSnapshot: () => get("/snapshot", parseSnapshotWithCanonicalLimits),
+    getSnapshot: () => get("/snapshot", (v) => Snapshot.parse(v)),
     getSessionSnapshot: (id, query = {}) => {
       const params = new URLSearchParams();
       if (query.turns !== undefined) params.set("turns", String(query.turns));
@@ -533,7 +507,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     },
     cloneProject: (input) => post("/projects/clone", input, (v) => CloneProjectResponse.parse(v)),
     updateProject: (id, patch) =>
-      call("PATCH", `/projects/${enc(id)}`, patch, (v) => Project.parse(normalizeProjectLimits(v))),
+      call("PATCH", `/projects/${enc(id)}`, patch, (v) => Project.parse(v)),
     executionBackends: ({ projectId, refresh } = {}) => {
       const params = new URLSearchParams();
       if (projectId) params.set("projectId", projectId);
