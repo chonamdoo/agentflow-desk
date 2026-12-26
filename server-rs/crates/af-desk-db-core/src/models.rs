@@ -4,10 +4,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-pub(crate) const PROJECT_SLUG_LIMIT: usize = 40;
+pub const PROJECT_SLUG_LIMIT: usize = 40;
 const LEGACY_SLUG_PREFIX: &str = "p--";
 
-pub(crate) fn wire_slug(slug: &str) -> std::borrow::Cow<'_, str> {
+pub fn wire_slug(slug: &str) -> std::borrow::Cow<'_, str> {
     if !slug.is_empty()
         && slug.len() <= PROJECT_SLUG_LIMIT
         && !slug.starts_with('-')
@@ -44,7 +44,7 @@ impl ProjectRecord {
                 || self.matches_slug(target))
     }
 
-    pub(crate) fn is_slug_alias(slug: &str) -> bool {
+    pub fn is_slug_alias(slug: &str) -> bool {
         slug.len() == PROJECT_SLUG_LIMIT
             && slug.strip_prefix(LEGACY_SLUG_PREFIX).is_some_and(|hash| {
                 hash.bytes()
@@ -351,7 +351,7 @@ pub struct SessionSnapshotResponse {
     pub turns: Vec<TurnRecord>,
     pub items: Vec<ItemRecord>,
     #[serde(default)]
-    pub work_items: Vec<crate::work_items::SessionWorkItemRecord>,
+    pub work_items: Vec<crate::work_item_record::SessionWorkItemRecord>,
     pub earlier_turns: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub has_more_turns: Option<bool>,

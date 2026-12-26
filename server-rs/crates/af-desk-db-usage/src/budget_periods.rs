@@ -1,8 +1,7 @@
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
 
-use crate::migrate::DbError;
+use af_desk_db_core::DbError;
 
-/// The local day and month that budgets are counted in, with their edges in UTC.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetPeriods {
     pub day: NaiveDate,
@@ -38,4 +37,31 @@ fn first_instant<Tz: TimeZone>(tz: &Tz, date: NaiveDate) -> Result<DateTime<Utc>
             code: "invalid_datetime",
             message: format!("No first instant for local date {date}"),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::FixedOffset;
+
+    use super::*;
+
+    #[test]
+    fn budget_periods_computes_local_day_and_month_edges_in_utc() {
+        let tz = FixedOffset::east_opt(9 * 3600).expect("offset");
+        let now = DateTime::parse_from_rfc3339("2026-11-15T01:30:00+09:00")
+            .expect("dt")
+            .with_timezone(&Utc);
+        let periods = BudgetPeriods::at(&tz, now).expect("periods");
+        assert_eq!(periods.day.to_string(), "2026-11-15");
+        assert_eq!(periods.month.to_string(), "2026-11-01");
+        assert_eq!(periods.day_start.to_rfc3339(), "2026-11-14T15:00:00+00:00");
+        assert_eq!(
+            periods.next_day_start.to_rfc3339(),
+            "2026-11-15T15:00:00+00:00"
+        );
+        assert_eq!(
+            periods.month_start.to_rfc3339(),
+            "2026-10-31T15:00:00+00:00"
+        );
+    }
 }

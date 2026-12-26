@@ -165,7 +165,7 @@ impl DeskDb {
         if !self.personal_assist_ready() {
             return Err(store_error());
         }
-        let mut conn = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut conn = self.handle.lock_raw()?;
         self.touch_access_time();
         crate::personal_safety::without_new_examples(&mut conn, action)
     }

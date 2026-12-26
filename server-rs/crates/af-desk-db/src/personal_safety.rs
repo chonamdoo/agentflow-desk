@@ -966,7 +966,11 @@ fn has_unfinished_work(conn: &Connection) -> Result<bool, DbError> {
 
 impl DeskDb {
     pub(crate) fn recovery_conn(&self) -> Result<MutexGuard<'_, Connection>, DbError> {
-        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let conn = self
+            .handle
+            .conn_arc()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.touch_access_time();
         if !conn.is_autocommit() {
             conn.execute_batch("ROLLBACK;")?;
@@ -1008,7 +1012,7 @@ impl DeskDb {
         session: &str,
     ) -> Result<BootFeatureVerdict, DbError> {
         let session = exact_opaque_id(session, "invalid_session_id")?;
-        let mut conn = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut conn = self.handle.lock_raw()?;
         self.touch_access_time();
         keep_durable(&conn)?;
         if !has_feature_state_table(&conn)? {
@@ -1123,7 +1127,7 @@ impl DeskDb {
         if deployment_revision < 1 {
             return Err(refused(STOPPED));
         }
-        let mut conn = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut conn = self.handle.lock_raw()?;
         self.touch_access_time();
         keep_durable(&conn)?;
         without_new_examples_inner(&mut conn, false, true, |tx| {
@@ -1229,7 +1233,7 @@ impl DeskDb {
         if deployment_revision < 1 {
             return Err(refused(STOPPED));
         }
-        let mut conn = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut conn = self.handle.lock_raw()?;
         self.touch_access_time();
         keep_durable(&conn)?;
         without_new_examples_inner(&mut conn, false, true, |tx| {
@@ -1353,7 +1357,7 @@ impl DeskDb {
         if deployment_revision < 1 {
             return Err(refused(STOPPED));
         }
-        let mut conn = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut conn = self.handle.lock_raw()?;
         self.touch_access_time();
         keep_durable(&conn)?;
         without_new_examples_inner(&mut conn, false, true, |tx| {
@@ -1427,7 +1431,7 @@ impl DeskDb {
         validate_release_evidence(evidence)?;
         let session = exact_opaque_id(session, "invalid_session_id")
             .map_err(|_| reply_style_unavailable())?;
-        let mut conn = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut conn = self.handle.lock_raw()?;
         self.touch_access_time();
         keep_durable(&conn)?;
         let (persisted_settings, projected) = without_new_examples_inner(

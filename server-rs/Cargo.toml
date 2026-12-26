@@ -23,6 +23,8 @@ members = [
     "crates/af-desk-factory",
     "crates/af-desk-bots",
     "crates/af-desk-routes",
+    "crates/af-desk-db-core",
+    "crates/af-desk-db-usage",
     "crates/af-desk-db",
     "crates/af-desk-server",
     "crates/af-desk-tools",
@@ -96,6 +98,14 @@ opt-level = "z"
 strip = "symbols"
 
 [profile.dist.package.af-desk-direct-api]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-desk-db-core]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-desk-db-usage]
 opt-level = "z"
 strip = "symbols"
 
