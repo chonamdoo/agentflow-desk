@@ -4395,6 +4395,13 @@
     background: var(--sel);
   }
 
+  @media (max-width: 767.98px) {
+    button.nara-row,
+    a.nara-row {
+      min-height: var(--sz-control-lg);
+    }
+  }
+
   .nara-focus-inset:focus-visible {
     outline: var(--border-focus) solid var(--fg3);
     outline-offset: calc(-1 * var(--border-focus));

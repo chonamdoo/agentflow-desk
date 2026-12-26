@@ -769,3 +769,12 @@
 | Nara 입력창 (컴포넌트 단독, `nara-input.tsx`) | `testid:nara-input-insert-suggestion`, `testid:nara-input-send` | 컴포넌트 단독 렌더링에서만 확인 가능. 제품 화면 호출처는 아직 없다. 제안 넣기 버튼은 `suggestion`이 있고 입력이 비어 있으며 `!busy && !offline && !blocked`일 때 보인다. 보내기 버튼은 멈추기 버튼 조건(`busy && value.trim().length === 0 && onStop`)이 아닐 때 보이고 `offline || blocked || value.trim().length === 0`이면 비활성이다. | `"넣기"`는 제안 문구를 입력창에 넣고 포커스를 맞춘다. `"보내기"`는 `onSend` 콜백을 호출한다. |
 | Nara 메시지 (컴포넌트 단독, `nara-msg.tsx`) | `testid:nara-msg-correction` | 컴포넌트 단독 렌더링에서만 확인 가능. 제품 화면 호출처는 아직 없다. `sender !== "user"`, `state !== "loading"`이고 `correctionLabel`과 `onOpenCorrection`이 모두 있을 때 보인다. | 정정 버튼을 누르면 `onOpenCorrection` 콜백이 호출된다. |
 | Nara 보기 영역 (컴포넌트 단독, `nara-view.tsx`) | `testid:nara-view-quote` | 컴포넌트 단독 렌더링에서만 확인 가능. 제품 화면 호출처는 아직 없다. `onQuote`가 있고 `state === "ready"`일 때 보인다. | `"인용"`(`aria-label="골라서 말하기"`) 버튼을 누르면 `onQuote` 콜백이 호출된다. |
+
+### 13.11 호스트 자원 부족 알림과 실행 중인 로컬 서버 (`#45`)
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 상단 호스트 자원 알림 띠 (`host-resources.tsx`, `app-shell.tsx`) | `testid:host-resource-bar-view` | 연결이 유지되고 `hostResources`에 CPU·메모리·디스크 압박이 있으며 우측 개요 카드가 보이지 않을 때(오른쪽 옆 칸 열림, 창 폭 1180px 이하, 또는 모바일 폭 768px 미만) 상단 한 줄 알림(`host-resource-alert`) 안에 보인다. | `"보기"` 버튼을 누르면 1181px 이상에서 인라인 옆 칸이 열려 있으면 옆 칸을 닫아 우측 스택 개요를 보여 주고, 1180px 이하·모바일에서는 `host-resources-sheet`를 연다. |
+| 모바일 프로젝트 서버 시트 버튼 (`host-resources.tsx`, `app-shell.tsx`) | `testid:host-resources-sheet-trigger` | 모바일 폭(768px 미만)이고 연결이 유지되며 과부하 알림은 없지만 `source === "project"` 서버가 1개 이상 로드됐을 때 보인다. | 누르면 `host-resources-sheet`가 열리고 허용된 프로젝트 서버 목록만 표시한다(복사 버튼 없음). |
+| 실행 중인 서버 머리줄 (`host-resources.tsx`, `right-panel.tsx`) | `testid:host-servers-toggle` | 우측 스택 개요나 `host-resources-sheet` 안에서 표시할 서버가 1개 이상일 때 보인다(0개일 때는 `"없음"`만 표시하고 비활성). | 누르면 서버 목록을 펼치거나 접는다. 현재 프로젝트 서버가 있으면 기본 펼침 상태다. |
+| 실행 중인 서버 줄 (`host-resources.tsx`) | `testid:host-server-row`, `testid:host-server-copy`, `testid:host-servers-more` | `host-servers-toggle`이 펼쳐져 있을 때 보인다. `host-server-copy`는 데스크톱 폭(768px 이상)에서만 보이고, `host-servers-more`는 4개 이상일 때만 보인다. | `host-server-row`는 `source === "project"`(세션 워크벤치 활성)면 앱 안 브라우저 패널을 열고, `agent`/`host`면 새 브라우저 창(`noopener,noreferrer`)을 연다. `host-server-copy`는 `server.url`을 클립보드에 복사한다. `host-servers-more`는 앞의 3개 이후 목록을 펼치거나 접는다. |

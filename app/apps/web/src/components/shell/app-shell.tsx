@@ -43,6 +43,7 @@ import { useUiStore } from "@/stores/ui";
 import { AmbientStatusFooter, AmbientTopBar, UnifiedHeaderProvider } from "./ambient-bar";
 import { CommandPalette } from "./command-palette";
 import { HostDisconnectBanner, HostModeBanner } from "./host-mode-banner";
+import { HostResourcesBar } from "./host-resources";
 import { LiveEffects } from "./live-effects";
 import { MobileBottomNav, MobileNavButton, MobileNavDrawer } from "./mobile-nav";
 import { ProjectTitleMenu } from "./project-title-menu";
@@ -204,6 +205,10 @@ function Workspace() {
     isSettingsRoute && !shellChrome.isPhone ? "route-footer" : shellChrome.bottomChrome;
   const hasUnifiedThreadHeader = unifiedHeaderCount > 0;
   const inlineDockOpen = Boolean(panel && rightPanelLayout.mode === "inline" && layout.rightOpen);
+  const rightOverviewVisible = Boolean(
+    panel && !inlineDockOpen && !viewport.phone && viewportWidth >= 1181,
+  );
+  const activeHostProjectId = currentSession?.projectId ?? routeProject?.id;
   const dockWide =
     inlineDockOpen &&
     rightPanelLayout.mode === "inline" &&
@@ -283,6 +288,13 @@ function Workspace() {
             )}
             <HostDisconnectBanner />
             <HostModeBanner />
+            <HostResourcesBar
+              rightOverviewVisible={rightOverviewVisible}
+              inlineDockOpen={inlineDockOpen}
+              sessionId={panel}
+              currentProjectId={activeHostProjectId}
+              hasWorkbench={hasWorkbench}
+            />
             <UpdateBanner />
             <AfHoldBanner globalOnly />
             <AfUnregisteredScopesBanner />
