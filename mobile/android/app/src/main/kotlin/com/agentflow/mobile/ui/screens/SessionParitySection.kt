@@ -91,7 +91,7 @@ internal fun toolApprovalBlockedReason(
     nowMs: Long,
     authExpired: Boolean = false,
 ): String = when {
-    authExpired -> projectSessionLockNoticeText(ProjectSessionComposerLockReason.AUTH_EXPIRED)
+    authExpired -> ""
     offline -> "연결이 끊겨 지금은 답할 수 없어요. 다시 연결되면 답할 수 있어요."
     !ParityPermissionPolicy.isWritable(scope) -> "이 기기는 보기만 할 수 있어요. 답하려면 승인·검토 권한으로 다시 연결해 주세요."
     ParityPermissionPolicy.isExpired(approval.expiresAt, nowMs) -> "답할 시간이 지났어요."
@@ -183,11 +183,14 @@ fun SessionToolApprovalsSection(
                     modifier = Modifier.testTag("tool-approval-input-${approval.approvalId}"),
                 )
                 if (!canApprove) {
-                    Text(
-                        toolApprovalBlockedReason(approval, scope, offline, nowMs, authExpired),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = tokens.fg3,
-                    )
+                    val reason = toolApprovalBlockedReason(approval, scope, offline, nowMs, authExpired)
+                    if (reason.isNotBlank()) {
+                        Text(
+                            reason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.fg3,
+                        )
+                    }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                     PrimaryActionButton(

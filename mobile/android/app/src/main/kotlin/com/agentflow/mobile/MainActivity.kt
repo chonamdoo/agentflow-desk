@@ -174,6 +174,7 @@ class MainActivity : FragmentActivity() {
                                     onResult = onResult,
                                 )
                             },
+                            devicePrefs = devicePrefs,
                         )
                     }
                     NotificationDeepLinkGateOverlay(
