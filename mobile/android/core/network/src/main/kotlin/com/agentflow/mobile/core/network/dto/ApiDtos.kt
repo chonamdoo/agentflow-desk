@@ -78,6 +78,7 @@ data class BotDto(
     val provider: String? = null,
     val model: String? = null,
     val writeMode: String? = null,
+    val projectId: String? = null,
 )
 
 @Serializable

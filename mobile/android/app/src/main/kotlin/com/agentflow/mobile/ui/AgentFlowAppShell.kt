@@ -1572,8 +1572,25 @@ fun AgentFlowAppShell(
                             .map { it.blockId }
                             .distinct()
                     }
+                    val crossProjectBlocked = com.agentflow.mobile.viewmodel.isCrossProjectBot(
+                        botProjectId = bot?.projectId,
+                        currentHostProjectId = currentHostProjectId,
+                    )
                     LaunchedEffect(activeHost, key.botId) {
                         botParityViewModel.bind(activeHost, key.botId)
+                    }
+                    LaunchedEffect(
+                        activeHost,
+                        key.botId,
+                        snapshot?.estop?.active,
+                        crossProjectBlocked,
+                        effectiveHostStatus?.mode,
+                    ) {
+                        botParityViewModel.updateDashboardGuards(
+                            estopActive = snapshot?.estop?.active == true,
+                            crossProjectBlocked = crossProjectBlocked,
+                            hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                        )
                     }
                     LaunchedEffect(key.botId, checklistBlockIds) {
                         botParityViewModel.syncChecklistBlockIds(checklistBlockIds)
@@ -1637,6 +1654,10 @@ fun AgentFlowAppShell(
                                     onPageVisible = botParityViewModel::pageVisible,
                                     onRevokePage = botParityViewModel::revokePage,
                                     onConfirmDashboard = { sha -> botParityViewModel.confirmDashboard(sha) },
+                                    onPreviewDashboard = botParityViewModel::previewDashboardGoalAndFirstMilestone,
+                                    onRecordMetric = botParityViewModel::recordMetric,
+                                    onDeleteDashboard = botParityViewModel::deleteDashboard,
+                                    onRestoreDashboard = botParityViewModel::restoreDashboard,
                                     onConfirmDecision = botParityViewModel::confirmDecision,
                                     onEditMemoryDraft = botParityViewModel::editMemoryDraft,
                                     onSaveMemoryDraft = botParityViewModel::saveMemoryDraft,

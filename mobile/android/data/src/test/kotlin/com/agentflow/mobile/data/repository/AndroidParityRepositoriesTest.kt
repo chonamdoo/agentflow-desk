@@ -2,7 +2,9 @@ package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
 import com.agentflow.mobile.core.model.BotDashboardEvidence
+import com.agentflow.mobile.core.model.BotDashboardMetricDraft
 import com.agentflow.mobile.core.model.BotDashboardMilestoneDraft
+import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotMemoryDraft
 import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.HostProfile
@@ -689,6 +691,85 @@ class AndroidParityRepositoriesTest {
             val settled = h.sessionRepo.respondToQuestion(h.host, "s1", "r1", answers).exceptionOrNull() as ParityFailureException
             assertEquals(409, settled.httpStatus)
             assertEquals("끝난 턴입니다", settled.message)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun dashboardMetricsDeleteAndRestoreCallExpectedRoutesAndPreserveUnknownValues() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val readonly = Harness(server, scope = MobileScope.MOBILE_READONLY.wire)
+            assertEquals(
+                "readonly_forbidden",
+                (readonly.botRepo.recordDashboardMetrics(
+                    readonly.host,
+                    "b1",
+                    listOf(BotDashboardMetricDraft("m1", "대기", null, "건")),
+                ).exceptionOrNull() as ParityFailureException).code,
+            )
+            assertEquals(
+                "readonly_forbidden",
+                (readonly.botRepo.deleteDashboard(readonly.host, "b1").exceptionOrNull() as ParityFailureException).code,
+            )
+            assertEquals(
+                "readonly_forbidden",
+                (readonly.botRepo.restoreDashboard(readonly.host, "b1").exceptionOrNull() as ParityFailureException).code,
+            )
+            assertEquals(0, server.requestCount)
+
+            val h = Harness(server)
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"botId":"b1","metrics":[{"metricId":"m1","label":"대기","value":null,"valueState":"unknown","isZero":false,"unit":"건","updatedAt":null,"staleAfterSec":60,"freshness":"unknown","stale":false}],"deduplicatedEvents":0,"freshness":"unknown","stale":false}""",
+                ),
+            )
+            val saved = h.botRepo.recordDashboardMetrics(
+                h.host,
+                "b1",
+                listOf(BotDashboardMetricDraft("m1", "대기", null, "건")),
+            ).getOrThrow()
+            val metricReq = server.takeRequest()
+            assertEquals("POST /api/bots/b1/dashboard/metrics", "${metricReq.method} ${metricReq.path}")
+            assertTrue(metricReq.body.readUtf8().contains(""""value":null"""))
+            assertNull(saved.single().value)
+            assertEquals("unknown", saved.single().valueState)
+
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"ok":true,"botId":"b1","state":"deleted","deletedAt":100,"canRestore":true}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"botId":"b1","state":"deleted","starterQuestions":[],"confirmedVersion":1,"codingComplete":false,"deletedAt":100,"canRestore":true}""",
+                ),
+            )
+            val deleted = h.botRepo.deleteDashboard(h.host, "b1").getOrThrow()
+            assertTrue(deleted is BotDashboardSnapshot.Deleted)
+            val deleteReq = server.takeRequest()
+            assertEquals("POST /api/bots/b1/dashboard/delete", "${deleteReq.method} ${deleteReq.path}")
+            val deleteReloadReq = server.takeRequest()
+            assertEquals("GET /api/bots/b1/dashboard", "${deleteReloadReq.method} ${deleteReloadReq.path}")
+
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"ok":true,"botId":"b1","restored":true,"confirmedVersion":1}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"botId":"b1","state":"confirmed","starterQuestions":[],"confirmedVersion":1,"codingComplete":false,"goal":"g","milestones":[],"metrics":[],"decisionItems":[],"pendingApprovalsCount":0,"staleAfterSec":60,"freshness":"unknown","stale":false,"completionTruth":"bot_milestone"}""",
+                ),
+            )
+            val restored = h.botRepo.restoreDashboard(h.host, "b1").getOrThrow()
+            assertTrue(restored is BotDashboardSnapshot.Active)
+            val restoreReq = server.takeRequest()
+            assertEquals("POST /api/bots/b1/dashboard/restore", "${restoreReq.method} ${restoreReq.path}")
+            val restoreReloadReq = server.takeRequest()
+            assertEquals("GET /api/bots/b1/dashboard", "${restoreReloadReq.method} ${restoreReloadReq.path}")
         } finally {
             server.shutdown()
         }
