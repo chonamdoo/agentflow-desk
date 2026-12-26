@@ -118,6 +118,21 @@ pub struct MaterialRef {
     pub kind: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectApiSelection {
+    pub harness: String,
+    pub model: Option<String>,
+    pub account_id: Option<String>,
+    pub conflict: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotRuntimeSelection {
+    Unchanged,
+    InstalledConflict,
+    DirectApi(DirectApiSelection),
+}
+
 impl MaterialRef {
     pub fn from_payload(payload: &Value) -> Result<Option<Self>, DbError> {
         match payload.get(MATERIAL_REF_KEY) {

@@ -1,5 +1,6 @@
 import type { Session, WorkTasksView } from "@codeden/contracts";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { toast } from "sonner";
 import { describe, expect, it, vi } from "vitest";
 import {
   ArchiveSessionDialog,
@@ -439,6 +440,8 @@ describe("archive and project removal with open work tasks (#2778)", () => {
       stop: vi.fn(),
       archived: false,
       archive,
+      unarchiveBlockedReason: null,
+      unarchivePending: false,
       unarchive: vi.fn(),
       canDelete: false,
       deleteBlocked: null,
@@ -520,5 +523,158 @@ describe("archive and project removal with open work tasks (#2778)", () => {
     await waitFor(() => {
       expect(screen.queryByTestId("archive-retry-stop-btn")).toBeNull();
     });
+  });
+
+  it("announces kept_changes with unpushed container work via announceArchive warning toast", async () => {
+    const warnSpy = vi.spyOn(toast, "warning");
+    try {
+      const { client, snapshot, project, baseSession } = await createWorkTasksClient();
+      const pmSession: Session = {
+        ...baseSession,
+        id: "pm-kept-unpushed",
+        role: "pm",
+        title: "Unpushed PM",
+        status: "idle",
+        archivedAt: null,
+      };
+      const nextSnapshot = { ...snapshot, sessions: [pmSession] };
+      client.getSnapshot = vi.fn().mockResolvedValue(nextSnapshot);
+      client.getSessionWorkTasks = vi
+        .fn()
+        .mockResolvedValue(makeWorkTasksView(pmSession.id, project.id, []));
+      const archiveSession = vi
+        .fn()
+        .mockResolvedValueOnce({
+          session: { ...pmSession, archivedAt: new Date().toISOString() },
+          worktree: {
+            status: "kept_changes" as const,
+            message: "Unpushed commits remain",
+            unpushed: {
+              current: "feat/demo",
+              uncommitted: 1,
+              branches: [{ name: "feat/demo", commits: 2 }],
+              stashes: 0,
+            },
+          },
+        })
+        .mockResolvedValueOnce({
+          session: { ...pmSession, archivedAt: new Date().toISOString() },
+          worktree: { status: "removed" as const, message: null },
+        });
+      client.archiveSession = archiveSession;
+
+      const rendered = renderWithClient(
+        <ArchiveSessionDialog
+          sessionId={pmSession.id}
+          projectId={project.id}
+          title={pmSession.title ?? pmSession.purpose}
+          session={pmSession}
+          open
+          onOpenChange={() => undefined}
+        />,
+        client,
+        { withRouter: true },
+      );
+      rendered.queryClient.setQueryData(snapshotKey, nextSnapshot);
+
+      const dialog = await screen.findByTestId(`delete-task-dialog-${pmSession.id}`);
+      const confirmBtn = within(dialog).getByTestId("confirm-task-delete-btn") as HTMLButtonElement;
+      await waitFor(() => {
+        expect(confirmBtn.disabled).toBe(false);
+      });
+      fireEvent.click(confirmBtn);
+
+      await waitFor(() => {
+        expect(warnSpy).toHaveBeenCalledWith(
+          "Session archived. Its container was kept: it holds work that isn't pushed.",
+          expect.objectContaining({
+            action: expect.objectContaining({ label: "Push the branch first" }),
+            cancel: expect.objectContaining({ label: "Delete anyway" }),
+          }),
+        );
+      });
+      const options = warnSpy.mock.calls.at(-1)?.[1] as { cancel?: { onClick?: () => void } };
+      options.cancel?.onClick?.();
+      await waitFor(() => {
+        expect(archiveSession).toHaveBeenCalledWith(pmSession.id, { force: true });
+      });
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("announces failed worktree removal via announceArchive warning toast and retries with workTasks", async () => {
+    const warnSpy = vi.spyOn(toast, "warning");
+    try {
+      const { client, snapshot, project, baseSession } = await createWorkTasksClient();
+      const pmSession: Session = {
+        ...baseSession,
+        id: "pm-worktree-failed",
+        role: "pm",
+        title: "Failed worktree PM",
+        status: "idle",
+        archivedAt: null,
+      };
+      const nextSnapshot = { ...snapshot, sessions: [pmSession] };
+      client.getSnapshot = vi.fn().mockResolvedValue(nextSnapshot);
+      client.getSessionWorkTasks = vi
+        .fn()
+        .mockResolvedValue(
+          makeWorkTasksView(pmSession.id, project.id, [
+            { id: "task-f", title: "Active task", status: "running", sessionId: "wt-f" },
+          ]),
+        );
+      const archiveSession = vi
+        .fn()
+        .mockResolvedValueOnce({
+          session: { ...pmSession, archivedAt: new Date().toISOString() },
+          worktree: {
+            status: "failed" as const,
+            message: "Permission denied",
+          },
+        })
+        .mockResolvedValueOnce({
+          session: { ...pmSession, archivedAt: new Date().toISOString() },
+          worktree: { status: "removed" as const, message: null },
+        });
+      client.archiveSession = archiveSession;
+
+      const rendered = renderWithClient(
+        <ArchiveSessionDialog
+          sessionId={pmSession.id}
+          projectId={project.id}
+          title={pmSession.title ?? pmSession.purpose}
+          session={pmSession}
+          open
+          onOpenChange={() => undefined}
+        />,
+        client,
+        { withRouter: true },
+      );
+      rendered.queryClient.setQueryData(snapshotKey, nextSnapshot);
+
+      const dialog = await screen.findByTestId(`delete-task-dialog-${pmSession.id}`);
+      fireEvent.click(await within(dialog).findByTestId("archive-stop-work-tasks-btn"));
+
+      await waitFor(() => {
+        expect(warnSpy).toHaveBeenCalledWith(
+          "Session archived, but its worktree couldn't be removed yet",
+          expect.objectContaining({
+            description: "Permission denied",
+            action: expect.objectContaining({ label: "Try again" }),
+          }),
+        );
+      });
+      const options = warnSpy.mock.calls.at(-1)?.[1] as { action?: { onClick?: () => void } };
+      options.action?.onClick?.();
+      await waitFor(() => {
+        expect(archiveSession).toHaveBeenLastCalledWith(pmSession.id, {
+          force: false,
+          workTasks: "stop",
+        });
+      });
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

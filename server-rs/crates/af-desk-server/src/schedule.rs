@@ -29,6 +29,7 @@ use crate::lsp_manager::LspManager;
 use crate::power_gate::{BeforeDeliveryGate, PowerGate};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::runtime_state::BotRuntimeState;
+use crate::schedule_text::{self, Change};
 #[cfg(test)]
 use crate::timezone::budget_periods;
 pub use crate::timezone::resolve_timezone_offset;
@@ -1439,6 +1440,103 @@ pub async fn handle_calendar_route(
 
 /// Parses a Korean or English natural-language schedule sentence into structured routine fields.
 pub fn parse_natural_language_schedule(
+    raw_text: &str,
+    tz_offset_minutes: i32,
+    now_ms: i64,
+) -> Result<Value, String> {
+    let mut parsed = read_schedule_words(raw_text, tz_offset_minutes, now_ms)?;
+    if parsed["relativeMinutes"].is_null() {
+        revise_from_edge_words(raw_text.trim(), &mut parsed)?;
+    }
+    Ok(parsed)
+}
+
+fn revise_from_edge_words(text: &str, parsed: &mut Value) -> Result<(), String> {
+    let lower = text.to_ascii_lowercase();
+    let clock = extract_clock_time(text, &lower);
+    let fell_back = clock.is_none() && parsed["scheduleMode"] == "daily";
+    let already_monthly = parsed["scheduleMode"] == "monthly";
+    let Some(revision) = schedule_text::revise(text, clock.is_some(), fell_back, already_monthly)
+        .map_err(|reason| reason.message().to_string())?
+    else {
+        return Ok(());
+    };
+    let (hour, minute) = clock.unwrap_or((9, 0));
+    let mut time_of_day = json!(format!("{hour:02}:{minute:02}"));
+    let mut days_of_week = Value::Null;
+    let mut day_of_month = Value::Null;
+    let mut summary = None;
+    let (mode, cron) = match revision.change {
+        Change::Weekly(days) => {
+            let weekdays = days == [1, 2, 3, 4, 5];
+            days_of_week = json!(days);
+            if weekdays {
+                ("weekdays", format!("{minute} {hour} * * 1-5"))
+            } else {
+                (
+                    "weekly",
+                    format!("{minute} {hour} * * {}", day_field(&days)),
+                )
+            }
+        }
+        Change::Monthly(days) => match days.as_slice() {
+            [day] => {
+                day_of_month = json!(day);
+                ("monthly", format!("{minute} {hour} {day} * *"))
+            }
+            _ => {
+                let labels: Vec<String> = days.iter().map(ToString::to_string).collect();
+                summary = Some(format!("매월 {}일 {hour:02}:{minute:02}", labels.join("·")));
+                time_of_day = Value::Null;
+                (
+                    "custom",
+                    format!("{minute} {hour} {} * *", day_field(&days)),
+                )
+            }
+        },
+        Change::Yearly { month, day } => {
+            summary = Some(format!("매년 {month}월 {day}일 {hour:02}:{minute:02}"));
+            time_of_day = Value::Null;
+            ("custom", format!("{minute} {hour} {day} {month} *"))
+        }
+        Change::Interval { minute, hour, days } => {
+            time_of_day = Value::Null;
+            let week = days.map_or_else(|| "*".to_string(), |days| day_field(&days));
+            ("custom", format!("{minute} {hour} * * {week}"))
+        }
+    };
+    if parsed["cron"] == cron.as_str() {
+        return Ok(());
+    }
+    let meta = json!({
+        "scheduleMode": mode,
+        "timeOfDay": time_of_day,
+        "daysOfWeek": days_of_week,
+        "dayOfMonth": day_of_month,
+        "cron": cron,
+        "timezone": parsed["timezone"],
+        "deepDrill": parsed["deepDrill"],
+    });
+    let (title, prompt_md) = derive_title_and_prompt(text, &revision.task);
+    parsed["title"] = json!(title);
+    parsed["promptMd"] = json!(prompt_md);
+    parsed["scheduleSummary"] = json!(summary.unwrap_or_else(|| format_schedule_summary(&meta)));
+    parsed["scheduleMode"] = json!(mode);
+    parsed["timeOfDay"] = time_of_day;
+    parsed["daysOfWeek"] = days_of_week;
+    parsed["dayOfMonth"] = day_of_month;
+    parsed["cron"] = json!(cron);
+    Ok(())
+}
+
+fn day_field(days: &[u32]) -> String {
+    days.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn read_schedule_words(
     raw_text: &str,
     tz_offset_minutes: i32,
     now_ms: i64,
@@ -5014,6 +5112,924 @@ mod tests {
 
         assert!(parse_natural_language_schedule("   ", 540, now).is_err());
         assert!(parse_natural_language_schedule(&"a".repeat(4097), 540, now).is_err());
+    }
+
+    #[test]
+    fn parse_natural_language_schedule_reads_day_lists_ranges_and_yearly_dates() {
+        let now = ts_ms("2026-12-04T00:10:00+09:00");
+        let cases = [
+            ("월수금 7시 운동", "weekly", "0 7 * * 1,3,5"),
+            ("월수금마다 7시 운동", "weekly", "0 7 * * 1,3,5"),
+            ("화목 저녁 8시 영어 공부", "weekly", "0 20 * * 2,4"),
+            ("매주 월수금 7시 운동", "weekly", "0 7 * * 1,3,5"),
+            ("매주 화목 저녁 8시 영어 공부", "weekly", "0 20 * * 2,4"),
+            ("매주 화목 영어 공부", "weekly", "0 9 * * 2,4"),
+            ("매주 월수금마다 7시 운동", "weekly", "0 7 * * 1,3,5"),
+            ("매월 15일 한 번 9시 정산", "monthly", "0 9 15 * *"),
+            ("월, 수, 금 9시 점검", "weekly", "0 9 * * 1,3,5"),
+            ("월·수·금 9시 점검", "weekly", "0 9 * * 1,3,5"),
+            ("월~금 9시 출근 알림", "weekdays", "0 9 * * 1-5"),
+            ("월요일부터 금요일까지 9시 점검", "weekdays", "0 9 * * 1-5"),
+            ("월부터 수까지 9시 점검", "weekly", "0 9 * * 1,2,3"),
+            ("주말 10시 청소", "weekly", "0 10 * * 0,6"),
+            ("매주 주말 10시 청소", "weekly", "0 10 * * 0,6"),
+            ("주말 제외 9시 점검", "weekdays", "0 9 * * 1-5"),
+            ("매일 평일 9시 점검", "weekdays", "0 9 * * 1-5"),
+            ("월요일 9시와 목요일 9시 점검", "weekly", "0 9 * * 1,4"),
+            ("일주일에 한 번 9시 정리", "weekly", "0 9 * * 1"),
+            ("매월 1일과 15일 9시 정산", "custom", "0 9 1,15 * *"),
+            ("매년 12월 25일 9시 인사", "custom", "0 9 25 12 *"),
+            ("12월25일마다 9시 인사", "custom", "0 9 25 12 *"),
+            ("매시간 서버 확인", "custom", "0 * * * *"),
+            ("매시 30분 서버 확인", "custom", "30 * * * *"),
+            ("평일 30분마다 서버 확인", "custom", "*/30 * * * 1,2,3,4,5"),
+            ("mon-fri at 9am standup", "weekdays", "0 9 * * 1-5"),
+            ("monday to friday at 9am standup", "weekdays", "0 9 * * 1-5"),
+            ("every mon, wed, fri at 7am gym", "weekly", "0 7 * * 1,3,5"),
+            ("weekends at 10am cleanup", "weekly", "0 10 * * 0,6"),
+            ("every week at 9am review", "weekly", "0 9 * * 1"),
+            (
+                "yearly on december 25 at 9am greet",
+                "custom",
+                "0 9 25 12 *",
+            ),
+            ("every december 25 at 9am greet", "custom", "0 9 25 12 *"),
+            (
+                "every month on the 5th at 9am billing",
+                "monthly",
+                "0 9 5 * *",
+            ),
+            ("hourly server check", "custom", "0 * * * *"),
+            ("월요일과 수요일 9시 점검", "weekly", "0 9 * * 1,3"),
+            ("화요일과 목요일 8시 영어 공부", "weekly", "0 8 * * 2,4"),
+            ("월요일, 수요일, 금요일 9시 회의", "weekly", "0 9 * * 1,3,5"),
+            ("월요일 수요일 9시 점검", "weekly", "0 9 * * 1,3"),
+            ("월요일 및 수요일 9시 점검", "weekly", "0 9 * * 1,3"),
+            ("월요일 · 수요일 9시 점검", "weekly", "0 9 * * 1,3"),
+            ("월과 수 9시 점검", "weekly", "0 9 * * 1,3"),
+            ("월 수 금 9시 운동", "weekly", "0 9 * * 1,3,5"),
+            ("월 · 수 · 금 9시 운동", "weekly", "0 9 * * 1,3,5"),
+            ("매주 일,월 9시 정리", "weekly", "0 9 * * 0,1"),
+            ("매주 수,월 9시 정리", "weekly", "0 9 * * 1,3"),
+            ("일, 수, 금 9시 점검", "weekly", "0 9 * * 0,3,5"),
+            ("매주 월,수,금요일 9시 회의", "weekly", "0 9 * * 1,3,5"),
+            ("월, 수, 금요일 9시 점검", "weekly", "0 9 * * 1,3,5"),
+            ("monday and wednesday at 9am sync", "weekly", "0 9 * * 1,3"),
+            (
+                "monday, wednesday, friday at 7am gym",
+                "weekly",
+                "0 7 * * 1,3,5",
+            ),
+            ("mon and wed at 9am sync", "weekly", "0 9 * * 1,3"),
+            ("mon/wed/fri at 9am sync", "weekly", "0 9 * * 1,3,5"),
+            ("tue & thu at 9am sync", "weekly", "0 9 * * 2,4"),
+            ("매월 1,15일 9시 정산", "custom", "0 9 1,15 * *"),
+            ("매월 1, 15일 9시 정산", "custom", "0 9 1,15 * *"),
+            ("매월 1~5일 9시 점검", "custom", "0 9 1,2,3,4,5 * *"),
+            ("60분마다 점검", "custom", "0 * * * *"),
+            ("30분마다 평일 서버 확인", "custom", "*/30 * * * 1,2,3,4,5"),
+            ("24시간마다 점검", "daily", "0 9 * * *"),
+        ];
+        for (text, mode, cron) in cases {
+            let parsed = parse_natural_language_schedule(text, 540, now)
+                .unwrap_or_else(|err| panic!("{text}: {err}"));
+            assert_eq!(parsed["scheduleMode"], mode, "{text}");
+            assert_eq!(parsed["cron"], cron, "{text}");
+            assert!(ParsedCron::parse(cron).is_ok(), "{text}");
+        }
+        let yearly = parse_natural_language_schedule("매년 12월 25일 9시 성탄 인사", 540, now)
+            .expect("parse yearly");
+        assert_eq!(yearly["scheduleSummary"], "매년 12월 25일 09:00");
+        assert_eq!(yearly["title"], "성탄 인사");
+        let listed = parse_natural_language_schedule("월수금 7시 운동 기록", 540, now)
+            .expect("parse compact days");
+        assert_eq!(listed["daysOfWeek"], serde_json::json!([1, 3, 5]));
+        assert_eq!(listed["scheduleSummary"], "매주 월·수·금 07:00");
+        assert_eq!(listed["title"], "운동 기록");
+    }
+
+    #[test]
+    fn parse_natural_language_schedule_rejects_what_it_cannot_repeat() {
+        let now = ts_ms("2026-12-04T00:10:00+09:00");
+        let cases = [
+            ("내일 오후 3시에 회의 준비", "한 번만"),
+            ("내일 오후3시 회의 준비", "한 번만"),
+            ("내일오후3시 회의 준비", "한 번만"),
+            ("모레 아침 9시 보고", "한 번만"),
+            ("오늘 저녁 7시 장보기", "한 번만"),
+            ("금일 9시 마감 확인", "한 번만"),
+            ("12월 25일 9시 인사", "한 번만"),
+            ("12월25일 9시 인사", "한 번만"),
+            ("12/25 9시 인사", "한 번만"),
+            ("2027-01-05 9시 점검", "한 번만"),
+            ("25일 9시 정산", "한 번만"),
+            ("다음 주 월요일 10시 발표", "한 번만"),
+            ("이번 주 금요일 5시 마감", "한 번만"),
+            ("3일 뒤 9시 확인", "한 번만"),
+            ("일주일 후에 확인", "한 번만"),
+            ("9시에 한 번만 알려 줘", "한 번만"),
+            ("tomorrow at 3pm prepare the meeting", "한 번만"),
+            ("remind me tomorrow", "한 번만"),
+            ("on december 25 at 9am greet", "한 번만"),
+            ("dec 25 9am greet", "한 번만"),
+            ("next monday at 10am demo", "한 번만"),
+            ("in 3 days check the build", "한 번만"),
+            ("격주 월요일 10시 정리", "격주"),
+            ("매주 월요일 격주로 10시 정리", "격주"),
+            ("격일 9시 점검", "격주"),
+            ("2주마다 월요일 10시 정리", "격주"),
+            ("두 주에 한 번 10시 정리", "격주"),
+            ("3일마다 9시 점검", "격주"),
+            ("이틀에 한 번 9시 점검", "격주"),
+            ("3개월마다 9시 정산", "격주"),
+            ("분기마다 9시 정산", "격주"),
+            ("90분마다 점검", "격주"),
+            ("48시간마다 점검", "격주"),
+            ("every other monday at 10am sync", "격주"),
+            ("every 2 weeks at 10am sync", "격주"),
+            ("biweekly monday 10am sync", "격주"),
+            ("매월 말일 9시 정산", "말일"),
+            ("매월 마지막 날 9시 정산", "말일"),
+            ("매월 첫째 주 월요일 9시 회의", "말일"),
+            ("매월 마지막 주 금요일 9시 회의", "말일"),
+            ("first monday of every month at 9am", "말일"),
+            ("last day of every month at 9am", "말일"),
+            ("평일 9시 공휴일 제외 점검", "공휴일"),
+            ("영업일마다 9시 점검", "공휴일"),
+            ("every business day at 9am check", "공휴일"),
+            ("12월 25일부터 매일 9시 점검", "시작하는 날"),
+            ("월요일 제외 매일 9시 점검", "빼는 요일"),
+            ("일주일에 세 번 9시 운동", "몇 번만"),
+            ("주 3회 9시 운동", "몇 번만"),
+            ("매년 9시 점검", "매년"),
+            ("매년 2월 30일 9시 점검", "매년"),
+            ("매년 12월 25일과 1월 1일 9시 인사", "매년"),
+            ("두 시간마다 서버 확인", "간격"),
+            ("한 시간마다 점검", "간격"),
+            ("두시간마다 점검", "간격"),
+            ("매분 확인", "간격"),
+            ("시간마다 확인", "간격"),
+            ("30분에 한 번 점검", "간격"),
+            ("10분 간격으로 확인", "간격"),
+            ("every 90 minutes check", "간격"),
+            ("every minute check", "간격"),
+            ("내일부터 2시간마다 서버 확인", "시작하는 날"),
+            ("12월 25일부터 평일 30분마다 서버 확인", "시작하는 날"),
+            ("9시부터 18시까지 매시간 확인", "시작하는 날"),
+            ("공휴일 제외 평일 30분마다 서버 확인", "공휴일"),
+            ("내일 30분마다 확인", "한 번만"),
+            ("말일 9시 정산", "말일"),
+            ("월말에 정산", "말일"),
+            ("매월말 9시 정산", "말일"),
+            ("매월말일 9시 정산", "말일"),
+            ("12월 25일 금요일 9시 인사", "한 번만"),
+            ("12월 25일(금) 9시 인사", "한 번만"),
+            ("내일 월요일 9시 회의", "한 번만"),
+            ("내일(금) 9시 회의", "한 번만"),
+            ("내일오후3시🎉 회의 준비", "한 번만"),
+        ];
+        for (text, reason) in cases {
+            match parse_natural_language_schedule(text, 540, now) {
+                Ok(parsed) => panic!("{text}: accepted as {}", parsed["cron"]),
+                Err(err) => assert!(err.contains(reason), "{text}: {err}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_natural_language_schedule_keeps_task_words_out_of_the_cycle() {
+        let now = ts_ms("2026-12-04T00:10:00+09:00");
+        let cases = [
+            ("9시 PR 요약", "daily", "0 9 * * *"),
+            ("아무거나", "daily", "0 9 * * *"),
+            ("매일 9시 🚀 배포 점검", "daily", "0 9 * * *"),
+            ("2027-🚀1-05 9시 점검", "daily", "0 9 * * *"),
+            ("월(수)금🔥 7시 운동", "daily", "0 7 * * *"),
+            ("매일 9시 12월 매출 요약", "daily", "0 9 * * *"),
+            ("매일 9시 12월 25일 행사 준비물 점검", "daily", "0 9 * * *"),
+            ("내일 할 일 정리 매일 밤 10시", "daily", "0 22 * * *"),
+            ("밤 10시에 내일 할 일 정리", "daily", "0 22 * * *"),
+            ("내일 할 일 정리 밤 10시", "daily", "0 22 * * *"),
+            ("9시 오늘의 매출 요약", "daily", "0 9 * * *"),
+            ("매일 9시 격주 회의록 정리", "daily", "0 9 * * *"),
+            ("매일 9시 주말 행사 정리", "daily", "0 9 * * *"),
+            ("매일 9시 월말 정산 준비", "daily", "0 9 * * *"),
+            ("매일 9시 3일 뒤 만료되는 계정 확인", "daily", "0 9 * * *"),
+            ("수금 내역 9시 정리", "daily", "0 9 * * *"),
+            ("9시 토목 공사 일지", "daily", "0 9 * * *"),
+            ("매일 9시 매시간 매출 집계 정리", "daily", "0 9 * * *"),
+            (
+                "every day at 9am check the hourly report",
+                "daily",
+                "0 9 * * *",
+            ),
+            (
+                "every monday at 9am review hourly metrics",
+                "weekly",
+                "0 9 * * 1",
+            ),
+            ("every hour check weekday traffic", "custom", "0 * * * *"),
+            ("매일 9시 2주마다 바뀌는 당번 알려 줘", "daily", "0 9 * * *"),
+            ("9시 3일 뒤 만료되는 계정 확인", "daily", "0 9 * * *"),
+            ("9시 나중에 읽을 글 정리", "daily", "0 9 * * *"),
+            ("매일 9시 이따 할 일 정리", "daily", "0 9 * * *"),
+            ("9시 곧 만료될 인증서 확인", "daily", "0 9 * * *"),
+            ("9시에 한 일 후속 정리", "daily", "0 9 * * *"),
+            (
+                "check invoices due in 3 days every monday 9am",
+                "weekly",
+                "0 9 * * 1",
+            ),
+            (
+                "매일 9시 3개월마다 갱신하는 인증서 확인",
+                "daily",
+                "0 9 * * *",
+            ),
+            ("금일 매출 요약 9시", "daily", "0 9 * * *"),
+            ("월요일 9시 일 정리", "weekly", "0 9 * * 1"),
+            ("매일 9시 화목한 팀 소식", "daily", "0 9 * * *"),
+            (
+                "매월 작업일 제외 15일 오전 8시 리포트",
+                "monthly",
+                "0 8 15 * *",
+            ),
+            ("매주 월요일 9시 매일 매출 취합", "weekly", "0 9 * * 1"),
+            (
+                "every day at 9am summarize tomorrow's tasks",
+                "daily",
+                "0 9 * * *",
+            ),
+            ("at 9am send today's report", "daily", "0 9 * * *"),
+            (
+                "every monday at 9am summarize the daily standup",
+                "weekly",
+                "0 9 * * 1",
+            ),
+            (
+                "every day at 9am review the next week's plan",
+                "daily",
+                "0 9 * * *",
+            ),
+            (
+                "every day at 9am check biweekly report",
+                "daily",
+                "0 9 * * *",
+            ),
+        ];
+        for (text, mode, cron) in cases {
+            let parsed = parse_natural_language_schedule(text, 540, now)
+                .unwrap_or_else(|err| panic!("{text}: {err}"));
+            assert_eq!(parsed["scheduleMode"], mode, "{text}");
+            assert_eq!(parsed["cron"], cron, "{text}");
+            assert_eq!(parsed["relativeMinutes"], serde_json::Value::Null, "{text}");
+        }
+        let delayed = parse_natural_language_schedule("30분 뒤에 매일 보고 확인", 540, now)
+            .expect("parse delay before task words");
+        assert_eq!(delayed["relativeMinutes"], 30);
+    }
+
+    fn schedule_reading(text: &str) -> String {
+        let now = ts_ms("2026-12-04T00:10:00+09:00");
+        parse_natural_language_schedule(text, 540, now).map_or_else(
+            |_| "refused".to_string(),
+            |parsed| match parsed["relativeMinutes"].as_i64() {
+                Some(minutes) => format!("delayed {minutes}"),
+                None => parsed["cron"].as_str().unwrap_or_default().to_string(),
+            },
+        )
+    }
+
+    #[test]
+    fn parse_natural_language_schedule_keeps_the_readings_it_already_had() {
+        let korean_times = [
+            ("9시", "0 9"),
+            ("9시 30분", "30 9"),
+            ("오후 2시 30분", "30 14"),
+            ("아침 9시", "0 9"),
+        ];
+        let korean_tasks = [
+            "PR 요약",
+            "오늘까지 해야 할 일 알려 줘",
+            "내일까지 보내야 할 메일 정리",
+            "한 번 확인해 줘",
+            "매시간 집계 정리",
+            "월말 정산 준비",
+            "평일 매출 요약",
+            "3일 뒤 만료되는 계정 확인",
+            "하루 뒤 만료될 계정 확인",
+            "후속 조치 확인",
+        ];
+        let english_times = [
+            ("9am", "0 9"),
+            ("9 am", "0 9"),
+            ("9:30am", "30 9"),
+            ("9:30 pm", "30 21"),
+        ];
+        let english_tasks = [
+            "check build",
+            "review the hourly report",
+            "send today's report",
+            "list certificates expiring in 30 days",
+            "write standup notes",
+            "check the weekday report",
+        ];
+        let misread = std::collections::HashMap::from([
+            ("매일 9시 평일 매출 요약", "0 9 * * 1-5"),
+            ("매일 9시 30분 평일 매출 요약", "30 9 * * 1-5"),
+            ("매일 9시 30분 후속 조치 확인", "delayed 30"),
+            ("매일 오후 2시 30분 평일 매출 요약", "30 14 * * 1-5"),
+            ("매일 오후 2시 30분 후속 조치 확인", "delayed 30"),
+            ("매일 아침 9시 평일 매출 요약", "0 9 * * 1-5"),
+            ("매주 월요일 9시 평일 매출 요약", "0 9 * * 1-5"),
+            ("매주 월요일 9시 30분 평일 매출 요약", "30 9 * * 1-5"),
+            ("매주 월요일 9시 30분 후속 조치 확인", "delayed 30"),
+            ("매주 월요일 오후 2시 30분 평일 매출 요약", "30 14 * * 1-5"),
+            ("매주 월요일 오후 2시 30분 후속 조치 확인", "delayed 30"),
+            ("매주 월요일 아침 9시 평일 매출 요약", "0 9 * * 1-5"),
+            ("평일 9시 30분 후속 조치 확인", "delayed 30"),
+            ("평일 오후 2시 30분 후속 조치 확인", "delayed 30"),
+            ("월요일 9시와 목요일 9시 평일 매출 요약", "0 9 * * 1-5"),
+            (
+                "월요일 9시 30분과 목요일 9시 30분 평일 매출 요약",
+                "30 9 * * 1-5",
+            ),
+            (
+                "월요일 9시 30분과 목요일 9시 30분 후속 조치 확인",
+                "delayed 30",
+            ),
+            (
+                "월요일 오후 2시 30분과 목요일 오후 2시 30분 평일 매출 요약",
+                "30 14 * * 1-5",
+            ),
+            (
+                "월요일 오후 2시 30분과 목요일 오후 2시 30분 후속 조치 확인",
+                "delayed 30",
+            ),
+            (
+                "월요일 아침 9시와 목요일 아침 9시 평일 매출 요약",
+                "0 9 * * 1-5",
+            ),
+            ("매월 15일 9시 30분 후속 조치 확인", "delayed 30"),
+            ("매월 15일 오후 2시 30분 후속 조치 확인", "delayed 30"),
+            ("every day at 9am check the weekday report", "0 9 * * 1-5"),
+            ("every day at 9 am check the weekday report", "0 9 * * 1-5"),
+            (
+                "every day at 9:30am check the weekday report",
+                "30 9 * * 1-5",
+            ),
+            (
+                "every day at 9:30 pm check the weekday report",
+                "30 21 * * 1-5",
+            ),
+            (
+                "every monday at 9am check the weekday report",
+                "0 9 * * 1-5",
+            ),
+            (
+                "every monday at 9 am check the weekday report",
+                "0 9 * * 1-5",
+            ),
+            (
+                "every monday at 9:30am check the weekday report",
+                "30 9 * * 1-5",
+            ),
+            (
+                "every monday at 9:30 pm check the weekday report",
+                "30 21 * * 1-5",
+            ),
+            (
+                "monday at 9am and thursday at 9am check the weekday report",
+                "0 9 * * 1-5",
+            ),
+            (
+                "monday at 9 am and thursday at 9 am check the weekday report",
+                "0 9 * * 1-5",
+            ),
+            (
+                "monday at 9:30am and thursday at 9:30am check the weekday report",
+                "30 9 * * 1-5",
+            ),
+            (
+                "monday at 9:30 pm and thursday at 9:30 pm check the weekday report",
+                "30 21 * * 1-5",
+            ),
+        ]);
+        let mut cases = Vec::new();
+        for (time, at) in korean_times {
+            let and = if time.ends_with('시') { "와" } else { "과" };
+            for task in korean_tasks {
+                cases.push((format!("매일 {time} {task}"), format!("{at} * * *")));
+                cases.push((format!("매주 월요일 {time} {task}"), format!("{at} * * 1")));
+                cases.push((format!("평일 {time} {task}"), format!("{at} * * 1-5")));
+                cases.push((
+                    format!("월요일 {time}{and} 목요일 {time} {task}"),
+                    format!("{at} * * 1,4"),
+                ));
+                cases.push((format!("매월 15일 {time} {task}"), format!("{at} 15 * *")));
+            }
+        }
+        for (time, at) in english_times {
+            for task in english_tasks {
+                cases.push((format!("every day at {time} {task}"), format!("{at} * * *")));
+                cases.push((
+                    format!("every monday at {time} {task}"),
+                    format!("{at} * * 1"),
+                ));
+                cases.push((
+                    format!("every weekday at {time} {task}"),
+                    format!("{at} * * 1-5"),
+                ));
+                cases.push((
+                    format!("monday at {time} and thursday at {time} {task}"),
+                    format!("{at} * * 1,4"),
+                ));
+            }
+        }
+        assert_eq!(cases.len(), 296);
+        let changed: Vec<String> = cases
+            .iter()
+            .filter_map(|(text, cron)| {
+                let want = misread.get(text.as_str()).copied().unwrap_or(cron);
+                let got = schedule_reading(text);
+                (got != want).then(|| format!("{text}: want {want}, got {got}"))
+            })
+            .collect();
+        assert!(
+            changed.is_empty(),
+            "{} readings changed\n{}",
+            changed.len(),
+            changed.join("\n")
+        );
+    }
+
+    #[test]
+    fn parse_natural_language_schedule_reads_the_reviewed_sentences() {
+        let cases = [
+            (
+                "월요일 9시 30분과 목요일 9시 30분 회의",
+                "30 9 * * 1,4",
+                "30 9 * * 1,4",
+            ),
+            (
+                "monday at 9 am and thursday at 9 am sync",
+                "0 9 * * 1,4",
+                "0 9 * * 1,4",
+            ),
+            (
+                "hourly metrics report every monday at 9am",
+                "0 9 * * 1",
+                "0 9 * * 1",
+            ),
+            ("매시간 매출 집계 매일 9시 정리", "0 9 * * *", "0 9 * * *"),
+            ("send the hourly report at 9am", "0 9 * * *", "0 9 * * *"),
+            (
+                "daily standup every weekday at 9am",
+                "0 9 * * 1-5",
+                "0 9 * * 1-5",
+            ),
+            (
+                "daily standup every monday at 9am",
+                "0 9 * * 1",
+                "0 9 * * 1",
+            ),
+            ("매일 9시 평일만 실행해 줘", "0 9 * * 1-5", "0 9 * * 1-5"),
+            ("매일 9시 주말 제외하고 점검", "0 9 * * *", "0 9 * * 1-5"),
+            (
+                "every day at 9am except weekends",
+                "0 9 * * *",
+                "0 9 * * 1-5",
+            ),
+            (
+                "매일 9시 30분에 한 번 확인해 줘",
+                "30 9 * * *",
+                "30 9 * * *",
+            ),
+            (
+                "매주 월요일 오후 2시 30분에 한번 점검",
+                "30 14 * * 1",
+                "30 14 * * 1",
+            ),
+            (
+                "매일 9시 오늘까지 해야 할 일 알려 줘",
+                "0 9 * * *",
+                "0 9 * * *",
+            ),
+            (
+                "매주 월요일 9시 내일까지 해야 할 일 정리",
+                "0 9 * * 1",
+                "0 9 * * 1",
+            ),
+            (
+                "매일 9시 오늘까지 보내야 할 메일 정리",
+                "0 9 * * *",
+                "0 9 * * *",
+            ),
+            ("9시 하루 뒤 만료될 계정 확인", "0 9 * * *", "0 9 * * *"),
+            (
+                "at 9am list certificates expiring in 30 days",
+                "0 9 * * *",
+                "0 9 * * *",
+            ),
+            ("매 30분 서버 확인", "0 9 * * *", "0 9 * * *"),
+            ("every half hour check the server", "0 9 * * *", "0 9 * * *"),
+            ("every 30m check", "0 9 * * *", "0 9 * * *"),
+            (
+                "every 30 minutes on weekdays check",
+                "*/30 * * * *",
+                "*/30 * * * 1,2,3,4,5",
+            ),
+            ("내일 오후 3시 평일 매출 요약", "0 15 * * 1-5", "refused"),
+            ("12월 25일 9시 평일 일정 확인", "0 9 * * 1-5", "refused"),
+            (
+                "tomorrow at 3pm check the weekday report",
+                "0 15 * * 1-5",
+                "refused",
+            ),
+            ("30분 뒤에 서버 평일 매출 확인", "delayed 30", "delayed 30"),
+            (
+                "in 30 minutes check the weekday dashboard",
+                "delayed 30",
+                "delayed 30",
+            ),
+            ("30분 뒤 끝나는 작업 매일 확인", "delayed 30", "delayed 30"),
+            (
+                "30분 뒤에 매일 공휴일 제외 점검",
+                "delayed 30",
+                "delayed 30",
+            ),
+            (
+                "30분 뒤에 매일 월요일 제외 점검",
+                "delayed 30",
+                "delayed 30",
+            ),
+            (
+                "30분 뒤에 매일 12월 25일까지 점검",
+                "delayed 30",
+                "delayed 30",
+            ),
+            ("30분 뒤에 매일 격주로 점검", "delayed 30", "delayed 30"),
+            ("30분 뒤에 매일 평일 점검", "delayed 30", "delayed 30"),
+            ("30분 뒤에 매일 2시간마다 점검", "delayed 30", "delayed 30"),
+            ("월, 수, 금마다 9시 점검", "0 9 * * *", "0 9 * * 1,3,5"),
+            ("매주 월, 수, 금마다 9시 점검", "0 9 * * 1", "0 9 * * 1,3,5"),
+            ("월, 수, 금에 9시 점검", "0 9 * * *", "0 9 * * 1,3,5"),
+            ("월, 수, 금과 일 9시 점검", "0 9 * * *", "0 9 * * 0,1,3,5"),
+            ("주말 30분마다 서버 확인", "*/30 * * * *", "*/30 * * * 0,6"),
+            ("월요일 30분마다 서버 확인", "*/30 * * * *", "*/30 * * * 1"),
+            ("화목 30분마다 서버 확인", "*/30 * * * *", "*/30 * * * 2,4"),
+            (
+                "monday every 30 minutes check",
+                "*/30 * * * *",
+                "*/30 * * * 1",
+            ),
+            (
+                "매주 월요일 9시 2시간마다 갱신되는 지표 확인",
+                "0 */2 * * *",
+                "0 */2 * * *",
+            ),
+            (
+                "every day at 9am check reports updated every 15 minutes",
+                "*/15 * * * *",
+                "*/15 * * * *",
+            ),
+            ("9시 발주중인 품목 확인", "0 9 * * 1-5", "0 9 * * 1-5"),
+            ("9시 외주중인 디자인 검토", "0 9 * * 1-5", "0 9 * * 1-5"),
+            ("9시 천장에 매달린 센서 점검", "0 9 1 * *", "0 9 1 * *"),
+            ("매주말 10시 청소", "0 10 * * 1", "0 10 * * 0,6"),
+            ("every day at 9am until december 25", "0 9 * * *", "refused"),
+            (
+                "from december 25 every day at 9am check",
+                "0 9 * * *",
+                "refused",
+            ),
+            ("월요일부터 매일 9시 점검", "0 9 * * 1", "refused"),
+            ("금요일까지 매일 9시 점검", "0 9 * * 5", "refused"),
+            ("금요일까지 9시 점검", "0 9 * * 5", "refused"),
+            ("매시, 30분 서버 확인", "0 9 * * *", "30 * * * *"),
+            ("60분마다 10분 보고 정리", "0 9 * * *", "0 * * * *"),
+            ("매월 1일 · 15일 9시 정산", "0 9 1 * *", "0 9 1,15 * *"),
+            ("월요일과 수요일 9시 점검", "0 9 * * 1,3", "0 9 * * 1,3"),
+            (
+                "월요일, 수요일, 금요일 9시 회의",
+                "0 9 * * 1,3,5",
+                "0 9 * * 1,3,5",
+            ),
+            ("monday and wednesday at 9am", "0 9 * * 1,3", "0 9 * * 1,3"),
+            (
+                "매주 월,수,금요일 9시 회의",
+                "0 9 * * 1,3,5",
+                "0 9 * * 1,3,5",
+            ),
+            ("매주 월,수요일 9시", "0 9 * * 1,3", "0 9 * * 1,3"),
+            ("매주 일,월 9시 정리", "0 9 * * 0,1", "0 9 * * 0,1"),
+            ("매주 수,월 9시", "0 9 * * 1,3", "0 9 * * 1,3"),
+            ("매일 9시 매시간 매출 집계 정리", "0 9 * * *", "0 9 * * *"),
+            (
+                "every day at 9am check the hourly report",
+                "0 9 * * *",
+                "0 9 * * *",
+            ),
+            (
+                "every monday at 9am review hourly metrics",
+                "0 9 * * 1",
+                "0 9 * * 1",
+            ),
+            ("두 시간마다 서버 확인", "0 9 * * *", "refused"),
+            ("한 시간마다 점검", "0 9 * * *", "refused"),
+            ("60분마다 점검", "0 9 * * *", "0 * * * *"),
+            ("매분 확인", "0 9 * * *", "refused"),
+            ("시간마다 확인", "0 9 * * *", "refused"),
+            ("두시간마다 점검", "0 9 * * *", "refused"),
+            ("30분에 한 번 점검", "0 9 * * *", "refused"),
+            ("10분 간격으로 확인", "0 9 * * *", "refused"),
+            ("every 90 minutes check", "0 9 * * *", "refused"),
+            ("every minute check", "0 9 * * *", "refused"),
+            ("내일부터 2시간마다 서버 확인", "0 */2 * * *", "refused"),
+            ("말일 9시 정산", "0 9 * * *", "refused"),
+            ("매월말 9시 정산", "0 9 1 * *", "refused"),
+            ("매월말일 9시 정산", "0 9 1 * *", "refused"),
+            ("매월 1,15일 9시 정산", "0 9 15 * *", "0 9 1,15 * *"),
+            ("매월 1~5일 9시 점검", "0 9 5 * *", "0 9 1,2,3,4,5 * *"),
+            ("매년 12월 25일과 1월 1일 9시 인사", "0 9 * * *", "refused"),
+            (
+                "매일 9시 2주마다 바뀌는 당번 알려 줘",
+                "0 9 * * *",
+                "0 9 * * *",
+            ),
+            (
+                "매일 9시 3개월마다 갱신하는 인증서 확인",
+                "0 9 * * *",
+                "0 9 * * *",
+            ),
+            ("30분 뒤 확인", "delayed 30", "delayed 30"),
+            (
+                "화요일과 목요일 8시 영어 공부",
+                "0 8 * * 2,4",
+                "0 8 * * 2,4",
+            ),
+            (
+                "monday, wednesday, friday at 7am gym",
+                "0 7 * * 1,3,5",
+                "0 7 * * 1,3,5",
+            ),
+            (
+                "monday and thursday at 9am sync",
+                "0 9 * * 1,4",
+                "0 9 * * 1,4",
+            ),
+            ("매주 일,수,금 9시 점검", "0 9 * * 0,3,5", "0 9 * * 0,3,5"),
+            ("매주 금,월 9시 점검", "0 9 * * 1,5", "0 9 * * 1,5"),
+            ("일, 수, 금 9시 점검", "0 9 * * *", "0 9 * * 0,3,5"),
+            ("월,수,금요일 9시 점검", "0 9 * * 5", "0 9 * * 1,3,5"),
+            ("내일 30분마다 확인", "*/30 * * * *", "refused"),
+            (
+                "공휴일 제외 평일 30분마다 서버 확인",
+                "*/30 * * * *",
+                "refused",
+            ),
+            (
+                "12월 25일부터 평일 30분마다 서버 확인",
+                "*/30 * * * *",
+                "refused",
+            ),
+            ("매일 9시 매시간 매출 요약", "0 9 * * *", "0 9 * * *"),
+            (
+                "every day at 9am check hourly logs",
+                "0 9 * * *",
+                "0 9 * * *",
+            ),
+            (
+                "every hour check weekday traffic",
+                "0 9 * * 1-5",
+                "0 * * * *",
+            ),
+            ("매시30분 서버 확인", "0 9 * * *", "30 * * * *"),
+            ("hourly, server check", "0 9 * * *", "0 * * * *"),
+            ("every 48 hours check", "0 9 * * *", "refused"),
+            (
+                "every day at 9am check build in 30 minutes",
+                "delayed 30",
+                "delayed 30",
+            ),
+            (
+                "every monday at 9am verify deploy in 2 hours",
+                "delayed 120",
+                "delayed 120",
+            ),
+            ("12월 25일 금요일 9시 인사", "0 9 * * 5", "refused"),
+            ("내일 월요일 9시 회의", "0 9 * * 1", "refused"),
+            ("12월 25일(금) 9시 인사", "0 9 * * *", "refused"),
+            ("내일(금) 9시 회의", "0 9 * * *", "refused"),
+            ("매출을 두 시간마다 확인해 줘", "0 9 * * *", "refused"),
+            (
+                "please check the server every two hours",
+                "0 9 * * *",
+                "refused",
+            ),
+            ("30분 뒤에 알려 줘", "delayed 30", "delayed 30"),
+            ("in 30 minutes check the server", "delayed 30", "delayed 30"),
+            ("월~금 9시 출근 알림", "0 9 * * *", "0 9 * * 1-5"),
+            ("오늘 할 일 정리", "0 9 * * *", "0 9 * * *"),
+            ("내일 회의 알려 줘", "0 9 * * *", "0 9 * * *"),
+            ("25일 급여 정산", "0 9 * * *", "0 9 * * *"),
+            ("주말 행사 정리", "0 9 * * *", "0 9 * * *"),
+            ("분기 보고서 정리", "0 9 * * *", "0 9 * * *"),
+            ("수금 내역 9시 정리", "0 9 * * *", "0 9 * * *"),
+            ("9시 토목 공사 일지", "0 9 * * *", "0 9 * * *"),
+        ];
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter_map(|(text, before, want)| {
+                let got = schedule_reading(text);
+                (got != *want).then(|| format!("{text}: want {want}, got {got}, was {before}"))
+            })
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{} readings wrong\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    #[test]
+    fn parse_natural_language_schedule_reads_everyday_sentences() {
+        let cases = [
+            ("내일 할 일 매일 저녁 9시에 알려 줘", "0 21 * * *"),
+            ("오늘 할 일 매일 아침 9시에 알려 줘", "0 9 * * *"),
+            ("오늘 일정 9시에 알려 줘", "0 9 * * *"),
+            ("오늘 일정 매일 아침 8시 알림", "0 8 * * *"),
+            ("내일 날씨 저녁 9시에 알려 줘", "0 21 * * *"),
+            ("내일 날씨 밤 10시", "0 22 * * *"),
+            ("내일 회의 자료 평일 오후 6시에 정리", "0 18 * * 1-5"),
+            ("내일 배포할 것 매일 오후 5시 확인", "0 17 * * *"),
+            ("오늘 매출 밤 11시 정리", "0 23 * * *"),
+            ("오늘 커밋 요약 매일 밤 11시", "0 23 * * *"),
+            ("금일 매출 매일 오후 6시 보고", "0 18 * * *"),
+            ("금일 실적 오후 6시에 보고", "0 18 * * *"),
+            ("이번 주 매출 매주 금요일 5시 정리", "0 5 * * 5"),
+            ("다음 주 일정 매주 금요일 5시에 정리", "0 5 * * 5"),
+            ("이번 주 할 일 매주 월요일 9시 정리", "0 9 * * 1"),
+            ("지난주 매출 매주 월요일 9시 요약", "0 9 * * 1"),
+            ("다음 주 회의 준비 금요일마다 4시", "0 4 * * 5"),
+            ("25일 급여 확인 매월 20일 9시", "0 9 20 * *"),
+            ("말일 정산 준비 매월 25일 10시", "0 10 25 * *"),
+            ("첫째 주 보고서 매월 5일 9시", "0 9 5 * *"),
+            ("월말 정산 매월 28일 9시", "0 9 28 * *"),
+            ("격주 회의록 매주 월요일 9시 정리", "0 9 * * 1"),
+            ("분기 실적 매월 1일 9시 확인", "0 9 1 * *"),
+            ("공휴일 목록 매월 1일 9시 확인", "0 9 1 * *"),
+            ("매일 9시에 한 번 확인", "0 9 * * *"),
+            ("하루에 한 번 9시 점검", "0 9 * * *"),
+            ("매일 한 번 9시 점검", "0 9 * * *"),
+            ("하루 한 번 점검", "0 9 * * *"),
+            ("한 번에 하나씩 매일 9시 정리", "0 9 * * *"),
+            ("30분에 한 번씩 확인", "refused"),
+            ("매일 아침 9시 30분 회의록 정리", "30 9 * * *"),
+            ("월 매출 9시 정리", "0 9 * * *"),
+            ("월 매출 매일 9시 정리", "0 9 * * *"),
+            ("일 매출 9시 정리", "0 9 * * *"),
+            ("수 많은 메일 9시 정리", "0 9 * * *"),
+            ("금 시세 9시 확인", "0 9 * * *"),
+            ("금 시세 매일 9시 확인", "0 9 * * *"),
+            ("금 가격 매시간 확인", "0 9 * * *"),
+            ("토 일 10시 청소", "0 10 * * 0,6"),
+            ("화 목 8시 영어", "0 8 * * 2,4"),
+            ("일일 보고 9시", "0 9 * * *"),
+            ("일일 매출 보고 매일 18시", "0 18 * * *"),
+            ("일간 보고 9시 정리", "0 9 * * *"),
+            ("주간 보고 매주 금요일 17시", "0 17 * * 5"),
+            ("주간 보고 금요일 17시", "0 17 * * 5"),
+            ("월간 보고 매월 1일 9시", "0 9 1 * *"),
+            ("월간 보고 9시 정리", "0 9 * * *"),
+            ("12월 매출 매일 9시 정리", "0 9 * * *"),
+            ("12월 25일 행사 준비 매일 9시 확인", "0 9 * * *"),
+            ("12/25 행사 매일 9시 확인", "0 9 * * *"),
+            ("2027-01-05 배포 준비 매일 9시 확인", "0 9 * * *"),
+            ("today's tasks every day at 9am", "0 9 * * *"),
+            ("tomorrow's meetings every day at 6pm", "0 18 * * *"),
+            ("send tomorrow's agenda daily at 6pm", "0 18 * * *"),
+            ("next week's plan every friday at 4pm", "0 16 * * 5"),
+            (
+                "summarize this week's PRs every friday at 5pm",
+                "0 17 * * 5",
+            ),
+            ("first thing every morning at 8am check mail", "0 8 * * *"),
+            ("last week's sales every monday at 9am", "0 9 * * 1"),
+            ("once a day at 9am check", "0 9 * * *"),
+            ("once a week on monday at 9am check", "0 9 * * 1"),
+            ("every day at 9am check the build once", "0 9 * * *"),
+            ("at 9am every day", "0 9 * * *"),
+            ("every morning at 7am", "0 7 * * *"),
+            ("9am standup", "0 9 * * *"),
+            ("every 2 hours check", "0 */2 * * *"),
+            ("every hour", "0 * * * *"),
+            ("매일 9시부터 18시까지 매시간 확인", "refused"),
+            ("평일 9시부터 회의 준비", "0 9 * * 1-5"),
+            ("9시부터 매일 점검", "0 9 * * *"),
+            ("매주 월요일부터 금요일까지 9시 점검", "0 9 * * 1-5"),
+            ("매일 오전 9시와 오후 6시 점검", "0 21 * * *"),
+            ("평일 오전 9시 30분 PR 요약", "30 9 * * 1-5"),
+            (
+                "매일 밤 10시 딥드릴로 업스트림 기능 비교 분석",
+                "0 22 * * *",
+            ),
+            ("매일 자정 백업", "0 9 * * *"),
+            ("매일 정오 점검", "0 9 * * *"),
+            ("매월 첫날 9시 정산", "0 9 1 * *"),
+            ("2시간마다 바뀌는 환율 확인", "0 */2 * * *"),
+            ("매일 24시간 지난 이슈 정리", "0 9 * * *"),
+            ("3일 지난 PR 매일 9시 정리", "0 9 * * *"),
+            ("3일마다 바뀌는 비밀번호 확인 매일 9시", "0 9 * * *"),
+            ("일주일 지난 브랜치 매주 월요일 9시 정리", "0 9 * * 1"),
+            ("일주일 동안 쌓인 메일 매주 월요일 9시 정리", "0 9 * * 1"),
+            ("한 달 지난 파일 매월 1일 9시 정리", "0 9 1 * *"),
+            ("12/25 행사 준비 9시 확인", "0 9 * * *"),
+            ("12월 25일 행사 준비 9시 확인", "0 9 * * *"),
+            ("2027-01-05 배포 준비 9시 확인", "0 9 * * *"),
+            ("2027년 1월 5일 배포 준비 매일 9시 확인", "0 9 * * *"),
+            ("1/4 분기 매출 매일 9시 정리", "0 9 * * *"),
+            ("3/4 분기 실적 매월 1일 9시 확인", "0 9 1 * *"),
+            ("4/4 분기 실적 매주 월요일 9시 확인", "0 9 * * 1"),
+            ("1/3 지점 매출 9시 정리", "0 9 * * *"),
+            ("2/3 정족수 9시 확인", "0 9 * * *"),
+            ("12/25 release check every day at 9am", "0 9 * * *"),
+            ("2027-01-05 release check every day at 9am", "0 9 * * *"),
+            ("dec 25 release check every day at 9am", "0 9 * * *"),
+            ("9시 12/25 행사 확인", "0 9 * * *"),
+            ("매일 9시 12/25 행사 확인", "0 9 * * *"),
+            ("매일 9시 2027-01-05 배포 확인", "0 9 * * *"),
+            ("25일 급여 매일 9시 확인", "0 9 * * *"),
+            ("3일 뒤 마감 매일 9시 확인", "0 9 * * *"),
+            ("일주일 후 배포 매일 9시 확인", "0 9 * * *"),
+            ("월요일 배포 매일 9시 확인", "0 9 * * 1"),
+            ("월수금 운동 기록 매일 9시 정리", "0 9 * * *"),
+            ("화목 수업 자료 매일 9시 정리", "0 9 * * *"),
+            ("주말 매출 매일 9시 정리", "0 9 * * *"),
+            ("토 일 매출 매주 월요일 9시 정리", "0 9 * * 1"),
+            ("월 수 금 수업 매일 9시 확인", "0 9 * * *"),
+            ("매출 정리 9시 월수금", "0 9 * * 1,3,5"),
+            ("회의록 정리 9시 12/25", "refused"),
+            ("점검 9시 내일", "refused"),
+        ];
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter_map(|(text, want)| {
+                let got = schedule_reading(text);
+                (got != *want).then(|| format!("{text}: want {want}, got {got}"))
+            })
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{} readings wrong\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    #[test]
+    fn parse_natural_language_schedule_round1_review_hardening() {
+        let now = ts_ms("2026-12-04T00:10:00+09:00");
+
+        for pathological in [
+            "at ".repeat(1365),
+            "from ".repeat(819),
+            format!("a {}z", "on ".repeat(1363)),
+        ] {
+            let _ = parse_natural_language_schedule(&pathological, 540, now);
+        }
+
+        for (text, mode, cron) in [
+            ("every month at 9am check", "monthly", "0 9 1 * *"),
+            ("every 1 month at 9am check", "monthly", "0 9 1 * *"),
+            ("1개월마다 9시 점검", "monthly", "0 9 1 * *"),
+            ("1개월마다 점검", "monthly", "0 9 1 * *"),
+            ("1달마다 점검", "monthly", "0 9 1 * *"),
+            ("every 1 month check", "monthly", "0 9 1 * *"),
+            ("every 1 day check", "daily", "0 9 * * *"),
+            ("1:100 check", "daily", "0 9 * * *"),
+            ("99:99 check", "daily", "0 9 * * *"),
+            ("99am check", "daily", "0 9 * * *"),
+        ] {
+            let parsed = parse_natural_language_schedule(text, 540, now)
+                .unwrap_or_else(|err| panic!("{text}: {err}"));
+            assert_eq!(parsed["scheduleMode"], mode, "{text}");
+            assert_eq!(parsed["cron"], cron, "{text}");
+        }
+
+        for (text, reason) in [
+            ("점검 every other", "격주"),
+            ("점검 이틀에 한", "격주"),
+            ("매월 5~1일 9시 정산", "매월 며칠"),
+            ("매월 5~ 9시 정산", "매월 며칠"),
+            ("매월 5 ~ 1일 9시 정산", "매월 며칠"),
+            ("매월 5 ~ 9시 정산", "매월 며칠"),
+        ] {
+            match parse_natural_language_schedule(text, 540, now) {
+                Ok(parsed) => panic!("{text}: accepted as {}", parsed["cron"]),
+                Err(err) => assert!(err.contains(reason), "{text}: {err}"),
+            }
+        }
     }
 
     #[tokio::test]

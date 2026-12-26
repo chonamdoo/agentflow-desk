@@ -1703,7 +1703,10 @@ impl DeskPmBackend {
                 _ => {
                     return Err(PmToolError::new(
                         "unsupported_af_coding_provider",
-                        "af coding workers support only claude or codex; the pinned provider is never substituted",
+                        format!(
+                            "af coding workers support only {}; the pinned provider is never substituted",
+                            super::pm_mcp::coding_providers_label()
+                        ),
                     ));
                 }
             };

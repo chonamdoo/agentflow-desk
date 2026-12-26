@@ -34,4 +34,23 @@ class ReportedTodoRealtimeEventParserTest {
         val raw = """{"type":"agent.item.completed","sessionId":"s1","payload":{"sessionId":"s1","item":{"id":"a1","kind":"assistant_message","text":"끝"}}}"""
         assertTrue(DeskRealtimeEventParser.parseFrame(raw).single() is DeskRealtimeEvent.SessionUpdated)
     }
+
+    @Test
+    fun completedFollowupsItemReachesTheApp() {
+        val raw = """
+            {"type":"events","events":[{"seq":9,"type":"agent.item.completed","sessionId":"s1","payload":{
+              "sessionId":"s1","threadId":"root","turnId":"t2",
+              "item":{"id":"fu:t2","kind":"followups","status":"completed","source":"utility",
+                      "suggestions":[
+                        {"prompt":"테스트를 돌려줘","label":"테스트 실행"},
+                        {"prompt":"요약해줘"}
+                      ]}}}]}
+        """.trimIndent()
+        val event = DeskRealtimeEventParser.parseFrame(raw).single() as DeskRealtimeEvent.SessionFollowupsUpdated
+        assertEquals("s1", event.sessionId)
+        assertEquals("fu:t2", event.followups.itemId)
+        assertEquals(2, event.followups.suggestions.size)
+        assertEquals("테스트 실행", event.followups.suggestions[0].displayText)
+        assertEquals("테스트를 돌려줘", event.followups.suggestions[0].prompt)
+    }
 }

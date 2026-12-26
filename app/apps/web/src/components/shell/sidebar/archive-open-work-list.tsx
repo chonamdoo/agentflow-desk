@@ -1,4 +1,5 @@
 import {
+  type ArchiveSessionResponse,
   extractWorkTasksNotStoppedCount,
   isUnfinishedWorkTask,
   type Session,
@@ -22,9 +23,12 @@ import {
 import { ApiRequestError, type CodeDenClient, useClient } from "@/lib/api";
 import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
+import { isClientDisconnected, offlineActionErrorMessage } from "@/lib/offline-guard";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { announceArchive } from "@/lib/session-actions";
 import { withArchivedSession } from "@/lib/snapshot-reducer";
-import { describeWorktreePreservationReason } from "@/lib/worktree-preservation";
+import { useConnectionStore } from "@/stores/connection";
+import { useUiStore } from "@/stores/ui";
 
 const WORK_TASK_STATUS_LABELS: Readonly<Record<string, string>> = {
   running: "진행 중",
@@ -185,6 +189,7 @@ export function ArchiveSessionDialog({
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const setWorktreeRemovalSessionId = useUiStore((s) => s.setWorktreeRemovalSessionId);
   const [busy, setBusy] = useState(false);
   const [notStoppedCount, setNotStoppedCount] = useState<number | null>(null);
   const capabilities = useCapabilities();
@@ -226,6 +231,70 @@ export function ArchiveSessionDialog({
   const hasOpenWorkTasks = openWorkTasks.length > 0 || notStoppedCount !== null;
   const actionsDisabled = busy || checkingOpenWork || checkError;
 
+  function applyArchivedResult(archived: ArchiveSessionResponse, workTasks?: "stop") {
+    const archivedAt = archived?.session?.archivedAt ?? new Date().toISOString();
+    queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+      s
+        ? withArchivedSession(
+            s,
+            sessionId,
+            archived?.session ? { ...archived.session, archivedAt } : { archivedAt },
+          )
+        : s,
+    );
+    void queryClient.invalidateQueries({ queryKey: snapshotKey });
+    announceArchive(archived, {
+      undo: () => {
+        if (isClientDisconnected()) {
+          toast.error(offlineActionErrorMessage());
+          return;
+        }
+        if (useConnectionStore.getState().viewOnly) {
+          toast.error(t("connection.viewOnlyReadonly"));
+          return;
+        }
+        void client.unarchiveSession(sessionId).then(
+          () => {
+            void queryClient.invalidateQueries({ queryKey: snapshotKey });
+            void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+            toast.success("Session restored to the sidebar");
+          },
+          (error: unknown) => {
+            toast.error(error instanceof Error ? error.message : String(error));
+          },
+        );
+      },
+      retry: () => void rerunArchive(false, workTasks),
+      requestRemoval: () => setWorktreeRemovalSessionId(sessionId),
+      forceContainer: () => void rerunArchive(true, workTasks),
+      push: () => {
+        const branch = archived.worktree?.unpushed?.current;
+        void client.gitPush(sessionId, branch ? { branch } : {}).then(
+          () => rerunArchive(false, workTasks),
+          (error: unknown) => {
+            toast.error("Couldn't push the branch", {
+              description: error instanceof Error ? error.message : String(error),
+            });
+          },
+        );
+      },
+    });
+  }
+
+  async function rerunArchive(force: boolean, workTasks?: "stop") {
+    try {
+      const archived = await client.archiveSession(
+        sessionId,
+        workTasks ? { force, workTasks } : { force },
+      );
+      applyArchivedResult(archived, workTasks);
+    } catch (error) {
+      toast.error(t("sidebar.archiveChatFailed"), {
+        description: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   async function handleArchive(workTasks?: "stop") {
     if (actionsDisabled) return;
     setBusy(true);
@@ -234,44 +303,9 @@ export function ArchiveSessionDialog({
         sessionId,
         workTasks ? { force: false, workTasks } : { force: false },
       );
-      const archivedAt = archived?.session?.archivedAt ?? new Date().toISOString();
-      queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-        s
-          ? withArchivedSession(
-              s,
-              sessionId,
-              archived?.session ? { ...archived.session, archivedAt } : { archivedAt },
-            )
-          : s,
-      );
-      void queryClient.invalidateQueries({ queryKey: snapshotKey });
       setNotStoppedCount(null);
       onOpenChange(false);
-      const { worktree } = archived;
-      const kept =
-        worktree.status === "skipped_external" || worktree.status === "kept_changes"
-          ? describeWorktreePreservationReason(worktree.status, worktree.reason, t)
-          : undefined;
-      const detail = worktree.message?.trim();
-      let description = kept;
-      if (kept && detail && !worktree.reason) description = detail;
-      const unnamed =
-        worktree.reason === "unsafe_worktree" || worktree.reason === "unapproved_repository";
-      if (kept && detail && unnamed) {
-        description = `${kept} ${detail}`;
-      }
-      toast.success(t("sidebar.archiveChatDone"), {
-        description,
-        action: {
-          label: t("sidebar.openArchive"),
-          onClick: () =>
-            void navigate({
-              to: "/projects/$projectId",
-              params: { projectId },
-              search: { tab: "work", archived: true },
-            }),
-        },
-      });
+      applyArchivedResult(archived, workTasks);
       if (active) {
         void navigate({ to: "/projects/$projectId", params: { projectId } });
       }

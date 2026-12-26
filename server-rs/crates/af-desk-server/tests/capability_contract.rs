@@ -111,6 +111,7 @@ const EXPECTED_IDS: &[&str] = &[
     "providers.multi_account_login",
     "skills.sync",
     "sessions.pm_work_tasks",
+    "sessions.inline_reports",
 ];
 
 const BUILD_FEATURE_IDS: &[&str] = &["skills.sync"];
@@ -644,6 +645,10 @@ async fn t1_snapshot_capabilities_list_every_capability_id() {
 
     assert_eq!(
         items["agent_config.hooks_skills_write"],
+        json!({ "state": "unavailable", "reason": "disabled" })
+    );
+    assert_eq!(
+        items["sessions.inline_reports"],
         json!({ "state": "unavailable", "reason": "disabled" })
     );
     assert_eq!(items["agent_config.diff"], json!({ "state": "available" }));

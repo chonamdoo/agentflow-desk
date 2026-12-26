@@ -17,6 +17,7 @@ import { DeleteSessionDialog } from "@/components/thread/delete-session-dialog";
 import { Button } from "@/components/ui/button";
 import { statusTone } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import { isWorkTaskSession } from "@/lib/pm-work-tasks";
 import { useSnapshotData } from "@/lib/queries";
 import { useSessionActions } from "@/lib/session-actions";
 import { cn } from "@/lib/utils";
@@ -512,7 +513,7 @@ export const ProjectGroup = memo(function ProjectGroup({
     fixedOrder: !drag,
   });
   const agents = sessions.filter(
-    (s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s),
+    (s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s) && !isWorkTaskSession(s),
   );
   const pmSessions = forceExpand ? sessions.filter((s) => s.role === "pm" && !s.archivedAt) : [];
   const childTasks = buildChildTasks(project.id, [...agents, ...pmSessions], runs, afCards);
