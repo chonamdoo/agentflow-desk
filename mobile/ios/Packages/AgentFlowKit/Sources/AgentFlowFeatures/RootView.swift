@@ -514,12 +514,17 @@ public struct RootView: View {
                 return
             }
             stores.hostResources.send(.syncActiveHost(hostId: hostId))
+            var sawInitialHostResync = false
             for await event in stores.roomRealtimeClient.streamHostResourcesEvents() {
                 switch event {
                 case .changed(let payload):
                     stores.hostResources.send(.realtimeChanged(hostId: hostId, payload: payload))
                 case .reconnected:
                     stores.hostResources.send(.reconnected)
+                    if sawInitialHostResync, stores.shouldPoll {
+                        stores.refreshData()
+                    }
+                    sawInitialHostResync = true
                 case .disconnected:
                     stores.hostResources.send(.setOffline(true))
                 }
