@@ -439,13 +439,14 @@ internal fun ChatModelPicker(
                                         body = currentResult.exceptionOrNull()?.message.orEmpty(),
                                         tone = NoticeTone.DANGER,
                                     )
+                                    val retryEnabled = enabled && !refreshing && refreshRequest == null
                                     Text(
                                         text = "다시 시도",
                                         style = MaterialTheme.typography.labelLarge,
-                                        color = tokens.ember,
+                                        color = if (retryEnabled) tokens.ember else tokens.fg3,
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(AgentFlowRadius.md))
-                                            .clickable(role = Role.Button) { reloadNonce += 1 }
+                                            .clickable(enabled = retryEnabled, role = Role.Button) { reloadNonce += 1 }
                                             .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u),
                                     )
                                 }
