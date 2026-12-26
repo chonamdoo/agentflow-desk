@@ -881,7 +881,7 @@ async fn spawn_session_turn_end_to_end_delivers_external_mcp_for_claude_codex_an
     )));
     vault
         .set_secret(
-            "mcp.ext-e2e.env.seed1.E2E_TOKEN",
+            "mcp.ext-e2e.env.0123456789abcdef.E2E_TOKEN",
             "live-turn-vault-secret-999",
             af_desk_server::vault::PersistenceMode::MemoryOnly,
         )
@@ -906,7 +906,7 @@ async fn spawn_session_turn_end_to_end_delivers_external_mcp_for_claude_codex_an
             "command": "echo",
             "args": ["ok"]
         },
-        "vaultRefs": { "E2E_TOKEN": "vault:mcp.ext-e2e.env.seed1.E2E_TOKEN" },
+        "vaultRefs": { "E2E_TOKEN": "vault:mcp.ext-e2e.env.0123456789abcdef.E2E_TOKEN" },
         "targetProviders": ["claude", "codex", "agy"],
         "targetBotIds": []
     }))
@@ -2975,7 +2975,7 @@ async fn custom_mcp_round1_legacy_gate_stale_probe_cas_secret_cleanup_and_catalo
             "transport": "stdio",
             "ownerConfirmed": true,
             "specWithoutSecrets": { "type": "stdio", "command": "/usr/bin/true", "args": [] },
-            "vaultRefs": { "TOK": "vault:mcp.non-custom-secret-reset.env.n1.TOK" },
+            "vaultRefs": { "TOK": "vault:mcp.non-custom-secret-reset.env.abcdef0123456789.TOK" },
             "targetProviders": ["claude"],
             "targetBotIds": []
         }))
@@ -3108,6 +3108,200 @@ done
     );
     let race_after = db.get_mcp_install("cas-race").expect("reload race");
     assert_eq!(race_after["lastTestOk"], Value::Null, "{race_after}");
+
+    let del_started_flag = srv.root_dir.join("del-probe-started");
+    let del_release_flag = srv.root_dir.join("del-probe-release");
+    let del_slow_script = srv.root_dir.join("del-slow-mcp.sh");
+    std::fs::write(
+        &del_slow_script,
+        format!(
+            r#"#!/bin/sh
+echo started > "{}"
+i=0
+while [ ! -f "{}" ] && [ "$i" -lt 200 ]; do
+  sleep 0.05
+  i=$((i + 1))
+done
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-03-26","serverInfo":{{"name":"del-slow","version":"1.0.0"}}}}}}\n' ;;
+    *'"method":"tools/list"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{{"name":"ping","description":"Ping","inputSchema":{{"type":"object","properties":{{}}}}}}]}}}}\n'
+      exit 0 ;;
+  esac
+done
+"#,
+            del_started_flag.display(),
+            del_release_flag.display()
+        ),
+    )
+    .expect("write del slow mcp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&del_slow_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod del slow mcp");
+    }
+    let (st_del_seed, del_seed) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "cas-delete-race",
+                "catalogId": "custom",
+                "confirmedByOwner": true,
+                "transport": "stdio",
+                "spec": { "type": "stdio", "command": del_slow_script.display().to_string() }
+            })),
+        )
+        .await;
+    assert_eq!(st_del_seed, StatusCode::CREATED, "{del_seed}");
+    let del_probe_port = srv.port;
+    let del_probe_task = tokio::spawn(async move {
+        let stream = TcpStream::connect(("127.0.0.1", del_probe_port))
+            .await
+            .expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let raw = serde_json::to_vec(&json!({})).expect("encode");
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/mcp-marketplace/installs/cas-delete-race/test")
+            .header(HOST, format!("127.0.0.1:{del_probe_port}"))
+            .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(raw)))
+            .expect("request");
+        let resp = sender.send_request(req).await.expect("send");
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        let val: Value = serde_json::from_slice(&bytes).expect("json");
+        (status, val)
+    });
+    for _ in 0..100 {
+        if del_started_flag.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(del_started_flag.exists(), "delete-race probe must start");
+    let (st_deleted, del_body) = srv
+        .send(
+            Method::DELETE,
+            "/api/mcp-marketplace/installs/cas-delete-race",
+            None,
+        )
+        .await;
+    assert_eq!(st_deleted, StatusCode::OK, "{del_body}");
+    std::fs::write(&del_release_flag, b"go").expect("release del slow probe");
+    let (del_probe_st, del_probe_resp) = del_probe_task.await.expect("del probe join");
+    assert_eq!(del_probe_st, StatusCode::CONFLICT, "{del_probe_resp}");
+    assert_eq!(
+        del_probe_resp["error"]["code"], "mcp_install_changed",
+        "{del_probe_resp}"
+    );
+
+    let long_id = format!("m{}", "x".repeat(62));
+    let long_env = format!("CUSTOM_LONG_ENV_{}", "Y".repeat(30));
+    let long_script = srv.root_dir.join("long-key-mcp.sh");
+    std::fs::write(
+        &long_script,
+        format!(
+            r#"#!/bin/sh
+if [ "${{{long_env}:-}}" != "long-secret-ok" ]; then
+  exit 3
+fi
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-03-26","serverInfo":{{"name":"long-key","version":"1.0.0"}}}}}}\n' ;;
+    *'"method":"tools/list"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{{"name":"ping","description":"Ping","inputSchema":{{"type":"object","properties":{{}}}}}}]}}}}\n'
+      exit 0 ;;
+  esac
+done
+"#
+        ),
+    )
+    .expect("write long key mcp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&long_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod long key mcp");
+    }
+    let mut long_secrets = serde_json::Map::new();
+    long_secrets.insert(long_env.clone(), json!("long-secret-ok"));
+    let (st_long, long_body) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": long_id,
+                "catalogId": "custom",
+                "confirmedByOwner": true,
+                "transport": "stdio",
+                "spec": { "type": "stdio", "command": long_script.display().to_string() },
+                "secrets": long_secrets,
+                "targetProviders": ["claude"],
+                "targetBotIds": []
+            })),
+        )
+        .await;
+    assert_eq!(st_long, StatusCode::CREATED, "{long_body}");
+    let long_key = long_body["install"]["vaultRefs"][&long_env]
+        .as_str()
+        .expect("long vault ref")
+        .strip_prefix("vault:")
+        .expect("vault: prefix");
+    assert!(
+        long_key.len() <= 128,
+        "len={} key={long_key}",
+        long_key.len()
+    );
+    let (st_long_test, long_test_body) = srv
+        .send(
+            Method::POST,
+            &format!("/api/mcp-marketplace/installs/{long_id}/test"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st_long_test, StatusCode::OK, "{long_test_body}");
+    assert_eq!(
+        long_test_body["install"]["lastTestOk"], true,
+        "{long_test_body}"
+    );
+    let full_perm = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::FullBypass,
+        false,
+    );
+    let long_attached = maybe_prepare_external_mcp_installs_with_class_b_off(
+        &db,
+        &srv.data_dir,
+        Some(Arc::clone(&srv.state.vault)),
+        ExternalMcpScope {
+            provider: SupportedProvider::Claude,
+            isolation: IsolationScope::Session,
+            permission: full_perm,
+            bot_id: None,
+        },
+        false,
+    )
+    .await
+    .expect("long id MCP must attach after test");
+    assert!(
+        long_attached
+            .attachment
+            .servers
+            .iter()
+            .any(|s| s.install_id == long_id)
+    );
 
     srv.shutdown();
 }

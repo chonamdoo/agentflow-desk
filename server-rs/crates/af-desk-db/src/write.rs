@@ -1921,7 +1921,6 @@ impl DeskDb {
         discovered_tools: &[Value],
         expected: &McpInstallCasSnapshot,
     ) -> Result<Option<Value>, DbError> {
-        let _ = self.get_mcp_install(install_id)?;
         let now_ms = now_millis();
         let iid = install_id.to_string();
         let err_owned = error.map(ToString::to_string);
@@ -1931,7 +1930,7 @@ impl DeskDb {
         let expected_updated_at = expected.updated_at;
         let expected_spec = expected.spec_without_secrets_json.clone();
         let expected_vault_refs = expected.vault_refs_json.clone();
-        let updated_rows = self.with_conn(|conn| {
+        self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let changed = tx.execute(
                     "UPDATE mcp_marketplace_installs
@@ -1958,13 +1957,12 @@ impl DeskDb {
                         expected_vault_refs,
                     ],
                 )?;
-                Ok(changed)
+                if changed == 0 {
+                    return Ok(None);
+                }
+                query_mcp_install_on_conn(tx, &iid).map(Some)
             })
-        })?;
-        if updated_rows == 0 {
-            return Ok(None);
-        }
-        self.get_mcp_install(install_id).map(Some)
+        })
     }
 
     pub fn update_mcp_install(&self, install_id: &str, patch: &Value) -> Result<Value, DbError> {
