@@ -112,3 +112,6 @@ pub mod tool_schema;
 pub mod work_board;
 pub mod workflow_routine_webhook;
 pub mod write_bots;
+
+#[cfg(test)]
+mod bot_policy_tests;

@@ -335,7 +335,7 @@ public struct SessionWorkItemsSectionView: View {
     }
 
     @State private var viewModel = SessionWorkItemsViewModel()
-    @State private var isExpanded = false
+    @State private var isExpanded: Bool
     @State private var showingCreateSheet = false
     @State private var showingHistorySheet = false
     @State private var pendingVerifyItem: SessionWorkItem?
@@ -352,6 +352,7 @@ public struct SessionWorkItemsSectionView: View {
         isExpired: Bool = false,
         canMutate: Bool,
         refreshTrigger: UInt64 = 0,
+        initiallyExpanded: Bool = false,
         repository: (any SessionWorkItemsRepository)?
     ) {
         self.sessionId = sessionId
@@ -361,6 +362,7 @@ public struct SessionWorkItemsSectionView: View {
         self.isExpired = isExpired
         self.canMutate = canMutate
         self.refreshTrigger = refreshTrigger
+        self._isExpanded = State(initialValue: initiallyExpanded)
         self.repository = repository
     }
 
@@ -732,6 +734,22 @@ public struct SessionWorkItemsSectionView: View {
                 .font(AgentFlowFont.xxxs.weight(.semibold))
                 .foregroundStyle(palette.accent)
                 .frame(minWidth: 44, minHeight: 44)
+            }
+            if item.pinned || item.humanProtected || item.lastEditor != nil {
+                AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
+                    if item.pinned {
+                        KindTag("고정")
+                            .accessibilityIdentifier("session-work-item-pinned-\(item.id)")
+                    }
+                    if item.humanProtected {
+                        KindTag("보호됨")
+                            .accessibilityIdentifier("session-work-item-protected-\(item.id)")
+                    }
+                    if let editor = item.lastEditor {
+                        KindTag(editor.labelKo)
+                            .accessibilityIdentifier("session-work-item-editor-\(item.id)")
+                    }
+                }
             }
             Text(item.title)
                 .font(AgentFlowFont.ui.weight(.semibold))

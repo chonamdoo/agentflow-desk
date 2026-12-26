@@ -35,6 +35,7 @@ pub mod health_studio;
 pub mod inbox;
 pub mod incident_approvals;
 pub mod inline_genui;
+pub mod inline_report;
 mod live_game;
 pub mod liveness;
 pub mod lsp;
@@ -234,6 +235,26 @@ pub use inbox::{
 pub use inline_genui::{
     CHOICE_SELECTED_POINTER, CHOICE_SUBMIT_ACTION, CoreChoiceSurface, InlineGenUiBlock,
     TargetFence, extract_target_fences, is_fence_close, is_target_fence_info, parse_fence_open,
+};
+pub use inline_report::{
+    INLINE_REPORT_MAX_CELL_CHARS, INLINE_REPORT_MAX_COLUMN_CHARS,
+    INLINE_REPORT_MAX_COMPARISON_ITEMS, INLINE_REPORT_MAX_COMPILED_BYTES,
+    INLINE_REPORT_MAX_COMPONENTS, INLINE_REPORT_MAX_INPUT_BYTES, INLINE_REPORT_MAX_KPIS,
+    INLINE_REPORT_MAX_LABEL_CHARS, INLINE_REPORT_MAX_NUMBER, INLINE_REPORT_MAX_PROGRESS_ITEMS,
+    INLINE_REPORT_MAX_PROGRESS_VALUE, INLINE_REPORT_MAX_SOURCE_CHARS,
+    INLINE_REPORT_MAX_TABLE_COLUMNS, INLINE_REPORT_MAX_TABLE_ROWS, INLINE_REPORT_MAX_TITLE_CHARS,
+    INLINE_REPORT_MAX_UNIT_CHARS, INLINE_REPORT_MIN_COMPARISON_ITEMS, INLINE_REPORT_PRESENTATION,
+    INLINE_REPORT_PRESENTATION_PREFIX, INLINE_REPORT_SCHEMA, INLINE_REPORT_VERSION,
+    InlineReportError, InlineReportErrorCode, InlineReportRole, MAX_GENUI_BLOCKS_PER_MESSAGE,
+    MAX_GENUI_BLOCKS_TOTAL_BYTES, ParsedInlineReportBlock, ParsedInlineReportEntry,
+    ParsedReportComparisonItem, ParsedReportData, ParsedReportFallbackTable, ParsedReportKpiItem,
+    ParsedReportProgressItem, ParsedReportTable, REPORT_BAR_BPS_MAX, ReportFallbackReason,
+    bar_bps_fraction, clamp_bar_bps, compile_inline_report_json, compile_inline_report_value,
+    compute_comparison_bar_bps, compute_progress_bar_bps, extract_inline_report_entries,
+    format_progress_percent, format_report_number, format_report_value_unit, format_signed_delta,
+    format_signed_delta_pct, has_inline_report_secret, inline_report_compact_json_bytes,
+    is_decision_inline_block, is_inline_report_entry, is_inline_report_family,
+    is_inline_report_presentation, message_has_decision_inline_block, parse_inline_report_entry,
 };
 pub use liveness::{
     BotWorkloadScope, BrokenStreamKind, NON_CODING_MAX_RECOVERY_ATTEMPTS, PROBE_INTERVAL_MS,
