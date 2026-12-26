@@ -266,7 +266,8 @@ impl StudiosThinkPane {
 
     pub fn set_context(&mut self, client: Option<DeskClient>, cx: &mut Context<Self>) {
         let next_config = client.as_ref().map(|c| c.config().clone());
-        if self.loaded_config != next_config {
+        let config_changed = self.loaded_config != next_config;
+        if config_changed {
             self.read_generation = self.read_generation.wrapping_add(1);
             self.deliverables_generation = self.deliverables_generation.wrapping_add(1);
             self.studios.clear();
@@ -281,6 +282,9 @@ impl StudiosThinkPane {
         }
         self.client = client;
         self.reload(cx);
+        if config_changed && self.client.is_none() {
+            cx.notify();
+        }
     }
 
     /// Seeds fixture records for deterministic tests and measured layout verification.

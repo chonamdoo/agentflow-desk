@@ -2056,7 +2056,7 @@ impl ThreadPane {
         let md_entries = self
             .streaming_md_cache
             .lock()
-            .map(|c| c.entries.len())
+            .map(|c| c.streaming_entry_count())
             .unwrap_or(0);
         (
             self.work_items_order.len(),
@@ -4557,7 +4557,7 @@ impl ThreadPane {
             self.compaction_policy_pending = false;
             self.compaction_threshold_draft_percent = None;
             if let Ok(mut cache) = self.streaming_md_cache.lock() {
-                cache.entries.clear();
+                cache.clear_streaming();
             }
             self.reset_transcript_search();
             self.list_state.reset(0);
@@ -7108,130 +7108,155 @@ pub(crate) fn stabilize_streaming_markdown_tail(tail: &str) -> (String, bool) {
     (out, false)
 }
 
-#[derive(Debug, Clone)]
-struct CachedStreamingHead {
-    head: String,
-    blocks: Vec<MessageBlock>,
-}
+mod streaming_md_cache_mod {
+    use super::{
+        Arc, DefaultHasher, Hash, HashMap, Hasher, MessageBlock, VecDeque, parse_message_blocks,
+        parse_streaming_tail_blocks, split_streaming_markdown_head_tail,
+    };
 
-#[derive(Debug, Clone)]
-struct CachedParsedBlocks {
-    body_len: usize,
-    blocks: Arc<Vec<MessageBlock>>,
-}
+    #[derive(Debug, Clone)]
+    struct CachedStreamingHead {
+        head: String,
+        blocks: Vec<MessageBlock>,
+    }
 
-const STREAMING_MD_CACHE_CAP: usize = 64;
-const PARSED_MD_CACHE_CAP: usize = 128;
+    #[derive(Debug, Clone)]
+    struct CachedParsedBlocks {
+        body_len: usize,
+        blocks: Arc<Vec<MessageBlock>>,
+    }
 
-fn hash_markdown_body(text: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
-    hasher.finish()
-}
+    pub(crate) const STREAMING_MD_CACHE_CAP: usize = 64;
+    const PARSED_MD_CACHE_CAP: usize = 128;
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct StreamingMarkdownCache {
-    entries: HashMap<String, CachedStreamingHead>,
-    lru_order: VecDeque<String>,
-    parsed_entries: HashMap<(String, u64), CachedParsedBlocks>,
-    parsed_lru: VecDeque<(String, u64)>,
-    pub(crate) head_reparse_count: usize,
-    pub(crate) head_cache_hits: usize,
-}
+    fn hash_markdown_body(text: &str) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        hasher.finish()
+    }
 
-impl StreamingMarkdownCache {
-    pub(crate) fn parse_streaming_blocks(
-        &mut self,
-        msg_key: &str,
-        text: &str,
-    ) -> Vec<MessageBlock> {
-        let (head, tail) = split_streaming_markdown_head_tail(text);
-        let mut blocks = if head.is_empty() {
-            Vec::new()
-        } else if let Some(entry) = self.entries.get(msg_key)
-            && entry.head == head
-        {
-            self.head_cache_hits += 1;
-            self.lru_order.retain(|k| k != msg_key);
-            self.lru_order.push_back(msg_key.to_string());
-            entry.blocks.clone()
-        } else {
-            let parsed = parse_message_blocks(head);
-            self.head_reparse_count += 1;
-            if self.entries.contains_key(msg_key) {
+    #[derive(Debug, Clone, Default)]
+    pub(crate) struct StreamingMarkdownCache {
+        entries: HashMap<String, CachedStreamingHead>,
+        lru_order: VecDeque<String>,
+        parsed_entries: HashMap<(String, u64), CachedParsedBlocks>,
+        parsed_lru: VecDeque<(String, u64)>,
+        pub(crate) head_reparse_count: usize,
+        pub(crate) head_cache_hits: usize,
+    }
+
+    impl StreamingMarkdownCache {
+        pub(crate) fn parse_streaming_blocks(
+            &mut self,
+            msg_key: &str,
+            text: &str,
+        ) -> Vec<MessageBlock> {
+            let (head, tail) = split_streaming_markdown_head_tail(text);
+            let mut blocks = if head.is_empty() {
+                Vec::new()
+            } else if let Some(entry) = self.entries.get(msg_key)
+                && entry.head == head
+            {
+                self.head_cache_hits += 1;
                 self.lru_order.retain(|k| k != msg_key);
-            } else if self.entries.len() >= STREAMING_MD_CACHE_CAP {
-                while self.entries.len() >= STREAMING_MD_CACHE_CAP {
-                    if let Some(oldest) = self.lru_order.pop_front() {
-                        self.entries.remove(&oldest);
+                self.lru_order.push_back(msg_key.to_string());
+                entry.blocks.clone()
+            } else {
+                let parsed = parse_message_blocks(head);
+                self.head_reparse_count += 1;
+                if self.entries.contains_key(msg_key) {
+                    self.lru_order.retain(|k| k != msg_key);
+                } else if self.entries.len() >= STREAMING_MD_CACHE_CAP {
+                    while self.entries.len() >= STREAMING_MD_CACHE_CAP {
+                        if let Some(oldest) = self.lru_order.pop_front() {
+                            self.entries.remove(&oldest);
+                        } else {
+                            self.entries.clear();
+                            self.lru_order.clear();
+                            break;
+                        }
+                    }
+                }
+                self.lru_order.push_back(msg_key.to_string());
+                self.entries.insert(
+                    msg_key.to_string(),
+                    CachedStreamingHead {
+                        head: head.to_string(),
+                        blocks: parsed.clone(),
+                    },
+                );
+                parsed
+            };
+
+            if !tail.is_empty() {
+                blocks.extend(parse_streaming_tail_blocks(tail));
+            }
+            blocks
+        }
+
+        pub(crate) fn parse_cached_blocks(
+            &mut self,
+            msg_key: &str,
+            text: &str,
+        ) -> Arc<Vec<MessageBlock>> {
+            let body_hash = hash_markdown_body(text);
+            let key = (msg_key.to_string(), body_hash);
+            if let Some(entry) = self.parsed_entries.get(&key)
+                && entry.body_len == text.len()
+            {
+                self.parsed_lru.retain(|k| k != &key);
+                self.parsed_lru.push_back(key);
+                return Arc::clone(&entry.blocks);
+            }
+            let parsed = Arc::new(parse_message_blocks(text));
+            if self.parsed_entries.contains_key(&key) {
+                self.parsed_lru.retain(|k| k != &key);
+            } else if self.parsed_entries.len() >= PARSED_MD_CACHE_CAP {
+                while self.parsed_entries.len() >= PARSED_MD_CACHE_CAP {
+                    if let Some(oldest) = self.parsed_lru.pop_front() {
+                        self.parsed_entries.remove(&oldest);
                     } else {
-                        self.entries.clear();
+                        self.parsed_entries.clear();
+                        self.parsed_lru.clear();
                         break;
                     }
                 }
             }
-            self.lru_order.push_back(msg_key.to_string());
-            self.entries.insert(
-                msg_key.to_string(),
-                CachedStreamingHead {
-                    head: head.to_string(),
-                    blocks: parsed.clone(),
+            self.parsed_lru.push_back(key.clone());
+            self.parsed_entries.insert(
+                key,
+                CachedParsedBlocks {
+                    body_len: text.len(),
+                    blocks: Arc::clone(&parsed),
                 },
             );
             parsed
-        };
-
-        if !tail.is_empty() {
-            blocks.extend(parse_streaming_tail_blocks(tail));
         }
-        blocks
-    }
 
-    pub(crate) fn parse_cached_blocks(
-        &mut self,
-        msg_key: &str,
-        text: &str,
-    ) -> Arc<Vec<MessageBlock>> {
-        let body_hash = hash_markdown_body(text);
-        let key = (msg_key.to_string(), body_hash);
-        if let Some(entry) = self.parsed_entries.get(&key)
-            && entry.body_len == text.len()
-        {
-            self.parsed_lru.retain(|k| k != &key);
-            self.parsed_lru.push_back(key);
-            return Arc::clone(&entry.blocks);
+        pub(crate) fn clear_streaming(&mut self) {
+            self.entries.clear();
+            self.lru_order.clear();
         }
-        let parsed = Arc::new(parse_message_blocks(text));
-        if self.parsed_entries.contains_key(&key) {
-            self.parsed_lru.retain(|k| k != &key);
-        } else if self.parsed_entries.len() >= PARSED_MD_CACHE_CAP {
-            while self.parsed_entries.len() >= PARSED_MD_CACHE_CAP {
-                if let Some(oldest) = self.parsed_lru.pop_front() {
-                    self.parsed_entries.remove(&oldest);
-                } else {
-                    self.parsed_entries.clear();
-                    break;
-                }
-            }
-        }
-        self.parsed_lru.push_back(key.clone());
-        self.parsed_entries.insert(
-            key,
-            CachedParsedBlocks {
-                body_len: text.len(),
-                blocks: Arc::clone(&parsed),
-            },
-        );
-        parsed
-    }
 
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-        self.lru_order.clear();
-        self.parsed_entries.clear();
-        self.parsed_lru.clear();
+        pub(crate) fn clear(&mut self) {
+            self.clear_streaming();
+            self.parsed_entries.clear();
+            self.parsed_lru.clear();
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        pub(crate) fn streaming_entry_count(&self) -> usize {
+            self.entries.len()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn streaming_lru_len(&self) -> usize {
+            self.lru_order.len()
+        }
     }
 }
+
+pub(crate) use streaming_md_cache_mod::StreamingMarkdownCache;
 
 pub(crate) fn parse_streaming_message_blocks(text: &str) -> Vec<MessageBlock> {
     let mut cache = StreamingMarkdownCache::default();
@@ -14630,15 +14655,40 @@ mod tests {
                 &format!("{sid}-msg"),
                 &format!("Paragraph for {idx}\n\n```rust\nfn soak_{idx}() {{}}\n```\n\ntail"),
             );
-            assert!(md_cache.entries.len() <= 64);
+            assert!(md_cache.streaming_entry_count() <= 64);
+            assert_eq!(
+                md_cache.streaming_lru_len(),
+                md_cache.streaming_entry_count()
+            );
         }
 
         assert_eq!(work_order.len(), MAX_THREAD_WORK_ITEMS_ORDER_SESSIONS);
         assert!(work_order.contains_key("w7c-unit-soak-119"));
         assert!(!work_order.contains_key("w7c-unit-soak-0"));
-        md_cache.entries.clear();
-        assert_eq!(md_cache.entries.len(), 0);
+        md_cache.clear_streaming();
+        assert_eq!(md_cache.streaming_entry_count(), 0);
+        assert_eq!(md_cache.streaming_lru_len(), 0);
         let _ = ThreadPane::offscreen_cache_counts;
+    }
+
+    #[test]
+    fn streaming_md_cache_keeps_lru_synced_across_repeated_session_clears() {
+        let mut cache = StreamingMarkdownCache::default();
+        for round in 0..5 {
+            for idx in 0..80 {
+                let key = format!("s{round}-m{idx}");
+                let body =
+                    format!("Paragraph {round}-{idx}\n\n```rust\nlet x = {idx};\n```\n\ntail");
+                cache.parse_streaming_blocks(&key, &body);
+                assert_eq!(cache.streaming_lru_len(), cache.streaming_entry_count());
+                assert!(
+                    cache.streaming_entry_count() <= streaming_md_cache_mod::STREAMING_MD_CACHE_CAP
+                );
+            }
+            cache.clear_streaming();
+            assert_eq!(cache.streaming_entry_count(), 0);
+            assert_eq!(cache.streaming_lru_len(), 0);
+        }
     }
 
     #[test]

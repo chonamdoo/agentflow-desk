@@ -43,6 +43,7 @@ const REPORTS_MAX_WIDTH_PX: f32 = dim::legacy::D1040;
 const DAILY_BAR_MAX_WIDTH_PX: f32 = space::S8U;
 const MS_PER_SECOND: i64 = 1_000;
 const TZ_OFFSET_CACHE_TTL: Duration = Duration::from_secs(60);
+const REPORTS_CACHE_TTL: Duration = Duration::from_secs(30);
 
 fn compute_local_tz_offset_minutes() -> i32 {
     std::process::Command::new("date")
@@ -506,6 +507,7 @@ pub struct ReportsPane {
     project_usage: Option<UsageProjectSummary>,
     project_gen: u64,
     loaded_scope: Option<(String, String, Option<String>, UsageBreakdownDimension, i32)>,
+    last_loaded_at: Option<Instant>,
     adding_budget: bool,
     draft_budget_project_id: Option<String>,
     draft_budget_period: String,
@@ -573,6 +575,7 @@ impl ReportsPane {
             project_usage: None,
             project_gen: 0,
             loaded_scope: None,
+            last_loaded_at: None,
             adding_budget: false,
             draft_budget_project_id: None,
             draft_budget_period: "daily".to_string(),
@@ -687,6 +690,41 @@ impl ReportsPane {
         (self.callbacks.on_load_project)(self.project_gen, pid);
     }
 
+    fn has_complete_scope_data(&self) -> bool {
+        !self.report_loading
+            && self.report.is_some()
+            && self.report_error.is_none()
+            && self.breakdown.is_some()
+            && self.limits.is_some()
+            && self.limits_error.is_none()
+            && self.budgets.is_some()
+            && self.budgets_error.is_none()
+            && self.settings_resp.is_some()
+            && (self.selected_project_id.is_none() || self.project_usage.is_some())
+    }
+
+    fn mark_loaded_if_ready(&mut self) {
+        if self.has_complete_scope_data() {
+            self.last_loaded_at = Some(Instant::now());
+        }
+    }
+
+    fn select_project_filter(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
+        reset_for_project_change(
+            &mut self.selected_project_id,
+            &mut self.project_usage,
+            &mut self.project_gen,
+            &mut self.last_loaded_at,
+            project_id.clone(),
+        );
+        self.tz_offset_minutes = local_tz_offset_minutes();
+        self.loaded_scope = Some(self.current_scope_key());
+        if let Some(pid) = project_id {
+            self.request_project(pid);
+        }
+        self.reload_report_and_breakdown(cx);
+    }
+
     pub fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
         let tz = local_tz_offset_minutes();
         let key = (
@@ -696,18 +734,15 @@ impl ReportsPane {
             self.dimension,
             tz,
         );
-        let ready = self.loaded_scope.as_ref() == Some(&key)
-            && !self.report_loading
-            && self.report.is_some()
-            && self.report_error.is_none()
-            && self.breakdown.is_some()
-            && self.limits.is_some()
-            && self.limits_error.is_none()
-            && self.budgets.is_some()
-            && self.budgets_error.is_none()
-            && self.settings_resp.is_some()
-            && (self.selected_project_id.is_none() || self.project_usage.is_some());
-        if ready {
+        let skip = should_skip_reports_ensure_loaded(
+            self.loaded_scope.as_ref() == Some(&key),
+            self.report_loading,
+            self.last_loaded_at,
+            REPORTS_CACHE_TTL,
+            Instant::now(),
+            self.has_complete_scope_data(),
+        );
+        if skip {
             return;
         }
         self.reload_all(cx);
@@ -717,6 +752,7 @@ impl ReportsPane {
     pub fn reload_all(&mut self, cx: &mut Context<Self>) {
         self.tz_offset_minutes = local_tz_offset_minutes();
         self.loaded_scope = Some(self.current_scope_key());
+        self.last_loaded_at = None;
         self.limits_error = None;
         self.budgets_error = None;
         self.reload_report_and_breakdown(cx);
@@ -832,8 +868,10 @@ impl ReportsPane {
             Ok(report) => {
                 self.report_error = None;
                 self.report = Some(report);
+                self.mark_loaded_if_ready();
             }
             Err(err) => {
+                self.last_loaded_at = None;
                 self.report_error = Some(err);
             }
         }
@@ -853,8 +891,10 @@ impl ReportsPane {
         match result {
             Ok(resp) => {
                 self.breakdown = Some(resp);
+                self.mark_loaded_if_ready();
             }
             Err(_) => {
+                self.last_loaded_at = None;
                 self.breakdown = None;
             }
         }
@@ -869,6 +909,7 @@ impl ReportsPane {
         self.settings_gen = self.settings_gen.wrapping_add(1);
         self.project_gen = self.project_gen.wrapping_add(1);
         self.loaded_scope = None;
+        self.last_loaded_at = None;
         self.quota_accounts.clear();
         self.limits = None;
         self.limits_error = None;
@@ -918,8 +959,10 @@ impl ReportsPane {
             Ok(limits) => {
                 self.limits_error = None;
                 self.limits = Some(limits);
+                self.mark_loaded_if_ready();
             }
             Err(err) => {
+                self.last_loaded_at = None;
                 self.limits = None;
                 self.limits_error = Some(err);
             }
@@ -941,8 +984,10 @@ impl ReportsPane {
             Ok(budgets) => {
                 self.budgets_error = None;
                 self.budgets = Some(budgets);
+                self.mark_loaded_if_ready();
             }
             Err(err) => {
+                self.last_loaded_at = None;
                 self.budgets = None;
                 self.budgets_error = Some(err);
             }
@@ -976,14 +1021,19 @@ impl ReportsPane {
                 );
                 self.settings_resp = Some(resp);
                 if saved {
+                    self.last_loaded_at = None;
                     self.notice =
                         Some(("예산 및 사용량 설정이 저장되었습니다.".to_string(), false));
                     self.request_budgets();
+                } else {
+                    self.mark_loaded_if_ready();
                 }
             }
             Err(err) => {
                 if saved {
                     self.notice = Some((format!("설정 저장 실패: {err}"), true));
+                } else if self.settings_resp.is_none() {
+                    self.last_loaded_at = None;
                 }
             }
         }
@@ -1055,7 +1105,10 @@ impl ReportsPane {
         }
         if let Ok(summary) = result {
             self.project_usage = Some(summary);
+            self.mark_loaded_if_ready();
             cx.notify();
+        } else {
+            self.last_loaded_at = None;
         }
     }
 
@@ -2447,6 +2500,9 @@ pub fn render_reports_inner(
                     let (from, to) = preset_date_range(preset_val, today);
                     this.from_date = from;
                     this.to_date = to;
+                    this.tz_offset_minutes = local_tz_offset_minutes();
+                    this.last_loaded_at = None;
+                    this.loaded_scope = Some(this.current_scope_key());
                     this.reload_report_and_breakdown(cx);
                 });
             });
@@ -2576,9 +2632,7 @@ pub fn render_reports_inner(
     if let Some(pane) = pane_entity.clone() {
         proj_all_chip = proj_all_chip.on_click(move |_, _, app| {
             pane.update(app, |this, cx| {
-                this.selected_project_id = None;
-                this.project_usage = None;
-                this.reload_report_and_breakdown(cx);
+                this.select_project_filter(None, cx);
             });
         });
     }
@@ -2604,9 +2658,7 @@ pub fn render_reports_inner(
             chip = chip.on_click(move |_, _, app| {
                 let pid = pid.clone();
                 pane.update(app, |this, cx| {
-                    this.selected_project_id = Some(pid.clone());
-                    this.request_project(pid);
-                    this.reload_report_and_breakdown(cx);
+                    this.select_project_filter(Some(pid), cx);
                 });
             });
         }
@@ -2630,6 +2682,9 @@ pub fn render_reports_inner(
             chip = chip.on_click(move |_, _, app| {
                 pane.update(app, |this, cx| {
                     this.dimension = dim;
+                    this.tz_offset_minutes = local_tz_offset_minutes();
+                    this.last_loaded_at = None;
+                    this.loaded_scope = Some(this.current_scope_key());
                     this.reload_breakdown_for_current_scope(cx);
                 });
             });
@@ -3849,6 +3904,36 @@ impl Render for ReportsPane {
     }
 }
 
+fn should_skip_reports_ensure_loaded(
+    same_scope: bool,
+    report_loading: bool,
+    last_loaded_at: Option<Instant>,
+    ttl: Duration,
+    now: Instant,
+    has_complete_data: bool,
+) -> bool {
+    if !same_scope {
+        return false;
+    }
+    if report_loading {
+        return true;
+    }
+    has_complete_data && last_loaded_at.is_some_and(|at| now.saturating_duration_since(at) < ttl)
+}
+
+fn reset_for_project_change(
+    selected_project_id: &mut Option<String>,
+    project_usage: &mut Option<UsageProjectSummary>,
+    project_gen: &mut u64,
+    last_loaded_at: &mut Option<Instant>,
+    next: Option<String>,
+) {
+    *selected_project_id = next;
+    *project_usage = None;
+    *project_gen = project_gen.wrapping_add(1);
+    *last_loaded_at = None;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4357,5 +4442,74 @@ mod tests {
         assert_eq!(UsageBreakdownDimension::AfTask.as_str(), "af_task");
         assert_eq!(UsageBreakdownDimension::AfRun.label_ko(), "실행");
         assert_eq!(UsageBreakdownDimension::AfTask.label_ko(), "작업");
+    }
+
+    #[test]
+    fn reports_ensure_loaded_respects_ttl_and_same_scope_inflight() {
+        let base = Instant::now();
+        assert!(should_skip_reports_ensure_loaded(
+            true,
+            true,
+            None,
+            REPORTS_CACHE_TTL,
+            base,
+            false
+        ));
+        assert!(!should_skip_reports_ensure_loaded(
+            false,
+            true,
+            Some(base),
+            REPORTS_CACHE_TTL,
+            base,
+            true
+        ));
+        assert!(should_skip_reports_ensure_loaded(
+            true,
+            false,
+            Some(base),
+            REPORTS_CACHE_TTL,
+            base + Duration::from_secs(29),
+            true
+        ));
+        assert!(!should_skip_reports_ensure_loaded(
+            true,
+            false,
+            Some(base),
+            REPORTS_CACHE_TTL,
+            base + REPORTS_CACHE_TTL,
+            true
+        ));
+        assert!(!should_skip_reports_ensure_loaded(
+            true,
+            false,
+            Some(base),
+            REPORTS_CACHE_TTL,
+            base,
+            false
+        ));
+    }
+
+    #[test]
+    fn switching_project_filter_clears_previous_project_usage_and_cache_timestamp() {
+        let mut selected = Some("proj-a".to_string());
+        let mut usage = Some(UsageProjectSummary {
+            project_id: "proj-a".to_string(),
+            ..Default::default()
+        });
+        let mut project_gen = 4u64;
+        let mut last_loaded_at = Some(Instant::now());
+
+        reset_for_project_change(
+            &mut selected,
+            &mut usage,
+            &mut project_gen,
+            &mut last_loaded_at,
+            Some("proj-b".to_string()),
+        );
+
+        assert_eq!(selected.as_deref(), Some("proj-b"));
+        assert!(usage.is_none());
+        assert_eq!(project_gen, 5);
+        assert!(last_loaded_at.is_none());
     }
 }

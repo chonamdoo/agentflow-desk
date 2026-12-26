@@ -8866,7 +8866,7 @@ impl BackendController {
     /// Queries `GET /api/usage/budgets` and posts [`BackendMsg::UsageBudgetsLoaded`].
     pub fn load_usage_budgets(&self, request_gen: u64, tz_offset_minutes: i32) {
         let connection = self.connection_generation();
-        let Some(client) = self.current_desk_client() else {
+        let Some(client) = self.client_for_view(connection) else {
             let _ = self.ui_tx.try_send(BackendMsg::UsageBudgetsLoaded {
                 connection,
                 request_gen,
@@ -8893,7 +8893,7 @@ impl BackendController {
     /// Queries `GET /api/usage/settings` and posts [`BackendMsg::UsageSettingsLoaded`].
     pub fn load_usage_settings(&self, request_gen: u64) {
         let connection = self.connection_generation();
-        let Some(client) = self.current_desk_client() else {
+        let Some(client) = self.client_for_view(connection) else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -8916,7 +8916,7 @@ impl BackendController {
     /// Persists usage settings via `PUT /api/usage/settings` and posts [`BackendMsg::UsageSettingsLoaded`].
     pub fn save_usage_settings(&self, request_gen: u64, settings: UsageSettings) {
         let connection = self.connection_generation();
-        let Some(client) = self.current_desk_client() else {
+        let Some(client) = self.client_for_view(connection) else {
             let _ = self.ui_tx.try_send(BackendMsg::UsageSettingsLoaded {
                 connection,
                 request_gen,
@@ -9044,7 +9044,7 @@ impl BackendController {
     /// Queries `GET /api/usage/projects/{id}` and posts [`BackendMsg::UsageProjectLoaded`].
     pub fn load_usage_project(&self, request_gen: u64, project_id: String) {
         let connection = self.connection_generation();
-        let Some(client) = self.current_desk_client() else {
+        let Some(client) = self.client_for_view(connection) else {
             return;
         };
         let tx = self.ui_tx.clone();

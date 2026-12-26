@@ -761,9 +761,9 @@ pub struct SettingsDocument {
     pub worktrees: WorktreeSettings,
     #[serde(default)]
     pub updates: UpdateModeSettings,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub factory: FactorySettings,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub self_improvement: SelfImprovementSettings,
     #[serde(default)]
     pub notifications: NotificationSettings,
@@ -2053,5 +2053,16 @@ mod tests {
         assert_eq!(net.port, 7474);
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn settings_document_treats_explicit_null_factory_and_self_improvement_as_defaults() {
+        let doc: SettingsDocument = serde_json::from_value(json!({
+            "factory": null,
+            "selfImprovement": null
+        }))
+        .expect("SettingsDocument should accept explicit null factory/selfImprovement");
+        assert_eq!(doc.factory, FactorySettings::default());
+        assert_eq!(doc.self_improvement, SelfImprovementSettings::default());
     }
 }
