@@ -344,6 +344,127 @@ test("owner sees the workflow of each change and the approved workflow reaches t
   }
 });
 
+test("owner sees restore-and-retry guidance when a planned workflow changes before approval", async ({
+  page,
+}) => {
+  const workflowRelPath = ".agent-flow/compositions/demo-flow.yaml";
+  const server = await startE2eServer({
+    useAfStub: true,
+    env: planningProvider(["alpha"], { alpha: workflowRelPath }),
+  });
+  try {
+    const initialYaml = [
+      "id: demo-flow",
+      "version: 1",
+      "kind: graph",
+      "description: initial workflow for swarm refusal e2e",
+      "entry: spec",
+      "nodes:",
+      "  spec:       {kind: spec, phase: spec_pending}",
+      "  plan:       {kind: plan, phase: planned, max_tasks: 1, collector: true, rounds_max: policy.max_plan_revs}",
+      "  work:       {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/work.md, collector: true, rounds_max: policy.review_rounds_max}",
+      "  verify:     {kind: verify, phase: verifying, scope: run}",
+      "  review:     {kind: review, phase: verifying, scope: run, min_approvals: 2}",
+      "  spec_check: {kind: spec_check, phase: verifying}",
+      "  done:       {kind: done, disposition: pr}",
+      "routes:",
+      "  spec:       {baselined: plan}",
+      "  plan:       {validated: work}",
+      "  work:       {exited: verify}",
+      "  verify:     {green: review, fail: work, error: '@blocked'}",
+      "  review:     {approve: spec_check, request-changes: work}",
+      "  spec_check: {met: done, unmet: plan}",
+      "",
+    ].join("\n");
+    const workflowPath = join(server.repo, workflowRelPath);
+    mkdirSync(join(server.repo, ".agent-flow", "compositions"), { recursive: true });
+    writeFileSync(workflowPath, initialYaml);
+    mkdirSync(join(server.repo, ".git", "agent-flow", "kit"), { recursive: true });
+    writeFileSync(
+      join(server.repo, ".git", "agent-flow", "kit", "kit.json"),
+      JSON.stringify({ version: "0.2.0", capabilities: ["run", "afdesk/5"] }),
+    );
+
+    const headers = { authorization: `Bearer ${server.token}` };
+    await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} });
+    const created = await page.request.post(`${server.url}/api/projects`, {
+      headers,
+      data: { name: "Swarm workflow changed", path: server.repo },
+    });
+    expect(created.ok()).toBeTruthy();
+    const { id } = (await created.json()).project;
+    writeFileSync(
+      join(server.afStateDir, "board.json"),
+      JSON.stringify({
+        schema: "af-board/1",
+        projects: [
+          {
+            id,
+            path: server.repo,
+            kit: {
+              version: "0.2.0",
+              capabilities: ["run", "afdesk/5"],
+              differs_from_machine: false,
+            },
+            board: { cards: [], runs: [], requests: [] },
+          },
+        ],
+      }),
+    );
+    const role = await page.request.post(`${server.url}/api/orchestration/projects/${id}/pm`, {
+      headers,
+      data: { provider: "claude" },
+    });
+    expect(role.ok()).toBeTruthy();
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/projects/${id}/pm`);
+    const composer = page.getByRole("combobox", { name: /^(Message|메시지)$/ });
+    await composer.fill("Plan alpha with the custom workflow");
+    await composer.press("Enter");
+
+    const workflow = page.getByTestId("swarm-slice-workflow-alpha");
+    await expect(workflow).toContainText(/demo-flow\.yaml · [0-9a-f]{12}/);
+    expect(readAfStartCalls(server.afStateDir)).toHaveLength(0);
+
+    writeFileSync(
+      workflowPath,
+      initialYaml.replace("initial workflow for swarm refusal e2e", "changed after plan"),
+    );
+
+    const approve = page.getByTestId("swarm-batch-approve");
+    const refusalPromise = page.waitForResponse(
+      (r) => r.request().method() === "POST" && r.url().endsWith("/approve"),
+    );
+    await approve.click();
+    const refusal = await refusalPromise;
+    expect(refusal.status()).toBe(409);
+    const refusalBody = (await refusal.json()) as { error?: { code?: string } | string };
+    const refusalCode =
+      typeof refusalBody.error === "string" ? refusalBody.error : refusalBody.error?.code;
+    expect(refusalCode).toBe("composition_changed");
+    await expect(
+      page.getByText(
+        /계획을 만든 뒤 작업 흐름이 바뀌었거나 지워져.*되돌리고 다시 승인|Restore the workflow file and approve again/,
+      ),
+    ).toBeVisible();
+    expect(readAfStartCalls(server.afStateDir)).toHaveLength(0);
+
+    writeFileSync(workflowPath, initialYaml);
+    await expect(approve).toBeEnabled();
+    const retryApprovePromise = page.waitForResponse(
+      (r) => r.request().method() === "POST" && r.url().endsWith("/approve"),
+    );
+    await approve.click();
+    const retryApprove = await retryApprovePromise;
+    expect(retryApprove.ok(), `HTTP ${retryApprove.status()}`).toBeTruthy();
+    await expect(approve).toHaveCount(0);
+    await expect.poll(() => readAfStartCalls(server.afStateDir).length).toBe(1);
+    expect(readAfStartCalls(server.afStateDir)[0]).toContain(workflowRelPath);
+  } finally {
+    await server.stop();
+  }
+});
+
 test("partial failure displays unknown status, requires explicit retry, and preserves existing run IDs", async ({
   page,
 }) => {
