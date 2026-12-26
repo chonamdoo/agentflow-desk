@@ -10,20 +10,52 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
+import com.agentflow.mobile.core.model.AccountFailoverSnapshot
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import com.agentflow.mobile.core.model.HostPreview
+import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.PersonalActionState
+import com.agentflow.mobile.core.model.ProviderFailoverPolicyData
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.model.VpnTransportState
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
 import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
+import com.agentflow.mobile.domain.repository.AccountFailoverRepository
+import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
+import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.PushQuietHours
+import com.agentflow.mobile.domain.repository.PushRegistrationRepository
+import com.agentflow.mobile.notification.OngoingStatusNotifier
+import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.push.PushRegistrar
+import com.agentflow.mobile.push.PushTokenSource
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
+import com.agentflow.mobile.viewmodel.SettingsViewModel
 import java.security.Security
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -208,5 +240,92 @@ class AppShellWiringTest {
         await { executeCalls.size == 1 }
         scenario.moveToState(Lifecycle.State.CREATED)
         assertEquals(emptySet<String>(), vm.state.value.busyActionIds)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun settingsViewModelCoalescesReconnectResyncAndEstopChangesOnlyWhileConnected() = runTest {
+        val testDispatcher = UnconfinedTestDispatcher(testScheduler)
+        Dispatchers.setMain(testDispatcher)
+        try {
+            val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
+            val context = RuntimeEnvironment.getApplication()
+            val profile = host("desk-resync", first, active = true)
+            val devicePrefs = DevicePrefs(context)
+            val hostRepo = object : HostConnectionRepository {
+                override val profiles: StateFlow<List<HostProfile>> = MutableStateFlow(listOf(profile))
+                override val activeProfile: StateFlow<HostProfile?> = MutableStateFlow(profile)
+                override val vpnState: StateFlow<VpnTransportState> = MutableStateFlow(VpnTransportState())
+                override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) = Unit
+                override suspend fun switchActiveHost(profileId: String): HostProfile? = null
+                override suspend fun removeProfile(profileId: String) = Unit
+                override suspend fun pairFromPayload(payload: PairingPayload, deviceLabel: String): Result<HostProfile> = error("unused")
+                override suspend fun probeHost(baseUrl: String, bearerToken: String?): HostProbeResult = error("unused")
+                override suspend fun activeBearerToken(): String = "tok"
+                override suspend fun signOutActiveDevice(): Result<Unit> = Result.success(Unit)
+                override suspend fun previewHost(baseUrl: String): HostPreview = error("unused")
+            }
+            val vm = SettingsViewModel(
+                devicePrefs = devicePrefs,
+                hostRepository = hostRepo,
+                notifier = OngoingStatusNotifier(context),
+                accountFailoverRepository = object : AccountFailoverRepository {
+                    override suspend fun load(): Result<AccountFailoverSnapshot> = Result.success(AccountFailoverSnapshot())
+                    override suspend fun patchPolicy(
+                        provider: ProviderId,
+                        autoSwitchOnLimit: Boolean?,
+                        backupAccountIds: List<String>?,
+                    ): Result<ImmutableMap<ProviderId, ProviderFailoverPolicyData>> = error("unused")
+                },
+                deskRealtime = object : DeskRealtimeRepository {
+                    override fun observeEvents(): Flow<DeskRealtimeEvent> = events
+                    override fun observePersonalEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+                    override fun observeSessionEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+                },
+                pushRegistrar = PushRegistrar(
+                    repository = object : PushRegistrationRepository {
+                        override suspend fun registerFcmToken(token: String, quietHours: PushQuietHours?): Result<Boolean> = Result.success(false)
+                        override suspend fun remove(): Result<Unit> = Result.success(Unit)
+                    },
+                    tokenSource = object : PushTokenSource {
+                        override suspend fun currentToken(): String? = null
+                    },
+                    devicePrefs = devicePrefs,
+                    hostRepository = hostRepo,
+                    isEnabled = { false },
+                    currentZoneId = java.time.ZoneId::systemDefault,
+                ),
+            )
+            vm.syncRealtime(true)
+            advanceUntilIdle()
+            assertEquals(1, events.subscriptionCount.value)
+
+            events.tryEmit(DeskRealtimeEvent.Reconnected("resync_required", 1L))
+            events.tryEmit(DeskRealtimeEvent.Reconnected("ws_reconnected", 2L))
+            events.tryEmit(DeskRealtimeEvent.EstopChanged(true, 3L))
+            advanceUntilIdle()
+
+            var resyncCount = 0
+            val estopSeen = mutableListOf<Boolean>()
+            val resyncJob = backgroundScope.launch(testDispatcher) { vm.reconnectResyncs.collect { resyncCount += 1 } }
+            val estopJob = backgroundScope.launch(testDispatcher) { vm.estopChanges.collect { estopSeen.add(it) } }
+            advanceUntilIdle()
+            assertEquals(1, resyncCount)
+            assertEquals(listOf(true), estopSeen)
+
+            vm.syncRealtime(false)
+            advanceUntilIdle()
+            assertEquals(0, events.subscriptionCount.value)
+            events.tryEmit(DeskRealtimeEvent.Reconnected("ws_reconnected", 4L))
+            events.tryEmit(DeskRealtimeEvent.EstopChanged(false, 5L))
+            advanceUntilIdle()
+            assertEquals(1, resyncCount)
+            assertEquals(listOf(true), estopSeen)
+
+            resyncJob.cancel()
+            estopJob.cancel()
+        } finally {
+            Dispatchers.resetMain()
+        }
     }
 }

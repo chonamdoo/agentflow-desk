@@ -23,6 +23,9 @@ data class SessionWorkItemDto(
     val revision: Long = 1L,
     val createdAt: String = "",
     val updatedAt: String = "",
+    val pinned: Boolean? = null,
+    val humanProtected: Boolean? = null,
+    val lastEditor: String? = null,
 )
 
 @Serializable

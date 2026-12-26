@@ -612,10 +612,6 @@ where
     Ok(Some(resolve_best_effort(Path::new(top))))
 }
 
-pub fn find_git_toplevel(target_path: &Path) -> Result<Option<PathBuf>, HoldoutBoundaryError> {
-    find_git_toplevel_with(target_path, default_git_probe)
-}
-
 pub fn validate_external_holdout_path_with<F>(
     holdout_suite_path: &Path,
     extra_repo_root: Option<&Path>,

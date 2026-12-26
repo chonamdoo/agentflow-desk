@@ -11,6 +11,7 @@ data class ProviderEntry(
     val aliases: ImmutableList<String> = persistentListOf(),
     val usesLogin: Boolean = true,
     val accountCapabilities: ProviderAccountCapabilities = ProviderAccountCapabilities.DEFAULT_DISABLED,
+    val supportsReadOnly: Boolean = false,
 )
 
 @Immutable

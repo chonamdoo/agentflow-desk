@@ -147,18 +147,66 @@ pub struct VerifiedAttachSession {
     pub expires_at: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEndReason {
+    Revoked,
+    Expired,
+}
+
+#[derive(Clone)]
 pub struct SessionSubscription {
     active: watch::Receiver<bool>,
+    scope_version: Option<watch::Receiver<u64>>,
     expires_at: Instant,
 }
 
 impl SessionSubscription {
     pub fn new(active: watch::Receiver<bool>, expires_at: Instant) -> Self {
-        Self { active, expires_at }
+        Self {
+            active,
+            scope_version: None,
+            expires_at,
+        }
+    }
+
+    pub fn with_scope_version(mut self, scope_version: watch::Receiver<u64>) -> Self {
+        self.scope_version = Some(scope_version);
+        self
+    }
+
+    pub async fn wait_scope_changed(&mut self) -> bool {
+        match self.scope_version.as_mut() {
+            Some(rx) => rx.changed().await.is_ok(),
+            None => std::future::pending().await,
+        }
+    }
+
+    pub async fn wait_revoked(&mut self) -> SessionEndReason {
+        let deadline = tokio::time::Instant::from_std(self.expires_at);
+        tokio::select! {
+            _ = self.active.wait_for(|active| !*active) => {
+                if self.expires_at <= Instant::now() {
+                    SessionEndReason::Expired
+                } else {
+                    SessionEndReason::Revoked
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => SessionEndReason::Expired,
+        }
+    }
+
+    pub fn end_reason(&self) -> Option<SessionEndReason> {
+        if self.expires_at <= Instant::now() {
+            Some(SessionEndReason::Expired)
+        } else if !*self.active.borrow() {
+            Some(SessionEndReason::Revoked)
+        } else {
+            None
+        }
     }
 
     pub fn is_active(&self) -> bool {
-        *self.active.borrow() && self.expires_at > Instant::now()
+        self.end_reason().is_none()
     }
 
     pub fn guard<S: Stream + Unpin>(self, mut stream: S) -> impl Stream<Item = S::Item> {
@@ -336,6 +384,8 @@ pub fn joined_host_header(headers: &HeaderMap) -> Option<String> {
 }
 
 pub type WsTicketVerifier<'a> = &'a dyn Fn(&str) -> bool;
+pub type LiveSurfaceTicketVerifier<'a> =
+    &'a dyn Fn(&str, &str, Option<&str>, Option<&str>) -> Option<String>;
 pub type CdsBearerVerifier<'a> = &'a dyn Fn(&str, &str) -> Option<String>;
 pub type AttachCookieVerifier<'a> = &'a dyn Fn(&str) -> Option<VerifiedAttachSession>;
 
@@ -354,6 +404,7 @@ pub enum IngressMode {
 #[derive(Default, Clone, Copy)]
 pub struct AuthVerifiers<'a> {
     pub ws_ticket: Option<WsTicketVerifier<'a>>,
+    pub live_surface_ticket: Option<LiveSurfaceTicketVerifier<'a>>,
     pub cds_bearer: Option<CdsBearerVerifier<'a>>,
     pub attach_cookie: Option<AttachCookieVerifier<'a>>,
 }
@@ -558,6 +609,43 @@ pub fn authorize_request_with_verifiers_and_mode(
         BearerHeader::Present(Some(ref bearer)) if bearer.starts_with("cds_")
     );
 
+    if decoded_path == "/ws/live-surface" {
+        if has_upstream {
+            return AuthDecision::ProxyOnly {
+                strip_query_token: true,
+                resolved_path,
+            };
+        }
+        let ticket = extract_query_param(parts.uri.query(), "ticket");
+        let surface_id = extract_query_param(parts.uri.query(), "surfaceId");
+        let request_host = match standard_ingress {
+            StandardIngress::TailscaleServe { .. } => Some(normalized_host.as_str()),
+            StandardIngress::Local => raw_host_header,
+        };
+        let request_origin = origin_values.first().copied();
+        if let (Some(ticket), Some(surface_id)) = (ticket, surface_id)
+            && let Some(actor) = verifiers
+                .live_surface_ticket
+                .and_then(|verify| verify(&ticket, &surface_id, request_host, request_origin))
+        {
+            return AuthDecision::Allow {
+                set_cookie: None,
+                strip_query_token: true,
+                resolved_path,
+                decoded_path,
+                attach_session: None,
+                actor,
+            };
+        }
+        return AuthDecision::Respond(json_error_opts(
+            StatusCode::UNAUTHORIZED,
+            af_protocol::live_surface::LIVE_SURFACE_ERROR_TICKET_INVALID,
+            "Missing or invalid live surface ticket.",
+            raw_host_header,
+            skip_csp,
+        ));
+    }
+
     if decoded_path == "/ws"
         && let Some(ticket) = extract_query_param(parts.uri.query(), "ticket")
     {
@@ -731,6 +819,13 @@ pub fn authorize_request_with_verifiers_and_mode(
                     (
                         "forbidden",
                         "This endpoint is not permitted for a qa:node session.",
+                    )
+                } else if scope == "mobile:readonly"
+                    && is_live_surface_mutation_path(&parts.method, &decoded_path)
+                {
+                    (
+                        "forbidden",
+                        "Read-only mobile sessions cannot control live surfaces.",
                     )
                 } else if scope == "mobile:readonly"
                     && is_bot_result_checklist_mutation_path(&parts.method, &decoded_path)
@@ -942,6 +1037,50 @@ fn authorize_ssh_attach_request(
         };
     }
 
+    if decoded_path == "/ws/live-surface" {
+        let Some(ref orig) = origin else {
+            return AuthDecision::Respond(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden_origin",
+                "Origin is required for ssh-attach live surface WebSocket.",
+                raw_host_header,
+                skip_csp,
+            ));
+        };
+        if !crate::ssh_attach::is_valid_ssh_attach_origin(orig) {
+            return AuthDecision::Respond(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden_origin",
+                "Forbidden origin",
+                raw_host_header,
+                skip_csp,
+            ));
+        }
+        let ticket = extract_query_param(parts.uri.query(), "ticket");
+        let surface_id = extract_query_param(parts.uri.query(), "surfaceId");
+        if let (Some(ticket), Some(surface_id)) = (ticket, surface_id)
+            && let Some(actor) = verifiers
+                .live_surface_ticket
+                .and_then(|verify| verify(&ticket, &surface_id, None, Some(orig.as_str())))
+        {
+            return AuthDecision::Allow {
+                set_cookie: None,
+                strip_query_token: true,
+                resolved_path,
+                decoded_path,
+                attach_session: None,
+                actor,
+            };
+        }
+        return AuthDecision::Respond(json_error_opts(
+            StatusCode::UNAUTHORIZED,
+            af_protocol::live_surface::LIVE_SURFACE_ERROR_TICKET_INVALID,
+            "Missing or invalid live surface ticket.",
+            raw_host_header,
+            skip_csp,
+        ));
+    }
+
     let cookie_name = crate::ssh_attach::ssh_attach_cookie_name(attach_port);
     let session = extract_cookie_token(parts, &cookie_name)
         .and_then(|token| verifiers.attach_cookie.and_then(|verify| verify(&token)));
@@ -1124,14 +1263,44 @@ pub fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
     if scope == "mobile:readonly" {
         let readonly_action = is_read
             || (*method == Method::POST && path == "/api/policy/evaluate")
+            || (*method == Method::POST && is_live_surface_ticket_path(path))
             || matches!(
                 path,
                 "/api/auth/ws-ticket" | "/api/auth/sign-out" | "/api/auth/pair/exchange"
             )
-            || (*method == Method::DELETE && path == "/api/mobile/devices/current");
+            || (*method == Method::DELETE && path == "/api/mobile/devices/current")
+            || (matches!(*method, Method::POST | Method::DELETE)
+                && path == "/api/mobile/push-token");
         return !readonly_action;
     }
     scope != "mobile:standard" && scope != "mobile:readonly"
+}
+
+fn is_live_surface_ticket_path(path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    let Some(rest) = trimmed.strip_prefix("/api/live-surfaces/") else {
+        return false;
+    };
+    let Some(surface_id) = rest.strip_suffix("/ticket") else {
+        return false;
+    };
+    !surface_id.is_empty() && !surface_id.contains('/')
+}
+
+fn is_live_surface_mutation_path(method: &Method, path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    if *method == Method::POST {
+        return trimmed
+            .strip_prefix("/api/sessions/")
+            .and_then(|rest| rest.strip_suffix("/live-surfaces"))
+            .is_some_and(|sid| !sid.is_empty() && !sid.contains('/'));
+    }
+    if *method == Method::DELETE {
+        return trimmed
+            .strip_prefix("/api/live-surfaces/")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+    }
+    false
 }
 
 fn is_provider_account_host_only_read_path(path: &str) -> bool {
@@ -1904,6 +2073,7 @@ mod cds_denied_path_tests {
             let verify = move |_: &str, _: &str| Some(scope_owned.clone());
             let verifiers = super::AuthVerifiers {
                 ws_ticket: None,
+                live_surface_ticket: None,
                 cds_bearer: Some(&verify),
                 attach_cookie: None,
             };
@@ -2482,6 +2652,35 @@ mod cds_denied_path_tests {
         }
         assert!(!is_cds_denied_path(&Method::GET, "/api/health", "qa:node"));
         assert!(!is_ssh_attach_denied_path(&Method::GET, "/ws/pty"));
+        let (bad_origin_parts, ()) = http::Request::builder()
+            .method(Method::GET)
+            .uri("/ws/live-surface?surfaceId=surf-1&ticket=lst_test")
+            .header(HOST, "127.0.0.1:4311")
+            .header(super::ORIGIN, "https://evil.example")
+            .body(())
+            .expect("request")
+            .into_parts();
+        let bad_origin_decision = super::authorize_request_with_verifiers_and_mode(
+            &bad_origin_parts,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &AuthConfig::new("owner-token".to_string(), 4310, &[]),
+            false,
+            super::AuthVerifiers::default(),
+            &super::IngressMode::SshAttach { attach_port: 4311 },
+        );
+        match bad_origin_decision {
+            AuthDecision::Respond(resp) => {
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+                let rt = tokio::runtime::Runtime::new().expect("rt");
+                let raw = rt
+                    .block_on(http_body_util::BodyExt::collect(resp.into_body()))
+                    .expect("body")
+                    .to_bytes();
+                let body: serde_json::Value = serde_json::from_slice(&raw).expect("json body");
+                assert_eq!(body["error"]["code"].as_str(), Some("forbidden_origin"));
+            }
+            _ => panic!("expected forbidden_origin rejection on ssh_attach /ws/live-surface"),
+        }
     }
 
     #[test]
@@ -2518,6 +2717,44 @@ mod cds_denied_path_tests {
         assert!(matches!(
             decide(Method::GET, "/ws/pty", "owner-token"),
             AuthDecision::Allow { .. }
+        ));
+    }
+
+    #[test]
+    fn mobile_readonly_allows_exact_push_token_toggle_and_keeps_diff_denied() {
+        for method in [Method::POST, Method::DELETE] {
+            for scope in ["mobile:readonly", "mobile:standard"] {
+                assert!(
+                    !is_cds_denied_path(&method, "/api/mobile/push-token", scope),
+                    "{scope} must allow {method} /api/mobile/push-token"
+                );
+            }
+            assert!(is_cds_denied_path(
+                &method,
+                "/api/mobile/push-token",
+                "qa:node"
+            ));
+            for path in [
+                "/api/mobile/push-token/",
+                "/api/mobile/push-token/other",
+                "/api/mobile/push-token%2Fother",
+                "/api/mobile/push-token%252Fother",
+            ] {
+                assert!(
+                    is_cds_denied_path(&method, path, "mobile:readonly"),
+                    "mobile:readonly must deny {method} {path}"
+                );
+            }
+        }
+        assert!(is_cds_denied_path(
+            &Method::PUT,
+            "/api/mobile/push-token",
+            "mobile:readonly"
+        ));
+        assert!(is_cds_denied_path(
+            &Method::POST,
+            "/api/sessions/sess-1/diff",
+            "mobile:readonly"
         ));
     }
 }

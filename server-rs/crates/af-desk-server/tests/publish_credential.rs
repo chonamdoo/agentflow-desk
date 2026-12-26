@@ -968,7 +968,7 @@ async fn blocks_publish_in_boot_hold_and_refuses_quarantine_with_valid_credentia
     let fake_af = write_executable(
         &root.join("bin").join("af"),
         &format!(
-            "#!/bin/sh\nif [ \"${{1:-}}\" = \"publish\" ]; then echo RAN > \"{}\"; fi\nif [ \"${{1:-}}\" = \"status\" ]; then printf '{{\"schema\":\"af-board/1\",\"state_root\":\"{}\",\"global\":{{\"hold\":null,\"roles\":[]}},\"self\":{{\"version\":\"0.1.0\"}},\"projects\":[]}}\\n'; exit 0; fi\necho '{{\"ok\":true}}'\n",
+            "#!/bin/sh\nif [ \"${{1:-}}\" = \"publish\" ]; then echo RAN > \"{}\"; fi\nif [ \"${{1:-}}\" = \"state-root\" ]; then printf '{{\"resolved\":\"%s/state-root\",\"source\":\"env\"}}\\n' \"$(CDPATH= cd -- \"$(dirname \"$0\")\" && pwd)\"; exit 0; fi\nif [ \"${{1:-}}\" = \"status\" ]; then printf '{{\"schema\":\"af-board/1\",\"state_root\":\"{}\",\"global\":{{\"hold\":null,\"roles\":[]}},\"self\":{{\"version\":\"0.1.0\"}},\"projects\":[]}}\\n'; exit 0; fi\necho '{{\"ok\":true}}'\n",
             publish_marker.display(),
             home_dir.display()
         ),

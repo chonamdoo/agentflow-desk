@@ -173,6 +173,38 @@ const AUTH_LOSS_FORBIDDEN_CODES = new Set([
   "token_revoked",
 ]);
 
+const MOBILE_DEVICE_REFUSAL = "This endpoint is not permitted for this mobile session.";
+
+const STANDARD_ALSO_REFUSED_ALL_METHOD_PATH =
+  /^\/api\/(?:qa-node|network|secrets|shutdown|files|agent-config|directories|fs|skills\/sync\/trust-key|bots\/backups|studios\/backup|lsp|updates\/deployment|webhooks)(?:$|\/)|^\/api\/sessions\/[^/]+\/agent-config\/loaded(?:$|\/)|^\/api\/providers\/[^/]+\/update(?:$|\/)|^\/api\/provider-accounts\/(?:active-env|[^/]+\/impact)(?:$|\/)/;
+
+const STANDARD_ALSO_REFUSED_WRITE_PATH =
+  /^\/api\/(?:provider-accounts|qa-evidence|channels\/(?:pairings|connectors|tickets|inbound)|connectors|mcp-marketplace|bots\/(?:import|packs|templates))(?:$|\/)/;
+
+const PHONE_SEND_EXECUTE_PATH = /^\/api\/connectors\/[^/]+\/send-execute$/;
+
+function isStandardAlsoRefusedPath(method: string, pathname: string): boolean {
+  if (STANDARD_ALSO_REFUSED_ALL_METHOD_PATH.test(pathname)) return true;
+  const upper = method.toUpperCase();
+  if (upper === "GET" || upper === "HEAD") return false;
+  if (upper === "POST" && PHONE_SEND_EXECUTE_PATH.test(pathname)) return false;
+  return STANDARD_ALSO_REFUSED_WRITE_PATH.test(pathname);
+}
+
+function isReadonlyMobileForbiddenResponse(
+  method: string,
+  apiPath: string,
+  errCode: string | undefined,
+  errMessage: string | undefined,
+): boolean {
+  if (errCode === "readonly_forbidden" || errCode === "readonly_scope") return true;
+  if (errCode !== "forbidden" || errMessage !== MOBILE_DEVICE_REFUSAL) return false;
+  const normalized = apiPath.startsWith("/") ? apiPath : `/${apiPath}`;
+  const fullPath = normalized.startsWith("/api/") ? normalized : `/api${normalized}`;
+  const pathname = new URL(fullPath, "http://127.0.0.1").pathname;
+  return !isStandardAlsoRefusedPath(method, pathname);
+}
+
 export function normalizeConnectionId(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
@@ -220,6 +252,7 @@ export function createFetcher(
     const acceptUnprocessable = opts?.acceptUnprocessable ?? false;
     const signal = opts?.signal;
     const epoch = getComposerDraftAuthEpoch();
+    const sentInPeriod = useConnectionStore.getState().connectionPeriod;
     const connectionId = isUnauthenticatedApiPath(path)
       ? null
       : normalizeConnectionId(fetcherOpts.getConnectionId?.());
@@ -301,20 +334,20 @@ export function createFetcher(
           : undefined;
       const conflictBody = res.status === 409 && payload !== null ? payload : undefined;
       const errCode = typeof payload?.error === "string" ? payload.error : payload?.error?.code;
-      if (
-        res.status === 403 &&
-        epoch === getComposerDraftAuthEpoch() &&
-        errCode !== undefined &&
-        AUTH_LOSS_FORBIDDEN_CODES.has(errCode)
-      ) {
-        fetcherOpts.onAuthLoss?.(403);
-      }
       const errMessage =
         typeof payload?.error === "string"
           ? payload.error === "feature_disabled" && payload.feature
             ? `Feature "${payload.feature}" is disabled`
             : payload.error
           : payload?.error?.message;
+      if (res.status === 403 && epoch === getComposerDraftAuthEpoch()) {
+        if (isReadonlyMobileForbiddenResponse(method, path, errCode, errMessage)) {
+          useConnectionStore.getState().setViewOnly(sentInPeriod);
+        }
+        if (errCode !== undefined && AUTH_LOSS_FORBIDDEN_CODES.has(errCode)) {
+          fetcherOpts.onAuthLoss?.(403);
+        }
+      }
       const hasAfResult =
         (typeof payload?.code === "number" || payload?.code === null) &&
         typeof payload.timedOut === "boolean";

@@ -176,13 +176,13 @@ data class DashboardResponseDto(
     val confirmedBy: String? = null,
     val metrics: List<DashboardMetricDto>? = null,
     val decisionItems: List<DashboardDecisionDto>? = null,
+    val decisionsVersion: String? = null,
     val pendingApprovalsCount: Long? = null,
     val staleAfterSec: Long? = null,
     val lastDataUpdatedAt: Long? = null,
     val freshness: String? = null,
     val stale: Boolean? = null,
     val completionTruth: String? = null,
-    val decisionsVersion: String? = null,
 )
 
 @Serializable
@@ -190,6 +190,7 @@ data class DashboardMilestoneInputDto(
     val milestoneId: String,
     val title: String,
     val status: String,
+    val evidenceLinks: List<DashboardEvidenceInputDto>? = null,
 )
 
 @Serializable
@@ -255,6 +256,33 @@ data class DashboardDecisionsRequestDto(
 data class DashboardDecisionsResponseDto(
     val botId: String? = null,
     val decisionItems: List<DashboardDecisionDto>? = null,
+    val decisionsVersion: String? = null,
+)
+
+@Serializable
+data class DashboardMetricsResponseDto(
+    val botId: String? = null,
+    val metrics: List<DashboardMetricDto>? = null,
+    val deduplicatedEvents: Long? = null,
+    val freshness: String? = null,
+    val stale: Boolean? = null,
+)
+
+@Serializable
+data class DashboardDeleteResponseDto(
+    val ok: Boolean? = null,
+    val botId: String? = null,
+    val state: String? = null,
+    val deletedAt: Long? = null,
+    val canRestore: Boolean? = null,
+)
+
+@Serializable
+data class DashboardRestoreResponseDto(
+    val ok: Boolean? = null,
+    val botId: String? = null,
+    val restored: Boolean? = null,
+    val confirmedVersion: Long? = null,
 )
 
 @Serializable
@@ -422,6 +450,12 @@ data class ReviewFloorReceiptDto(
 @Serializable
 data class ProjectAddRequestDto(
     val path: String,
+)
+
+@Serializable
+data class EmptyProjectRequestDto(
+    val name: String,
+    val parentDir: String? = null,
 )
 
 @Serializable

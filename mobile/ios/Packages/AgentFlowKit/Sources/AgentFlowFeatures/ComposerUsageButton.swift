@@ -85,6 +85,7 @@ public struct ContextUsageDetailPanel: View {
     @State private var actionController = ComposerCompactionActionController()
     @State private var thresholdDraft: String
     @State private var pendingCompactScope: ComposerUsageScope?
+    @FocusState private var thresholdFieldFocused: Bool
 
     public init(
         scope: ComposerUsageScope,
@@ -253,24 +254,31 @@ public struct ContextUsageDetailPanel: View {
                             Divider()
 
                             HStack(spacing: AgentFlowSpace.u2) {
-                                TextField("1~100", text: $thresholdDraft)
-                                    .font(AgentFlowFont.monoSmall)
-                                    .padding(.horizontal, AgentFlowSpace.u2_5)
-                                    .frame(minHeight: 44)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
-                                            .fill(palette.s2)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
-                                            .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
-                                    )
-                                    .disabled(!canEditControls)
-                                    .accessibilityLabel("세션 자동 압축 임계값(%)")
-                                    .accessibilityIdentifier("context-compaction-threshold-field")
+                                TextField(
+                                    "1~100",
+                                    text: SafeTextInput.binding($thresholdDraft, isLocked: !canEditControls)
+                                )
+                                .font(AgentFlowFont.monoSmall)
+                                .focused($thresholdFieldFocused)
+                                .padding(.horizontal, AgentFlowSpace.u2_5)
+                                .frame(minHeight: 44)
+                                .background(
+                                    RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
+                                        .fill(palette.s2)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
+                                        .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
+                                )
+                                .safeTextInputLocked(!canEditControls, isFocused: thresholdFieldFocused) {
+                                    thresholdFieldFocused = false
+                                }
+                                .accessibilityLabel("세션 자동 압축 임계값(%)")
+                                .accessibilityIdentifier("context-compaction-threshold-field")
 
                                 Button("임계값 적용") {
                                     guard let pct = parsedThresholdPercent else { return }
+                                    thresholdFieldFocused = false
                                     Task {
                                         let ok = await actionController.updatePolicy(
                                             scope: scope,
@@ -290,6 +298,7 @@ public struct ContextUsageDetailPanel: View {
 
                             AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
                                 Button("제공자 위임") {
+                                    thresholdFieldFocused = false
                                     Task {
                                         let ok = await actionController.updatePolicy(
                                             scope: scope,
@@ -307,6 +316,7 @@ public struct ContextUsageDetailPanel: View {
                                 .accessibilityIdentifier("context-compaction-provider-button")
 
                                 Button("세션 설정 해제") {
+                                    thresholdFieldFocused = false
                                     Task {
                                         let ok = await actionController.updatePolicy(
                                             scope: scope,
@@ -324,6 +334,7 @@ public struct ContextUsageDetailPanel: View {
                                 .accessibilityIdentifier("context-compaction-release-button")
 
                                 Button("지금 문맥 압축") {
+                                    thresholdFieldFocused = false
                                     pendingCompactScope = scope
                                 }
                                 .buttonStyle(SurfaceSecondaryButtonStyle())
@@ -367,6 +378,7 @@ public struct ContextUsageDetailPanel: View {
         }
         .interactiveDismissDisabled(actionController.isMutating)
         .onChange(of: scope) { _, nextScope in
+            thresholdFieldFocused = false
             pendingCompactScope = nil
             actionController.resetForConnectionChange(scope: nextScope)
         }

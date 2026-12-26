@@ -2553,7 +2553,7 @@ pub(crate) async fn resolve_locked_provider_executable_with_env(
     let explicit_root = resolve_explicit_state_root_with_env(state_root_hint, state_root_env)?;
     let resolved_root = match explicit_root {
         Some(root) => Some(root),
-        None => resolve_af_launch(
+        None => match resolve_af_launch(
             home_dir,
             cwd,
             None,
@@ -2562,8 +2562,11 @@ pub(crate) async fn resolve_locked_provider_executable_with_env(
             publish_credential.is_some(),
         )
         .await
-        .ok()
-        .and_then(|launch| launch.state_root),
+        {
+            Ok(launch) => launch.state_root,
+            Err(err) if err.code == "tools_lock_missing" => None,
+            Err(err) => return Err(err),
+        },
     };
     let xdg_root = if resolved_root.is_none() {
         default_xdg_af_state_root_if_locked().map(PathBuf::from)
@@ -2709,22 +2712,11 @@ impl WorkerAutonomyPreset {
     }
 
     pub const fn exec_args(self, provider: SupportedProvider) -> &'static [&'static str] {
-        match (self, provider) {
-            (Self::Interactive, _) => &[],
-            (Self::WorkspaceAuto, SupportedProvider::Claude) => &["--permission-mode", "auto"],
-            (Self::WorkspaceAuto, SupportedProvider::Codex) => &[
-                "-c",
-                "sandbox_mode=\"workspace-write\"",
-                "-c",
-                "approval_policy=\"never\"",
-            ],
-            (Self::FullBypass, SupportedProvider::Claude) => &["--dangerously-skip-permissions"],
-            (Self::FullBypass, SupportedProvider::Codex) => {
-                &["--dangerously-bypass-approvals-and-sandbox"]
-            }
-            (_, SupportedProvider::Agy) => &[],
-            #[cfg(feature = "synthetic-provider")]
-            _ => &[],
+        let args = provider.descriptor().af_worker.exec_args;
+        match self {
+            Self::Interactive => &[],
+            Self::WorkspaceAuto => args.workspace_auto,
+            Self::FullBypass => args.full_bypass,
         }
     }
 }
@@ -5117,6 +5109,104 @@ mod tests {
         .await
         .expect("resolve locked provider via probed state root");
         assert_eq!(resolved, claude_bin);
+
+        let failing_af = bin_dir.join("af-failing");
+        std::fs::write(&failing_af, "#!/bin/sh\nexit 1\n").expect("write failing af");
+        std::fs::set_permissions(&failing_af, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod failing af");
+        std::fs::write(
+            home_dir.join("tools.lock.json"),
+            json!({
+                "schema": 1,
+                "af": { "path": failing_af.display().to_string() },
+                "providers": {
+                    "claude": { "path": claude_bin.display().to_string() }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write home tools.lock.json for failing state-root");
+        let probe_err = super::resolve_locked_provider_executable_with_env(
+            &home_dir,
+            &root,
+            None,
+            None,
+            None,
+            None,
+            crate::providers::SupportedProvider::Claude,
+        )
+        .await
+        .expect_err("state_root_resolution_failed must not fall back to home lockfile");
+        assert_eq!(probe_err.code, "state_root_resolution_failed");
+
+        std::fs::write(
+            home_dir.join("tools.lock.json"),
+            json!({
+                "schema": 1,
+                "af": { "path": af_bin.display().to_string() },
+                "providers": {
+                    "claude": { "path": claude_bin.display().to_string() }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write home tools.lock.json for lock mismatch");
+        let failing_af_str = failing_af.display().to_string();
+        let mismatch_err = super::resolve_locked_provider_executable_with_env(
+            &home_dir,
+            &root,
+            None,
+            Some(&failing_af_str),
+            None,
+            None,
+            crate::providers::SupportedProvider::Claude,
+        )
+        .await
+        .expect_err("tools_lock_invalid must not fall back to home lockfile");
+        assert_eq!(mismatch_err.code, "tools_lock_invalid");
+
+        let missing_cwd = root.join("missing-cwd");
+        let invoke_err = super::resolve_locked_provider_executable_with_env(
+            &home_dir,
+            &missing_cwd,
+            None,
+            None,
+            None,
+            None,
+            crate::providers::SupportedProvider::Claude,
+        )
+        .await
+        .expect_err("af_invoke_failed must not fall back to home lockfile");
+        assert_eq!(invoke_err.code, "af_invoke_failed");
+
+        let non_exec_af = bin_dir.join("af-non-exec");
+        std::fs::write(&non_exec_af, "#!/bin/sh\nexit 0\n").expect("write non-exec af");
+        std::fs::set_permissions(&non_exec_af, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod non-exec af");
+        std::fs::write(
+            home_dir.join("tools.lock.json"),
+            json!({
+                "schema": 1,
+                "af": { "path": non_exec_af.display().to_string() },
+                "providers": {
+                    "claude": { "path": claude_bin.display().to_string() }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write home tools.lock.json for non-exec af");
+        let not_exec_err = super::resolve_locked_provider_executable_with_env(
+            &home_dir,
+            &root,
+            None,
+            None,
+            None,
+            None,
+            crate::providers::SupportedProvider::Claude,
+        )
+        .await
+        .expect_err("af_not_executable must not fall back to home lockfile");
+        assert_eq!(not_exec_err.code, "af_not_executable");
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -280,7 +280,8 @@ case "$cmd" in
     exit 0
     ;;
   state-root)
-    exit 1
+    printf '{"resolved":"%s/state-root","source":"env"}\n' "$root"
+    exit 0
     ;;
   start)
     if [ "$2" != "--request-id" ] || [ "${#3}" != 36 ] || ! printf '%s' "$3" | grep -Eq '^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$'; then
@@ -339,11 +340,11 @@ esac
 static GIT_TPL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn write_exec(path: &Path, body: &str) {
-    crate::test_cache::write_executable(path, body);
+    super::test_cache::write_executable(path, body);
 }
 
 fn seed_repo_template() -> PathBuf {
-    let git_cache = crate::test_cache::shared_cache_subdir("git");
+    let git_cache = super::test_cache::shared_cache_subdir("git");
     let key = format!(
         "{:x}",
         Sha256::digest(b"pm-mcp-seed-v1\0main\0src/a.rs\0fn a() {}\n")

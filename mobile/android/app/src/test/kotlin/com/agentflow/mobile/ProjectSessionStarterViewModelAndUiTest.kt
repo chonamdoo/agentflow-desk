@@ -1,8 +1,12 @@
 package com.agentflow.mobile
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
@@ -44,7 +48,9 @@ import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
@@ -57,6 +63,7 @@ import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.StarterIssueConflictKind
 import com.agentflow.mobile.core.model.StarterIssueForbiddenKind
 import com.agentflow.mobile.core.model.StarterIssueItem
@@ -72,12 +79,16 @@ import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.starter.StarterIssuesRepository
+import com.agentflow.mobile.ui.screens.ProjectEditor
+import com.agentflow.mobile.ui.screens.ProjectForm
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionStarterCopy
 import com.agentflow.mobile.viewmodel.ProjectSessionStarterActions
 import com.agentflow.mobile.viewmodel.ProjectSessionStarterUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
+import java.io.File
+import java.io.FileOutputStream
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CompletableDeferred
@@ -103,6 +114,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -1436,5 +1448,123 @@ class ProjectSessionStarterViewModelAndUiTest {
         assertFalse(vm.state.value.starter.isImeComposing)
 
         vm.closeSession("sess-1")
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w320dp-h740dp-xhdpi")
+    fun startProjectEditorRendersStarterIssuesAndCaptures320dpLightAndDark() {
+        val project = RegisteredProject(
+            projectId = "proj-start-sheet",
+            name = "AgentFlow",
+            path = "/workspace/agentflow",
+        )
+        val issues = StarterIssuesListResult(
+            status = StarterIssuesStatus.OK,
+            repo = "chonamdoo/agentflow-desk",
+            items = listOf(
+                StarterIssueItem(
+                    repo = "chonamdoo/agentflow-desk",
+                    number = 142L,
+                    title = "재시도 버튼 오류 문구 정리",
+                    state = "open",
+                    reasonKind = StarterIssueReasonKind.NEEDS_CONFIRMATION,
+                    lastActivityAt = "2026-12-26T12:00:00Z",
+                ),
+                StarterIssueItem(
+                    repo = "chonamdoo/agentflow-desk",
+                    number = 143L,
+                    title = "브라우저 로그인 벽 닫힘 동기화",
+                    state = "open",
+                    reasonKind = StarterIssueReasonKind.FAILED_WORK,
+                    lastActivityAt = "2026-12-26T12:10:00Z",
+                ),
+            ),
+        )
+        var darkTheme by mutableStateOf(false)
+        var hostView: View? = null
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                ProvideNaraSheetHost {
+                    hostView = LocalView.current
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(AgentFlowTokens.colors.bg),
+                    ) {
+                        ProjectEditor(
+                            form = ProjectForm.START,
+                            project = project,
+                            session = null,
+                            writable = true,
+                            busy = false,
+                            error = null,
+                            onModels = { Result.success(emptyList()) },
+                            loadVision = { Result.success("") },
+                            onClose = {},
+                            submit = {},
+                            onLoadStarterIssues = { issues },
+                        )
+                    }
+                }
+            }
+        }
+        composeRule.waitUntil(5_000L) {
+            testDispatcher.scheduler.runCurrent()
+            composeRule.waitForIdle()
+            composeRule.onAllNodesWithTag("start-issue-option-142").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("재시도 버튼 오류 문구 정리", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("브라우저 로그인 벽 닫힘 동기화", substring = true).assertIsDisplayed()
+
+        val dirPath = System.getenv("AF_SCREENSHOT_DIR")?.takeIf { it.isNotBlank() }
+        if (dirPath != null) {
+            val outDir = File(dirPath)
+            saveSheetPng(renderSheetView { hostView }, File(outDir, "start-sheet-light-320.png"))
+        }
+        composeRule.runOnIdle { darkTheme = true }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("재시도 버튼 오류 문구 정리", substring = true).assertIsDisplayed()
+        if (dirPath != null) {
+            val outDir = File(dirPath)
+            saveSheetPng(renderSheetView { hostView }, File(outDir, "start-sheet-dark-320.png"))
+        }
+    }
+
+    @Test
+    fun startSheetCopyIsSeparatedFromChatComposerCopy() {
+        val statusNotice = ProjectSessionStarterCopy.startSheetListStatusNotice(
+            status = StarterIssuesStatus.SYNC_FAILED,
+            forbiddenKind = null,
+            conflictKind = null,
+        ).first
+        val blockedMessage = ProjectSessionStarterCopy.startSheetBlockedMessage(
+            status = StarterIssueRevalidationStatus.CLOSED,
+            conflictKind = null,
+            forbiddenKind = null,
+        )
+        assertFalse(statusNotice.contains("사용법과 예시"))
+        assertFalse(statusNotice.contains("초안"))
+        assertFalse(blockedMessage.contains("초안"))
+        assertFalse(blockedMessage.contains("첨부"))
+        assertFalse(blockedMessage.contains("일반 메시지"))
+        assertTrue(blockedMessage.contains("새 대화"))
+    }
+
+    private fun renderSheetView(provider: () -> View?): Bitmap {
+        composeRule.waitForIdle()
+        val dialogView = ShadowDialog.getLatestDialog()?.window?.decorView
+            ?.takeIf { it.isShown && it.width > 0 && it.height > 0 }
+        val view = dialogView ?: requireNotNull(provider()).rootView
+        val width = view.width.coerceAtLeast(1)
+        val height = view.height.coerceAtLeast(1)
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(bitmap))
+        return bitmap
+    }
+
+    private fun saveSheetPng(bitmap: Bitmap, target: File) {
+        target.parentFile?.mkdirs()
+        FileOutputStream(target).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 }
