@@ -571,27 +571,6 @@ fn worktree_path_matches_with_symlink_aliases(
     std::fs::canonicalize(candidate_path).is_ok_and(|cc| cc == canon_target)
 }
 
-fn worktree_path_matches_precomputed(
-    candidate: &str,
-    norm_target: &str,
-    target_canon: Option<&std::path::Path>,
-    target_basename: Option<&std::ffi::OsStr>,
-) -> bool {
-    let Some(kc) = normalize_worktree_path_key(candidate) else {
-        return false;
-    };
-    if kc == norm_target {
-        return true;
-    }
-    let Some(canon_target) = target_canon else {
-        return false;
-    };
-    if target_basename.is_some() && std::path::Path::new(&kc).file_name() != target_basename {
-        return false;
-    }
-    std::fs::canonicalize(&kc).is_ok_and(|cc| cc == canon_target)
-}
-
 fn normalize_lexical_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -3342,100 +3321,6 @@ impl DeskDb {
                 }
             }
             Ok(peer_ids)
-        })
-    }
-
-    /// Marks `worktree_removed_at` on `session_id`, any pre-resolved peer session IDs, and any other sessions lexically referencing `worktree_path`.
-    pub fn mark_worktree_removed_for_path(
-        &self,
-        session_id: &str,
-        worktree_path: &str,
-        pre_resolved_peer_ids: &[String],
-    ) -> Result<SessionRecord, DbError> {
-        let sid = session_id.to_string();
-        let target = normalize_worktree_path_key(worktree_path);
-        let target_canon = target
-            .as_deref()
-            .and_then(|t| std::fs::canonicalize(t).ok());
-        let target_basename = target
-            .as_deref()
-            .and_then(|t| std::path::Path::new(t).file_name().map(ToOwned::to_owned));
-        let pre_resolved = pre_resolved_peer_ids.to_vec();
-        let now = now_iso();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let current = get_session_on_conn(tx, &sid)?;
-                current.validate_wire_role()?;
-                tx.execute(
-                    "UPDATE sessions SET worktree_removed_at = COALESCE(worktree_removed_at, ?2), \
-                     updated_at = ?2 WHERE id = ?1",
-                    params![sid, now],
-                )?;
-                let mut peer_ids: Vec<String> = Vec::new();
-                for pid in &pre_resolved {
-                    if pid != &sid && !peer_ids.contains(pid) {
-                        peer_ids.push(pid.clone());
-                    }
-                }
-                if let Some(ref norm_target) = target {
-                    let mut stmt = tx.prepare(
-                        "SELECT id, worktree_path, cwd FROM sessions \
-                         WHERE id != ?1 \
-                           AND worktree_removed_at IS NULL \
-                           AND (TRIM(COALESCE(worktree_path, '')) != '' OR TRIM(COALESCE(cwd, '')) != '')",
-                    )?;
-                    let mut rows = stmt.query([&sid])?;
-                    while let Some(row) = rows.next()? {
-                        let peer_id: String = row.get(0)?;
-                        let wt_col: Option<String> = row.get(1)?;
-                        let cwd_col: String = row.get(2)?;
-                        let matched = wt_col.as_deref().is_some_and(|p| {
-                            worktree_path_matches_precomputed(
-                                p,
-                                norm_target,
-                                target_canon.as_deref(),
-                                target_basename.as_deref(),
-                            )
-                        }) || worktree_path_matches_precomputed(
-                            &cwd_col,
-                            norm_target,
-                            target_canon.as_deref(),
-                            target_basename.as_deref(),
-                        );
-                        if matched && !peer_ids.contains(&peer_id) {
-                            peer_ids.push(peer_id);
-                        }
-                    }
-                }
-                for peer_id in peer_ids {
-                    let updated_peer = tx.execute(
-                        "UPDATE sessions SET worktree_removed_at = COALESCE(worktree_removed_at, ?2), \
-                         updated_at = ?2 WHERE id = ?1 AND worktree_removed_at IS NULL",
-                        params![peer_id, now],
-                    )?;
-                    if updated_peer > 0 {
-                        let peer_updated = get_session_on_conn(tx, &peer_id)?;
-                        if peer_updated.validate_wire_role().is_ok() {
-                            let peer_updated_val = serialize_session_record_value(&peer_updated)?;
-                            append_event_on_conn(
-                                tx,
-                                Some(&peer_id),
-                                "session.updated",
-                                &json!({ "session": peer_updated_val }),
-                            )?;
-                        }
-                    }
-                }
-                let updated = get_session_on_conn(tx, &sid)?;
-                let updated_val = serialize_session_record_value(&updated)?;
-                append_event_on_conn(
-                    tx,
-                    Some(&sid),
-                    "session.updated",
-                    &json!({ "session": updated_val }),
-                )?;
-                Ok(updated)
-            })
         })
     }
 
