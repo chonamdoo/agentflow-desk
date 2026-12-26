@@ -257,6 +257,8 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
         let encodedBot = try segment(botId, field: "botId")
         let encodedPage = try segment(pageId, field: "pageId")
         return try await execute(requireWrite: false) { context in
+            let requestedAt = Date()
+            let requestedInstant = ContinuousClock.now
             let reply = try await api.getData(
                 baseURL: context.profile.baseURL,
                 path: "/api/bots/\(encodedBot)/pages/\(encodedPage)/bundle",
@@ -264,14 +266,12 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
                 accept: "application/json",
                 cachePolicy: .reloadIgnoringLocalCacheData
             )
-            let receivedAt = Date()
-            let receivedInstant = ContinuousClock.now
             var bundle = try api.decode(BotPageBundleResponse.self, from: reply.data)
             bundle.deadline = BotPageDeadline(
                 expiresAt: bundle.page.expiresAt,
                 serverDate: reply.response.value(forHTTPHeaderField: "Date").flatMap(BotPageDeadline.serverDate),
-                requestedAt: receivedAt,
-                requestedInstant: receivedInstant
+                requestedAt: requestedAt,
+                requestedInstant: requestedInstant
             )
             return bundle
         }

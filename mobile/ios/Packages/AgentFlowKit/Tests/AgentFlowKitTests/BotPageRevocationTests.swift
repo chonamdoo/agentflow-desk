@@ -505,5 +505,22 @@ final class BotPageRevocationTests: XCTestCase {
         XCTAssertEqual(loaded.viewModel.selectedPageBundle?.page.currentVersion, 2)
         XCTAssertNil(loaded.viewModel.pageBundleError)
     }
+
+    func testSlowResponseThatExpiresInFlightIsImmediatelyExpired() {
+        let requestedAt = Date(timeIntervalSince1970: 1_764_115_200)
+        let requestedInstant = ContinuousClock.now
+        let serverDate = Date(timeIntervalSince1970: 1_764_115_205)
+        let expiresAtMs = Int64(serverDate.addingTimeInterval(8).timeIntervalSince1970 * 1000)
+        let deadline = BotPageDeadline(
+            expiresAt: expiresAtMs,
+            serverDate: serverDate,
+            requestedAt: requestedAt,
+            requestedInstant: requestedInstant
+        )
+        XCTAssertNotNil(deadline)
+        let arrivedAt = requestedAt.addingTimeInterval(20)
+        let arrivedInstant = requestedInstant.advanced(by: .seconds(20))
+        XCTAssertLessThanOrEqual(deadline!.remaining(at: arrivedAt, instant: arrivedInstant), .zero)
+    }
 }
 #endif
