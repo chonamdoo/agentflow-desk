@@ -2761,6 +2761,7 @@ const SERVER_ONLY_READS: &[&str] = &[
     "/api/factory/status",
     "/api/harness-progress/{param}",
     "/api/inbox/{param}",
+    "/api/live-surfaces/{param}",
     "/api/orchestration/projects/{param}/pm",
     "/api/orchestration/projects/{param}/status",
     "/api/projects/{param}",
@@ -2791,6 +2792,7 @@ const SERVER_ONLY_READS: &[&str] = &[
     "/api/sessions/{param}/github",
     "/api/sessions/{param}/items/{param}/output",
     "/api/sessions/{param}/items/{param}/source",
+    "/api/sessions/{param}/live-surfaces",
     "/api/sessions/{param}/queue",
     "/api/sessions/{param}/snapshot",
     "/api/sessions/{param}/threads/{param}",
@@ -4832,6 +4834,22 @@ fn seed_child_rows(fx: &mut ScopeFixture) {
         })
         .expect("seed child rows");
     }
+    let bravo_surface = fx
+        .state
+        .batch3_state
+        .live_surfaces
+        .create_surface(
+            &fx.bravo_session,
+            af_protocol::live_surface::CreateLiveSurfaceRequest {
+                kind: af_protocol::live_surface::LiveSurfaceKind::Chrome,
+                target_id: None,
+                viewer_mode: Some(af_protocol::live_surface::LiveSurfaceViewerMode::Pip),
+                max_fps: Some(10),
+                url: None,
+            },
+            true,
+        )
+        .expect("seed bravo live surface");
     fx.foreign_ids.extend([
         ("runs", "botrun-bravosecret".to_string()),
         ("runs", "autorun-bravosecret".to_string()),
@@ -4842,6 +4860,7 @@ fn seed_child_rows(fx: &mut ScopeFixture) {
         ("chains", "chain-bravosecret".to_string()),
         ("pages", "page-bravosecret".to_string()),
         ("items", "item-bravosecret".to_string()),
+        ("live-surfaces", bravo_surface.surface_id),
         ("batches", batch),
     ]);
 }
