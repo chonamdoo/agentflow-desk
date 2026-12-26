@@ -135,6 +135,7 @@ import com.agentflow.mobile.core.network.dto.QaJobResultDto
 import com.agentflow.mobile.core.network.dto.QaNodeDto
 import com.agentflow.mobile.core.network.dto.QaNodeSimulatorDto
 import com.agentflow.mobile.core.network.dto.QaRequestDto
+import com.agentflow.mobile.core.network.dto.QueuedMessageDto
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
 import com.agentflow.mobile.core.network.dto.ResumableSessionDto
 import com.agentflow.mobile.core.network.dto.ResumeRecoveryResponseDto
@@ -1189,10 +1190,20 @@ object DeskMappers {
         )
     }
 
-    fun mapSessionWindow(dto: SessionWindowResponseDto, fallbackSessionId: String): ProjectSessionDetail {
+    fun mapSessionWindow(
+        dto: SessionWindowResponseDto,
+        fallbackSessionId: String,
+        queuedMessages: List<QueuedMessageDto> = emptyList(),
+    ): ProjectSessionDetail {
         val older = dto.focused?.items.orEmpty()
         val detail = mapSessionDetail(
-            SessionDetailResponseDto(dto.session, older + dto.items, dto.focused?.threads.orEmpty() + dto.threads),
+            SessionDetailResponseDto(
+                session = dto.session,
+                items = older + dto.items,
+                threads = dto.focused?.threads.orEmpty() + dto.threads,
+                turns = dto.focused?.turns.orEmpty() + dto.turns,
+                queuedMessages = queuedMessages,
+            ),
             fallbackSessionId,
         )
         val recent = dto.items.mapTo(mutableSetOf()) { entry ->

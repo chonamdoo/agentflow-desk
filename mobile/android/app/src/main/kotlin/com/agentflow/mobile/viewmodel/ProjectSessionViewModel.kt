@@ -736,13 +736,14 @@ class ProjectSessionViewModel internal constructor(
                 }
             }
         } else if (visibleSessionId != sessionId && mutableState.value.sessionId == sessionId) {
+            val focusChanged = this.focusItemId != focusItemId
             visibleSessionId = sessionId
             this.focusItemId = focusItemId
             ensureRealtime(sessionId)
             loadInternal(
                 sessionId = sessionId,
                 forcePoll = isTurnLikelyActive(mutableState.value),
-                suppressFailureUi = mutableState.value.messages.isNotEmpty(),
+                suppressFailureUi = mutableState.value.messages.isNotEmpty() && !focusChanged && focusItemId == null,
             )
             loadWorkItemsInternal(sessionId, preserveError = false)
             if (mutableState.value.workItems.showHistory) {
@@ -3306,7 +3307,8 @@ class ProjectSessionViewModel internal constructor(
                 hostRepository?.activeProfile?.value?.let { sessionExpiry?.expire(it) }
             }
             val fetchErr = error as? com.agentflow.mobile.core.model.SessionDetailFetchException
-            if (!suppressFailureUi || mutableState.value.messages.isEmpty()) {
+            val isInaccessibleError = fetchErr?.httpStatus == 403 || fetchErr?.httpStatus == 404
+            if (!suppressFailureUi || mutableState.value.messages.isEmpty() || isInaccessibleError) {
                 mutableState.value = mutableState.value.copy(
                     isLoading = false,
                     errorMessage = error.message ?: "대화를 불러오지 못했습니다",

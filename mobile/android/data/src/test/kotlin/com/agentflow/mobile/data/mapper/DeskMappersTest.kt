@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.SessionMessageTurnState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.WaitingKind
 import com.agentflow.mobile.core.network.dto.AfCardDto
@@ -24,6 +25,7 @@ import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
 import com.agentflow.mobile.core.network.dto.UsageReportDto
 import com.agentflow.mobile.core.network.dto.ProjectDto
+import com.agentflow.mobile.core.network.dto.QueuedMessageDto
 import com.agentflow.mobile.core.network.dto.SessionDto
 import com.agentflow.mobile.core.network.dto.SessionWindowResponseDto
 import kotlinx.serialization.json.Json
@@ -76,6 +78,33 @@ class DeskMappersTest {
         val detail = window(older, listOf(message("new", 90)), 4, true)
         assertTrue(detail.messages.any { it.messageId == "child-hit" })
         assertEquals("new", detail.resumesAtMessageId)
+    }
+
+    @Test
+    fun sessionWindowMergesFocusedAndRecentTurnsAndQueuedMessages() {
+        val dto = Json { ignoreUnknownKeys = true }.decodeFromString(
+            SessionWindowResponseDto.serializer(),
+            """{"session":{"id":"s1","provider":"zz-local-llm"},""" +
+                """"turns":[{"id":"turn-q","status":"queued"}],""" +
+                """"items":[${message("q", 10)}],""" +
+                """"focused":{"turns":[{"id":"turn-old","status":"cancelled"}],"items":[${message("old", 1)}]},""" +
+                """"earlierTurns":4,"hasMoreTurns":true}""",
+        )
+        val queued = listOf(
+            QueuedMessageDto(
+                id = "qm-1",
+                sessionId = "s1",
+                input = Json.parseToJsonElement("""{"text":"대기 중 질문"}"""),
+                sender = "owner",
+                createdAt = "2026-12-26T00:00:00Z",
+                editable = true,
+            ),
+        )
+        val detail = DeskMappers.mapSessionWindow(dto, "s1", queued)
+        assertEquals(SessionMessageTurnState.CANCELLED, detail.messages.first { it.messageId == "old" }.turnState)
+        assertEquals(SessionMessageTurnState.QUEUED, detail.messages.first { it.messageId == "q" }.turnState)
+        assertEquals(listOf("qm-1"), detail.queuedMessages.map { it.messageId })
+        assertEquals("대기 중 질문", detail.queuedMessages.single().text)
     }
 
     @Test

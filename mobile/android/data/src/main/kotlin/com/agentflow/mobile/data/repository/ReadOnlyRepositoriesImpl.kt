@@ -550,7 +550,18 @@ class ProjectSessionRepositoryImpl @Inject constructor(
     override suspend fun loadSessionAround(sessionId: String, itemId: String): Result<ProjectSessionDetail> = runSuspendCatching {
         hostRepository.requireHost()
         val body = sessionBody(api.getSessionWindow(sessionId, itemId))
-        withLinkedCardState(api, DeskMappers.mapSessionWindow(body, sessionId))
+        val queuedMessages = try {
+            val queueResponse = api.getSessionQueue(sessionId)
+            if (queueResponse.code() == 401) throw UnauthorizedSessionException()
+            queueResponse.takeIf { it.isSuccessful }?.body()?.messages.orEmpty()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: UnauthorizedSessionException) {
+            throw e
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        withLinkedCardState(api, DeskMappers.mapSessionWindow(body, sessionId, queuedMessages))
     }
 
     override suspend fun loadModels(sessionId: String) = runSuspendCatching {

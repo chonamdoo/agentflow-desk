@@ -12,6 +12,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.ActiveTodoPlan
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
@@ -194,9 +195,20 @@ class SearchHitFocusScreenTest {
     fun theFocusCountsWhatSitsBelowTheHit() {
         val todo = ReportedTodoList("todo-1", persistentListOf(ReportedTodoEntry("할 일", ReportedTodoStatus.PENDING)))
         val emptyTodo = ReportedTodoList("todo-2", persistentListOf())
+        val activePlan = ActiveTodoPlan(
+            planId = "plan-1",
+            rootThreadId = "t-root",
+            generation = 1L,
+            planRevision = 1L,
+            active = true,
+            source = "tool",
+            turnId = "turn-1",
+            lastSeq = 1L,
+        )
         assertEquals(ChatFocus("m2", 38), searchHitFocus(conversation(), "m2", indicatorShown = false))
         assertEquals(ChatFocus("m2", 39), searchHitFocus(conversation(), "m2", indicatorShown = true))
         assertEquals(ChatFocus("m2", 39), searchHitFocus(conversation().copy(reportedTodo = todo), "m2", indicatorShown = false))
+        assertEquals(ChatFocus("m2", 39), searchHitFocus(conversation().copy(activeTodoPlan = activePlan), "m2", indicatorShown = false))
         assertEquals(ChatFocus("m2", 38), searchHitFocus(conversation().copy(reportedTodo = emptyTodo), "m2", indicatorShown = false))
         assertEquals(
             ChatFocus("m2", 41),

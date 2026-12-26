@@ -415,40 +415,45 @@ fun ProjectSessionScreen(
                 }
             }
             items(state.messages.size, key = { state.messages[it].messageId }) { index ->
-                if (state.messages[index].messageId == state.resumesAtMessageId) {
-                    SearchWindowLine("중간 대화는 생략했어요")
-                }
-                val userQuestion = state.messages[index].userQuestion
-                if (userQuestion != null) {
-                    val requestId = userQuestion.requestId
-                    SessionQuestionCard(
-                        userQuestion = userQuestion,
-                        disabledReason = when {
-                            lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED -> ""
-                            lockReason != null -> projectSessionLockNoticeText(lockReason)
-                            session?.isArchived == true -> "보관된 대화에서는 답할 수 없습니다."
-                            onAnswerQuestion == null ->
-                                projectSessionLockNoticeText(ProjectSessionComposerLockReason.SYNCING)
-                            else -> null
-                        },
-                        isSending = requestId in parityState.answeringRequestIds,
-                        isSent = requestId in parityState.answeredRequestIds,
-                        errorMessage = parityState.questionErrors[requestId],
-                        onAnswer = { answers -> onAnswerQuestion?.invoke(requestId, answers) },
-                    )
-                    return@items
-                }
-                SessionMessageRow(
-                    message = state.messages[index],
-                    onChoiceSubmit = if (canSendRole && index == state.lastSentMessageIndex && state.canSubmitChoice) onChoiceSelected else null,
-                    isSessionActive = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank(),
-                    onRestoreUnsent = if (canSendRole && session?.isArchived != true) { text ->
-                        val nextInput = appendUnsentTextToDraft(state.inputText, text)
-                        onEditInput(nextInput)
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                ) {
+                    if (state.messages[index].messageId == state.resumesAtMessageId) {
+                        SearchWindowLine("중간 대화는 생략했어요")
+                    }
+                    val userQuestion = state.messages[index].userQuestion
+                    if (userQuestion != null) {
+                        val requestId = userQuestion.requestId
+                        SessionQuestionCard(
+                            userQuestion = userQuestion,
+                            disabledReason = when {
+                                lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED -> ""
+                                lockReason != null -> projectSessionLockNoticeText(lockReason)
+                                session?.isArchived == true -> "보관된 대화에서는 답할 수 없습니다."
+                                onAnswerQuestion == null ->
+                                    projectSessionLockNoticeText(ProjectSessionComposerLockReason.SYNCING)
+                                else -> null
+                            },
+                            isSending = requestId in parityState.answeringRequestIds,
+                            isSent = requestId in parityState.answeredRequestIds,
+                            errorMessage = parityState.questionErrors[requestId],
+                            onAnswer = { answers -> onAnswerQuestion?.invoke(requestId, answers) },
+                        )
                     } else {
-                        null
-                    },
-                )
+                        SessionMessageRow(
+                            message = state.messages[index],
+                            onChoiceSubmit = if (canSendRole && index == state.lastSentMessageIndex && state.canSubmitChoice) onChoiceSelected else null,
+                            isSessionActive = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank(),
+                            onRestoreUnsent = if (canSendRole && session?.isArchived != true) { text ->
+                                val nextInput = appendUnsentTextToDraft(state.inputText, text)
+                                onEditInput(nextInput)
+                            } else {
+                                null
+                            },
+                        )
+                    }
+                }
             }
             if (state.activeTodoPlan != null) {
                 val outerTurn = when {
