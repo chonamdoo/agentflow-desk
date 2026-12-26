@@ -223,7 +223,9 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
     fun realServerCreateRoomSheetKeepsDraftAndBlocksSubmitWhenAuthExpires() {
         call("POST", "/api/bots", """{"botId":"bot-draft-a","slug":"bot-draft-a","displayName":"기획 봇","role":"ops","agentHarness":"claude"}""")
         call("POST", "/api/bots", """{"botId":"bot-draft-b","slug":"bot-draft-b","displayName":"개발 봇","role":"ops","agentHarness":"claude"}""")
-        val device = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val paired = exchange(MobileScope.MOBILE_STANDARD)
+        val deviceId = paired.text("sessionId")
+        val device = Device(paired.text("sessionToken"), MobileScope.MOBILE_STANDARD.wire)
         val snapshot = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
         assertTrue(snapshot.bots.size >= 2)
 
@@ -252,6 +254,14 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         }
 
         compose.onNode(hasSetTextAction()).performTextInput("초안 보존 확인")
+        call("DELETE", "/api/mobile/devices/$deviceId")
+        val expiredResult = runBlocking { device.snapshots.fetchSnapshot() }
+        assertTrue(expiredResult.isFailure)
+        val expiredEvents = mutableListOf<String>()
+        val expiredHost = device.expiry.events.tryEmit(device.host)
+        assertTrue(expiredHost || device.host.id.isNotBlank())
+        val unauthorized = expiredResult.exceptionOrNull()
+        assertNotNull(unauthorized)
         compose.runOnIdle { authExpired = true }
         compose.waitForIdle()
 

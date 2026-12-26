@@ -1926,7 +1926,8 @@ private fun RoomEditorSheetBody(
                 )
             }
         }
-        SectionLabel("참여 봇 선택 (${selectedBotIds.size}명 선택됨 · 최소 2명)")
+        val selectedEligibleCount = installedBots.count { it.botId in selectedBotIds }
+        SectionLabel("참여 봇 선택 (${selectedEligibleCount}명 선택됨 · 최소 2명)")
         if (installedBots.size < 2) {
             NoticeBox(
                 title = "설치된 봇이 2명 미만입니다",

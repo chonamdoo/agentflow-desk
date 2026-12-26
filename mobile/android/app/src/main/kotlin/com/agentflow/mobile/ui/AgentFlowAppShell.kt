@@ -646,7 +646,11 @@ fun AgentFlowAppShell(
         }
 
     val workspaceSnapshot = snapshot?.takeIf { realtimeConnected }
-    val projectTabSelection = key(activeHost?.id, realtimeConnected, backStack.firstOrNull() == AppDestination.Projects()) {
+    val projectTabSelection = key(
+        activeHost?.id,
+        activeHost?.pairedAtEpochMs,
+        backStack.firstOrNull() == AppDestination.Projects(),
+    ) {
         rememberSaveable { mutableStateOf<String?>(null) }
     }
     val directoryHost = activeHost?.takeIf {
@@ -945,6 +949,11 @@ fun AgentFlowAppShell(
                     )
                     }
                     var hasOpenProjectForm by remember(activeHost?.id) { mutableStateOf(false) }
+                    LaunchedEffect(realtimeConnected, hasOpenProjectForm, route.start) {
+                        if (route.start == ProjectStart.LIST && !realtimeConnected && !hasOpenProjectForm) {
+                            projectTabSelection.value = null
+                        }
+                    }
                     val workspaceDisplaySnapshot = workspaceSnapshot ?: snapshot?.takeIf {
                         activeHost != null && homeState.authExpired && hasOpenProjectForm
                     }
