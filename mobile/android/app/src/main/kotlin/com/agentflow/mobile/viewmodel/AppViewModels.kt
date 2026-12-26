@@ -3557,7 +3557,7 @@ class SettingsViewModel @Inject constructor(
 
     private val estopChannel = Channel<Boolean>(Channel.BUFFERED)
     val estopChanges: Flow<Boolean> = estopChannel.receiveAsFlow()
-    private val reconnectResyncChannel = Channel<Unit>(Channel.BUFFERED)
+    private val reconnectResyncChannel = Channel<Unit>(Channel.CONFLATED)
     val reconnectResyncs: Flow<Unit> = reconnectResyncChannel.receiveAsFlow()
 
     private var failoverSnapshot = AccountFailoverSnapshot()
