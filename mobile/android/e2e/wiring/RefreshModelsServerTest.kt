@@ -55,6 +55,10 @@ class RefreshModelsServerTest : WiringServerCase() {
         assertTrue(serverRefused.isFailure)
         assertEquals("이 기기의 권한으로는 할 수 없습니다. 컴퓨터에서 권한을 확인해 주세요.", serverRefused.exceptionOrNull()?.message)
 
+        val invalidId = runBlocking { ownerRepo.refreshProviderModels(owner.host, "../x") }
+        assertTrue(invalidId.isFailure)
+        assertEquals("프로바이더를 확인할 수 없습니다.", invalidId.exceptionOrNull()?.message)
+
         val unknown = runBlocking { ownerRepo.refreshProviderModels(owner.host, "nova-local") }
         assertTrue(unknown.isFailure)
         assertEquals("요청을 처리하지 못했습니다 (HTTP 400).", unknown.exceptionOrNull()?.message)

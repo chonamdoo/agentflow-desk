@@ -1,6 +1,12 @@
 package com.agentflow.mobile
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.view.View
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -17,15 +23,20 @@ import com.agentflow.mobile.core.model.ProviderEntry
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.ui.components.ChatModelPicker
 import com.agentflow.mobile.ui.components.LocalProviderDirectory
+import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h800dp-xhdpi")
@@ -92,5 +103,136 @@ class ChatModelPickerRefreshUiTest {
                 .isNotEmpty()
         }
         compose.onNodeWithText("Nova 1").assertIsDisplayed()
+    }
+
+    @Test
+    fun partialSuccessReloadsCatalogAndReportsFailedProvider() {
+        val multiDirectory = ProviderDirectory(
+            persistentListOf(
+                ProviderEntry(ProviderId("alpha-local"), "알파 로컬", usesLogin = false),
+                ProviderEntry(ProviderId("beta-local"), "베타 로컬", usesLogin = false),
+            ),
+        )
+        val refreshedModel = ChatModelOption(
+            accountId = "host:alpha-local",
+            provider = "alpha-local",
+            model = "alpha-2",
+            label = "Alpha 2",
+            providerLabel = "알파 로컬",
+        )
+        val loadCount = AtomicInteger(0)
+
+        compose.setContent {
+            AgentFlowTheme {
+                CompositionLocalProvider(LocalProviderDirectory provides multiDirectory) {
+                    ChatModelPicker(
+                        threadId = "s-2",
+                        selected = null,
+                        enabled = true,
+                        onLoad = {
+                            if (loadCount.incrementAndGet() == 1) {
+                                Result.success(emptyList())
+                            } else {
+                                Result.success(listOf(refreshedModel))
+                            }
+                        },
+                        onSelect = {},
+                        onRefreshModels = { ids, _ ->
+                            assertEquals(listOf("alpha-local", "beta-local"), ids)
+                            listOf("베타 로컬" to "시간 초과")
+                        },
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText("기본 모델").performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("모든 모델 다시 불러오기").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("model-picker-refresh-all")
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("Alpha 2").fetchSemanticsNodes().isNotEmpty() &&
+                compose.onAllNodesWithText("베타 로컬 모델 목록을 다시 불러오지 못했어요 · 시간 초과")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+        }
+        assertEquals(2, loadCount.get())
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(sdk = [34], qualifiers = "w320dp-h740dp-xhdpi")
+    fun captureRefreshModelsScreenshotsAt320dp() {
+        val dirProp = System.getenv("AF_SCREENSHOT_DIR")?.takeIf { it.isNotBlank() } ?: return
+        val outDir = File(dirProp).apply { mkdirs() }
+        var darkTheme by mutableStateOf(false)
+        val twoProviders = ProviderDirectory(
+            persistentListOf(
+                ProviderEntry(ProviderId("alpha-local"), "알파 로컬", usesLogin = false),
+                ProviderEntry(ProviderId("beta-local"), "베타 로컬", usesLogin = false),
+            ),
+        )
+        val models = listOf(
+            ChatModelOption(
+                accountId = "host:alpha-local",
+                provider = "alpha-local",
+                model = "alpha-1",
+                label = "Alpha 1",
+                providerLabel = "알파 로컬",
+            ),
+            ChatModelOption(
+                accountId = "host:beta-local",
+                provider = "beta-local",
+                model = "beta-1",
+                label = "Beta 1",
+                providerLabel = "베타 로컬",
+            ),
+        )
+
+        fun saveSheetPng(fileName: String) {
+            compose.waitForIdle()
+            val decor = requireNotNull(ShadowDialog.getLatestDialog()?.window?.decorView)
+            val width = decor.width.takeIf { it > 0 } ?: decor.measuredWidth
+            val height = decor.height.takeIf { it > 0 } ?: decor.measuredHeight
+            if (width <= 0 || height <= 0) {
+                decor.measure(
+                    View.MeasureSpec.makeMeasureSpec(640, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(1480, View.MeasureSpec.AT_MOST),
+                )
+                decor.layout(0, 0, decor.measuredWidth, decor.measuredHeight)
+            }
+            val drawW = decor.width.coerceAtLeast(1)
+            val drawH = decor.height.coerceAtLeast(1)
+            val bitmap = Bitmap.createBitmap(drawW, drawH, Bitmap.Config.ARGB_8888)
+            decor.draw(Canvas(bitmap))
+            FileOutputStream(File(outDir, fileName)).use { stream ->
+                assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream))
+            }
+        }
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                CompositionLocalProvider(LocalProviderDirectory provides twoProviders) {
+                    ChatModelPicker(
+                        threadId = "s-shot",
+                        selected = models.first(),
+                        enabled = true,
+                        onLoad = { Result.success(models) },
+                        onSelect = {},
+                        onRefreshModels = { _, _ -> emptyList() },
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText("Alpha 1").performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("모든 모델 다시 불러오기").fetchSemanticsNodes().isNotEmpty()
+        }
+        saveSheetPng("model-picker-refresh-light-320.png")
+
+        compose.runOnIdle { darkTheme = true }
+        compose.waitForIdle()
+        saveSheetPng("model-picker-refresh-dark-320.png")
     }
 }
