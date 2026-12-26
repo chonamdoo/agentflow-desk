@@ -30,7 +30,7 @@ export function useSubagentStop(
   const { session } = useSessionLookup(sessionId);
   const archived = useProjectArchived(session?.projectId);
   const stopPhase = useTranscriptsStore((s) =>
-    item ? s.subagentStopStatus[sessionId]?.[item.id] : undefined,
+    item ? s.subagentStopStatus[sessionId]?.[item.id]?.phase : undefined,
   );
   const connected = useConnectionStore(
     (s) => s.socket === "open" && !s.disconnected && s.auth !== "unauthorized",
@@ -61,7 +61,7 @@ export function useSubagentStop(
     const liveTranscript = store.byId[sessionId];
     const liveEntry = liveTranscript?.items[item.id];
     const liveItem = liveEntry?.item.kind === "subagent" ? liveEntry.item : item;
-    const liveStopPhase = store.subagentStopStatus[sessionId]?.[item.id];
+    const liveStopPhase = store.subagentStopStatus[sessionId]?.[item.id]?.phase;
     const cachedSnapshot = queryClient.getQueryData<Snapshot>(snapshotKey);
     const liveSession = cachedSnapshot?.sessions.find((s) => s.id === sessionId) ?? session;
     const liveProjectId = liveSession?.projectId;
@@ -82,7 +82,7 @@ export function useSubagentStop(
     });
     if (!liveControlId) return;
 
-    store.setSubagentStopStatus(sessionId, item.id, "stopping");
+    store.setSubagentStopStatus(sessionId, item.id, "stopping", liveControlId);
     try {
       const response = await client.stopSubagent(sessionId, {
         itemId: item.id,
@@ -92,10 +92,19 @@ export function useSubagentStop(
       const after = useTranscriptsStore.getState();
       after.invalidateSubagentControl(sessionId, item.id, liveControlId);
       const latestItem = after.byId[sessionId]?.items[item.id]?.item;
+      const currentControlId = after.subagentStopStatus[sessionId]?.[item.id]?.controlId;
+      const isStaleControl = currentControlId !== undefined && currentControlId !== liveControlId;
       if (latestItem?.kind === "subagent" && latestItem.status === "in_progress") {
-        after.setSubagentStopStatus(sessionId, item.id, response.status);
+        after.setSubagentStopStatus(sessionId, item.id, response.status, liveControlId);
       } else {
-        after.setSubagentStopStatus(sessionId, item.id, null);
+        after.setSubagentStopStatus(sessionId, item.id, null, liveControlId);
+      }
+      if (
+        isStaleControl &&
+        latestItem?.kind === "subagent" &&
+        latestItem.status === "in_progress"
+      ) {
+        return;
       }
       if (feedback.tone === "warning") {
         toast.warning(feedback.message);
@@ -111,7 +120,17 @@ export function useSubagentStop(
       if (feedback.invalidateControl) {
         after.invalidateSubagentControl(sessionId, item.id, liveControlId);
       }
-      after.setSubagentStopStatus(sessionId, item.id, null);
+      const latestItem = after.byId[sessionId]?.items[item.id]?.item;
+      const currentControlId = after.subagentStopStatus[sessionId]?.[item.id]?.controlId;
+      const isStaleControl = currentControlId !== undefined && currentControlId !== liveControlId;
+      after.setSubagentStopStatus(sessionId, item.id, null, liveControlId);
+      if (
+        isStaleControl &&
+        latestItem?.kind === "subagent" &&
+        latestItem.status === "in_progress"
+      ) {
+        return;
+      }
       if (feedback.tone === "warning") {
         toast.warning(feedback.message);
       } else {

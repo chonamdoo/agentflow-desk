@@ -28,7 +28,7 @@ const RETIRED_MIGRATIONS: &[&str] = &[
 ];
 const AF_DELEGATION_APPROVALS_MILLIS: i64 = 1_795_695_405_000;
 
-pub type ProtectedLoginDirs = fn(&Path, Option<&str>) -> Vec<String>;
+pub use af_desk_db_core::ProtectedLoginDirs;
 
 #[derive(Clone)]
 pub struct DeskDb {

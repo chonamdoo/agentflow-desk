@@ -287,3 +287,80 @@ test("archived Korean list hides unarchive on PM rows, opens archived PM, and ke
     await api(page, "PATCH", "/settings", { appearance: { language: "en", theme: "light" } });
   }
 });
+
+test("archived agent session replaces the composer with a restore notice and recovers after unarchive", async ({
+  page,
+}) => {
+  await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+  await api(page, "POST", "/setup/complete");
+  await api(page, "PATCH", "/settings", { appearance: { language: "ko", theme: "light" } });
+  const project = await projectId(page);
+  const snap = await api<{ runner: { providers: { id: string }[] } }>(page, "GET", "/snapshot");
+  const provider = snap.runner.providers[0]?.id ?? "codex";
+  const started = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
+    projectId: project,
+    role: "agent",
+    provider,
+    purpose: `Archived composer guard ${Date.now()}`,
+    workKey: `task:e2e-archived-composer-${Date.now()}`,
+  });
+  expect(started.status).toBe("started");
+
+  await api(page, "POST", `/sessions/${started.sessionId}/archive`, { force: false });
+
+  const sendWhileArchived = await page.request.fetch(
+    `${env("CODEDEN_E2E_URL")}/api/sessions/${started.sessionId}/messages`,
+    {
+      method: "POST",
+      headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
+      data: { input: { text: "blocked message" }, whenBusy: "queue" },
+    },
+  );
+  expect(sendWhileArchived.status()).toBe(409);
+  expect(await sendWhileArchived.text()).toContain("session_archived");
+
+  const evidenceDir = process.env.AF_EVIDENCE_DIR;
+  if (evidenceDir) {
+    mkdirSync(evidenceDir, { recursive: true });
+  }
+  await page.evaluate(() => {
+    localStorage.setItem("codeden.locale", JSON.stringify({ state: { lang: "ko" }, version: 0 }));
+  });
+  const sessionUrl = `${env("CODEDEN_E2E_URL")}/sessions/${started.sessionId}`;
+  await page.setViewportSize({ width: 320, height: 844 });
+  await page.goto(sessionUrl);
+  const main = page.getByRole("main");
+  const notice = main.getByRole("status").filter({
+    hasText: /보관된 대화라 읽기 전용|This session is archived and read-only/,
+  });
+  await expect(notice).toBeVisible();
+  await expect(main.getByRole("combobox", { name: /^(?:메시지|Message)$/ })).toHaveCount(0);
+  if (evidenceDir) {
+    expect(await notice.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+    await page.screenshot({ path: join(evidenceDir, "archived-composer-light-320.png") });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.screenshot({ path: join(evidenceDir, "archived-composer-light-1440.png") });
+    await api(page, "PATCH", "/settings", { appearance: { language: "ko", theme: "dark" } });
+    await page.setViewportSize({ width: 320, height: 844 });
+    await page.goto(sessionUrl);
+    await expect(notice).toBeVisible();
+    await expect(page.locator("html")).toHaveClass(/dark/);
+    expect(await notice.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+    await page.screenshot({ path: join(evidenceDir, "archived-composer-dark-320.png") });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.screenshot({ path: join(evidenceDir, "archived-composer-dark-1440.png") });
+  }
+
+  await main.getByRole("button", { name: /^(?:보관 해제|Unarchive)$/ }).click();
+  await expect(main.getByRole("combobox", { name: /^(?:메시지|Message)$/ })).toBeVisible();
+
+  const afterRestore = await api<{ session: SnapshotSession }>(
+    page,
+    "GET",
+    `/sessions/${started.sessionId}`,
+  );
+  expect(afterRestore.session.archivedAt).toBeNull();
+
+  await api(page, "POST", `/sessions/${started.sessionId}/stop`, {});
+  await api(page, "PATCH", "/settings", { appearance: { language: "en", theme: "light" } });
+});

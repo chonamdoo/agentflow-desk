@@ -13,6 +13,7 @@ import { PROVIDER_NAMES, quotaWindowPeriod } from "@/components/usage/format";
 import { ApiRequestError } from "@/lib/api";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { buildHeadroomSelection, normalizeHeadroomProvider } from "@/lib/new-session";
+import { useOptionalSnapshotData } from "@/lib/queries";
 
 const REASON_KEYS: Record<HeadroomReason, MessageKey> = {
   provider_disabled: "newSession.headroom.reason.provider_disabled",
@@ -80,8 +81,8 @@ function formatMeasuredTimestamp(
 }
 
 function providerDisplayName(providerId: string, providers: readonly ProviderInfo[]): string {
-  const normalized = normalizeHeadroomProvider(providerId);
-  const matched = providers.find((p) => normalizeHeadroomProvider(p.id) === normalized);
+  const normalized = normalizeHeadroomProvider(providerId, providers);
+  const matched = providers.find((p) => normalizeHeadroomProvider(p.id, providers) === normalized);
   if (matched) return matched.displayName;
   return PROVIDER_NAMES[normalized] ?? PROVIDER_NAMES[providerId] ?? providerId;
 }
@@ -125,6 +126,8 @@ export function ProviderHeadroom({
 }: ProviderHeadroomProps) {
   const usageApi = useUsageApi();
   const { lang, t } = useI18n();
+  const providerDescriptors = useOptionalSnapshotData((s) => s.providers, undefined);
+  const aliasDescriptors = providerDescriptors ?? providers;
   const [state, setState] = useState<HeadroomPanelState>({
     projectId,
     open: false,
@@ -205,13 +208,13 @@ export function ProviderHeadroom({
   );
 
   const selectionCandidate = activeState.headroom
-    ? buildHeadroomSelection(activeState.headroom)
+    ? buildHeadroomSelection(activeState.headroom, aliasDescriptors)
     : null;
   const isApplied =
     appliedSelection !== null &&
     selectionCandidate !== null &&
-    normalizeHeadroomProvider(appliedSelection.provider) ===
-      normalizeHeadroomProvider(selectionCandidate.provider) &&
+    normalizeHeadroomProvider(appliedSelection.provider, aliasDescriptors) ===
+      normalizeHeadroomProvider(selectionCandidate.provider, aliasDescriptors) &&
     appliedSelection.evaluatedAt === selectionCandidate.evaluatedAt;
 
   const showAccountClearWarning =
@@ -237,8 +240,8 @@ export function ProviderHeadroom({
     const isRecommended =
       activeState.headroom?.state === "recommended" &&
       activeState.headroom.recommendedProvider !== null &&
-      normalizeHeadroomProvider(candidate.provider) ===
-        normalizeHeadroomProvider(activeState.headroom.recommendedProvider);
+      normalizeHeadroomProvider(candidate.provider, aliasDescriptors) ===
+        normalizeHeadroomProvider(activeState.headroom.recommendedProvider, aliasDescriptors);
     const displayName = providerDisplayName(candidate.provider, providers);
     const hasMetrics =
       candidate.limitingRemainingPercent !== null && candidate.limitingWindowId !== null;

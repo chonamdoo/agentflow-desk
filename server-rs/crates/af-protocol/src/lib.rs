@@ -12,6 +12,7 @@ pub mod host_mode;
 pub mod inline_report;
 pub mod live_surface;
 pub mod lsp_document;
+pub mod pm_delegation;
 pub mod policy;
 pub mod provider_cli_update;
 pub mod provider_login;
@@ -110,6 +111,16 @@ pub use live_surface::{
     LiveSurfacePauseReason, LiveSurfaceReadyEvent, LiveSurfaceResume, LiveSurfaceServerMessage,
     LiveSurfaceState, LiveSurfaceSummary, LiveSurfaceTicketResponse, LiveSurfaceViewerMode,
     LiveSurfaceWatch, SurfaceStateEvent, decode_live_surface_frame,
+};
+pub use pm_delegation::{
+    CONSULT_MAX_EXPECTED_BENEFIT_BYTES, CONSULT_MAX_QUESTION_BYTES, CONSULT_MAX_QUESTIONS,
+    CONSULT_MAX_REF_BYTES, CONSULT_MAX_RESPONSE_BYTES, CONSULT_MAX_SCOPE_REF_BYTES,
+    CONSULT_MAX_SCOPE_REFS, ConsultReadOnlyOutcome, ConsultReadOnlyQuestion,
+    ConsultReadOnlyRequest, ConsultReadOnlyResponse, ModelOrchestrationMode, NativeControlSupport,
+    OrchestrationCapability, OrchestrationEvidenceKind, PM_AUTO_DELEGATION_CAPABILITY_ID,
+    PM_CONSULT_TOOL_NAME, PM_INITIAL_MAX_CHILDREN, PM_MAX_CHILD_AUTONOMY_CAP, PM_MAX_DEPTH,
+    PM_ORCHESTRATION_CONTRACT_SCHEMA, PmCancelScope, PmDelegationReason,
+    PmDelegationValidationError, PmExecutionMode, PmObservability, PmTurnDelegationSummary,
 };
 pub use policy::{
     AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,

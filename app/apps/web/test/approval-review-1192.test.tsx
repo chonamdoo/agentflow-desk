@@ -7,7 +7,7 @@ import {
   type UiServerMessage,
 } from "@codeden/contracts";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ApprovalReviewDetail,
@@ -84,11 +84,12 @@ function makeFileApprovalItem(
 
 describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
   beforeEach(() => {
-    useConnectionStore.setState({ disconnected: false, hostInstanceId: "host-a" });
+    useConnectionStore.setState({ disconnected: false, viewOnly: false, hostInstanceId: "host-a" });
     useComposerStore.setState({ drafts: {} });
   });
 
   afterEach(() => {
+    useConnectionStore.setState({ disconnected: false, viewOnly: false });
     cleanup();
     vi.restoreAllMocks();
   });
@@ -621,5 +622,119 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
       fetchSpy.mockRestore();
       isMockSpy.mockRestore();
     }
+  });
+
+  it("blocks action and plan approvals in view-only mode, guards plan double-clicks, and preserves feedback on error", async () => {
+    const client = createMockClient();
+    const respondSpy = vi.spyOn(client, "respond").mockResolvedValue();
+
+    renderWithClient(
+      <ApprovalCard
+        item={makeFileApprovalItem()}
+        sessionId="sess-vo"
+        confirmedFileVersion="rev-9"
+      />,
+      client,
+    );
+    act(() => useConnectionStore.setState({ viewOnly: true }));
+    expect(screen.getByTestId("approval-blocked-reason").textContent).toMatch(
+      /view only|보기 전용/,
+    );
+    const allowBtn = screen.getByTestId("approval-allow-once-btn") as HTMLButtonElement;
+    const denyBtn = screen.getByTestId("approval-deny-btn") as HTMLButtonElement;
+    expect(allowBtn.disabled).toBe(true);
+    expect(denyBtn.disabled).toBe(true);
+    fireEvent.click(allowBtn);
+    fireEvent.click(denyBtn);
+    expect(respondSpy).toHaveBeenCalledTimes(0);
+
+    cleanup();
+
+    const planItem: ItemOf<"approval_request"> = {
+      id: "item-plan-1",
+      kind: "approval_request",
+      status: "in_progress",
+      requestId: "req-plan-1",
+      action: "plan",
+      title: "Plan review",
+      options: ["allow_once", "deny"],
+    };
+    const { queryClient } = renderWithClient(
+      <ApprovalCard item={planItem} sessionId="sess-plan" />,
+      client,
+    );
+    const approvePlan = screen.getByRole("button", { name: "Approve plan" }) as HTMLButtonElement;
+    const keepPlan = screen.getByRole("button", { name: "Keep planning" }) as HTMLButtonElement;
+    expect(approvePlan.disabled).toBe(true);
+    expect(keepPlan.disabled).toBe(true);
+    expect(screen.getByRole("alert").textContent).toMatch(/view only|보기 전용/);
+    fireEvent.click(approvePlan);
+    fireEvent.click(keepPlan);
+    expect(respondSpy).toHaveBeenCalledTimes(0);
+
+    act(() => useConnectionStore.setState({ viewOnly: false }));
+    fireEvent.click(keepPlan);
+    const feedback = screen.getByLabelText("Feedback on the plan") as HTMLTextAreaElement;
+    fireEvent.change(feedback, { target: { value: "keep draft feedback" } });
+
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    const gate = Promise.withResolvers<void>();
+    respondSpy.mockImplementationOnce(async () => {
+      await gate.promise;
+      throw new Error("stale plan");
+    });
+    const submitKeep = screen.getByRole("button", { name: "Keep planning" });
+    fireEvent.click(submitKeep);
+    fireEvent.click(submitKeep);
+    await waitFor(() => expect(respondSpy).toHaveBeenCalledTimes(1));
+    await act(async () => gate.resolve());
+    await waitFor(() => {
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: snapshotKey });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["session", "sess-plan"] });
+    });
+    expect(feedback.value).toBe("keep draft feedback");
+  });
+
+  it.each([
+    ["a file change", makeFileApprovalItem()],
+    ["a plan", makeFileApprovalItem({ requestId: "req-plan-2", action: "plan", title: "Plan" })],
+  ])("blocks %s while the browser is offline even if the caller says connected", (_name, item) => {
+    const client = createMockClient();
+    const respondSpy = vi.spyOn(client, "respond").mockResolvedValue();
+    vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+    renderWithClient(
+      <ApprovalCard
+        item={item}
+        sessionId="sess-off"
+        confirmedFileVersion="rev-9"
+        disconnected={false}
+      />,
+      client,
+    );
+    const buttons = screen.getAllByRole("button") as HTMLButtonElement[];
+    const approve = buttons.filter((b) =>
+      /approve|allow|deny|keep planning/i.test(b.textContent ?? ""),
+    );
+    expect(approve.length).toBeGreaterThan(1);
+    for (const button of approve) {
+      expect(button.disabled).toBe(true);
+      fireEvent.click(button);
+    }
+    expect(respondSpy).not.toHaveBeenCalled();
+    expect(document.body.textContent).toMatch(/You are offline|오프라인 상태/);
+  });
+
+  it("blocks a plan when only the caller knows the connection is lost", () => {
+    renderWithClient(
+      <ApprovalCard
+        item={makeFileApprovalItem({ action: "plan", title: "Plan" })}
+        sessionId="sess-off"
+        disconnected
+      />,
+      createMockClient(),
+    );
+    expect(
+      (screen.getByRole("button", { name: "Approve plan" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
   });
 });

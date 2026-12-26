@@ -157,6 +157,20 @@ test("PR 10 new-session provider headroom comparison and confirmation on real af
 
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/projects/${encodeURIComponent(projectId)}/new`);
+    const snapshotRes = await page.request.get(`${server.url}/api/snapshot`, { headers });
+    expect(snapshotRes.status()).toBe(200);
+    const snapshotBody = (await snapshotRes.json()) as {
+      providers?: Array<{ id: string; aliases?: string[]; minUsageIntervalSecs?: number }>;
+    };
+    const descriptors = snapshotBody.providers ?? [];
+    expect(descriptors.length).toBeGreaterThan(0);
+    for (const descriptor of descriptors) {
+      expect(typeof descriptor.id).toBe("string");
+      expect(Array.isArray(descriptor.aliases)).toBe(true);
+      expect(typeof descriptor.minUsageIntervalSecs).toBe("number");
+      expect(descriptor.minUsageIntervalSecs).toBeGreaterThan(0);
+    }
+
     await expect(page.getByTestId("new-session")).toBeVisible();
     await expect(page.getByTestId("compare-headroom-btn")).toBeVisible();
     await expect(page.getByTestId("account-failover-section")).toHaveCount(0);
@@ -196,6 +210,31 @@ test("PR 10 new-session provider headroom comparison and confirmation on real af
     const claudeReason = panel.getByTestId("headroom-reason-claude");
     await expect(claudeReason).toBeVisible();
     await expect(claudeReason).toContainText("사용량을 추적하지 않아 비교에서 제외했습니다.");
+
+    const evidenceDir = process.env.AF_EVIDENCE_DIR;
+    if (evidenceDir) {
+      const { mkdirSync } = await import("node:fs");
+      const { join } = await import("node:path");
+      mkdirSync(evidenceDir, { recursive: true });
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await panel.scrollIntoViewIfNeeded();
+      await page.evaluate(() => {
+        document.documentElement.classList.remove("dark");
+        document.documentElement.dataset.theme = "light";
+      });
+      await page.waitForTimeout(300);
+      await page.screenshot({ path: join(evidenceDir, "headroom-light-1440.png") });
+      await page.evaluate(() => {
+        document.documentElement.classList.add("dark");
+        document.documentElement.dataset.theme = "dark";
+      });
+      await page.waitForTimeout(300);
+      await page.screenshot({ path: join(evidenceDir, "headroom-dark-1440.png") });
+      await page.evaluate(() => {
+        document.documentElement.classList.remove("dark");
+        document.documentElement.dataset.theme = "light";
+      });
+    }
 
     await page.setViewportSize({ width: 390, height: 844 });
     const panelOverflow = await panel.evaluate((el) => el.scrollWidth - el.clientWidth);
@@ -381,6 +420,20 @@ test("PR 10 real-server recommended headroom Apply, live 409 headroom_changed, r
 
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/projects/${encodeURIComponent(projectId)}/new`);
+    const snapshotRes = await page.request.get(`${server.url}/api/snapshot`, { headers });
+    expect(snapshotRes.status()).toBe(200);
+    const snapshotBody = (await snapshotRes.json()) as {
+      providers?: Array<{ id: string; aliases?: string[]; minUsageIntervalSecs?: number }>;
+    };
+    const descriptors = snapshotBody.providers ?? [];
+    expect(descriptors.length).toBeGreaterThan(0);
+    for (const descriptor of descriptors) {
+      expect(typeof descriptor.id).toBe("string");
+      expect(Array.isArray(descriptor.aliases)).toBe(true);
+      expect(typeof descriptor.minUsageIntervalSecs).toBe("number");
+      expect(descriptor.minUsageIntervalSecs).toBeGreaterThan(0);
+    }
+
     await expect(page.getByTestId("new-session")).toBeVisible();
 
     await page.getByTestId("compare-headroom-btn").click();
