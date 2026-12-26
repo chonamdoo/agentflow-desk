@@ -239,6 +239,25 @@ pub struct NoticeItemFields {
     pub message: String,
 }
 
+pub const MAX_FOLLOWUP_SUGGESTIONS: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowupSuggestion {
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFollowups {
+    pub item_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    pub suggestions: Vec<FollowupSuggestion>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserQuestionItemFields {
@@ -375,6 +394,48 @@ impl Item {
             return None;
         }
         Some(parsed)
+    }
+
+    pub fn as_followups(&self) -> Option<Vec<FollowupSuggestion>> {
+        let Self::Other(val) = self else {
+            return None;
+        };
+        if !val
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k.eq_ignore_ascii_case("followups"))
+        {
+            return None;
+        }
+        let raw = val.get("suggestions")?.as_array()?;
+        let mut out = Vec::new();
+        for entry in raw {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let Some(prompt) = obj
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let label = obj
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            out.push(FollowupSuggestion {
+                prompt: prompt.to_owned(),
+                label,
+            });
+            if out.len() >= MAX_FOLLOWUP_SUGGESTIONS {
+                break;
+            }
+        }
+        (!out.is_empty()).then_some(out)
     }
 }
 
@@ -528,9 +589,68 @@ pub struct SendMessageResponse {
     pub session_id: Option<String>,
 }
 
+pub fn latest_followups_from_snapshot(snap: &SessionSnapshot) -> Option<SessionFollowups> {
+    let root_thread_id = snap
+        .session
+        .root_thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            snap.threads
+                .iter()
+                .find(|t| t.session_id == snap.session.id && t.parent_thread_id.is_none())
+                .map(|t| t.id.as_str())
+        })?;
+    let last_turn = snap
+        .turns
+        .iter()
+        .rev()
+        .find(|t| t.session_id == snap.session.id && t.thread_id == root_thread_id)?;
+    if last_turn.status != TurnStatus::Completed {
+        return None;
+    }
+    let mut records: Vec<&ItemRecord> = snap
+        .items
+        .iter()
+        .filter(|rec| {
+            rec.session_id == snap.session.id
+                && rec.thread_id == root_thread_id
+                && rec.turn_id == last_turn.id
+        })
+        .collect();
+    records.sort_by_key(|rec| rec.position);
+    let mut latest: Option<SessionFollowups> = None;
+    for rec in records {
+        let kind = rec.item.kind_name();
+        if kind.eq_ignore_ascii_case("user_message") {
+            latest = None;
+            continue;
+        }
+        if let Some(suggestions) = rec.item.as_followups() {
+            let item_id = rec
+                .item
+                .id()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{}-followups-{}", last_turn.id, rec.position));
+            latest = Some(SessionFollowups {
+                item_id,
+                turn_id: Some(last_turn.id.clone()),
+                suggestions,
+            });
+        }
+    }
+    latest
+}
+
 #[cfg(test)]
 mod tests {
-    use super::SessionSnapshot;
+    use super::{
+        FollowupSuggestion, ItemRecord, SessionSnapshot, Thread, Turn, TurnStatus,
+        latest_followups_from_snapshot,
+    };
     use serde_json::json;
 
     #[test]
@@ -557,5 +677,237 @@ mod tests {
         }))
         .expect("deserialize snapshot with projectArchived=true");
         assert!(archived.project_archived);
+    }
+
+    fn make_followup_snapshot(turn_status: TurnStatus, items: Vec<ItemRecord>) -> SessionSnapshot {
+        let session = serde_json::from_value(json!({
+            "id": "s-1",
+            "provider": "claude",
+            "status": "idle",
+            "rootThreadId": "th-root"
+        }))
+        .expect("session");
+        SessionSnapshot {
+            seq: 10,
+            session,
+            project_archived: false,
+            threads: vec![Thread {
+                id: "th-root".into(),
+                session_id: "s-1".into(),
+                parent_thread_id: None,
+                parent_item_id: None,
+                title: None,
+                agent_type: None,
+                created_at: String::new(),
+            }],
+            turns: vec![Turn {
+                id: "turn-1".into(),
+                thread_id: "th-root".into(),
+                session_id: "s-1".into(),
+                status: turn_status,
+                started_at: String::new(),
+                row_id: None,
+                completed_at: None,
+                error: None,
+                fork_point: None,
+                kind: None,
+            }],
+            items,
+            work_items: Vec::new(),
+            earlier_turns: 0,
+            has_more_turns: None,
+            focused: None,
+        }
+    }
+
+    fn make_item(turn_id: &str, thread_id: &str, pos: u64, value: serde_json::Value) -> ItemRecord {
+        ItemRecord {
+            session_id: "s-1".into(),
+            thread_id: thread_id.into(),
+            turn_id: turn_id.into(),
+            position: pos,
+            item: serde_json::from_value(value).expect("item"),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn latest_followups_caps_at_four_trims_and_preserves_order() {
+        let snap = make_followup_snapshot(
+            TurnStatus::Completed,
+            vec![make_item(
+                "turn-1",
+                "th-root",
+                2,
+                json!({
+                    "id": "fu-1",
+                    "kind": "followups",
+                    "status": "completed",
+                    "suggestions": [
+                        { "prompt": "   " },
+                        { "prompt": "첫 추천", "label": " 1번 " },
+                        { "prompt": "둘째 추천", "label": "   " },
+                        { "prompt": "셋째 추천" },
+                        { "prompt": "넷째 추천" },
+                        { "prompt": "다섯째 제외" }
+                    ]
+                }),
+            )],
+        );
+        let parsed = latest_followups_from_snapshot(&snap).expect("followups");
+        assert_eq!(parsed.item_id, "fu-1");
+        assert_eq!(parsed.turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(
+            parsed.suggestions,
+            vec![
+                FollowupSuggestion {
+                    prompt: "첫 추천".into(),
+                    label: Some("1번".into()),
+                },
+                FollowupSuggestion {
+                    prompt: "둘째 추천".into(),
+                    label: None,
+                },
+                FollowupSuggestion {
+                    prompt: "셋째 추천".into(),
+                    label: None,
+                },
+                FollowupSuggestion {
+                    prompt: "넷째 추천".into(),
+                    label: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn latest_followups_hides_for_running_turn_subthread_and_following_message() {
+        let running = make_followup_snapshot(
+            TurnStatus::Running,
+            vec![make_item(
+                "turn-1",
+                "th-root",
+                1,
+                json!({
+                    "id": "fu-run",
+                    "kind": "followups",
+                    "suggestions": [{ "prompt": "실행 중 숨김" }]
+                }),
+            )],
+        );
+        assert!(latest_followups_from_snapshot(&running).is_none());
+
+        let child_only = make_followup_snapshot(
+            TurnStatus::Completed,
+            vec![make_item(
+                "turn-1",
+                "th-child",
+                1,
+                json!({
+                    "id": "fu-child",
+                    "kind": "followups",
+                    "suggestions": [{ "prompt": "서브스레드 숨김" }]
+                }),
+            )],
+        );
+        assert!(latest_followups_from_snapshot(&child_only).is_none());
+
+        let kept_after_assistant = make_followup_snapshot(
+            TurnStatus::Completed,
+            vec![
+                make_item(
+                    "turn-1",
+                    "th-root",
+                    1,
+                    json!({
+                        "id": "fu-keep",
+                        "kind": "followups",
+                        "suggestions": [{ "prompt": "유지될 추천" }]
+                    }),
+                ),
+                make_item(
+                    "turn-1",
+                    "th-root",
+                    2,
+                    json!({
+                        "id": "m-assistant",
+                        "kind": "assistant_message",
+                        "status": "completed",
+                        "text": "닫는 답변"
+                    }),
+                ),
+                make_item(
+                    "turn-1",
+                    "th-root",
+                    3,
+                    json!({
+                        "id": "m-agent",
+                        "kind": "agent_message",
+                        "status": "completed",
+                        "text": "보조 답변"
+                    }),
+                ),
+            ],
+        );
+        assert_eq!(
+            latest_followups_from_snapshot(&kept_after_assistant).map(|f| f.item_id),
+            Some("fu-keep".into())
+        );
+
+        let superseded_by_user = make_followup_snapshot(
+            TurnStatus::Completed,
+            vec![
+                make_item(
+                    "turn-1",
+                    "th-root",
+                    1,
+                    json!({
+                        "id": "fu-old",
+                        "kind": "followups",
+                        "suggestions": [{ "prompt": "이전 추천" }]
+                    }),
+                ),
+                make_item(
+                    "turn-1",
+                    "th-root",
+                    2,
+                    json!({
+                        "id": "m-user-after",
+                        "kind": "user_message",
+                        "status": "completed",
+                        "input": { "text": "후속 질문" }
+                    }),
+                ),
+            ],
+        );
+        assert!(latest_followups_from_snapshot(&superseded_by_user).is_none());
+
+        let mut superseded_by_new_turn = make_followup_snapshot(
+            TurnStatus::Completed,
+            vec![make_item(
+                "turn-1",
+                "th-root",
+                1,
+                json!({
+                    "id": "fu-turn-1",
+                    "kind": "followups",
+                    "suggestions": [{ "prompt": "옛 턴 추천" }]
+                }),
+            )],
+        );
+        superseded_by_new_turn.turns.push(Turn {
+            id: "turn-2".into(),
+            thread_id: "th-root".into(),
+            session_id: "s-1".into(),
+            status: TurnStatus::Completed,
+            started_at: String::new(),
+            row_id: None,
+            completed_at: None,
+            error: None,
+            fork_point: None,
+            kind: None,
+        });
+        assert!(latest_followups_from_snapshot(&superseded_by_new_turn).is_none());
     }
 }

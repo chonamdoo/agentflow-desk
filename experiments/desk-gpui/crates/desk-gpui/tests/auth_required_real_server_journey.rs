@@ -587,6 +587,7 @@ fn resolved_thread_loaded(
             last_user_prompt: None,
             subagents: None,
             user_questions: Vec::new(),
+            followups: None,
         }),
     }
 }
@@ -1896,6 +1897,7 @@ async fn run_connected_journey(
                     raw_item_count: 0,
                     subagents: None,
                     user_questions: Vec::new(),
+                    followups: None,
                 }),
             },
             &session_slot,
@@ -1969,6 +1971,7 @@ async fn run_connected_journey(
                     raw_item_count: 0,
                     subagents: None,
                     user_questions: Vec::new(),
+                    followups: None,
                 }),
             },
             &session_slot,
