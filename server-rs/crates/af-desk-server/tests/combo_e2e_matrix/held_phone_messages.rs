@@ -471,6 +471,16 @@ async fn phone_disconnect_holds_queued_message_until_owner_sends_it() {
         dismiss_denied["error"]["code"], "owner_required",
         "{dismiss_denied}"
     );
+    let (bulk_dismiss_st, bulk_dismiss_ok) = call_as(
+        &harness,
+        &phone_c_tok,
+        Method::POST,
+        "/api/inbox/dismiss",
+        json!({ "ids": [expected_inbox_id] }),
+    )
+    .await;
+    assert_eq!(bulk_dismiss_st, StatusCode::OK, "{bulk_dismiss_ok}");
+    assert_eq!(bulk_dismiss_ok["updated"], 0, "{bulk_dismiss_ok}");
 
     let proj_b_dir = harness.root.join("proj-b");
     fs::create_dir_all(&proj_b_dir).expect("project b dir");
@@ -727,6 +737,84 @@ async fn phone_disconnect_holds_queued_message_until_owner_sends_it() {
         ]
     );
     assert_eq!(calls(&harness), 5);
+
+    let (qm_sid_st, qm_created) = harness
+        .request(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": provider.id(),
+                "projectId": pid,
+                "text": "qm-first",
+                "cwd": proj_dir.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(qm_sid_st, StatusCode::CREATED, "{qm_created}");
+    let qm_sid = qm_created["sessionId"]
+        .as_str()
+        .expect("qm sid")
+        .to_string();
+    assert_eq!(
+        answers_when_idle(&harness, &qm_sid).await,
+        [answer("qm-first", "completed", "reply-6")]
+    );
+    let (phone_e_sid, phone_e_tok) = pair_phone(
+        &harness,
+        "held-e2e-dev-e",
+        "Nam Phone E",
+        "mobile:standard",
+        &[&pid],
+    )
+    .await;
+    let (qm_add_st, qm_added) = call_as(
+        &harness,
+        &phone_e_tok,
+        Method::POST,
+        &format!("/api/sessions/{qm_sid}/queue"),
+        json!({ "input": { "text": "held-qm-to-delete" } }),
+    )
+    .await;
+    assert_eq!(qm_add_st, StatusCode::CREATED, "{qm_added}");
+    let held_qm_id = qm_added["message"]["id"]
+        .as_str()
+        .expect("held qm id")
+        .to_string();
+    let (rev_e_st, rev_e) = harness
+        .request(
+            Method::DELETE,
+            &format!("/api/network/devices/{phone_e_sid}"),
+            None,
+        )
+        .await;
+    assert_eq!(rev_e_st, StatusCode::OK, "{rev_e}");
+    let (behind_st, behind_resp) = harness
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{qm_sid}/messages"),
+            Some(json!({ "text": "released-after-qm-delete" })),
+        )
+        .await;
+    assert_eq!(behind_st, StatusCode::OK, "{behind_resp}");
+    assert_eq!(behind_resp["status"], "queued", "{behind_resp}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(calls(&harness), 6);
+    let (qm_del_st, qm_del) = harness
+        .request(
+            Method::DELETE,
+            &format!("/api/sessions/{qm_sid}/queue/{held_qm_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(qm_del_st, StatusCode::OK, "{qm_del}");
+    assert_eq!(
+        answers_when_idle(&harness, &qm_sid).await,
+        [
+            answer("qm-first", "completed", "reply-6"),
+            answer("released-after-qm-delete", "completed", "reply-7"),
+        ]
+    );
+    assert_eq!(calls(&harness), 7);
 
     harness.shutdown().await;
 }

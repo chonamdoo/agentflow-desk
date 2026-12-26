@@ -4331,7 +4331,7 @@ pub async fn handle(
                 let data_dir_archive = ctx.data_dir.to_path_buf();
                 let checks_enabled =
                     crate::completion_checks::is_feature_enabled(&ctx.state.session);
-                let res = run_db(ctx.db, move |db| {
+                let archive_commit = run_db(ctx.db, move |db| {
                     let had_open_turn = archive && db.has_active_session_turn(&sid_c)?;
                     let non_held_ids = if archive {
                         db.list_non_held_queued_turn_ids(&sid_c)?
@@ -4339,18 +4339,46 @@ pub async fn handle(
                         Vec::new()
                     };
                     let (session, seq) = db.set_session_archived(&sid_c, archive)?;
+                    Ok((session, seq, had_open_turn, non_held_ids))
+                })
+                .await;
+                let (mut session, seq, had_open_turn, non_held_ids) = match archive_commit {
+                    Ok(tuple) => tuple,
+                    Err(err) => {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        return Some(db_error_response(err, &b1));
+                    }
+                };
+                if archive {
+                    cancel_active_turn(&ctx.state.session, &sid);
+                    ctx.realtime.pty_sessions.kill_for_session(&sid).await;
+                    crate::held_queue::remove_queued_turn_wakes(
+                        &ctx.state.session,
+                        &sid,
+                        &non_held_ids,
+                    );
+                    crate::completion_checks::abort_running_checks_if_stopped(
+                        ctx.db,
+                        &ctx.state.session,
+                    )
+                    .await;
+                }
+                let sid_post = sid.clone();
+                let non_held_post = non_held_ids;
+                let session_post = session.clone();
+                let res = run_db(ctx.db, move |db| {
                     if archive {
                         crate::held_queue::clear_provenance_for_turn_ids(
                             db,
-                            &sid_c,
-                            &non_held_ids,
+                            &sid_post,
+                            &non_held_post,
                         )?;
                     }
                     let session = crate::completion_checks::show_approved_commands_on_db(
                         db,
                         checks_enabled,
                         &data_dir_archive,
-                        session,
+                        session_post,
                     );
                     let approved_repo = session
                         .project_id
@@ -4368,7 +4396,7 @@ pub async fn handle(
                             reason: "unapproved_repository",
                             message: "af-bound session worktrees are managed by af gc and were kept.",
                         },
-                        Some(p) => match db.get_session_worktree_origin(&sid_c)? {
+                        Some(p) => match db.get_session_worktree_origin(&sid_post)? {
                             WorktreeOrigin::DeskCreated => ArchivedWorktree::DeskCreated {
                                 path: p.to_string(),
                                 probe: WorktreeIdentity::capture(Path::new(p)),
@@ -4384,31 +4412,17 @@ pub async fn handle(
                         },
                         None => ArchivedWorktree::None,
                     };
-                    Ok((session, seq, approved_repo, worktree, had_open_turn, non_held_ids))
+                    Ok((session, approved_repo, worktree))
                 })
                 .await;
-                let (mut session, seq, approved_repo, worktree, had_open_turn, non_held_ids) =
-                    match res {
-                        Ok(tuple) => tuple,
-                        Err(err) => {
-                            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-                            return Some(db_error_response(err, &b1));
-                        }
-                    };
-                if archive {
-                    cancel_active_turn(&ctx.state.session, &sid);
-                    ctx.realtime.pty_sessions.kill_for_session(&sid).await;
-                    crate::held_queue::remove_queued_turn_wakes(
-                        &ctx.state.session,
-                        &sid,
-                        &non_held_ids,
-                    );
-                    crate::completion_checks::abort_running_checks_if_stopped(
-                        ctx.db,
-                        &ctx.state.session,
-                    )
-                    .await;
-                }
+                let (updated_session, approved_repo, worktree) = match res {
+                    Ok(tuple) => tuple,
+                    Err(err) => {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        return Some(db_error_response(err, &b1));
+                    }
+                };
+                session = updated_session;
                 let worktree_result = match worktree {
                     ArchivedWorktree::None => WorktreeRemovalOutcome::none(),
                     ArchivedWorktree::Skipped { reason, message } => {
@@ -4504,7 +4518,6 @@ pub async fn handle(
                     ids.extend(held_ids);
                 } else if !dismiss
                     || single_id.is_some_and(af_desk_db::held_queue::is_held_inbox_id)
-                    || (ids.is_empty() && skipped_af_ids.is_empty())
                 {
                     return Some(ctx.err(
                         StatusCode::FORBIDDEN,
@@ -5799,23 +5812,57 @@ async fn handle_queue(
             });
         }
         if *method == Method::DELETE {
+            let sid_drain = sid.clone();
             let res = run_db(ctx.db, move |db| {
-                db.delete_or_send_queued_message_checked(&sid, &mid_owned, false, is_owner)
+                let (popped, messages) = db.delete_or_send_queued_message_checked(
+                    &sid_drain, &mid_owned, false, is_owner,
+                )?;
+                let deleted_was_held = popped.as_ref().and_then(|m| m.state.as_deref())
+                    == Some(af_desk_db::HELD_STATE_HELD);
+                let can_drain = if deleted_was_held {
+                    let session = db.get_session(&sid_drain)?;
+                    session.archived_at.is_none()
+                        && !session.status.eq_ignore_ascii_case("archived")
+                        && session.status != "stopped"
+                } else {
+                    false
+                };
+                Ok((messages, can_drain))
             })
             .await;
-            if res.is_ok() {
-                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-            }
             return Some(match res {
-                Ok((_, messages)) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({
-                        "ok": true,
-                        "messages": crate::held_queue::shape_queued_messages_json(&messages, is_owner),
-                    }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok((messages, can_drain)) => {
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    if can_drain {
+                        let has_active = ctx
+                            .state
+                            .session
+                            .active_turns
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .contains_key(&sid);
+                        if !has_active {
+                            drop(_guard);
+                            crate::session_runner::drain_next_queued_turn(
+                                ctx.db,
+                                &ctx.state.session,
+                                ctx.realtime,
+                                ctx.data_dir,
+                                &sid,
+                            )
+                            .await;
+                        }
+                    }
+                    json_response_opts(
+                        StatusCode::OK,
+                        &json!({
+                            "ok": true,
+                            "messages": crate::held_queue::shape_queued_messages_json(&messages, is_owner),
+                        }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }

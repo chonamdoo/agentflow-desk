@@ -560,6 +560,31 @@ pub(crate) fn guard_queued_message_for_send_now_on_tx(
     }
 }
 
+pub(crate) fn ensure_sender_device_active_on_tx(
+    tx: &Connection,
+    sender_device_id: Option<&str>,
+) -> Result<(), DbError> {
+    let Some(device_id) = sender_device_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let row: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT state, revoked_at FROM mobile_device_state WHERE device_id = ?1 LIMIT 1",
+            [device_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((state, revoked_at)) = row
+        && (state != "active" || revoked_at.is_some())
+    {
+        return Err(DbError::Forbidden {
+            code: "owner_required",
+            message: "연결이 끊긴 휴대폰의 요청은 실행할 수 없어요.".to_string(),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn recompute_session_status_after_remove_on_tx(
     tx: &Connection,
     session_id: &str,
@@ -1135,12 +1160,12 @@ impl DeskDb {
                     if let Some(ref device_id) = sender_device_id {
                         let revoked: bool = tx
                             .query_row(
-                                "SELECT state FROM mobile_device_state WHERE device_id = ?1 LIMIT 1",
+                                "SELECT state, revoked_at FROM mobile_device_state WHERE device_id = ?1 LIMIT 1",
                                 [device_id],
-                                |r| r.get::<_, String>(0),
+                                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
                             )
                             .optional()?
-                            .is_some_and(|st| st == "revoked");
+                            .is_some_and(|(st, revoked_at)| st != "active" || revoked_at.is_some());
                         if revoked || !connected_standard_device_ids.contains(device_id) {
                             let changed = hold_turns_and_messages_on_tx(
                                 tx,

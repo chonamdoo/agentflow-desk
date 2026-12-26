@@ -3055,15 +3055,20 @@ fn held_queued_message_blocks_non_owner_send_now_interrupt_and_empty_repair() ->
         )?;
         Ok(())
     })?;
+    let dev_pm = af_desk_db::VerifiedSenderDevice {
+        device_id: "dev-qm-pm".to_string(),
+        device_name: Some("Phone PM".to_string()),
+    };
+    db.register_mobile_device_state(&dev_pm.device_id)?;
     db.enqueue_session_message_with_sender(
         &pm_held,
         &json!({ "text": "keep pm" }),
         Some("user"),
         &[],
-        Some(&dev_a),
+        Some(&dev_pm),
         None,
     )?;
-    db.disconnect_mobile_devices_and_hold(std::slice::from_ref(&dev_a.device_id))?;
+    db.disconnect_mobile_devices_and_hold(std::slice::from_ref(&dev_pm.device_id))?;
     db.with_conn(|conn| {
         let archived =
             af_desk_db::write_sessions::repair_duplicate_empty_role_sessions_on_conn(conn)?;
@@ -3072,6 +3077,236 @@ fn held_queued_message_blocks_non_owner_send_now_interrupt_and_empty_repair() ->
     })?;
     assert!(db.get_session(&pm_held)?.archived_at.is_none());
     assert!(db.get_session(&pm_keep)?.archived_at.is_some());
+    Ok(())
+}
+
+#[test]
+fn revoked_device_cannot_insert_queued_message_or_turn() -> Result<(), DbError> {
+    let db = held_phone_open_db()?;
+    let sid = held_phone_session(&db, None, "agent", "해제 경합")?;
+    let dev = af_desk_db::VerifiedSenderDevice {
+        device_id: "dev-rev-race".to_string(),
+        device_name: Some("Revoked Phone".to_string()),
+    };
+    db.register_mobile_device_state(&dev.device_id)?;
+    db.disconnect_mobile_devices_and_hold(std::slice::from_ref(&dev.device_id))?;
+
+    let qm_res = db.enqueue_session_message_with_sender(
+        &sid,
+        &json!({ "text": "late qm" }),
+        Some("user"),
+        &[],
+        Some(&dev),
+        None,
+    );
+    assert!(matches!(
+        qm_res,
+        Err(DbError::Forbidden {
+            code: "owner_required",
+            ..
+        })
+    ));
+    assert!(db.list_queued_messages(&sid)?.is_empty());
+
+    let turn_res = held_phone_append_turn(&db, &sid, "messages", "late turn", false, Some(&dev));
+    assert!(matches!(
+        turn_res,
+        Err(DbError::Forbidden {
+            code: "owner_required",
+            ..
+        })
+    ));
+    let turn_count: i64 = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+            [&sid],
+            |r| r.get(0),
+        )?)
+    })?;
+    assert_eq!(turn_count, 0);
+    Ok(())
+}
+
+#[test]
+fn deleting_held_queued_message_recomputes_status_to_queued() -> Result<(), DbError> {
+    let db = held_phone_open_db()?;
+    let sid = held_phone_session(&db, None, "agent", "대기열 삭제 복귀")?;
+    let dev = af_desk_db::VerifiedSenderDevice {
+        device_id: "dev-del-qm".to_string(),
+        device_name: Some("Phone Del".to_string()),
+    };
+    db.register_mobile_device_state(&dev.device_id)?;
+    let (qm, _) = db.enqueue_session_message_with_sender(
+        &sid,
+        &json!({ "text": "held qm" }),
+        Some("user"),
+        &[],
+        Some(&dev),
+        None,
+    )?;
+    let t_later = held_phone_append_turn(&db, &sid, "messages", "later turn", true, None)?;
+    let t_later_id = t_later["turnId"].as_str().ok_or(DbError::Poisoned)?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE queued_messages SET created_at = '2026-12-27T00:00:01Z' WHERE id = ?1",
+            [&qm.id],
+        )?;
+        conn.execute(
+            "UPDATE turns SET status = 'queued', started_at = '2026-12-27T00:00:02Z' WHERE session_id = ?1 AND id = ?2",
+            af_desk_db::rusqlite::params![&sid, t_later_id],
+        )?;
+        conn.execute(
+            "UPDATE sessions SET status = 'idle' WHERE id = ?1",
+            [&sid],
+        )?;
+        Ok(())
+    })?;
+    assert!(db.disconnect_mobile_devices_and_hold(std::slice::from_ref(&dev.device_id))?);
+    assert_eq!(db.get_session(&sid)?.status, "idle");
+
+    let (popped, remaining) =
+        db.delete_or_send_queued_message_checked(&sid, &qm.id, false, true)?;
+    assert_eq!(
+        popped.as_ref().and_then(|m| m.state.as_deref()),
+        Some(af_desk_db::HELD_STATE_HELD)
+    );
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(db.get_session(&sid)?.status, "queued");
+    assert_eq!(
+        db.get_inbox_item(&af_desk_db::held_inbox_id(&sid))?.status,
+        "resolved"
+    );
+    Ok(())
+}
+
+#[test]
+fn ordering_symmetry_for_held_queued_messages_and_runnable_send_now() -> Result<(), DbError> {
+    let db = held_phone_open_db()?;
+    let sid = held_phone_session(&db, None, "agent", "순서 대칭")?;
+    let dev_a = af_desk_db::VerifiedSenderDevice {
+        device_id: "dev-sym-a".to_string(),
+        device_name: Some("Phone A".to_string()),
+    };
+    let dev_b = af_desk_db::VerifiedSenderDevice {
+        device_id: "dev-sym-b".to_string(),
+        device_name: Some("Phone B".to_string()),
+    };
+    db.register_mobile_device_state(&dev_a.device_id)?;
+    db.register_mobile_device_state(&dev_b.device_id)?;
+
+    let (qm1, _) = db.enqueue_session_message_with_sender(
+        &sid,
+        &json!({ "text": "runnable qm1" }),
+        Some("user"),
+        &[],
+        Some(&dev_b),
+        None,
+    )?;
+    let (qm2, _) = db.enqueue_session_message_with_sender(
+        &sid,
+        &json!({ "text": "later held qm2" }),
+        Some("user"),
+        &[],
+        Some(&dev_a),
+        None,
+    )?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE queued_messages SET created_at = '2026-12-27T00:00:01Z' WHERE id = ?1",
+            [&qm1.id],
+        )?;
+        conn.execute(
+            "UPDATE queued_messages SET created_at = '2026-12-27T00:00:02Z' WHERE id = ?1",
+            [&qm2.id],
+        )?;
+        Ok(())
+    })?;
+    assert!(db.disconnect_mobile_devices_and_hold(std::slice::from_ref(&dev_a.device_id))?);
+
+    let owner_ordinary =
+        held_phone_append_turn(&db, &sid, "messages", "owner ordinary", true, None)?;
+    assert_eq!(owner_ordinary["status"], "queued");
+
+    let prior = af_desk_db::write_sessions::PriorFlagNarrow {
+        key: "last_turn_prov:sym-send-now",
+        narrow: &|prev| Some(prev.to_string()),
+    };
+    let (dispatched, popped, remaining) = db.append_session_turn_sending_queued_message(
+        &sid,
+        ("steer", &qm1.id),
+        &json!({ "text": "runnable qm1" }),
+        (
+            None,
+            &af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+        ),
+        (None, &prior, None, false),
+        (TurnOrigin::Owner, false, Some(&dev_b)),
+    )?;
+    assert_eq!(dispatched["status"], "running");
+    assert_eq!(
+        popped.as_ref().map(|m| m.id.as_str()),
+        Some(qm1.id.as_str())
+    );
+    assert!(remaining.iter().any(|m| m.id == qm2.id));
+    Ok(())
+}
+
+#[test]
+fn send_now_duplicate_client_message_id_claims_queued_message_and_returns_remaining()
+-> Result<(), DbError> {
+    let db = held_phone_open_db()?;
+    let sid = held_phone_session(&db, None, "agent", "중복 send-now")?;
+    let prior = af_desk_db::write_sessions::PriorFlagNarrow {
+        key: "last_turn_prov:dup-send-now",
+        narrow: &|prev| Some(prev.to_string()),
+    };
+    let _committed = db.append_session_turn_with_sender(
+        &sid,
+        "messages",
+        &json!({ "text": "dup text", "clientMessageId": "cmid-dup-1" }),
+        (
+            None,
+            &af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+        ),
+        (None, &prior, None, false),
+        (TurnOrigin::Owner, true, None),
+    )?;
+    let (qm_dup, _) = db.enqueue_session_message_with_sender(
+        &sid,
+        &json!({ "text": "dup text", "clientMessageId": "cmid-dup-1" }),
+        Some("user"),
+        &[],
+        None,
+        None,
+    )?;
+    let (qm_keep, _) = db.enqueue_session_message_with_sender(
+        &sid,
+        &json!({ "text": "keep me" }),
+        Some("user"),
+        &[],
+        None,
+        None,
+    )?;
+    let (dispatched, popped, remaining) = db.append_session_turn_sending_queued_message(
+        &sid,
+        ("steer", &qm_dup.id),
+        &json!({ "text": "dup text", "clientMessageId": "cmid-dup-1" }),
+        (
+            None,
+            &af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+        ),
+        (None, &prior, None, false),
+        (TurnOrigin::Owner, true, None),
+    )?;
+    assert_eq!(dispatched["duplicate"], true);
+    assert_eq!(
+        popped.as_ref().map(|m| m.id.as_str()),
+        Some(qm_dup.id.as_str())
+    );
+    assert_eq!(
+        remaining.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec![qm_keep.id.as_str()]
+    );
     Ok(())
 }
 

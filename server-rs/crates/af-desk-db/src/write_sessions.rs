@@ -1416,6 +1416,9 @@ fn delete_or_send_queued_message_on_tx(
         [queued_msg_artifacts_flag_key(sid, mid)],
     )?;
     crate::held_queue::resolve_held_inbox_if_empty_on_tx(tx, sid, &now)?;
+    if !send_now {
+        crate::held_queue::recompute_session_status_after_remove_on_tx(tx, sid, &now)?;
+    }
     append_event_on_conn(
         tx,
         Some(sid),
@@ -3783,6 +3786,10 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let is_stop = matches!(act.as_str(), "interrupt" | "stop");
                 let session = ensure_session_mutable_inner(tx, &sid, is_stop)?;
+                crate::held_queue::ensure_sender_device_active_on_tx(
+                    tx,
+                    sender_device.map(|dev| dev.device_id.as_str()),
+                )?;
                 if let Some(mid) = send_now_queued_msg {
                     crate::held_queue::guard_queued_message_for_send_now_on_tx(
                         tx, &sid, mid, is_owner,
@@ -4096,7 +4103,17 @@ impl DeskDb {
                     if let Some(applied) = existing_applied_quotes {
                         dup_resp["appliedQuotes"] = applied;
                     }
-                    return Ok((dup_resp, None));
+                    let claimed = match send_now_queued_msg {
+                        Some(mid) => Some(finish_send_now_queued_message_on_tx(
+                            tx,
+                            &sid,
+                            mid,
+                            Some((&existing.thread_id, &existing.item_id)),
+                            is_owner,
+                        )?),
+                        None => None,
+                    };
+                    return Ok((dup_resp, claimed));
                 }
 
                 if let Some(initial) = &initial_conflict {
@@ -4167,8 +4184,10 @@ impl DeskDb {
                         });
                     }
                 };
-                if !is_owner
+                let is_owner_immediate = is_owner && interrupt_queued;
+                if send_now_queued_msg.is_none()
                     && !should_queue
+                    && !is_owner_immediate
                     && crate::held_queue::has_held_messages_in_session_on_conn(tx, &sid)?
                 {
                     should_queue = true;
@@ -5997,6 +6016,10 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let session = ensure_session_mutable(tx, &sid)?;
+                crate::held_queue::ensure_sender_device_active_on_tx(
+                    tx,
+                    sender_dev_id.as_deref(),
+                )?;
                 if session.archived_at.is_some() || session.status == "archived" {
                     return Err(DbError::Conflict {
                         code: "session_archived",
