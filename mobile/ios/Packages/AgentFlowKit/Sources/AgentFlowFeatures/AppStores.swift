@@ -1337,10 +1337,13 @@ public final class AppStores {
 
         self.notifications = NotificationsStore(initialState: NotificationsState(), reducer: NotificationsReducer()) { effect, dispatch in
             let token = access.begin()
+            let hostId = currentHost()
             Task {
                 switch effect {
                 case .restoreReadIds:
+                    guard access.isCurrent(token) else { return }
                     dispatch(.readIdsRestored(readStore.load()))
+                    dispatch(.lastReadRestored(readStore.loadLastRead(hostId: hostId)))
                 case .fetchNotifications(let generation):
                     guard access.isCurrent(token) else { return dispatch(.loadDiscarded(generation: generation)) }
                     do {
@@ -1358,6 +1361,8 @@ public final class AppStores {
                     }
                 case .persistReadIds(let ids):
                     readStore.save(ids)
+                case .persistLastRead(let date):
+                    readStore.saveLastRead(date, hostId: hostId)
                 case .dismissNotification(let id):
                     guard access.isCurrent(token) else { return }
                     do {
@@ -1397,22 +1402,7 @@ public final class AppStores {
             }
         }
 
-        self.evidence = EvidenceStore(initialState: EvidenceState(), reducer: EvidenceReducer()) { effect, send in
-            let dispatch = HostScope(currentHost).limit(send)
-            Task {
-                switch effect {
-                case .fetchEvidence(let project, let run, let state, let title):
-                    let prs = await MainActor.run { board.state.pullRequests }
-                    do {
-                        dispatch(.loaded(try await evidenceRepo.fetchEvidence(project: project, run: run, state: state, title: title, pullRequests: prs)))
-                    } catch {
-                        dispatch(.loadFailed(Self.errorMessage(error)))
-                    }
-                case .runAction(let project, let run, let action):
-                    do { dispatch(.performed(try await evidenceRepo.performAction(project: project, run: run, action: action))) } catch { dispatch(.performFailed(Self.errorMessage(error))) }
-                }
-            }
-        }
+        self.evidence = makeEvidenceStore(repository: evidenceRepo, currentHost: currentHost) { board.state.pullRequests }
 
         let hostResources = Self.makeHostResourcesStore(
             hostModeRepo: hostModeRepo,
