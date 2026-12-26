@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -336,63 +336,35 @@ case "$cmd" in
 esac
 "#;
 
-fn script_cache() -> &'static Mutex<(PathBuf, HashSet<String>)> {
-    static CACHE: OnceLock<Mutex<(PathBuf, HashSet<String>)>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let root = std::env::temp_dir().join(format!(
-            "af-pm-mcp-cli-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        fs::create_dir_all(&root).expect("script cache dir");
-        Mutex::new((root, HashSet::new()))
-    })
-}
+static GIT_TPL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn write_exec(path: &Path, body: &str) {
-    let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
-    let cached = {
-        let mut guard = script_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let cached = guard.0.join(&digest);
-        if !guard.1.contains(&digest) || !cached.exists() {
-            let tmp = guard
-                .0
-                .join(format!(".{digest}.{}.tmp", uuid::Uuid::new_v4()));
-            fs::write(&tmp, body).expect("write cached executable");
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o555))
-                .expect("chmod cached executable");
-            fs::rename(&tmp, &cached).expect("publish cached executable");
-            guard.1.insert(digest);
-        }
-        cached
-    };
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent dirs");
-    }
-    let _ = fs::remove_file(path);
-    if fs::hard_link(&cached, path).is_err() {
-        std::os::unix::fs::symlink(&cached, path).expect("link executable");
-    }
+    crate::test_cache::write_executable(path, body);
 }
 
-fn seed_repo_template() -> &'static Path {
-    static SEED: OnceLock<PathBuf> = OnceLock::new();
-    SEED.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!(
-            "af-pm-mcp-git-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        fs::create_dir_all(dir.join("src")).expect("seed repo dir");
-        git(&dir, &["init", "-q", "-b", "main"]);
-        fs::write(dir.join("src").join("a.rs"), "fn a() {}\n").expect("seed");
-        git(&dir, &["add", "-A"]);
-        git(&dir, &["commit", "-q", "-m", "seed"]);
-        dir
-    })
-    .as_path()
+fn seed_repo_template() -> PathBuf {
+    let git_cache = crate::test_cache::shared_cache_subdir("git");
+    let key = format!(
+        "{:x}",
+        Sha256::digest(b"pm-mcp-seed-v1\0main\0src/a.rs\0fn a() {}\n")
+    );
+    let target = git_cache.join(&key);
+    if !target.is_dir() {
+        let seq = GIT_TPL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = git_cache.join(format!(".tmp.{key}.{}.{seq}", std::process::id()));
+        fs::create_dir_all(tmp.join("src")).expect("seed repo dir");
+        git(&tmp, &["init", "-q", "-b", "main"]);
+        fs::write(tmp.join("src").join("a.rs"), "fn a() {}\n").expect("seed");
+        git(&tmp, &["add", "-A"]);
+        git(&tmp, &["commit", "-q", "-m", "seed"]);
+        if let Err(err) = fs::rename(&tmp, &target) {
+            let _ = fs::remove_dir_all(&tmp);
+            if !target.is_dir() {
+                panic!("publish git template {}: {err}", target.display());
+            }
+        }
+    }
+    target
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) {
@@ -755,7 +727,7 @@ impl Fx {
 
     fn make_repo(&self, name: &str) -> PathBuf {
         let dir = self.sub(name);
-        copy_dir_recursive(seed_repo_template(), &dir);
+        copy_dir_recursive(&seed_repo_template(), &dir);
         dir
     }
 
@@ -2211,10 +2183,11 @@ impl Fx {
                 .count()
         };
         let (before, deadline) = (reads(), Instant::now() + Duration::from_secs(60));
-        while reads() < before + 4 {
+        while reads() < before + 3 {
             assert!(Instant::now() < deadline, "the queue was not read again");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 

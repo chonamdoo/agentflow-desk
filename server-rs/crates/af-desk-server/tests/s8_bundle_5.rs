@@ -4,6 +4,8 @@ pub mod af_board;
 pub mod personal_host_helper;
 #[path = "common/codemode.rs"]
 pub mod support;
+#[path = "common/test_cache.rs"]
+pub mod test_cache;
 
 #[path = "s8_bundle_5/bot_dashboard_n01_e2e.rs"]
 pub mod bot_dashboard_n01_e2e;

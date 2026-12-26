@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Display;
 use std::fs::{self, File};
 use std::net::SocketAddr;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -530,66 +530,136 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 struct GitTemplateCache {
-    git_bin: PathBuf,
     skeleton_git: PathBuf,
     empty_commit_git: PathBuf,
 }
 
-fn git_template_cache() -> &'static Mutex<Option<GitTemplateCache>> {
-    static CACHE: OnceLock<Mutex<Option<GitTemplateCache>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
+fn git_template_cache() -> &'static Mutex<HashMap<PathBuf, GitTemplateCache>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, GitTemplateCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn current_uid(temp_base: &Path) -> Result<u32, String> {
+    static UID: OnceLock<u32> = OnceLock::new();
+    if let Some(uid) = UID.get() {
+        return Ok(*uid);
+    }
+    let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = temp_base.join(format!(".af-uid-probe-{}-{seq}", std::process::id()));
+    let _ = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(s)?;
+    let uid = fs::symlink_metadata(&probe).map_err(s)?.uid();
+    let _ = fs::remove_file(&probe);
+    Ok(*UID.get_or_init(|| uid))
+}
+
+fn ensure_private_dir(dir: &Path, uid: u32) -> Result<(), String> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    if let Err(err) = builder.create(dir)
+        && err.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(format!("create private cache dir {}: {err}", dir.display()));
+    }
+    let meta = fs::symlink_metadata(dir).map_err(s)?;
+    if !meta.file_type().is_dir() {
+        return Err(format!("cache path is not a directory: {}", dir.display()));
+    }
+    if meta.uid() != uid {
+        return Err(format!(
+            "cache directory owned by unexpected uid: {}",
+            dir.display()
+        ));
+    }
+    if meta.permissions().mode() & 0o777 != 0o700 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(s)?;
+    }
+    Ok(())
 }
 
 fn ensure_git_templates(git_bin: &Path) -> Result<(PathBuf, PathBuf), String> {
     let mut guard = git_template_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(cache) = guard.as_ref()
-        && cache.git_bin == git_bin
+    if let Some(cache) = guard.get(git_bin)
         && cache.skeleton_git.is_dir()
         && cache.empty_commit_git.is_dir()
     {
         return Ok((cache.skeleton_git.clone(), cache.empty_commit_git.clone()));
     }
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let base =
-        std::env::temp_dir().join(format!("af-journey-git-tpl-{}-{stamp}", std::process::id()));
-    let tpl_root = base.join("root");
-    let skel_repo = base.join("skel");
-    let empty_repo = base.join("empty");
-    for d in [
-        tpl_root.join("home"),
-        tpl_root.join("bin"),
-        skel_repo.clone(),
-        empty_repo.clone(),
-    ] {
-        fs::create_dir_all(d).map_err(s)?;
+    let temp_base = std::env::temp_dir();
+    let uid = current_uid(&temp_base)?;
+    let cache_root = temp_base.join(format!("af-test-cache-v1-{uid}"));
+    ensure_private_dir(&cache_root, uid)?;
+    let journey_git_dir = cache_root.join("journey-git");
+    ensure_private_dir(&journey_git_dir, uid)?;
+    let key = sha256_lower_hex(git_bin.to_string_lossy().as_bytes());
+    let target_dir = journey_git_dir.join(&key);
+    let skeleton_git = target_dir.join("skeleton.git");
+    let empty_commit_git = target_dir.join("empty_commit.git");
+    if !skeleton_git.is_dir() || !empty_commit_git.is_dir() {
+        let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_dir = journey_git_dir.join(format!(".tmp.{key}.{}.{seq}", std::process::id()));
+        let tpl_root = tmp_dir.join("root");
+        let skel_repo = tmp_dir.join("skel");
+        let empty_repo = tmp_dir.join("empty");
+        let staged_skel = tmp_dir.join("skeleton.git");
+        let staged_empty = tmp_dir.join("empty_commit.git");
+        let build_res = (|| -> Result<(), String> {
+            for d in [
+                tpl_root.join("home"),
+                tpl_root.join("bin"),
+                skel_repo.clone(),
+                empty_repo.clone(),
+            ] {
+                fs::create_dir_all(d).map_err(s)?;
+            }
+            for args in [
+                &["init", "-q"][..],
+                &["symbolic-ref", "HEAD", "refs/heads/main"][..],
+                &["config", "user.name", "Journey Test"][..],
+                &["config", "user.email", "journey@example.com"][..],
+            ] {
+                run_sandbox_git(git_bin, &tpl_root, &skel_repo, args)?;
+            }
+            copy_dir_recursive(&skel_repo.join(".git"), &empty_repo.join(".git"))?;
+            run_sandbox_git(
+                git_bin,
+                &tpl_root,
+                &empty_repo,
+                &["commit", "--allow-empty", "-q", "-m", "init"],
+            )?;
+            fs::rename(skel_repo.join(".git"), &staged_skel).map_err(s)?;
+            fs::rename(empty_repo.join(".git"), &staged_empty).map_err(s)?;
+            fs::remove_dir_all(&tpl_root).map_err(s)?;
+            fs::remove_dir_all(&skel_repo).map_err(s)?;
+            fs::remove_dir_all(&empty_repo).map_err(s)?;
+            Ok(())
+        })();
+        if let Err(err) = build_res {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp_dir, &target_dir) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            if !skeleton_git.is_dir() || !empty_commit_git.is_dir() {
+                return Err(format!(
+                    "publish git template {}: {err}",
+                    target_dir.display()
+                ));
+            }
+        }
     }
-    for args in [
-        &["init", "-q"][..],
-        &["symbolic-ref", "HEAD", "refs/heads/main"][..],
-        &["config", "user.name", "Journey Test"][..],
-        &["config", "user.email", "journey@example.com"][..],
-    ] {
-        run_sandbox_git(git_bin, &tpl_root, &skel_repo, args)?;
-    }
-    let skeleton_git = skel_repo.join(".git");
-    let empty_commit_git = empty_repo.join(".git");
-    copy_dir_recursive(&skeleton_git, &empty_commit_git)?;
-    run_sandbox_git(
-        git_bin,
-        &tpl_root,
-        &empty_repo,
-        &["commit", "--allow-empty", "-q", "-m", "init"],
-    )?;
-    *guard = Some(GitTemplateCache {
-        git_bin: git_bin.to_path_buf(),
-        skeleton_git: skeleton_git.clone(),
-        empty_commit_git: empty_commit_git.clone(),
-    });
+    guard.insert(
+        git_bin.to_path_buf(),
+        GitTemplateCache {
+            skeleton_git: skeleton_git.clone(),
+            empty_commit_git: empty_commit_git.clone(),
+        },
+    );
     Ok((skeleton_git, empty_commit_git))
 }
 
