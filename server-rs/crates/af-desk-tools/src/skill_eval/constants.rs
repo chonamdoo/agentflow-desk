@@ -50,3 +50,14 @@ pub const MAX_DESCRIPTION_CHARS: usize = 1024;
 pub const MIN_BODY_CHARS: usize = 120;
 pub const MAX_SKILL_MD_BYTES: usize = 32768;
 pub const MAX_SKILL_MD_LINES: usize = 600;
+
+pub const DEFAULT_MAX_COST_RATIO: f64 = 1.10;
+pub const DEFAULT_NOISE_FLOOR_MULTIPLIER: f64 = 1.0;
+pub const DEFAULT_MIN_HOLDOUT_CASES: usize = 10;
+
+pub const REASON_COST_PARITY_OK: &str = "within_cost_parity";
+pub const REASON_COST_PARITY_EXCEEDED: &str = "cost_parity_exceeded";
+pub const REASON_COST_PARITY_DATA_MISSING: &str = "cost_parity_data_missing";
+pub const REASON_NOISE_FLOOR_OK: &str = "above_noise_floor";
+pub const REASON_BELOW_NOISE_FLOOR: &str = "below_noise_floor";
+pub const REASON_NOISE_FLOOR_INSUFFICIENT_TRIALS: &str = "noise_floor_insufficient_trials";

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use af_desk_tools::skill_eval::{blind, constants, evaluator, runner, sealed};
+use af_desk_tools::skill_eval::{blind, constants, evaluator, gates, runner, sealed};
 use serde_json::{Value, json};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1637,5 +1637,700 @@ fn layer1_rejects_blank_and_same_family_models_via_config_and_cli() {
         Some(constants::EXIT_OK),
         "distinct families must pass Layer 1: {}",
         String::from_utf8_lossy(&ok.stderr)
+    );
+}
+
+fn write_sealed_holdout_dir(dir: &Path, count: usize, required_substring: &str) -> PathBuf {
+    fs::create_dir_all(dir).expect("mkdir holdout dir");
+    let mut manifest_lines = Vec::new();
+    for idx in 1..=count {
+        let fname = format!("case-{idx:02}.json");
+        let payload = json!({
+            "id": format!("sealed-{idx:02}"),
+            "kind": "content_assertion",
+            "required_substrings": [required_substring]
+        });
+        let fpath = dir.join(&fname);
+        fs::write(
+            &fpath,
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&payload).expect("json")
+            ),
+        )
+        .expect("write holdout case");
+        let digest = sealed::sha256_file(&fpath).expect("sha256");
+        manifest_lines.push(format!("{digest}  {fname}\n"));
+    }
+    let manifest_path = dir.join("manifest.sha256");
+    fs::write(&manifest_path, manifest_lines.concat()).expect("write manifest");
+    manifest_path
+}
+
+#[test]
+fn cost_parity_gate_unit_and_hill_climb_enforcement() {
+    let base_ok = gates::EvalCostMetrics {
+        total_tokens: Some(1000.0),
+        cost_usd: Some(0.10),
+    };
+    let cand_within = gates::EvalCostMetrics {
+        total_tokens: Some(1100.0),
+        cost_usd: Some(0.11),
+    };
+    let pass_v =
+        gates::evaluate_cost_parity(&base_ok, &cand_within, Some(1.10), true).expect("verdict");
+    assert!(pass_v.passed);
+    assert_eq!(pass_v.reason, constants::REASON_COST_PARITY_OK);
+
+    let cand_token_explode = gates::EvalCostMetrics {
+        total_tokens: Some(1500.0),
+        cost_usd: Some(0.10),
+    };
+    let fail_tok = gates::evaluate_cost_parity(&base_ok, &cand_token_explode, Some(1.10), true)
+        .expect("verdict");
+    assert!(!fail_tok.passed);
+    assert_eq!(fail_tok.reason, constants::REASON_COST_PARITY_EXCEEDED);
+
+    let cand_usd_explode = gates::EvalCostMetrics {
+        total_tokens: Some(1000.0),
+        cost_usd: Some(0.25),
+    };
+    let fail_usd = gates::evaluate_cost_parity(&base_ok, &cand_usd_explode, Some(1.10), true)
+        .expect("verdict");
+    assert!(!fail_usd.passed);
+    assert_eq!(fail_usd.reason, constants::REASON_COST_PARITY_EXCEEDED);
+
+    let zero_base = gates::EvalCostMetrics {
+        total_tokens: Some(0.0),
+        cost_usd: Some(0.0),
+    };
+    let nonzero_cand = gates::EvalCostMetrics {
+        total_tokens: Some(5.0),
+        cost_usd: Some(0.0),
+    };
+    let fail_inf =
+        gates::evaluate_cost_parity(&zero_base, &nonzero_cand, Some(1.10), true).expect("verdict");
+    assert!(!fail_inf.passed);
+    assert!(fail_inf.token_ratio_infinite);
+    assert_eq!(fail_inf.reason, constants::REASON_COST_PARITY_EXCEEDED);
+
+    let missing_v = gates::evaluate_cost_parity(
+        &base_ok,
+        &gates::EvalCostMetrics::default(),
+        Some(1.10),
+        true,
+    )
+    .expect("verdict");
+    assert!(!missing_v.passed);
+    assert_eq!(missing_v.reason, constants::REASON_COST_PARITY_DATA_MISSING);
+
+    let mismatch_v = gates::evaluate_cost_parity(
+        &base_ok,
+        &gates::EvalCostMetrics {
+            total_tokens: Some(1000.0),
+            cost_usd: None,
+        },
+        Some(1.10),
+        true,
+    )
+    .expect("verdict");
+    assert!(!mismatch_v.passed);
+    assert_eq!(
+        mismatch_v.reason,
+        constants::REASON_COST_PARITY_DATA_MISSING
+    );
+
+    assert!(
+        gates::evaluate_cost_parity(
+            &gates::EvalCostMetrics::default(),
+            &gates::EvalCostMetrics::default(),
+            None,
+            false,
+        )
+        .is_none()
+    );
+
+    let negative_trace = json!({ "metrics": { "totalTokens": -1.0 } });
+    assert!(gates::extract_cost_metrics(Some(&negative_trace)).is_err());
+
+    let partial_cases_trace = json!({
+        "cases": {
+            "c1": { "tokens": 100 },
+            "c2": { "output": "ok" }
+        }
+    });
+    let partial_metrics = gates::extract_cost_metrics(Some(&partial_cases_trace)).expect("extract");
+    assert_eq!(partial_metrics.total_tokens, None);
+
+    let full_cases_trace = json!({
+        "cases": {
+            "c1": { "tokens": 100, "cost_usd": 0.01 },
+            "c2": { "tokens": 250, "cost_usd": 0.03 }
+        }
+    });
+    let full_metrics = gates::extract_cost_metrics(Some(&full_cases_trace)).expect("extract");
+    assert_eq!(full_metrics.total_tokens, Some(350.0));
+    assert_eq!(full_metrics.cost_usd, Some(0.04));
+
+    let tmp = ScopedTmp::new("af-sel-cost");
+    let bench = write_benchmark(
+        &tmp.path.join("bench.json"),
+        &json!({
+            "cases": [
+                {"id": "k1", "kind": "content_assertion", "required_substrings": ["TOKEN_A"]},
+                {"id": "k2", "kind": "content_assertion", "required_substrings": ["TOKEN_B"]}
+            ]
+        }),
+        true,
+    );
+    let baseline = write_skill(
+        &tmp.path.join("base"),
+        "cost-skill",
+        "Verify cost parity gate rejects expensive token explosions cleanly.",
+        "# Cost Skill\n\n## Workflow\n\nBaseline contains TOKEN_A only with detailed operational guidance exceeding the minimum body length threshold cleanly.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let cand_missing = write_skill(
+        &tmp.path.join("cand-missing"),
+        "cost-skill",
+        "Verify cost parity gate rejects expensive token explosions cleanly.",
+        "# Cost Skill\n\n## Workflow\n\nCandidate adds TOKEN_A and TOKEN_B with full operational guidance exceeding the minimum body length threshold cleanly.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let cand_expensive = write_skill(
+        &tmp.path.join("cand-expensive"),
+        "cost-skill",
+        "Verify cost parity gate rejects expensive token explosions cleanly.",
+        "# Cost Skill\n\n## Workflow\n\nExpensive candidate adds TOKEN_A and TOKEN_B with verbose detail exceeding the minimum body length threshold cleanly.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let cand_parity = write_skill(
+        &tmp.path.join("cand-parity"),
+        "cost-skill",
+        "Verify cost parity gate rejects expensive token explosions cleanly.",
+        "# Cost Skill\n\n## Workflow\n\nEfficient candidate adds TOKEN_A and TOKEN_B cleanly within cost parity budget bounds and exceeds minimum length.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+
+    let base_trace = tmp.path.join("base-trace.json");
+    let exp_trace = tmp.path.join("exp-trace.json");
+    let ok_trace = tmp.path.join("ok-trace.json");
+    fs::write(
+        &base_trace,
+        json!({"metrics": {"totalTokens": 1000, "costUsd": 0.10}}).to_string(),
+    )
+    .expect("write base trace");
+    fs::write(
+        &exp_trace,
+        json!({"metrics": {"totalTokens": 1800, "costUsd": 0.18}}).to_string(),
+    )
+    .expect("write exp trace");
+    fs::write(
+        &ok_trace,
+        json!({"metrics": {"totalTokens": 1050, "costUsd": 0.105}}).to_string(),
+    )
+    .expect("write ok trace");
+
+    let missing_cli = run_cli(
+        &[
+            s("hill-climb"),
+            s("--skill"),
+            baseline.display().to_string(),
+            s("--benchmark"),
+            bench.display().to_string(),
+            s("--traces"),
+            base_trace.display().to_string(),
+            s("--candidates"),
+            cand_missing.display().to_string(),
+            s("--cost-parity"),
+            s("--max-cost-ratio"),
+            s("1.10"),
+        ],
+        &[],
+    );
+    assert_eq!(
+        missing_cli.status.code(),
+        Some(constants::EXIT_ESCALATE_STEP_BACK)
+    );
+    let missing_doc: Value = serde_json::from_slice(&missing_cli.stdout).expect("json");
+    assert_eq!(missing_doc["rounds"][0]["decision"], json!("discard"));
+    assert_eq!(
+        missing_doc["rounds"][0]["reason"],
+        json!(constants::REASON_COST_PARITY_DATA_MISSING)
+    );
+
+    let cli_proc = run_cli(
+        &[
+            s("hill-climb"),
+            s("--skill"),
+            baseline.display().to_string(),
+            s("--benchmark"),
+            bench.display().to_string(),
+            s("--traces"),
+            base_trace.display().to_string(),
+            s("--candidates"),
+            cand_expensive.display().to_string(),
+            cand_parity.display().to_string(),
+            s("--candidate-traces"),
+            exp_trace.display().to_string(),
+            ok_trace.display().to_string(),
+            s("--cost-parity"),
+            s("--max-cost-ratio"),
+            s("1.10"),
+        ],
+        &[],
+    );
+    assert_eq!(
+        cli_proc.status.code(),
+        Some(constants::EXIT_OK),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli_proc.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&cli_proc.stdout).expect("json");
+    assert_eq!(doc["verdict"], json!(constants::VERDICT_PASS));
+    assert_eq!(doc["rounds"][0]["decision"], json!("discard"));
+    assert_eq!(
+        doc["rounds"][0]["reason"],
+        json!(constants::REASON_COST_PARITY_EXCEEDED)
+    );
+    assert_eq!(doc["rounds"][0]["costParity"]["passed"], json!(false));
+    assert_eq!(doc["rounds"][1]["decision"], json!("keep"));
+    assert_eq!(doc["rounds"][1]["costParity"]["passed"], json!(true));
+    assert_eq!(
+        doc["rounds"][1]["costParity"]["reason"],
+        json!(constants::REASON_COST_PARITY_OK)
+    );
+}
+
+#[test]
+fn noise_floor_gate_unit_and_hill_climb_enforcement() {
+    let stats = gates::compute_noise_floor_stats(&[0.60, 0.60, 0.70, 0.80, 0.80]).expect("stats");
+    assert_eq!(stats.count, 5);
+    assert!((stats.mean - 0.70).abs() < 1e-9);
+    assert!((stats.stddev - 0.10).abs() < 1e-9);
+    assert!((stats.iqr - 0.20).abs() < 1e-9);
+
+    let below = gates::evaluate_noise_floor(
+        0.08,
+        &[0.60, 0.60, 0.70, 0.80, 0.80],
+        &[0.75, 0.79, 0.78],
+        Some(0.05),
+        Some(1.0),
+    )
+    .expect("verdict");
+    assert!(!below.passed);
+    assert_eq!(below.reason, constants::REASON_BELOW_NOISE_FLOOR);
+    assert!((below.required_delta - 0.10).abs() < 1e-9);
+
+    let above = gates::evaluate_noise_floor(
+        0.25,
+        &[0.60, 0.60, 0.70, 0.80, 0.80],
+        &[0.95, 0.96, 0.94],
+        Some(0.05),
+        Some(2.0),
+    )
+    .expect("verdict");
+    assert!(above.passed);
+    assert_eq!(above.reason, constants::REASON_NOISE_FLOOR_OK);
+    assert!((above.required_delta - 0.20).abs() < 1e-9);
+
+    let insufficient =
+        gates::evaluate_noise_floor(0.30, &[0.70], &[], None, Some(1.0)).expect("verdict");
+    assert!(!insufficient.passed);
+    assert_eq!(
+        insufficient.reason,
+        constants::REASON_NOISE_FLOOR_INSUFFICIENT_TRIALS
+    );
+
+    let min_delta_only =
+        gates::evaluate_noise_floor(0.04, &[], &[], Some(0.05), None).expect("verdict");
+    assert!(!min_delta_only.passed);
+    assert_eq!(min_delta_only.reason, constants::REASON_BELOW_NOISE_FLOOR);
+
+    let tmp = ScopedTmp::new("af-sel-noise");
+    let cases: Vec<Value> = (1..=9)
+        .map(|i| {
+            json!({
+                "id": format!("m{i}"),
+                "kind": "content_assertion",
+                "required_substrings": [format!("MARK_{i}")]
+            })
+        })
+        .collect();
+    let bench = write_benchmark(
+        &tmp.path.join("bench.json"),
+        &json!({ "cases": cases }),
+        true,
+    );
+    let baseline = write_skill(
+        &tmp.path.join("base"),
+        "noise-skill",
+        "Verify noise floor gating blocks jitter improvements cleanly.",
+        "# Noise Skill\n\n## Workflow\n\nIncludes MARK_1 MARK_2 MARK_3 MARK_4 MARK_5 MARK_6 with enough text to pass static body checks.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let jitter_cand = write_skill(
+        &tmp.path.join("jitter"),
+        "noise-skill",
+        "Verify noise floor gating blocks jitter improvements cleanly.",
+        "# Noise Skill\n\n## Workflow\n\nIncludes MARK_1 MARK_2 MARK_3 MARK_4 MARK_5 MARK_6 MARK_7 with a small gain inside noise floor.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let strong_cand = write_skill(
+        &tmp.path.join("strong"),
+        "noise-skill",
+        "Verify noise floor gating blocks jitter improvements cleanly.",
+        "# Noise Skill\n\n## Workflow\n\nIncludes MARK_1 MARK_2 MARK_3 MARK_4 MARK_5 MARK_6 MARK_7 MARK_8 MARK_9 with clear gain above noise.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let base_trace = tmp.path.join("base-trace.json");
+    fs::write(
+        &base_trace,
+        json!({"metrics": {"trialScores": [0.70, 0.80, 0.90]}}).to_string(),
+    )
+    .expect("write base trace");
+
+    let cli_proc = run_cli(
+        &[
+            s("hill-climb"),
+            s("--skill"),
+            baseline.display().to_string(),
+            s("--benchmark"),
+            bench.display().to_string(),
+            s("--traces"),
+            base_trace.display().to_string(),
+            s("--candidates"),
+            jitter_cand.display().to_string(),
+            strong_cand.display().to_string(),
+            s("--min-delta"),
+            s("0.05"),
+            s("--noise-floor-multiplier"),
+            s("1.0"),
+        ],
+        &[],
+    );
+    assert_eq!(
+        cli_proc.status.code(),
+        Some(constants::EXIT_OK),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli_proc.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&cli_proc.stdout).expect("json");
+    assert_eq!(doc["verdict"], json!(constants::VERDICT_PASS));
+    assert_eq!(doc["rounds"][0]["decision"], json!("discard"));
+    assert_eq!(
+        doc["rounds"][0]["reason"],
+        json!(constants::REASON_BELOW_NOISE_FLOOR)
+    );
+    assert_eq!(doc["rounds"][0]["noiseFloor"]["passed"], json!(false));
+    assert_eq!(doc["rounds"][1]["decision"], json!("keep"));
+    assert_eq!(doc["rounds"][1]["noiseFloor"]["passed"], json!(true));
+}
+
+#[test]
+fn external_sealed_holdout_dir_validation_and_verdict() {
+    let root = repo_root();
+    let app_qa_skill = root.join("skills/desk/app-qa/1.0.0/SKILL.md");
+
+    let in_repo_dir = fixtures_dir();
+    let in_repo_proc = run_cli(
+        &[
+            s("verify-sealed"),
+            s("--skill"),
+            app_qa_skill.display().to_string(),
+            s("--external-holdout-dir"),
+            in_repo_dir.display().to_string(),
+            s("--repo-root"),
+            root.display().to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(
+        in_repo_proc.status.code(),
+        Some(constants::EXIT_USAGE_ERROR)
+    );
+    let in_repo_doc: Value = serde_json::from_slice(&in_repo_proc.stdout).expect("json");
+    assert_eq!(
+        in_repo_doc["holdoutVerdict"]["reason"],
+        json!("holdout_inside_repo_root")
+    );
+    assert_eq!(
+        in_repo_doc["holdoutVerdict"]["externalBoundaryPassed"],
+        json!(false)
+    );
+
+    let ext_tmp = ScopedTmp::new("af-sel-holdout-dir");
+
+    let small_dir = ext_tmp.path.join("small-9");
+    let small_manifest = write_sealed_holdout_dir(&small_dir, 9, "PASS");
+    let small_proc = run_cli(
+        &[
+            s("verify-sealed"),
+            s("--skill"),
+            app_qa_skill.display().to_string(),
+            s("--external-holdout-dir"),
+            small_dir.display().to_string(),
+            s("--holdout-manifest"),
+            small_manifest.display().to_string(),
+            s("--repo-root"),
+            root.display().to_string(),
+            s("--require-sealed-holdout"),
+        ],
+        &[],
+    );
+    assert_eq!(small_proc.status.code(), Some(constants::EXIT_USAGE_ERROR));
+    let small_doc: Value = serde_json::from_slice(&small_proc.stdout).expect("json");
+    assert_eq!(
+        small_doc["holdoutVerdict"]["reason"],
+        json!("insufficient_holdout_cases")
+    );
+    assert_eq!(small_doc["holdoutVerdict"]["caseCount"], json!(9));
+    assert_eq!(small_doc["holdoutVerdict"]["minRequiredCases"], json!(10));
+
+    let valid_dir = ext_tmp.path.join("valid-10");
+    let valid_manifest = write_sealed_holdout_dir(&valid_dir, 10, "PASS");
+    let receipt_path = ext_tmp.path.join("dir-receipt.json");
+    let ok_proc = run_cli(
+        &[
+            s("verify-sealed"),
+            s("--skill"),
+            app_qa_skill.display().to_string(),
+            s("--external-holdout-dir"),
+            valid_dir.display().to_string(),
+            s("--holdout-manifest"),
+            valid_manifest.display().to_string(),
+            s("--repo-root"),
+            root.display().to_string(),
+            s("--require-sealed-holdout"),
+            s("--receipt-out"),
+            receipt_path.display().to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(
+        ok_proc.status.code(),
+        Some(constants::EXIT_OK),
+        "stderr: {} stdout: {}",
+        String::from_utf8_lossy(&ok_proc.stderr),
+        String::from_utf8_lossy(&ok_proc.stdout)
+    );
+    let receipt: Value =
+        serde_json::from_str(&fs::read_to_string(&receipt_path).expect("read")).expect("json");
+    assert_eq!(receipt["holdoutCaseCount"], json!(10));
+    assert_eq!(receipt["holdoutVerdict"]["passed"], json!(true));
+    assert_eq!(receipt["holdoutVerdict"]["manifestVerified"], json!(true));
+    assert_eq!(
+        receipt["holdoutVerdict"]["externalBoundaryPassed"],
+        json!(true)
+    );
+    assert_eq!(receipt["holdoutVerdict"]["caseCount"], json!(10));
+
+    let bench = fixtures_dir().join("app-qa.benchmark.json");
+    let hc_ok = run_cli(
+        &[
+            s("hill-climb"),
+            s("--skill"),
+            app_qa_skill.display().to_string(),
+            s("--benchmark"),
+            bench.display().to_string(),
+            s("--external-holdout-dir"),
+            valid_dir.display().to_string(),
+            s("--holdout-manifest"),
+            valid_manifest.display().to_string(),
+            s("--repo-root"),
+            root.display().to_string(),
+            s("--require-sealed-holdout"),
+        ],
+        &[],
+    );
+    assert_eq!(
+        hc_ok.status.code(),
+        Some(constants::EXIT_OK),
+        "stderr: {}",
+        String::from_utf8_lossy(&hc_ok.stderr)
+    );
+    let hc_doc: Value = serde_json::from_slice(&hc_ok.stdout).expect("json");
+    assert_eq!(hc_doc["verdict"], json!(constants::VERDICT_PASS));
+    assert_eq!(hc_doc["holdoutVerdict"]["passed"], json!(true));
+    assert_eq!(hc_doc["holdoutVerdict"]["evalPassed"], json!(true));
+    assert_eq!(hc_doc["holdoutVerdict"]["caseCount"], json!(10));
+
+    let failing_holdout_dir = ext_tmp.path.join("fail-10");
+    let failing_manifest = write_sealed_holdout_dir(
+        &failing_holdout_dir,
+        10,
+        "NEVER_MATCHING_SEALED_HOLDOUT_TOKEN",
+    );
+    let hc_fail = run_cli(
+        &[
+            s("hill-climb"),
+            s("--skill"),
+            app_qa_skill.display().to_string(),
+            s("--benchmark"),
+            bench.display().to_string(),
+            s("--external-holdout-dir"),
+            failing_holdout_dir.display().to_string(),
+            s("--holdout-manifest"),
+            failing_manifest.display().to_string(),
+            s("--repo-root"),
+            root.display().to_string(),
+            s("--require-sealed-holdout"),
+        ],
+        &[],
+    );
+    assert_eq!(
+        hc_fail.status.code(),
+        Some(constants::EXIT_ESCALATE_STEP_BACK)
+    );
+    let hc_fail_doc: Value = serde_json::from_slice(&hc_fail.stdout).expect("json");
+    assert_eq!(
+        hc_fail_doc["verdict"],
+        json!(constants::VERDICT_ESCALATE_STEP_BACK)
+    );
+    assert_eq!(hc_fail_doc["holdoutVerdict"]["passed"], json!(false));
+    assert_eq!(
+        hc_fail_doc["holdoutVerdict"]["reason"],
+        json!("holdout_evaluation_failed")
+    );
+
+    let tampered_dir = ext_tmp.path.join("tampered-10");
+    let tampered_manifest = write_sealed_holdout_dir(&tampered_dir, 10, "PASS");
+    fs::write(
+        tampered_dir.join("case-01.json"),
+        json!({"id": "sealed-01", "kind": "content_assertion", "required_substrings": ["TAMPER"]})
+            .to_string(),
+    )
+    .expect("tamper file");
+    let tamper_proc = run_cli(
+        &[
+            s("verify-sealed"),
+            s("--skill"),
+            app_qa_skill.display().to_string(),
+            s("--external-holdout-dir"),
+            tampered_dir.display().to_string(),
+            s("--holdout-manifest"),
+            tampered_manifest.display().to_string(),
+            s("--repo-root"),
+            root.display().to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(
+        tamper_proc.status.code(),
+        Some(constants::EXIT_BENCHMARK_TAMPERED)
+    );
+    let tamper_doc: Value = serde_json::from_slice(&tamper_proc.stdout).expect("json");
+    assert_eq!(
+        tamper_doc["holdoutVerdict"]["reason"],
+        json!("seal_manifest_mismatch")
+    );
+
+    let injected_dir = ext_tmp.path.join("injected-11");
+    let injected_manifest = write_sealed_holdout_dir(&injected_dir, 10, "PASS");
+    fs::write(
+        injected_dir.join("case-11.json"),
+        json!({"id": "sealed-11", "kind": "content_assertion", "required_substrings": ["PASS"]})
+            .to_string(),
+    )
+    .expect("inject unsealed case");
+    let injected_proc = run_cli(
+        &[
+            s("verify-sealed"),
+            s("--skill"),
+            app_qa_skill.display().to_string(),
+            s("--external-holdout-dir"),
+            injected_dir.display().to_string(),
+            s("--holdout-manifest"),
+            injected_manifest.display().to_string(),
+            s("--repo-root"),
+            root.display().to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(
+        injected_proc.status.code(),
+        Some(constants::EXIT_BENCHMARK_TAMPERED)
+    );
+    let injected_doc: Value = serde_json::from_slice(&injected_proc.stdout).expect("json");
+    assert_eq!(
+        injected_doc["holdoutVerdict"]["reason"],
+        json!("unsealed_holdout_file")
+    );
+
+    let traversal_dir = ext_tmp.path.join("traversal-10");
+    write_sealed_holdout_dir(&traversal_dir, 10, "PASS");
+    let fake_digest = "a".repeat(64);
+    let bad_manifest = traversal_dir.join("bad.sha256");
+    fs::write(&bad_manifest, format!("{fake_digest}  ../outside.json\n")).expect("write bad");
+    let trav_proc = run_cli(
+        &[
+            s("verify-sealed"),
+            s("--skill"),
+            app_qa_skill.display().to_string(),
+            s("--external-holdout-dir"),
+            traversal_dir.display().to_string(),
+            s("--holdout-manifest"),
+            bad_manifest.display().to_string(),
+            s("--repo-root"),
+            root.display().to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(
+        trav_proc.status.code(),
+        Some(constants::EXIT_BENCHMARK_TAMPERED)
+    );
+
+    let no_manifest_dir = ext_tmp.path.join("nomani-10");
+    write_sealed_holdout_dir(&no_manifest_dir, 10, "PASS");
+    fs::remove_file(no_manifest_dir.join("manifest.sha256")).expect("rm manifest");
+    let nomani_proc = run_cli(
+        &[
+            s("verify-sealed"),
+            s("--skill"),
+            app_qa_skill.display().to_string(),
+            s("--external-holdout-dir"),
+            no_manifest_dir.display().to_string(),
+            s("--repo-root"),
+            root.display().to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(
+        nomani_proc.status.code(),
+        Some(constants::EXIT_BENCHMARK_TAMPERED)
+    );
+
+    let missing_dir_flag = run_cli(
+        &[
+            s("hill-climb"),
+            s("--skill"),
+            app_qa_skill.display().to_string(),
+            s("--benchmark"),
+            bench.display().to_string(),
+            s("--require-sealed-holdout"),
+        ],
+        &[],
+    );
+    assert_eq!(
+        missing_dir_flag.status.code(),
+        Some(constants::EXIT_USAGE_ERROR)
+    );
+    assert!(
+        String::from_utf8_lossy(&missing_dir_flag.stderr).contains("external_holdout_dir_required")
     );
 }
