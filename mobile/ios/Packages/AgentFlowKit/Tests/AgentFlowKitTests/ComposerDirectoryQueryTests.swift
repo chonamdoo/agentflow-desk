@@ -6,6 +6,7 @@ import XCTest
 
 private struct StubComposerUsageRepository: ComposerUsageRepository {
     func fetchContextUsage(for scope: ComposerUsageScope) async throws -> ComposerUsage? { nil }
+    func fetchCompletionCheckUsage(for scope: ComposerUsageScope) async throws -> CompletionCheckUsage? { nil }
 }
 
 final class ComposerDirectoryQueryTests: XCTestCase {
