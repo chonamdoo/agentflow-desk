@@ -213,10 +213,15 @@ public enum UserFacingCopy {
         }
     }
 
+    public static let runApprovalNeedsRunScreen = "이 작업은 여기서 승인하거나 거절할 수 없어요. 작업 화면에서 상태를 확인해 주세요."
+    public static let runApprovalHasNoReject = "작업 승인에는 거절 명령이 없어요. 그만두려면 작업 화면에서 작업을 끝내 주세요."
+
     public static func refusalMessageKo(code: String, fallback: String) -> String {
         switch code {
         case "desktop_owner_required", "owner_approval_required":
             return "이 요청은 데스크톱에서 직접 확인해야 합니다."
+        case "action_unavailable":
+            return "작업 상태가 바뀌어 실행하지 않았어요. 새 상태를 확인해 주세요."
         case "biometric_verification_required":
             return "모바일에서 승인하려면 Face ID 확인이 필요합니다."
         case "mobile_readonly", "mobile_scope_denied":
@@ -299,6 +304,16 @@ public enum UserFacingCopy {
              "idempotency_key_conflict", "cross_scope_recall_forbidden",
              "recall_budget_exceeded", "recall_permission_denied", "recall_memory_not_found":
             return ConversationRecallPolicy.classifyCode(code, fallbackMessage: fallback).userFacingMessageKo
+        case "approval_already_consumed", "approval_already_consumed_or_mismatched", "approval_not_pending":
+            return "다른 기기에서 먼저 답했거나 요청 상태가 바뀌었어요. 목록을 다시 확인해 주세요."
+        case "policy_epoch_mismatch":
+            return "안전 정책이 바뀌어 이전 요청은 처리할 수 없습니다. 최신 목록을 확인해 주세요."
+        case "script_approval_denied":
+            return "이 실행에서 쓰지 않기로 정한 스크립트예요."
+        case "script_approval_rejected":
+            return "내용이나 정책이 바뀌어 다시 승인이 필요해요."
+        case "script_execution_not_approved":
+            return "스크립트가 든 스킬은 승인한 뒤에만 쓸 수 있어요."
         case "capability_unavailable":
             return koreanFallback(fallback) ?? "현재 서버에서 이 기능을 지원하지 않습니다."
         default:

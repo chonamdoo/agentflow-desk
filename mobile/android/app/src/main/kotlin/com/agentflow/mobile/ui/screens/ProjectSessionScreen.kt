@@ -97,6 +97,7 @@ internal enum class ProjectSessionComposerLockReason {
     OFFLINE,
     INACCESSIBLE,
     SYNCING,
+    ARCHIVED,
     READ_ONLY,
 }
 
@@ -108,6 +109,8 @@ internal fun resolveProjectSessionComposerLockReason(
     isOffline: Boolean = false,
     isInaccessible: Boolean = false,
     sessionSynced: Boolean = true,
+    isArchived: Boolean = false,
+    sessionLoaded: Boolean = true,
 ): ProjectSessionComposerLockReason? = when {
     estopActive -> ProjectSessionComposerLockReason.ESTOP
     hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
@@ -115,7 +118,8 @@ internal fun resolveProjectSessionComposerLockReason(
     authExpired -> ProjectSessionComposerLockReason.AUTH_EXPIRED
     isInaccessible -> ProjectSessionComposerLockReason.INACCESSIBLE
     isOffline -> ProjectSessionComposerLockReason.OFFLINE
-    !sessionSynced -> ProjectSessionComposerLockReason.SYNCING
+    !sessionSynced || !sessionLoaded -> ProjectSessionComposerLockReason.SYNCING
+    isArchived -> ProjectSessionComposerLockReason.ARCHIVED
     !MobileScope.isMobileOwner(scope) -> ProjectSessionComposerLockReason.READ_ONLY
     else -> null
 }
@@ -127,6 +131,7 @@ internal fun projectSessionLockNoticeText(reason: ProjectSessionComposerLockReas
     ProjectSessionComposerLockReason.INACCESSIBLE -> "이 대화에는 메시지를 보낼 수 없어요."
     ProjectSessionComposerLockReason.OFFLINE -> "오프라인 상태에서는 메시지를 보낼 수 없습니다. 연결 후 다시 시도해 주세요."
     ProjectSessionComposerLockReason.SYNCING -> "대화 상태를 확인하고 있습니다…"
+    ProjectSessionComposerLockReason.ARCHIVED -> "보관한 대화라 읽기만 할 수 있어요. 이어서 쓰려면 보관을 해제하세요."
     ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 메시지를 보낼 수 없습니다."
 }
 
@@ -161,6 +166,7 @@ fun ProjectSessionScreen(
     toolApprovalsSlot: (@Composable () -> Unit)? = null,
     parityState: SessionParityUiState = SessionParityUiState(),
     onAnswerQuestion: ((requestId: String, answers: Map<String, List<String>>) -> Unit)? = null,
+    focusItemId: String? = null,
     hostResourcesState: HostResourcesUiState = HostResourcesUiState(),
     currentProjectId: String? = null,
     onOpenHostResourcesSheet: (() -> Unit)? = null,
@@ -185,6 +191,8 @@ fun ProjectSessionScreen(
         isOffline = effectiveOffline,
         isInaccessible = isInaccessible,
         sessionSynced = sessionSynced,
+        isArchived = session?.isArchived == true,
+        sessionLoaded = session != null,
     )
     val canSendRole = lockReason == null
     val isTurnActive = !state.isSending &&
@@ -281,6 +289,12 @@ fun ProjectSessionScreen(
             hasMessages = state.messages.isNotEmpty(),
             scrollToLatestSignal = state.scrollToLatestSignal,
             modifier = Modifier.weight(1f),
+            focus = searchHitFocus(
+                state = state,
+                itemId = focusItemId.takeIf { sessionSynced },
+                indicatorShown = state.isSending || isTurnActive,
+                approvalsAtEndShown = state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd,
+            ),
         ) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
@@ -301,6 +315,11 @@ fun ProjectSessionScreen(
                         )
                         compactAction?.invoke()
                     }
+                }
+            }
+            if (state.hasEarlierTurns) {
+                item(key = "search-window-line") {
+                    SearchWindowLine("찾은 메시지와 최근 대화만 불러왔어요.")
                 }
             }
             if (isInaccessible) {
@@ -403,37 +422,45 @@ fun ProjectSessionScreen(
                 }
             }
             items(state.messages.size, key = { state.messages[it].messageId }) { index ->
-                val userQuestion = state.messages[index].userQuestion
-                if (userQuestion != null) {
-                    val requestId = userQuestion.requestId
-                    SessionQuestionCard(
-                        userQuestion = userQuestion,
-                        disabledReason = when {
-                            lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED -> ""
-                            lockReason != null -> projectSessionLockNoticeText(lockReason)
-                            session?.isArchived == true -> "보관된 대화에서는 답할 수 없습니다."
-                            onAnswerQuestion == null ->
-                                projectSessionLockNoticeText(ProjectSessionComposerLockReason.SYNCING)
-                            else -> null
-                        },
-                        isSending = requestId in parityState.answeringRequestIds,
-                        isSent = requestId in parityState.answeredRequestIds,
-                        errorMessage = parityState.questionErrors[requestId],
-                        onAnswer = { answers -> onAnswerQuestion?.invoke(requestId, answers) },
-                    )
-                    return@items
-                }
-                SessionMessageRow(
-                    message = state.messages[index],
-                    onChoiceSubmit = if (canSendRole && index == state.lastSentMessageIndex && state.canSubmitChoice) onChoiceSelected else null,
-                    isSessionActive = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank(),
-                    onRestoreUnsent = if (canSendRole && session?.isArchived != true) { text ->
-                        val nextInput = appendUnsentTextToDraft(state.inputText, text)
-                        onEditInput(nextInput)
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                ) {
+                    if (state.messages[index].messageId == state.resumesAtMessageId) {
+                        SearchWindowLine("중간 대화는 생략했어요")
+                    }
+                    val userQuestion = state.messages[index].userQuestion
+                    if (userQuestion != null) {
+                        val requestId = userQuestion.requestId
+                        SessionQuestionCard(
+                            userQuestion = userQuestion,
+                            disabledReason = when {
+                                lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED -> ""
+                                session?.isArchived == true -> "보관된 대화에서는 답할 수 없습니다."
+                                lockReason != null -> projectSessionLockNoticeText(lockReason)
+                                onAnswerQuestion == null ->
+                                    projectSessionLockNoticeText(ProjectSessionComposerLockReason.SYNCING)
+                                else -> null
+                            },
+                            isSending = requestId in parityState.answeringRequestIds,
+                            isSent = requestId in parityState.answeredRequestIds,
+                            errorMessage = parityState.questionErrors[requestId],
+                            onAnswer = { answers -> onAnswerQuestion?.invoke(requestId, answers) },
+                        )
                     } else {
-                        null
-                    },
-                )
+                        SessionMessageRow(
+                            message = state.messages[index],
+                            onChoiceSubmit = if (canSendRole && index == state.lastSentMessageIndex && state.canSubmitChoice) onChoiceSelected else null,
+                            isSessionActive = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank(),
+                            onRestoreUnsent = if (canSendRole && session?.isArchived != true) { text ->
+                                val nextInput = appendUnsentTextToDraft(state.inputText, text)
+                                onEditInput(nextInput)
+                            } else {
+                                null
+                            },
+                        )
+                    }
+                }
             }
             if (state.activeTodoPlan != null) {
                 val outerTurn = when {
@@ -457,6 +484,11 @@ fun ProjectSessionScreen(
             if (state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd) {
                 item(key = "session-tool-approvals-waiting") {
                     toolApprovalsSlot()
+                }
+            }
+            state.continuedSessionId?.let { next ->
+                item(key = "continued-conversation") {
+                    ContinuedConversationCard { onOpenExistingSession?.invoke(next, state.projectName) }
                 }
             }
             if (state.isSending) {
@@ -527,6 +559,14 @@ fun ProjectSessionScreen(
                     )
                 }
             }
+        }
+        if (sessionSynced && searchHitMissing(state, focusItemId)) {
+            NoticeBox(
+                title = "찾은 메시지를 보여 드릴 수 없어요",
+                body = "지워졌거나 이 화면에 보이지 않는 항목이에요.",
+                tone = NoticeTone.WARN,
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2u),
+            )
         }
         val hasPendingQuestion = state.messages.any { it.userQuestion?.isPending == true }
         val deckEntries = buildList {
@@ -693,7 +733,15 @@ fun ProjectSessionScreen(
                         text = projectSessionLockNoticeText(lockReason),
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.fg3,
-                        modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
+                        modifier = Modifier
+                            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u)
+                            .then(
+                                if (lockReason == ProjectSessionComposerLockReason.ARCHIVED) {
+                                    Modifier.testTag("project-session-archived-notice")
+                                } else {
+                                    Modifier
+                                },
+                            ),
                     )
                 }
             }

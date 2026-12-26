@@ -1,7 +1,7 @@
-import {
-  type ProviderAccountWithStatus,
-  type RateLimitsResponse,
-  type RateLimitWindow,
+import type {
+  ProviderAccountWithStatus,
+  RateLimitsResponse,
+  RateLimitWindow,
 } from "@codeden/contracts";
 import { fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +11,7 @@ import { mockUsageApi } from "@/components/usage/mock-data";
 import { serverOrigin } from "@/lib/api";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
+import { snapshotKey } from "@/lib/queries";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
@@ -96,7 +97,10 @@ describe("Sidebar subscription limits", () => {
       warnPercent: 80,
       billing: { claude: "subscription" },
     });
-    renderWithClient(
+    const baseSnap = await client.getSnapshot();
+    const seededSnap = { ...baseSnap, providers: [{ id: "claude", displayName: "Claude" }] };
+    client.getSnapshot = async () => seededSnap;
+    const rendered = renderWithClient(
       <>
         <SubscriptionStrip />
         <AmbientStatusFooter enableLiveQuota />
@@ -104,6 +108,7 @@ describe("Sidebar subscription limits", () => {
       client,
       { withRouter: true },
     );
+    rendered.queryClient.setQueryData(snapshotKey, seededSnap);
     const footer = await screen.findByTestId("statusbar-quota-claude");
     expect(footer.textContent).toContain("주간");
     expect(footer.textContent).toContain("31%");
@@ -127,7 +132,11 @@ describe("Sidebar subscription limits", () => {
     const expired = account("expired", [reading("5h", 15)]);
     expired.status.authState = "needs_login";
     rows.push(expired);
-    renderWithClient(<SubscriptionStrip />, client, { withRouter: true });
+    const baseSnap = await client.getSnapshot();
+    const seededSnap = { ...baseSnap, providers: [{ id: "claude", displayName: "Claude" }] };
+    client.getSnapshot = async () => seededSnap;
+    const rendered = renderWithClient(<SubscriptionStrip />, client, { withRouter: true });
+    rendered.queryClient.setQueryData(snapshotKey, seededSnap);
     fireEvent.click(
       await screen.findByRole("button", { name: /Claude · primary · Limit unavailable/ }),
     );

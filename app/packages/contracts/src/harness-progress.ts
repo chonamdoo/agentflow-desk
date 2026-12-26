@@ -550,12 +550,14 @@ export const QaComputedVerdict = z
   .strict();
 export type QaComputedVerdict = z.infer<typeof QaComputedVerdict>;
 
+const QaHostCli = z.enum(["codex", "claude", "manual_external", "agy_standalone_manual"]);
+
 export const QaEvidenceSubmitRequest = z
   .object({
     projectId: z.string().regex(SAFE_SEGMENT_ID_RE),
     runId: z.string().regex(SAFE_SEGMENT_ID_RE).nullable().default(null),
     layer: QaEvidenceLayer,
-    hostCli: z.enum(["codex", "claude", "manual_external", "agy_standalone_manual"]),
+    hostCli: QaHostCli,
     externalManualHandoff: z.boolean().default(true),
     build: QaBuildIdentity,
     device: QaDeviceContext.nullable().default(null),
@@ -578,7 +580,7 @@ export const QaEvidenceRecord = z
     projectId: z.string().regex(SAFE_SEGMENT_ID_RE),
     runId: z.string().regex(SAFE_SEGMENT_ID_RE).nullable(),
     layer: QaEvidenceLayer,
-    hostCli: z.enum(["codex", "claude", "manual_external", "agy_standalone_manual"]),
+    hostCli: QaHostCli,
     externalManualHandoff: z.boolean(),
     submittedBy: safeTrimmedText(96),
     submittedAt: SafeIsoUtcTimestamp,

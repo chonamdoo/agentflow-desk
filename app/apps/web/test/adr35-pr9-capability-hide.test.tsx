@@ -117,9 +117,22 @@ function makeClientWithPr9Capabilities(
             ]
           : snap.runner.providers;
     resolvedCount += 1;
+    const descriptorEntries = providers.map((entry) => ({
+      id: entry.id,
+      displayName: entry.displayName,
+      enabled: true,
+      ...(entry.id === "codex"
+        ? { usageMode: "cumulative_thread" }
+        : { usageMode: "per_turn_delta" }),
+      capabilities: {
+        afCodingDelegation: entry.id !== "agy",
+        reasoningEffort: entry.capabilities.reasoningEffort,
+      },
+    }));
     return {
       ...snap,
       capabilities: { schema: 1, items },
+      providers: descriptorEntries,
       runner: { ...snap.runner, providers },
       settings: {
         ...snap.settings,
