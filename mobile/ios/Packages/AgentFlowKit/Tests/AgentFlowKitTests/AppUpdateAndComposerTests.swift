@@ -98,4 +98,205 @@ final class AppUpdateAndComposerTests: XCTestCase {
         let zero = try decoder.decode(ComposerUsage.self, from: Data(#"{"usageStatus":"observed","usedTokens":0,"usedPercent":0}"#.utf8))
         XCTAssertEqual(zero.percent, 0)
     }
+
+    private func stubSession(
+        handler: @escaping @Sendable (URLRequest) throws -> (Int, Data)
+    ) -> URLSession {
+        AppUpdateLookupURLProtocol.configure(handler)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUpdateLookupURLProtocol.self]
+        return URLSession(configuration: config)
+    }
+
+    func testAppStoreLookupUpdateCheckerHandlesOfficialResponsesAndFailures() async {
+        let installed = InstalledAppIdentity(version: "1.0.0", build: "20", channel: .appStore)
+        let fixedNow = Date(timeIntervalSince1970: 1_765_000_000)
+
+        let publishedJSON = Data("""
+        {
+          "resultCount": 1,
+          "results": [
+            {
+              "bundleId": "app.agentflow.ios",
+              "version": "1.2.0",
+              "releaseNotes": "안정성 개선\\n알림 속도 향상"
+            }
+          ]
+        }
+        """.utf8)
+        let availableChecker = AppStoreLookupUpdateChecker(
+            bundleId: "app.agentflow.ios",
+            countryCode: "KR",
+            session: stubSession { request in
+                XCTAssertEqual(request.url?.host, "itunes.apple.com")
+                XCTAssertEqual(request.url?.path, "/lookup")
+                let items = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                XCTAssertEqual(items.first(where: { $0.name == "bundleId" })?.value, "app.agentflow.ios")
+                XCTAssertEqual(items.first(where: { $0.name == "country" })?.value, "kr")
+                return (200, publishedJSON)
+            },
+            now: { fixedNow }
+        )
+        let availableResult = await availableChecker.checkForUpdates(installed: installed)
+        switch availableResult {
+        case .success(let meta):
+            XCTAssertEqual(meta.latestVersion, "1.2.0")
+            XCTAssertEqual(meta.releaseNotes, ["안정성 개선", "알림 속도 향상"])
+            XCTAssertEqual(meta.channel, .appStore)
+            XCTAssertEqual(meta.storeAvailability, .unverified)
+            XCTAssertEqual(meta.checkedAt, fixedNow)
+        case .failure(let failure):
+            XCTFail("Expected success, got \(failure)")
+        }
+
+        let reducer = AppUpdateReducer()
+        let checking = reducer.reduce(state: AppUpdateState(installed: installed), intent: .check(isOnline: true)).state
+        let availableState = reducer.reduce(state: checking, intent: .received(availableResult, generation: 1)).state
+        XCTAssertEqual(availableState.availableSnapshot?.latestVersion, "1.2.0")
+        XCTAssertEqual(availableState.installed.version, "1.0.0")
+
+        let unpublishedChecker = AppStoreLookupUpdateChecker(
+            bundleId: "app.agentflow.ios",
+            countryCode: "KR",
+            session: stubSession { _ in (200, Data(#"{"resultCount":0,"results":[]}"#.utf8)) }
+        )
+        let unpublishedResult = await unpublishedChecker.checkForUpdates(installed: installed)
+        XCTAssertEqual(unpublishedResult, .failure(.unconfiguredFeed))
+        XCTAssertEqual(AppUpdateFailure.unconfiguredFeed.headlineKo, "스토어 버전을 확인할 수 없어요")
+
+        let mismatchChecker = AppStoreLookupUpdateChecker(
+            bundleId: "app.agentflow.ios",
+            countryCode: "KR",
+            session: stubSession { _ in
+                (200, Data(#"{"resultCount":1,"results":[{"bundleId":"com.other.app","version":"9.9.9"}]}"#.utf8))
+            }
+        )
+        let mismatchResult = await mismatchChecker.checkForUpdates(installed: installed)
+        XCTAssertEqual(mismatchResult, .failure(.targetMismatch(expected: "app.agentflow.ios", actual: "com.other.app")))
+
+        let unreadableChecker = AppStoreLookupUpdateChecker(
+            bundleId: "app.agentflow.ios",
+            countryCode: "KR",
+            session: stubSession { _ in
+                (200, Data(#"{"resultCount":1,"results":[{"bundleId":"app.agentflow.ios","version":"beta"}]}"#.utf8))
+            }
+        )
+        let unreadableResult = await unreadableChecker.checkForUpdates(installed: installed)
+        XCTAssertEqual(unreadableResult, .failure(.unreadableVersion(latest: "beta", current: "1.0.0")))
+
+        let serverErrorChecker = AppStoreLookupUpdateChecker(
+            bundleId: "app.agentflow.ios",
+            countryCode: "KR",
+            session: stubSession { _ in (503, Data()) }
+        )
+        let serverErrorResult = await serverErrorChecker.checkForUpdates(installed: installed)
+        XCTAssertEqual(serverErrorResult, .failure(.requestFailed("App Store 응답을 받지 못했어요 (HTTP 503).")))
+
+        let offlineChecker = AppStoreLookupUpdateChecker(
+            bundleId: "app.agentflow.ios",
+            countryCode: "KR",
+            session: stubSession { _ in throw URLError(.notConnectedToInternet) }
+        )
+        let offlineResult = await offlineChecker.checkForUpdates(installed: installed)
+        XCTAssertEqual(offlineResult, .failure(.offline))
+
+        let devChecker = AppStoreLookupUpdateChecker(
+            bundleId: "app.agentflow.ios",
+            countryCode: "KR",
+            session: stubSession { _ in
+                XCTFail("Non-App-Store channel must not call App Store lookup")
+                return (200, publishedJSON)
+            }
+        )
+        let devInstalled = InstalledAppIdentity(version: "1.0.0", build: "20", channel: .development)
+        let devResult = await devChecker.checkForUpdates(installed: devInstalled)
+        XCTAssertEqual(devResult, .failure(.unconfiguredFeed))
+        let tfInstalled = InstalledAppIdentity(version: "1.0.0", build: "20", channel: .testFlight)
+        let tfResult = await devChecker.checkForUpdates(installed: tfInstalled)
+        XCTAssertEqual(tfResult, .failure(.unconfiguredFeed))
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testCaptureAppUpdateCardSnapshotsIfRequested() throws {
+        guard let outputDir = ProcessInfo.processInfo.environment["AF_CAPTURE_APP_UPDATE_DIR"],
+              !outputDir.isEmpty else {
+            return
+        }
+        let dirURL = URL(fileURLWithPath: outputDir, isDirectory: true)
+        try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+
+        let installed = InstalledAppIdentity(version: "1.0.0", build: "20", channel: .appStore)
+        let unknownState = AppUpdateState(installed: installed, phase: .error(.unconfiguredFeed))
+        let availableSnap = AppUpdateSnapshot(
+            installed: installed,
+            latestVersion: "1.2.0",
+            summary: "App Store에 1.2.0 버전이 등록되어 있어요.",
+            releaseNotes: ["안정성 개선"],
+            storeAvailability: .unverified
+        )
+        let availableState = AppUpdateState(installed: installed, phase: .available(availableSnap), lastSuccessfulCheck: availableSnap)
+
+        for (schemeName, scheme) in [("light", ColorScheme.light), ("dark", ColorScheme.dark)] {
+            let palette = AgentFlowPalette.resolved(for: scheme)
+            for width: CGFloat in [320, 375] {
+                let view = VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    AppUpdateCardView(state: unknownState, onToggleReleaseNotes: {}, onOpenGuide: {}, onToggleDefer: {}, onCheckForUpdates: {})
+                    AppUpdateCardView(state: availableState, onToggleReleaseNotes: {}, onOpenGuide: {}, onToggleDefer: {}, onCheckForUpdates: {})
+                }
+                .padding(AgentFlowSpace.u3_5)
+                .frame(width: width, alignment: .leading)
+                .background(palette.bg)
+                .environment(\.colorScheme, scheme)
+
+                let renderer = ImageRenderer(content: view)
+                renderer.proposedSize = ProposedViewSize(width: width, height: nil)
+                renderer.scale = 2.0
+                let image = try XCTUnwrap(renderer.cgImage)
+                let rep = NSBitmapImageRep(cgImage: image)
+                let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                try data.write(to: dirURL.appendingPathComponent("app-update-\(schemeName)-\(Int(width)).png"))
+            }
+        }
+    }
+    #endif
+}
+
+private final class AppUpdateLookupURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handler: (@Sendable (URLRequest) throws -> (Int, Data))?
+
+    static func configure(_ next: @escaping @Sendable (URLRequest) throws -> (Int, Data)) {
+        lock.lock()
+        handler = next
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        Self.lock.lock()
+        let current = Self.handler
+        Self.lock.unlock()
+        guard let current, let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        do {
+            let (status, data) = try current(request)
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: status,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
 }

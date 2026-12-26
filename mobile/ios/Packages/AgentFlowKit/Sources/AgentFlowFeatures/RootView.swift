@@ -1027,12 +1027,6 @@ public struct RootView: View {
                 onOpenApproval: { router.push(.approval(approvalId: $0)) },
                 onDismiss: router.dismissal(for: route)
             )
-        case .stopHandoff(let runId, let exitCode):
-            RemoteStopHandoffView(
-                runId: runId,
-                exitCode: exitCode,
-                onOpenGlobalHalt: { router.push(.halt) }
-            )
         case .notifications:
             NotificationsView(
                 store: stores.notifications,
