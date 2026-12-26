@@ -450,7 +450,10 @@ class AndroidWiringServerTest : WiringServerCase() {
         )
         sqlite(
             "INSERT INTO inbox_items(id,kind,status,title,created_at,updated_at,notify) VALUES " +
-                "('ib-3375','question','open','원격 확인 알림','2026-12-25T00:00:00Z','2026-12-25T00:00:00Z','needs_you');",
+                "('ib-3375','info','open','원격 확인 알림','2026-12-25T00:00:00Z','2026-12-25T00:00:00Z','inbox')," +
+                "('ib-3375-q','question','open','질문 알림','2026-12-25T00:01:00Z','2026-12-25T00:01:00Z','needs_you')," +
+                "('ib-3375-a','approval','open','승인 알림','2026-12-25T00:02:00Z','2026-12-25T00:02:00Z','needs_you')," +
+                "('ib-3375-c','conflict','open','충돌 알림','2026-12-25T00:03:00Z','2026-12-25T00:03:00Z','needs_you');",
         )
         val token = pairedToken(MobileScope.MOBILE_STANDARD)
         val owner = Device(token, MobileScope.MOBILE_STANDARD.wire)
@@ -565,6 +568,9 @@ class AndroidWiringServerTest : WiringServerCase() {
             call("POST", "/api/sessions/$sessionId/archive", "{}")
             await { conversation.state.value.session?.isArchived == true }
             compose.onNodeWithText("보관된 대화입니다").performScrollTo().assertIsDisplayed()
+            val archivedSnapshot = runBlocking { owner.snapshots.fetchSnapshot().getOrThrow() }
+            assertTrue(archivedSnapshot.knownSessionIds?.contains(sessionId) == true)
+            assertTrue(archivedSnapshot.projects.flatMap { it.sessions }.none { it.sessionId == sessionId })
 
             compose.onNodeWithContentDescription("보내기").performClick()
             await { !conversation.state.value.isSending && conversation.state.value.errorMessage != null }
@@ -577,6 +583,11 @@ class AndroidWiringServerTest : WiringServerCase() {
                 conversation.closeSession(sessionId)
                 showInbox = true
             }
+            compose.onNodeWithText("질문 알림").performScrollTo().assertIsDisplayed()
+            compose.onAllNodesWithTag("inbox-resolve-ib-3375-q").assertCountEquals(0)
+            compose.onAllNodesWithTag("inbox-dismiss-ib-3375-q").assertCountEquals(0)
+            compose.onAllNodesWithTag("inbox-resolve-ib-3375-a").assertCountEquals(0)
+            compose.onAllNodesWithTag("inbox-resolve-ib-3375-c").assertCountEquals(0)
             compose.onNodeWithText("원격 확인 알림").performScrollTo().assertIsDisplayed()
             compose.onNodeWithTag("inbox-resolve-ib-3375").performScrollTo().performClick()
             await { inboxResolved && notificationsVm.state.value.busyIds.isEmpty() }

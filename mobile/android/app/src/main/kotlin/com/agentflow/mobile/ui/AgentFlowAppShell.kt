@@ -269,17 +269,20 @@ fun AgentFlowAppShell(
     }
 
     val snapshot = homeState.snapshot
-    LaunchedEffect(snapshot, homeState.activeHost?.id, homeState.errorMessage) {
+    LaunchedEffect(snapshot) {
         if (snapshot != null) {
             inboxViewModel.setApprovals(snapshot.approvals)
             haltViewModel.syncFromSnapshot(snapshot.estop)
             evidenceViewModel.onSnapshot(snapshot.evidence)
             notificationsViewModel.onSnapshotRefreshed()
-            val host = homeState.activeHost
-            if (host != null && homeState.errorMessage == null) {
-                val validSessionIds = snapshot.projects.flatMap { it.sessions }.mapTo(mutableSetOf()) { it.sessionId }
-                workspace.prunePins(host, validSessionIds)
-            }
+        }
+    }
+    LaunchedEffect(snapshot, homeState.activeHost?.id, homeState.errorMessage, homeState.authExpired, homeState.connectionLost) {
+        val host = homeState.activeHost
+        if (snapshot != null && host != null && homeState.errorMessage == null && !homeState.authExpired && !homeState.connectionLost) {
+            val validSessionIds = snapshot.knownSessionIds
+                ?: snapshot.projects.flatMap { it.sessions }.mapTo(mutableSetOf()) { it.sessionId }
+            workspace.prunePins(host, validSessionIds)
         }
     }
 

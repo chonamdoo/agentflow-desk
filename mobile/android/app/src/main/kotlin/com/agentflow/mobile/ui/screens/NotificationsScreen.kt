@@ -40,6 +40,14 @@ import com.agentflow.mobile.core.model.NotificationProjection
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.ScreenList
 
+private val NON_RESOLVABLE_INBOX_KINDS: Set<String> = setOf("question", "approval", "conflict")
+
+internal fun canResolveInboxEntry(entry: NotificationEntry): Boolean {
+    if (!entry.isOpen) return false
+    if (entry.id.trim().startsWith("af:", ignoreCase = true)) return false
+    return entry.rawKind.trim().lowercase() !in NON_RESOLVABLE_INBOX_KINDS
+}
+
 @Composable
 fun NotificationsScreen(
     entries: List<NotificationEntry>,
@@ -181,7 +189,7 @@ fun NotificationsScreen(
                 },
                 onClick = route?.let { { onOpenRoute(it) } },
             )
-            if (entry.isOpen && onResolve != null) {
+            if (canResolveInboxEntry(entry) && onResolve != null) {
                 val busy = entry.id in busyIds
                 Row(
                     modifier = Modifier.fillMaxWidth(),

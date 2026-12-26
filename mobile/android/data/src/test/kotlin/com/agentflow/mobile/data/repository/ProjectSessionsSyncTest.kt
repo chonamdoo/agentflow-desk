@@ -125,6 +125,10 @@ class ProjectSessionsSyncTest {
         assertEquals(StatusTone.IDLE, snapshot.projects[0].sessions[1].statusTone)
         assertNull(snapshot.projects[0].sessions[1].linkedCardState)
         assertTrue(snapshot.projects[1].sessions.isEmpty())
+        assertEquals(
+            setOf("sess-older", "sess-latest", "sess-archived"),
+            snapshot.knownSessionIds,
+        )
     }
 
     @Test
