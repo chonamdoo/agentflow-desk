@@ -630,6 +630,7 @@ public struct EvidenceDetailView: View {
     private let authenticate: () async -> Bool
     private let loadImage: (VisualEvidenceItem) async throws -> Data
     @State private var unlocked = false
+    private let runActionsBlocked: String?
     @State private var lockMessage: String?
     @State private var actionDiagnosticsExpanded = false
     @State private var zoomedImage: ZoomedVisual?
@@ -645,8 +646,10 @@ public struct EvidenceDetailView: View {
         evidence: EvidenceStore,
         card: BoardCard,
         authenticate: @escaping () async -> Bool,
-        loadImage: @escaping (VisualEvidenceItem) async throws -> Data
+        loadImage: @escaping (VisualEvidenceItem) async throws -> Data,
+        runActionsBlocked: String? = nil
     ) {
+        self.runActionsBlocked = runActionsBlocked
         self.evidence = evidence
         self.card = card
         self.authenticate = authenticate
@@ -951,18 +954,10 @@ public struct EvidenceDetailView: View {
             .padding(AgentFlowSpace.u3)
             .agentFlowCard()
         }
-        ForEach(item.actions) { action in
-            ResultButton(
-                title: action.label,
-                phase: state.pendingActionIndex == action.index ? .working("요청 중") : .idle
-            ) {
-                evidence.send(.perform(action))
-            }
-        }
-        if !item.actions.isEmpty {
-            Text("서버에 등록된 작업 명령을 실행하고 결과를 확인합니다.")
-                .font(AgentFlowFont.xxs)
-                .foregroundStyle(palette.fg3)
+        RunActionsSection(
+            actions: item.actions, state: state, blockedReason: runActionsBlocked, onReread: { evidence.send(.reread) }
+        ) { action, answer in
+            evidence.send(.perform(action, answer: answer))
         }
     }
 }
