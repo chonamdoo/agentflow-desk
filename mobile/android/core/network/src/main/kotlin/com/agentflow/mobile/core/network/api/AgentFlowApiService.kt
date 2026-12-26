@@ -19,6 +19,7 @@ import com.agentflow.mobile.core.network.dto.ProjectMaterialKindsDto
 import com.agentflow.mobile.core.network.dto.PushTokenResponseDto
 import com.agentflow.mobile.core.network.dto.RevokeDeviceResponseDto
 import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
+import com.agentflow.mobile.core.network.dto.CancelStoppedRunRequestDto
 import com.agentflow.mobile.core.network.dto.ChatModelsResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
@@ -195,6 +196,11 @@ interface AgentFlowApiService {
     @POST("/api/bots/tickets/dispatch")
     suspend fun dispatchBotTicket(
         @Body request: SignedTicketDispatchRequestDto,
+    ): Response<TicketDispatchResponseDto>
+
+    @POST("/api/bots/tickets/dispatch")
+    suspend fun cancelStoppedRun(
+        @Body request: CancelStoppedRunRequestDto,
     ): Response<TicketDispatchResponseDto>
 
     @POST("/api/bots/tickets/biometric-challenge")

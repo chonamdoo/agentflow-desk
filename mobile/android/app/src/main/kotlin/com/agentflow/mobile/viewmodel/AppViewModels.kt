@@ -39,6 +39,7 @@ import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.collections.immutable.toImmutableSet
 import android.os.Build
 import com.agentflow.mobile.core.model.ApprovalAlertPolicy
+import com.agentflow.mobile.core.model.stoppedRunTarget
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.GenUiAlreadySubmittedException
 import com.agentflow.mobile.core.model.GenUiGateResult
@@ -541,6 +542,7 @@ class InboxViewModel internal constructor(
                     cardId = item.cardId.ifBlank { "apr:${item.approvalId}" },
                     payloadSha256 = item.descriptor.payloadSha256,
                     policyEpoch = item.descriptor.policyEpoch,
+                    stoppedRun = item.stoppedRunTarget,
                 ),
             ).onSuccess { outcome ->
                 dispatch(InboxUiIntent.DecisionCompleted(outcome))

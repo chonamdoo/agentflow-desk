@@ -82,6 +82,10 @@ fun ApprovalPanel(
     estopActive: Boolean = false,
     hostMode: HostMode = HostMode.NORMAL,
 ) {
+    if (item.stoppedRun) {
+        StoppedRunPanel(item = item, inbox = inbox, dispatch = dispatch, scope = scope, modifier = modifier)
+        return
+    }
     val tokens = AgentFlowTokens.colors
     val descriptor = item.descriptor
     val phase = when {
@@ -449,14 +453,17 @@ fun ApprovalScreen(
             return@ScreenList
         }
         item {
-            val isLocalWrite = item.descriptor.actionClass == ActionClass.WRITE_LOCAL && item.sendPreview == null
+            val isLocalWrite = item.descriptor.actionClass == ActionClass.WRITE_LOCAL && item.sendPreview == null &&
+                !item.stoppedRun
             Column(
                 modifier = Modifier.testTag("approval-detail:${item.approvalId}"),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 ScreenTitle(
                     text = if (isLocalWrite) "로컬 쓰기 승인 대기" else "확인 요청",
-                    subtitle = if (isLocalWrite) {
+                    subtitle = if (item.stoppedRun) {
+                        "${item.botDisplayName} 봇"
+                    } else if (isLocalWrite) {
                         "${item.botDisplayName} · ${item.descriptor.target}"
                     } else {
                         "${item.botDisplayName} 봇 · ${item.descriptor.actionClass.kindLabelKo}"
