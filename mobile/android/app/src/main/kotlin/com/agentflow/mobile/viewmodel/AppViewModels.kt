@@ -187,8 +187,9 @@ import com.agentflow.mobile.domain.usecase.ToggleGlobalHaltUseCase
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -199,8 +200,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 @HiltViewModel
@@ -3691,11 +3694,61 @@ class SettingsViewModel @Inject constructor(
     private val approvalsChangedChannel = Channel<Unit>(Channel.CONFLATED)
     val approvalsChanges: Flow<Unit> = approvalsChangedChannel.receiveAsFlow()
 
-    private val swarmBatchRefreshChannel = Channel<String>(
-        capacity = 64,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST,
-    )
-    val swarmBatchRefreshSignals: Flow<String> = swarmBatchRefreshChannel.receiveAsFlow()
+    private val swarmBatchRefreshLock = Any()
+    private val pendingSwarmBatchProjectIds = LinkedHashSet<String>()
+    private val swarmBatchRefreshWakeup = Channel<Unit>(Channel.CONFLATED)
+
+    private fun enqueueSwarmBatchRefresh(projectId: String) {
+        synchronized(swarmBatchRefreshLock) {
+            pendingSwarmBatchProjectIds.add(projectId)
+        }
+        swarmBatchRefreshWakeup.trySend(Unit)
+    }
+
+    private fun pollNextSwarmBatchRefresh(): String? = synchronized(swarmBatchRefreshLock) {
+        val iterator = pendingSwarmBatchProjectIds.iterator()
+        if (!iterator.hasNext()) {
+            null
+        } else {
+            val next = iterator.next()
+            iterator.remove()
+            next
+        }
+    }
+
+    private fun requeueSwarmBatchRefreshAtFront(projectId: String) {
+        synchronized(swarmBatchRefreshLock) {
+            val remaining = pendingSwarmBatchProjectIds.toList()
+            pendingSwarmBatchProjectIds.clear()
+            pendingSwarmBatchProjectIds.add(projectId)
+            pendingSwarmBatchProjectIds.addAll(remaining)
+        }
+        swarmBatchRefreshWakeup.trySend(Unit)
+    }
+
+    val swarmBatchRefreshSignals: Flow<String> = flow {
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            var next = pollNextSwarmBatchRefresh()
+            if (next == null) {
+                swarmBatchRefreshWakeup.receive()
+                currentCoroutineContext().ensureActive()
+                next = pollNextSwarmBatchRefresh()
+            }
+            while (next != null) {
+                try {
+                    emit(next)
+                } catch (e: CancellationException) {
+                    if (!currentCoroutineContext().isActive) {
+                        requeueSwarmBatchRefreshAtFront(next)
+                    }
+                    throw e
+                }
+                currentCoroutineContext().ensureActive()
+                next = pollNextSwarmBatchRefresh()
+            }
+        }
+    }
 
     private var failoverSnapshot = AccountFailoverSnapshot()
     private var providerErrors = emptyMap<ProviderId, String?>()
@@ -3780,10 +3833,10 @@ class SettingsViewModel @Inject constructor(
                     -> loadAccountFailover()
                     is DeskRealtimeEvent.Reconnected -> {
                         reconnectResyncChannel.trySend(Unit)
-                        swarmBatchRefreshChannel.trySend("")
+                        enqueueSwarmBatchRefresh("")
                     }
                     is DeskRealtimeEvent.BotApprovalsChanged -> approvalsChangedChannel.trySend(Unit)
-                    is DeskRealtimeEvent.SwarmBatchUpdated -> swarmBatchRefreshChannel.trySend(event.projectId.orEmpty())
+                    is DeskRealtimeEvent.SwarmBatchUpdated -> enqueueSwarmBatchRefresh(event.projectId.orEmpty())
                     else -> Unit
                 }
             }

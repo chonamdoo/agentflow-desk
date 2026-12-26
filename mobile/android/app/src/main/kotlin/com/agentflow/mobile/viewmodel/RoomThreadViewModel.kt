@@ -15,12 +15,12 @@ import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
+import com.agentflow.mobile.domain.mvi.isConnectivityErrorMessage
 import com.agentflow.mobile.domain.repository.RoomRepository
 import com.agentflow.mobile.domain.repository.PendingRoomDelivery
 import com.agentflow.mobile.domain.repository.RoomDeliveryContext
 import com.agentflow.mobile.domain.repository.RoomDeliveryDeferred
 import com.agentflow.mobile.domain.repository.RoomSubmission
-import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
 import java.io.IOException
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toPersistentMap
@@ -654,8 +654,8 @@ class RoomThreadViewModel @Inject constructor(
 
     private fun isOfflineError(error: Throwable, formattedMessage: String): Boolean =
         error is IOException ||
-            HomeBriefingHelpers.isConnectivityError(error.message) ||
-            HomeBriefingHelpers.isConnectivityError(formattedMessage)
+            isConnectivityErrorMessage(error.message) ||
+            isConnectivityErrorMessage(formattedMessage)
 
     override fun onCleared() {
         loadJob?.cancel()

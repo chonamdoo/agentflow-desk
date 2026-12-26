@@ -6,6 +6,10 @@ import {
   SESSION_TODO_MAX_ENTRIES,
   SESSION_TODO_MAX_TEXT_CHARS,
   SessionWorkItem,
+  SessionWorkItemDoneReport,
+  SessionWorkItemMutationResponse,
+  SessionWorkItemsListResponse,
+  SessionWorkItemsUpdatedPayload,
   WorkItemConflictCode,
 } from "../src";
 
@@ -182,5 +186,71 @@ describe("session-todos wire schemas", () => {
     expect(
       SessionWorkItem.parse({ ...base, lastEditor: "future_actor" }).lastEditor,
     ).toBeUndefined();
+  });
+
+  it("parses optional nullable doneReport on SessionWorkItem and rejects malformed objects", () => {
+    const base = {
+      id: "wi-done-1",
+      sessionId: "sess-1",
+      projectId: "proj-1",
+      originTurnSeq: 2,
+      title: "Report completion evidence",
+      assignee: null,
+      dependsOn: [],
+      verbatimConstraint: null,
+      status: "in_progress" as const,
+      evidenceRef: null,
+      revision: 2,
+      createdAt: "2026-12-27T00:00:00Z",
+      updatedAt: "2026-12-27T00:00:00Z",
+    };
+
+    expect(SessionWorkItem.parse(base).doneReport).toBeUndefined();
+    expect(SessionWorkItem.parse({ ...base, doneReport: null }).doneReport).toBeNull();
+
+    const report = SessionWorkItemDoneReport.parse({
+      evidence: "cargo test -p af-desk-server passed",
+      reportedAt: "2026-12-27T04:40:00Z",
+    });
+    const withReport = SessionWorkItem.parse({ ...base, doneReport: report });
+    expect(withReport.doneReport).toEqual(report);
+
+    expect(
+      SessionWorkItemsListResponse.parse({
+        sessionId: "sess-1",
+        workItems: [withReport],
+        completionAuthority: "user_or_verified_evidence_only",
+        isRunDoneTruth: false,
+      }).workItems[0]?.doneReport,
+    ).toEqual(report);
+
+    expect(
+      SessionWorkItemMutationResponse.parse({
+        sessionId: "sess-1",
+        workItem: withReport,
+        workItems: [withReport],
+        seq: 5,
+        deduplicated: false,
+        completionAuthority: "user_or_verified_evidence_only",
+        isRunDoneTruth: false,
+      }).workItem.doneReport,
+    ).toEqual(report);
+
+    expect(
+      SessionWorkItemsUpdatedPayload.parse({
+        sessionId: "sess-1",
+        workItem: withReport,
+        action: "transitioned",
+      }).workItem.doneReport,
+    ).toEqual(report);
+
+    expect(
+      SessionWorkItem.safeParse({ ...base, doneReport: { evidence: "missing timestamp" } }).success,
+    ).toBe(false);
+    expect(
+      SessionWorkItem.safeParse({ ...base, doneReport: { reportedAt: "2026-12-27T04:40:00Z" } })
+        .success,
+    ).toBe(false);
+    expect(SessionWorkItem.safeParse({ ...base, doneReport: "plain text" }).success).toBe(false);
   });
 });

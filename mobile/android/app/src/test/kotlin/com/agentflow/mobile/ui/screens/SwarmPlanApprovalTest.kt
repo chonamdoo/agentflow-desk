@@ -77,11 +77,14 @@ import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -721,8 +724,10 @@ class SwarmPlanApprovalTest {
 
         events.tryEmit(DeskRealtimeEvent.SwarmBatchUpdated(projectId = "proj-b", timestampEpochMs = 1L))
         events.tryEmit(DeskRealtimeEvent.SwarmBatchUpdated(projectId = "proj-a", timestampEpochMs = 2L))
-        events.tryEmit(DeskRealtimeEvent.SwarmBatchUpdated(projectId = "proj-b", timestampEpochMs = 3L))
-        events.tryEmit(DeskRealtimeEvent.Reconnected("ws_reconnected", 4L))
+        repeat(64) { idx ->
+            events.tryEmit(DeskRealtimeEvent.SwarmBatchUpdated(projectId = "proj-b", timestampEpochMs = 3L + idx))
+        }
+        events.tryEmit(DeskRealtimeEvent.Reconnected("ws_reconnected", 100L))
         advanceUntilIdle()
 
         var resyncCount = 0
@@ -732,10 +737,148 @@ class SwarmPlanApprovalTest {
         advanceUntilIdle()
 
         assertEquals(1, resyncCount)
-        assertEquals(listOf("proj-b", "proj-a", "proj-b", ""), swarmSignals)
+        assertEquals(listOf("proj-b", "proj-a", ""), swarmSignals)
+
+        events.tryEmit(DeskRealtimeEvent.SwarmBatchUpdated(projectId = "proj-a", timestampEpochMs = 101L))
+        advanceUntilIdle()
+        assertEquals(listOf("proj-b", "proj-a", "", "proj-a"), swarmSignals)
 
         resyncJob.cancel()
         swarmJob.cancel()
+        vm.syncRealtime(false)
+    }
+
+    private fun newRealtimeSettingsViewModel(
+        events: Flow<DeskRealtimeEvent>,
+    ): SettingsViewModel {
+        val context = RuntimeEnvironment.getApplication()
+        val profile = host("h-sync-cancel")
+        val devicePrefs = DevicePrefs(context)
+        val hostRepo = object : HostConnectionRepository {
+            override val profiles: StateFlow<List<HostProfile>> = MutableStateFlow(listOf(profile))
+            override val activeProfile: StateFlow<HostProfile?> = MutableStateFlow(profile)
+            override val vpnState: StateFlow<VpnTransportState> = MutableStateFlow(VpnTransportState())
+            override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) = Unit
+            override suspend fun switchActiveHost(profileId: String): HostProfile? = null
+            override suspend fun removeProfile(profileId: String) = Unit
+            override suspend fun pairFromPayload(payload: PairingPayload, deviceLabel: String): Result<HostProfile> = error("unused")
+            override suspend fun probeHost(baseUrl: String, bearerToken: String?): HostProbeResult = error("unused")
+            override suspend fun activeBearerToken(): String = "tok"
+            override suspend fun signOutActiveDevice(): Result<Unit> = Result.success(Unit)
+            override suspend fun previewHost(baseUrl: String): HostPreview = error("unused")
+        }
+        return SettingsViewModel(
+            devicePrefs = devicePrefs,
+            hostRepository = hostRepo,
+            notifier = OngoingStatusNotifier(context),
+            approvalNotifier = com.agentflow.mobile.notification.ApprovalNotifier(context),
+            accountFailoverRepository = object : AccountFailoverRepository {
+                override suspend fun load(): Result<AccountFailoverSnapshot> = Result.success(AccountFailoverSnapshot())
+                override suspend fun patchPolicy(
+                    provider: ProviderId,
+                    autoSwitchOnLimit: Boolean?,
+                    backupAccountIds: List<String>?,
+                ): Result<ImmutableMap<ProviderId, ProviderFailoverPolicyData>> = error("unused")
+            },
+            deskRealtime = object : DeskRealtimeRepository {
+                override fun observeEvents(): Flow<DeskRealtimeEvent> = events
+                override fun observePersonalEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+                override fun observeSessionEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+            },
+            pushRegistrar = PushRegistrar(
+                repository = object : PushRegistrationRepository {
+                    override suspend fun registerFcmToken(token: String, quietHours: PushQuietHours?): Result<Boolean> = Result.success(false)
+                    override suspend fun remove(): Result<Unit> = Result.success(Unit)
+                },
+                tokenSource = object : PushTokenSource {
+                    override suspend fun currentToken(): String? = null
+                },
+                devicePrefs = devicePrefs,
+                hostRepository = hostRepo,
+                isEnabled = { false },
+                currentZoneId = ZoneId::systemDefault,
+            ),
+        )
+    }
+
+    @Test
+    fun settingsViewModelPreservesPendingSwarmRefreshIdsAcrossTakeAndCancellation() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
+        val vm = newRealtimeSettingsViewModel(events)
+        vm.syncRealtime(true)
+        advanceUntilIdle()
+
+        fun seedOrder(ids: List<String>) {
+            ids.forEachIndexed { idx, id ->
+                if (id.isEmpty()) {
+                    events.tryEmit(DeskRealtimeEvent.Reconnected("ws_reconnected", 10L + idx))
+                } else {
+                    events.tryEmit(DeskRealtimeEvent.SwarmBatchUpdated(projectId = id, timestampEpochMs = 10L + idx))
+                }
+            }
+            advanceUntilIdle()
+        }
+
+        fun collectRemaining(): List<String> {
+            val collected = mutableListOf<String>()
+            val job = backgroundScope.launch(dispatcher) {
+                vm.swarmBatchRefreshSignals.collect { collected.add(it) }
+            }
+            advanceUntilIdle()
+            job.cancel()
+            return collected
+        }
+
+        seedOrder(listOf("proj-b", "proj-a", ""))
+        assertEquals(listOf("proj-b"), vm.swarmBatchRefreshSignals.take(1).toList())
+        assertEquals(listOf("proj-a", ""), collectRemaining())
+
+        seedOrder(listOf("proj-b", "", "proj-a"))
+        assertEquals(listOf("proj-b"), vm.swarmBatchRefreshSignals.take(1).toList())
+        assertEquals(listOf("", "proj-a"), collectRemaining())
+
+        for ((initial, expectedRest) in listOf(
+            listOf("proj-b", "proj-a", "") to listOf("proj-a", ""),
+            listOf("proj-b", "", "proj-a") to listOf("", "proj-a"),
+        )) {
+            seedOrder(initial)
+            val receivedBeforeCancel = mutableListOf<String>()
+            val immediateCancelJob = backgroundScope.launch(dispatcher) {
+                vm.swarmBatchRefreshSignals.collect { id ->
+                    receivedBeforeCancel.add(id)
+                    cancel()
+                }
+            }
+            advanceUntilIdle()
+            immediateCancelJob.cancel()
+            assertEquals(listOf("proj-b"), receivedBeforeCancel)
+            assertEquals(expectedRest, collectRemaining())
+
+            seedOrder(initial)
+            val receivedBeforeMidEmitCancel = mutableListOf<String>()
+            val secondEmitStarted = CompletableDeferred<Unit>()
+            val secondEmitGate = CompletableDeferred<Unit>()
+            val midEmitJob = backgroundScope.launch(dispatcher) {
+                vm.swarmBatchRefreshSignals.collect { id ->
+                    if (receivedBeforeMidEmitCancel.isEmpty()) {
+                        receivedBeforeMidEmitCancel.add(id)
+                    } else {
+                        secondEmitStarted.complete(Unit)
+                        secondEmitGate.await()
+                        receivedBeforeMidEmitCancel.add(id)
+                    }
+                }
+            }
+            advanceUntilIdle()
+            assertTrue(secondEmitStarted.isCompleted)
+            midEmitJob.cancel()
+            advanceUntilIdle()
+            assertEquals(listOf("proj-b"), receivedBeforeMidEmitCancel)
+            assertEquals(expectedRest, collectRemaining())
+        }
+
         vm.syncRealtime(false)
     }
 

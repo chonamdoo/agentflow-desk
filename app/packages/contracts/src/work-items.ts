@@ -11,6 +11,12 @@ export const SessionWorkItemStatus = z.enum([
 ]);
 export type SessionWorkItemStatus = z.infer<typeof SessionWorkItemStatus>;
 
+export const SessionWorkItemDoneReport = z.object({
+  evidence: z.string(),
+  reportedAt: z.string(),
+});
+export type SessionWorkItemDoneReport = z.infer<typeof SessionWorkItemDoneReport>;
+
 export const SessionWorkItem = z.object({
   id: z.string(),
   sessionId: z.string(),
@@ -22,6 +28,7 @@ export const SessionWorkItem = z.object({
   verbatimConstraint: z.string().nullable(),
   status: SessionWorkItemStatus,
   evidenceRef: z.string().nullable(),
+  doneReport: SessionWorkItemDoneReport.nullable().optional(),
   revision: z.number(),
   pinned: z.boolean().optional(),
   humanProtected: z.boolean().optional(),

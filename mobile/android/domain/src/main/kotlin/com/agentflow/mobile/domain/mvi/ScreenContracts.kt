@@ -125,6 +125,7 @@ fun isConnectivityErrorMessage(raw: String?): Boolean {
     return RAW_NETWORK_ERROR_PATTERNS.any { it in normalized } ||
         normalized.contains("호스트에 연결할 수 없") ||
         normalized.contains("연결할 수 없") ||
+        normalized.contains("연결 끊김") ||
         normalized.contains("네트워크") ||
         normalized.contains("오프라인") ||
         normalized.contains("시간 초과") ||
