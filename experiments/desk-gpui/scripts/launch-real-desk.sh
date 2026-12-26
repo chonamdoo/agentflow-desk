@@ -166,6 +166,7 @@ refuse_unisolated_worktree() {
 }
 
 DRY_RUN=0
+BUILD_PROFILE="release"
 WORKTREE_MODE=0
 WORKTREE_NAME=""
 EXPLICIT_DATA_DIR=""
@@ -188,6 +189,12 @@ while [ "$remaining" -gt 0 ]; do
       ;;
     --dry-run)
       DRY_RUN=1
+      ;;
+    --debug)
+      BUILD_PROFILE="debug"
+      ;;
+    --release)
+      BUILD_PROFILE="release"
       ;;
     --worktree)
       WORKTREE_MODE=1
@@ -320,18 +327,32 @@ else
   fi
 fi
 
+if [ "$BUILD_PROFILE" = "debug" ]; then
+  BIN="$ROOT_DIR/target/debug/desk-gpui"
+else
+  BIN="$ROOT_DIR/target/release/desk-gpui"
+fi
+
 if [ "$DRY_RUN" -eq 1 ]; then
-  printf 'dry-run: repo=%s linked_worktree=%s isolated=%s data_dir=%s port=%s\n' \
-    "$REPO_ROOT" "$IS_LINKED_WORKTREE" "$ISOLATED" "${EFFECTIVE_DATA_DIR:-default}" "${EFFECTIVE_PORT:-default}"
+  printf 'dry-run: repo=%s linked_worktree=%s isolated=%s data_dir=%s port=%s profile=%s\n' \
+    "$REPO_ROOT" "$IS_LINKED_WORKTREE" "$ISOLATED" "${EFFECTIVE_DATA_DIR:-default}" "${EFFECTIVE_PORT:-default}" "$BUILD_PROFILE"
   exit 0
 fi
 
 if [ ! -x "$BIN" ]; then
-  python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 build --release --manifest-path "$MANIFEST"
+  if [ "$BUILD_PROFILE" = "debug" ]; then
+    python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 build --manifest-path "$MANIFEST"
+  else
+    python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 build --release --manifest-path "$MANIFEST"
+  fi
 fi
 
 if [ -z "${AFDESK_SERVER_BIN:-}" ] && [ -z "${AFDESK_RUST_SERVER_BIN:-}" ] && [ ! -x "$SERVER_RELEASE_BIN" ] && [ ! -x "$SERVER_DEBUG_BIN" ]; then
-  python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 build --release --manifest-path "$SERVER_MANIFEST" --offline --locked
+  if [ "$BUILD_PROFILE" = "debug" ]; then
+    python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 build --manifest-path "$SERVER_MANIFEST" --offline --locked -p af-desk-server --bin af-desk-server
+  else
+    python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 build --release --manifest-path "$SERVER_MANIFEST" --offline --locked
+  fi
 fi
 
 unset AFDESK_WORKTREE_ISOLATED

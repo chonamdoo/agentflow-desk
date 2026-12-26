@@ -284,6 +284,9 @@ async fn isolated_multi_provider_probe_transitions_missing_needs_login_and_ready
         &bin_dir.join("claude"),
         r#"#!/bin/sh
 set -eu
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  exec /bin/sleep 30
+fi
 [ "$1" = "auth" ] && [ "$2" = "status" ]
 if [ -f "$CLAUDE_CONFIG_DIR/authenticated" ]; then
   echo '{"loggedIn":true,"authMethod":"oauth","email":"isolated@example.com"}'
@@ -449,6 +452,217 @@ exit 1
         accts2.iter().find(|a| a["id"] == "acc-agy").unwrap()["status"]["authState"],
         "unknown"
     );
+
+    let (st_copy, copy_body) = http_req(
+        port_2,
+        Method::POST,
+        "/api/provider-accounts/acc-claude/login-command",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_copy, StatusCode::OK);
+    assert!(copy_body.get("argv").is_some());
+    assert!(copy_body.get("command").is_some());
+
+    let (st_start, start_body) = http_req(
+        port_2,
+        Method::POST,
+        "/api/provider-accounts/acc-claude/login-command",
+        Some(json!({ "action": "start", "requestId": "req-e2e-1" })),
+    )
+    .await;
+    assert_eq!(st_start, StatusCode::OK, "{start_body}");
+    let attempt_id = start_body["attemptId"]
+        .as_str()
+        .expect("attemptId")
+        .to_string();
+    assert_eq!(start_body["accountId"], "acc-claude");
+    assert_eq!(start_body["state"], "awaiting_user");
+
+    let (st_hit, hit_body) = http_req(
+        port_2,
+        Method::POST,
+        "/api/provider-accounts/acc-claude/login-command",
+        Some(json!({ "action": "status", "attemptId": attempt_id })),
+    )
+    .await;
+    assert_eq!(st_hit, StatusCode::OK, "{hit_body}");
+    assert_eq!(hit_body["attemptId"], attempt_id);
+
+    let (st_cancel_ok, cancel_ok_body) = http_req(
+        port_2,
+        Method::POST,
+        "/api/provider-accounts/acc-claude/login-command",
+        Some(json!({ "action": "cancel", "attemptId": attempt_id })),
+    )
+    .await;
+    assert_eq!(st_cancel_ok, StatusCode::OK, "{cancel_ok_body}");
+    assert_eq!(cancel_ok_body["state"], "cancelled");
+
+    let (st_ollama_start, ollama_start_body) = http_req(
+        port_2,
+        Method::POST,
+        "/api/provider-accounts/acc-ollama/login-command",
+        Some(json!({ "action": "start", "requestId": "req-ollama-1" })),
+    )
+    .await;
+    assert_eq!(st_ollama_start, StatusCode::CONFLICT, "{ollama_start_body}");
+    assert_eq!(ollama_start_body["error"]["code"], "login_unsupported");
+
+    let (st_agy_iso_start, agy_iso_start_body) = http_req(
+        port_2,
+        Method::POST,
+        "/api/provider-accounts/acc-agy/login-command",
+        Some(json!({ "action": "start", "requestId": "req-agy-iso-1" })),
+    )
+    .await;
+    assert_eq!(
+        st_agy_iso_start,
+        StatusCode::CONFLICT,
+        "{agy_iso_start_body}"
+    );
+    assert_eq!(agy_iso_start_body["error"]["code"], "login_unsupported");
+
+    let (st_prov, prov_body) = http_req(port_2, Method::GET, "/api/providers", None).await;
+    assert_eq!(st_prov, StatusCode::OK);
+    let providers = prov_body["providers"].as_array().expect("providers array");
+    let find_prov_caps = |id: &str| {
+        providers
+            .iter()
+            .find(|p| p["id"] == id)
+            .unwrap_or_else(|| panic!("missing provider {id}"))["accountCapabilities"]
+            .clone()
+    };
+    let claude_caps: af_protocol::ProviderAccountCapabilities =
+        serde_json::from_value(find_prov_caps("claude")).expect("claude caps");
+    let codex_caps: af_protocol::ProviderAccountCapabilities =
+        serde_json::from_value(find_prov_caps("codex")).expect("codex caps");
+    let agy_caps: af_protocol::ProviderAccountCapabilities =
+        serde_json::from_value(find_prov_caps("agy")).expect("agy caps");
+    let ollama_caps = af_protocol::ProviderAccountCapabilities::DEFAULT_DISABLED;
+    assert!(claude_caps.supports_multi_account());
+    assert!(claude_caps.supports_individual_logout());
+    assert!(claude_caps.supports_concurrent_multi_account());
+    assert!(!claude_caps.per_account_usage_source);
+    assert!(claude_caps.latest_version_check);
+    assert!(!claude_caps.opt_in_auto_update);
+    assert!(codex_caps.supports_multi_account());
+    assert!(codex_caps.supports_individual_logout());
+    assert!(codex_caps.supports_concurrent_multi_account());
+    assert!(codex_caps.per_account_usage_source);
+    assert!(codex_caps.latest_version_check);
+    assert!(!codex_caps.opt_in_auto_update);
+    assert!(agy_caps.official_login);
+    assert!(!agy_caps.supports_multi_account());
+    assert!(!agy_caps.supports_individual_logout());
+    assert!(!agy_caps.supports_concurrent_multi_account());
+    assert_eq!(
+        ollama_caps,
+        af_protocol::ProviderAccountCapabilities::DEFAULT_DISABLED
+    );
+
+    let (st_contracts, contracts_body) =
+        http_req(port_2, Method::GET, "/api/providers/contracts", None).await;
+    assert_eq!(st_contracts, StatusCode::OK);
+    let contracts = contracts_body["contracts"]
+        .as_array()
+        .expect("contracts array");
+    for (id, expected) in [
+        ("claude", claude_caps),
+        ("codex", codex_caps),
+        ("agy", agy_caps),
+        ("ollama", ollama_caps),
+    ] {
+        let entry = contracts
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap_or_else(|| panic!("missing contract {id}"));
+        let actual: af_protocol::ProviderAccountCapabilities =
+            serde_json::from_value(entry["accountCapabilities"].clone()).expect("contract caps");
+        assert_eq!(actual, expected, "contract caps for {id}");
+    }
+
+    for idx in 2..=3 {
+        let (st_extra, _) = http_req(
+            port_2,
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": format!("acc-claude-{idx}"),
+                "providerKind": "claude",
+                "label": format!("Claude Isolated {idx}"),
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": format!("profiles/acc-claude-{idx}"),
+                "enabled": true
+            })),
+        )
+        .await;
+        assert_eq!(st_extra, StatusCode::CREATED);
+    }
+    let (st_list3, list3) = http_req(port_2, Method::GET, "/api/provider-accounts", None).await;
+    assert_eq!(st_list3, StatusCode::OK);
+    let accts3 = list3["accounts"].as_array().expect("accounts");
+    let claude_count = accts3
+        .iter()
+        .filter(|a| a["account"]["providerKind"] == "claude")
+        .count();
+    assert!(claude_count >= 3, "no 2-account ceiling: {claude_count}");
+    let by_provider = list3["accountCapabilitiesByProvider"]
+        .as_object()
+        .expect("accountCapabilitiesByProvider");
+    let list_claude_caps: af_protocol::ProviderAccountCapabilities =
+        serde_json::from_value(by_provider["claude"].clone()).expect("list claude caps");
+    assert_eq!(list_claude_caps, claude_caps);
+    let list_agy_caps: af_protocol::ProviderAccountCapabilities =
+        serde_json::from_value(by_provider["agy"].clone()).expect("list agy caps");
+    assert_eq!(list_agy_caps, agy_caps);
+    for row in accts3 {
+        let kind = row["account"]["providerKind"].as_str().expect("kind");
+        let row_caps: af_protocol::ProviderAccountCapabilities =
+            serde_json::from_value(row["accountCapabilities"].clone()).expect("row caps");
+        assert_eq!(
+            row_caps,
+            af_desk_server::providers::account_capabilities_for_provider_id(kind)
+        );
+        if kind == "ollama" {
+            assert_eq!(row_caps, ollama_caps);
+        }
+    }
+
+    let (st_bad, bad_body) = http_req(
+        port_2,
+        Method::POST,
+        "/api/provider-accounts/acc-claude/login-command",
+        Some(json!({
+            "action": "start",
+            "requestId": "req-e2e-2",
+            "oauthCode": "secret-do-not-echo"
+        })),
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+    assert!(!bad_body.to_string().contains("secret-do-not-echo"));
+
+    let (st_status, status_body) = http_req(
+        port_2,
+        Method::POST,
+        "/api/provider-accounts/acc-claude/login-command",
+        Some(json!({ "action": "status", "attemptId": "att-missing-e2e" })),
+    )
+    .await;
+    assert_eq!(st_status, StatusCode::NOT_FOUND);
+    assert_eq!(status_body["error"]["code"], "login_attempt_not_found");
+
+    let (st_cancel, cancel_body) = http_req(
+        port_2,
+        Method::POST,
+        "/api/provider-accounts/acc-claude/login-command",
+        Some(json!({ "action": "cancel", "attemptId": "att-missing-e2e" })),
+    )
+    .await;
+    assert_eq!(st_cancel, StatusCode::NOT_FOUND);
+    assert_eq!(cancel_body["error"]["code"], "login_attempt_not_found");
 
     server_2.shutdown();
     ollama_task.abort();

@@ -12,15 +12,55 @@ public struct ApprovalDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.locale) private var locale
     @Environment(\.providerDirectory) private var providers
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     private let linkedApprovalId: String
     private let inbox: InboxStore
     private let sessionScope: MobileScope?
     private let estopActive: Bool
     private let hostMode: HostMode?
     @State private var confirmation: ApprovalRequest?
+    @State private var activeConfirmationSheetId: String?
     @State private var requestedId: String?
     @State private var denial: ApprovalRequest?
+    @State private var activeDenialSheetId: String?
     @FocusState private var reasonFocused: Bool
+
+    private func confirmationSheetId(_ id: String) -> String { "approval-confirm-\(id)" }
+    private func denialSheetId(_ id: String) -> String { "approval-deny-\(id)" }
+
+    private func presentConfirmation(_ approval: ApprovalRequest) {
+        let sheetId = confirmationSheetId(approval.id)
+        guard let coordinator = sheetCoordinator,
+              coordinator.presentSheet(id: sheetId) else { return }
+        activeConfirmationSheetId = sheetId
+        confirmation = approval
+    }
+
+    private func dismissConfirmation() {
+        let sheetId = activeConfirmationSheetId ?? confirmation.map { confirmationSheetId($0.id) }
+        confirmation = nil
+        activeConfirmationSheetId = nil
+        if let sheetId {
+            sheetCoordinator?.dismissSheet(id: sheetId)
+        }
+    }
+
+    private func presentDenial(_ approval: ApprovalRequest) {
+        let sheetId = denialSheetId(approval.id)
+        guard let coordinator = sheetCoordinator,
+              coordinator.presentSheet(id: sheetId) else { return }
+        activeDenialSheetId = sheetId
+        denial = approval
+    }
+
+    private func dismissDenial() {
+        let sheetId = activeDenialSheetId ?? denial.map { denialSheetId($0.id) }
+        denial = nil
+        activeDenialSheetId = nil
+        if let sheetId {
+            sheetCoordinator?.dismissSheet(id: sheetId)
+        }
+    }
 
     private var english: Bool {
         if locale != .current { return locale.language.languageCode == "en" }
@@ -54,24 +94,28 @@ public struct ApprovalDetailView: View {
                     content(approval, state: state, palette: palette)
                 } else if let message = state.settledMessage(for: approvalId) {
                     let denied = state.settledDecision(for: approvalId) == .deny
-                    InlineNotice(
-                        tone: denied ? .idle : .done,
-                        icon: denied ? "xmark.circle" : "checkmark",
-                        title: denied ? "거절됨" : "접수됨",
-                        detail: message
+                    NaraNote(
+                        message: denied ? "거절됨" : "접수됨",
+                        reason: message,
+                        tone: .neutral
                     )
                 } else if state.isLoading || requestedId != approvalId {
                     ProgressView()
                 } else {
                     if let message = state.errorMessage {
-                        InlineNotice(tone: .failed, icon: "exclamationmark.triangle", title: "요청을 불러오지 못했습니다", detail: message)
+                        NaraNote(
+                            message: "요청을 불러오지 못했어요",
+                            reason: message,
+                            tone: .failed,
+                            actionTitle: NaraCopy.retryAction,
+                            onAction: { inbox.send(.load) }
+                        )
                     } else {
-                        EmptyStateCard(title: "요청을 찾을 수 없습니다", detail: "현재 확인 목록에 이 요청이 없습니다.")
+                        EmptyStateCard(title: "요청을 찾을 수 없어요", detail: "현재 확인 목록에 이 요청이 없어요.")
                     }
-                    Button("다시 불러오기") { inbox.send(.load) }
                 }
                 if let message = state.decisionErrors[approvalId] {
-                    InlineNotice(tone: .failed, icon: "exclamationmark.triangle", title: "처리 상태를 확인하세요", detail: message)
+                    NaraNote(message: "처리 상태를 확인하세요", reason: message, tone: .failed)
                 }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
@@ -83,22 +127,26 @@ public struct ApprovalDetailView: View {
             if current == nil, !state.isLoading { inbox.send(.load) }
             requestedId = approvalId
         }
+        .onDisappear {
+            dismissConfirmation()
+            dismissDenial()
+        }
         .onChange(of: actionable) { _, next in
-            if denial != next { denial = nil }
+            if denial != next { dismissDenial() }
         }
         .onChange(of: confirmation.map { shown in actionable.map(shown.isIdentical) ?? false } ?? true) { _, current in
-            if !current { confirmation = nil }
+            if !current { dismissConfirmation() }
         }
         #if os(iOS)
-        .fullScreenCover(item: $confirmation) { original in
+        .fullScreenCover(item: $confirmation, onDismiss: dismissConfirmation) { original in
             confirmationSheet(original)
         }
         #else
-        .sheet(item: $confirmation) { original in
+        .sheet(item: $confirmation, onDismiss: dismissConfirmation) { original in
             confirmationSheet(original)
         }
         #endif
-        .sheet(item: $denial) { original in
+        .sheet(item: $denial, onDismiss: dismissDenial) { original in
             denialSheet(original)
         }
         .navigationTitle(UserFacingCopy.confirmationsTitle)
@@ -244,7 +292,7 @@ public struct ApprovalDetailView: View {
             }
         }
         .padding(AgentFlowSpace.u4)
-        .agentFlowCard(elevation: .lift2, borderColor: palette.needs.opacity(0.42))
+        .agentFlowCard(elevation: .lift2, borderColor: palette.line)
     }
 
     @ViewBuilder
@@ -265,14 +313,14 @@ public struct ApprovalDetailView: View {
                     } else if approval.isExpired(at: Date()) {
                         inbox.send(.load)
                     } else {
-                        confirmation = approval
+                        presentConfirmation(approval)
                     }
                 }
             )
             .disabled(sendGateBlocked || approveBlocked)
         case .deny:
             Button {
-                denial = approval
+                presentDenial(approval)
             } label: {
                 Label(english ? "Reject with a reason" : "거절하고 이유 적기", systemImage: "xmark")
                     .frame(maxWidth: .infinity)
@@ -315,14 +363,14 @@ public struct ApprovalDetailView: View {
             input: original.botExplanation,
             canConfirm: canConfirm(original),
             onApprove: {
-                confirmation = nil
+                dismissConfirmation()
                 guard canConfirm(original) else {
                     inbox.send(.load)
                     return
                 }
                 inbox.send(.decide(approvalId: original.id, decision: .approve))
             },
-            onCancel: { confirmation = nil }
+            onCancel: { dismissConfirmation() }
         )
         .presentationBackground(.clear)
     }
@@ -372,7 +420,7 @@ public struct ApprovalDetailView: View {
                     ToolbarItem(placement: .cancellationAction) {
                         Button(english ? "Cancel" : "취소") {
                             reason.wrappedValue = ""
-                            denial = nil
+                            dismissDenial()
                         }
                             .disabled(working)
                             .accessibilityIdentifier("deny-cancel")

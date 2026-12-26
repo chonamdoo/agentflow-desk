@@ -119,12 +119,16 @@ struct ProjectWorkspace: View {
             case .archive:
                 ArchivedSessions(project: project, store: store, connection: connection)
             case .environment:
+                let autonomyLabel = UserFacingCopy.sessionAutonomyLabelKo(project.autonomy) ?? (project.autonomy ?? "기본값")
                 KeyValueCard(rows: [
                     ("제공자", project.defaultProvider.map { providers.name(for: $0) } ?? "작업 공간 기본값"),
                     ("모델", project.defaultModel ?? "작업 공간 기본값"),
                     ("추론 강도", project.defaultEffort ?? "기본값"),
-                    ("권한", project.autonomy ?? "기본값")
+                    ("권한", autonomyLabel)
                 ])
+                if let autonomyDescription = UserFacingCopy.sessionAutonomyDescriptionKo(project.autonomy) {
+                    Text(autonomyDescription).font(.footnote)
+                }
                 Text("변경한 기본값은 새 세션에만 적용됩니다. 실행 권한은 서버가 결정합니다.").font(.footnote)
                 Button("프로젝트 환경 편집") { editingEnvironment = true }
                     .disabled(!connection.state.canEditWorkspace)

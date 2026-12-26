@@ -594,9 +594,9 @@ const EVENT_WRITERS: [(&str, usize); 5] = [
 ];
 
 const DYNAMIC_EVENT_SITES: &[(&str, &str)] = &[
-    ("af-desk-db/src/bot_browser_db.rs", "event_type"),
-    ("af-desk-db/src/bot_capability_switches.rs", "event"),
-    ("af-desk-db/src/bot_workflows.rs", "ev_n"),
+    ("af-desk-db-bots/src/bot_browser_db.rs", "event_type"),
+    ("af-desk-db-bots/src/bot_capability_switches.rs", "event"),
+    ("af-desk-db-bots/src/bot_workflows.rs", "ev_n"),
     ("af-desk-db-access/src/channel_tickets.rs", "event_type"),
     ("af-desk-db-access/src/connectors.rs", "event_kind"),
     (
@@ -605,11 +605,14 @@ const DYNAMIC_EVENT_SITES: &[(&str, &str)] = &[
     ),
     ("af-desk-db-core/src/handle.rs", "event_type"),
     ("af-desk-db-core/src/handle.rs", "event_type"),
-    ("af-desk-db/src/workflow_routine_webhook.rs", "event_name"),
+    (
+        "af-desk-db-bots/src/workflow_routine_webhook.rs",
+        "event_name",
+    ),
     ("af-desk-db/src/write.rs", "&etype"),
     ("af-desk-db/src/write.rs", "ev"),
-    ("af-desk-db/src/write_bots.rs", "bot_event_type"),
-    ("af-desk-db/src/write_bots.rs", "wf_event"),
+    ("af-desk-db-bots/src/write_bots.rs", "bot_event_type"),
+    ("af-desk-db-bots/src/write_bots.rs", "wf_event"),
     ("af-desk-db-base/src/write_realtime.rs", "input.event_type"),
     ("af-desk-server/src/event_hub.rs", "&ev.event_type"),
     (

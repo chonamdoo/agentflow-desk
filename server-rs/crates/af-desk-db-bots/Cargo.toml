@@ -1,0 +1,24 @@
+[package]
+name = "af-desk-db-bots"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
+
+[features]
+synthetic-provider = ["af-protocol/synthetic-provider", "af-desk-db-core/synthetic-provider"]
+test-support = ["rusqlite/functions", "af-desk-db-core/test-support"]
+
+[dependencies]
+af-desk-db-core = { path = "../af-desk-db-core" }
+af-protocol = { path = "../af-protocol" }
+af-redact = { path = "../af-redact" }
+af-skill-bundle = { path = "../af-skill-bundle" }
+chrono = { version = "0.4", features = ["serde"] }
+rusqlite = { version = "0.38", features = ["backup", "bundled", "functions", "hooks", "serialize"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }

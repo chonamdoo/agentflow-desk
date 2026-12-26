@@ -2432,15 +2432,7 @@ pub fn resolve_enabled_provider(
 }
 
 /// Normalizes an Option 1 workspace autonomy level (`read_only`, `supervised`, `auto`, or `full`).
-pub fn normalize_autonomy_level(raw: Option<&str>) -> Option<&'static str> {
-    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("read_only" | "readonly" | "read-only") => Some("read_only"),
-        Some("supervised") => Some("supervised"),
-        Some("auto") => Some("auto"),
-        Some("full") => Some("full"),
-        _ => None,
-    }
-}
+pub use af_desk_db_core::normalize_autonomy_level;
 
 pub fn requested_autonomy(body: &Value) -> Option<&'static str> {
     AutonomyLevel::from_str_lossy(body.get("autonomy").and_then(Value::as_str))
@@ -2496,19 +2488,7 @@ pub fn read_blackbox_models(settings: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub fn is_unattended_started_by(started_by: &Value) -> bool {
-    let kind = match started_by {
-        Value::String(s) => s.trim(),
-        Value::Object(obj) => obj
-            .get("kind")
-            .or_else(|| obj.get("type"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or_default(),
-        _ => "",
-    };
-    !kind.is_empty() && !kind.eq_ignore_ascii_case("human") && !kind.eq_ignore_ascii_case("user")
-}
+pub use af_desk_db_core::is_unattended_started_by;
 
 pub fn is_unattended_session_input(input: &Value) -> bool {
     let has_automation_run = input

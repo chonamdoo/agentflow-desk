@@ -74,6 +74,22 @@ pub(crate) fn completion_checks_state(probe: &ProbeCtx<'_>) -> State {
         .unwrap_or(State::Unavailable(Reason::Disabled))
 }
 
+pub fn inline_reports_state(probe: &ProbeCtx<'_>) -> State {
+    inline_reports_state_with_class_b_off(probe, crate::mcp_schema_compat::is_class_b_off())
+}
+
+pub(crate) fn inline_reports_state_with_class_b_off(
+    probe: &ProbeCtx<'_>,
+    class_b_off: bool,
+) -> State {
+    if class_b_off {
+        return State::Unavailable(Reason::Disabled);
+    }
+    probe
+        .inline_reports_override()
+        .unwrap_or(State::Unavailable(Reason::Disabled))
+}
+
 fn session_delete_state(_: &ProbeCtx<'_>) -> State {
     if std::env::var("AFDESK_SESSION_DELETE_OFF").is_ok_and(|raw| raw.trim() == "1") {
         State::Unavailable(Reason::Disabled)
@@ -194,6 +210,11 @@ pub(super) const ROWS: &[Row] = &[
         routes: &[route(Verb::GetPut, "/api/projects/*/completion-checks")],
         state: completion_checks_state,
     },
+    Row {
+        capability: Capability::SessionsInlineReports,
+        routes: &[],
+        state: inline_reports_state,
+    },
 ];
 
 #[cfg(test)]
@@ -246,6 +267,28 @@ mod tests {
         assert_eq!(
             approved_recall_state_with(Some(&on), true),
             State::Available
+        );
+    }
+
+    #[test]
+    fn inline_reports_state_defaults_disabled_and_respects_class_b_off() {
+        let disabled = State::Unavailable(Reason::Disabled);
+        assert_eq!(
+            inline_reports_state_with_class_b_off(&ProbeCtx::default(), false),
+            disabled
+        );
+        assert_eq!(
+            inline_reports_state_with_class_b_off(&ProbeCtx::default(), true),
+            disabled
+        );
+        let enabled_probe = ProbeCtx::default().with_inline_reports_state(State::Available);
+        assert_eq!(
+            inline_reports_state_with_class_b_off(&enabled_probe, false),
+            State::Available
+        );
+        assert_eq!(
+            inline_reports_state_with_class_b_off(&enabled_probe, true),
+            disabled
         );
     }
 }

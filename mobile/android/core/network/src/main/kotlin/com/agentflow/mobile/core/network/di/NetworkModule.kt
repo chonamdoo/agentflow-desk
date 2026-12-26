@@ -3,12 +3,14 @@ package com.agentflow.mobile.core.network.di
 import com.agentflow.mobile.core.agui.AgUiSseClient
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.api.BotParityApi
+import com.agentflow.mobile.core.network.api.OutboundSendApi
 import com.agentflow.mobile.core.network.api.PersonalAssistApi
 import com.agentflow.mobile.core.network.api.SessionWorkItemsApi
 import com.agentflow.mobile.core.network.api.ReplyStyleApi
 import com.agentflow.mobile.core.network.api.ReviewConfigApi
 import com.agentflow.mobile.core.network.api.WorkspaceApi
 import com.agentflow.mobile.core.network.api.UnauthenticatedAgentFlowApiService
+import com.agentflow.mobile.core.network.api.createOutboundSendApi
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.interceptor.RealtimeConnectionIdStore
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
@@ -134,6 +136,11 @@ object NetworkModule {
     @Singleton
     fun providePersonalAssistApi(retrofit: Retrofit): PersonalAssistApi =
         retrofit.create(PersonalAssistApi::class.java)
+
+    @Provides
+    @Singleton
+    fun provideOutboundSendApi(retrofit: Retrofit, okHttpClient: OkHttpClient): OutboundSendApi =
+        createOutboundSendApi(retrofit, okHttpClient)
 
     @Provides
     @Singleton

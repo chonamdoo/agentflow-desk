@@ -2,9 +2,15 @@ import type { AfReviewStatusResponse, ProviderAccountWithStatus } from "@codeden
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import {
+  addReviewerSlot,
+  addSlotBackup,
   classifyUnitLifecycleBadges,
+  draftFromReviewStatus,
+  getDraftAccountBlockers,
   getEffortsForModel,
+  getModelsForProvider,
   getUnitAccountOptions,
+  normalizeProvider,
   updateSlotPrimary,
 } from "@/components/settings/code-review-policy-state";
 import { CodeReviewSettings } from "@/components/settings/code-review-settings";
@@ -201,6 +207,11 @@ async function createReviewClient(parallelEnabled: boolean) {
   const firstProject = base.projects[0];
   const snapshot = {
     ...base,
+    providers: [
+      { id: "claude", displayName: "Claude", aliases: ["claude-code"] },
+      { id: "codex", displayName: "Codex", aliases: [] },
+      { id: "agy", displayName: "Antigravity", aliases: ["antigravity"] },
+    ],
     projects: firstProject
       ? [{ ...firstProject, id: "proj-1", name: "Alpha Repo", archivedAt: null }]
       : base.projects,
@@ -809,5 +820,115 @@ describe("CodeReviewSettings (#960 RP5)", () => {
     const weeklyBadge = restricted.find((b) => b.kind === "quota_weekly");
     expect(weeklyBadge?.label).toBe("주간 한도 소진");
     expect(weeklyBadge?.tone).toBe("failed");
+  });
+
+  it("resolves provider aliases dynamically from descriptors and avoids defaulting empty units to claude", () => {
+    const descriptors = [
+      { id: "future-provider-x", aliases: ["future-alias", "future-x"] },
+      { id: "agy", aliases: ["antigravity"] },
+    ];
+    expect(normalizeProvider("future-alias", descriptors)).toBe("future-provider-x");
+    expect(normalizeProvider("ANTIGRAVITY", descriptors)).toBe("agy");
+    expect(normalizeProvider("claude-code")).toBe("claude-code");
+
+    const account = makeAccount("acct-future-1", "codex", "Future Main");
+    const futureAccount: ProviderAccountWithStatus = {
+      ...account,
+      account: { ...account.account, providerKind: "future-provider-x" },
+    };
+    const options = getUnitAccountOptions(
+      {
+        provider: "future-alias",
+        pinned: true,
+        version: "1.0.0",
+        launcher: "/usr/local/bin/future",
+        credential: "host_session",
+        loggedIn: true,
+        loginExpiresAt: null,
+        disabled: false,
+        usable: true,
+        reason: null,
+        supportsEffort: false,
+        accountCount: 1,
+        accountLabels: ["Future Main"],
+      },
+      [futureAccount],
+      descriptors,
+    );
+    expect(options).toEqual([{ id: "acct-future-1", label: "Future Main" }]);
+
+    const emptyDraft = draftFromReviewStatus(
+      makePolicyStatus({
+        policy: null,
+        declared: { slots: [], maxParallel: 1 },
+        units: [],
+      }),
+    );
+    expect(emptyDraft.slots[0]?.primary.provider).toBe("");
+
+    const aliasStatus = makePolicyStatus({
+      policy: null,
+      declared: {
+        slots: [{ provider: "future-alias", model: "fx-1" }],
+        maxParallel: 1,
+      },
+      units: [
+        {
+          provider: "future-provider-x",
+          pinned: true,
+          version: "1.0.0",
+          launcher: "/usr/local/bin/future",
+          credential: "host_session",
+          loggedIn: true,
+          loginExpiresAt: null,
+          disabled: false,
+          usable: true,
+          reason: null,
+          supportsEffort: true,
+          accountCount: 1,
+          accountLabels: ["Future Main"],
+          accountIds: ["acct-future-1"],
+        },
+        {
+          provider: "agy",
+          pinned: true,
+          version: "1.0.0",
+          launcher: "/usr/local/bin/agy",
+          credential: "host_session",
+          loggedIn: true,
+          loginExpiresAt: null,
+          disabled: false,
+          usable: true,
+          reason: null,
+          supportsEffort: false,
+          accountCount: 0,
+          accountLabels: [],
+          accountIds: [],
+        },
+      ],
+      availableModels: {
+        "future-provider-x": [
+          { id: "fx-1", label: "FX 1", efforts: ["low", "high"], defaultEffort: "high" },
+        ],
+      },
+      supportsEffort: { "future-provider-x": true, agy: false },
+    });
+
+    const aliasDraft = draftFromReviewStatus(aliasStatus, [futureAccount], descriptors);
+    expect(aliasDraft.slots[0]?.primary).toMatchObject({
+      provider: "future-alias",
+      account_id: "acct-future-1",
+      model: "fx-1",
+    });
+    expect(getModelsForProvider(aliasStatus, "future-alias", descriptors)).toHaveLength(1);
+    expect(getEffortsForModel(aliasStatus, "future-alias", "fx-1", descriptors)).toEqual([
+      "low",
+      "high",
+    ]);
+    const added = addReviewerSlot(aliasDraft, aliasStatus, [futureAccount], descriptors);
+    expect(added.slots[1]?.primary.provider).toBe("agy");
+    expect(getDraftAccountBlockers(added, aliasStatus, descriptors)).toEqual(["slot-2 (agy)"]);
+    const withBackup = addSlotBackup(aliasDraft, 0, aliasStatus, [futureAccount], descriptors);
+    expect(withBackup.slots[0]?.backups[0]?.provider).toBe("future-provider-x");
   });
 });

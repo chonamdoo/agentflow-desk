@@ -7,6 +7,7 @@ public struct ProjectSessionView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.providerDirectory) private var providers
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     private let sessionId: String
     private let projectName: String
     private let initialTitle: String
@@ -24,6 +25,7 @@ public struct ProjectSessionView: View {
     private let projectsStore: ProjectsStore?
     private let connectionStore: ConnectionStore?
     private let recallClient: (any ConversationRecallClientProtocol)?
+    private let hostResourcesStore: HostResourcesStore?
     @FocusState private var composerFocused: Bool
 
     public init(
@@ -43,7 +45,8 @@ public struct ProjectSessionView: View {
         workItemsRepository: (any SessionWorkItemsRepository)? = nil,
         projectsStore: ProjectsStore? = nil,
         connectionStore: ConnectionStore? = nil,
-        recallClient: (any ConversationRecallClientProtocol)? = nil
+        recallClient: (any ConversationRecallClientProtocol)? = nil,
+        hostResourcesStore: HostResourcesStore? = nil
     ) {
         self.sessionId = sessionId
         self.projectName = projectName
@@ -62,14 +65,72 @@ public struct ProjectSessionView: View {
         self.projectsStore = projectsStore
         self.connectionStore = connectionStore
         self.recallClient = recallClient
+        self.hostResourcesStore = hostResourcesStore
     }
 
     @State private var submittedChoiceBlockIds: Set<String> = []
     @State private var pendingChoiceBlockId: String?
     @State private var workItemsRefreshToken: UInt64 = 0
     @State private var showRecallSearch = false
+    @State private var activeRecallSheetId: String?
     @State private var isVerifyingQuotes = false
     @State private var choosingMaterial = false
+    @State private var activeMaterialSheetId: String?
+    @State private var cardDeckExpanded = false
+    @State private var earlierQueueExpanded = false
+    @State private var showStopConfirm = false
+
+    private static let stopConfirmAlertId = "session-stop-confirm"
+    private static let recallSearchSheetId = "session-recall-search"
+    private static let materialPickerSheetId = "session-material-picker"
+
+    private func openRecallSearch() {
+        guard let coordinator = sheetCoordinator,
+              coordinator.presentSheet(id: Self.recallSearchSheetId) else { return }
+        activeRecallSheetId = Self.recallSearchSheetId
+        showRecallSearch = true
+    }
+
+    private func closeRecallSearch() {
+        showRecallSearch = false
+        let sheetId = activeRecallSheetId ?? Self.recallSearchSheetId
+        activeRecallSheetId = nil
+        sheetCoordinator?.dismissSheet(id: sheetId)
+    }
+
+    private func closeMaterialPicker() {
+        choosingMaterial = false
+        let sheetId = activeMaterialSheetId ?? Self.materialPickerSheetId
+        activeMaterialSheetId = nil
+        sheetCoordinator?.dismissSheet(id: sheetId)
+    }
+
+    private func requestStopConfirmation(isTurnInFlight: Bool) {
+        guard isTurnInFlight else {
+            store.send(.interruptSession)
+            return
+        }
+        guard let coordinator = sheetCoordinator else { return }
+        let alert = NaraAlertModel(
+            id: Self.stopConfirmAlertId,
+            title: "하던 답을 멈출까요?",
+            message: "진행 중인 응답만 멈춰요. 이미 받은 내용과 쓰던 글은 그대로 남아요.",
+            primaryLabel: "멈추기",
+            secondaryLabel: "계속하기",
+            isDestructive: true
+        )
+        if coordinator.presentAlert(alert) {
+            showStopConfirm = true
+        }
+    }
+
+    private func dismissStopConfirmation() {
+        guard showStopConfirm else { return }
+        showStopConfirm = false
+        if sheetCoordinator?.activeAlert?.id == Self.stopConfirmAlertId {
+            sheetCoordinator?.dismissAlert()
+        }
+    }
 
     private var sessionProjectId: String? {
         projectId ?? (store.state.session ?? cachedSession)?.projectId
@@ -86,9 +147,12 @@ public struct ProjectSessionView: View {
     }
 
     private var openMaterialPicker: (() -> Void)? {
-        guard canCompose, materialAccess?.canAttach == true else { return nil }
+        guard canCompose, !store.state.accessState.isUnavailable, materialAccess?.canAttach == true else { return nil }
         return {
             composerFocused = false
+            guard let coordinator = sheetCoordinator,
+                  coordinator.presentSheet(id: Self.materialPickerSheetId) else { return }
+            activeMaterialSheetId = Self.materialPickerSheetId
             choosingMaterial = true
         }
     }
@@ -105,9 +169,33 @@ public struct ProjectSessionView: View {
         let state = store.state
         let session = state.session ?? cachedSession
         let resolvedTitle = session?.title.isEmpty == false ? session!.title : initialTitle
+        let isTurnInFlight = state.isTurnInFlight
+            || (state.session == nil && cachedSession?.isActiveTurn == true)
+        let connectionOffline = connectionStore.map {
+            $0.state.activeProfile == nil
+                || $0.state.requiresRepair
+                || ($0.state.health == nil && !$0.state.isCheckingHealth && $0.state.errorMessage != nil)
+        } ?? false
+        let disconnected = connectionOffline || state.isOffline
+        let turnTransitionKey = "\(sessionId)|\(isTurnInFlight)|\(state.session?.status ?? "")"
 
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                if state.accessState.isUnavailable {
+                    NaraNote(
+                        message: "이 휴대폰에서 볼 수 없거나 없어진 대화예요",
+                        reason: "권한이 바뀌었거나 삭제됐을 수 있어요. 이미 받은 내용과 쓰던 글은 그대로 남아 있어요.",
+                        tone: .neutral,
+                        actionTitle: "다시 확인",
+                        actionIdentifier: "session-unavailable-retry",
+                        onAction: {
+                            store.send(.forceRefresh)
+                            workItemsRefreshToken &+= 1
+                        }
+                    )
+                    .accessibilityIdentifier("session-unavailable-banner")
+                }
+
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                     if !projectName.isEmpty {
                         Text(projectName)
@@ -178,88 +266,42 @@ public struct ProjectSessionView: View {
                     )
                 }
 
-                if let errorMessage = state.errorMessage {
-                    RefusalNoticeBanner(title: "대화를 불러오지 못했습니다", detail: errorMessage)
-                    if state.messages.isEmpty {
-                        Button("다시 시도") {
+                if let errorMessage = state.errorMessage, !state.accessState.isUnavailable {
+                    NaraNote(
+                        message: "대화를 불러오지 못했어요",
+                        reason: errorMessage,
+                        tone: .failed,
+                        actionTitle: state.messages.isEmpty ? NaraCopy.retryAction : nil,
+                        onAction: state.messages.isEmpty ? {
                             store.send(.refresh)
                             workItemsRefreshToken &+= 1
-                        }
-                        .buttonStyle(SurfaceSecondaryButtonStyle())
-                    }
+                        } : nil
+                    )
+                }
+
+                if let queueNotice = state.queueNotice, !queueNotice.isEmpty {
+                    NaraNote(message: queueNotice, tone: .neutral)
+                        .accessibilityIdentifier("session-queue-notice")
                 }
 
                 if state.isLoading && state.messages.isEmpty {
                     ProgressView()
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, AgentFlowSpace.u6)
-                } else if state.messages.isEmpty && state.userQuestions.isEmpty && state.errorMessage == nil {
+                } else if state.messages.isEmpty && state.userQuestions.isEmpty && state.errorMessage == nil && !state.accessState.isUnavailable {
                     EmptyStateCard(
-                        title: "아직 대화 내용이 없습니다",
-                        detail: "아래 입력창에서 메시지를 보내 대화를 이어갈 수 있습니다."
+                        title: "아직 대화 내용이 없어요",
+                        detail: "아래 입력창에서 메시지를 보내 대화를 이어갈 수 있어요."
                     )
                 }
 
-                let choiceSession = state.session ?? cachedSession
-                let choiceTurnInFlight = state.isTurnInFlight || (state.session == nil && cachedSession?.isActiveTurn == true)
-                let connectionOffline = connectionStore.map {
-                    $0.state.activeProfile == nil
-                        || $0.state.requiresRepair
-                        || ($0.state.health == nil && !$0.state.isCheckingHealth && $0.state.errorMessage != nil)
-                } ?? false
-                let disconnected = connectionOffline || state.isOffline
-                let choiceBlocked = disconnected || sessionScope == nil || choiceSession?.isArchived == true || choiceTurnInFlight || state.isSending || state.isAwaitingReply
-                let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
-                questionCards(after: nil, state: state, isConnected: !disconnected)
-                ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
-                    let isLatest = offset == lastAssistantOffset && !state.messages[(offset + 1)...].contains { $0.role == .user }
-                    messageCard(
-                        message,
-                        palette: palette,
-                        canChoose: isLatest && canCompose && !choiceBlocked
-                    )
-                    questionCards(after: message.id, state: state, isConnected: !disconnected)
-                }
-
-                let isTurnInFlight = state.isTurnInFlight
-                    || (state.session == nil && cachedSession?.isActiveTurn == true)
-                if state.isSending {
-                    let uploadLabel = state.sendingAttachmentCount > 0
-                        ? "파일 전송 중… (\(state.sendingAttachmentCount)개)"
-                        : "메시지 전송 중…"
-                    HStack(spacing: AgentFlowSpace.u2) {
-                        ProgressView()
-                        Text(uploadLabel)
-                            .font(AgentFlowFont.xxs)
-                            .foregroundStyle(palette.fg2)
-                    }
-                    .padding(AgentFlowSpace.u3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .agentFlowCard()
-                } else if isTurnInFlight {
-                    TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                        let fallbackStart = state.messages.last?.role == .user
-                            ? state.messages.last?.createdAt
-                            : nil
-                        let start = state.turnStartedAt ?? fallbackStart ?? context.date
-                        let secs = max(0, Int(context.date.timeIntervalSince(start)))
-                        let elapsed = secs < 60 ? "\(secs)초" : "\(secs / 60)분 \(secs % 60)초"
-                        let baseLabel = state.userQuestions.contains(where: state.acceptsQuestionInput)
-                            ? "답을 기다리고 있습니다…"
-                            : state.liveProgressLabel?.isEmpty == false
-                                ? state.liveProgressLabel!
-                                : "응답을 생성하고 있습니다…"
-                        HStack(spacing: AgentFlowSpace.u2) {
-                            ProgressView()
-                            Text(secs > 0 ? "\(baseLabel) · \(elapsed)" : baseLabel)
-                                .font(AgentFlowFont.xxs)
-                                .foregroundStyle(palette.fg3)
-                        }
-                        .padding(AgentFlowSpace.u3)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .agentFlowCard()
-                    }
-                }
+                messagesListSection(
+                    state: state,
+                    session: session,
+                    isTurnInFlight: isTurnInFlight,
+                    disconnected: disconnected,
+                    palette: palette
+                )
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u3)
@@ -279,10 +321,43 @@ public struct ProjectSessionView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            composerBar(state: state, palette: palette)
+            VStack(spacing: AgentFlowSpace.u2) {
+                cardDeckSection(state: state, isTurnInFlight: isTurnInFlight, disconnected: disconnected, palette: palette)
+                queuedMessagesSection(state: state, disconnected: disconnected, palette: palette)
+                composerBar(state: state, palette: palette)
+            }
+        }
+        .overlay {
+            if showStopConfirm, let alert = sheetCoordinator?.activeAlert, alert.id == Self.stopConfirmAlertId {
+                ZStack {
+                    Color.black.opacity(AgentFlowOpacity.scrim)
+                        .ignoresSafeArea()
+                        .onTapGesture { dismissStopConfirmation() }
+                    NaraAlert(
+                        model: alert,
+                        onPrimary: {
+                            dismissStopConfirmation()
+                            store.send(.interruptSession)
+                        },
+                        onSecondary: {
+                            dismissStopConfirmation()
+                        }
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                }
+                .accessibilityIdentifier("session-stop-confirm-alert")
+            }
         }
         .onAppear {
             store.send(.open(sessionId: sessionId, projectName: projectName, cachedSession: cachedSession))
+        }
+        .onDisappear {
+            dismissStopConfirmation()
+            closeRecallSearch()
+            closeMaterialPicker()
+        }
+        .onChange(of: turnTransitionKey) { _, _ in
+            dismissStopConfirmation()
         }
         .onChange(of: state.confirmedChoiceCount) { _, _ in
             if let pending = pendingChoiceBlockId { submittedChoiceBlockIds.insert(pending) }
@@ -294,11 +369,18 @@ public struct ProjectSessionView: View {
             }
         }
         .onChange(of: hostId) { _, _ in
-            showRecallSearch = false
+            closeRecallSearch()
+            closeMaterialPicker()
+            dismissStopConfirmation()
             isVerifyingQuotes = false
             store.send(.clearSubagentControls)
         }
-        .sheet(isPresented: $showRecallSearch) {
+        .onChange(of: choosingMaterial) { _, presented in
+            if !presented {
+                closeMaterialPicker()
+            }
+        }
+        .sheet(isPresented: $showRecallSearch, onDismiss: closeRecallSearch) {
             if let projectsStore, let connectionStore {
                 let resolvedProjectId = projectId ?? (store.state.session ?? cachedSession)?.projectId
                 TranscriptSearch(
@@ -312,20 +394,21 @@ public struct ProjectSessionView: View {
                         store.send(.attachQuote(AttachedQuoteDraft(source: source, hostId: currentHostId)))
                     },
                     open: { _, _ in
-                        showRecallSearch = false
+                        closeRecallSearch()
                     }
                 )
             }
         }
-        .task(id: "\(sessionId)-\(scenePhase == .active)-\(state.isTurnInFlight || (state.session == nil && cachedSession?.isActiveTurn == true))") {
+        .task(id: "\(sessionId)-\(scenePhase == .active)-\(isTurnInFlight)") {
             guard scenePhase == .active else { return }
+            let refresh: @MainActor () -> Void = {
+                workItemsRefreshToken &+= 1
+            }
             await Self.runSyncLoop(
                 sessionId: sessionId,
                 store: store,
                 cachedSession: cachedSession,
-                onRefresh: {
-                    workItemsRefreshToken &+= 1
-                }
+                onRefresh: refresh
             )
         }
         .task(id: "rt-\(sessionId)-\(scenePhase == .active)") {
@@ -411,6 +494,76 @@ public struct ProjectSessionView: View {
         }
     }
 
+    @ViewBuilder
+    private func messagesListSection(
+        state: ProjectSessionState,
+        session: ProjectSessionSummary?,
+        isTurnInFlight: Bool,
+        disconnected: Bool,
+        palette: AgentFlowPalette
+    ) -> some View {
+        let choiceSession = state.session ?? cachedSession
+        let choiceBlocked = disconnected
+            || state.accessState.isUnavailable
+            || sessionScope == nil
+            || choiceSession?.isArchived == true
+            || isTurnInFlight
+            || state.isSending
+            || state.isAwaitingReply
+        let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
+        questionCards(after: nil, state: state, isConnected: !disconnected)
+        ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
+            let trailingHasUser = state.messages[(offset + 1)...].contains { $0.role == .user }
+            let isLatest = offset == lastAssistantOffset && !trailingHasUser
+            messageCard(
+                message,
+                palette: palette,
+                canChoose: isLatest && canCompose && !choiceBlocked
+            )
+            questionCards(after: message.id, state: state, isConnected: !disconnected)
+        }
+        if state.isSending {
+            let uploadLabel = state.sendingAttachmentCount > 0
+                ? "파일 전송 중… (\(state.sendingAttachmentCount)개)"
+                : "메시지 전송 중…"
+            NaraRun(
+                actor: "나",
+                summary: uploadLabel,
+                timestamp: "방금",
+                state: .running,
+                detail: { EmptyView() }
+            )
+        } else if isTurnInFlight {
+            turnProgressRow(state: state, session: session)
+        }
+    }
+
+    private func turnProgressRow(state: ProjectSessionState, session: ProjectSessionSummary?) -> some View {
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            turnProgressContent(date: context.date, state: state, session: session)
+        }
+    }
+
+    private func turnProgressContent(date: Date, state: ProjectSessionState, session: ProjectSessionSummary?) -> some View {
+        let fallbackStart = state.messages.last?.role == .user ? state.messages.last?.createdAt : nil
+        let start = state.turnStartedAt ?? fallbackStart ?? date
+        let secs = max(0, Int(date.timeIntervalSince(start)))
+        let elapsed = secs < 60 ? "\(secs)초" : "\(secs / 60)분 \(secs % 60)초"
+        let waitsForAnswer = state.userQuestions.contains(where: state.acceptsQuestionInput)
+        let baseLabel: String = waitsForAnswer
+            ? "답을 기다리고 있어요"
+            : (state.liveProgressLabel?.isEmpty == false ? state.liveProgressLabel! : "답을 만들고 있어요")
+        let actor = session?.provider.map { ComposerModelFormatters.providerDisplayName($0, providers: providers) } ?? "어시스턴트"
+        let runState: NaraRunState = waitsForAnswer ? .waiting("내 답") : .running
+        return NaraRun(
+            actor: actor,
+            summary: baseLabel,
+            timestamp: secs > 0 ? elapsed : "방금",
+            state: runState,
+            detail: { EmptyView() }
+        )
+    }
+
     private func questionCards(after messageId: String?, state: ProjectSessionState, isConnected: Bool) -> some View {
         ForEach(state.userQuestions.filter { $0.precedingMessageId == messageId }) { item in
             SessionQuestionCard(
@@ -429,35 +582,251 @@ public struct ProjectSessionView: View {
         }
     }
 
+    private struct DeckEntry: Identifiable {
+        let id: String
+        let icon: String
+        let title: String
+        let detail: String?
+    }
+
+    private func deckEntries(state: ProjectSessionState, isTurnInFlight: Bool) -> [DeckEntry] {
+        var entries: [DeckEntry] = []
+        if isTurnInFlight {
+            entries.append(
+                DeckEntry(
+                    id: "run",
+                    icon: "sparkles",
+                    title: state.liveProgressLabel?.isEmpty == false ? state.liveProgressLabel! : "답을 만들고 있어요",
+                    detail: nil
+                )
+            )
+        }
+        if let latestTodo = state.reportedTodoLists.last, latestTodo.totalCount > 0 {
+            entries.append(
+                DeckEntry(
+                    id: "todo",
+                    icon: "checklist",
+                    title: "할 일 \(latestTodo.completedCount)/\(latestTodo.totalCount)",
+                    detail: latestTodo.todos.first { $0.status != .completed }?.text
+                )
+            )
+        }
+        let runningSubagents = state.observedSubagents.filter { $0.status == .running }
+        if !runningSubagents.isEmpty {
+            entries.append(
+                DeckEntry(
+                    id: "subagents",
+                    icon: "person.2",
+                    title: "함께 하는 작업 \(runningSubagents.count)",
+                    detail: runningSubagents.first?.description
+                )
+            )
+        }
+        return entries
+    }
+
+    @ViewBuilder
+    private func cardDeckSection(
+        state: ProjectSessionState,
+        isTurnInFlight: Bool,
+        disconnected: Bool,
+        palette: AgentFlowPalette
+    ) -> some View {
+        let hasPendingQuestion = state.userQuestions.contains(where: state.acceptsQuestionInput)
+        if !disconnected && !hasPendingQuestion {
+            let entries = deckEntries(state: state, isTurnInFlight: isTurnInFlight)
+            if let head = entries.first {
+                let extra = entries.count - 1
+                let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                    if cardDeckExpanded && extra > 0 {
+                        HStack {
+                            Text("지금 \(entries.count)")
+                                .font(AgentFlowFont.xxs.weight(.semibold))
+                                .foregroundStyle(palette.fg)
+                            Spacer(minLength: 0)
+                            Button {
+                                cardDeckExpanded = false
+                            } label: {
+                                Text("접기")
+                                    .font(AgentFlowFont.xxs.weight(.semibold))
+                                    .foregroundStyle(palette.fg2)
+                                    .frame(minHeight: AgentFlowComponentSize.controlMd)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("session-card-deck-collapse")
+                        }
+                        .padding(.horizontal, AgentFlowSpace.u3)
+                        ForEach(entries) { entry in
+                            NaraRow(title: entry.title, subtitle: entry.detail, state: .normal) {
+                                Image(systemName: entry.icon)
+                                    .font(.system(size: AgentFlowComponentSize.iconMd))
+                                    .foregroundStyle(palette.fg2)
+                            }
+                        }
+                    } else {
+                        Button {
+                            if extra > 0 { cardDeckExpanded = true }
+                        } label: {
+                            NaraRow(
+                                title: head.title,
+                                subtitle: head.detail,
+                                trailingText: extra > 0 ? "외 \(extra)" : nil,
+                                state: .normal
+                            ) {
+                                Image(systemName: head.icon)
+                                    .font(.system(size: AgentFlowComponentSize.iconMd))
+                                    .foregroundStyle(palette.fg2)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(extra == 0)
+                        .accessibilityIdentifier("session-card-deck-summary")
+                    }
+                }
+                .background(shape.fill(palette.hov))
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("session-card-deck")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func queuedMessagesSection(
+        state: ProjectSessionState,
+        disconnected: Bool,
+        palette: AgentFlowPalette
+    ) -> some View {
+        if let latest = state.queuedMessages.last {
+            let earlier = Array(state.queuedMessages.dropLast())
+            let isHeld = state.heldQueuedMessageIds.contains(latest.id)
+            let isBusy = state.queueActionMessageId != nil
+            let canAct = canCompose && !disconnected && !state.accessState.isUnavailable && !isBusy
+            let bubbleShape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+            VStack(alignment: .trailing, spacing: AgentFlowSpace.u1_5) {
+                if !earlier.isEmpty {
+                    Button {
+                        earlierQueueExpanded.toggle()
+                    } label: {
+                        Text(earlierQueueExpanded ? "기다리는 말 접기" : "기다리는 말 \(earlier.count)")
+                            .font(AgentFlowFont.xxxs.weight(.semibold))
+                            .foregroundStyle(palette.fg3)
+                            .padding(.horizontal, AgentFlowSpace.u2_5)
+                            .frame(minHeight: AgentFlowComponentSize.controlMd)
+                            .background(Capsule(style: .continuous).fill(palette.hov))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("session-queue-earlier-toggle")
+                    if earlierQueueExpanded {
+                        ForEach(earlier) { item in
+                            Text(verbatim: item.text)
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg3)
+                                .padding(.horizontal, AgentFlowSpace.u3)
+                                .padding(.vertical, AgentFlowSpace.u2)
+                                .background(bubbleShape.fill(palette.hov))
+                        }
+                    }
+                }
+                VStack(alignment: .trailing, spacing: AgentFlowSpace.u1_5) {
+                    Text(verbatim: latest.text.isEmpty ? "대기 중인 말" : latest.text)
+                        .font(AgentFlowFont.body)
+                        .foregroundStyle(palette.fg2)
+                        .padding(.horizontal, AgentFlowSpace.u3_5)
+                        .padding(.vertical, AgentFlowSpace.u2)
+                        .background(bubbleShape.fill(palette.hov))
+                        .overlay(bubbleShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        Text(isHeld ? "답이 끝나면 보내요" : "대기 중")
+                            .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg3)
+                        Button {
+                            store.send(.sendQueuedMessageNow(messageId: latest.id))
+                        } label: {
+                            Text("지금 보내기")
+                                .font(AgentFlowFont.xxs.weight(.semibold))
+                                .foregroundStyle(palette.fg)
+                                .frame(minHeight: AgentFlowComponentSize.controlMd)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canAct)
+                        .accessibilityIdentifier("session-queue-send-now")
+                        Button {
+                            store.send(.holdQueuedMessage(messageId: latest.id))
+                        } label: {
+                            Text("끝난 뒤")
+                                .font(AgentFlowFont.xxs.weight(isHeld ? .semibold : .regular))
+                                .foregroundStyle(isHeld ? palette.fg : palette.fg2)
+                                .frame(minHeight: AgentFlowComponentSize.controlMd)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canAct)
+                        .accessibilityIdentifier("session-queue-hold")
+                        Button {
+                            store.send(.cancelQueuedMessage(messageId: latest.id))
+                        } label: {
+                            Text("취소")
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg2)
+                                .frame(minHeight: AgentFlowComponentSize.controlMd)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canAct)
+                        .accessibilityIdentifier("session-queue-cancel")
+                    }
+                    Text("지금 보내면 하던 답을 멈춰요")
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityIdentifier("session-queue-stop-warning")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("session-queued-message-bubble")
+        }
+    }
+
     @ViewBuilder
     private func messageCard(_ message: ProjectSessionMessage, palette: AgentFlowPalette, canChoose: Bool) -> some View {
         if message.role == .user {
             HStack {
                 Spacer(minLength: AgentFlowSpace.u7)
                 Text(message.content)
-                    .font(AgentFlowFont.ui)
-                    .foregroundStyle(palette.fg)
+                    .font(AgentFlowFont.body)
+                    .foregroundStyle(palette.userBubbleFg)
                     .textSelection(.enabled)
                     .padding(.horizontal, AgentFlowSpace.u3_5)
                     .padding(.vertical, AgentFlowSpace.u2_5)
                     .background(
                         RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
-                            .fill(palette.s2)
+                            .fill(palette.userBubbleBg)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
-                            .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
+                            .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
                     )
             }
         } else if message.isError {
-            RefusalNoticeBanner(title: "실행 오류", detail: message.content)
+            NaraNote(message: "실행 오류", reason: message.content, tone: .failed)
         } else {
             let coreBlocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
             let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(coreBlocks.map(\.fenceIndex)))
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
-                HStack {
+                HStack(spacing: AgentFlowSpace.u1_5) {
+                    Text("어")
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.tileFg)
+                        .frame(width: AgentFlowComponentSize.avatarSm, height: AgentFlowComponentSize.avatarSm)
+                        .background(Circle().fill(palette.tileBg))
+                        .accessibilityHidden(true)
                     Text("어시스턴트")
-                        .font(AgentFlowFont.monoXxs)
+                        .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.fg3)
                     Spacer(minLength: 0)
                     if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -469,7 +838,7 @@ public struct ProjectSessionView: View {
                     case .text(let text):
                         MarkdownText(
                             text,
-                            font: AgentFlowFont.ui,
+                            font: AgentFlowFont.body,
                             color: palette.fg,
                             lineSpacing: AgentFlowSpace.u1
                         )
@@ -481,9 +850,7 @@ public struct ProjectSessionView: View {
                     }
                 }
             }
-            .padding(AgentFlowSpace.u3)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .agentFlowCard()
         }
     }
 
@@ -514,7 +881,7 @@ public struct ProjectSessionView: View {
     @ViewBuilder
     private func composerBar(state: ProjectSessionState, palette: AgentFlowPalette) -> some View {
         let trimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canSend = canCompose && !state.isSending && (!trimmed.isEmpty || !state.attachments.isEmpty)
+        let canSend = canCompose && !state.accessState.isUnavailable && !state.isSending && (!trimmed.isEmpty || !state.attachments.isEmpty)
 
         if !canCompose {
             let notice = estopActive
@@ -523,6 +890,13 @@ public struct ProjectSessionView: View {
                     ? "호스트 점검 중에는 메시지를 보낼 수 없습니다."
                     : "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다.")
             VStack(spacing: 0) {
+                if let hostResourcesStore {
+                    HostResourcesComposerCardSlot(
+                        store: hostResourcesStore,
+                        currentProjectId: sessionProjectId
+                    )
+                    .padding(.bottom, AgentFlowSpace.u1_5)
+                }
                 Rectangle().fill(palette.line2).frame(height: 0.5)
                 Text(notice)
                     .font(AgentFlowFont.xxs)
@@ -537,6 +911,12 @@ public struct ProjectSessionView: View {
             let isTurnInFlight = state.isTurnInFlight
                 || (state.session == nil && cachedSession?.isActiveTurn == true)
             VStack(spacing: AgentFlowSpace.u1) {
+                if let hostResourcesStore {
+                    HostResourcesComposerCardSlot(
+                        store: hostResourcesStore,
+                        currentProjectId: sessionProjectId
+                    )
+                }
                 if let attachedMaterial = state.attachedMaterial {
                     AttachedMaterialBar(
                         material: attachedMaterial,
@@ -576,12 +956,14 @@ public struct ProjectSessionView: View {
                     canSend: canSend && !isVerifyingQuotes,
                     isRunning: isTurnInFlight,
                     isStopping: state.isInterrupting,
-                    onStop: (canCompose && !state.isInterrupting) ? { store.send(.interruptSession) } : nil,
+                    onStop: (canCompose && !state.accessState.isUnavailable && !state.isInterrupting) ? {
+                        requestStopConfirmation(isTurnInFlight: isTurnInFlight)
+                    } : nil,
                     isFocused: $composerFocused,
                     directoryTarget: .session(sessionId),
-                    quickActions: ComposerMaterialAccess.quickActions(for: materialAccess, canCompose: canCompose),
+                    quickActions: ComposerMaterialAccess.quickActions(for: materialAccess, canCompose: canCompose && !state.accessState.isUnavailable),
                     onQuickAction: { _ in openMaterialPicker?() },
-                    onRecallQuote: canOpenRecallSearch ? { showRecallSearch = true } : nil,
+                    onRecallQuote: canOpenRecallSearch ? { openRecallSearch() } : nil,
                     attachments: Binding(
                         get: { store.state.attachments },
                         set: { store.send(.updateAttachments($0)) }
