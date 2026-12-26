@@ -286,8 +286,8 @@ describe("SwarmApproval C21/C53 approval, partial failure, unknown state, and ex
     ],
     [
       "composition_invalid",
-      /작업 흐름을 지금은 쓸 수 없습니다.*고치거나 되돌린 뒤 다시 시도/,
-      /작업 흐름을 지금은 쓸 수 없습니다.*고치거나 되돌린 뒤 다시 시도/,
+      /작업 흐름을 지금은 쓸 수 없습니다.*원래대로 되돌린 뒤 다시 시도/,
+      /작업 흐름을 지금은 쓸 수 없습니다.*원래대로 되돌린 뒤 다시 시도/,
     ],
     [
       "composition_needs_managed",
@@ -424,7 +424,7 @@ describe("SwarmApproval C21/C53 approval, partial failure, unknown state, and ex
     await approve();
     await waitFor(() => expect(showError).toHaveBeenCalledTimes(3));
     expect(showError).toHaveBeenLastCalledWith(
-      expect.stringMatching(/Fix or restore the workflow file and try again.*new plan/),
+      expect.stringMatching(/Restore the workflow file and try again.*new plan/),
       { description: "raw invalid" },
     );
   });

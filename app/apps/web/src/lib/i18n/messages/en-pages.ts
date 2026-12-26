@@ -155,7 +155,7 @@ export const enPages = {
   "role.swarmWorkflowNotFound":
     "The workflow in this plan could not be found. Restore the workflow file and try again, or ask the PM for a new plan.",
   "role.swarmWorkflowInvalid":
-    "The workflow in this plan cannot be used right now. Fix or restore the workflow file and try again, or ask the PM for a new plan.",
+    "The workflow in this plan cannot be used right now. Restore the workflow file and try again, or ask the PM for a new plan.",
   "role.swarmWorkflowNeedsManaged":
     "This workflow can only start as a managed run. Ask the PM for a new plan with another workflow.",
   "role.swarmApprove": "Approve and start",
