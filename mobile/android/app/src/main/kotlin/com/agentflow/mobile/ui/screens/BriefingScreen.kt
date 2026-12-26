@@ -94,6 +94,7 @@ import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
@@ -374,7 +375,13 @@ fun BriefingScreen(
 
         val showStarters = !hasConversation && showFollowUps && contentState is HomeContentState.Loaded && !hostOffline
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            if (showConnectionGuide) {
+            if (home.authExpired) {
+            NaraReconnectionNote(
+                draftCleared = true,
+                onReconnect = onOpenPairing,
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+            )
+        } else if (showConnectionGuide) {
                 HomeConnectionGuide(onOpenPairing, onOpenBots)
             } else if (hasConversation) {
                 HomeConversationStream(
@@ -478,7 +485,13 @@ fun BriefingScreen(
         } else {
             emptyList()
         }
-        if (showConnectionGuide) {
+        if (home.authExpired) {
+            NaraReconnectionNote(
+                draftCleared = true,
+                onReconnect = onOpenPairing,
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+            )
+        } else if (showConnectionGuide) {
             Text(
                 text = if (state.input.isNotEmpty() || state.attachments.isNotEmpty()) {
                     "연결 전에는 보낼 수 없어요. 기기를 연결하면 작성 중인 내용이 지워져요."

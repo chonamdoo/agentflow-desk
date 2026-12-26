@@ -1,11 +1,13 @@
 package com.agentflow.mobile.core.designsystem.components.nara
 
 import androidx.compose.foundation.border
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.Shape
@@ -66,14 +68,22 @@ data class NaraAlertSpec(
     val onDismiss: () -> Unit = {},
 )
 
+typealias NaraBackHandlerRegistration = @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit
+
+val LocalNaraBackHandler = staticCompositionLocalOf<NaraBackHandlerRegistration?> { null }
+
 @Stable
 class NaraSheetController {
     var activeSheetId by mutableStateOf<String?>(null)
         private set
+    private var activeSheetDismiss: (() -> Unit)? = null
+
     var activeAlert by mutableStateOf<NaraAlertSpec?>(null)
         private set
+
     var activeOverlayId by mutableStateOf<String?>(null)
         private set
+    private var activeOverlayDismiss: (() -> Unit)? = null
 
     val hasActiveSheet: Boolean
         get() = activeSheetId != null
@@ -81,15 +91,29 @@ class NaraSheetController {
     val hasActiveOverlay: Boolean
         get() = activeOverlayId != null
 
-    fun openSheet(id: String): Boolean {
-        if (activeSheetId != null && activeSheetId != id) return false
+    fun openSheet(id: String, onDismiss: () -> Unit = {}): Boolean {
+        if (activeSheetId != null && activeSheetId != id) {
+            onDismiss()
+            return false
+        }
         activeSheetId = id
+        activeSheetDismiss = onDismiss
         return true
     }
 
     fun closeSheet(id: String? = null) {
         if (id == null || activeSheetId == id) {
+            val dismiss = activeSheetDismiss
             activeSheetId = null
+            activeSheetDismiss = null
+            dismiss?.invoke()
+        }
+    }
+
+    fun clearSheetSlot(id: String) {
+        if (activeSheetId == id) {
+            activeSheetId = null
+            activeSheetDismiss = null
         }
     }
 
@@ -111,14 +135,28 @@ class NaraSheetController {
         current.onConfirm()
     }
 
-    fun openOverlay(id: String) {
+    fun openOverlay(id: String, onDismiss: () -> Unit = {}) {
+        val prevSheetDismiss = activeSheetDismiss
         activeSheetId = null
+        activeSheetDismiss = null
+        prevSheetDismiss?.invoke()
         activeOverlayId = id
+        activeOverlayDismiss = onDismiss
     }
 
     fun closeOverlay(id: String? = null) {
         if (id == null || activeOverlayId == id) {
+            val dismiss = activeOverlayDismiss
             activeOverlayId = null
+            activeOverlayDismiss = null
+            dismiss?.invoke()
+        }
+    }
+
+    fun clearOverlaySlot(id: String) {
+        if (activeOverlayId == id) {
+            activeOverlayId = null
+            activeOverlayDismiss = null
         }
     }
 

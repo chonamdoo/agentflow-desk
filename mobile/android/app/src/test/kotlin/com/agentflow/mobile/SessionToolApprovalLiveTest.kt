@@ -457,7 +457,7 @@ class SessionToolApprovalLiveTest {
         compose.onNodeWithText("승인").assertIsNotEnabled()
 
         authExpired = true
-        compose.onNodeWithText(NaraReconnectionCopy.COMPOSER_CLEARED).assertIsDisplayed()
+        compose.onAllNodesWithText(NaraReconnectionCopy.COMPOSER_CLEARED).assertCountEquals(0)
         compose.onAllNodesWithText("이 기기는 보기만 할 수 있어요. 답하려면 승인·검토 권한으로 다시 연결해 주세요.").assertCountEquals(0)
         compose.onNodeWithText("승인").assertIsNotEnabled()
         compose.onNodeWithText("거절").assertIsNotEnabled()

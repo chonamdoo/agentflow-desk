@@ -1,5 +1,7 @@
 package com.agentflow.mobile
 
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.getValue
@@ -38,6 +40,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraHist
 import com.agentflow.mobile.core.designsystem.components.nara.NaraInput
 import com.agentflow.mobile.core.designsystem.components.nara.NaraInputActionMode
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraOverlay
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPhoneLock
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
@@ -49,13 +52,19 @@ import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHo
 import com.agentflow.mobile.core.designsystem.components.nara.resolveNaraInputAction
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.SavedConversationRef
+import com.agentflow.mobile.navigation.StartupRestoreDecision
+import com.agentflow.mobile.navigation.decideStartupRestore
 import com.agentflow.mobile.navigation.isWithinPhoneDepthLimit
 import com.agentflow.mobile.navigation.resolveStartupDestination
 import com.agentflow.mobile.ui.buildTopLevelTabSpecs
+import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -259,5 +268,121 @@ class NaraShellAndPartsTest {
         assertFalse(reverted)
         compose.onNode(hasText("되돌리기") and hasAnyAncestor(isDialog()) and hasClickAction()).performClick()
         assertTrue(reverted)
+    }
+
+    @Test
+    fun overlayBackHandlerTakesPriorityOverInnerBackHandlerAndClosesOverlay() {
+        val controller = NaraSheetController()
+        var overlayOpen by mutableStateOf(true)
+        var poppedCount = 0
+        lateinit var backDispatcher: androidx.activity.OnBackPressedDispatcher
+        compose.setContent {
+            backDispatcher = checkNotNull(LocalOnBackPressedDispatcherOwner.current).onBackPressedDispatcher
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost(
+                    controller = controller,
+                    backHandler = { enabled, onBack -> BackHandler(enabled = enabled, onBack = onBack) },
+                ) {
+                    BackHandler(enabled = true) { poppedCount++ }
+                    if (overlayOpen) {
+                        NaraOverlay(title = "결과 보기", onDismiss = { overlayOpen = false }) {}
+                    }
+                }
+            }
+        }
+        compose.runOnIdle { backDispatcher.onBackPressed() }
+        compose.waitForIdle()
+        assertFalse(overlayOpen)
+        assertEquals(0, poppedCount)
+    }
+
+    @Test
+    fun openOverlayDismissesActiveSheetAndRejectedSecondSheetInvokesDismiss() {
+        val controller = NaraSheetController()
+        var firstDismissed = 0
+        var secondDismissed = 0
+        assertTrue(controller.openSheet("first", onDismiss = { firstDismissed++ }))
+        assertFalse(controller.openSheet("second", onDismiss = { secondDismissed++ }))
+        assertEquals(1, secondDismissed)
+        controller.openOverlay("ov1")
+        assertEquals(1, firstDismissed)
+        assertFalse(controller.hasActiveSheet)
+        assertTrue(controller.hasActiveOverlay)
+    }
+
+    @Test
+    fun startupRestoreLocksAfterHomeEngagementOrEmptyFirstLoad() {
+        val s1 = ProjectSessionSummary("s1", "p1", "세션1", "idle", updatedAtEpochMs = 100)
+        val projects = listOf(RegisteredProject("p1", "알파", sessions = persistentListOf(s1)))
+        assertEquals(
+            StartupRestoreDecision.LockHost,
+            decideStartupRestore(
+                hostId = "h1",
+                restoredHostId = null,
+                snapshotLoaded = true,
+                projects = projects,
+                hasDeepLink = false,
+                hasUserActivityOnHome = true,
+                backStackIsRootHome = true,
+                saved = SavedConversationRef("p1", "s1"),
+            ),
+        )
+        assertEquals(
+            StartupRestoreDecision.LockHost,
+            decideStartupRestore(
+                hostId = "h1",
+                restoredHostId = null,
+                snapshotLoaded = true,
+                projects = emptyList(),
+                hasDeepLink = false,
+                hasUserActivityOnHome = false,
+                backStackIsRootHome = true,
+                saved = null,
+            ),
+        )
+        assertEquals(
+            StartupRestoreDecision.Wait,
+            decideStartupRestore(
+                hostId = "h1",
+                restoredHostId = "h1",
+                snapshotLoaded = true,
+                projects = projects,
+                hasDeepLink = false,
+                hasUserActivityOnHome = false,
+                backStackIsRootHome = true,
+                saved = SavedConversationRef("p1", "s1"),
+            ),
+        )
+    }
+
+    @Test
+    fun expiredProjectSessionShowsExactlyOneReconnectNoteButton() {
+        var reconnected = 0
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProjectSessionScreen(
+                    state = ProjectSessionUiState(sessionId = "s1", projectName = "알파"),
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    authExpired = true,
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onRetry = {},
+                    onBack = {},
+                    onReconnect = { reconnected++ },
+                )
+            }
+        }
+        compose.onAllNodesWithText(NaraReconnectionCopy.ACTION_RECONNECT).fetchSemanticsNodes().let {
+            assertEquals(1, it.size)
+        }
+        compose.onAllNodesWithText(NaraReconnectionCopy.COMPOSER_CLEARED).fetchSemanticsNodes().let {
+            assertEquals(1, it.size)
+        }
+        compose.onNodeWithText(NaraReconnectionCopy.ACTION_RECONNECT).performClick()
+        assertEquals(1, reconnected)
     }
 }

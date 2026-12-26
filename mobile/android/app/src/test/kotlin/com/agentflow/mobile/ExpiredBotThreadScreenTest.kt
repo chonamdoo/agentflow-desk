@@ -30,7 +30,7 @@ class ExpiredBotThreadScreenTest {
                 ExpiredBotThreadScreen(onBack = { calls += "back" }, onReconnect = { calls += "reconnect" })
             }
         }
-        compose.onNodeWithText(NaraReconnectionCopy.DEFAULT_EXPIRED).assertIsDisplayed()
+        compose.onNodeWithText(NaraReconnectionCopy.COMPOSER_CLEARED).assertIsDisplayed()
         compose.onAllNodes(hasSetTextAction()).assertCountEquals(0)
         compose.onNodeWithText(NaraReconnectionCopy.ACTION_RECONNECT).performClick()
         compose.onNodeWithText("봇").performClick()

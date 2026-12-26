@@ -149,6 +149,35 @@ internal data class SavedConversationRef(
     val sessionId: String,
 )
 
+internal sealed interface StartupRestoreDecision {
+    data object Wait : StartupRestoreDecision
+    data object LockHost : StartupRestoreDecision
+    data class OpenSession(val destination: AppDestination.ProjectSession) : StartupRestoreDecision
+}
+
+internal fun decideStartupRestore(
+    hostId: String?,
+    restoredHostId: String?,
+    snapshotLoaded: Boolean,
+    projects: List<RegisteredProject>,
+    hasDeepLink: Boolean,
+    hasUserActivityOnHome: Boolean,
+    backStackIsRootHome: Boolean,
+    saved: SavedConversationRef?,
+): StartupRestoreDecision {
+    if (hostId.isNullOrBlank() || restoredHostId == hostId) return StartupRestoreDecision.Wait
+    if (hasDeepLink || hasUserActivityOnHome || !backStackIsRootHome) {
+        return StartupRestoreDecision.LockHost
+    }
+    if (!snapshotLoaded) return StartupRestoreDecision.Wait
+    val target = resolveStartupDestination(projects, saved)
+    return if (target is AppDestination.ProjectSession) {
+        StartupRestoreDecision.OpenSession(target)
+    } else {
+        StartupRestoreDecision.LockHost
+    }
+}
+
 internal fun resolveStartupDestination(
     projects: List<RegisteredProject>,
     saved: SavedConversationRef?,

@@ -11,7 +11,7 @@ internal fun ExpiredBotThreadScreen(onBack: () -> Unit, onReconnect: () -> Unit)
         item(key = "header") { BackHeader(onBack = onBack, label = "봇") }
         item(key = "auth-expired") {
             NaraReconnectionNote(
-                draftCleared = false,
+                draftCleared = true,
                 onReconnect = onReconnect,
             )
         }

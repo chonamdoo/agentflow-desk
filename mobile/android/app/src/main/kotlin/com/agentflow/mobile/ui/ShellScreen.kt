@@ -74,14 +74,10 @@ internal fun ShellScreen(
         val width = maxWidth - insets.calculateLeftPadding(direction) - insets.calculateRightPadding(direction)
         val splitProjects = width >= AgentFlowProjectMetrics.splitMinWidth
         val sheetController = remember { NaraSheetController() }
-        BackHandler(
-            enabled = sheetController.activeAlert != null ||
-                sheetController.hasActiveSheet ||
-                sheetController.hasActiveOverlay,
+        ProvideNaraSheetHost(
+            controller = sheetController,
+            backHandler = { enabled, onBack -> BackHandler(enabled = enabled, onBack = onBack) },
         ) {
-            sheetController.handleBack()
-        }
-        ProvideNaraSheetHost(sheetController) {
             ShellScaffold(state, onAction, snackbarHostState, splitProjects, topNotice) { content(splitProjects) }
         }
     }

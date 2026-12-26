@@ -52,13 +52,14 @@ import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.SavedConversationRef
 import com.agentflow.mobile.navigation.SettingsStart
 import com.agentflow.mobile.navigation.ShellAction
+import com.agentflow.mobile.navigation.StartupRestoreDecision
 import com.agentflow.mobile.navigation.TopLevelTab
+import com.agentflow.mobile.navigation.decideStartupRestore
 import com.agentflow.mobile.navigation.dispatchShell
 import com.agentflow.mobile.navigation.ensureShellRoot
 import com.agentflow.mobile.navigation.followActiveHost
 import com.agentflow.mobile.navigation.isSameHostPairing
 import com.agentflow.mobile.navigation.rememberSettingsCloseFor
-import com.agentflow.mobile.navigation.resolveStartupDestination
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
@@ -488,37 +489,54 @@ fun AgentFlowAppShell(
         recordLastConversation(sessionKey.sessionId, sessionKey.projectName)
     }
     var restoredHostId by rememberSaveable { mutableStateOf<String?>(null) }
+    var homeEngagedHostId by rememberSaveable { mutableStateOf<String?>(null) }
+    val engageHome = {
+        activeHost?.id?.let { hostId ->
+            homeEngagedHostId = hostId
+            restoredHostId = hostId
+        }
+    }
     LaunchedEffect(
         activeHost?.id,
-        snapshot?.projects,
+        snapshot,
         realtimeConnected,
         incomingPairingUri,
         incomingQaAnchor,
         incomingNotificationRoute,
         briefingState.input,
+        briefingState.attachments.size,
+        briefingState.isSending,
+        currentKey,
+        homeEngagedHostId,
     ) {
         val hostId = activeHost?.id ?: return@LaunchedEffect
-        if (!realtimeConnected || restoredHostId == hostId) return@LaunchedEffect
-        val projects = snapshot?.projects ?: return@LaunchedEffect
-        if (projects.isEmpty() || projects.all { it.sessions.all { session -> session.isArchived } }) {
-            return@LaunchedEffect
-        }
-        if (incomingPairingUri != null || incomingQaAnchor != null || incomingNotificationRoute != null) {
-            restoredHostId = hostId
-            return@LaunchedEffect
-        }
-        if (briefingState.input.isNotBlank()) return@LaunchedEffect
-        if (backStack.size != 1 || backStack.first() != AppDestination.Home) {
-            restoredHostId = hostId
-            return@LaunchedEffect
-        }
+        if (!realtimeConnected) return@LaunchedEffect
+        val hasActivity = homeEngagedHostId == hostId ||
+            briefingState.input.isNotBlank() ||
+            briefingState.attachments.isNotEmpty() ||
+            briefingState.isSending
+        val hasDeepLink = incomingPairingUri != null || incomingQaAnchor != null || incomingNotificationRoute != null
         val saved = resolvedDevicePrefs.lastConversation(hostId)?.let { (projectId, sessionId) ->
             SavedConversationRef(projectId, sessionId)
         }
-        val target = resolveStartupDestination(projects, saved)
-        if (target is AppDestination.ProjectSession) {
-            restoredHostId = hostId
-            backStack.add(target)
+        when (
+            val decision = decideStartupRestore(
+                hostId = hostId,
+                restoredHostId = restoredHostId,
+                snapshotLoaded = snapshot != null,
+                projects = snapshot?.projects.orEmpty(),
+                hasDeepLink = hasDeepLink,
+                hasUserActivityOnHome = hasActivity,
+                backStackIsRootHome = backStack.size == 1 && backStack.first() == AppDestination.Home,
+                saved = saved,
+            )
+        ) {
+            StartupRestoreDecision.Wait -> Unit
+            StartupRestoreDecision.LockHost -> restoredHostId = hostId
+            is StartupRestoreDecision.OpenSession -> {
+                restoredHostId = hostId
+                backStack.add(decision.destination)
+            }
         }
     }
     var lastHost by remember { mutableStateOf(activeHost) }
@@ -691,8 +709,14 @@ fun AgentFlowAppShell(
                             pendingConfirmCount = pendingConfirmCount,
                             estopActive = snapshot?.estop?.active == true,
                             nowMs = nowMs,
-                            onEdit = briefingViewModel::edit,
-                            onSend = { sid -> briefingViewModel.send(sid, activeProjects) },
+                            onEdit = { text ->
+                                if (text.isNotEmpty()) engageHome()
+                                briefingViewModel.edit(text)
+                            },
+                            onSend = { sid ->
+                                engageHome()
+                                briefingViewModel.send(sid, activeProjects)
+                            },
                             onRetry = {
                                 homeViewModel.refresh()
                                 briefingViewModel.refresh()
@@ -721,13 +745,22 @@ fun AgentFlowAppShell(
                             onReadMaterial = briefingViewModel::recentProjectMaterial,
                             onSelectModel = briefingViewModel::selectModel,
                             projects = activeProjects,
-                            onSelectProjectTarget = briefingViewModel::selectProjectTarget,
+                            onSelectProjectTarget = { targetId ->
+                                engageHome()
+                                briefingViewModel.selectProjectTarget(targetId)
+                            },
                             onConfirmProjectCandidate = briefingViewModel::confirmProjectCandidate,
                             onDismissProjectRequestCard = briefingViewModel::dismissProjectRequestCard,
-                            onAddAttachment = briefingViewModel::addAttachment,
+                            onAddAttachment = { attachment ->
+                                engageHome()
+                                briefingViewModel.addAttachment(attachment)
+                            },
                             onRemoveAttachment = briefingViewModel::removeAttachment,
                             onAttachmentError = briefingViewModel::reportAttachmentError,
-                            onApplyStarter = briefingViewModel::applyStarter,
+                            onApplyStarter = { prompt, mode ->
+                                engageHome()
+                                briefingViewModel.applyStarter(prompt, mode)
+                            },
                             onUndoStarter = briefingViewModel::undoStarter,
                             onDismissUndo = briefingViewModel::dismissUndo,
                             onChoiceSelected = { choice ->
@@ -960,6 +993,7 @@ fun AgentFlowAppShell(
                             projectSessionViewModel.refresh()
                         },
                         onBack = ::pop,
+                        onReconnect = { push(AppDestination.Pairing) },
                         workItemsActions = projectSessionViewModel.workItemsActions,
                         starterActions = projectSessionViewModel.starterActions,
                         recallActions = projectSessionViewModel.recallActions,

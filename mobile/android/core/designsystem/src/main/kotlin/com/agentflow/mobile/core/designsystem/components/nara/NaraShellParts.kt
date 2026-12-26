@@ -64,9 +64,13 @@ val LocalNaraSheetController = staticCompositionLocalOf<NaraSheetController?> { 
 @Composable
 fun ProvideNaraSheetHost(
     controller: NaraSheetController = remember { NaraSheetController() },
+    backHandler: NaraBackHandlerRegistration? = null,
     content: @Composable () -> Unit,
 ) {
-    CompositionLocalProvider(LocalNaraSheetController provides controller) {
+    CompositionLocalProvider(
+        LocalNaraSheetController provides controller,
+        LocalNaraBackHandler provides backHandler,
+    ) {
         Box(modifier = Modifier.fillMaxSize()) {
             content()
             val alert = controller.activeAlert
@@ -296,8 +300,11 @@ fun NaraOverlay(
     val tokens = AgentFlowTokens.colors
     val controller = LocalNaraSheetController.current
     DisposableEffect(controller, overlayId) {
-        controller?.openOverlay(overlayId)
-        onDispose { controller?.closeOverlay(overlayId) }
+        controller?.openOverlay(overlayId, onDismiss)
+        onDispose { controller?.clearOverlaySlot(overlayId) }
+    }
+    LocalNaraBackHandler.current?.invoke(true) {
+        if (controller != null) controller.closeOverlay(overlayId) else onDismiss()
     }
     Column(
         modifier = modifier
@@ -349,22 +356,24 @@ fun NaraSheet(
     var admitted by remember(controller, sheetId) { mutableStateOf(controller == null) }
     DisposableEffect(controller, sheetId) {
         if (controller != null) {
-            admitted = controller.openSheet(sheetId)
+            admitted = controller.openSheet(sheetId, onDismiss)
         }
         onDispose {
             if (controller != null && admitted) {
-                controller.closeSheet(sheetId)
+                controller.clearSheetSlot(sheetId)
             }
         }
     }
     if (!admitted) return
 
+    val dismissAction: () -> Unit = {
+        if (controller != null) controller.closeSheet(sheetId) else onDismiss()
+    }
+    LocalNaraBackHandler.current?.invoke(true, dismissAction)
+
     val tokens = AgentFlowTokens.colors
     AgentFlowModalBottomSheet(
-        onDismissRequest = {
-            controller?.closeSheet(sheetId)
-            onDismiss()
-        },
+        onDismissRequest = dismissAction,
         modifier = modifier.testTag("nara-part-sheet"),
     ) {
         Column(
@@ -390,10 +399,7 @@ fun NaraSheet(
                 NaraHeadIconButton(
                     icon = DsIcons.Close,
                     contentDescription = "닫기",
-                    onClick = {
-                        controller?.closeSheet(sheetId)
-                        onDismiss()
-                    },
+                    onClick = dismissAction,
                 )
             }
             content()
