@@ -230,7 +230,6 @@ public struct SessionWorkItemCreateInput: Sendable, Equatable {
     public let dependsOn: [String]
     public let verbatimConstraint: String?
     public let status: SessionWorkItemStatus
-    public let expectedRevision: Int?
     public let idempotencyKey: String
 
     public init(
@@ -239,7 +238,6 @@ public struct SessionWorkItemCreateInput: Sendable, Equatable {
         dependsOn: [String] = [],
         verbatimConstraint: String? = nil,
         status: SessionWorkItemStatus = .open,
-        expectedRevision: Int? = nil,
         idempotencyKey: String = UUID().uuidString
     ) {
         self.title = title
@@ -247,7 +245,6 @@ public struct SessionWorkItemCreateInput: Sendable, Equatable {
         self.dependsOn = dependsOn
         self.verbatimConstraint = verbatimConstraint
         self.status = status
-        self.expectedRevision = expectedRevision
         self.idempotencyKey = idempotencyKey
     }
 }

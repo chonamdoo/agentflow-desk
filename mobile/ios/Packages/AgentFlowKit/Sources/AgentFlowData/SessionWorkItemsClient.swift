@@ -143,7 +143,6 @@ struct CreateSessionWorkItemRequestDTO: Encodable, Sendable {
     let dependsOn: [String]
     let verbatimConstraint: String?
     let status: String
-    let expectedRevision: Int?
     let idempotencyKey: String
 }
 
@@ -225,7 +224,6 @@ public final class LiveSessionWorkItemsRepository: SessionWorkItemsRepository, S
             dependsOn: input.dependsOn,
             verbatimConstraint: input.verbatimConstraint?.trimmingCharacters(in: .whitespacesAndNewlines),
             status: input.status.rawValue,
-            expectedRevision: input.expectedRevision,
             idempotencyKey: input.idempotencyKey
         )
         let dto: SessionWorkItemMutationResponseDTO = try await execute(write: true) { context in

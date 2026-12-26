@@ -342,11 +342,6 @@ public struct SessionReportedTodoList: Identifiable, Codable, Sendable, Equatabl
     public var totalCount: Int {
         todos.count
     }
-
-    public func closingOuterTurn(to terminalStatus: String) -> SessionReportedTodoList {
-        let resolved = terminalStatus == "interrupted" ? "interrupted" : "completed"
-        return SessionReportedTodoList(id: id, turnId: turnId, status: resolved, todos: todos)
-    }
 }
 
 public enum SessionSubagentLifecycleStatus: String, CaseIterable, Codable, Sendable, Equatable, Hashable {

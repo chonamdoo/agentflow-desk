@@ -1123,7 +1123,7 @@ public struct SessionProgressObservationCard: View {
                 .accessibilityIdentifier("session-active-todo-section")
             }
 
-            if !reportedTodoLists.isEmpty {
+            if case .neverEmitted = planState, !reportedTodoLists.isEmpty {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                     HStack(spacing: AgentFlowSpace.u2) {
                         Text("보고된 진행 체크리스트")

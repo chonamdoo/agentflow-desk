@@ -529,6 +529,13 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
     public let queuedMessages: [QueuedMessageDTO]?
     public let activeTodoPlan: ActiveTodoPlan?
 
+    private enum CodingKeys: String, CodingKey {
+        case session
+        case items
+        case queuedMessages
+        case activeTodoPlan
+    }
+
     public init(
         session: SnapshotResponseDTO.SessionDTO?,
         items: [SessionItemDTO]?,
@@ -539,6 +546,18 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         self.items = items
         self.queuedMessages = queuedMessages
         self.activeTodoPlan = activeTodoPlan
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.session = try container.decodeIfPresent(SnapshotResponseDTO.SessionDTO.self, forKey: .session)
+        self.items = try container.decodeIfPresent([SessionItemDTO].self, forKey: .items)
+        self.queuedMessages = try container.decodeIfPresent([QueuedMessageDTO].self, forKey: .queuedMessages)
+        do {
+            self.activeTodoPlan = try container.decodeIfPresent(ActiveTodoPlan.self, forKey: .activeTodoPlan)
+        } catch {
+            self.activeTodoPlan = nil
+        }
     }
 
     static func isolatingGenuiBlocks(
