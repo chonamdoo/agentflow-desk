@@ -304,8 +304,11 @@ pub async fn try_handle_batch2(
             let decoded_pid = crate::auth::percent_decode(raw_pid);
             if let Err(err) = crate::http_primitives::run_db(ctx.db, move |db| {
                 let mut storage_id = decoded_pid;
-                if let Ok(aliases) = crate::features::read_api::registry::Registry::aliases(db) {
-                    aliases.storage_id(&mut storage_id);
+                match crate::features::read_api::registry::Registry::aliases(db) {
+                    Ok(aliases) => aliases.storage_id(&mut storage_id),
+                    Err(err) => {
+                        eprintln!("skill evaluation settings invalidation failed (aliases): {err}");
+                    }
                 }
                 crate::skill_evaluation::retire_cli_after_tracked_write(&data_dir, db, &storage_id);
                 Ok(())

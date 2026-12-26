@@ -4030,6 +4030,53 @@ async fn skill_evaluation_write_routes_permanently_retire_cli_plan() {
     assert!(after_cc_reapprove["planId"].is_null());
     assert!(after_cc_reapprove["revision"].as_u64().unwrap() > plan2_rev);
 
+    let rev3 = after_cc_reapprove["revision"].as_u64().unwrap();
+    let (status, plan3) = http_req(
+        port,
+        Method::POST,
+        &eval_url,
+        Some(json!({"revision":rev3,"action":"approveprofile"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan3}");
+    let plan3_id = plan3["planId"].as_str().unwrap().to_owned();
+    let plan3_rev = plan3["revision"].as_u64().unwrap();
+
+    let vision_url = format!("/api/projects/{pid}/vision");
+    let (status, _) = http_req(
+        port,
+        Method::PUT,
+        &vision_url,
+        Some(json!({"vision":"# Goals\n- Keep plan"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, after_vision) = http_req(port, Method::GET, &eval_url, None).await;
+    assert_eq!(after_vision["planId"], plan3_id);
+    assert_eq!(after_vision["revision"], plan3_rev);
+
+    let autonomy_url = format!("/api/projects/{pid}/autonomy");
+    let (status, _) = http_req(
+        port,
+        Method::PUT,
+        &autonomy_url,
+        Some(json!({"mode":"assisted"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = http_req(
+        port,
+        Method::PUT,
+        &autonomy_url,
+        Some(json!({"mode":"manual"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, after_autonomy_revert) = http_req(port, Method::GET, &eval_url, None).await;
+    assert!(after_autonomy_revert["plan"].is_null());
+    assert!(after_autonomy_revert["planId"].is_null());
+    assert!(after_autonomy_revert["revision"].as_u64().unwrap() > plan3_rev);
+
     handle.shutdown().await;
     fs::remove_dir_all(root).unwrap();
 }

@@ -55,23 +55,21 @@ pub async fn handle_with_headers(
             state: ctx.state.as_ref(),
         };
         let resp = crate::factory::handle_with_headers(method, path, headers, &factory).await;
-        if !matches!(*method, Method::GET | Method::HEAD)
+        if let Some(target) = factory_tracked_setting_target(method, path)
             && let Some(ref r) = resp
             && r.status().is_success()
         {
             let data_dir = ctx.data_dir.to_path_buf();
-            let raw_pid = path
-                .strip_prefix("/projects/")
-                .and_then(|rest| rest.split_once('/').map(|(id, _)| id))
-                .filter(|id| !id.is_empty())
-                .map(crate::auth::percent_decode);
             if let Err(err) = run_db(ctx.db, move |db| {
-                match raw_pid {
+                match target {
                     Some(mut storage_id) => {
-                        if let Ok(aliases) =
-                            crate::features::read_api::registry::Registry::aliases(db)
-                        {
-                            aliases.storage_id(&mut storage_id);
+                        match crate::features::read_api::registry::Registry::aliases(db) {
+                            Ok(aliases) => aliases.storage_id(&mut storage_id),
+                            Err(err) => {
+                                eprintln!(
+                                    "skill evaluation settings invalidation failed (aliases): {err}"
+                                );
+                            }
                         }
                         crate::skill_evaluation::retire_cli_after_tracked_write(
                             &data_dir,
@@ -93,6 +91,23 @@ pub async fn handle_with_headers(
         return resp;
     }
     None
+}
+
+fn factory_tracked_setting_target(method: &Method, path: &str) -> Option<Option<String>> {
+    if *method == Method::POST && path == "/factory/kill-switch" {
+        return Some(None);
+    }
+    let (raw_pid, sub) = path.strip_prefix("/projects/")?.split_once('/')?;
+    if raw_pid.is_empty() {
+        return None;
+    }
+    matches!(
+        (method, sub),
+        (&Method::PUT, "autonomy")
+            | (&Method::POST, "kill-switch")
+            | (&Method::POST, "factory/resume")
+    )
+    .then(|| Some(crate::auth::percent_decode(raw_pid)))
 }
 
 fn is_workbench_subpath(path: &str) -> bool {
