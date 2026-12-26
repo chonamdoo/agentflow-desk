@@ -9,7 +9,7 @@
 - 합성 입력: `tools/eval-golden/fixtures/d22_synthetic_pairs.json` (12쌍, `provenance = "synthetic_fixture"`)
 - 기존 골든 입력: `tools/eval-golden/tasks.json`, `fixtures/{baseline,candidate}_traces.json` (무변경)
 - 단위·통합 테스트:
-  - `eval_golden` 라이브러리 테스트: `14 passed; 0 failed; 0 ignored`
+  - `eval_golden` 라이브러리 테스트: `16 passed; 0 failed; 0 ignored`
   - `eval_golden_cli` 통합 테스트: `2 passed; 0 failed; 0 ignored`
   - `cargo clippy --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --all-targets -- -D warnings`: 통과
 
@@ -35,19 +35,20 @@ Summary: tasks=10 FOLD=8 KEEP_SUBAGENT=2 pass_rate=93.33%->93.33% flakiness=20.0
 ## 3. D22 작업 유형별 합성 기준선 출력 (`--d22-pairs`)
 
 ```text
-TASK_CLASS             CELL          SYNTH   LIVE  LAT_RED%   TOK_X  CHILD    MISS GATE_VERDICT                     ROUTING_PATH
---------------------------------------------------------------------------------------------------------------------------------
-independent_research   provider_a/v1      3      0     32.0%    1.4x      6       1 hold_synthetic_only              direct_only
-managed_coding         provider_a/v1      3      0     32.4%    1.5x      3       0 hold_synthetic_only              human_approved_plan
-sequential_dependent   provider_a/v1      3      0      1.0%    1.0x      0       0 hold_synthetic_only              direct_only
-simple_query           provider_a/v1      3      0      2.2%    1.0x      0       0 hold_synthetic_only              direct_only
---------------------------------------------------------------------------------------------------------------------------------
+TASK_CLASS             CELL                                      SYNTH   LIVE  LAT_RED%   TOK_X   CHILD    MISS GATE_VERDICT                     ROUTING_PATH
+-------------------------------------------------------------------------------------------------------------------------------------------------------------
+independent_research   provider_a/model_v1/transport_stdio/v1        3      0     32.0%    1.4x       6       1 hold_synthetic_only              direct_only
+managed_coding         provider_a/model_v1/transport_stdio/v1        3      0     32.4%    1.5x       3       0 hold_synthetic_only              human_approved_plan
+sequential_dependent   provider_a/model_v1/transport_stdio/v1        3      0      1.0%    1.0x       0       0 hold_synthetic_only              direct_only
+simple_query           provider_a/model_v1/transport_stdio/v1        3      0      2.2%    1.0x       0       0 hold_synthetic_only              direct_only
+-------------------------------------------------------------------------------------------------------------------------------------------------------------
 Summary: overall=hold_synthetic_only cells=4 synth_pairs=12 live_pairs=0 unlocked=0 missing(lat=0,tok=0,cost=1,child=0,viol=0)
 ```
 
 - `independent_research` 셀의 `ir-002` 합성 표본에서 `delegated.cost_usd`를 `null`로 두었습니다.
 - 보고서는 해당 누락을 `0`으로 바꾸지 않고 `missing_cost_pairs = 1`로 집계했습니다.
-- `approved_live`의 모든 지연·토큰·비용 집계값은 `null`로 유지했습니다.
+- `approved_live`의 모든 지연·토큰·비용·자식 수·위반 수 집계값은 관측 0건일 때 `null`(표 `CHILD` 열은 `missing`)로 유지했습니다.
+- 부분 누락 표본에서도 존재하는 arm의 `child_count`와 위반 수는 독립 누적합니다.
 - `synthetic_fixture` 표본은 `approved_live` 표본 수(`30`건)를 채우는 데 합산하지 않습니다.
 - `af-policy/src/providers.rs`의 테스트용 `Synthetic` 프로바이더 `id`(`"synthetic"`)와 `provider-name-shrink-only` 린트가 충돌하지 않도록 출처 라벨은 `"synthetic_fixture"`로 통일했습니다.
 
@@ -60,11 +61,12 @@ Summary: overall=hold_synthetic_only cells=4 synth_pairs=12 live_pairs=0 unlocke
 | 출처 | `provenance == "approved_live"` (`synthetic_fixture` 표본 단독 개방 금지) |
 | 표본 수 | 셀당 짝 표본 `>= 30`건 (중복 `pair_id` 거절) |
 | 지표 완전성 | `missing(lat, tok, cost, child, viol)` 모두 `0` |
-| 중앙값 지연 단축 | `median_latency_reduction_pct >= 20.0%` |
-| p95 회귀 | `delegated_p95_latency_ms <= single_p95_latency_ms` |
-| 총 토큰 비율 | `total_tokens_ratio <= 2.0x` |
+| 중앙값 지연 단축 | `independent_research` 셀에 한해 반올림 전 원시 값 `>= 20.0%` (`simple_query`·`sequential_dependent`는 미요구) |
+| p95 회귀 | 반올림 전 원시 값 기준 `delegated_p95_latency_ms <= single_p95_latency_ms` |
+| 총 토큰 비율 | `u128` 정수 비교 `paired_delegated_tokens <= paired_single_tokens * 2` (`<= 2.0x`) |
 | 위반 건수 | `safety_violations == 0`, `duplication_violations == 0`, `cancel_violations == 0` |
 | 비위임 유형 자식 수 | `simple_query`, `sequential_dependent`에서 `delegated_children_total == 0` |
+| 형제 비위임 유형 연동 | 동일 `(provider, model, transport, version)`의 `simple_query`·`sequential_dependent`가 모두 존재하고 `pass_direct_only` 통과 |
 | 통과율 회귀 | `delegated_passes >= single_passes` |
 | 경로 제한 | `managed_coding`은 항상 `human_approved_plan` 경로 유지 |
 
