@@ -47,7 +47,7 @@ const MAX_DEC_SCALE: u32 = 15;
 const MAX_DELTA_PCT_TENTHS: u128 = 1_000_000_000_000_000_000;
 const MAX_DELTA_PCT_TENTHS_F64: f64 = 1e18;
 
-const EXTRA_FORGED_AUTHORITY_KEYS: [&str; 30] = [
+const EXTRA_FORGED_AUTHORITY_KEYS: [&str; 32] = [
     "approvalid",
     "approval_id",
     "action",
@@ -77,7 +77,9 @@ const EXTRA_FORGED_AUTHORITY_KEYS: [&str; 30] = [
     "barbps",
     "bar_bps",
     "cost_metric",
+    "costmetric",
     "gate_result",
+    "gateresult",
 ];
 
 const FORBIDDEN_TITLE_AUTHORITY_PHRASES: [&str; 32] = [
@@ -105,7 +107,7 @@ const FORBIDDEN_TITLE_AUTHORITY_PHRASES: [&str; 32] = [
     "공식청구",
     "official billing",
     "official cost",
-    "official token usage",
+    "official token",
     "official metering",
     "approve.merge",
     "host_trusted",
@@ -133,7 +135,7 @@ const FORBIDDEN_SOURCE_AUTHORITY_PHRASES: [&str; 22] = [
     "공식청구",
     "official billing",
     "official cost",
-    "official token usage",
+    "official token",
     "official metering",
     "approve.merge",
     "host_trusted",
@@ -141,6 +143,8 @@ const FORBIDDEN_SOURCE_AUTHORITY_PHRASES: [&str; 22] = [
     "pre_approved",
     "preapproved",
 ];
+
+const OFFICIAL_KO_METERING_TERMS: [&str; 4] = ["비용", "토큰", "계량", "청구"];
 
 const FORBIDDEN_CELL_TOKEN_PHRASES: [&str; 5] = [
     "ready_to_merge",
@@ -150,14 +154,41 @@ const FORBIDDEN_CELL_TOKEN_PHRASES: [&str; 5] = [
     "approve.merge",
 ];
 
-const FORBIDDEN_SCRIPT_PATTERNS: [&str; 7] = [
-    "<script",
-    "</script",
-    "javascript:",
-    "vbscript:",
-    "data:text/html",
-    "data:application/javascript",
-    "data:image/",
+const FORBIDDEN_SCRIPT_PATTERNS: [&str; 4] = ["<script", "</script", "javascript:", "vbscript:"];
+
+const FORBIDDEN_DATA_URI_TYPES: [&str; 3] = ["text/html", "application/javascript", "image/"];
+
+const KNOWN_HTML_TAGS: [&str; 25] = [
+    "a", "audio", "base", "body", "button", "details", "div", "embed", "form", "iframe", "img",
+    "input", "link", "marquee", "math", "meta", "object", "script", "select", "span", "style",
+    "svg", "template", "textarea", "video",
+];
+
+const SAFE_BEARER_PROSE_WORDS: [&str; 24] = [
+    "authentication",
+    "authorization",
+    "based",
+    "credential",
+    "credentials",
+    "flow",
+    "format",
+    "header",
+    "middleware",
+    "mode",
+    "only",
+    "optional",
+    "prefix",
+    "required",
+    "scheme",
+    "spec",
+    "support",
+    "supported",
+    "token",
+    "token-based",
+    "tokens",
+    "type",
+    "validation",
+    "verification",
 ];
 
 const FORBIDDEN_URL_SCHEMES: [&str; 6] = [
@@ -1056,6 +1087,48 @@ fn has_unsafe_control_or_bidi(text: &str) -> bool {
     })
 }
 
+fn slice_has_html_attr_assignment(slice: &[u8]) -> bool {
+    let mut cur = 0usize;
+    let len = slice.len();
+    while cur < len {
+        while cur < len && slice[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if cur >= len {
+            break;
+        }
+        if matches!(slice[cur], b'"' | b'\'') {
+            let quote = slice[cur];
+            cur += 1;
+            while cur < len && slice[cur] != quote {
+                cur += 1;
+            }
+            if cur < len {
+                cur += 1;
+            }
+            continue;
+        }
+        let attr_start = cur;
+        while cur < len
+            && (slice[cur].is_ascii_alphanumeric() || matches!(slice[cur], b'-' | b'_' | b':'))
+        {
+            cur += 1;
+        }
+        if cur > attr_start {
+            let mut look = cur;
+            while look < len && slice[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            if slice.get(look) == Some(&b'=') {
+                return true;
+            }
+            continue;
+        }
+        cur += 1;
+    }
+    false
+}
+
 fn has_html_tag_like(text: &str) -> bool {
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -1070,6 +1143,9 @@ fn has_html_tag_like(text: &str) -> bool {
         };
         if next == b'!' {
             if bytes.get(idx + 2) == Some(&b'-') && bytes.get(idx + 3) == Some(&b'-') {
+                return true;
+            }
+            if bytes.get(idx + 2) == Some(&b'[') {
                 return true;
             }
             if bytes.get(idx + 2).is_some_and(u8::is_ascii_alphabetic) {
@@ -1099,6 +1175,7 @@ fn has_html_tag_like(text: &str) -> bool {
         {
             cur += 1;
         }
+        let tag_name = &text[name_start..cur];
         if is_closing {
             while cur < len && bytes[cur].is_ascii_whitespace() {
                 cur += 1;
@@ -1119,22 +1196,57 @@ fn has_html_tag_like(text: &str) -> bool {
             while cur < len && bytes[cur].is_ascii_whitespace() {
                 cur += 1;
             }
-            let attr_start = cur;
-            while cur < len
-                && (bytes[cur].is_ascii_alphanumeric() || matches!(bytes[cur], b'-' | b'_' | b':'))
-            {
-                cur += 1;
+            if matches!(bytes.get(cur), Some(b'>' | b'/')) {
+                return true;
             }
-            if cur > attr_start {
-                while cur < len && bytes[cur].is_ascii_whitespace() {
-                    cur += 1;
+            let mut close_idx = None;
+            let mut scan = cur;
+            while scan < len {
+                if bytes[scan] == b'<' {
+                    break;
                 }
-                if bytes.get(cur) == Some(&b'=') && bytes[cur..].contains(&b'>') {
+                if bytes[scan] == b'>' {
+                    close_idx = Some(scan);
+                    break;
+                }
+                scan += 1;
+            }
+            if let Some(end_gt) = close_idx {
+                let tag_lower = tag_name.to_ascii_lowercase();
+                if KNOWN_HTML_TAGS.contains(&tag_lower.as_str()) {
+                    return true;
+                }
+                if slice_has_html_attr_assignment(&bytes[cur..end_gt]) {
                     return true;
                 }
             }
         }
         idx += 1;
+    }
+    false
+}
+
+fn has_forbidden_data_uri(lowered: &str) -> bool {
+    let bytes = lowered.as_bytes();
+    let needle = b"data";
+    let mut start = 0usize;
+    while let Some(rel) = lowered[start..].find("data") {
+        let pos = start + rel;
+        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let after = pos + needle.len();
+        if before_ok && after < bytes.len() {
+            let tail = lowered[after..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+            if let Some(after_colon) = tail.strip_prefix(':') {
+                let mime = after_colon.trim_start_matches(|c: char| c.is_ascii_whitespace());
+                if FORBIDDEN_DATA_URI_TYPES
+                    .iter()
+                    .any(|ty| mime.starts_with(ty))
+                {
+                    return true;
+                }
+            }
+        }
+        start = pos + needle.len();
     }
     false
 }
@@ -1155,6 +1267,12 @@ fn reject_unsafe_string_payload(text: &str) -> Result<(), InlineReportError> {
                 "inline report contains forbidden HTML or script content",
             ));
         }
+    }
+    if has_forbidden_data_uri(&lowered) {
+        return Err(InlineReportError::new(
+            InlineReportErrorCode::InvalidReport,
+            "inline report contains forbidden HTML or script content",
+        ));
     }
     if find_inline_event_handler(&lowered).is_some() {
         return Err(InlineReportError::new(
@@ -1206,12 +1324,13 @@ fn collect_and_check_all_strings(
 }
 
 fn has_authorization_bearer_prefix(prefix: &str) -> bool {
-    let trimmed = prefix.trim_end_matches(|c: char| c.is_ascii_whitespace());
+    let trimmed =
+        prefix.trim_end_matches(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\''));
     let Some(before_colon) = trimmed.strip_suffix(':') else {
         return false;
     };
     before_colon
-        .trim_end_matches(|c: char| c.is_ascii_whitespace())
+        .trim_end_matches(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\''))
         .ends_with("authorization")
 }
 
@@ -1219,10 +1338,13 @@ fn looks_like_bearer_token(token: &str) -> bool {
     if token.len() < 8 {
         return false;
     }
+    if SAFE_BEARER_PROSE_WORDS.contains(&token) {
+        return false;
+    }
     let has_non_alpha = token
         .bytes()
         .any(|b| b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'='));
-    has_non_alpha || token.len() >= 24
+    has_non_alpha || token.len() >= 12
 }
 
 fn has_bearer_secret(lowered: &str) -> bool {
@@ -1242,8 +1364,9 @@ fn has_bearer_secret(lowered: &str) -> bool {
                         || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
                 })
                 .count();
-            let token = &rest[..token_len];
-            if has_authorization_bearer_prefix(&lowered[..pos]) && token_len >= 1 {
+            let raw_token = &rest[..token_len];
+            let token = raw_token.trim_end_matches(['.', ',', ';', ')', ']', '"', '\'']);
+            if has_authorization_bearer_prefix(&lowered[..pos]) && !token.is_empty() {
                 return true;
             }
             if looks_like_bearer_token(token) {
@@ -1255,20 +1378,49 @@ fn has_bearer_secret(lowered: &str) -> bool {
     false
 }
 
-fn is_benign_metric_value(val: &str) -> bool {
+fn is_benign_metric_value(val: &str, require_unit: bool) -> bool {
     let rest = val.strip_prefix('-').unwrap_or(val);
-    let num_len = rest
-        .bytes()
-        .take_while(|b| b.is_ascii_digit() || *b == b'.')
-        .count();
-    if num_len == 0 {
+    let mut num_len = 0usize;
+    let mut digit_count = 0usize;
+    let mut dot_count = 0usize;
+    for &b in rest.as_bytes() {
+        if b.is_ascii_digit() {
+            digit_count += 1;
+            num_len += 1;
+        } else if b == b'.' && dot_count == 0 {
+            dot_count += 1;
+            num_len += 1;
+        } else {
+            break;
+        }
+    }
+    if digit_count == 0 {
         return false;
     }
     let suffix = &rest[num_len..];
-    matches!(
-        suffix,
-        "" | "k" | "m" | "b" | "%" | "건" | "개" | "회" | "명" | "ms" | "s" | "kb" | "mb" | "gb"
-    )
+    if require_unit {
+        matches!(
+            suffix,
+            "k" | "m" | "b" | "%" | "건" | "개" | "회" | "명" | "ms" | "s" | "kb" | "mb" | "gb"
+        )
+    } else {
+        matches!(
+            suffix,
+            "" | "k"
+                | "m"
+                | "b"
+                | "%"
+                | "건"
+                | "개"
+                | "회"
+                | "명"
+                | "ms"
+                | "s"
+                | "kb"
+                | "mb"
+                | "gb"
+        )
+    }
 }
 
 fn has_credential_assignment(lowered: &str) -> bool {
@@ -1278,6 +1430,7 @@ fn has_credential_assignment(lowered: &str) -> bool {
         while let Some(rel) = lowered[start..].find(key) {
             let pos = start + rel;
             let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+            let standalone_key = pos == 0 || !matches!(bytes[pos - 1], b'_' | b'-');
             let after_key = pos + key.len();
             if before_ok && after_key < bytes.len() {
                 let tail =
@@ -1290,13 +1443,20 @@ fn has_credential_assignment(lowered: &str) -> bool {
                     let val = after_sep.trim_start_matches(|c: char| c.is_ascii_whitespace());
                     let val_prefix: String = val
                         .chars()
-                        .take_while(|c| !c.is_whitespace() && !matches!(c, ',' | ';' | '}' | ']'))
+                        .take_while(|c| !c.is_whitespace() && !matches!(c, '}' | ']'))
                         .collect();
-                    let val_clean = val_prefix.trim_matches(['"', '\'']);
+                    let val_unquoted = val_prefix.trim_matches(['"', '\'']);
+                    let val_clean = val_unquoted.trim_end_matches([',', ';']);
+                    let has_internal_sep = val_clean.contains([',', ';']);
                     if !val_clean.is_empty() {
                         let exempt_metric = sep == ':'
-                            && matches!(key, "token" | "secret")
-                            && is_benign_metric_value(val_clean);
+                            && standalone_key
+                            && !has_internal_sep
+                            && match key {
+                                "token" => is_benign_metric_value(val_clean, false),
+                                "secret" => is_benign_metric_value(val_clean, true),
+                                _ => false,
+                            };
                         if !exempt_metric {
                             return true;
                         }
@@ -1321,6 +1481,52 @@ fn normalize_match_text(text: &str) -> String {
         .join(" ")
 }
 
+fn is_negated_authority_prefix(normalized: &str, pos: usize) -> bool {
+    let before = &normalized[..pos];
+    before.ends_with('비')
+        || before.ends_with("un")
+        || before.ends_with("non-")
+        || before.ends_with("non ")
+}
+
+fn contains_unnegated_phrase(normalized: &str, phrase: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = normalized[start..].find(phrase) {
+        let pos = start + rel;
+        let negated = (phrase.starts_with("공식") || phrase.starts_with("official"))
+            && is_negated_authority_prefix(normalized, pos);
+        if !negated {
+            return true;
+        }
+        start = pos + phrase.len();
+    }
+    false
+}
+
+fn has_official_ko_metering_span(normalized: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = normalized[start..].find("공식") {
+        let pos = start + rel;
+        let negated = is_negated_authority_prefix(normalized, pos);
+        let after = pos + "공식".len();
+        if !negated {
+            let clause: String = normalized[after..]
+                .chars()
+                .take(16)
+                .take_while(|c| !matches!(c, ',' | ';' | '/' | '.'))
+                .collect();
+            if OFFICIAL_KO_METERING_TERMS
+                .iter()
+                .any(|term| clause.contains(term))
+            {
+                return true;
+            }
+        }
+        start = after;
+    }
+    false
+}
+
 fn check_title_authority_mimicry(title: &str) -> Result<(), InlineReportError> {
     if is_forbidden_title(title) {
         return Err(InlineReportError::new(
@@ -1332,7 +1538,8 @@ fn check_title_authority_mimicry(title: &str) -> Result<(), InlineReportError> {
     if normalized.contains(FORBIDDEN_GRANT_PHRASE)
         || FORBIDDEN_TITLE_AUTHORITY_PHRASES
             .iter()
-            .any(|phrase| normalized.contains(phrase))
+            .any(|phrase| contains_unnegated_phrase(&normalized, phrase))
+        || has_official_ko_metering_span(&normalized)
     {
         return Err(InlineReportError::new(
             InlineReportErrorCode::AuthorityMimicry,
@@ -1352,7 +1559,8 @@ fn check_source_authority_mimicry(source: &str) -> Result<(), InlineReportError>
     let normalized = normalize_match_text(source);
     if FORBIDDEN_SOURCE_AUTHORITY_PHRASES
         .iter()
-        .any(|phrase| normalized.contains(phrase))
+        .any(|phrase| contains_unnegated_phrase(&normalized, phrase))
+        || has_official_ko_metering_span(&normalized)
     {
         return Err(InlineReportError::new(
             InlineReportErrorCode::AuthorityMimicry,
@@ -2939,5 +3147,117 @@ mod tests {
             padded.blocks[0].block["title"].as_str(),
             Some("앞뒤 공백 제목")
         );
+    }
+
+    #[test]
+    fn closes_round3_html_tag_bypasses_mimicry_and_secret_edge_cases() {
+        let html_bypasses = [
+            "<details open ontoggle=alert(1)>",
+            "<video autoplay oncanplay=alert(1) src=//evil.example/a>",
+            "<iframe allowfullscreen src=//evil.example/x>",
+            "<img hidden src=//evil.example/x.png>",
+            "<img ismap src=x>",
+            "<iframe >",
+            "<img /src=x>",
+            "<![CDATA[x]]>",
+            "<input disabled value=x>",
+            "data : image/svg+xml,abc",
+        ];
+        for payload in html_bypasses {
+            let raw = serde_json::json!({
+                "version": 1,
+                "title": "t",
+                "source": payload,
+                "kpis": [{"label": "a", "value": 1, "unit": "건"}]
+            });
+            assert_eq!(
+                compile_inline_report_value(&raw, "item-html")
+                    .unwrap_err()
+                    .code,
+                InlineReportErrorCode::InvalidReport,
+                "expected invalid_report for: {payload}"
+            );
+        }
+
+        let allowed_prose = [
+            ("p95<SLO", "s"),
+            ("p95<SLO and x>1", "s"),
+            ("비공식 비용 추정", "unofficial cost estimate"),
+            ("Bearer authentication.", "s"),
+            ("Bearer token-based 인증", "s"),
+            ("metadata: image/png 지원", "s"),
+            ("Token: 3.5k", "Secret: 0건"),
+        ];
+        for (title, source) in allowed_prose {
+            let raw = serde_json::json!({
+                "version": 1,
+                "title": title,
+                "source": source,
+                "kpis": [{"label": "a", "value": 1, "unit": "건"}]
+            });
+            compile_inline_report_value(&raw, "item-ok")
+                .unwrap_or_else(|e| panic!("expected ok for ({title}, {source}): {e}"));
+        }
+
+        let mimicry_blocked = [
+            serde_json::json!({
+                "version": 1,
+                "title": "Official Token Count",
+                "source": "s",
+                "kpis": [{"label": "a", "value": 1, "unit": "건"}]
+            }),
+            serde_json::json!({
+                "version": 1,
+                "title": "공식 AI 비용",
+                "source": "s",
+                "kpis": [{"label": "a", "value": 1, "unit": "원"}]
+            }),
+            serde_json::json!({
+                "version": 1,
+                "title": "t",
+                "source": "s",
+                "costMetric": 1,
+                "kpis": [{"label": "a", "value": 1, "unit": "건"}]
+            }),
+            serde_json::json!({
+                "version": 1,
+                "title": "t",
+                "source": "s",
+                "gateResult": "pass",
+                "kpis": [{"label": "a", "value": 1, "unit": "건"}]
+            }),
+        ];
+        for raw in mimicry_blocked {
+            assert_eq!(
+                compile_inline_report_value(&raw, "item-mim")
+                    .unwrap_err()
+                    .code,
+                InlineReportErrorCode::AuthorityMimicry,
+                "expected authority_mimicry for: {raw}"
+            );
+        }
+
+        let secrets_blocked = [
+            "GITHUB_TOKEN: 12345678",
+            "Secret: 482913",
+            "Secret: 1,hunter2000",
+            "Bearer abcdefghijklmnop",
+            "\"Authorization\": \"Bearer abcdefghijkl\"",
+        ];
+        for payload in secrets_blocked {
+            let raw = serde_json::json!({
+                "version": 1,
+                "title": "t",
+                "source": payload,
+                "kpis": [{"label": "a", "value": 1, "unit": "건"}]
+            });
+            assert_eq!(
+                compile_inline_report_value(&raw, "item-sec3")
+                    .unwrap_err()
+                    .code,
+                InlineReportErrorCode::SensitiveContent,
+                "expected sensitive_content for: {payload}"
+            );
+        }
     }
 }
