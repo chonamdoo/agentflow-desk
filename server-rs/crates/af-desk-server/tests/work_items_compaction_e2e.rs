@@ -4923,3 +4923,700 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
     drop(srv);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn d23_s2a2_session_todos_rest_lifecycle_snapshot_and_rejections_e2e() {
+    let root = unique_temp_dir("d23-s2a2-todos");
+    let cwd = root.join("workspace");
+    fs::create_dir_all(&cwd).expect("workspace dir");
+    let (fake_claude, _, _) = write_recording_fake_claude(&root);
+    let srv = spawn_server_subprocess(&root, &fake_claude, false).await;
+
+    let (st_missing_get, missing_get) = http_req(
+        srv.port,
+        Method::GET,
+        "/api/sessions/nonexistent-session/todos",
+        None,
+    )
+    .await
+    .expect("missing session get todos");
+    assert_eq!(st_missing_get, StatusCode::NOT_FOUND, "{missing_get}");
+    assert_eq!(missing_get["error"]["code"], "session_not_found");
+
+    let (st_missing_hist, missing_hist) = http_req(
+        srv.port,
+        Method::GET,
+        "/api/sessions/nonexistent-session/todos/history",
+        None,
+    )
+    .await
+    .expect("missing session get todos history");
+    assert_eq!(st_missing_hist, StatusCode::NOT_FOUND, "{missing_hist}");
+    assert_eq!(missing_hist["error"]["code"], "session_not_found");
+
+    let (st_missing_put, missing_put) = http_req(
+        srv.port,
+        Method::PUT,
+        "/api/sessions/nonexistent-session/todos",
+        Some(json!({
+            "envelope": {
+                "sessionId": "nonexistent-session",
+                "rootThreadId": "thr-missing",
+                "turnId": "turn-1",
+                "attemptId": "att-1",
+                "generation": 1,
+                "planId": "plan-1",
+                "source": "native_tool",
+                "operationId": "op-missing",
+                "baseRevision": 0,
+                "semantics": "replace_complete",
+                "entries": [],
+                "remove": [],
+                "completeInput": true,
+                "confirmed": true,
+                "correlationId": "corr-missing"
+            }
+        })),
+    )
+    .await
+    .expect("missing session put todos");
+    assert_eq!(st_missing_put, StatusCode::NOT_FOUND, "{missing_put}");
+    assert_eq!(missing_put["error"]["code"], "session_not_found");
+
+    let (st_sess, created) = http_req(
+        srv.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "role": "worker",
+            "cwd": cwd.to_str().unwrap(),
+            "title": "D23 S2A-2 todos session"
+        })),
+    )
+    .await
+    .expect("create session");
+    assert_eq!(st_sess, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().unwrap().to_string();
+    let root_thread_id = created["rootThreadId"]
+        .as_str()
+        .unwrap_or("thr-root")
+        .to_string();
+
+    let (st_init, init_todos) = http_req(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/todos"),
+        None,
+    )
+    .await
+    .expect("initial get todos");
+    assert_eq!(st_init, StatusCode::OK, "{init_todos}");
+    assert_eq!(init_todos["sessionId"], sid);
+    assert!(
+        init_todos
+            .as_object()
+            .unwrap()
+            .contains_key("activeTodoPlan")
+            && init_todos["activeTodoPlan"].is_null(),
+        "{init_todos}"
+    );
+    assert_eq!(init_todos["entryTimestamps"], json!([]));
+    assert_eq!(init_todos["completionAuthority"], "session_todo_plan");
+    assert_eq!(init_todos["isRunDoneTruth"], false);
+
+    let (st_post_method, _) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/todos"),
+        Some(json!({
+            "envelope": {
+                "sessionId": sid,
+                "rootThreadId": root_thread_id,
+                "turnId": "turn-post",
+                "attemptId": "att-post",
+                "generation": 1,
+                "planId": "plan-post",
+                "source": "native_tool",
+                "operationId": "op-post",
+                "baseRevision": 0,
+                "semantics": "clear",
+                "entries": [],
+                "remove": [],
+                "completeInput": true,
+                "confirmed": true,
+                "correlationId": "corr-post"
+            }
+        })),
+    )
+    .await
+    .expect("post todos method rejected");
+    assert!(
+        st_post_method == StatusCode::NOT_FOUND || st_post_method == StatusCode::METHOD_NOT_ALLOWED,
+        "POST must not be accepted: {st_post_method}"
+    );
+
+    let (st_client_mode, client_mode) = http_req(
+        srv.port,
+        Method::PUT,
+        &format!("/api/sessions/{sid}/todos"),
+        Some(json!({
+            "trackingMode": "native_structured_plan_tool",
+            "envelope": {
+                "sessionId": sid,
+                "rootThreadId": root_thread_id,
+                "turnId": "turn-1",
+                "attemptId": "att-1",
+                "generation": 1,
+                "planId": "plan-1",
+                "source": "native_tool",
+                "operationId": "op-client-mode",
+                "baseRevision": 0,
+                "semantics": "clear",
+                "entries": [],
+                "remove": [],
+                "completeInput": true,
+                "confirmed": true,
+                "correlationId": "corr-client-mode"
+            }
+        })),
+    )
+    .await
+    .expect("client trackingMode rejected");
+    assert_eq!(st_client_mode, StatusCode::BAD_REQUEST, "{client_mode}");
+    assert_eq!(client_mode["error"]["code"], "invalid_todo_payload");
+
+    let (st_unknown_field, unknown_field) = http_req(
+        srv.port,
+        Method::PUT,
+        &format!("/api/sessions/{sid}/todos"),
+        Some(json!({
+            "envelope": {
+                "sessionId": sid,
+                "rootThreadId": root_thread_id,
+                "turnId": "turn-1",
+                "attemptId": "att-1",
+                "generation": 1,
+                "planId": "plan-1",
+                "source": "native_tool",
+                "operationId": "op-unknown",
+                "baseRevision": 0,
+                "semantics": "clear",
+                "entries": [],
+                "remove": [],
+                "completeInput": true,
+                "confirmed": true,
+                "correlationId": "corr-unknown",
+                "markRunDone": true
+            }
+        })),
+    )
+    .await
+    .expect("unknown field rejection");
+    assert_eq!(st_unknown_field, StatusCode::BAD_REQUEST, "{unknown_field}");
+    assert_eq!(unknown_field["error"]["code"], "invalid_todo_payload");
+
+    let (st_mismatch, mismatch) = http_req(
+        srv.port,
+        Method::PUT,
+        &format!("/api/sessions/{sid}/todos"),
+        Some(json!({
+            "envelope": {
+                "sessionId": "other-session",
+                "rootThreadId": root_thread_id,
+                "turnId": "turn-1",
+                "attemptId": "att-1",
+                "generation": 1,
+                "planId": "plan-1",
+                "source": "native_tool",
+                "operationId": "op-mismatch",
+                "baseRevision": 0,
+                "semantics": "clear",
+                "entries": [],
+                "remove": [],
+                "completeInput": true,
+                "confirmed": true,
+                "correlationId": "corr-mismatch"
+            }
+        })),
+    )
+    .await
+    .expect("session scope mismatch");
+    assert_eq!(st_mismatch, StatusCode::BAD_REQUEST, "{mismatch}");
+    assert_eq!(mismatch["error"]["code"], "todo_session_scope_mismatch");
+
+    let replace_payload = json!({
+        "envelope": {
+            "sessionId": sid,
+            "rootThreadId": root_thread_id,
+            "turnId": "turn-1",
+            "attemptId": "att-1",
+            "generation": 1,
+            "planId": "plan-1",
+            "source": "native_tool",
+            "sourceCursor": "seq-10",
+            "operationId": "op-replace-1",
+            "baseRevision": 0,
+            "semantics": "replace_complete",
+            "entries": [
+                {
+                    "entryId": "e1",
+                    "nativeId": "n1",
+                    "position": 0,
+                    "entryRevision": 1,
+                    "text": "Inspect protocol crate",
+                    "status": "completed",
+                    "source": "native_tool"
+                },
+                {
+                    "entryId": "e2",
+                    "position": 1,
+                    "entryRevision": 1,
+                    "text": "Add route handlers",
+                    "status": "in_progress",
+                    "source": "native_tool"
+                }
+            ],
+            "remove": [],
+            "completeInput": true,
+            "confirmed": true,
+            "correlationId": "corr-1"
+        }
+    });
+
+    let (st_create, created_todo) = http_req(
+        srv.port,
+        Method::PUT,
+        &format!("/api/sessions/{sid}/todos"),
+        Some(replace_payload.clone()),
+    )
+    .await
+    .expect("create todo plan");
+    assert_eq!(st_create, StatusCode::CREATED, "{created_todo}");
+    assert_eq!(created_todo["changed"], true);
+    assert_eq!(created_todo["deduplicated"], false);
+    assert_eq!(created_todo["activeCount"], 2);
+    assert_eq!(created_todo["trackingMode"], "native_structured_plan_tool");
+    assert_eq!(created_todo["activeTodoPlan"]["planRevision"], 1);
+    assert_eq!(created_todo["isRunDoneTruth"], false);
+
+    let (st_replay, replayed) = http_req(
+        srv.port,
+        Method::PUT,
+        &format!("/api/sessions/{sid}/todos"),
+        Some(replace_payload),
+    )
+    .await
+    .expect("replay todo plan");
+    assert_eq!(st_replay, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed["deduplicated"], true);
+    assert_eq!(replayed["seq"], created_todo["seq"]);
+
+    let (st_idemp_err, idemp_err) = http_req(
+        srv.port,
+        Method::PUT,
+        &format!("/api/sessions/{sid}/todos"),
+        Some(json!({
+            "envelope": {
+                "sessionId": sid,
+                "rootThreadId": root_thread_id,
+                "turnId": "turn-1",
+                "attemptId": "att-1",
+                "generation": 1,
+                "planId": "plan-1",
+                "source": "native_tool",
+                "operationId": "op-replace-1",
+                "baseRevision": 0,
+                "semantics": "clear",
+                "entries": [],
+                "remove": [],
+                "completeInput": true,
+                "confirmed": true,
+                "correlationId": "corr-1-diff"
+            }
+        })),
+    )
+    .await
+    .expect("idempotency mismatch");
+    assert_eq!(st_idemp_err, StatusCode::CONFLICT, "{idemp_err}");
+    assert_eq!(idemp_err["error"]["code"], "todo_idempotency_mismatch");
+
+    let (st_writer_err, writer_err) = http_req(
+        srv.port,
+        Method::PUT,
+        &format!("/api/sessions/{sid}/todos"),
+        Some(json!({
+            "envelope": {
+                "sessionId": sid,
+                "rootThreadId": root_thread_id,
+                "turnId": "turn-1",
+                "attemptId": "att-1",
+                "generation": 1,
+                "planId": "plan-1",
+                "source": "fallback_mcp",
+                "operationId": "op-wrong-writer",
+                "baseRevision": 1,
+                "semantics": "clear",
+                "entries": [],
+                "remove": [],
+                "completeInput": true,
+                "confirmed": true,
+                "correlationId": "corr-wrong-writer"
+            }
+        })),
+    )
+    .await
+    .expect("single writer mismatch");
+    assert_eq!(st_writer_err, StatusCode::CONFLICT, "{writer_err}");
+    assert_eq!(writer_err["error"]["code"], "todo_single_writer_conflict");
+
+    let (st_rev, rev_err) = http_req(
+        srv.port,
+        Method::PUT,
+        &format!("/api/sessions/{sid}/todos"),
+        Some(json!({
+            "envelope": {
+                "sessionId": sid,
+                "rootThreadId": root_thread_id,
+                "turnId": "turn-2",
+                "attemptId": "att-2",
+                "generation": 1,
+                "planId": "plan-1",
+                "source": "native_tool",
+                "operationId": "op-stale-rev",
+                "baseRevision": 0,
+                "semantics": "clear",
+                "entries": [],
+                "remove": [],
+                "completeInput": true,
+                "confirmed": true,
+                "correlationId": "corr-stale"
+            }
+        })),
+    )
+    .await
+    .expect("stale revision conflict");
+    assert_eq!(st_rev, StatusCode::CONFLICT, "{rev_err}");
+    assert_eq!(rev_err["error"]["code"], "todo_revision_conflict");
+
+    let (st_patch, patched) = http_req(
+        srv.port,
+        Method::PUT,
+        &format!("/api/sessions/{sid}/todos"),
+        Some(json!({
+            "envelope": {
+                "sessionId": sid,
+                "rootThreadId": root_thread_id,
+                "turnId": "turn-2",
+                "attemptId": "att-2",
+                "generation": 1,
+                "planId": "plan-1",
+                "source": "native_tool",
+                "operationId": "op-patch-1",
+                "baseRevision": 1,
+                "semantics": "patch",
+                "entries": [{
+                    "entryId": "e2",
+                    "position": 1,
+                    "entryRevision": 2,
+                    "text": "Add route handlers and tests",
+                    "status": "completed",
+                    "source": "native_tool"
+                }],
+                "remove": [],
+                "completeInput": false,
+                "confirmed": true,
+                "correlationId": "corr-2"
+            }
+        })),
+    )
+    .await
+    .expect("patch todo");
+    assert_eq!(st_patch, StatusCode::OK, "{patched}");
+    assert_eq!(patched["activeTodoPlan"]["planRevision"], 2);
+
+    let (st_split, split_resp) = http_req(
+        srv.port,
+        Method::PUT,
+        &format!("/api/sessions/{sid}/todos"),
+        Some(json!({
+            "envelope": {
+                "sessionId": sid,
+                "rootThreadId": root_thread_id,
+                "turnId": "turn-3",
+                "attemptId": "att-3",
+                "generation": 1,
+                "planId": "plan-1",
+                "source": "native_tool",
+                "operationId": "op-split-1",
+                "baseRevision": 2,
+                "semantics": "split",
+                "entries": [
+                    {
+                        "entryId": "e2a",
+                        "position": 1,
+                        "entryRevision": 1,
+                        "text": "Wire REST routes",
+                        "status": "in_progress",
+                        "source": "native_tool",
+                        "supersedesId": "e2"
+                    },
+                    {
+                        "entryId": "e2b",
+                        "position": 2,
+                        "entryRevision": 1,
+                        "text": "Verify WS broadcast",
+                        "status": "pending",
+                        "source": "native_tool",
+                        "supersedesId": "e2"
+                    }
+                ],
+                "remove": [],
+                "completeInput": false,
+                "confirmed": true,
+                "correlationId": "corr-3"
+            }
+        })),
+    )
+    .await
+    .expect("split todo");
+    assert_eq!(st_split, StatusCode::OK, "{split_resp}");
+    assert_eq!(split_resp["activeTodoPlan"]["planRevision"], 3);
+    assert_eq!(split_resp["activeCount"], 3);
+
+    for snap_path in [
+        format!("/api/sessions/{sid}/snapshot"),
+        format!("/api/sessions/{sid}/snapshot?turns=1"),
+    ] {
+        let (st_snap, snap) = http_req(srv.port, Method::GET, &snap_path, None)
+            .await
+            .expect("snapshot after split");
+        assert_eq!(st_snap, StatusCode::OK, "{snap_path}: {snap}");
+        assert_eq!(snap["activeTodoPlan"], split_resp["activeTodoPlan"]);
+        assert_eq!(snap["workItems"], json!([]));
+    }
+
+    for bad_query in [
+        "planId=%20",
+        "planId=bad%E2%80%AEid",
+        "planId=bad%E2%80%8Bid",
+        "limit=0",
+        "limit=abc",
+    ] {
+        let (st_bq, bq) = http_req(
+            srv.port,
+            Method::GET,
+            &format!("/api/sessions/{sid}/todos/history?{bad_query}"),
+            None,
+        )
+        .await
+        .expect(bad_query);
+        assert_eq!(st_bq, StatusCode::BAD_REQUEST, "{bad_query}: {bq}");
+        assert_eq!(bq["error"]["code"], "invalid_query", "{bad_query}");
+    }
+
+    let (st_hist_lim, hist_lim) = http_req(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/todos/history?limit=2"),
+        None,
+    )
+    .await
+    .expect("limited history query");
+    assert_eq!(st_hist_lim, StatusCode::OK, "{hist_lim}");
+    assert_eq!(hist_lim["limit"], 2);
+    assert_eq!(hist_lim["history"].as_array().map(Vec::len), Some(2));
+
+    let (st_hist_clamp, hist_clamp) = http_req(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/todos/history?limit=9999"),
+        None,
+    )
+    .await
+    .expect("clamped history limit");
+    assert_eq!(st_hist_clamp, StatusCode::OK, "{hist_clamp}");
+    assert_eq!(hist_clamp["limit"], 500);
+
+    let (st_hist, hist) = http_req(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/todos/history?planId=plan-1"),
+        None,
+    )
+    .await
+    .expect("history query");
+    assert_eq!(st_hist, StatusCode::OK, "{hist}");
+    assert_eq!(hist["history"].as_array().map(Vec::len), Some(3));
+    assert_eq!(hist["completionAuthority"], "session_todo_plan");
+    assert_eq!(hist["isRunDoneTruth"], false);
+
+    let (st_clear, cleared) = http_req(
+        srv.port,
+        Method::PUT,
+        &format!("/api/sessions/{sid}/todos"),
+        Some(json!({
+            "envelope": {
+                "sessionId": sid,
+                "rootThreadId": root_thread_id,
+                "turnId": "turn-4",
+                "attemptId": "att-4",
+                "generation": 1,
+                "planId": "plan-1",
+                "source": "native_tool",
+                "operationId": "op-clear-1",
+                "baseRevision": 3,
+                "semantics": "clear",
+                "entries": [],
+                "remove": [],
+                "completeInput": true,
+                "confirmed": true,
+                "correlationId": "corr-4"
+            }
+        })),
+    )
+    .await
+    .expect("clear todos");
+    assert_eq!(st_clear, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["activeTodoPlan"]["active"], false);
+    assert_eq!(cleared["activeTodoPlan"]["entries"], json!([]));
+    assert_eq!(cleared["activeCount"], 0);
+
+    let (st_arch, arch_resp) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/archive"),
+        Some(json!({})),
+    )
+    .await
+    .expect("archive session");
+    assert_eq!(st_arch, StatusCode::OK, "{arch_resp}");
+
+    for path in [
+        format!("/api/sessions/{sid}/todos"),
+        format!("/api/sessions/{sid}/todos/history"),
+    ] {
+        let (st_arch_get, arch_get) = http_req(srv.port, Method::GET, &path, None)
+            .await
+            .expect("get todos after archive");
+        assert_eq!(st_arch_get, StatusCode::FORBIDDEN, "{path}: {arch_get}");
+        assert_eq!(
+            arch_get["error"]["code"], "todo_read_disabled",
+            "{path}: {arch_get}"
+        );
+    }
+
+    let (st_arch_put, arch_put) = http_req(
+        srv.port,
+        Method::PUT,
+        &format!("/api/sessions/{sid}/todos"),
+        Some(json!({
+            "envelope": {
+                "sessionId": sid,
+                "rootThreadId": root_thread_id,
+                "turnId": "turn-5",
+                "attemptId": "att-5",
+                "generation": 1,
+                "planId": "plan-1",
+                "source": "native_tool",
+                "operationId": "op-after-archive",
+                "baseRevision": 4,
+                "semantics": "clear",
+                "entries": [],
+                "remove": [],
+                "completeInput": true,
+                "confirmed": true,
+                "correlationId": "corr-5"
+            }
+        })),
+    )
+    .await
+    .expect("write after archive");
+    assert_eq!(st_arch_put, StatusCode::FORBIDDEN, "{arch_put}");
+    assert_eq!(arch_put["error"]["code"], "todo_write_disabled");
+
+    let (st_arch_snap, arch_snap) = http_req(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/snapshot"),
+        None,
+    )
+    .await
+    .expect("snapshot after archive");
+    assert_eq!(st_arch_snap, StatusCode::OK, "{arch_snap}");
+    assert_eq!(arch_snap.get("activeTodoPlan"), Some(&Value::Null));
+
+    drop(srv);
+
+    let root_b_off = unique_temp_dir("d23-s2a2-b-off");
+    let cwd_b_off = root_b_off.join("workspace");
+    fs::create_dir_all(&cwd_b_off).expect("b_off workspace dir");
+    let (fake_claude_b_off, _, _) = write_recording_fake_claude(&root_b_off);
+    let srv_b_off = spawn_server_subprocess(&root_b_off, &fake_claude_b_off, true).await;
+    let (st_bo_sess, bo_sess) = http_req(
+        srv_b_off.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "role": "worker",
+            "cwd": cwd_b_off.to_str().unwrap(),
+            "title": "D23 S2A-2 AFDESK_B_OFF native session"
+        })),
+    )
+    .await
+    .expect("create b_off session");
+    assert_eq!(st_bo_sess, StatusCode::CREATED, "{bo_sess}");
+    let bo_sid = bo_sess["sessionId"].as_str().unwrap();
+    let bo_thr = bo_sess["rootThreadId"].as_str().unwrap_or("thr-bo");
+    let (st_bo_write, bo_write) = http_req(
+        srv_b_off.port,
+        Method::PUT,
+        &format!("/api/sessions/{bo_sid}/todos"),
+        Some(json!({
+            "envelope": {
+                "sessionId": bo_sid,
+                "rootThreadId": bo_thr,
+                "turnId": "turn-bo-1",
+                "attemptId": "att-bo-1",
+                "generation": 1,
+                "planId": "plan-bo-1",
+                "source": "native_tool",
+                "operationId": "op-bo-1",
+                "baseRevision": 0,
+                "semantics": "replace_complete",
+                "entries": [{
+                    "entryId": "bo1",
+                    "position": 0,
+                    "entryRevision": 1,
+                    "text": "Native unaffected by AFDESK_B_OFF",
+                    "status": "in_progress",
+                    "source": "native_tool"
+                }],
+                "remove": [],
+                "completeInput": true,
+                "confirmed": true,
+                "correlationId": "corr-bo-1"
+            }
+        })),
+    )
+    .await
+    .expect("native write under AFDESK_B_OFF=1");
+    assert_eq!(st_bo_write, StatusCode::CREATED, "{bo_write}");
+    assert_eq!(bo_write["trackingMode"], "native_structured_plan_tool");
+
+    for path in [
+        format!("/api/sessions/{bo_sid}/todos"),
+        format!("/api/sessions/{bo_sid}/todos/history"),
+    ] {
+        let (st_head, head_body) = http_req(srv_b_off.port, Method::HEAD, &path, None)
+            .await
+            .expect("HEAD todos");
+        assert_eq!(st_head, StatusCode::OK, "{path}: {head_body}");
+        assert_eq!(head_body, Value::Null, "{path}: {head_body}");
+    }
+
+    drop(srv_b_off);
+    let _ = fs::remove_dir_all(&root_b_off);
+    let _ = fs::remove_dir_all(&root);
+}

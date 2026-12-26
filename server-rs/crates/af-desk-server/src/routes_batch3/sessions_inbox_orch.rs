@@ -3737,6 +3737,16 @@ pub async fn handle(
             {
                 return Some(resp);
             }
+            if let Some(resp) = crate::session_todos::handle_session_todos_route(
+                method,
+                sid.clone(),
+                action,
+                &ctx.route_request(),
+            )
+            .await
+            {
+                return Some(resp);
+            }
             if action == "switch-account" && *method == Method::POST {
                 return Some(handle_session_switch_account(ctx, sid, None).await);
             }
