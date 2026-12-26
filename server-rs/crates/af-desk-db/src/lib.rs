@@ -260,6 +260,7 @@ pub use session_todos::{
     ERR_TODO_SINGLE_WRITER_CONFLICT, ERR_TODO_SPLIT_PARENT_CHILD_OVERLAP,
     ERR_TODO_TOO_MANY_ENTRIES, ERR_TODO_WRITE_DISABLED, SessionTodoEntryTimestamps,
     SessionTodoHistoryEntry, SessionTodoState, SessionTodosStore, TodoPlanApplyOutcome,
+    is_non_user_started_by,
 };
 pub use session_tool_approvals::{
     ConsumeSessionToolApprovalInput, CreateSessionToolApprovalInput,

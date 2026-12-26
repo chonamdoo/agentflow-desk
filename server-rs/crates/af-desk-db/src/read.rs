@@ -804,9 +804,10 @@ impl DeskDb {
             });
         }
         self.with_conn(|conn| {
+            let read = conn.unchecked_transaction()?;
             let seq: i64 =
-                conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
-            let session = get_session_on_conn(conn, session_id)?;
+                read.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+            let session = get_session_on_conn(&read, session_id)?;
             session.validate_wire_role()?;
             let project_archived = match session
                 .project_id
@@ -814,7 +815,7 @@ impl DeskDb {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(project_id) => conn
+                Some(project_id) => read
                     .query_row(
                         "SELECT archived_at FROM projects WHERE id = ?1 LIMIT 1",
                         [project_id],
@@ -825,8 +826,25 @@ impl DeskDb {
                     .is_some_and(|v| !v.trim().is_empty()),
                 None => false,
             };
-            let threads = list_threads_on_conn(conn, session_id)?;
-            let work_items = crate::work_items::list_session_work_items_on_conn(conn, session_id)?;
+            let session_archived =
+                session.archived_at.is_some() || session.status.eq_ignore_ascii_case("archived");
+            let has_automation_run: bool = read.query_row(
+                "SELECT EXISTS (SELECT 1 FROM automation_runs WHERE session_id = ?1)",
+                [session_id],
+                |r| r.get(0),
+            )?;
+            let unattended_non_full = (session.automation_run_id.is_some()
+                || has_automation_run
+                || crate::session_todos::is_non_user_started_by(&session.started_by))
+                && !session.autonomy.eq_ignore_ascii_case("full");
+            let todo_read_blocked = session_archived || project_archived || unattended_non_full;
+            let threads = list_threads_on_conn(&read, session_id)?;
+            let work_items = crate::work_items::list_session_work_items_on_conn(&read, session_id)?;
+            let active_todo_plan = if todo_read_blocked {
+                None
+            } else {
+                crate::session_todos::get_session_todo_snapshot_on_conn(&read, session_id)?
+            };
 
             let Some(SnapshotQuery {
                 turns: limit,
@@ -835,8 +853,13 @@ impl DeskDb {
                 count_earlier,
             }) = query
             else {
-                let all_turns = list_turns_on_conn(conn, session_id)?;
-                let all_items = list_items_on_conn(conn, session_id)?;
+                let all_turns = list_turns_on_conn(&read, session_id)?;
+                let mut all_items = list_items_on_conn(&read, session_id)?;
+                if todo_read_blocked {
+                    all_items.retain(|rec| {
+                        rec.item.get("kind").and_then(Value::as_str) != Some("todo_list")
+                    });
+                }
                 return Ok(SessionSnapshotResponse {
                     seq,
                     session,
@@ -845,6 +868,7 @@ impl DeskDb {
                     turns: all_turns,
                     items: all_items,
                     work_items,
+                    active_todo_plan,
                     earlier_turns: 0,
                     has_more_turns: None,
                     focused: None,
@@ -869,6 +893,7 @@ impl DeskDb {
                     turns: Vec::new(),
                     items: Vec::new(),
                     work_items,
+                    active_todo_plan,
                     earlier_turns: 0,
                     has_more_turns: Some(false),
                     focused: None,
@@ -876,10 +901,10 @@ impl DeskDb {
             };
 
             let (window_root_turns, has_more) =
-                load_root_turn_window(conn, session_id, &root_id, limit, before)?;
+                load_root_turn_window(&read, session_id, &root_id, limit, before)?;
             let earlier_turns = if count_earlier && has_more {
                 match window_root_turns.first() {
-                    Some((first_rowid, first_turn)) => conn.query_row(
+                    Some((first_rowid, first_turn)) => read.query_row(
                         "SELECT COUNT(*) FROM turns
                          WHERE session_id = ?1 AND thread_id = ?2
                            AND (started_at, rowid) < (?3, ?4)",
@@ -892,23 +917,23 @@ impl DeskDb {
                 0
             };
             let owners = if threads.iter().any(|t| t.id != root_id) {
-                ThreadOwners::load(conn, session_id, &root_id)?
+                ThreadOwners::load(&read, session_id, &root_id)?
             } else {
                 ThreadOwners::empty()
             };
             let window = TranscriptWindow {
-                conn,
+                conn: &read,
                 session_id,
                 root: &root_id,
                 owners,
                 threads: &threads,
             };
-            let focused = match item {
+            let mut focused = match item {
                 Some(item_id) => match window.owning_turn(item_id)? {
                     Some(turn_id)
                         if !window_root_turns.iter().any(|(_, turn)| turn.id == turn_id) =>
                     {
-                        match load_root_turn_by_id(conn, session_id, &root_id, &turn_id)? {
+                        match load_root_turn_by_id(&read, session_id, &root_id, &turn_id)? {
                             Some(turn_row) => Some(window.page(vec![turn_row])?),
                             None => None,
                         }
@@ -917,7 +942,17 @@ impl DeskDb {
                 },
                 None => None,
             };
-            let page = window.page(window_root_turns)?;
+            let mut page = window.page(window_root_turns)?;
+            if todo_read_blocked {
+                page.items.retain(|rec| {
+                    rec.item.get("kind").and_then(Value::as_str) != Some("todo_list")
+                });
+                if let Some(focused_page) = focused.as_mut() {
+                    focused_page.items.retain(|rec| {
+                        rec.item.get("kind").and_then(Value::as_str) != Some("todo_list")
+                    });
+                }
+            }
 
             Ok(SessionSnapshotResponse {
                 seq,
@@ -927,6 +962,7 @@ impl DeskDb {
                 turns: page.turns,
                 items: page.items,
                 work_items,
+                active_todo_plan,
                 earlier_turns,
                 has_more_turns: Some(has_more),
                 focused,

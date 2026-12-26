@@ -189,6 +189,23 @@ fn raw_session_mode_value<'a>(
         })
 }
 
+fn validate_started_by_input(raw: &Value) -> Result<(), DbError> {
+    match raw {
+        Value::Null | Value::String(_) => Ok(()),
+        Value::Object(obj) => match obj.get("kind").or_else(|| obj.get("type")) {
+            None | Some(Value::Null) | Some(Value::String(_)) => Ok(()),
+            Some(_) => Err(DbError::InvalidInput {
+                code: "invalid_started_by",
+                message: "startedBy kind must be a string or null".to_string(),
+            }),
+        },
+        _ => Err(DbError::InvalidInput {
+            code: "invalid_started_by",
+            message: "startedBy must be an object, string, or null".to_string(),
+        }),
+    }
+}
+
 fn raw_everyday_lens_value<'a>(
     input: &'a Value,
     raw_start_meta: Option<&'a Value>,
@@ -1943,9 +1960,9 @@ fn create_session_on_conn_with_git_refs(
         .get("parentSessionId")
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    let started_by = serde_json::to_string(&normalize_started_by_value(
-        input.get("startedBy").unwrap_or(&Value::Null),
-    ))?;
+    let raw_started_by = input.get("startedBy").unwrap_or(&Value::Null);
+    validate_started_by_input(raw_started_by)?;
+    let started_by = serde_json::to_string(&normalize_started_by_value(raw_started_by))?;
     let purpose = input
         .get("purpose")
         .or_else(|| input.get("prompt"))
