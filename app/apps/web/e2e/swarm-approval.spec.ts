@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import {
   createServer,
@@ -350,7 +351,7 @@ test("owner sees restore-and-retry guidance when a planned workflow changes befo
   const workflowRelPath = ".agent-flow/compositions/demo-flow.yaml";
   const server = await startE2eServer({
     useAfStub: true,
-    env: planningProvider(["alpha"], { alpha: workflowRelPath }),
+    env: planningProvider(["alpha", "beta"], { alpha: workflowRelPath }),
   });
   try {
     const initialYaml = [
@@ -379,10 +380,23 @@ test("owner sees restore-and-retry guidance when a planned workflow changes befo
     const workflowPath = join(server.repo, workflowRelPath);
     mkdirSync(join(server.repo, ".agent-flow", "compositions"), { recursive: true });
     writeFileSync(workflowPath, initialYaml);
+    execFileSync("git", ["-C", server.repo, "add", workflowRelPath]);
+    execFileSync("git", [
+      "-C",
+      server.repo,
+      "-c",
+      "user.name=e2e",
+      "-c",
+      "user.email=e2e@example.test",
+      "commit",
+      "-q",
+      "-m",
+      "add demo workflow",
+    ]);
     mkdirSync(join(server.repo, ".git", "agent-flow", "kit"), { recursive: true });
     writeFileSync(
       join(server.repo, ".git", "agent-flow", "kit", "kit.json"),
-      JSON.stringify({ version: "0.2.0", capabilities: ["run", "afdesk/5"] }),
+      JSON.stringify({ kit: { version: "0.2.0", capabilities: ["run", "afdesk/5"] } }),
     );
 
     const headers = { authorization: `Bearer ${server.token}` };
@@ -447,6 +461,31 @@ test("owner sees restore-and-retry guidance when a planned workflow changes befo
         /계획을 만든 뒤 작업 흐름이 바뀌었거나 지워져.*되돌리고 다시 승인|Restore the workflow file and approve again/,
       ),
     ).toBeVisible();
+    if (process.env.AF_EVIDENCE_DIR) {
+      const evidenceDir = process.env.AF_EVIDENCE_DIR;
+      mkdirSync(evidenceDir, { recursive: true });
+      for (const theme of ["light", "dark"] as const) {
+        for (const width of [1440, 320]) {
+          await page.setViewportSize({ width, height: 900 });
+          await page.evaluate((t) => {
+            localStorage.setItem(
+              "codeden.theme",
+              JSON.stringify({ state: { preference: t }, version: 0 }),
+            );
+            document.documentElement.classList.toggle("dark", t === "dark");
+            document.documentElement.style.colorScheme = t;
+          }, theme);
+          await page.evaluate(() =>
+            Promise.allSettled(document.getAnimations().map((a) => a.finished)),
+          );
+          await page.waitForTimeout(150);
+          await page.screenshot({
+            path: join(evidenceDir, `workflow-retry-${theme}-${width}.png`),
+          });
+        }
+      }
+      await page.setViewportSize({ width: 1280, height: 720 });
+    }
     expect(readAfStartCalls(server.afStateDir)).toHaveLength(0);
 
     writeFileSync(workflowPath, initialYaml);
@@ -458,8 +497,13 @@ test("owner sees restore-and-retry guidance when a planned workflow changes befo
     const retryApprove = await retryApprovePromise;
     expect(retryApprove.ok(), `HTTP ${retryApprove.status()}`).toBeTruthy();
     await expect(approve).toHaveCount(0);
-    await expect.poll(() => readAfStartCalls(server.afStateDir).length).toBe(1);
-    expect(readAfStartCalls(server.afStateDir)[0]).toContain(workflowRelPath);
+    await expect.poll(() => readAfStartCalls(server.afStateDir).length).toBe(2);
+    const starts = readAfStartCalls(server.afStateDir);
+    const startOf = (ref: string) =>
+      starts.find((line) => line.includes(`Update ${ref} reporting`));
+    expect(startOf("alpha")).toContain(workflowRelPath);
+    expect(startOf("beta")).toBeDefined();
+    expect(startOf("beta")).not.toContain("--composition");
   } finally {
     await server.stop();
   }
