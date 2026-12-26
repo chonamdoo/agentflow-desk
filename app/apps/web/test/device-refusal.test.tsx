@@ -11,6 +11,7 @@ import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { translate } from "@/lib/i18n";
 import { describeRequestError } from "@/lib/request-error";
+import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
@@ -47,6 +48,7 @@ async function expectPlainRefusal() {
 
 beforeEach(() => {
   useLocaleStore.setState({ language: "en" });
+  useConnectionStore.setState({ viewOnly: false });
   serve(403, "forbidden", DEVICE);
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -60,6 +62,7 @@ describe("a refusal of this device on the screens that send requests", () => {
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Back up now" }));
     await expectPlainRefusal();
+    expect(useConnectionStore.getState().viewOnly).toBe(false);
   });
 
   it("remote MCP list", async () => {
@@ -72,6 +75,7 @@ describe("a refusal of this device on the screens that send requests", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Load" }));
     await expectPlainRefusal();
+    expect(useConnectionStore.getState().viewOnly).toBe(false);
   });
 
   it("image test", async () => {
@@ -80,6 +84,7 @@ describe("a refusal of this device on the screens that send requests", () => {
     renderWithClient(<ImageSettings />, client);
     fireEvent.click(await screen.findByRole("button", { name: "Generate a test image" }));
     await expectPlainRefusal();
+    expect(useConnectionStore.getState().viewOnly).toBe(true);
   });
 
   it("self-improvement", async () => {
@@ -98,6 +103,7 @@ describe("a refusal of this device on the screens that send requests", () => {
     renderWithClient(<SelfImprovementSection projectId="proj-1" />, client);
     fireEvent.click(await screen.findByRole("button", { name: "Gather again" }));
     await expectPlainRefusal();
+    expect(useConnectionStore.getState().viewOnly).toBe(true);
   });
 
   it("provider account order", async () => {
@@ -105,16 +111,19 @@ describe("a refusal of this device on the screens that send requests", () => {
     expect(formatProviderAccountMutationError(error, "Could not reorder.")).toBe(
       `Could not reorder. ${PLAIN}`,
     );
+    expect(useConnectionStore.getState().viewOnly).toBe(false);
   });
 
   it("incident draft and diagnostic forwarding", async () => {
     const error = await caught(real().incidents.forwardDiagnostic({ diagnosticDraftId: "d" }));
     expect(describeRequestError(error, t)).toBe(PLAIN);
+    expect(useConnectionStore.getState().viewOnly).toBe(true);
   });
 
   it("on-call reproduction and health studio", async () => {
     const error = await caught(decideOncallReproRun("repro-1", "approve"));
     expect(describeStudioError(error, t)).toBe(PLAIN);
+    expect(useConnectionStore.getState().viewOnly).toBe(false);
   });
 });
 

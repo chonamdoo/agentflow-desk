@@ -165,6 +165,17 @@ data class ProjectSessionSubagentActions(
 )
 
 @Immutable
+data class SideChatUiState(
+    val isOpen: Boolean = false,
+    val activeChildSessionId: String? = null,
+    val draft: String = "",
+    val messages: ImmutableList<ProjectSessionMessage> = persistentListOf(),
+    val history: ImmutableList<ProjectSessionSummary> = persistentListOf(),
+    val isSending: Boolean = false,
+    val errorMessage: String? = null,
+)
+
+@Immutable
 data class ProjectSessionUiState(
     val sessionId: String = "",
     val projectName: String = "",
@@ -182,16 +193,26 @@ data class ProjectSessionUiState(
     val scrollToLatestSignal: Int = 0,
     val errorMessage: String? = null,
     val isConnectionLost: Boolean = false,
+    val isDeleted: Boolean = false,
     val submittedChoiceMessageId: String? = null,
+    val followSessionId: String? = null,
+    val continuedSessionId: String? = null,
     val workItems: SessionWorkItemsUiState = SessionWorkItemsUiState(),
     val starter: ProjectSessionStarterUiState = ProjectSessionStarterUiState(),
     val recall: ProjectSessionRecallUiState = ProjectSessionRecallUiState(),
     val subagents: SubagentUiState = SubagentUiState(),
+    val awaitingRefresh: Boolean = false,
+    val resumesAtMessageId: String? = null,
+    val hasEarlierTurns: Boolean = false,
     val reportedTodo: ReportedTodoList? = null,
+    val activeTodoPlan: com.agentflow.mobile.core.model.ActiveTodoPlan? = null,
+    val activeTodoPlanOuterTurnState: com.agentflow.mobile.core.model.TodoOuterTurnState? = null,
     val queuedMessages: ImmutableList<com.agentflow.mobile.core.model.QueuedSessionMessage> = persistentListOf(),
     val heldQueuedMessageIds: kotlinx.collections.immutable.ImmutableSet<String> = persistentSetOf(),
     val busyQueuedMessageIds: kotlinx.collections.immutable.ImmutableSet<String> = persistentSetOf(),
     val queueNoticeMessage: String? = null,
+    val sideChat: SideChatUiState = SideChatUiState(),
+    val followups: com.agentflow.mobile.core.model.FollowupList? = null,
     val errorHttpStatus: Int? = null,
     val errorCode: String? = null,
 ) {
@@ -314,6 +335,9 @@ class ProjectSessionViewModel internal constructor(
     private var loadJob: Job? = null
     private var pollJob: Job? = null
     private var pollJobIsActiveMode: Boolean = false
+    private var sideChatPollJob: Job? = null
+    private var sideChatScopeGeneration: Long = 0L
+    private var sideChatRequestGeneration: Long = 0L
     private var expectActivePollsRemaining: Int = 0
     private var realtimeJob: Job? = null
     private var workItemsJob: Job? = null
@@ -336,14 +360,18 @@ class ProjectSessionViewModel internal constructor(
     private var recallVerifySeq: Long = 0L
     private var pendingCreateFingerprint: PendingCreateFingerprint? = null
     private var pendingCreateIdempotencyKey: String? = null
+    private var selectedModelBaseProvider: String? = null
+    private var selectedModelBaseModel: String? = null
     private val pendingRecallSends = mutableMapOf<String, PendingRecallSend>()
     private val choiceClientMessageIds = mutableMapOf<Triple<String, String, String>, String>()
     private var visibleSessionId: String? = null
+    private var focusItemId: String? = null
     private val subagentCoordinator = SubagentControlCoordinator()
     private val subagentStopJobs = mutableMapOf<String, Job>()
     private var subagentStopEpoch: Long = 0L
     private var hasSeenRealtimeDisconnect: Boolean = false
     private var reportedTodoRevision: Long = 0L
+    private var followupsRevision: Long = 0L
 
     val queueActions: ProjectSessionQueueActions = ProjectSessionQueueActions(
         onSendNow = ::sendQueuedNow,
@@ -408,12 +436,258 @@ class ProjectSessionViewModel internal constructor(
     private var lastProgressTurnId: String? = null
     private val terminalTurnIds = ArrayDeque<String>()
     private val pendingSendsById = mutableMapOf<Long, PendingSend>()
+    private var screenSessionId: String? = null
+    private var followedSessionId: String? = null
+    private val movedSessions = MovedSessions()
     private val draftsBySessionId = mutableMapOf<String, SessionDraft>()
+
+    fun syncSideChatHistory(sessions: List<ProjectSessionSummary>) {
+        val parentId = mutableState.value.sessionId
+        if (parentId.isBlank()) return
+        val children = sessions
+            .filter { it.isSideChat && it.parentSessionId == parentId && !it.isArchived }
+            .sortedByDescending { it.updatedAtEpochMs }
+        val existingIds = children.map { it.sessionId }.toSet()
+        val keptLocal = mutableState.value.sideChat.history.filter {
+            it.parentSessionId == parentId && !it.isArchived && it.sessionId !in existingIds
+        }
+        mutableState.value = mutableState.value.copy(
+            sideChat = mutableState.value.sideChat.copy(
+                history = (keptLocal + children).toImmutableList(),
+            ),
+        )
+    }
+
+    fun openSideChat(prefill: String = "") {
+        val current = mutableState.value
+        val existingDraft = current.sideChat.draft
+        val nextDraft = when {
+            prefill.isBlank() -> existingDraft
+            existingDraft.isBlank() -> prefill
+            existingDraft.contains(prefill.trim()) -> existingDraft
+            else -> "${existingDraft.trimEnd()}\n\n$prefill"
+        }
+        mutableState.value = current.copy(
+            sideChat = current.sideChat.copy(
+                isOpen = true,
+                draft = nextDraft,
+                errorMessage = null,
+            ),
+        )
+        val activeChild = current.sideChat.activeChildSessionId
+        if (!activeChild.isNullOrBlank()) {
+            loadSideChatMessages(activeChild, pollUntilIdle = true)
+        }
+    }
+
+    fun closeSideChat() {
+        cancelSideChatPoll()
+        mutableState.value = mutableState.value.copy(
+            sideChat = mutableState.value.sideChat.copy(isOpen = false, errorMessage = null),
+        )
+    }
+
+    fun editSideChatDraft(value: String) {
+        mutableState.value = mutableState.value.copy(
+            sideChat = mutableState.value.sideChat.copy(draft = value),
+        )
+    }
+
+    fun startNewSideChatQuestion() {
+        sideChatRequestGeneration += 1L
+        cancelSideChatPoll()
+        mutableState.value = mutableState.value.copy(
+            sideChat = mutableState.value.sideChat.copy(
+                activeChildSessionId = null,
+                messages = persistentListOf(),
+                isSending = false,
+                errorMessage = null,
+            ),
+        )
+    }
+
+    fun selectSideChat(childSessionId: String) {
+        sideChatRequestGeneration += 1L
+        cancelSideChatPoll()
+        mutableState.value = mutableState.value.copy(
+            sideChat = mutableState.value.sideChat.copy(
+                activeChildSessionId = childSessionId,
+                messages = persistentListOf(),
+                isSending = false,
+                errorMessage = null,
+            ),
+        )
+        loadSideChatMessages(childSessionId, pollUntilIdle = true)
+    }
+
+    private fun cancelSideChatPoll() {
+        sideChatPollJob?.cancel()
+        sideChatPollJob = null
+    }
+
+    private fun isCurrentSideChatRequest(
+        scopeGen: Long,
+        requestGen: Long,
+        parentId: String,
+        childSessionId: String?,
+    ): Boolean =
+        sideChatScopeGeneration == scopeGen &&
+            sideChatRequestGeneration == requestGen &&
+            mutableState.value.sessionId == parentId &&
+            mutableState.value.sideChat.activeChildSessionId == childSessionId
+
+    private fun loadSideChatMessages(childSessionId: String, pollUntilIdle: Boolean = false) {
+        cancelSideChatPoll()
+        val scopeGen = sideChatScopeGeneration
+        val requestGen = sideChatRequestGeneration
+        val parentId = mutableState.value.sessionId
+        if (parentId.isBlank()) return
+        val job = viewModelScope.launch {
+            var attempt = 0
+            while (attempt < SIDE_CHAT_MAX_POLLS) {
+                attempt += 1
+                var keepPolling = false
+                repository.loadSession(childSessionId).onSuccess { detail ->
+                    if (!isCurrentSideChatRequest(scopeGen, requestGen, parentId, childSessionId)) {
+                        return@launch
+                    }
+                    val side = mutableState.value.sideChat
+                    mutableState.value = mutableState.value.copy(
+                        sideChat = side.copy(messages = detail.messages),
+                    )
+                    keepPolling = pollUntilIdle && side.isOpen && detail.session.isActiveTurn
+                }.onFailure { err ->
+                    if (err is CancellationException) throw err
+                    if (!isCurrentSideChatRequest(scopeGen, requestGen, parentId, childSessionId)) {
+                        return@launch
+                    }
+                    mutableState.value = mutableState.value.copy(
+                        sideChat = mutableState.value.sideChat.copy(errorMessage = err.message),
+                    )
+                }
+                if (!keepPolling) break
+                delay(activePollIntervalMs)
+                if (!isCurrentSideChatRequest(scopeGen, requestGen, parentId, childSessionId) ||
+                    !mutableState.value.sideChat.isOpen
+                ) {
+                    break
+                }
+            }
+        }
+        sideChatPollJob = job
+        job.invokeOnCompletion {
+            if (sideChatPollJob === job) {
+                sideChatPollJob = null
+            }
+        }
+    }
+
+    fun sendSideChatQuestion() {
+        val current = mutableState.value
+        val question = current.sideChat.draft.trim()
+        val parentId = current.sessionId
+        if (parentId.isBlank() || question.isEmpty() || current.sideChat.isSending) return
+        val scopeGen = sideChatScopeGeneration
+        val requestGen = sideChatRequestGeneration
+        val existingChildId = current.sideChat.activeChildSessionId
+        mutableState.value = current.copy(
+            sideChat = current.sideChat.copy(isSending = true, errorMessage = null),
+        )
+        viewModelScope.launch {
+            if (existingChildId == null) {
+                repository.createSideChat(parentId, question)
+                    .onSuccess { child ->
+                        if (sideChatScopeGeneration != scopeGen || mutableState.value.sessionId != parentId) {
+                            return@onSuccess
+                        }
+                        val side = mutableState.value.sideChat
+                        val nextHistory = (listOf(child) + side.history.filterNot { it.sessionId == child.sessionId }).toImmutableList()
+                        if (!isCurrentSideChatRequest(scopeGen, requestGen, parentId, null)) {
+                            mutableState.value = mutableState.value.copy(
+                                sideChat = side.copy(history = nextHistory),
+                            )
+                            return@onSuccess
+                        }
+                        mutableState.value = mutableState.value.copy(
+                            sideChat = side.copy(
+                                activeChildSessionId = child.sessionId,
+                                draft = "",
+                                isSending = false,
+                                history = nextHistory,
+                                errorMessage = null,
+                                messages = (side.messages + ProjectSessionMessage(
+                                    messageId = "local-side-${child.sessionId}-q",
+                                    role = BotChatRole.USER,
+                                    content = question,
+                                )).toImmutableList(),
+                            ),
+                        )
+                        loadSideChatMessages(child.sessionId, pollUntilIdle = true)
+                    }
+                    .onFailure { err ->
+                        if (!isCurrentSideChatRequest(scopeGen, requestGen, parentId, null)) {
+                            return@onFailure
+                        }
+                        mutableState.value = mutableState.value.copy(
+                            sideChat = mutableState.value.sideChat.copy(
+                                isSending = false,
+                                errorMessage = err.message ?: "질문을 보내지 못했어요",
+                            ),
+                        )
+                    }
+            } else {
+                repository.sendMessage(
+                    sessionId = existingChildId,
+                    text = question,
+                    selection = null,
+                    attachments = emptyList(),
+                    quoteRefs = emptyList(),
+                    excludeMemoryIds = emptyList(),
+                    clientMessageId = UUID.randomUUID().toString(),
+                )
+                    .onSuccess {
+                        if (!isCurrentSideChatRequest(scopeGen, requestGen, parentId, existingChildId)) {
+                            return@onSuccess
+                        }
+                        val side = mutableState.value.sideChat
+                        mutableState.value = mutableState.value.copy(
+                            sideChat = side.copy(
+                                draft = "",
+                                isSending = false,
+                                errorMessage = null,
+                                messages = (side.messages + ProjectSessionMessage(
+                                    messageId = "local-side-${System.currentTimeMillis()}",
+                                    role = BotChatRole.USER,
+                                    content = question,
+                                )).toImmutableList(),
+                            ),
+                        )
+                        loadSideChatMessages(existingChildId, pollUntilIdle = true)
+                    }
+                    .onFailure { err ->
+                        if (!isCurrentSideChatRequest(scopeGen, requestGen, parentId, existingChildId)) {
+                            return@onFailure
+                        }
+                        mutableState.value = mutableState.value.copy(
+                            sideChat = mutableState.value.sideChat.copy(
+                                isSending = false,
+                                errorMessage = err.message ?: "이어 묻기를 보내지 못했어요",
+                            ),
+                        )
+                    }
+            }
+        }
+    }
 
     fun resetConnection() {
         visibleSessionId = null
+        focusItemId = null
         activeSendId = null
+        screenSessionId = null
+        followedSessionId = null
         loadGeneration += 1L
+        sideChatScopeGeneration += 1L
+        sideChatRequestGeneration += 1L
         expectActivePollsRemaining = 0
         lastProgressTurnId = null
         terminalTurnIds.clear()
@@ -424,6 +698,12 @@ class ProjectSessionViewModel internal constructor(
         pollJob?.cancel()
         pollJob = null
         pollJobIsActiveMode = false
+        cancelSideChatPoll()
+        if (mutableState.value.sideChat.isSending) {
+            mutableState.value = mutableState.value.copy(
+                sideChat = mutableState.value.sideChat.copy(isSending = false),
+            )
+        }
         realtimeJob?.cancel()
         realtimeJob = null
         workItemsJob?.cancel()
@@ -493,11 +773,15 @@ class ProjectSessionViewModel internal constructor(
         sessionId: String,
         projectName: String = "",
         cachedSession: ProjectSessionSummary? = null,
+        focusItemId: String? = null,
     ) {
         val current = mutableState.value
         val sameSession = current.sessionId == sessionId
         val wasVisible = visibleSessionId == sessionId
+        val focusChanged = this.focusItemId != focusItemId
+        this.focusItemId = focusItemId
         visibleSessionId = sessionId
+        screenSessionId = sessionId
         mutableState.value = if (sameSession) {
             val nextSubagents = if (!wasVisible) {
                 cancelSubagentStopJobs()
@@ -508,15 +792,19 @@ class ProjectSessionViewModel internal constructor(
             }
             current.copy(
                 projectName = projectName.ifBlank { current.projectName },
-                session = current.session ?: cachedSession,
+                session = if (cachedSession?.isArchived == true) cachedSession else (current.session ?: cachedSession),
                 errorMessage = null,
                 isConnectionLost = false,
                 subagents = nextSubagents,
+                sideChat = if (!wasVisible) current.sideChat.copy(isSending = false) else current.sideChat,
+                awaitingRefresh = current.awaitingRefresh || focusChanged,
             )
         } else {
             saveCurrentSessionDraft()
             activeSendId = null
             loadGeneration += 1L
+            sideChatScopeGeneration += 1L
+            sideChatRequestGeneration += 1L
             expectActivePollsRemaining = 0
             lastProgressTurnId = null
             terminalTurnIds.clear()
@@ -525,6 +813,7 @@ class ProjectSessionViewModel internal constructor(
             pollJob?.cancel()
             pollJob = null
             pollJobIsActiveMode = false
+            cancelSideChatPoll()
             realtimeJob?.cancel()
             realtimeJob = null
             workItemsJob?.cancel()
@@ -547,6 +836,8 @@ class ProjectSessionViewModel internal constructor(
             workItemsSessionEpoch += 1L
             pendingCreateFingerprint = null
             pendingCreateIdempotencyKey = null
+            selectedModelBaseProvider = null
+            selectedModelBaseModel = null
             val restoredDraft = draftsBySessionId[sessionId] ?: SessionDraft()
             val restoredRecall = if (restoredDraft.recallHostKey == currentHostSessionKey(sessionId) &&
                 (restoredDraft.attachedQuotes.isNotEmpty() || restoredDraft.excludedMemoryIds.isNotEmpty())
@@ -570,23 +861,49 @@ class ProjectSessionViewModel internal constructor(
                 subagents = resetSubagents,
             )
         }
+        mutableState.value = mutableState.value.copy(
+            continuedSessionId = movedSessions.target(hostRepository?.activeProfile?.value, sessionId),
+        )
         ensureRealtime(sessionId)
-        if (!sameSession || !wasVisible || loadJob?.isActive != true) {
-            loadInternal(sessionId, suppressFailureUi = false)
+        if (!sameSession || !wasVisible || loadJob?.isActive != true || focusChanged) {
+            val followed = followedSessionId == sessionId
+            if (followed) {
+                followedSessionId = null
+                expectActivePollsRemaining = POST_SEND_EXPECT_ACTIVE_POLLS
+            }
+            loadInternal(sessionId, forcePoll = followed, suppressFailureUi = false)
             loadWorkItemsInternal(sessionId, preserveError = false)
+        }
+        if (sameSession && !wasVisible && mutableState.value.sideChat.isOpen) {
+            val activeChild = mutableState.value.sideChat.activeChildSessionId
+            if (!activeChild.isNullOrBlank()) {
+                loadSideChatMessages(activeChild, pollUntilIdle = true)
+            }
         }
     }
 
     fun closeSession(sessionId: String? = null) {
         if (sessionId != null && visibleSessionId != sessionId && mutableState.value.sessionId != sessionId) return
         visibleSessionId = null
+        screenSessionId = null
+        if (mutableState.value.followSessionId != null) {
+            mutableState.value = mutableState.value.copy(followSessionId = null)
+        }
         loadGeneration += 1L
+        sideChatScopeGeneration += 1L
+        sideChatRequestGeneration += 1L
         expectActivePollsRemaining = 0
         loadJob?.cancel()
         loadJob = null
         pollJob?.cancel()
         pollJob = null
         pollJobIsActiveMode = false
+        cancelSideChatPoll()
+        if (mutableState.value.sideChat.isSending) {
+            mutableState.value = mutableState.value.copy(
+                sideChat = mutableState.value.sideChat.copy(isSending = false),
+            )
+        }
         realtimeJob?.cancel()
         realtimeJob = null
         workItemsJob?.cancel()
@@ -646,10 +963,11 @@ class ProjectSessionViewModel internal constructor(
                     subagents = clearedSubagents,
                 )
             }
+            mutableState.value = mutableState.value.copy(awaitingRefresh = true)
         }
     }
 
-    fun setVisible(sessionId: String, visible: Boolean) {
+    fun setVisible(sessionId: String, visible: Boolean, focusItemId: String? = this.focusItemId) {
         if (!visible) {
             if (visibleSessionId == sessionId) {
                 visibleSessionId = null
@@ -678,6 +996,9 @@ class ProjectSessionViewModel internal constructor(
                 workItemsGeneration += 1L
                 workItemsHistoryGeneration += 1L
                 workItemsSessionEpoch += 1L
+                if (mutableState.value.sessionId == sessionId) {
+                    mutableState.value = mutableState.value.copy(awaitingRefresh = true)
+                }
                 val current = mutableState.value
                 if (current.sessionId == sessionId && (
                         current.subagents != clearedSubagents ||
@@ -719,12 +1040,14 @@ class ProjectSessionViewModel internal constructor(
                 }
             }
         } else if (visibleSessionId != sessionId && mutableState.value.sessionId == sessionId) {
+            val focusChanged = this.focusItemId != focusItemId
             visibleSessionId = sessionId
+            this.focusItemId = focusItemId
             ensureRealtime(sessionId)
             loadInternal(
                 sessionId = sessionId,
                 forcePoll = isTurnLikelyActive(mutableState.value),
-                suppressFailureUi = mutableState.value.messages.isNotEmpty(),
+                suppressFailureUi = mutableState.value.messages.isNotEmpty() && !focusChanged && focusItemId == null,
             )
             loadWorkItemsInternal(sessionId, preserveError = false)
             if (mutableState.value.workItems.showHistory) {
@@ -758,14 +1081,67 @@ class ProjectSessionViewModel internal constructor(
                             mutableState.value = mutableState.value.copy(reportedTodo = event.todoList)
                         }
                     }
+                    is DeskRealtimeEvent.SessionFollowupsUpdated -> {
+                        if (event.sessionId == sessionId) {
+                            followupsRevision += 1L
+                            mutableState.value = mutableState.value.copy(followups = event.followups)
+                        }
+                    }
                     is DeskRealtimeEvent.Disconnected, is DeskRealtimeEvent.PersonalAccessRevoked -> {
                         hasSeenRealtimeDisconnect = true
                         cancelSubagentStopJobs()
                         val cleared = subagentCoordinator.clearAllControlIds()
                         mutableState.value = mutableState.value.copy(subagents = cleared)
                     }
-                    is DeskRealtimeEvent.AgentTurnProgress -> {
+                    is DeskRealtimeEvent.SessionDeleted -> {
                         if (event.sessionId == sessionId) {
+                            loadGeneration += 1L
+                            loadJob?.cancel()
+                            loadJob = null
+                            pollJob?.cancel()
+                            pollJob = null
+                            pollJobIsActiveMode = false
+                            expectActivePollsRemaining = 0
+                            lastProgressTurnId = null
+                            cancelSubagentStopJobs()
+                            val cleared = subagentCoordinator.clearAllControlIds()
+                            mutableState.value = mutableState.value.copy(
+                                isLoading = false,
+                                isDeleted = true,
+                                isConnectionLost = false,
+                                liveProgressLabel = null,
+                                turnStartedAtEpochMs = null,
+                                errorMessage = "다른 기기에서 삭제된 대화예요.",
+                                subagents = cleared,
+                            )
+                            effectChannel.trySend("다른 기기에서 삭제된 대화예요.")
+                        }
+                    }
+                    is DeskRealtimeEvent.ProjectUpdated -> {
+                        val currentProjectId = mutableState.value.session?.projectId
+                        if (!mutableState.value.isDeleted &&
+                            (event.projectId == null || currentProjectId == null || event.projectId == currentProjectId)
+                        ) {
+                            loadInternal(
+                                sessionId = sessionId,
+                                forcePoll = false,
+                                suppressFailureUi = mutableState.value.messages.isNotEmpty(),
+                            )
+                        }
+                    }
+                    is DeskRealtimeEvent.SettingsUpdated,
+                    is DeskRealtimeEvent.ProvidersUpdated,
+                    -> {
+                        if (!mutableState.value.isDeleted) {
+                            loadInternal(
+                                sessionId = sessionId,
+                                forcePoll = false,
+                                suppressFailureUi = mutableState.value.messages.isNotEmpty(),
+                            )
+                        }
+                    }
+                    is DeskRealtimeEvent.AgentTurnProgress -> {
+                        if (event.sessionId == sessionId && !mutableState.value.isDeleted) {
                             val turnId = event.turnId.trim()
                             if (turnId.isNotEmpty() && turnId in terminalTurnIds) return@collect
                             if (turnId.isNotEmpty() && turnId != lastProgressTurnId) {
@@ -803,7 +1179,7 @@ class ProjectSessionViewModel internal constructor(
                         }
                     }
                     is DeskRealtimeEvent.SessionUpdated -> {
-                        if (event.sessionId == sessionId) {
+                        if (event.sessionId == sessionId && !mutableState.value.isDeleted) {
                             if (event.isTerminal && lastProgressTurnId == null) {
                                 expectActivePollsRemaining = 0
                                 mutableState.value = mutableState.value.copy(
@@ -834,6 +1210,7 @@ class ProjectSessionViewModel internal constructor(
                         if (event.sessionId == sessionId) mutableToolApprovalChanges.tryEmit(sessionId)
                     }
                     is DeskRealtimeEvent.Reconnected -> {
+                        if (mutableState.value.isDeleted) return@collect
                         mutableToolApprovalChanges.tryEmit(sessionId)
                         val isRealReconnect = !event.sameConnection && (event.reason != "ws_connected" || hasSeenRealtimeDisconnect)
                         if (isRealReconnect || event.sameConnection) {
@@ -889,7 +1266,15 @@ class ProjectSessionViewModel internal constructor(
     suspend fun loadModels(sessionId: String) = repository.loadModels(sessionId)
 
     fun selectModel(selection: ChatModelOption?) {
-        mutableState.value = mutableState.value.copy(selectedModel = selection)
+        val current = mutableState.value
+        if (selection == null) {
+            selectedModelBaseProvider = null
+            selectedModelBaseModel = null
+        } else {
+            selectedModelBaseProvider = current.session?.provider
+            selectedModelBaseModel = current.session?.model
+        }
+        mutableState.value = current.copy(selectedModel = selection)
     }
 
     fun editInput(text: String) {
@@ -1730,11 +2115,29 @@ class ProjectSessionViewModel internal constructor(
         }
     }
 
+    fun sendFollowup(prompt: String) {
+        val trimmed = prompt.trim()
+        val current = mutableState.value
+        if (trimmed.isEmpty() ||
+            current.sessionId.isBlank() ||
+            current.isSending ||
+            current.starter.isRevalidatingForSend ||
+            current.recall.isVerifyingForSend
+        ) {
+            return
+        }
+        followupsRevision += 1L
+        mutableState.value = current.copy(inputText = trimmed, followups = null)
+        sendMessage()
+    }
+
     fun sendMessage() {
         val current = mutableState.value
         val sentText = current.inputText.trim()
         val sentAttachments = current.attachments
         if (current.sessionId.isBlank() ||
+            current.session == null ||
+            current.session.isArchived ||
             (sentText.isEmpty() && sentAttachments.isEmpty()) ||
             current.isSending ||
             current.starter.isRevalidatingForSend ||
@@ -3034,7 +3437,8 @@ class ProjectSessionViewModel internal constructor(
     ) {
         val current = mutableState.value
         val sentSessionId = current.sessionId
-        if (sentSessionId.isBlank() || (sentText.isEmpty() && sentAttachments.isEmpty()) || current.isSending) return
+        val sentSelection = current.selectedModel
+        if (sentSessionId.isBlank() || (sentText.isEmpty() && sentAttachments.isEmpty()) || current.isSending || current.isDeleted) return
 
         val sentAttachmentIds = sentAttachments.mapTo(mutableSetOf()) { it.id }
         val sendId = ++nextSendId
@@ -3048,15 +3452,17 @@ class ProjectSessionViewModel internal constructor(
             submittedExcludeMemoryIds = excludeMemoryIds.toSet(),
         )
         loadGeneration += 1L
+        followupsRevision += 1L
         mutableState.value = current.copy(
             isSending = true,
             sendingAttachmentCount = sentAttachments.size,
             scrollToLatestSignal = current.scrollToLatestSignal + 1,
             errorMessage = null,
+            followups = null,
         )
         val originatingHost = hostRepository?.activeProfile?.value
         viewModelScope.launch {
-            repository.sendMessage(
+            repository.deliverMessage(
                 sessionId = sentSessionId,
                 text = sentText,
                 selection = current.selectedModel,
@@ -3065,16 +3471,28 @@ class ProjectSessionViewModel internal constructor(
                 excludeMemoryIds = excludeMemoryIds,
                 clientMessageId = clientMessageId,
             )
-                .onSuccess {
+                .onSuccess { sent ->
                     forgetClientMessageId(clientMessageId)
                     val pending = pendingSendsById.remove(sendId) ?: return@onSuccess
+                    val next = sent.sessionId?.takeIf { it.isNotBlank() && it != pending.sessionId }
+                    movedSessions.record(originatingHost, pending.sessionId, next, sendId)
+                    val shown = movedSessions.target(hostRepository?.activeProfile?.value, pending.sessionId)
+                    if (mutableState.value.sessionId == pending.sessionId) {
+                        mutableState.value = mutableState.value.copy(continuedSessionId = shown)
+                    }
                     val latest = mutableState.value
                     if (latest.sessionId == pending.sessionId && activeSendId == sendId) {
                         activeSendId = null
                         val shouldClearInput = !pending.preservesDraft && latest.inputText.trim() == pending.submittedText
+                        val shouldClearModel = sentSelection != null && latest.selectedModel == sentSelection
+                        if (shouldClearModel) {
+                            selectedModelBaseProvider = null
+                            selectedModelBaseModel = null
+                        }
                         mutableState.value = latest.copy(
                             inputText = if (shouldClearInput) "" else latest.inputText,
                             attachments = latest.attachments.filterNot { it.id in pending.submittedAttachmentIds }.toImmutableList(),
+                            selectedModel = if (shouldClearModel) null else latest.selectedModel,
                             isSending = false,
                             sendingAttachmentCount = 0,
                             submittedChoiceMessageId = choiceMessageId ?: latest.submittedChoiceMessageId,
@@ -3105,7 +3523,10 @@ class ProjectSessionViewModel internal constructor(
                             },
                         )
                         saveCurrentSessionDraft()
-                        if (visibleSessionId == pending.sessionId) {
+                        if (next != null && next == shown && screenSessionId == pending.sessionId) {
+                            followedSessionId = next
+                            mutableState.value = mutableState.value.copy(followSessionId = next)
+                        } else if (visibleSessionId == pending.sessionId) {
                             expectActivePollsRemaining = POST_SEND_EXPECT_ACTIVE_POLLS
                             loadInternal(
                                 sessionId = pending.sessionId,
@@ -3233,7 +3654,9 @@ class ProjectSessionViewModel internal constructor(
         val requestGeneration = ++loadGeneration
         val capturedSubagentEpoch = subagentStopEpoch
         val capturedTodoRevision = reportedTodoRevision
-        val result = repository.loadSession(sessionId)
+        val capturedFollowupsRevision = followupsRevision
+        val around = focusItemId
+        val result = if (around == null) repository.loadSession(sessionId) else repository.loadSessionAround(sessionId, around)
         if (requestGeneration != loadGeneration ||
             mutableState.value.sessionId != sessionId ||
             visibleSessionId != sessionId
@@ -3246,6 +3669,7 @@ class ProjectSessionViewModel internal constructor(
                 detail = detail,
                 stripSubagentControls = capturedSubagentEpoch != subagentStopEpoch,
                 keepLiveTodo = capturedTodoRevision != reportedTodoRevision,
+                keepLiveFollowups = capturedFollowupsRevision != followupsRevision,
             )
             outcome = LoadOutcome.APPLIED
         }.onFailure { error ->
@@ -3261,7 +3685,8 @@ class ProjectSessionViewModel internal constructor(
                 hostRepository?.activeProfile?.value?.let { sessionExpiry?.expire(it) }
             }
             val fetchErr = error as? com.agentflow.mobile.core.model.SessionDetailFetchException
-            if (!suppressFailureUi || mutableState.value.messages.isEmpty()) {
+            val isInaccessibleError = fetchErr?.httpStatus == 403 || fetchErr?.httpStatus == 404
+            if (!suppressFailureUi || mutableState.value.messages.isEmpty() || isInaccessibleError) {
                 mutableState.value = mutableState.value.copy(
                     isLoading = false,
                     errorMessage = error.message ?: "대화를 불러오지 못했습니다",
@@ -3290,6 +3715,7 @@ class ProjectSessionViewModel internal constructor(
         detail: ProjectSessionDetail,
         stripSubagentControls: Boolean = false,
         keepLiveTodo: Boolean = false,
+        keepLiveFollowups: Boolean = false,
     ) {
         val current = mutableState.value
         val resolvedTitle = detail.session.title.ifBlank {
@@ -3365,10 +3791,34 @@ class ProjectSessionViewModel internal constructor(
             detail.subagents
         }
         val nextSubagents = subagentCoordinator.reconcileSnapshot(targetSessionId, detailSubagents)
+        var nextSelectedModel = current.selectedModel
+        var remoteModelChangedNotice = false
+        if (nextSelectedModel != null) {
+            if (current.session == null) {
+                selectedModelBaseProvider = mergedSession.provider
+                selectedModelBaseModel = mergedSession.model
+            } else {
+                val baseProvider = selectedModelBaseProvider ?: current.session.provider
+                val baseModel = selectedModelBaseModel ?: current.session.model
+                val remoteChanged = mergedSession.provider != baseProvider || mergedSession.model != baseModel
+                if (remoteChanged) {
+                    remoteModelChangedNotice = mergedSession.provider != nextSelectedModel.provider ||
+                        mergedSession.model != nextSelectedModel.model
+                    nextSelectedModel = null
+                    selectedModelBaseProvider = null
+                    selectedModelBaseModel = null
+                }
+            }
+        }
         mutableState.value = current.copy(
             session = mergedSession,
             messages = detail.messages,
+            selectedModel = nextSelectedModel,
             isLoading = false,
+            isDeleted = false,
+            awaitingRefresh = false,
+            resumesAtMessageId = detail.resumesAtMessageId,
+            hasEarlierTurns = detail.hasEarlierTurns,
             liveProgressLabel = if (turnActive) current.liveProgressLabel else null,
             turnStartedAtEpochMs = resolvedTurnStart,
             errorMessage = null,
@@ -3379,9 +3829,19 @@ class ProjectSessionViewModel internal constructor(
             recall = nextRecall,
             subagents = nextSubagents,
             reportedTodo = if (keepLiveTodo) current.reportedTodo else detail.reportedTodo,
+            activeTodoPlan = detail.activeTodoPlan,
+            activeTodoPlanOuterTurnState = detail.activeTodoPlanOuterTurnState,
             queuedMessages = detail.queuedMessages,
             heldQueuedMessageIds = current.heldQueuedMessageIds.intersect(detail.queuedMessages.map { it.messageId }.toSet()).toImmutableSet(),
+            followups = when {
+                turnActive -> null
+                keepLiveFollowups -> current.followups
+                else -> detail.followups
+            },
         )
+        if (remoteModelChangedNotice) {
+            effectChannel.trySend("다른 기기에서 모델이 바뀌어 선택을 새로 고쳤어요.")
+        }
         if (!shouldClearStarters) {
             val projectId = mergedSession.projectId.trim()
             val activeSessionId = current.sessionId.ifBlank { mergedSession.sessionId }
@@ -3572,5 +4032,6 @@ class ProjectSessionViewModel internal constructor(
         const val POST_SEND_EXPECT_ACTIVE_POLLS = 4
         const val MAX_TERMINAL_TURN_IDS = 64
         const val MAX_SILENT_POLL_FAILURES = 3
+        const val SIDE_CHAT_MAX_POLLS = 120
     }
 }

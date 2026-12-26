@@ -59,6 +59,7 @@ public struct NotificationItem: Identifiable, Sendable, Equatable, Hashable {
     public let isApproval: Bool
     public let sessionId: String?
     public let projectId: String?
+    public let isOpen: Bool
 
     public var isProtectedForSift: Bool {
         if isApproval || kind == .needsYou { return true }
@@ -79,11 +80,13 @@ public struct NotificationItem: Identifiable, Sendable, Equatable, Hashable {
         rawKind: String? = nil,
         isApproval: Bool = false,
         sessionId: String? = nil,
-        projectId: String? = nil
+        projectId: String? = nil,
+        isOpen: Bool = true
     ) {
         self.isApproval = isApproval
         self.sessionId = sessionId
         self.projectId = projectId
+        self.isOpen = isOpen
         self.rawKind = rawKind
         self.id = id
         self.title = title
@@ -120,6 +123,7 @@ public struct InboxDismissResult: Sendable, Equatable {
 public struct NotificationsState: Sendable, Equatable {
     public var items: [NotificationItem]
     public var readIds: Set<String>
+    public var lastReadAt: Date?
     public var filter: NotificationFilter
     public var isLoading: Bool
     public var errorMessage: String?
@@ -131,18 +135,22 @@ public struct NotificationsState: Sendable, Equatable {
     public init(
         items: [NotificationItem] = [],
         readIds: Set<String> = [],
+        lastReadAt: Date? = nil,
         filter: NotificationFilter = .all,
         isLoading: Bool = false,
         errorMessage: String? = nil
     ) {
         self.items = items
         self.readIds = readIds
+        self.lastReadAt = lastReadAt
         self.filter = filter
         self.isLoading = isLoading
         self.errorMessage = errorMessage
     }
 
-    public var unreadCount: Int { items.filter { !readIds.contains($0.id) }.count }
+    public var unreadCount: Int {
+        items.filter { !readIds.contains($0.id) }.count
+    }
     public var errorCount: Int { items.filter(\.isError).count }
 
     public func count(for filter: NotificationFilter) -> Int {
@@ -170,6 +178,7 @@ public struct NotificationsState: Sendable, Equatable {
 public enum NotificationsIntent: Sendable, Equatable {
     case load
     case readIdsRestored(Set<String>)
+    case lastReadRestored(Date?)
     case loaded([NotificationItem])
     case loadFailed(String)
     case loadDiscarded(generation: Int)
@@ -187,6 +196,7 @@ public enum NotificationsEffect: Sendable, Equatable {
     case restoreReadIds
     case fetchNotifications(generation: Int)
     case persistReadIds(Set<String>)
+    case persistLastRead(Date?)
     case dismissNotification(id: String)
 }
 
@@ -206,6 +216,9 @@ public struct NotificationsReducer: MviReducer {
             return ReduceResult(state: next, effects: [.restoreReadIds, .fetchNotifications(generation: next.loadGeneration)])
         case .readIdsRestored(let ids):
             next.readIds = ids
+            return ReduceResult(state: next)
+        case .lastReadRestored(let date):
+            next.lastReadAt = date
             return ReduceResult(state: next)
         case .loaded(let items):
             next.isLoading = false
@@ -246,8 +259,15 @@ public struct NotificationsReducer: MviReducer {
             return ReduceResult(state: next, effects: [.persistReadIds(next.readIds)])
         case .markAllRead:
             next.readIds = Set(next.items.map(\.id))
+            let newestItemDate = next.items.compactMap(\.createdAt).max()
+            let candidate = newestItemDate ?? Date()
+            if let existing = next.lastReadAt {
+                next.lastReadAt = max(existing, candidate)
+            } else {
+                next.lastReadAt = candidate
+            }
             if !next.visibleFilters.contains(next.filter) { next.filter = .all }
-            return ReduceResult(state: next, effects: [.persistReadIds(next.readIds)])
+            return ReduceResult(state: next, effects: [.persistReadIds(next.readIds), .persistLastRead(next.lastReadAt)])
         case .dismiss(let id):
             guard next.items.contains(where: { $0.id == id }),
                   !next.dismissingIds.contains(id) else {
@@ -1959,22 +1979,6 @@ public struct HostEnvironment: Sendable, Equatable {
 
 // MARK: - Run evidence (증거)
 
-public struct RunAction: Identifiable, Sendable, Equatable, Hashable {
-    public let index: Int
-    public let op: String
-    public let label: String
-    public let actionKey: String
-
-    public var id: Int { index }
-
-    public init(index: Int, op: String, label: String, actionKey: String) {
-        self.index = index
-        self.op = op
-        self.label = label
-        self.actionKey = actionKey
-    }
-}
-
 public struct VisualEvidenceItem: Identifiable, Sendable, Equatable, Hashable {
     public let id: String
     public let kind: String
@@ -2056,6 +2060,7 @@ public struct ActionResult: Sendable, Equatable {
     }
 
     public var afExit: AfExitCode? { AfExitCode(rawValue: exitCode) }
+    public var awaitsChange: Bool { afExit == .completed || afExit == .cleanupPending || afExit == .remoteUnreachable }
 }
 
 public struct EvidenceState: Sendable, Equatable {
@@ -2064,8 +2069,8 @@ public struct EvidenceState: Sendable, Equatable {
     public var layout: DiffLayout
     public var isLoading: Bool
     public var errorMessage: String?
-    public var pendingActionIndex: Int?
-    public var lastResult: ActionResult?
+    public var attempts: [String: RunActionAttempt]
+    public var generation: Int
 
     public init(
         card: BoardCard? = nil,
@@ -2073,33 +2078,42 @@ public struct EvidenceState: Sendable, Equatable {
         layout: DiffLayout = .unified,
         isLoading: Bool = false,
         errorMessage: String? = nil,
-        pendingActionIndex: Int? = nil,
-        lastResult: ActionResult? = nil
+        attempts: [String: RunActionAttempt] = [:],
+        generation: Int = 0
     ) {
         self.card = card
         self.evidence = evidence
         self.layout = layout
         self.isLoading = isLoading
         self.errorMessage = errorMessage
-        self.pendingActionIndex = pendingActionIndex
-        self.lastResult = lastResult
+        self.attempts = attempts
+        self.generation = generation
     }
+
+    public var runId: String? {
+        card?.runId ?? evidence?.runId
+    }
+
+    public var attempt: RunActionAttempt? { runId.flatMap { attempts[$0] } }
+    public var lastResult: ActionResult? { attempt?.result }
+    public var actionError: String? { attempt?.error }
 }
 
 public enum EvidenceIntent: Sendable, Equatable {
     case open(BoardCard)
-    case loaded(RunEvidence)
-    case loadFailed(String)
+    case reread
+    case loaded(RunEvidence, generation: Int)
+    case loadFailed(String, generation: Int)
     case setLayout(DiffLayout)
-    case perform(RunAction)
-    case performed(ActionResult)
-    case performFailed(String)
+    case perform(RunAction, answer: RunActionAnswer = RunActionAnswer())
+    case performed(run: String, ActionResult)
+    case performFailed(run: String, message: String, awaitsChange: Bool, isOutcomeUnknown: Bool)
     case resetForConnectionChange
 }
 
 public enum EvidenceEffect: Sendable, Equatable {
-    case fetchEvidence(project: String, run: String, state: CardState, title: String)
-    case runAction(project: String, run: String, action: RunAction)
+    case fetchEvidence(project: String, run: String, state: CardState, title: String, generation: Int, delaySeconds: Int = 0)
+    case runAction(project: String, run: String, action: RunAction, answer: RunActionAnswer = RunActionAnswer())
 }
 
 public struct EvidenceReducer: MviReducer {
@@ -2109,44 +2123,107 @@ public struct EvidenceReducer: MviReducer {
         var next = state
         switch intent {
         case .open(let card):
-            guard case .afRun(let project, let run) = card.origin else { return ReduceResult(state: next) }
-            next = EvidenceState(card: card, layout: state.layout, isLoading: true)
-            return ReduceResult(
-                state: next,
-                effects: [.fetchEvidence(project: project, run: run, state: card.cardState, title: card.title)]
+            guard case .afRun = card.origin else { return ReduceResult(state: next) }
+            next = EvidenceState(
+                card: card, layout: state.layout, attempts: state.attempts, generation: state.generation
             )
-        case .loaded(let evidence):
+            if let left = state.runId, state.attempts[left]?.isWaiting == false { next.attempts[left] = nil }
+            return Self.fetching(next)
+        case .reread:
+            guard !next.isLoading else { return ReduceResult(state: next) }
+            next.errorMessage = nil
+            return Self.fetching(next)
+        case .loaded(let evidence, let generation):
+            guard generation == next.generation, evidence.runId == next.runId else { return ReduceResult(state: next) }
             next.isLoading = false
+            next.errorMessage = nil
             next.evidence = evidence
+            switch next.attempt?.phase {
+            case .confirming(let readsLeft)? where next.attempt?.isReflected(in: evidence) == false:
+                return Self.confirming(next, run: evidence.runId, readsLeft: readsLeft)
+            case .confirming?, .unconfirmed?:
+                next.attempts[evidence.runId]?.phase = .finished
+                if next.attempts[evidence.runId]?.outcomeUnknown == true {
+                    next.attempts[evidence.runId]?.error = nil
+                    next.attempts[evidence.runId]?.outcomeUnknown = false
+                }
+            case .sending?, .finished?, nil:
+                break
+            }
             return ReduceResult(state: next)
-        case .loadFailed(let message):
+        case .loadFailed(let message, let generation):
+            guard generation == next.generation else { return ReduceResult(state: next) }
             next.isLoading = false
             next.errorMessage = message
+            if let run = next.runId, case .confirming(let readsLeft)? = next.attempt?.phase {
+                return Self.confirming(next, run: run, readsLeft: readsLeft)
+            }
             return ReduceResult(state: next)
         case .setLayout(let layout):
             next.layout = layout
             return ReduceResult(state: next)
-        case .perform(let action):
-            guard next.pendingActionIndex == nil, let evidence = next.evidence else {
+        case .perform(let action, let answer):
+            guard let evidence = next.evidence, next.attempt?.isWaiting != true else {
                 return ReduceResult(state: next)
             }
-            next.pendingActionIndex = action.index
-            next.lastResult = nil
-            next.errorMessage = nil
+            next.attempts[evidence.runId] = RunActionAttempt(action: action, cardState: evidence.cardState)
             return ReduceResult(
                 state: next,
-                effects: [.runAction(project: evidence.projectId, run: evidence.runId, action: action)]
+                effects: [.runAction(project: evidence.projectId, run: evidence.runId, action: action, answer: answer)]
             )
-        case .performed(let result):
-            next.pendingActionIndex = nil
-            next.lastResult = result
-            return ReduceResult(state: next)
-        case .performFailed(let message):
-            next.pendingActionIndex = nil
-            next.errorMessage = message
-            return ReduceResult(state: next)
+        case .performed(let run, let result):
+            guard next.attempts[run]?.phase == .sending else { return ReduceResult(state: next) }
+            next.attempts[run]?.result = result
+            next.attempts[run]?.outcomeUnknown = result.afExit == .remoteUnreachable
+            return Self.answered(next, run: run, awaitsChange: result.awaitsChange)
+        case .performFailed(let run, let message, let awaitsChange, let isOutcomeUnknown):
+            guard next.attempts[run]?.phase == .sending else { return ReduceResult(state: next) }
+            next.attempts[run]?.error = message
+            next.attempts[run]?.outcomeUnknown = isOutcomeUnknown
+            return Self.answered(next, run: run, awaitsChange: awaitsChange)
         case .resetForConnectionChange:
-            return ReduceResult(state: EvidenceState(layout: next.layout))
+            return ReduceResult(state: EvidenceState(layout: next.layout, generation: next.generation + 1))
         }
+    }
+
+    private static func answered(
+        _ state: EvidenceState, run: String, awaitsChange: Bool
+    ) -> ReduceResult<EvidenceState, EvidenceEffect> {
+        var next = state
+        next.attempts[run]?.phase = awaitsChange ? .confirming(readsLeft: RunActionAttempt.confirmReads) : .finished
+        guard next.runId == run else { return ReduceResult(state: next) }
+        next.errorMessage = nil
+        return fetching(next)
+    }
+
+    private static func confirming(
+        _ state: EvidenceState, run: String, readsLeft: Int
+    ) -> ReduceResult<EvidenceState, EvidenceEffect> {
+        var next = state
+        guard readsLeft > 0 else {
+            next.attempts[run]?.phase = .unconfirmed
+            return ReduceResult(state: next)
+        }
+        next.attempts[run]?.phase = .confirming(readsLeft: readsLeft - 1)
+        return fetching(next, delaySeconds: RunActionAttempt.secondsBetweenReads)
+    }
+
+    private static func fetching(
+        _ state: EvidenceState, delaySeconds: Int = 0
+    ) -> ReduceResult<EvidenceState, EvidenceEffect> {
+        guard let project = state.card?.projectId ?? state.evidence?.projectId, let run = state.runId else {
+            return ReduceResult(state: state)
+        }
+        var next = state
+        next.generation += 1
+        next.isLoading = true
+        return ReduceResult(state: next, effects: [.fetchEvidence(
+            project: project,
+            run: run,
+            state: state.evidence?.cardState ?? state.card?.cardState ?? .idle,
+            title: state.card?.title ?? state.evidence?.title ?? run,
+            generation: next.generation,
+            delaySeconds: delaySeconds
+        )])
     }
 }

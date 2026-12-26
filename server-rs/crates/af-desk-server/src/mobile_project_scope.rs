@@ -504,6 +504,16 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
         MobileReadScopePolicy::GlobalSafeNoProjectData,
     ),
     route_policy(
+        "/api/sessions/*/live-surfaces",
+        "/api/sessions/s1/live-surfaces",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
+        "/api/live-surfaces/*",
+        "/api/live-surfaces/surf-1",
+        MobileReadScopePolicy::ProjectScopedResource,
+    ),
+    route_policy(
         "/api/decision-metrics/summary",
         "/api/decision-metrics/summary",
         MobileReadScopePolicy::GlobalSafeNoProjectData,
@@ -1105,6 +1115,10 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
     ),
     event_policy(
         "session.pr_feedback",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy(
+        "session.todo_plan.changed",
         RealtimeEventScopePolicy::SessionBound,
     ),
     event_policy(

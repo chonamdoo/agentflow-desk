@@ -26,9 +26,26 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
             let limitsDto = try? await apiClient.get(baseURL: context.profile.baseURL, path: "/api/usage/limits", bearerToken: context.token) as UsageLimitsDTO
             try await profileStore.verifyContextActive(context)
             let windows = limitsDto?.windows ?? []
+            let providers = ProviderDirectory(descriptors: snapshot.providers)
+            var providerCapabilities: [ProviderId: ProviderAccountCapabilities] = [:]
+            for desc in snapshot.providers ?? [] {
+                if let caps = desc.capabilities, let pid = providers.id(for: desc.id) {
+                    providerCapabilities[pid] = caps
+                }
+            }
+            if let capsMap = accountsDto.providerCapabilities {
+                for (rawKey, caps) in capsMap {
+                    if let pid = providers.id(for: rawKey), providerCapabilities[pid] == nil {
+                        providerCapabilities[pid] = caps
+                    }
+                }
+            }
             let accounts: [ProviderAccountItem] = (accountsDto.accounts ?? []).compactMap { envelope in
                 guard let detail = envelope.account, detail.archivedAt == nil else { return nil }
-                guard let provider = AccountFailoverProvider(wire: detail.providerKind) else { return nil }
+                guard let provider = providers.id(for: detail.providerKind) else { return nil }
+                if let detailCaps = detail.capabilities, providerCapabilities[provider] == nil {
+                    providerCapabilities[provider] = detailCaps
+                }
                 let resolvedId = (detail.id?.isEmpty == false ? detail.id : envelope.id) ?? ""
                 guard !resolvedId.isEmpty else { return nil }
                 let authMode = detail.authMode ?? "subscription_cli"
@@ -36,6 +53,7 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
                     statusSnapshot: envelope.status?.quotaSnapshot,
                     usageMeta: envelope.status?.usage,
                     windows: windows,
+                    providers: providers,
                     provider: provider,
                     accountId: resolvedId,
                     authMode: authMode
@@ -57,22 +75,27 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
                     verificationState: envelope.status?.verificationState,
                     isolationStatus: envelope.status?.isolationStatus,
                     failureClass: envelope.status?.failureClass,
-                    lastCheckedAt: envelope.status?.lastCheckedAt
+                    lastCheckedAt: envelope.status?.lastCheckedAt,
+                    providerName: providers.name(for: provider)
                 )
             }
+            let multiAccountAvailable = snapshot.capabilities?.items?["providers.multi_account_login"]?.state == "available"
             return AccountFailoverSnapshot(
                 policies: [:],
                 accounts: accounts,
-                allowConversationAccountSwitch: settingsDto.mobile?.allowConversationAccountSwitch ?? false
+                allowConversationAccountSwitch: settingsDto.mobile?.allowConversationAccountSwitch ?? false,
+                multiAccountLoginAvailable: multiAccountAvailable,
+                providerCapabilities: providerCapabilities,
+                providers: providers
             )
         }
     }
 
     public func patchPolicy(
-        provider: AccountFailoverProvider,
+        provider: ProviderId,
         autoSwitchOnLimit: Bool?,
         backupAccountIds: [String]?
-    ) async throws -> [AccountFailoverProvider: ProviderFailoverPolicyData] {
+    ) async throws -> [ProviderId: ProviderFailoverPolicyData] {
         throw NSError(
             domain: "AgentFlow.AccountPolicy",
             code: 403,
@@ -84,7 +107,8 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
         statusSnapshot: ProviderAccountQuotaSnapshotDTO?,
         usageMeta: ProviderAccountUsageMetaDTO?,
         windows: [UsageLimitsDTO.Window],
-        provider: AccountFailoverProvider,
+        providers: ProviderDirectory,
+        provider: ProviderId,
         accountId: String,
         authMode: String
     ) -> (remainingPercent: Int?, isLimited: Bool, resetsAt: String?, windows: [AccountQuotaWindowSummary], usageCheckedAt: String?) {
@@ -94,7 +118,7 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
         let formatter = ISO8601DateFormatter()
         let snapshotWindows = statusSnapshot?.windows ?? []
         let merged = snapshotWindows + windows.filter {
-            AccountFailoverProvider(wire: $0.provider) == provider
+            providers.id(for: $0.provider) == provider
                 && ($0.accountId?.trimmingCharacters(in: .whitespacesAndNewlines) == accountId)
         }
         var seenWindowIds = Set<String>()

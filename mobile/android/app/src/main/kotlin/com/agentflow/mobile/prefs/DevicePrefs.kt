@@ -77,6 +77,14 @@ class DevicePrefs @Inject constructor(@ApplicationContext context: Context) {
         prefs.edit().putStringSet("pinned_sessions:$hostId", ids).apply()
     }
 
+    fun prunePinnedSessions(hostId: String, validSessionIds: Set<String>) {
+        val current = pinnedSessions(hostId)
+        val kept = current.intersect(validSessionIds)
+        if (kept.size != current.size) {
+            setPinnedSessions(hostId, kept)
+        }
+    }
+
     fun notifiedApprovalIds(): Set<String> = prefs.getStringSet("notified_approvals", emptySet()).orEmpty().toSet()
 
     fun setNotifiedApprovalIds(ids: Set<String>) {

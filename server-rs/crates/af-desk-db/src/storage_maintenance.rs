@@ -9,7 +9,7 @@ pub use af_desk_db_base::storage_maintenance::{
     MAINTENANCE_BATCH_ROWS, MemoryRestoreSnapshot, MemoryTombstoneRecord,
     MemoryTombstoneSanitizationReport, ROOM_CARDS_TOMBSTONE_SQL, SHORT_LIVED_SQLITE_CACHE_SIZE_KIB,
     StagedAutoVacuumOutcome, StagedMemoryProjectionCleanup, TEMP_ATTACHMENT_TTL_MS,
-    TempBlobGcOutcome, UPLOAD_PART_TTL_MS, VerifiedBackupMeta, VerifiedOfflineServerLock,
+    TempBlobGcOutcome, VerifiedBackupMeta, VerifiedOfflineServerLock,
     adaptive_incremental_vacuum_pages, migrate_db_to_incremental_auto_vacuum_staged,
     read_live_memory_restore_snapshot, reconcile_staged_memory_tombstones,
     tombstone_if_bot_conversation_purging, vacuum_into_verified_from_path,

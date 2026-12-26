@@ -339,11 +339,11 @@ esac
 static GIT_TPL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn write_exec(path: &Path, body: &str) {
-    crate::test_cache::write_executable(path, body);
+    super::test_cache::write_executable(path, body);
 }
 
 fn seed_repo_template() -> PathBuf {
-    let git_cache = crate::test_cache::shared_cache_subdir("git");
+    let git_cache = super::test_cache::shared_cache_subdir("git");
     let key = format!(
         "{:x}",
         Sha256::digest(b"pm-mcp-seed-v1\0main\0src/a.rs\0fn a() {}\n")

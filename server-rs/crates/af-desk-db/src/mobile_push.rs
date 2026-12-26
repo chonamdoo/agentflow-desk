@@ -19,8 +19,13 @@ impl DeskDb {
         BaseDb(&self.handle).delete_mobile_push_token(device_id)
     }
 
-    pub fn delete_mobile_push_token_by_value(&self, token: &str) -> Result<bool, DbError> {
-        BaseDb(&self.handle).delete_mobile_push_token_by_value(token)
+    pub fn delete_mobile_push_token_entry(
+        &self,
+        device_id: &str,
+        platform: &str,
+        token: &str,
+    ) -> Result<bool, DbError> {
+        BaseDb(&self.handle).delete_mobile_push_token_entry(device_id, platform, token)
     }
 
     pub fn list_mobile_push_tokens(&self) -> Result<Vec<MobilePushTokenRecord>, DbError> {

@@ -38,6 +38,17 @@ pub struct AutomationRunSpec<'a> {
     pub work_key_override: Option<&'a str>,
 }
 
+pub struct AutomationRunStateUpdate<'a> {
+    pub status: &'a str,
+    pub session_id: Option<&'a str>,
+    pub clear_session_id: bool,
+    pub error: Option<&'a Value>,
+    pub finished: bool,
+    pub release_admission: bool,
+    pub expected_status: Option<&'a str>,
+    pub active_only: bool,
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GlobalFactoryState {
@@ -183,6 +194,102 @@ fn parse_optional_bool_field(
             }),
         },
     }
+}
+
+fn read_automation_run_on_conn(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<AutomationRunRecord, DbError> {
+    conn.query_row(
+        "SELECT id, automation_id, project_id, status, triggered_by, started_by, purpose, work_key, scope, progress, skip_reason, session_id, issue_number, started_at, finished_at, error
+         FROM automation_runs WHERE id = ?1",
+        [run_id],
+        |r| {
+            let scope_raw: String = r.get(8)?;
+            Ok(AutomationRunRecord {
+                id: r.get(0)?,
+                automation_id: r.get(1)?,
+                project_id: r.get(2)?,
+                status: r.get(3)?,
+                triggered_by: r.get(4)?,
+                started_by: crate::read::parse_started_by(r.get(5)?),
+                purpose: r.get(6)?,
+                work_key: r.get(7)?,
+                scope: serde_json::from_str(&scope_raw).unwrap_or_else(|_| json!({})),
+                progress: af_desk_db_core::parse_json_opt(r.get(9)?),
+                skip_reason: r.get(10)?,
+                session_id: r.get(11)?,
+                issue_number: r.get(12)?,
+                started_at: r.get(13)?,
+                finished_at: r.get(14)?,
+                error: af_desk_db_core::parse_json_opt(r.get(15)?),
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| DbError::NotFound {
+        code: "automation_run_not_found",
+        message: format!("No automation run {run_id}"),
+    })
+}
+
+fn apply_automation_run_state_update_tx(
+    tx: &Connection,
+    run_id: &str,
+    update: &AutomationRunStateUpdate<'_>,
+) -> Result<bool, DbError> {
+    let finished_at = update.finished.then(now_iso);
+    let err_json = update
+        .error
+        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()));
+    let next_admission = update
+        .release_admission
+        .then_some(crate::automation_guards_pr_feedback::AUTOMATION_ADMISSION_RELEASED);
+    let event_session_id = (!update.clear_session_id)
+        .then_some(update.session_id)
+        .flatten();
+    let rows = tx.execute(
+        "UPDATE automation_runs
+         SET status = ?1,
+             session_id = CASE WHEN ?9 = 1 THEN NULL ELSE COALESCE(?2, session_id) END,
+             error = COALESCE(?3, error),
+             finished_at = COALESCE(?4, finished_at),
+             admission_state = COALESCE(?5, admission_state)
+         WHERE id = ?6
+           AND (?7 IS NULL OR status = ?7)
+           AND ((?8 = 0 AND ?1 <> 'cancelled') OR status IN ('queued', 'running'))",
+        params![
+            update.status,
+            update.session_id,
+            err_json,
+            finished_at,
+            next_admission,
+            run_id,
+            update.expected_status,
+            i64::from(update.active_only),
+            i64::from(update.clear_session_id),
+        ],
+    )?;
+    let changed = rows > 0;
+    if changed {
+        let ev = match update.status {
+            "completed" => "automation.run.completed",
+            "failed" => "automation.run.failed",
+            "cancelled" => "automation.run.cancelled",
+            _ => "automation.run.updated",
+        };
+        let _ = append_event_on_conn(
+            tx,
+            event_session_id,
+            ev,
+            &json!({
+                "runId": run_id,
+                "status": update.status,
+                "sessionId": event_session_id,
+            }),
+        )?;
+    }
+    Ok(changed)
 }
 
 impl DeskDb {
@@ -2250,28 +2357,47 @@ impl DeskDb {
         finished: bool,
     ) -> Result<AutomationRunRecord, DbError> {
         let _ = self.get_automation_run(run_id)?;
-        let finished_at = finished.then(now_iso);
-        let err_json = error.map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()));
+        Ok(self
+            .update_automation_run_state_checked(
+                run_id,
+                AutomationRunStateUpdate {
+                    status,
+                    session_id,
+                    clear_session_id: false,
+                    error,
+                    finished,
+                    release_admission: false,
+                    expected_status: None,
+                    active_only: false,
+                },
+            )?
+            .0)
+    }
+
+    pub fn update_automation_run_state_if_status(
+        &self,
+        run_id: &str,
+        update: AutomationRunStateUpdate<'_>,
+    ) -> Result<bool, DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let changed = tx.execute(
-                    "UPDATE automation_runs SET status = ?1, session_id = COALESCE(?2, session_id), error = COALESCE(?3, error), finished_at = COALESCE(?4, finished_at) WHERE id = ?5 AND (?1 <> 'cancelled' OR status IN ('queued', 'running'))",
-                    params![status, session_id, err_json, finished_at, run_id],
-                )?;
-                if changed == 0 {
-                    return Ok(());
-                }
-                let ev = match status {
-                    "completed" => "automation.run.completed",
-                    "failed" => "automation.run.failed",
-                    "cancelled" => "automation.run.cancelled",
-                    _ => "automation.run.updated",
-                };
-                let _ = append_event_on_conn(tx, session_id, ev, &json!({ "runId": run_id, "status": status, "sessionId": session_id }))?;
-                Ok(())
+                apply_automation_run_state_update_tx(tx, run_id, &update)
             })
-        })?;
-        self.get_automation_run(run_id)
+        })
+    }
+
+    pub fn update_automation_run_state_checked(
+        &self,
+        run_id: &str,
+        update: AutomationRunStateUpdate<'_>,
+    ) -> Result<(AutomationRunRecord, bool), DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let changed = apply_automation_run_state_update_tx(tx, run_id, &update)?;
+                let record = read_automation_run_on_conn(tx, run_id)?;
+                Ok((record, changed))
+            })
+        })
     }
 
     pub fn is_automation_project_paused(

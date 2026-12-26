@@ -1,5 +1,8 @@
 package com.agentflow.mobile.e2e
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.view.View
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.assertIsDisplayed
@@ -7,18 +10,35 @@ import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollToNode
+import androidx.lifecycle.ViewModelProvider
+import androidx.test.core.app.ActivityScenario
+import com.agentflow.mobile.MainActivity
+import com.agentflow.mobile.SoftwareAndroidKeyStore
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
+import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
+import com.agentflow.mobile.viewmodel.HomeViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import java.io.File
+import java.io.FileOutputStream
+import java.security.Security
 import java.util.concurrent.TimeUnit
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowLooper
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h1400dp-xhdpi")
@@ -110,5 +130,150 @@ class ResyncServerTest : WiringServerCase() {
             """.trimIndent(),
         )
         showsOnScreen(vm, "지워진 알림의 말")
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w320dp-h740dp-xhdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun settingsReconnectResyncRefreshesUpdatedEstopStateFromRealServer() {
+        val ownerToken = pairedToken(MobileScope.MOBILE_STANDARD)
+        val liveDesk = desks.first()
+        val app = RuntimeEnvironment.getApplication()
+        val store = EncryptedHostProfileStore(app, KeystoreTokenCipher(), json)
+        val profile = HostProfile(
+            id = "live-resync-3414",
+            displayName = "Live Desk",
+            baseUrl = liveDesk.baseUrl,
+            scope = MobileScope.MOBILE_STANDARD.wire,
+            transportKind = TailscaleTransportKind.LAN_FALLBACK,
+            isActive = true,
+            pairedAtEpochMs = System.currentTimeMillis(),
+        )
+        SoftwareAndroidKeyStore.key.set(null)
+        Security.addProvider(SoftwareAndroidKeyStore)
+        runBlocking {
+            store.saveProfiles(listOf(profile))
+            store.saveToken(profile.id, ownerToken)
+        }
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            lateinit var homeVm: HomeViewModel
+            scenario.onActivity {
+                homeVm = ViewModelProvider(it)[HomeViewModel::class.java]
+            }
+            compose.waitUntil(15_000) {
+                compose.waitForIdle()
+                homeVm.state.value.snapshot != null
+            }
+            assertFalse(homeVm.state.value.snapshot!!.estop.active)
+
+            sqlite(
+                """
+                BEGIN IMMEDIATE;
+                INSERT INTO desk_flags (key, value, updated_at)
+                VALUES ('estop', 'true', CAST(strftime('%s', 'now') AS INTEGER) * 1000)
+                ON CONFLICT(key) DO UPDATE SET value = 'true', updated_at = excluded.updated_at;
+                INSERT INTO desk_flags (key, value, updated_at)
+                VALUES ('estop_epoch', CAST(COALESCE((SELECT CAST(value AS INTEGER) FROM desk_flags WHERE key = 'estop_epoch'), 0) + 1 AS TEXT), CAST(strftime('%s', 'now') AS INTEGER) * 1000)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;
+                INSERT INTO events (type, payload, ts) VALUES ('wiring.pruned', '{}', '2026-01-01T00:00:00Z');
+                INSERT INTO events (type, payload, ts) VALUES ('wiring.kept', '{}', '2026-01-01T00:00:00Z');
+                DELETE FROM events WHERE seq < (SELECT MAX(seq) FROM events);
+                COMMIT;
+                """.trimIndent(),
+            )
+            restartDesk()
+
+            var virtualMs = 0L
+            val maxVirtualMs = 12_000L
+            val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(12)
+            while (homeVm.state.value.snapshot?.estop?.active != true && System.nanoTime() < deadlineNs) {
+                Thread.sleep(100L)
+                if (virtualMs < maxVirtualMs) {
+                    ShadowLooper.idleMainLooper(100L, TimeUnit.MILLISECONDS)
+                    virtualMs += 100L
+                }
+                compose.waitForIdle()
+            }
+            assertTrue(homeVm.state.value.snapshot?.estop?.active == true)
+
+            val outDir = File(System.getProperty("af.evidence.dir") ?: "build/reports/screenshots/resync-3690")
+            scenario.onActivity { activity ->
+                val decor = activity.window.decorView
+                savePng(renderView(decor), File(outDir, "resync-estop-light-320.png"))
+            }
+        } finally {
+            scenario.close()
+            runBlocking {
+                store.saveProfiles(emptyList())
+                store.saveToken(profile.id, null)
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w320dp-h740dp-night-xhdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun captureResyncEstopDark320dp() {
+        val ownerToken = pairedToken(MobileScope.MOBILE_STANDARD)
+        val liveDesk = desks.first()
+        val app = RuntimeEnvironment.getApplication()
+        val store = EncryptedHostProfileStore(app, KeystoreTokenCipher(), json)
+        val profile = HostProfile(
+            id = "live-resync-3414-dark",
+            displayName = "Live Desk",
+            baseUrl = liveDesk.baseUrl,
+            scope = MobileScope.MOBILE_STANDARD.wire,
+            transportKind = TailscaleTransportKind.LAN_FALLBACK,
+            isActive = true,
+            pairedAtEpochMs = System.currentTimeMillis(),
+        )
+        SoftwareAndroidKeyStore.key.set(null)
+        Security.addProvider(SoftwareAndroidKeyStore)
+        runBlocking {
+            store.saveProfiles(listOf(profile))
+            store.saveToken(profile.id, ownerToken)
+        }
+        sqlite(
+            """
+            INSERT INTO desk_flags (key, value, updated_at)
+            VALUES ('estop', 'true', CAST(strftime('%s', 'now') AS INTEGER) * 1000)
+            ON CONFLICT(key) DO UPDATE SET value = 'true', updated_at = excluded.updated_at;
+            """.trimIndent(),
+        )
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            lateinit var homeVm: HomeViewModel
+            scenario.onActivity { homeVm = ViewModelProvider(it)[HomeViewModel::class.java] }
+            compose.waitUntil(15_000) {
+                compose.waitForIdle()
+                homeVm.state.value.snapshot?.estop?.active == true
+            }
+            val outDir = File(System.getProperty("af.evidence.dir") ?: "build/reports/screenshots/resync-3690")
+            scenario.onActivity { activity ->
+                val decor = activity.window.decorView
+                savePng(renderView(decor), File(outDir, "resync-estop-dark-320.png"))
+            }
+        } finally {
+            scenario.close()
+            runBlocking {
+                store.saveProfiles(emptyList())
+                store.saveToken(profile.id, null)
+            }
+        }
+    }
+
+    private fun renderView(view: View): Bitmap {
+        compose.waitForIdle()
+        val width = view.width.coerceAtLeast(1)
+        val height = view.height.coerceAtLeast(1)
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(bitmap))
+        return bitmap
+    }
+
+    private fun savePng(bitmap: Bitmap, target: File) {
+        target.parentFile?.mkdirs()
+        FileOutputStream(target).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 }

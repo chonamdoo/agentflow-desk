@@ -48,6 +48,8 @@ pub struct SetupCheck {
     pub login_expires_at: Option<String>,
     #[serde(default)]
     pub login_deferred_to_session: bool,
+    #[serde(default)]
+    pub sdk_required: bool,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -544,6 +546,7 @@ pub(crate) fn base_provider_check(desc: &ProviderDescriptor) -> SetupCheck {
         LoginVerification::CliStatusCommand | LoginVerification::NotRequired => false,
         LoginVerification::DeferredToSession => true,
     };
+    check.sdk_required = desc.setup.sdk_required;
     check
 }
 
@@ -560,6 +563,7 @@ fn base_check(id: &str, label: &str) -> SetupCheck {
         account: None,
         login_expires_at: None,
         login_deferred_to_session: false,
+        sdk_required: false,
         message: String::new(),
         detail: None,
         fix: None,
@@ -1589,6 +1593,7 @@ mod tests {
             .find(|c| c.id == "claude")
             .expect("claude");
         assert_eq!(claude.state, "ok");
+        assert!(claude.sdk_required);
         assert_eq!(claude.logged_in, Some(true));
         assert_eq!(claude.version.as_deref(), Some("2.1.300"));
         assert_eq!(claude.account.as_deref(), Some("dev@example.com"));
@@ -1599,6 +1604,7 @@ mod tests {
             .find(|c| c.id == "codex")
             .expect("codex");
         assert_eq!(codex.state, "missing");
+        assert!(!codex.sdk_required);
         assert!(codex.installed);
         assert_eq!(codex.logged_in, Some(false));
         assert_eq!(
@@ -1608,10 +1614,12 @@ mod tests {
 
         let agy = first.checks.iter().find(|c| c.id == "agy").expect("agy");
         assert_eq!(agy.state, "missing");
+        assert!(!agy.sdk_required);
         assert!(!agy.installed);
 
         let gh = first.checks.iter().find(|c| c.id == "gh").expect("gh");
         assert_eq!(gh.state, "ok");
+        assert!(!gh.sdk_required);
         assert_eq!(gh.account.as_deref(), Some("octocat"));
 
         let git = first.checks.iter().find(|c| c.id == "git").expect("git");

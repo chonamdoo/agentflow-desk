@@ -213,6 +213,10 @@ internal fun ChatAttachmentSheet(
     onPickPhoto: () -> Unit,
     onPickFile: () -> Unit,
     onOpenRecallQuote: (() -> Unit)? = null,
+    showSideChat: Boolean = false,
+    sideChatEnabled: Boolean = true,
+    sideChatSubtitle: String = "원래 대화를 멈추지 않고 읽기 전용으로 따로 물어봅니다",
+    onOpenSideChat: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     ModalBottomSheet(
@@ -272,6 +276,21 @@ internal fun ChatAttachmentSheet(
                     },
                 )
             }
+            if (showSideChat) {
+                AttachmentSheetOption(
+                    icon = Icons.Rounded.FormatQuote,
+                    title = "잠깐 물어보기",
+                    subtitle = sideChatSubtitle,
+                    enabled = sideChatEnabled && onOpenSideChat != null,
+                    modifier = Modifier.testTag("composer-side-chat-option"),
+                    onClick = {
+                        if (sideChatEnabled && onOpenSideChat != null) {
+                            onDismiss()
+                            onOpenSideChat()
+                        }
+                    },
+                )
+            }
         }
     }
 }
@@ -283,6 +302,7 @@ private fun AttachmentSheetOption(
     subtitle: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     val shape = RoundedCornerShape(AgentFlowRadius.lg)
@@ -292,7 +312,7 @@ private fun AttachmentSheetOption(
             .clip(shape)
             .background(tokens.s2, shape)
             .border(AgentFlowBorder.hairline, tokens.line, shape)
-            .clickable(role = Role.Button, onClickLabel = title, onClick = onClick)
+            .clickable(enabled = enabled, role = Role.Button, onClickLabel = title, onClick = onClick)
             .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s3u),
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
         verticalAlignment = Alignment.CenterVertically,

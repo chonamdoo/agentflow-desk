@@ -4,6 +4,10 @@
 use std::path::Path;
 use std::time::Instant;
 
+use af_protocol::pm_delegation::{
+    ModelOrchestrationMode, NativeControlSupport, OrchestrationCapability,
+    OrchestrationEvidenceKind,
+};
 use af_protocol::policy::ConfigWriteRoot;
 use af_protocol::providers::{ProviderId, ProviderRegistration};
 use serde_json::{Value, json};
@@ -14,20 +18,86 @@ use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
     AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliUpdateSpec, ConfigRootSpec,
     DiscoveryContext, InstallHint, InstructionChannel, InstructionPolicy, LoginStoreSpec,
-    LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy, PermissionMapping,
-    ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
-    QuotaRefreshPolicy, ReadOnlySupport, ResolvedPermission, SetupProbe, SetupSpec, SkillSpec,
-    StartupTimeout, StreamDialect, StructuredProgressSupport, SubscriptionGuard, SupportedProvider,
-    TurnLauncher, TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
+    LoginVerification, ModelDiscoverer, ModelOrchestrationEntry, ModelOrchestrationQuery,
+    ModelPolicy, ModelRefreshPolicy, OrchestrationTransport, PermissionMapping, ProcessSpec,
+    ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy,
+    ReadOnlySupport, ResolvedPermission, SetupProbe, SetupSpec, SkillSpec, StartupTimeout,
+    StreamDialect, StructuredProgressSupport, SubscriptionGuard, SupportedProvider, TurnLauncher,
+    TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
+    resolve_model_orchestration_from_table,
 };
 use crate::setup_status::{
     SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms, locate_provider_binary,
 };
 
 pub const SYNTHETIC_MODEL_ID: &str = "synthetic-1";
+pub const SYNTHETIC_SINGLE_MODEL_ID: &str = "synthetic-single-1";
+pub const SYNTHETIC_SWARM_MODEL_ID: &str = "synthetic-swarm-1";
+pub const SYNTHETIC_SUBAGENT_MODEL_ID: &str = "synthetic-sub-1";
+pub const SYNTHETIC_VERIFIED_CLI_VERSION: &str = "1.0.0";
 pub const SYNTHETIC_ISOLATION_ARGS: &[&str] = &["--no-tools"];
 
 pub const SYNTHETIC_LOCAL_MODEL_ID: &str = "synthetic-local-1";
+
+const SYNTHETIC_ORCHESTRATION_DESCRIPTORS: [ModelOrchestrationEntry; 3] = [
+    ModelOrchestrationEntry {
+        model_id: SYNTHETIC_SINGLE_MODEL_ID,
+        transport: OrchestrationTransport::StreamJson,
+        verified_cli_version: Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+        capability: OrchestrationCapability {
+            mode: ModelOrchestrationMode::SingleAgentHarnessEligible,
+            evidence: OrchestrationEvidenceKind::VerifiedDescriptor,
+            native_control: NativeControlSupport::ALL_DISABLED,
+            host_channel_available: true,
+            max_children: 2,
+            max_depth: 1,
+        },
+    },
+    ModelOrchestrationEntry {
+        model_id: SYNTHETIC_SWARM_MODEL_ID,
+        transport: OrchestrationTransport::StreamJson,
+        verified_cli_version: Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+        capability: OrchestrationCapability {
+            mode: ModelOrchestrationMode::NativeSwarm,
+            evidence: OrchestrationEvidenceKind::VerifiedDescriptor,
+            native_control: NativeControlSupport {
+                can_block_native_spawn: true,
+                inherits_parent_permissions: true,
+                enforces_budget_cap: true,
+                observable_progress: true,
+                cancels_with_parent: true,
+                supports_individual_cancel: true,
+            },
+            host_channel_available: false,
+            max_children: 2,
+            max_depth: 1,
+        },
+    },
+    ModelOrchestrationEntry {
+        model_id: SYNTHETIC_SUBAGENT_MODEL_ID,
+        transport: OrchestrationTransport::StreamJson,
+        verified_cli_version: Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+        capability: OrchestrationCapability {
+            mode: ModelOrchestrationMode::NativeSubagents,
+            evidence: OrchestrationEvidenceKind::VerifiedDescriptor,
+            native_control: NativeControlSupport {
+                can_block_native_spawn: true,
+                inherits_parent_permissions: false,
+                enforces_budget_cap: false,
+                observable_progress: false,
+                cancels_with_parent: false,
+                supports_individual_cancel: false,
+            },
+            host_channel_available: true,
+            max_children: 2,
+            max_depth: 1,
+        },
+    },
+];
+
+fn is_synthetic_orchestration_alias(raw: &str) -> bool {
+    raw.eq_ignore_ascii_case("default")
+}
 
 /// Adapter for a provider that exists only in tests.
 pub struct SyntheticAdapter;
@@ -39,6 +109,7 @@ const LOCAL_REGISTRATION: &ProviderRegistration = ProviderId::SyntheticLocal.reg
 const WITH_LOGIN: ProviderDescriptor = <SyntheticAdapter as ProviderAdapter>::DESCRIPTOR;
 
 impl ProviderAdapter for SyntheticAdapter {
+    const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::StreamJson;
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         id: REGISTRATION.id,
         aliases: REGISTRATION.aliases,
@@ -54,7 +125,8 @@ impl ProviderAdapter for SyntheticAdapter {
             login_command: "synthetic-cli login",
             login_args: &["login"],
             login_verification: LoginVerification::DeferredToSession,
-            legacy_account_aliases: &[],
+            legacy_account_aliases: REGISTRATION.legacy_account_aliases,
+            sdk_required: false,
         },
         instructions: InstructionPolicy {
             channel: InstructionChannel::FirstTurnPrompt,
@@ -119,10 +191,27 @@ impl ProviderAdapter for SyntheticAdapter {
             history_hide: false,
             hooks: false,
             skill_switches: false,
+            mcp_sse: false,
+            forbids_supervised_mutating_mcp: false,
             cli_memory: crate::providers::CliMemory::NeverSaves,
         },
+        af_worker: super::AfWorkerSpec {
+            exec_args: super::WorkerExecArgs::NONE,
+            managed_cost_unobserved: false,
+            model_flag: Some("--model"),
+            effort_arg: super::EffortArgFormat::None,
+            non_interactive_exec_args: super::never_non_interactive_exec_args,
+        },
+        isolation_args: super::IsolationArgs {
+            session: SYNTHETIC_ISOLATION_ARGS,
+            bot_extra: &[],
+            af_worker: SYNTHETIC_ISOLATION_ARGS,
+        },
         skills: SkillSpec {
+            user_dir: None,
             project_dir: None,
+            subagent_dir: None,
+            subagent_format: super::SubagentFormat::None,
             override_store: None,
         },
         unrecorded_worker: false,
@@ -136,6 +225,18 @@ impl ProviderAdapter for SyntheticAdapter {
             install_methods: &[],
         },
     };
+
+    fn resolve_model_orchestration(
+        &self,
+        query: &ModelOrchestrationQuery<'_>,
+    ) -> OrchestrationCapability {
+        resolve_model_orchestration_from_table(
+            &SYNTHETIC_ORCHESTRATION_DESCRIPTORS,
+            query,
+            Self::ORCHESTRATION_TRANSPORT,
+            is_synthetic_orchestration_alias,
+        )
+    }
 }
 
 impl PermissionMapping for SyntheticAdapter {
@@ -233,6 +334,7 @@ fn only_model(id: &str, display_name: &str) -> Value {
 }
 
 impl ProviderAdapter for SyntheticLocalAdapter {
+    const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::StreamJson;
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         id: LOCAL_REGISTRATION.id,
         aliases: LOCAL_REGISTRATION.aliases,
@@ -248,7 +350,8 @@ impl ProviderAdapter for SyntheticLocalAdapter {
             login_command: "",
             login_args: &[],
             login_verification: LoginVerification::NotRequired,
-            legacy_account_aliases: &[],
+            legacy_account_aliases: LOCAL_REGISTRATION.legacy_account_aliases,
+            sdk_required: false,
         },
         limit_scope: LOCAL_REGISTRATION.limit_scope,
         config_root: None,
@@ -277,6 +380,18 @@ impl ProviderAdapter for SyntheticLocalAdapter {
         },
         ..WITH_LOGIN
     };
+
+    fn resolve_model_orchestration(
+        &self,
+        query: &ModelOrchestrationQuery<'_>,
+    ) -> OrchestrationCapability {
+        resolve_model_orchestration_from_table(
+            &[],
+            query,
+            Self::ORCHESTRATION_TRANSPORT,
+            is_synthetic_orchestration_alias,
+        )
+    }
 }
 
 impl PermissionMapping for SyntheticLocalAdapter {

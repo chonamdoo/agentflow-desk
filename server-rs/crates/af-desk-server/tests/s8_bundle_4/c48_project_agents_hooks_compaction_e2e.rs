@@ -1235,7 +1235,8 @@ async fn compaction_model_change_cancel_and_resume_preserve_instructions_permiss
                     "originTurnSeq": 1,
                     "title": "Finish parser recovery",
                     "status": "in_progress",
-                    "verbatimConstraint": "Never widen permissions"
+                    "verbatimConstraint": "Never widen permissions",
+                    "expectedRevision": 0
                 })),
             )
             .await;
@@ -1567,7 +1568,8 @@ async fn codex_session_not_found_reseed_preserves_project_and_global_instruction
             "id": "wi-reseed-1",
             "originTurnSeq": 1,
             "title": "Keep reseed checklist",
-            "status": "in_progress"
+            "status": "in_progress",
+            "expectedRevision": 0
         })),
     )
     .await;

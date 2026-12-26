@@ -153,7 +153,7 @@ final class RoomReadOrder {
 }
 
 @MainActor
-private final class ApprovalAccess {
+final class ApprovalAccess {
     private(set) var gate = ApprovalAccessGate()
     var onRevoke: (DomainError) -> Void = { _ in }
     var approvalsBlocked: () -> Bool = { false }
@@ -248,6 +248,7 @@ public final class AppStores {
     private let pushRepo: any PushRegistrationRepository
     private let qaRepo: any QaRepository
     private let clearRealtimeConnectionId: @Sendable () -> Void
+    let searchHitSessionStore: @MainActor (@escaping SessionDetailFetch) -> ProjectSessionStore
     private var connectionBoundary = ConnectionBoundaryTracker()
     private var lastBotScope: MobileScope?
     private var inboxBoundary: InboxBoundaryTracker
@@ -405,6 +406,31 @@ public final class AppStores {
         }
     }
 
+    static func startSend(
+        _ approval: ApprovalRequest,
+        connection: Int,
+        attempt: Int,
+        access: ApprovalAccess,
+        host: @escaping @MainActor () -> RemoteHostProfile?,
+        repository: any OutboundSendRepository,
+        dispatch: @escaping @MainActor (InboxIntent) -> Void
+    ) {
+        let token = access.begin()
+        let id = UUID()
+        let task = Task {
+            defer { access.finishDecision(id) }
+            guard access.isCurrent(token) else { return }
+            do {
+                let result = try await OutboundSendEffect.run(approval, host: host(), repository: repository)
+                guard access.isCurrent(token) else { return }
+                dispatch(.sendSettled(approvalId: approval.id, result: result, connection: connection, attempt: attempt))
+            } catch {
+                access.revoke(token, .unauthorized)
+            }
+        }
+        access.trackDecision(id, task: task, approves: false, token: token)
+    }
+
     public convenience init() {
         self.init(receivesSystemNotifications: true)
     }
@@ -414,6 +440,7 @@ public final class AppStores {
         let selfRoomConnection = roomConnection
         let projectRepo = container.projectRepository()
         let inboxRepo = container.inboxRepository()
+        let sendRepo = container.outboundSendRepository()
         let botRepo = container.botRepository()
         let connectionRepo = container.connectionRepository()
         let estopRepo = container.estopRepository()
@@ -481,6 +508,12 @@ public final class AppStores {
 
         let access = approvalAccess
         let inbox = InboxStore(initialState: InboxState(), reducer: InboxReducer()) { effect, dispatch in
+            if case .executeSend(let approval, let generation, let attempt) = effect {
+                return Self.startSend(
+                    approval, connection: generation, attempt: attempt, access: access,
+                    host: { connection.state.activeProfile }, repository: sendRepo, dispatch: dispatch
+                )
+            }
             let token = access.begin()
             let decisionId = UUID()
             let task = Task {
@@ -525,6 +558,8 @@ public final class AppStores {
                         let message = interrupted ? Self.approvalUnconfirmedMessage : Self.errorMessage(error)
                         dispatch(.decisionFailed(key: key, message: message, connection: connection, attempt: attempt))
                     }
+                case .executeSend:
+                    break
                 }
             }
             if case .executeDecision(_, let decision, _, _, _) = effect {
@@ -619,13 +654,6 @@ public final class AppStores {
                         guard botConnectionIsCurrent() else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.detailFailed("봇 상세 정보를 불러오지 못했습니다: \(Self.errorMessage(error))"))
-                    }
-                case .fetchRunDiff(let runId):
-                    do {
-                        dispatch(.diffLoaded(try await botRepo.fetchRunDiff(runId: runId)))
-                    } catch {
-                        notifyIfUnauthorized(error)
-                        dispatch(.detailFailed("Diff를 불러오지 못했습니다: \(Self.errorMessage(error))"))
                     }
                 case .dispatchPrompt(let botId, let prompt, let conversationId, let model, let attachments, let deepDrill):
                     do {
@@ -783,13 +811,16 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.connectorsFailed("연결 상태를 불러오지 못했습니다: \(Self.errorMessage(error))"))
                     }
-                case .postBrowserWallResolve(let botId, let action, let runId):
+                case .postBrowserWallResolve(let botId, let action, let runId, let wallAt):
+                    guard botConnectionIsCurrent() else { return }
                     do {
                         try await botRepo.resolveBrowserWall(botId: botId, action: action, runId: runId)
-                        dispatch(.browserWallResolved(botId: botId))
+                        guard botConnectionIsCurrent() else { return }
+                        dispatch(.browserWallResolved(botId: botId, runId: runId, wallAt: wallAt))
                     } catch {
+                        guard botConnectionIsCurrent() else { return }
                         notifyIfUnauthorized(error)
-                        dispatch(.detailFailed("브라우저 확인 종료를 처리하지 못했습니다: \(Self.errorMessage(error))"))
+                        dispatch(.browserWallFailed(botId: botId, runId: runId, wallAt: wallAt, message: Self.errorMessage(error)))
                     }
                 case .fetchResumableSessions:
                     do {
@@ -961,12 +992,17 @@ public final class AppStores {
                 case .fetchRoom(let roomId):
                     let revision = deliveryChanges[roomId, default: 0]
                     do {
-                        let (incoming, context) = try await roomRepo.loadRoom(roomId: roomId)
-                        let page = try? await botRepo.fetchRoomMessagesPage(
-                            roomId: roomId,
-                            beforeSeq: nil,
-                            limit: RoomDetailState.defaultMessagePageSize
-                        )
+                        func fetchFirstPage() async -> RoomMessagesPage? {
+                            try? await botRepo.fetchRoomMessagesPage(
+                                roomId: roomId,
+                                beforeSeq: nil,
+                                limit: RoomDetailState.defaultMessagePageSize
+                            )
+                        }
+                        async let roomTask = roomRepo.loadRoom(roomId: roomId)
+                        async let pageTask = fetchFirstPage()
+                        let (incoming, context) = try await roomTask
+                        let page = await pageTask
                         var pending: PendingRoomDelivery?
                         if let context { pending = try await roomRepo.pendingRoomMessage(context) }
                         guard connection == selfRoomConnection.current else { return }
@@ -1226,12 +1262,22 @@ public final class AppStores {
         }
         self.projects = projectsStore
 
-        self.projectSession = Self.makeProjectSessionStore(
+        let sharedSession = Self.makeProjectSessionStore(
             projectRepo: projectRepo,
             currentHost: currentHost,
             notifyIfUnauthorized: notifyIfUnauthorized,
             onClearRealtimeConnectionId: clearRealtimeConnectionId
         )
+        self.projectSession = sharedSession
+        self.searchHitSessionStore = Self.searchHitStores(sharingDraftsWith: sharedSession) { fetchDetail in
+            Self.makeProjectSessionStore(
+                projectRepo: projectRepo,
+                currentHost: currentHost,
+                notifyIfUnauthorized: notifyIfUnauthorized,
+                onClearRealtimeConnectionId: clearRealtimeConnectionId,
+                fetchDetail: fetchDetail
+            )
+        }
 
         let haltStore = Self.makeHaltStore(
             estopRepo: estopRepo,
@@ -1373,10 +1419,13 @@ public final class AppStores {
 
         self.notifications = NotificationsStore(initialState: NotificationsState(), reducer: NotificationsReducer()) { effect, dispatch in
             let token = access.begin()
+            let hostId = currentHost()
             Task {
                 switch effect {
                 case .restoreReadIds:
+                    guard access.isCurrent(token) else { return }
                     dispatch(.readIdsRestored(readStore.load()))
+                    dispatch(.lastReadRestored(readStore.loadLastRead(hostId: hostId)))
                 case .fetchNotifications(let generation):
                     guard access.isCurrent(token) else { return dispatch(.loadDiscarded(generation: generation)) }
                     do {
@@ -1394,6 +1443,8 @@ public final class AppStores {
                     }
                 case .persistReadIds(let ids):
                     readStore.save(ids)
+                case .persistLastRead(let date):
+                    readStore.saveLastRead(date, hostId: hostId)
                 case .dismissNotification(let id):
                     guard access.isCurrent(token) else { return }
                     do {
@@ -1413,12 +1464,22 @@ public final class AppStores {
             }
         }
 
+        @MainActor final class UsageFetchBox { var activeFetch: Task<Void, Never>? }
+        let usageFetchBox = UsageFetchBox()
         self.usage = UsageStore(initialState: UsageState(), reducer: UsageReducer()) { effect, send in
             let dispatch = HostScope(currentHost).limit(send)
-            Task {
-                switch effect {
-                case .fetchUsage:
-                    do { dispatch(.loaded(try await usageRepo.fetchUsage(now: Date()))) } catch { dispatch(.loadFailed(Self.errorMessage(error))) }
+            switch effect {
+            case .fetchUsage:
+                usageFetchBox.activeFetch?.cancel()
+                usageFetchBox.activeFetch = Task {
+                    do {
+                        let overview = try await usageRepo.fetchUsage(now: Date())
+                        guard !Task.isCancelled else { return }
+                        dispatch(.loaded(overview))
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        dispatch(.loadFailed(Self.errorMessage(error)))
+                    }
                 }
             }
         }
@@ -1433,22 +1494,7 @@ public final class AppStores {
             }
         }
 
-        self.evidence = EvidenceStore(initialState: EvidenceState(), reducer: EvidenceReducer()) { effect, send in
-            let dispatch = HostScope(currentHost).limit(send)
-            Task {
-                switch effect {
-                case .fetchEvidence(let project, let run, let state, let title):
-                    let prs = await MainActor.run { board.state.pullRequests }
-                    do {
-                        dispatch(.loaded(try await evidenceRepo.fetchEvidence(project: project, run: run, state: state, title: title, pullRequests: prs)))
-                    } catch {
-                        dispatch(.loadFailed(Self.errorMessage(error)))
-                    }
-                case .runAction(let project, let run, let action):
-                    do { dispatch(.performed(try await evidenceRepo.performAction(project: project, run: run, action: action))) } catch { dispatch(.performFailed(Self.errorMessage(error))) }
-                }
-            }
-        }
+        self.evidence = makeEvidenceStore(repository: evidenceRepo, currentHost: currentHost) { board.state.pullRequests }
 
         let hostResources = Self.makeHostResourcesStore(
             hostModeRepo: hostModeRepo,
@@ -2119,8 +2165,10 @@ public final class AppStores {
         projectRepo: any ProjectRepository,
         currentHost: @escaping @MainActor () -> String? = { "default" },
         notifyIfUnauthorized: @escaping @MainActor (Error) -> Void = { _ in },
-        onClearRealtimeConnectionId: @escaping @Sendable () -> Void = {}
+        onClearRealtimeConnectionId: @escaping @Sendable () -> Void = {},
+        fetchDetail: (@Sendable (String) async throws -> ProjectSessionDetail)? = nil
     ) -> ProjectSessionStore {
+        let loadDetail = fetchDetail ?? { try await projectRepo.fetchSessionDetail(sessionId: $0) }
         @MainActor final class FetchTaskBox {
             var activeFetch: Task<Void, Never>?
         }
@@ -2135,7 +2183,7 @@ public final class AppStores {
                 fetchBox.activeFetch = Task {
                     guard !Task.isCancelled else { return }
                     do {
-                        let detail = try await projectRepo.fetchSessionDetail(sessionId: sessionId)
+                        let detail = try await loadDetail(sessionId)
                         guard !Task.isCancelled else { return }
                         dispatch(.loaded(detail, generation: generation))
                     } catch is CancellationError {
@@ -2161,17 +2209,22 @@ public final class AppStores {
                         dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
                     }
                 }
-            case .postMessage(let sessionId, let text, let sendToken, let model, let attachments):
+            case .postMessage(let sessionId, let text, let sendToken, let model, let attachments, let clientMessageId):
                 Task {
                     do {
-                        _ = try await projectRepo.sendSessionMessage(
-                            sessionId: sessionId,
-                            text: text,
-                            model: model,
-                            attachments: attachments,
-                            materialRef: nil
-                        )
-                        dispatch(.messageSent(sessionId: sessionId, sentText: text, sendToken: sendToken))
+                        let sent = try await SentSessionCapture.send(to: sessionId) {
+                            try await projectRepo.sendSessionMessage(
+                                sessionId: sessionId,
+                                text: text,
+                                model: model,
+                                attachments: attachments,
+                                materialRef: nil,
+                                quoteRefs: [],
+                                excludeMemoryIds: [],
+                                clientMessageId: clientMessageId
+                            )
+                        }
+                        dispatch(.delivered(sessionId: sessionId, sentText: text, sendToken: sendToken, movedTo: sent.movedTo))
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(
@@ -2179,22 +2232,28 @@ public final class AppStores {
                                 sessionId: sessionId,
                                 message: Self.errorMessage(error),
                                 sendToken: sendToken,
-                                refusal: MaterialSendRefusalKind.parse(error: error)
+                                refusal: MaterialSendRefusalKind.parse(error: error),
+                                preserveClientMessageId: SessionClientMessageIdPolicy.shouldPreserve(after: error)
                             )
                         )
                     }
                 }
-            case .postMessageWithMaterial(let sessionId, let text, let sendToken, let model, let attachments, let materialRef):
+            case .postMessageWithMaterial(let sessionId, let text, let sendToken, let model, let attachments, let materialRef, let clientMessageId):
                 Task {
                     do {
-                        _ = try await projectRepo.sendSessionMessage(
-                            sessionId: sessionId,
-                            text: text,
-                            model: model,
-                            attachments: attachments,
-                            materialRef: materialRef
-                        )
-                        dispatch(.messageSent(sessionId: sessionId, sentText: text, sendToken: sendToken))
+                        let sent = try await SentSessionCapture.send(to: sessionId) {
+                            try await projectRepo.sendSessionMessage(
+                                sessionId: sessionId,
+                                text: text,
+                                model: model,
+                                attachments: attachments,
+                                materialRef: materialRef,
+                                quoteRefs: [],
+                                excludeMemoryIds: [],
+                                clientMessageId: clientMessageId
+                            )
+                        }
+                        dispatch(.delivered(sessionId: sessionId, sentText: text, sendToken: sendToken, movedTo: sent.movedTo))
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(
@@ -2202,7 +2261,8 @@ public final class AppStores {
                                 sessionId: sessionId,
                                 message: Self.errorMessage(error),
                                 sendToken: sendToken,
-                                refusal: MaterialSendRefusalKind.parse(error: error)
+                                refusal: MaterialSendRefusalKind.parse(error: error),
+                                preserveClientMessageId: SessionClientMessageIdPolicy.shouldPreserve(after: error)
                             )
                         )
                     }
@@ -2219,17 +2279,19 @@ public final class AppStores {
             ):
                 Task {
                     do {
-                        _ = try await projectRepo.sendSessionMessage(
-                            sessionId: sessionId,
-                            text: text,
-                            model: model,
-                            attachments: attachments,
-                            materialRef: materialRef,
-                            quoteRefs: quoteRefs,
-                            excludeMemoryIds: [],
-                            clientMessageId: clientMessageId
-                        )
-                        dispatch(.messageSent(sessionId: sessionId, sentText: text, sendToken: sendToken))
+                        let sent = try await SentSessionCapture.send(to: sessionId) {
+                            try await projectRepo.sendSessionMessage(
+                                sessionId: sessionId,
+                                text: text,
+                                model: model,
+                                attachments: attachments,
+                                materialRef: materialRef,
+                                quoteRefs: quoteRefs,
+                                excludeMemoryIds: [],
+                                clientMessageId: clientMessageId
+                            )
+                        }
+                        dispatch(.delivered(sessionId: sessionId, sentText: text, sendToken: sendToken, movedTo: sent.movedTo))
                     } catch {
                         notifyIfUnauthorized(error)
                         let recallRefusal: ConversationRecallBlockReason? =
@@ -2247,7 +2309,8 @@ public final class AppStores {
                                 message: displayMessage,
                                 sendToken: sendToken,
                                 refusal: MaterialSendRefusalKind.parse(error: error),
-                                recallRefusal: recallRefusal
+                                recallRefusal: recallRefusal,
+                                preserveClientMessageId: SessionClientMessageIdPolicy.shouldPreserve(after: error)
                             )
                         )
                     }

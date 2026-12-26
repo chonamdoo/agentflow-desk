@@ -81,3 +81,60 @@ test("setup and the connector catalog follow the provider list of a real server"
     await server.stop();
   }
 });
+
+test("uses D25-P2 provider descriptors from a real server for SSE MCP and setup SDK checks", async ({
+  page,
+}) => {
+  const server = await startE2eServer();
+  const headers = { authorization: `Bearer ${server.token}` };
+  try {
+    await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} });
+    await page.request.patch(`${server.url}/api/settings`, {
+      headers,
+      data: { appearance: { language: "ko" } },
+    });
+
+    const snapshot = await (
+      await page.request.get(`${server.url}/api/snapshot`, { headers })
+    ).json();
+    const providers: Array<{
+      id: string;
+      botBindingHarness?: string;
+      capabilities?: { mcpSse?: boolean };
+    }> = snapshot.providers;
+    expect(providers.length).toBeGreaterThan(0);
+    for (const provider of providers) {
+      expect(typeof provider.botBindingHarness).toBe("string");
+      expect(typeof provider.capabilities?.mcpSse).toBe("boolean");
+    }
+    const sseIds = providers
+      .filter((provider) => provider.capabilities?.mcpSse === true)
+      .map((provider) => provider.id);
+
+    const setupStatus = await (
+      await page.request.get(`${server.url}/api/setup/status`, { headers })
+    ).json();
+    const checks: Array<{ id: string; sdkRequired?: boolean }> = setupStatus.checks;
+    for (const provider of providers) {
+      const check = checks.find((entry) => entry.id === provider.id);
+      expect(typeof check?.sdkRequired).toBe("boolean");
+    }
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/setup`);
+    await expect(page.getByTestId("setup-checklist")).toBeVisible();
+    for (const provider of providers) {
+      await expect(
+        page.getByTestId("setup-checklist").locator(`[data-check="${provider.id}"]`),
+      ).toBeVisible();
+    }
+
+    await page.goto(`${server.url}/channels`);
+    await page.getByTestId("channels-tab-catalog").click();
+    await page.getByTestId("catalog-mcp-preset-btn-remote-sse").click();
+    const sseSelect = page.getByTestId("catalog-mcp-provider-select");
+    await expect(sseSelect.locator("option")).toHaveText(sseIds);
+  } finally {
+    await server.stop();
+  }
+});
