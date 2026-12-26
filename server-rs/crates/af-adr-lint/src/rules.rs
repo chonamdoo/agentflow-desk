@@ -2286,13 +2286,29 @@ fn is_ledger_guarded_crate_src_path(path: &str) -> bool {
     after_crate.starts_with("src/") && path.ends_with(".rs")
 }
 
+pub(crate) fn is_gpui_ui_crate_src_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("experiments/desk-gpui/crates/") else {
+        return false;
+    };
+    let Some((crate_name, after_crate)) = rest.split_once('/') else {
+        return false;
+    };
+    !crate_name.is_empty()
+        && crate_name != "desk-protocol"
+        && after_crate.starts_with("src/")
+        && path.ends_with(".rs")
+}
+
 fn is_gpui_design_system_target(path: &str) -> bool {
-    if !path.starts_with("experiments/desk-gpui/crates/desk-gpui/src/") || is_test_path(path) {
+    if !is_gpui_ui_crate_src_path(path) || is_test_path(path) {
         return false;
     }
     if path == "experiments/desk-gpui/crates/desk-gpui/src/theme.rs"
+        || path == "experiments/desk-gpui/crates/desk-ui-kit/src/theme.rs"
         || path == "experiments/desk-gpui/crates/desk-gpui/src/generated_spacing.rs"
+        || path == "experiments/desk-gpui/crates/desk-ui-kit/src/generated_spacing.rs"
         || path == "experiments/desk-gpui/crates/desk-gpui/src/generated_tokens.rs"
+        || path == "experiments/desk-gpui/crates/desk-ui-kit/src/generated_tokens.rs"
         || path == "experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs"
         || path.starts_with("experiments/desk-gpui/crates/desk-gpui/src/ui_components/")
     {

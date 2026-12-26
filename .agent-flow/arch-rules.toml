@@ -164,6 +164,78 @@ positive = ".agent-flow/checks/fixtures/desk-gpui-ui-components-pure/positive"
 negative = ".agent-flow/checks/fixtures/desk-gpui-ui-components-pure/negative"
 
 [[rules]]
+id = "desk-ui-kit-no-app-or-pane-deps"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "desk-ui-kit은 desk_gpui나 desk_pane_* 크레이트를 참조하지 않는다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["desk_ui_kit", "desk_ui_kit::*"]
+deny_targets = ["desk_gpui", "desk_gpui::*", "desk_pane_chat", "desk_pane_chat::*", "desk_pane_bots", "desk_pane_bots::*", "desk_pane_ops", "desk_pane_ops::*"]
+transitive = true
+origin = "phase-0c"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/desk-ui-kit-no-app-or-pane-deps/positive"
+negative = ".agent-flow/checks/fixtures/desk-ui-kit-no-app-or-pane-deps/negative"
+
+[[rules]]
+id = "desk-pane-chat-no-sibling-pane-deps"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "desk-pane-chat은 형제 패널 크레이트(desk_pane_bots, desk_pane_ops)를 참조하지 않는다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["desk_pane_chat", "desk_pane_chat::*"]
+deny_targets = ["desk_pane_bots", "desk_pane_bots::*", "desk_pane_ops", "desk_pane_ops::*"]
+transitive = true
+origin = "phase-0c"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/desk-pane-chat-no-sibling-pane-deps/positive"
+negative = ".agent-flow/checks/fixtures/desk-pane-chat-no-sibling-pane-deps/negative"
+
+[[rules]]
+id = "desk-pane-bots-no-sibling-pane-deps"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "desk-pane-bots는 형제 패널 크레이트(desk_pane_chat, desk_pane_ops)를 참조하지 않는다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["desk_pane_bots", "desk_pane_bots::*"]
+deny_targets = ["desk_pane_chat", "desk_pane_chat::*", "desk_pane_ops", "desk_pane_ops::*"]
+transitive = true
+origin = "phase-0c"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/desk-pane-bots-no-sibling-pane-deps/positive"
+negative = ".agent-flow/checks/fixtures/desk-pane-bots-no-sibling-pane-deps/negative"
+
+[[rules]]
+id = "desk-pane-ops-no-sibling-pane-deps"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "desk-pane-ops는 형제 패널 크레이트(desk_pane_chat, desk_pane_bots)를 참조하지 않는다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["desk_pane_ops", "desk_pane_ops::*"]
+deny_targets = ["desk_pane_chat", "desk_pane_chat::*", "desk_pane_bots", "desk_pane_bots::*"]
+transitive = true
+origin = "phase-0c"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/desk-pane-ops-no-sibling-pane-deps/positive"
+negative = ".agent-flow/checks/fixtures/desk-pane-ops-no-sibling-pane-deps/negative"
+
+[[rules]]
 id = "no-rust-dead-code-allow"
 kind = "diff_token_ratchet"
 mode = "ratchet_diff"

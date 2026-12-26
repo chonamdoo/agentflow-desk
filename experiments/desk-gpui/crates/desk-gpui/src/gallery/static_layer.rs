@@ -6,11 +6,18 @@ use super::registry::all_entries;
 
 const PENDING_SOURCES: &str = include_str!("unregistered-sources.txt");
 const GALLERY_DIR: &str = "gallery/";
+const SIBLING_UI_CRATES: [&str; 4] = [
+    "desk-ui-kit",
+    "desk-pane-chat",
+    "desk-pane-bots",
+    "desk-pane-ops",
+];
 const RENDER_MARKERS: [&str; 4] = ["fn render", " Render for ", " RenderOnce for ", "div()"];
 
 pub fn check() -> i32 {
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let render_files = match render_files(&src_root) {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src_root = manifest_dir.join("src");
+    let mut render_files = match render_files(&src_root, "") {
         Ok(files) => files,
         Err(err) => {
             eprintln!(
@@ -20,6 +27,25 @@ pub fn check() -> i32 {
             return 1;
         }
     };
+    if let Some(crates_dir) = manifest_dir.parent() {
+        for crate_name in SIBLING_UI_CRATES {
+            let sibling_src = crates_dir.join(crate_name).join("src");
+            if !sibling_src.is_dir() {
+                continue;
+            }
+            let prefix = format!("{crate_name}/src/");
+            match render_files(&sibling_src, &prefix) {
+                Ok(files) => render_files.extend(files),
+                Err(err) => {
+                    eprintln!(
+                        "gallery static: FAIL cannot scan {}: {err}",
+                        sibling_src.display()
+                    );
+                    return 1;
+                }
+            }
+        }
+    }
     let registered: BTreeSet<&str> = all_entries()
         .flat_map(|entry| entry.sources.iter().copied())
         .collect();
@@ -42,6 +68,14 @@ pub fn check() -> i32 {
     i32::from(!violations.is_empty())
 }
 
+fn source_label(file: &str) -> String {
+    if file.contains("/src/") {
+        file.to_string()
+    } else {
+        format!("src/{file}")
+    }
+}
+
 fn violations(
     render_files: &BTreeSet<String>,
     registered: &BTreeSet<&str>,
@@ -55,34 +89,37 @@ fn violations(
     for file in render_files {
         let file = file.as_str();
         if !registered.contains(file) && !pending_set.contains(file) {
+            let label = source_label(file);
             found.push(format!(
-                "static-unregistered src/{file} renders UI but no gallery entry lists it in `sources`"
+                "static-unregistered {label} renders UI but no gallery entry lists it in `sources`"
             ));
         }
     }
     for source in registered {
+        let label = source_label(source);
         if !render_files.contains(*source) {
             found.push(format!(
-                "static-stale-source src/{source} is in `sources` but has no render code"
+                "static-stale-source {label} is in `sources` but has no render code"
             ));
         }
         if pending_set.contains(source) {
             found.push(format!(
-                "static-still-pending src/{source} is registered; remove it from unregistered-sources.txt"
+                "static-still-pending {label} is registered; remove it from unregistered-sources.txt"
             ));
         }
     }
     for source in &pending_set {
         if !render_files.contains(*source) {
+            let label = source_label(source);
             found.push(format!(
-                "static-stale-pending src/{source} is listed in unregistered-sources.txt but has no render code"
+                "static-stale-pending {label} is listed in unregistered-sources.txt but has no render code"
             ));
         }
     }
     found
 }
 
-fn render_files(src_root: &Path) -> std::io::Result<BTreeSet<String>> {
+fn render_files(src_root: &Path, key_prefix: &str) -> std::io::Result<BTreeSet<String>> {
     let mut files = BTreeSet::new();
     let mut stack: Vec<PathBuf> = vec![src_root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -99,11 +136,11 @@ fn render_files(src_root: &Path) -> std::io::Result<BTreeSet<String>> {
                 continue;
             };
             let relative = relative.to_string_lossy().replace('\\', "/");
-            if relative.starts_with(GALLERY_DIR) {
+            if key_prefix.is_empty() && relative.starts_with(GALLERY_DIR) {
                 continue;
             }
             if has_render_code(&fs::read_to_string(&path)?) {
-                files.insert(relative);
+                files.insert(format!("{key_prefix}{relative}"));
             }
         }
     }

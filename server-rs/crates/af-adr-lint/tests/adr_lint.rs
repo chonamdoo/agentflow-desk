@@ -2787,6 +2787,65 @@ fn gpui_direct_design_value_target_paths_and_dim_module() {
     assert_eq!(found[0].line, 4);
 }
 
+#[test]
+fn gpui_multicrate_design_value_and_ssot_boundaries() {
+    let raw = "fn f() -> Div { div().bg(rgb(0x112233)).p(px(13.0)).p_2().text_xs() }";
+
+    for path in [
+        "experiments/desk-gpui/crates/desk-ui-kit/src/theme.rs",
+        "experiments/desk-gpui/crates/desk-ui-kit/src/generated_spacing.rs",
+        "experiments/desk-gpui/crates/desk-ui-kit/src/generated_tokens.rs",
+    ] {
+        assert!(
+            direct_design_values(path, raw).is_empty(),
+            "expected {path} to be SSOT-exempt"
+        );
+        let diff = format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,1 @@\n+{raw}\n"
+        );
+        assert!(
+            !has_rule(&lint_diff_text(&diff, false), "ADR-0008-DESIGN-SYSTEM-SSOT"),
+            "expected {path} to be SSOT-exempt from ADR-0008-DESIGN-SYSTEM-SSOT"
+        );
+    }
+
+    for path in [
+        "experiments/desk-gpui/crates/desk-pane-chat/src/view.rs",
+        "experiments/desk-gpui/crates/desk-pane-chat/src/theme.rs",
+        "experiments/desk-gpui/crates/desk-pane-bots/src/theme.rs",
+        "experiments/desk-gpui/crates/desk-pane-ops/src/generated_tokens.rs",
+        "experiments/desk-gpui/crates/desk-ui-kit/src/nested/theme.rs",
+    ] {
+        let found = direct_design_values(path, raw);
+        assert_eq!(
+            found.len(),
+            4,
+            "expected P1/P3/P4 findings for {path}, got {found:?}"
+        );
+        let diff = format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,1 @@\n+{raw}\n"
+        );
+        assert!(
+            has_rule(&lint_diff_text(&diff, false), "ADR-0008-DESIGN-SYSTEM-SSOT"),
+            "expected ADR-0008-DESIGN-SYSTEM-SSOT for {path}"
+        );
+    }
+
+    let ui_kit_tokens = "experiments/desk-gpui/crates/desk-ui-kit/src/design_tokens.rs";
+    let dim_only = "pub mod dim {\n    pub fn panel_max() -> Pixels { px(180.0) }\n}\n";
+    assert!(
+        direct_design_values(ui_kit_tokens, dim_only).is_empty(),
+        "desk-ui-kit design_tokens.rs dim module must remain exempt"
+    );
+
+    let pane_tokens = "experiments/desk-gpui/crates/desk-pane-chat/src/design_tokens.rs";
+    let found = direct_design_values(pane_tokens, dim_only);
+    assert!(
+        !found.is_empty(),
+        "pane crate design_tokens.rs must not bypass via dim module"
+    );
+}
+
 fn gpui_pane_diff(added_body: &str) -> String {
     format!(
         "diff --git a/{GPUI_PANE} b/{GPUI_PANE}\n--- a/{GPUI_PANE}\n+++ b/{GPUI_PANE}\n@@ -1,3 +1,6 @@\n fn legacy() -> Div {{\n     div().p(px(12.0)).gap_1()\n }}\n+fn fresh() -> Div {{\n+    {added_body}\n+}}\n"
@@ -3636,6 +3695,40 @@ fn design_token_baseline_ignores_untracked_scratch_files() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn design_token_baseline_scans_sibling_gpui_crates_and_rejects_fake_theme() {
+    let pane_view = "experiments/desk-gpui/crates/desk-pane-chat/src/view.rs";
+    let fake_theme = "experiments/desk-gpui/crates/desk-pane-chat/src/theme.rs";
+    let ui_kit_theme = "experiments/desk-gpui/crates/desk-ui-kit/src/theme.rs";
+    let repo = token_repo(
+        "token-multicrate",
+        Some(&token_baseline_json(&[(TOKEN_PANE, [1, 0, 0, 1])])),
+    );
+    repo.write(pane_view, "pub fn v() -> Div { div().p(px(13.0)) }\n");
+    repo.write(
+        fake_theme,
+        "pub fn t() -> Div { div().bg(rgb(0x112233)) }\n",
+    );
+    repo.write(
+        ui_kit_theme,
+        "pub fn ok() -> Div { div().bg(rgb(0x112233)) }\n",
+    );
+    run_git_cmd(repo.path(), &["add", pane_view, fake_theme, ui_kit_theme]);
+
+    let out = check_tokens(&repo);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(pane_view) && stderr.contains("P1 count 1 exceeds 0"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(fake_theme) && stderr.contains("P3 count 1 exceeds 0"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(ui_kit_theme), "{stderr}");
 }
 
 #[test]
