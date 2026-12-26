@@ -5,8 +5,8 @@ use af_desk_db_core::DbError;
 use rusqlite::params;
 use serde_json::json;
 
-use crate::migrate::DeskDb;
-use crate::work_board::{
+use af_desk_db::migrate::DeskDb;
+use af_desk_db::work_board::{
     MAX_SERVED_ROWS, SEALED_SQL, SEARCH_WINDOW, WorkBoardQuery, open_counts_sql, page_sql,
 };
 
@@ -33,7 +33,8 @@ fn board_query(params: &[(&str, &str)]) -> WorkBoardQuery {
 
 #[test]
 fn board_queries_stay_on_indexes_so_history_does_not_hold_the_database_lock() {
-    let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+    let db =
+        DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("open db");
     let plan = |sql: &str| {
         db.with_conn(|conn| {
             let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
@@ -127,8 +128,9 @@ fn board_query_rejects_invalid_bucket_limit_and_cursor() {
 
 #[test]
 fn board_never_reads_runs_outside_the_requested_window() {
-    let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
-    crate::test_support::seed_room_bots(&db, &["live", "old"]);
+    let db =
+        DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("open db");
+    af_desk_db::test_support::seed_room_bots(&db, &["live", "old"]);
     let seq = AtomicI64::new(0);
     let read =
         |params: &[(&str, &str)]| db.work_board_snapshot(&board_query(params), 1, &seq, |_| true);
@@ -177,8 +179,9 @@ fn board_never_reads_runs_outside_the_requested_window() {
 
 #[test]
 fn board_search_and_paging_stop_at_their_documented_limits() {
-    let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
-    crate::test_support::seed_room_bots(&db, &["live"]);
+    let db =
+        DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("open db");
+    af_desk_db::test_support::seed_room_bots(&db, &["live"]);
     let seq = AtomicI64::new(0);
     insert_runs(&db, "run-", "live", SEARCH_WINDOW as i64, 9_000.0);
     insert_runs(&db, "unreadable-", "live", 1, 10.5);
@@ -210,11 +213,12 @@ fn board_search_and_paging_stop_at_their_documented_limits() {
 
 #[test]
 fn board_ignores_many_archived_bots_without_reading_their_runs() {
-    let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+    let db =
+        DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("open db");
     let archived: Vec<String> = (0..50).map(|i| format!("archived-{i}")).collect();
     let mut ids: Vec<&str> = vec!["live"];
     ids.extend(archived.iter().map(String::as_str));
-    crate::test_support::seed_room_bots(&db, &ids);
+    af_desk_db::test_support::seed_room_bots(&db, &ids);
     insert_runs(&db, "live-", "live", 3, 5_000.0);
     for bot_id in &archived {
         insert_runs(&db, &format!("unreadable-{bot_id}-"), bot_id, 5, 9_000.5);
@@ -237,8 +241,9 @@ fn board_ignores_many_archived_bots_without_reading_their_runs() {
 
 #[test]
 fn hidden_projects_neither_appear_nor_use_up_the_page() {
-    let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
-    crate::test_support::seed_room_bots(&db, &["mine", "theirs", "unbound"]);
+    let db =
+        DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("open db");
+    af_desk_db::test_support::seed_room_bots(&db, &["mine", "theirs", "unbound"]);
     db.set_policy_flag("bot_project_id:mine", " proj-a ")
         .expect("bind mine");
     db.set_policy_flag("bot_project_id:theirs", "proj-b")
@@ -269,8 +274,8 @@ fn hidden_projects_neither_appear_nor_use_up_the_page() {
 #[test]
 fn index_migration_applies_once_to_an_existing_database_and_keeps_its_rows() {
     const NAME: &str = "20261226200000_work_board_indexes";
-    let dir = std::env::temp_dir().join(format!("af-work-board-{}", crate::write::new_uuid()));
-    let current = crate::test_support::migrations_dir();
+    let dir = std::env::temp_dir().join(format!("af-work-board-{}", af_desk_db::write::new_uuid()));
+    let current = af_desk_db::test_support::migrations_dir();
     let before = dir.join("migrations-before");
     for entry in std::fs::read_dir(&current).expect("list migrations") {
         let name = entry.expect("migration entry").file_name();
@@ -311,7 +316,7 @@ fn index_migration_applies_once_to_an_existing_database_and_keeps_its_rows() {
     };
 
     let old = DeskDb::open(&path, Some(&before)).expect("open old database");
-    crate::test_support::seed_room_bots(&old, &["live", "old"]);
+    af_desk_db::test_support::seed_room_bots(&old, &["live", "old"]);
     insert_runs(&old, "live-", "live", 40, 5_000.0);
     insert_runs(&old, "old-", "old", 20, 4_000.0);
     let (indexes, applied, rows) = read(&old);
@@ -340,12 +345,12 @@ fn index_migration_applies_once_to_an_existing_database_and_keeps_its_rows() {
 
 #[test]
 fn snapshot_reads_one_database_state_while_another_connection_writes() {
-    let dir = std::env::temp_dir().join(format!("af-work-board-{}", crate::write::new_uuid()));
+    let dir = std::env::temp_dir().join(format!("af-work-board-{}", af_desk_db::write::new_uuid()));
     let path = dir.join("board.db");
-    let migrations = crate::test_support::migrations_dir();
+    let migrations = af_desk_db::test_support::migrations_dir();
     let reader = DeskDb::open(&path, Some(&migrations)).expect("open reader");
     let writer = DeskDb::open(&path, Some(&migrations)).expect("open writer");
-    crate::test_support::seed_room_bots(&reader, &["bot"]);
+    af_desk_db::test_support::seed_room_bots(&reader, &["bot"]);
     let set_state = |state: &str| {
         writer
             .with_conn(|conn| {
@@ -402,8 +407,9 @@ fn snapshot_reads_one_database_state_while_another_connection_writes() {
 
 #[test]
 fn cursor_rejects_epoch_or_filter_changes_even_when_served_rows_match() {
-    let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
-    crate::test_support::seed_room_bots(&db, &["alpha"]);
+    let db =
+        DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("open db");
+    af_desk_db::test_support::seed_room_bots(&db, &["alpha"]);
     db.with_conn(|conn| {
         for (run_id, state, updated_at) in [
             ("run-3", "RUNNING", 300),

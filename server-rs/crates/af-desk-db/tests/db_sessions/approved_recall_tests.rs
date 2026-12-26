@@ -1,8 +1,8 @@
-use crate::conversation_recall::{
+use af_desk_db::conversation_recall::{
     ERR_APPROVAL_REVOKED, ERR_CROSS_SCOPE_RECALL_FORBIDDEN, ERR_IDEMPOTENCY_KEY_CONFLICT,
     ERR_RECALL_BUDGET_EXCEEDED, ERR_SOURCE_REVISION_MISMATCH, QuoteRef,
 };
-use crate::migrate::DeskDb;
+use af_desk_db::migrate::DeskDb;
 use af_desk_db_core::DbError;
 use rusqlite::params;
 use std::fs;
@@ -11,13 +11,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::json;
 
-use crate::approved_recall::*;
-use crate::conversation_recall::compute_content_sha256;
-use crate::storage_maintenance::{
+use af_desk_db::approved_recall::*;
+use af_desk_db::conversation_recall::compute_content_sha256;
+use af_desk_db::storage_maintenance::{
     VerifiedOfflineServerLock, restore_offline_verified_backup_staged,
 };
-use crate::test_support::migrations_dir;
-use crate::write_sessions::TurnOrigin;
+use af_desk_db::test_support::migrations_dir;
+use af_desk_db::write_sessions::TurnOrigin;
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -58,7 +58,7 @@ fn seed_session(db: &DeskDb, project_id: Option<&str>, extra: serde_json::Value)
             dst.insert(k.clone(), v.clone());
         }
     }
-    db.create_session(&body, crate::write_usage::UsageInitiatorKind::Unknown)
+    db.create_session(&body, af_desk_db::write_usage::UsageInitiatorKind::Unknown)
         .expect("create session")
         .0
         .id
@@ -731,13 +731,13 @@ fn r1_client_message_idempotency_compares_exclude_memory_ids() {
         "excludeMemoryIds": ["mem-a"]
     })
     .to_string();
-    let same = crate::conversation_recall::check_client_message_idempotency(
+    let same = af_desk_db::conversation_recall::check_client_message_idempotency(
         &existing,
         "same",
         &json!({ "excludeMemoryIds": ["mem-a"] }),
     );
     assert!(same.is_ok());
-    let changed = crate::conversation_recall::check_client_message_idempotency(
+    let changed = af_desk_db::conversation_recall::check_client_message_idempotency(
         &existing,
         "same",
         &json!({ "excludeMemoryIds": ["mem-b"] }),
@@ -745,7 +745,7 @@ fn r1_client_message_idempotency_compares_exclude_memory_ids() {
     assert!(matches!(
         changed,
         Err(DbError::Conflict {
-            code: crate::conversation_recall::ERR_IDEMPOTENCY_KEY_CONFLICT,
+            code: af_desk_db::conversation_recall::ERR_IDEMPOTENCY_KEY_CONFLICT,
             ..
         })
     ));

@@ -1,10 +1,10 @@
-use crate::personal_drafts::*;
-use crate::{DbError, DeskDb};
+use af_desk_db::personal_drafts::*;
+use af_desk_db::{DbError, DeskDb};
 use rusqlite::params;
 
 const NOW: i64 = 200_000;
 fn fixture() -> (DeskDb, DraftScope) {
-    let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).unwrap();
+    let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).unwrap();
     let scope = DraftScope {
         account_id: "a".into(),
         session_id: "web".into(),
@@ -387,7 +387,7 @@ fn obsolete_session_cleanup_does_not_cancel_new_grant() {
 }
 
 fn open_card_with_drafts(db: &DeskDb, scope: &DraftScope) -> String {
-    use crate::personal_assist::SuggestionDecision;
+    use af_desk_db::personal_assist::SuggestionDecision;
     let mut anchor = String::new();
     for key in ["one", "two", "three"] {
         let DraftResult::Start(job) = db
@@ -437,7 +437,7 @@ fn disabling_stays_off_after_cleanup_failure_and_repeating_it_finishes_cleanup()
 
     block_suggestion_cleanup(&db);
     assert!(
-        db.patch_settings_json_for_actor(&dir, &off, crate::SettingsWriter::LocalOwner)
+        db.patch_settings_json_for_actor(&dir, &off, af_desk_db::SettingsWriter::LocalOwner)
             .is_err()
     );
     let saved: serde_json::Value =
@@ -447,7 +447,7 @@ fn disabling_stays_off_after_cleanup_failure_and_repeating_it_finishes_cleanup()
 
     db.with_conn(|conn| Ok(conn.execute_batch("DROP TRIGGER fail_cleanup")?))
         .unwrap();
-    db.patch_settings_json_for_actor(&dir, &off, crate::SettingsWriter::LocalOwner)
+    db.patch_settings_json_for_actor(&dir, &off, af_desk_db::SettingsWriter::LocalOwner)
         .unwrap();
     assert_eq!(counts(&db), (0, 0, 3, 3));
     assert!(matches!(
@@ -483,7 +483,7 @@ fn disabling_after_failed_startup_cleanup_reports_failure_then_retries_without_r
 
     for _ in 0..2 {
         let error = db
-            .patch_settings_json_for_actor(&dir, &off, crate::SettingsWriter::LocalOwner)
+            .patch_settings_json_for_actor(&dir, &off, af_desk_db::SettingsWriter::LocalOwner)
             .unwrap_err();
         assert!(error.to_string().contains("cleanup"), "{error}");
         let saved: serde_json::Value =
@@ -494,7 +494,7 @@ fn disabling_after_failed_startup_cleanup_reports_failure_then_retries_without_r
 
     db.with_conn(|conn| Ok(conn.execute_batch("DROP TRIGGER fail_cleanup")?))
         .unwrap();
-    db.patch_settings_json_for_actor(&dir, &off, crate::SettingsWriter::LocalOwner)
+    db.patch_settings_json_for_actor(&dir, &off, af_desk_db::SettingsWriter::LocalOwner)
         .unwrap();
     assert_eq!(counts(&db), (0, 0, 3, 3));
     let status: String = db
@@ -535,7 +535,7 @@ fn failed_settings_save_keeps_drafts_and_suggestions_and_returns_the_save_error(
 
     let assert_save_fails = || {
         let error = db
-            .patch_settings_json_for_actor(&dir, &off, crate::SettingsWriter::LocalOwner)
+            .patch_settings_json_for_actor(&dir, &off, af_desk_db::SettingsWriter::LocalOwner)
             .unwrap_err();
         assert!(error.to_string().contains("settings save"), "{error}");
         assert_eq!(std::fs::read_to_string(&settings).unwrap(), enabled);
@@ -551,7 +551,7 @@ fn failed_settings_save_keeps_drafts_and_suggestions_and_returns_the_save_error(
         Ok(conn.execute_batch("DROP TRIGGER fail_save; DROP TRIGGER fail_cleanup;")?)
     })
     .unwrap();
-    db.patch_settings_json_for_actor(&dir, &off, crate::SettingsWriter::LocalOwner)
+    db.patch_settings_json_for_actor(&dir, &off, af_desk_db::SettingsWriter::LocalOwner)
         .unwrap();
     assert_eq!(counts(&db), (0, 0, 3, 3));
     std::fs::remove_dir_all(dir).unwrap();

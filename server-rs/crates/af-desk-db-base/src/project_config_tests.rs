@@ -1,11 +1,9 @@
-#![forbid(unsafe_code)]
-
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use af_desk_db::project_config::{
+use crate::project_config::{
     ALLOWED_PROVIDERS, MAX_PROJECT_CONFIG_BYTES, diagnose_project_config,
     project_config_schema_summary,
 };

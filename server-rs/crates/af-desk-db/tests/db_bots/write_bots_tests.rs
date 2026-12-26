@@ -6,11 +6,11 @@ mod bot_name_dedup_tests {
     use rusqlite::params;
     use serde_json::{Value, json};
 
-    use crate::DeskDb;
+    use af_desk_db::DeskDb;
 
     fn open_temp_db() -> (PathBuf, DeskDb) {
         let dir = std::env::temp_dir().join(format!("af-bot-dedup-{}", uuid::Uuid::new_v4()));
-        let migrations = crate::test_support::migrations_dir();
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("open test db");
         (dir, db)
     }
@@ -252,7 +252,7 @@ mod bot_name_dedup_tests {
             assert!(
                 matches!(
                     err,
-                    crate::DbError::ForbiddenForBot {
+                    af_desk_db::DbError::ForbiddenForBot {
                         code: "subscription_owner_only_required",
                         ..
                     }
@@ -271,7 +271,7 @@ mod bot_name_dedup_tests {
                 .expect_err("subscription bot must reject allowlist.ownerOnlyChat=false");
             assert!(matches!(
                 err,
-                crate::DbError::ForbiddenForBot {
+                af_desk_db::DbError::ForbiddenForBot {
                     code: "subscription_owner_only_required",
                     ..
                 }
@@ -315,7 +315,7 @@ mod bot_name_dedup_tests {
             .expect_err("switching open channel bot to subscription binding must fail");
         assert!(matches!(
             err,
-            crate::DbError::ForbiddenForBot {
+            af_desk_db::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -337,7 +337,7 @@ mod bot_name_dedup_tests {
             .expect_err("mutating provider binding to host_cli_login for open bot must fail");
         assert!(matches!(
             err,
-            crate::DbError::ForbiddenForBot {
+            af_desk_db::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -361,7 +361,7 @@ mod bot_name_dedup_tests {
             .expect_err("adding subscription route step to open bot must fail");
         assert!(matches!(
             err,
-            crate::DbError::ForbiddenForBot {
+            af_desk_db::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -383,7 +383,7 @@ mod bot_name_dedup_tests {
             .expect_err("adding subscription subagent to open bot must fail");
         assert!(matches!(
             err,
-            crate::DbError::ForbiddenForBot {
+            af_desk_db::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -394,7 +394,7 @@ mod bot_name_dedup_tests {
             .expect_err("switching open bot harness preference to agy host CLI must fail");
         assert!(matches!(
             err,
-            crate::DbError::ForbiddenForBot {
+            af_desk_db::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -405,7 +405,7 @@ mod bot_name_dedup_tests {
             .expect_err("clearing open bot accountId must fail");
         assert!(matches!(
             err,
-            crate::DbError::ForbiddenForBot {
+            af_desk_db::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -416,7 +416,7 @@ mod bot_name_dedup_tests {
             .expect_err("disabling api_key account backing open channel bot must fail");
         assert!(matches!(
             err,
-            crate::DbError::ForbiddenForBot {
+            af_desk_db::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -431,7 +431,7 @@ mod bot_name_dedup_tests {
             .expect_err("deleting api_key subagent account backing open bot must fail");
         assert!(matches!(
             err,
-            crate::DbError::ForbiddenForBot {
+            af_desk_db::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -464,7 +464,7 @@ mod bot_name_dedup_tests {
             .expect_err("legacy slug-keyed open binding must block downgrade");
         assert!(matches!(
             err,
-            crate::DbError::ForbiddenForBot {
+            af_desk_db::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -483,7 +483,7 @@ mod bot_name_dedup_tests {
             .expect_err("disabling primary provider of open channel bot must fail");
         assert!(matches!(
             err,
-            crate::DbError::ForbiddenForBot {
+            af_desk_db::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -493,7 +493,7 @@ mod bot_name_dedup_tests {
             .expect_err("toggling off primary provider of open channel bot must fail");
         assert!(matches!(
             err,
-            crate::DbError::ForbiddenForBot {
+            af_desk_db::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -555,7 +555,7 @@ mod bot_name_dedup_tests {
             );
         assert!(matches!(
             err,
-            crate::DbError::ForbiddenForBot {
+            af_desk_db::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -569,7 +569,7 @@ mod bot_name_dedup_tests {
     #[test]
     fn set_estop_rolls_back_atomically_on_injected_trigger_failure_and_expires_non_af_atomically_after_drop()
      {
-        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
             .expect("open memory db");
         let bot = db
             .create_bot(&json!({ "displayName": "Atomic Estop Bot", "role": "ops" }))
@@ -579,7 +579,7 @@ mod bot_name_dedup_tests {
             .create_bot_run(
                 &bot_id,
                 &json!({ "domain": "custom", "prompt": "atomic" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
+                af_desk_db::write_usage::UsageInitiatorKind::Unknown,
             )
             .expect("create run");
         let run_id = run["runId"].as_str().expect("run id").to_string();
@@ -595,19 +595,21 @@ mod bot_name_dedup_tests {
             .expect("payload sha")
             .to_string();
         let policy_epoch = approval["policyEpoch"].as_i64().expect("epoch");
-        db.attach_pending_approval_meta(&crate::bot_approvals::AttachPendingApprovalMetaInput {
-            approval_id: &approval_id,
-            bot_id: &bot_id,
-            run_id: &run_id,
-            action_id: "step-atomic",
-            action_class: "write_external",
-            payload_sha256: &payload_sha,
-            policy_epoch,
-            tool_name: Some("write_external"),
-            target: Some("ext-atomic"),
-            question_options: &[],
-            prompt: Some("approve atomic write"),
-        })
+        db.attach_pending_approval_meta(
+            &af_desk_db::bot_approvals::AttachPendingApprovalMetaInput {
+                approval_id: &approval_id,
+                bot_id: &bot_id,
+                run_id: &run_id,
+                action_id: "step-atomic",
+                action_class: "write_external",
+                payload_sha256: &payload_sha,
+                policy_epoch,
+                tool_name: Some("write_external"),
+                target: Some("ext-atomic"),
+                question_options: &[],
+                prompt: Some("approve atomic write"),
+            },
+        )
         .expect("attach pending action");
 
         let conn_rec = db
@@ -622,36 +624,38 @@ mod bot_name_dedup_tests {
         db.upsert_bot_channel_binding(&bot_id, &conn_id, "send_with_approval", true, &json!({}))
             .expect("bind bot channel");
         let (outbound_rec, _) = db
-            .create_outbound_send_approval(&crate::connectors::CreateOutboundSendApprovalInput {
-                bot_id: bot_id.clone(),
-                run_id: run_id.clone(),
-                action_id: Some("send-atomic-1".to_string()),
-                action_class: "send".to_string(),
-                preview: crate::connectors::OutboundSendPreviewData {
-                    connector_id: conn_id,
-                    kind: "slack".to_string(),
-                    account_label: "atomic-slack".to_string(),
-                    recipients_or_target: vec!["#ops".to_string()],
-                    subject: None,
-                    body_preview: "atomic rollback check".to_string(),
-                    attachment_count: 0,
-                    attachment_sha256s: Vec::new(),
-                    thread_id: None,
+            .create_outbound_send_approval(
+                &af_desk_db::connectors::CreateOutboundSendApprovalInput {
+                    bot_id: bot_id.clone(),
+                    run_id: run_id.clone(),
+                    action_id: Some("send-atomic-1".to_string()),
+                    action_class: "send".to_string(),
+                    preview: af_desk_db::connectors::OutboundSendPreviewData {
+                        connector_id: conn_id,
+                        kind: "slack".to_string(),
+                        account_label: "atomic-slack".to_string(),
+                        recipients_or_target: vec!["#ops".to_string()],
+                        subject: None,
+                        body_preview: "atomic rollback check".to_string(),
+                        attachment_count: 0,
+                        attachment_sha256s: Vec::new(),
+                        thread_id: None,
+                    },
+                    ttl_ms: Some(300_000),
                 },
-                ttl_ms: Some(300_000),
-            })
+            )
             .expect("create outbound approval");
 
         let (normal_sess, _) = db
             .create_session(
                 &json!({ "provider": "claude", "cwd": "/tmp" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
+                af_desk_db::write_usage::UsageInitiatorKind::Unknown,
             )
             .expect("create normal session");
         let (af_sess, _) = db
             .create_session(
                 &json!({ "provider": "claude", "cwd": "/tmp" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
+                af_desk_db::write_usage::UsageInitiatorKind::Unknown,
             )
             .expect("create af session");
         db.with_write_tx(|tx| {
@@ -666,7 +670,7 @@ mod bot_name_dedup_tests {
         let now_utc = chrono::Utc::now();
         let created_at = now_utc.to_rfc3339();
         let expires_at = (now_utc + chrono::Duration::seconds(300)).to_rfc3339();
-        let normal_hash = crate::compute_tool_action_hash(
+        let normal_hash = af_desk_db::compute_tool_action_hash(
             &normal_sess.id,
             "turn-n",
             "claude",
@@ -674,7 +678,7 @@ mod bot_name_dedup_tests {
             "Bash",
             &json!({ "command": "echo n" }),
         );
-        let af_hash = crate::compute_tool_action_hash(
+        let af_hash = af_desk_db::compute_tool_action_hash(
             &af_sess.id,
             "turn-a",
             "claude",
@@ -682,7 +686,7 @@ mod bot_name_dedup_tests {
             "Edit",
             &json!({ "file_path": "src/lib.rs" }),
         );
-        db.create_session_tool_approval(&crate::CreateSessionToolApprovalInput {
+        db.create_session_tool_approval(&af_desk_db::CreateSessionToolApprovalInput {
             approval_id: "tapp-atomic-normal",
             session_id: &normal_sess.id,
             turn_id: "turn-n",
@@ -690,13 +694,13 @@ mod bot_name_dedup_tests {
             request_id: "req-n",
             tool_name: "Bash",
             tool_input: &json!({ "command": "echo n" }),
-            risk_level: crate::ToolApprovalRiskLevel::High,
+            risk_level: af_desk_db::ToolApprovalRiskLevel::High,
             action_hash: &normal_hash,
             created_at: &created_at,
             expires_at: &expires_at,
         })
         .expect("create normal tool approval");
-        db.create_session_tool_approval(&crate::CreateSessionToolApprovalInput {
+        db.create_session_tool_approval(&af_desk_db::CreateSessionToolApprovalInput {
             approval_id: "tapp-atomic-af",
             session_id: &af_sess.id,
             turn_id: "turn-a",
@@ -704,7 +708,7 @@ mod bot_name_dedup_tests {
             request_id: "req-a",
             tool_name: "Edit",
             tool_input: &json!({ "file_path": "src/lib.rs" }),
-            risk_level: crate::ToolApprovalRiskLevel::Medium,
+            risk_level: af_desk_db::ToolApprovalRiskLevel::Medium,
             action_hash: &af_hash,
             created_at: &created_at,
             expires_at: &expires_at,
@@ -745,14 +749,14 @@ mod bot_name_dedup_tests {
                 .expect("normal tapp")
                 .expect("exists")
                 .status,
-            crate::TOOL_APPROVAL_STATUS_PENDING
+            af_desk_db::TOOL_APPROVAL_STATUS_PENDING
         );
         assert_eq!(
             db.get_session_tool_approval("tapp-atomic-af")
                 .expect("af tapp")
                 .expect("exists")
                 .status,
-            crate::TOOL_APPROVAL_STATUS_PENDING
+            af_desk_db::TOOL_APPROVAL_STATUS_PENDING
         );
         let (ba_st, bpa_st, osa_st): (String, String, String) = db
             .with_conn(|conn| {
@@ -799,14 +803,14 @@ mod bot_name_dedup_tests {
                 .expect("normal tapp after")
                 .expect("exists")
                 .status,
-            crate::TOOL_APPROVAL_STATUS_EXPIRED
+            af_desk_db::TOOL_APPROVAL_STATUS_EXPIRED
         );
         assert_eq!(
             db.get_session_tool_approval("tapp-atomic-af")
                 .expect("af tapp after")
                 .expect("exists")
                 .status,
-            crate::TOOL_APPROVAL_STATUS_PENDING
+            af_desk_db::TOOL_APPROVAL_STATUS_PENDING
         );
         let (ba_st2, bpa_st2, osa_st2): (String, String, String) = db
             .with_conn(|conn| {
@@ -835,7 +839,7 @@ mod bot_name_dedup_tests {
 
     #[test]
     fn update_bot_pause_rolls_back_atomically_on_pending_action_trigger_failure() {
-        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
             .expect("open memory db");
         let bot = db
             .create_bot(&json!({ "displayName": "Pause Rollback Bot", "role": "ops" }))
@@ -845,7 +849,7 @@ mod bot_name_dedup_tests {
             .create_bot_run(
                 &bot_id,
                 &json!({ "domain": "custom", "prompt": "pause" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
+                af_desk_db::write_usage::UsageInitiatorKind::Unknown,
             )
             .expect("create run");
         let run_id = run["runId"].as_str().expect("run id").to_string();
@@ -861,19 +865,21 @@ mod bot_name_dedup_tests {
             .expect("payload sha")
             .to_string();
         let policy_epoch = approval["policyEpoch"].as_i64().expect("epoch");
-        db.attach_pending_approval_meta(&crate::bot_approvals::AttachPendingApprovalMetaInput {
-            approval_id: &approval_id,
-            bot_id: &bot_id,
-            run_id: &run_id,
-            action_id: "step-pause",
-            action_class: "write_external",
-            payload_sha256: &payload_sha,
-            policy_epoch,
-            tool_name: Some("write_external"),
-            target: Some("ext-pause"),
-            question_options: &[],
-            prompt: Some("approve pause write"),
-        })
+        db.attach_pending_approval_meta(
+            &af_desk_db::bot_approvals::AttachPendingApprovalMetaInput {
+                approval_id: &approval_id,
+                bot_id: &bot_id,
+                run_id: &run_id,
+                action_id: "step-pause",
+                action_class: "write_external",
+                payload_sha256: &payload_sha,
+                policy_epoch,
+                tool_name: Some("write_external"),
+                target: Some("ext-pause"),
+                question_options: &[],
+                prompt: Some("approve pause write"),
+            },
+        )
         .expect("attach pending action");
 
         db.with_write_tx(|tx| {
@@ -911,11 +917,12 @@ mod bot_name_dedup_tests {
 
     #[test]
     fn duplicate_explicit_bot_id_returns_conflict_without_sqlite_leak() {
-        let dir = std::env::temp_dir().join(format!("af-dup-bot-id-{}", crate::write::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("af-dup-bot-id-{}", af_desk_db::write::new_uuid()));
         fs::create_dir_all(&dir).expect("create temp dir");
         let db = DeskDb::open(
             &dir.join("desk.db"),
-            Some(&crate::test_support::migrations_dir()),
+            Some(&af_desk_db::test_support::migrations_dir()),
         )
         .expect("open db");
 
@@ -936,7 +943,7 @@ mod bot_name_dedup_tests {
             }))
             .expect_err("duplicate active botId must return Conflict");
         match active_err {
-            crate::DbError::Conflict { code, message } => {
+            af_desk_db::DbError::Conflict { code, message } => {
                 assert_eq!(code, "bot_already_exists");
                 assert!(!message.contains("UNIQUE"));
                 assert!(!message.contains("SQLite"));
@@ -955,7 +962,7 @@ mod bot_name_dedup_tests {
             .expect_err("duplicate archived botId must return Conflict");
         assert!(matches!(
             archived_err,
-            crate::DbError::Conflict {
+            af_desk_db::DbError::Conflict {
                 code: "bot_already_exists",
                 ..
             }
@@ -970,7 +977,7 @@ mod bot_name_dedup_tests {
         assert_ne!(auto_a["botId"], auto_b["botId"]);
         assert_eq!(auto_b["slug"], "auto-dup-2");
 
-        let pk_mapped = crate::write_bots::insert_bot_conflict(
+        let pk_mapped = af_desk_db::write_bots::insert_bot_conflict(
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error {
                     code: rusqlite::ErrorCode::ConstraintViolation,
@@ -983,12 +990,12 @@ mod bot_name_dedup_tests {
         );
         assert!(matches!(
             pk_mapped,
-            crate::DbError::Conflict {
+            af_desk_db::DbError::Conflict {
                 code: "bot_already_exists",
                 ..
             }
         ));
-        let slug_mapped = crate::write_bots::insert_bot_conflict(
+        let slug_mapped = af_desk_db::write_bots::insert_bot_conflict(
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error {
                     code: rusqlite::ErrorCode::ConstraintViolation,
@@ -1001,7 +1008,7 @@ mod bot_name_dedup_tests {
         );
         assert!(matches!(
             slug_mapped,
-            crate::DbError::Conflict {
+            af_desk_db::DbError::Conflict {
                 code: "bot_slug_already_exists",
                 ..
             }
@@ -1023,7 +1030,7 @@ mod bot_name_dedup_tests {
             }))
             .expect_err("second active primary bot must return Conflict");
         match second_primary_err {
-            crate::DbError::Conflict { code, message } => {
+            af_desk_db::DbError::Conflict { code, message } => {
                 assert_eq!(code, "primary_bot_already_exists");
                 assert!(!message.contains("UNIQUE"));
                 assert!(!message.contains("SQLite"));
@@ -1045,7 +1052,7 @@ mod bot_name_dedup_tests {
         assert_eq!(replacement_primary["botId"], "c09-primary-3");
         assert_eq!(replacement_primary["kind"], "primary");
 
-        let primary_mapped = crate::write_bots::insert_bot_conflict(
+        let primary_mapped = af_desk_db::write_bots::insert_bot_conflict(
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error {
                     code: rusqlite::ErrorCode::ConstraintViolation,
@@ -1058,12 +1065,12 @@ mod bot_name_dedup_tests {
         );
         assert!(matches!(
             primary_mapped,
-            crate::DbError::Conflict {
+            af_desk_db::DbError::Conflict {
                 code: "primary_bot_already_exists",
                 ..
             }
         ));
-        let generic_mapped = crate::write_bots::insert_bot_conflict(
+        let generic_mapped = af_desk_db::write_bots::insert_bot_conflict(
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error {
                     code: rusqlite::ErrorCode::ConstraintViolation,
@@ -1076,7 +1083,7 @@ mod bot_name_dedup_tests {
         );
         assert!(matches!(
             generic_mapped,
-            crate::DbError::Conflict {
+            af_desk_db::DbError::Conflict {
                 code: "bot_conflict",
                 ..
             }
@@ -1141,7 +1148,7 @@ mod bot_name_dedup_tests {
             let input = json!({ "displayName": "거절 봇", "instructionsMd": instructions });
             for result in [db.create_bot(&input), db.update_bot(&bot_id, &input)] {
                 match result {
-                    Err(crate::DbError::InvalidInput { code, .. }) => {
+                    Err(af_desk_db::DbError::InvalidInput { code, .. }) => {
                         assert_eq!(code, expected, "{instructions}");
                     }
                     other => panic!("{instructions} must be rejected, got {other:?}"),
@@ -1152,7 +1159,7 @@ mod bot_name_dedup_tests {
         for field in ["projectId", "model"] {
             let input = json!({ "displayName": "다른 칸", (field): updated });
             match db.create_bot(&input) {
-                Err(crate::DbError::InvalidInput { code, .. }) => {
+                Err(af_desk_db::DbError::InvalidInput { code, .. }) => {
                     assert_eq!(code, "secret_inspection_indeterminate", "{field}");
                 }
                 other => panic!("{field} keeps the plain text check, got {other:?}"),
@@ -1191,7 +1198,7 @@ mod bot_name_dedup_tests {
             .expect_err("invalid writeMode must be rejected");
         assert!(matches!(
             err,
-            crate::DbError::InvalidInput {
+            af_desk_db::DbError::InvalidInput {
                 code: "invalid_bot_write_mode",
                 ..
             }
@@ -1284,7 +1291,7 @@ mod bot_name_dedup_tests {
             assert!(
                 matches!(
                     locked_patch_err,
-                    crate::DbError::Forbidden {
+                    af_desk_db::DbError::Forbidden {
                         code: "bot_write_mode_locked",
                         ..
                     }
@@ -1299,7 +1306,7 @@ mod bot_name_dedup_tests {
             .expect_err("imported origin bot must not elevate to workspace_write via PATCH");
         assert!(matches!(
             locked_patch_err,
-            crate::DbError::Forbidden {
+            af_desk_db::DbError::Forbidden {
                 code: "bot_write_mode_locked",
                 ..
             }
@@ -1312,11 +1319,11 @@ mod bot_name_dedup_tests {
     #[test]
     fn bot_chat_message_events_emit_spilled_tool_events_and_preserve_small_ones() {
         let dir =
-            std::env::temp_dir().join(format!("af-bot-spill-ev-{}", crate::write::new_uuid()));
+            std::env::temp_dir().join(format!("af-bot-spill-ev-{}", af_desk_db::write::new_uuid()));
         fs::create_dir_all(&dir).expect("create temp dir");
         let db = DeskDb::open(
             &dir.join("desk.db"),
-            Some(&crate::test_support::migrations_dir()),
+            Some(&af_desk_db::test_support::migrations_dir()),
         )
         .expect("open db");
         let bot = db
@@ -1368,12 +1375,12 @@ mod bot_name_dedup_tests {
             .expect("mid1");
         let oversized_output = format!(
             "prefix sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF {}",
-            "X".repeat(crate::history_paging::TOOL_OUTPUT_PREVIEW_MAX_BYTES + 10_000)
+            "X".repeat(af_desk_db::history_paging::TOOL_OUTPUT_PREVIEW_MAX_BYTES + 10_000)
         );
         db.update_bot_chat_message_with_phase_reason_and_tool_events(
             mid1,
             "done",
-            crate::types::BotMessagePhase::Done,
+            af_desk_db::types::BotMessagePhase::Done,
             None,
             &[json!({ "tool": "shell", "output": oversized_output })],
         )
@@ -1386,7 +1393,7 @@ mod bot_name_dedup_tests {
         let preview1 = event1[0]["output"].as_str().expect("preview1");
         assert_eq!(
             preview1.len(),
-            crate::history_paging::TOOL_OUTPUT_PREVIEW_MAX_BYTES
+            af_desk_db::history_paging::TOOL_OUTPUT_PREVIEW_MAX_BYTES
         );
         assert!(!preview1.contains("sk-ant-api03"));
 
@@ -1402,7 +1409,7 @@ mod bot_name_dedup_tests {
             .as_str()
             .expect("mid2");
         let oversized_stdout =
-            "Y".repeat(crate::history_paging::TOOL_OUTPUT_PREVIEW_MAX_BYTES + 4096);
+            "Y".repeat(af_desk_db::history_paging::TOOL_OUTPUT_PREVIEW_MAX_BYTES + 4096);
         let estop_epoch = db.get_estop_epoch().expect("estop epoch");
         db.complete_bot_chat_message_and_rotate_resume(
             mid2,
@@ -1419,7 +1426,7 @@ mod bot_name_dedup_tests {
         assert!(event2[0]["toolOutputBlobId"].as_str().is_some());
         assert_eq!(
             event2[0]["stdout"].as_str().expect("stdout2").len(),
-            crate::history_paging::TOOL_OUTPUT_PREVIEW_MAX_BYTES
+            af_desk_db::history_paging::TOOL_OUTPUT_PREVIEW_MAX_BYTES
         );
 
         let turn3 = db
@@ -1437,7 +1444,7 @@ mod bot_name_dedup_tests {
         db.update_bot_chat_message_with_phase_reason_and_tool_events(
             mid3,
             "done",
-            crate::types::BotMessagePhase::Done,
+            af_desk_db::types::BotMessagePhase::Done,
             None,
             &small,
         )
