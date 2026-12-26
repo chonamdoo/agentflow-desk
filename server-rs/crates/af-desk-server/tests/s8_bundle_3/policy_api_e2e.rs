@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+#[path = "../common"]
 pub mod common {
     pub mod fake_provider;
     pub mod sandbox_env;

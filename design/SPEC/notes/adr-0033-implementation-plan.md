@@ -366,7 +366,7 @@ origin, `stepId` 형식, `--host`는 닫혔다(N16). 남은 것은 넷이다.
 
 ### WP-12 H1 완료 조건 1·2
 
-- **범위.** 두 읽기에 `--project <repoId>`를 붙인다(`delegation.rs:1331-1336,1416-1421`, `C:1300,1364`). 조건 1: `project.id`와 run 일치, `desired == "done"`, `.summary.sha`, `.summary.verify`. 조건 2: 끝난 run에 `--watch --events`를 부르고 `run.done` 줄 원문을 해시한다(`C:1365`). 계약에 없는 `run_done_event_sha256` 의존(`:356-359,455`)과 그 실패 사유(`:1480-1490`)를 지운다. 가짜 `af`를 계약 모양으로 고친다. **"그 필드가 없으면 실패"를 고정한 시험(`tests/af_delegation_and_room_reply_target_e2e.rs:1345-1442`, 노트)은 기대를 바꾼다.** 계약에 맞는 새 기대는 "`run.done` 줄을 얻지 못하면 실패"다. 시험을 지우거나 약하게 하는 것이 아니라 계약에 없는 필드를 고정하던 기대를 계약의 조건으로 옮기는 것이고, 그 사실을 PR에 적는다.
+- **범위.** 두 읽기에 `--project <repoId>`를 붙인다(`delegation.rs:1331-1336,1416-1421`, `C:1300,1364`). 조건 1: `project.id`와 run 일치, `desired == "done"`, `.summary.sha`, `.summary.verify`. 조건 2: 끝난 run에 `--watch --events`를 부르고 `run.done` 줄 원문을 해시한다(`C:1365`). 계약에 없는 `run_done_event_sha256` 의존(`:356-359,455`)과 그 실패 사유(`:1480-1490`)를 지운다. 가짜 `af`를 계약 모양으로 고친다. **"그 필드가 없으면 실패"를 고정한 시험(`tests/s8_bundle_3/af_delegation_and_room_reply_target_e2e.rs:1345-1442`, 노트)은 기대를 바꾼다.** 계약에 맞는 새 기대는 "`run.done` 줄을 얻지 못하면 실패"다. 시험을 지우거나 약하게 하는 것이 아니라 계약에 없는 필드를 고정하던 기대를 계약의 조건으로 옮기는 것이고, 그 사실을 PR에 적는다.
 - **분류.** Class A. **모델 의무.** WP-9의 V1, V2, L1과 `sync_commit`. 조건 1·2가 영구 거짓인지 아직 아닌지 가르는 규칙(재시도·기한·읽기 오류)을 이 조각이 정하고 시험한다(`README` "모델이 말하지 않는 것").
 - **수락 명령.** WP-11과 같다.
 - **끄면 실패.** `--project`를 지우면 가짜 `af`의 인자 기록에서 걸린다. `.summary.verify` 확인을 지우면 그 배열이 없는 사례가 통과한다. 원문 대신 다시 직렬화한 JSON을 해시하면 키 순서가 다른 사례에서 어긋난다.

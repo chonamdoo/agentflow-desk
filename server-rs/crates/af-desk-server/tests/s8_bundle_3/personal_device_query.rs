@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
-#[path = "common/personal_host.rs"]
+#[path = "../common/personal_host.rs"]
 mod host;
-#[path = "common/codemode.rs"]
+#[path = "../common/codemode.rs"]
 pub mod support;
 
 use af_desk_server::{server::RunningServer, vault::InMemoryKeyStore};

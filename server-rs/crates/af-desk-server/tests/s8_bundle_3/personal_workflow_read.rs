@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-#[path = "common/gmail.rs"]
+#[path = "../common/gmail.rs"]
 mod gmail;
-#[path = "common/personal.rs"]
+#[path = "../common/personal.rs"]
 mod personal;
-#[path = "common/codemode.rs"]
+#[path = "../common/codemode.rs"]
 pub mod support;
 use af_desk_server::{server::RunningServer, vault::InMemoryKeyStore};
 use hyper::{Method, StatusCode};

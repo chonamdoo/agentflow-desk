@@ -5585,8 +5585,9 @@ async fn webhook_real_runner_isolates_conversation_from_owner_default() {
 #[tokio::test]
 async fn webhook_in_flight_job_survives_periodic_recovery() {
     let data_root = temp_data_dir("wh-inflight-keep");
-    let h = Harness::start_with_dir(data_root, true).await;
-    let db = Arc::new(h.db());
+    let db = Arc::new(
+        DeskDb::open(&data_root.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
+    );
     let now = af_desk_db::write::now_millis();
     db.with_conn(|conn| {
         conn.execute(
@@ -5648,7 +5649,8 @@ async fn webhook_in_flight_job_survives_periodic_recovery() {
         })
         .expect("status");
     assert_eq!(status, "claimed");
-    h.shutdown().await;
+    drop(db);
+    let _ = fs::remove_dir_all(&data_root);
 }
 
 type PollHook = Box<dyn Fn() -> StatusCode + Send>;

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-#[path = "common/provider_models.rs"]
+#[path = "../common/provider_models.rs"]
 mod provider_models;
 
 use std::{

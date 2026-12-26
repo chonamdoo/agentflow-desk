@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
-#[path = "common/personal.rs"]
+#[path = "../common/personal.rs"]
 mod personal;
-#[path = "common/codemode.rs"]
+#[path = "../common/codemode.rs"]
 pub mod support;
 use af_desk_server::{server::RunningServer, vault::InMemoryKeyStore};
 use hyper::{Method, StatusCode};
@@ -50,7 +50,7 @@ fn listing_never_grants_body_read() {
     );
 }
 
-#[path = "common/gmail.rs"]
+#[path = "../common/gmail.rs"]
 mod service;
 use service::{provider, search};
 async fn execute(

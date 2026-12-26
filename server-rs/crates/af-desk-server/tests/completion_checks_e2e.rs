@@ -1073,6 +1073,7 @@ async fn real_server_process_with_afdesk_b_off_env_closes_open_chains() {
                     .expect("mig"),
             ])
             .env("AFDESK_TOKEN", TEST_TOKEN)
+            .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
             .env("AFDESK_B_OFF", "1"),
     );
 
