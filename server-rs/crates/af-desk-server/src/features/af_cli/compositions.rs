@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
 use crate::features::af_cli::context::AfHttpContext;
@@ -1808,6 +1809,27 @@ fn read_target_sha256(
     Ok((comp_dir, target_path, current_sha256))
 }
 
+fn sha256_file_lower_hex(path: &Path) -> std::io::Result<String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16_384];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push(HEX[(byte >> 4) as usize] as char);
+        hex.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Ok(hex)
+}
+
 fn check_expected_sha256(
     id: &str,
     expected: ExpectedSha256<'_>,
@@ -2109,8 +2131,8 @@ async fn handle_delete(
         }
     }
     if let Some(expected) = expected_sha.as_deref() {
-        let current_sha256 = match fs::read(&target_path) {
-            Ok(bytes) => sha256_lower_hex(&bytes),
+        let current_sha256 = match sha256_file_lower_hex(&target_path) {
+            Ok(hex) => hex,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return comp_error(
                     StatusCode::NOT_FOUND,

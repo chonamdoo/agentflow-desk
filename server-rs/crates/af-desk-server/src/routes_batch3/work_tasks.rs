@@ -516,9 +516,16 @@ where
                 .tasks
                 .iter()
                 .filter(move |task| snapshot.is_unfinished(task))
+                .filter(move |task| {
+                    let board_live = !task.runs_in_session()
+                        && snapshot
+                            .runs
+                            .get(&task.slice.slice_id)
+                            .is_some_and(|run| run.board_paused == Some(false));
+                    !task.is_paused_by_user() || task.has_active_turn() || board_live
+                })
         })
         .filter(|task| only_task.is_none_or(|only| only == task.slice.slice_id))
-        .filter(|task| !task.is_paused_by_user() || task.has_active_turn())
         .collect();
     if open.is_empty() {
         return None;
@@ -1694,6 +1701,122 @@ mod tests {
         assert!(
             !may_rollback_pause_to_live(&bench.db, &bench.project_id, "slice-checks")
                 .expect("archived project blocks rollback resume")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_pauses_board_live_drift_and_returns_409_when_pause_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut checks = planned("checks");
+        checks.completion = WorkCompletion::Checks;
+        let bench = Bench::new(vec![checks, planned("copy")]);
+        bench
+            .db
+            .claim_pm_work_run("slice-checks", &[])
+            .expect("claim checks run");
+        bench
+            .db
+            .record_pm_swarm_slice_run("slice-checks", "run-checks-drift")
+            .expect("record run id");
+        bench
+            .db
+            .pause_pm_work_task("slice-checks")
+            .expect("mark checks paused in db");
+        bench
+            .db
+            .pause_pm_work_task("slice-copy")
+            .expect("mark copy paused in db");
+
+        let desired_file = bench.dir.join("af.desired");
+        let fail_pause = bench.dir.join("fail.pause");
+        let ops_log = bench.dir.join("af.ops.log");
+        std::fs::write(&desired_file, "live").expect("desired");
+        std::fs::write(&fail_pause, "1").expect("arm pause failure");
+
+        let af = bench.dir.join("af");
+        let script = format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               state-root)\n\
+                 printf '{{\"resolved\":\"{}\",\"source\":\"env\"}}\\n'\n\
+                 exit 0\n\
+                 ;;\n\
+               status)\n\
+                 d=$(cat '{}')\n\
+                 if [ \"$d\" = \"paused\" ]; then cs=\"PAUSED\"; else cs=\"WORKING\"; fi\n\
+                 printf '{{\"schema\":\"af-board/1\",\"projects\":[{{\"id\":\"{}\",\"board\":{{\"runs\":[{{\"run\":\"run-checks-drift\",\"origin\":\"card:slice-checks\",\"desired\":\"%s\",\"card_state\":\"%s\"}}],\"cards\":[]}}}}],\"global\":{{}}}}\\n' \"$d\" \"$cs\"\n\
+                 exit 0\n\
+                 ;;\n\
+               pause)\n\
+                 printf 'pause\\n' >> '{}'\n\
+                 if [ -f '{}' ]; then\n\
+                   echo 'board refused pause' >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 printf 'paused' > '{}'\n\
+                 exit 0\n\
+                 ;;\n\
+             esac\n\
+             exit 1\n",
+            bench.dir.join("state-root").display(),
+            desired_file.display(),
+            bench.project_id,
+            ops_log.display(),
+            fail_pause.display(),
+            desired_file.display(),
+        );
+        std::fs::write(&af, script).expect("write fake af");
+        std::fs::set_permissions(&af, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::write(
+            bench.dir.join("tools.lock.json"),
+            json!({ "schema": 1, "af": { "path": af.display().to_string() } }).to_string(),
+        )
+        .expect("tools lock");
+
+        let archive_path = format!("/api/sessions/{}/archive", bench.pm);
+        let stop_body = json!({ "workTasks": "stop" });
+
+        let (st, resp) = bench
+            .call(OWNER, Method::POST, &archive_path, Some(&stop_body))
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+        assert_eq!(resp["error"]["code"], "work_tasks_not_stopped", "{resp}");
+        assert_eq!(resp["openCount"], 1, "{resp}");
+        assert_eq!(
+            std::fs::read_to_string(&ops_log).expect("ops log"),
+            "pause\n"
+        );
+        assert!(
+            bench
+                .db
+                .get_session(&bench.pm)
+                .expect("get session")
+                .archived_at
+                .is_none()
+        );
+
+        std::fs::remove_file(&fail_pause).expect("disarm pause failure");
+        let (st_ok, resp_ok) = bench
+            .call(OWNER, Method::POST, &archive_path, Some(&stop_body))
+            .await;
+        assert_eq!(st_ok, StatusCode::OK, "{resp_ok}");
+        assert_eq!(
+            std::fs::read_to_string(&desired_file).expect("desired after stop"),
+            "paused"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&ops_log).expect("ops log"),
+            "pause\npause\n"
+        );
+        assert!(
+            bench
+                .db
+                .get_session(&bench.pm)
+                .expect("get session")
+                .archived_at
+                .is_some()
         );
     }
 }
