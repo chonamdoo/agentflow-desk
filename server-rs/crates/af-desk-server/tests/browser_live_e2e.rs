@@ -643,16 +643,18 @@ async fn assert_browser_run_blocked(
         assert_unchanged().await;
     }
     if !before["activeWall"].is_null() {
-        let (st, err) = h
-            .json_req(
-                Method::POST,
-                &format!("{base}/action"),
-                Some(json!({ "tool": "browser_open", "url": fixture.url("/clicked-green") })),
-            )
-            .await;
-        assert_eq!(st, StatusCode::CONFLICT, "{err}");
-        assert_eq!(err["error"]["code"], "blocked_by_human_wall");
-        assert_unchanged().await;
+        for tool in ["browser_open", "browser_close"] {
+            let (st, err) = h
+                .json_req(
+                    Method::POST,
+                    &format!("{base}/action"),
+                    Some(json!({ "tool": tool, "url": fixture.url("/clicked-green") })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::CONFLICT, "{tool}: {err}");
+            assert_eq!(err["error"]["code"], "blocked_by_human_wall");
+            assert_unchanged().await;
+        }
     }
     let (st, err) = h
         .json_req(
@@ -1127,6 +1129,50 @@ async fn bots_browser_live_w14_redaction_wall_and_fail_closed_e2e() {
         seen_events.iter().any(|t| t == "bot.browser.wall"),
         "expected bot.browser.wall in {seen_events:?}"
     );
+
+    let (st, runless_wall) = h
+        .json_req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/browser/action"),
+            Some(json!({ "tool": "browser_open", "url": fixture.url("/login") })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{runless_wall}");
+    assert_eq!(runless_wall["blockedByWall"], true);
+    let (st, blocked_click) = h
+        .json_req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/browser/action"),
+            Some(json!({ "tool": "browser_click", "selector": "#go-next" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{blocked_click}");
+    assert_eq!(blocked_click["error"]["code"], "blocked_by_human_wall");
+    let (st, closed_after_wall) = h
+        .json_req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/browser/action"),
+            Some(json!({ "tool": "browser_close" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{closed_after_wall}");
+    assert_eq!(closed_after_wall["closed"], true);
+    let (st, reopened_after_close) = h
+        .json_req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/browser/action"),
+            Some(json!({ "tool": "browser_open", "url": fixture.url("/adversarial") })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{reopened_after_close}");
+    assert_eq!(reopened_after_close["title"], "Adversarial Fixture");
+    let _ = h
+        .json_req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/browser/action"),
+            Some(json!({ "tool": "browser_close" })),
+        )
+        .await;
 
     h.server.set_test_live_browser_bin(None).await;
     let (st_missing, missing_snap) = h.json_req(Method::GET, "/api/snapshot", None).await;

@@ -35,14 +35,14 @@ impl Drop for ChildGuard {
     }
 }
 
-async fn send_raw(
+async fn send_raw_with_headers(
     port: u16,
     method: &str,
     path: &str,
     bearer: Option<&str>,
     content_type: Option<&str>,
     body: Vec<u8>,
-) -> (StatusCode, Vec<u8>) {
+) -> (StatusCode, http::HeaderMap, Vec<u8>) {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect server");
@@ -68,6 +68,7 @@ async fn send_raw(
         .expect("build request");
     let resp = sender.send_request(req).await.expect("send request");
     let status = resp.status();
+    let headers = resp.headers().clone();
     let raw = resp
         .into_body()
         .collect()
@@ -75,6 +76,19 @@ async fn send_raw(
         .expect("collect body")
         .to_bytes()
         .to_vec();
+    (status, headers, raw)
+}
+
+async fn send_raw(
+    port: u16,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    content_type: Option<&str>,
+    body: Vec<u8>,
+) -> (StatusCode, Vec<u8>) {
+    let (status, _, raw) =
+        send_raw_with_headers(port, method, path, bearer, content_type, body).await;
     (status, raw)
 }
 
@@ -325,7 +339,7 @@ async fn real_server_rejects_zero_or_missing_commit_sha_and_serves_qa_artifact_b
         String::from_utf8_lossy(&put_png)
     );
 
-    let (st, got_summary) = send_raw(
+    let (st, summary_headers, got_summary) = send_raw_with_headers(
         port,
         "GET",
         "/api/qa/requests/req-real-sha/jobs/android/1/artifacts/summary.json",
@@ -335,9 +349,21 @@ async fn real_server_rejects_zero_or_missing_commit_sha_and_serves_qa_artifact_b
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        summary_headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json; charset=utf-8")
+    );
+    assert_eq!(
+        summary_headers
+            .get("x-content-sha256")
+            .and_then(|v| v.to_str().ok()),
+        Some(af_desk_db::write::sha256_lower_hex(&summary_bytes).as_str())
+    );
     assert_eq!(got_summary, summary_bytes);
 
-    let (st, got_png) = send_raw(
+    let (st, png_headers, got_png) = send_raw_with_headers(
         port,
         "GET",
         "/api/qa/requests/req-real-sha/jobs/android/1/artifacts/launch.png",
@@ -347,5 +373,17 @@ async fn real_server_rejects_zero_or_missing_commit_sha_and_serves_qa_artifact_b
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        png_headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert_eq!(
+        png_headers
+            .get("x-content-sha256")
+            .and_then(|v| v.to_str().ok()),
+        Some(af_desk_db::write::sha256_lower_hex(VALID_PNG).as_str())
+    );
     assert_eq!(got_png, VALID_PNG);
 }

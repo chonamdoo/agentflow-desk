@@ -348,6 +348,13 @@ impl WorkbenchSessionSlot {
     pub(crate) async fn current_owner(&self) -> Option<String> {
         self.viewport_owner.lock().await.clone()
     }
+
+    pub(crate) async fn publish_viewport(&self, viewport: AppliedViewport) {
+        let owner_id = self.current_owner().await;
+        let _ = self
+            .broadcast
+            .send(WorkbenchBroadcast::Viewport { viewport, owner_id });
+    }
 }
 
 pub(crate) struct BotBrowserSession {
@@ -356,6 +363,7 @@ pub(crate) struct BotBrowserSession {
     pub(crate) last_url: String,
     pub(crate) last_origin: String,
     pub(crate) active_wall: Option<WallDetection>,
+    pub(crate) active_wall_run_id: Option<String>,
     pub(crate) latest_artifact_id: Option<String>,
 }
 
@@ -1071,6 +1079,7 @@ impl LiveBrowserManager {
         }
         let mut rx = cdp.subscribe();
         let tx = slot.broadcast.clone();
+        let relay_cdp = Arc::downgrade(&cdp);
         let relay_task = tokio::spawn(async move {
             loop {
                 match rx.recv().await {
@@ -1083,7 +1092,17 @@ impl LiveBrowserManager {
                     Ok(CdpEvent::Dialogs { dialogs, closed }) => {
                         let _ = tx.send(WorkbenchBroadcast::Dialogs { dialogs, closed });
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if let Some(cdp) = relay_cdp.upgrade() {
+                            let tabs = cdp.list_tabs().await;
+                            let dialogs = cdp.list_dialogs().await;
+                            let _ = tx.send(WorkbenchBroadcast::Tabs(tabs));
+                            let _ = tx.send(WorkbenchBroadcast::Dialogs {
+                                dialogs,
+                                closed: None,
+                            });
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -1209,6 +1228,7 @@ impl LiveBrowserManager {
                 last_url: "about:blank".to_string(),
                 last_origin: String::new(),
                 active_wall: None,
+                active_wall_run_id: None,
                 latest_artifact_id: None,
             });
         }
@@ -1371,4 +1391,31 @@ fn has_url_scheme(raw: &str) -> bool {
     };
     first.is_ascii_alphabetic()
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn publish_viewport_broadcasts_applied_size_with_current_owner() {
+        let slot = WorkbenchSessionSlot::new();
+        let mut rx = slot.subscribe();
+        *slot.viewport_owner.lock().await = Some("ui-owner".to_string());
+        let applied = AppliedViewport {
+            width: 1440,
+            height: 900,
+            device_scale_factor: 2.0,
+        };
+        slot.publish_viewport(applied).await;
+        match rx.recv().await.expect("viewport broadcast") {
+            WorkbenchBroadcast::Viewport { viewport, owner_id } => {
+                assert_eq!(viewport.width, 1440);
+                assert_eq!(viewport.height, 900);
+                assert_eq!(viewport.device_scale_factor, 2.0);
+                assert_eq!(owner_id.as_deref(), Some("ui-owner"));
+            }
+            _ => panic!("expected WorkbenchBroadcast::Viewport"),
+        }
+    }
 }
