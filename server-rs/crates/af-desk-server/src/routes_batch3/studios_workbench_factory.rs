@@ -2184,12 +2184,44 @@ fn synthesize_added_file_patch(path: &str, content: &str) -> (String, usize) {
     (patch, lines.len())
 }
 
+fn headerless_hunk_header(body: &str) -> Option<String> {
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    for line in body.split_inclusive('\n') {
+        if line.starts_with('\\') {
+            continue;
+        }
+        if line.starts_with('+') {
+            if deletions > 0 {
+                return None;
+            }
+            additions += 1;
+        } else if line.starts_with('-') {
+            if additions > 0 {
+                return None;
+            }
+            deletions += 1;
+        } else {
+            return None;
+        }
+    }
+    if additions > 0 {
+        Some(format!("@@ -0,0 +1,{additions} @@\n"))
+    } else if deletions > 0 {
+        Some(format!("@@ -1,{deletions} +0,0 @@\n"))
+    } else {
+        None
+    }
+}
+
 fn with_file_header(path: &str, change: &str, patch: String) -> String {
     let (mut offset, mut old_header, mut plain_header) = (0, None, None);
-    for line in patch
-        .split_inclusive('\n')
-        .take_while(|line| !line.starts_with("@@"))
-    {
+    let mut has_hunk = false;
+    for line in patch.split_inclusive('\n') {
+        if line.starts_with("@@") {
+            has_hunk = true;
+            break;
+        }
         if line.starts_with("diff --git ") {
             return patch;
         }
@@ -2216,6 +2248,11 @@ fn with_file_header(path: &str, change: &str, patch: String) -> String {
     let body = &patch[plain_header.unwrap_or(0)..];
     if body.is_empty() {
         out.pop();
+    } else if !has_hunk
+        && plain_header.is_none()
+        && let Some(hunk) = headerless_hunk_header(body)
+    {
+        out.push_str(&hunk);
     }
     out.push_str(body);
     out
@@ -2233,6 +2270,7 @@ fn applied_diff_file(record: &Value) -> Option<Value> {
     let path = record["path"].as_str()?;
     let (patch, additions, deletions, binary) = match record["patch"].as_str() {
         Some(patch) => {
+            let patch = with_file_header(path, change, patch.to_string());
             let (mut additions, mut deletions) = (0usize, 0usize);
             let mut in_hunk = false;
             let mut binary = false;
@@ -2248,7 +2286,7 @@ fn applied_diff_file(record: &Value) -> Option<Value> {
                     deletions += 1;
                 }
             }
-            (patch.to_string(), additions, deletions, binary)
+            (patch, additions, deletions, binary)
         }
         None if change == "add" => {
             if let Some(new_text) = record
@@ -2259,13 +2297,13 @@ fn applied_diff_file(record: &Value) -> Option<Value> {
                 let (synthesized, adds) = synthesize_added_file_patch(path, new_text);
                 (synthesized, adds, 0, false)
             } else {
-                (String::new(), 0, 0, false)
+                (with_file_header(path, change, String::new()), 0, 0, false)
             }
         }
         None => return None,
     };
     Some(json!({
-        "path": path, "change": change, "patch": with_file_header(path, change, patch),
+        "path": path, "change": change, "patch": patch,
         "additions": additions, "deletions": deletions, "binary": binary,
     }))
 }
@@ -4227,19 +4265,23 @@ mod applied_diff_header_tests {
         let blank_plain = format!("\n{plain}");
         let mail_plain =
             format!("From 0123 Mon Sep 17 00:00:00 2001\nSubject: x\n\n---\n x | 2 +-\n\n{plain}");
+        let add_only = "+Call the venue.";
+        let del_only = "-first\n--- sql comment\n\\ No newline at end of file\n";
         let mut wrong = Vec::new();
-        for (action, path, patch, expected) in [
+        for (action, path, patch, expected, counts) in [
             (
                 "edit",
                 "src/a.rs",
                 Some(hunk),
                 format!("diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n{hunk}"),
+                None,
             ),
             (
                 "add",
                 "empty.txt",
                 None,
                 "diff --git a/empty.txt b/empty.txt\n--- /dev/null\n+++ b/empty.txt".to_string(),
+                None,
             ),
             (
                 "delete",
@@ -4247,6 +4289,7 @@ mod applied_diff_header_tests {
                 Some("@@ -1 +0,0 @@\n-a\n"),
                 "diff --git a/old.txt b/old.txt\n--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n"
                     .to_string(),
+                None,
             ),
             (
                 "rename",
@@ -4254,6 +4297,7 @@ mod applied_diff_header_tests {
                 Some(""),
                 "diff --git a/my dir/\"q\".txt b/my dir/\"q\".txt\n--- a/my dir/\"q\".txt\n+++ b/my dir/\"q\".txt"
                     .to_string(),
+                None,
             ),
             (
                 "edit",
@@ -4261,13 +4305,30 @@ mod applied_diff_header_tests {
                 Some("Binary files a/x.png and b/x.png differ\n"),
                 "diff --git a/x.png b/x.png\n--- a/x.png\n+++ b/x.png\nBinary files a/x.png and b/x.png differ\n"
                     .to_string(),
+                None,
             ),
-            ("edit", "x", Some(git), git.to_string()),
-            ("edit", "x", Some(plain), git.to_string()),
-            ("edit", "x", Some(&blank), blank.clone()),
-            ("edit", "x", Some(&index), index.clone()),
-            ("edit", "x", Some(&blank_plain), git.to_string()),
-            ("edit", "x", Some(&mail_plain), git.to_string()),
+            ("edit", "x", Some(git), git.to_string(), None),
+            ("edit", "x", Some(plain), git.to_string(), None),
+            ("edit", "x", Some(&blank), blank.clone(), None),
+            ("edit", "x", Some(&index), index.clone(), None),
+            ("edit", "x", Some(&blank_plain), git.to_string(), None),
+            ("edit", "x", Some(&mail_plain), git.to_string(), None),
+            (
+                "add",
+                "notes.txt",
+                Some(add_only),
+                "diff --git a/notes.txt b/notes.txt\n--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1,1 @@\n+Call the venue."
+                    .to_string(),
+                Some((1usize, 0usize)),
+            ),
+            (
+                "delete",
+                "q.sql",
+                Some(del_only),
+                "diff --git a/q.sql b/q.sql\n--- a/q.sql\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-first\n--- sql comment\n\\ No newline at end of file\n"
+                    .to_string(),
+                Some((0usize, 2usize)),
+            ),
         ] {
             let mut record = json!({"path": path, "action": action, "state": "applied"});
             if let Some(patch) = patch {
@@ -4276,6 +4337,10 @@ mod applied_diff_header_tests {
             let file = applied_diff_file(&record).expect("applied record");
             if file["patch"] != expected {
                 wrong.push((patch.map(str::to_owned), file["patch"].clone()));
+            }
+            if let Some((additions, deletions)) = counts {
+                assert_eq!(file["additions"], json!(additions), "{path}");
+                assert_eq!(file["deletions"], json!(deletions), "{path}");
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
