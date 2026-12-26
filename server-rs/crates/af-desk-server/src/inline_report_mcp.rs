@@ -200,6 +200,13 @@ pub fn is_proactive_enabled() -> bool {
     !crate::mcp_schema_compat::is_class_b_off()
 }
 
+pub fn cleanup_stale_inline_report_mcp_files(data_dir: &Path) -> usize {
+    crate::mcp_http::cleanup_stale_tmp_mcp_files_with_prefix(
+        data_dir,
+        INLINE_REPORT_MCP_FILE_PREFIX,
+    )
+}
+
 pub async fn maybe_prepare_session_inline_report_mcp(
     data_dir: &Path,
     capability_enabled: bool,
@@ -2154,5 +2161,26 @@ mod tests {
             placeholder_ok["structuredContent"]["error"]["code"],
             json!("report_already_staged")
         );
+    }
+
+    #[test]
+    fn cleanup_stale_inline_report_mcp_files_removes_only_matching_prefix() {
+        let dir = std::env::temp_dir().join(format!("af-d17-s3-cleanup-{}", uuid::Uuid::new_v4()));
+        let tmp_dir = dir.join("tmp");
+        fs::create_dir_all(&tmp_dir).expect("tmp dir");
+        let stale_a = tmp_dir.join(format!("{INLINE_REPORT_MCP_FILE_PREFIX}-aaa.json"));
+        let stale_b = tmp_dir.join(format!("{INLINE_REPORT_MCP_FILE_PREFIX}-bbb.json"));
+        let unrelated = tmp_dir.join("afdesk-other-mcp-keep.json");
+        fs::write(&stale_a, "{}").expect("write stale_a");
+        fs::write(&stale_b, "{}").expect("write stale_b");
+        fs::write(&unrelated, "{}").expect("write unrelated");
+
+        let removed = super::cleanup_stale_inline_report_mcp_files(&dir);
+        assert_eq!(removed, 2);
+        assert!(!stale_a.exists());
+        assert!(!stale_b.exists());
+        assert!(unrelated.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

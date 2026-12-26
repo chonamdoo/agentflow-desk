@@ -654,21 +654,26 @@ async fn maybe_prepare_inline_report_mcp_for_turn(
     .await
 }
 
-fn format_inline_report_fallback_text(
-    report: &af_protocol::inline_report::CompiledInlineReport,
-) -> String {
-    let title = report.title.trim();
-    if title.is_empty() {
-        "요청하신 보고서를 첨부했습니다.".to_string()
-    } else {
-        format!("{title} 보고서를 첨부했습니다.")
-    }
-}
-
 fn merge_inline_report_with_turn_output(
     text: String,
     genui: crate::session_genui::SessionGenuiBlocks,
     compiled_report: Option<af_protocol::inline_report::CompiledInlineReport>,
+) -> (String, crate::session_genui::SessionGenuiBlocks) {
+    merge_inline_report_with_caps(
+        text,
+        genui,
+        compiled_report,
+        crate::decision_grounding_scalars::MAX_GENUI_BLOCKS_PER_ITEM,
+        crate::decision_grounding_scalars::MAX_GENUI_BLOCKS_BYTES,
+    )
+}
+
+fn merge_inline_report_with_caps(
+    text: String,
+    genui: crate::session_genui::SessionGenuiBlocks,
+    compiled_report: Option<af_protocol::inline_report::CompiledInlineReport>,
+    max_blocks: u64,
+    max_bytes: u64,
 ) -> (String, crate::session_genui::SessionGenuiBlocks) {
     if !genui.entries.is_empty() {
         return (text, genui);
@@ -679,9 +684,7 @@ fn merge_inline_report_with_turn_output(
     let Ok(Value::Array(mut blocks)) = report.to_genui_blocks_value() else {
         return (text, genui);
     };
-    if blocks.is_empty()
-        || blocks.len() as u64 > crate::decision_grounding_scalars::MAX_GENUI_BLOCKS_PER_ITEM
-    {
+    if blocks.is_empty() || blocks.len() as u64 > max_blocks {
         return (text, genui);
     }
     for (idx, block) in blocks.iter_mut().enumerate() {
@@ -692,11 +695,16 @@ fn merge_inline_report_with_turn_output(
     let byte_len = serde_json::to_vec(&blocks)
         .map(|bytes| bytes.len() as u64)
         .unwrap_or(u64::MAX);
-    if byte_len > crate::decision_grounding_scalars::MAX_GENUI_BLOCKS_BYTES {
+    if byte_len > max_bytes {
         return (text, genui);
     }
     let final_text = if text.trim().is_empty() {
-        format_inline_report_fallback_text(&report)
+        let summary = report.fallback_prose_summary();
+        if summary.trim().is_empty() {
+            "요청하신 보고서를 정리했습니다.".to_string()
+        } else {
+            summary
+        }
     } else {
         text
     };
@@ -707,6 +715,39 @@ fn merge_inline_report_with_turn_output(
             ..Default::default()
         },
     )
+}
+
+fn resolve_turn_output_with_inline_report(
+    machine_fallback: bool,
+    text: String,
+    genui: crate::session_genui::SessionGenuiBlocks,
+    compiled_report: Option<af_protocol::inline_report::CompiledInlineReport>,
+) -> (String, crate::session_genui::SessionGenuiBlocks) {
+    if machine_fallback {
+        drop(compiled_report);
+        return (text, genui);
+    }
+    merge_inline_report_with_turn_output(text, genui, compiled_report)
+}
+
+fn rebuild_claude_auto_fallback_transport<F>(
+    had_inline_report_mcp: bool,
+    initial_fallback: crate::providers::TurnTransport,
+    fresh_inline_report: Option<&crate::inline_report_mcp::ActiveInlineReportMcp>,
+    trace: &InvocationTrace,
+    rebuild_launch: F,
+) -> Option<crate::providers::TurnTransport>
+where
+    F: FnOnce(
+        Option<crate::inline_report_mcp::InlineReportMcpAttachment>,
+    ) -> Option<crate::providers::TurnTransport>,
+{
+    if !had_inline_report_mcp {
+        return Some(initial_fallback);
+    }
+    let attachment = fresh_inline_report.map(|active| active.attachment.clone());
+    let rebuilt = rebuild_launch(attachment)?.with_trace(trace);
+    crate::providers::claude::transport_with_claude_accept_edits_fallback(&rebuilt)
 }
 
 fn everyday_lens_label_and_guidance(lens: EverydayLens) -> (&'static str, &'static str) {
@@ -9970,50 +10011,111 @@ pub fn spawn_session_turn_with_provenance(
                 None => None,
             };
             if let Some(fallback_transport) = retry_transport {
+                let had_inline_report_mcp = session_inline_report_mcp.is_some();
                 if let Some(active) = session_inline_report_mcp.take() {
                     active.discard();
                 }
-                spawn_session_turn_shadow(SessionTurnShadowArgs {
-                    db: &db,
-                    state: &state,
-                    data_dir: &data_dir,
-                    site: "session_turn_claude_auto_fallback",
-                    session: &session,
-                    autonomy_input: session_autonomy_input,
-                    enforced_autonomy,
-                    enforced_ask,
-                    permission,
-                    requested_provider: provider.id(),
-                    requested_model: effective_session_model.as_deref(),
-                    requested_account: resolved_account_id.as_deref(),
-                    account_ready: true,
-                    backup_accounts: Vec::new(),
-                    actual_provider: provider.id(),
-                    actual_model: model_executed.as_deref(),
-                    actual_account: resolved_account_id.as_deref(),
-                    cwd: Some(cli.cwd.as_path()),
-                    will_start: true,
-                    deny_reason: None,
-                });
-                reset_retry_sinks(&evidence_sink, &usage_sink, &file_sink, &activity_sink);
-                let (fallback_fut_cli, fallback_fut_transport) =
-                    role_extras.exec_target(&cli, &fallback_transport);
-                maybe_outcome = match run_gated_session_turn_attempt(
-                    &attempt_ctx,
-                    &fallback_fut_cli,
-                    &fallback_fut_transport,
-                    &evidence_sink,
-                    &mut cancel_rx,
-                )
-                .await
-                {
-                    GatedSessionAttemptOutcome::Finished(result) => Some(*result),
-                    GatedSessionAttemptOutcome::Cancelled => None,
-                    GatedSessionAttemptOutcome::PolicyDenied(reason) => {
-                        policy_stop_reason = Some(reason);
-                        None
-                    }
-                };
+                if had_inline_report_mcp {
+                    session_inline_report_mcp = maybe_prepare_inline_report_mcp_for_turn(
+                        &data_dir,
+                        provider,
+                        &session,
+                        permission,
+                        session_autonomy_input.attended,
+                        auto_turn_end.is_auto_turn(),
+                        inline_reports_capability_enabled,
+                    )
+                    .await;
+                }
+                let maybe_fallback_transport = rebuild_claude_auto_fallback_transport(
+                    had_inline_report_mcp,
+                    fallback_transport,
+                    session_inline_report_mcp.as_ref(),
+                    &trace,
+                    |inline_report_mcp| {
+                        provider
+                            .try_launch_in(
+                                Some(&data_dir),
+                                &TurnRequest {
+                                    prompt: &effective_prompt,
+                                    resume_token: session.resume_token.as_deref(),
+                                    model: effective_session_model.as_deref(),
+                                    effort: session.effort.as_deref(),
+                                    instructions: &instructions,
+                                    handoff_context: handoff_context.as_deref(),
+                                    permission,
+                                    isolation: IsolationScope::Session,
+                                    account_env: &runtime_account_env,
+                                    routing: None,
+                                    readonly_mcp: session_readonly_mcp
+                                        .as_ref()
+                                        .map(|active| active.attachment.clone()),
+                                    session_work_items_mcp: session_work_items_mcp
+                                        .as_ref()
+                                        .map(|active| active.attachment.clone()),
+                                    lsp_bridge_mcp: session_lsp_bridge_mcp
+                                        .as_ref()
+                                        .map(|active| active.attachment.clone()),
+                                    inline_report_mcp,
+                                    skill_mcp: session_skill_mcp
+                                        .as_ref()
+                                        .map(|active| active.attachment.clone()),
+                                    external_mcp: session_external_mcp
+                                        .as_ref()
+                                        .map(|active| active.attachment.clone()),
+                                    attachments: &attachments,
+                                    extra_readable_dirs: &extra_readable_dirs,
+                                    cwd: Some(cli.cwd.as_path()),
+                                },
+                            )
+                            .ok()
+                    },
+                );
+                if let Some(fallback_transport) = maybe_fallback_transport {
+                    spawn_session_turn_shadow(SessionTurnShadowArgs {
+                        db: &db,
+                        state: &state,
+                        data_dir: &data_dir,
+                        site: "session_turn_claude_auto_fallback",
+                        session: &session,
+                        autonomy_input: session_autonomy_input,
+                        enforced_autonomy,
+                        enforced_ask,
+                        permission,
+                        requested_provider: provider.id(),
+                        requested_model: effective_session_model.as_deref(),
+                        requested_account: resolved_account_id.as_deref(),
+                        account_ready: true,
+                        backup_accounts: Vec::new(),
+                        actual_provider: provider.id(),
+                        actual_model: model_executed.as_deref(),
+                        actual_account: resolved_account_id.as_deref(),
+                        cwd: Some(cli.cwd.as_path()),
+                        will_start: true,
+                        deny_reason: None,
+                    });
+                    reset_retry_sinks(&evidence_sink, &usage_sink, &file_sink, &activity_sink);
+                    let (fallback_fut_cli, fallback_fut_transport) =
+                        role_extras.exec_target(&cli, &fallback_transport);
+                    maybe_outcome = match run_gated_session_turn_attempt(
+                        &attempt_ctx,
+                        &fallback_fut_cli,
+                        &fallback_fut_transport,
+                        &evidence_sink,
+                        &mut cancel_rx,
+                    )
+                    .await
+                    {
+                        GatedSessionAttemptOutcome::Finished(result) => Some(*result),
+                        GatedSessionAttemptOutcome::Cancelled => None,
+                        GatedSessionAttemptOutcome::PolicyDenied(reason) => {
+                            policy_stop_reason = Some(reason);
+                            None
+                        }
+                    };
+                } else if let Some(active) = session_inline_report_mcp.take() {
+                    active.discard();
+                }
             }
         }
         let mut stale_resume_cleared = false;
@@ -10555,6 +10657,7 @@ pub fn spawn_session_turn_with_provenance(
                 public_project_id: &public_project_id_slot,
                 initial_auth_generation: turn_auth_generation,
                 first_output: Some(&first_output_recorder),
+                is_auto_turn: auto_turn_end.is_auto_turn(),
             };
             let cancel_failover_turn = |cancelled_files: Option<Value>, sess: &SessionRecord| {
                 let (s_id, t_id, th_id) = (sess.id.clone(), turn_id.clone(), thread_id.clone());
@@ -10920,12 +11023,13 @@ pub fn spawn_session_turn_with_provenance(
                     instruction_receipts::invalidate_session_turn_context(&session.id);
                     reset_session_skill_receipts_async(&data_dir, &session.id, reason).await;
                 }
-                let has_inline_report_blocks =
-                    !output.machine_fallback && staged_inline_report.is_some();
-                if output.machine_fallback
-                    || (output.parsed.text.trim().is_empty() && !has_inline_report_blocks)
-                {
-                    drop(staged_inline_report);
+                let (final_text, final_genui_blocks) = resolve_turn_output_with_inline_report(
+                    output.machine_fallback,
+                    output.parsed.text,
+                    genui_blocks,
+                    staged_inline_report.take(),
+                );
+                if output.machine_fallback || final_text.trim().is_empty() {
                     if has_one_shot_quotes {
                         let sid_clear = session.id.clone();
                         let _ = run_db(&db, move |d| {
@@ -11040,11 +11144,6 @@ pub fn spawn_session_turn_with_provenance(
                         )
                         .await;
                     } else {
-                        let (final_text, final_genui_blocks) = merge_inline_report_with_turn_output(
-                            output.parsed.text,
-                            genui_blocks,
-                            staged_inline_report.take(),
-                        );
                         let reply_preview: String = final_text.chars().take(512).collect();
                         let (committed, identity_matches) = complete_turn_and_notify(
                             &db,
@@ -11590,6 +11689,7 @@ struct SessionFailoverContext<'a> {
     public_project_id: &'a TurnPublicProjectIdSlot,
     initial_auth_generation: Option<i64>,
     first_output: Option<&'a TurnFirstOutputRecorder>,
+    is_auto_turn: bool,
 }
 
 struct SwitchedSessionFailover {
@@ -11982,7 +12082,7 @@ async fn execute_session_failover_attempt(
         &attempt_session,
         attempt_permission,
         ctx.autonomy_input.attended,
-        false,
+        ctx.is_auto_turn,
         backup_inline_reports_enabled,
     )
     .await;
@@ -19593,6 +19693,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 public_project_id: &public_project_id,
                 initial_auth_generation: Some(1),
                 first_output: None,
+                is_auto_turn: false,
             },
             &mut session,
             &mut resolved_account_id,
@@ -20921,6 +21022,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 public_project_id: &public_project_id,
                 initial_auth_generation: Some(1),
                 first_output: None,
+                is_auto_turn: false,
             },
             &mut session,
             &mut resolved_account_id,
@@ -22085,6 +22187,7 @@ sys.stdout.flush()
             public_project_id: &public_project_id_slot,
             initial_auth_generation: Some(1),
             first_output: None,
+            is_auto_turn: false,
         };
 
         let result = super::run_session_account_failover(
@@ -23069,7 +23172,8 @@ sys.stdout.flush()
             crate::session_genui::SessionGenuiBlocks::default(),
             Some(compiled.clone()),
         );
-        assert!(fallback_text.contains("Latency summary"));
+        assert_eq!(fallback_text, compiled.fallback_prose_summary());
+        assert!(fallback_text.starts_with("Latency summary:"));
         assert_eq!(fallback_genui.entries.len(), 1);
         assert_eq!(
             fallback_genui.entries[0]["presentation"],
@@ -23479,6 +23583,342 @@ sys.stdout.flush()
         ));
 
         active.discard();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inline_report_empty_response_gate_rejects_dropped_report_and_machine_fallback() {
+        use crate::providers::{ResolvedPermission, SupportedProvider};
+
+        let dir = std::env::temp_dir().join(format!("af-d17-s3-empty-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db");
+        let (session, _) = db
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        let writable = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            false,
+        );
+        let active = super::maybe_prepare_inline_report_mcp_for_turn(
+            &dir,
+            SupportedProvider::Claude,
+            &session,
+            writable,
+            true,
+            false,
+            true,
+        )
+        .await
+        .expect("active");
+        let _ = post_inline_report_rpc(
+            &active.attachment,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": crate::mcp_contract::MCP_TOOL_RENDER_REPORT,
+                    "arguments": sample_inline_report_args(),
+                }
+            }),
+        )
+        .await;
+        let compiled = active.commit().expect("compiled");
+
+        let (mf_text, mf_genui) = super::resolve_turn_output_with_inline_report(
+            true,
+            "   ".to_string(),
+            crate::session_genui::SessionGenuiBlocks::default(),
+            Some(compiled.clone()),
+        );
+        assert!(mf_text.trim().is_empty());
+        assert!(mf_genui.entries.is_empty());
+
+        let (dropped_text, dropped_genui) = super::merge_inline_report_with_caps(
+            "   ".to_string(),
+            crate::session_genui::SessionGenuiBlocks::default(),
+            Some(compiled.clone()),
+            0,
+            crate::decision_grounding_scalars::MAX_GENUI_BLOCKS_BYTES,
+        );
+        assert!(dropped_text.trim().is_empty());
+        assert!(dropped_genui.entries.is_empty());
+
+        let (ok_text, ok_genui) = super::resolve_turn_output_with_inline_report(
+            false,
+            "   ".to_string(),
+            crate::session_genui::SessionGenuiBlocks::default(),
+            Some(compiled.clone()),
+        );
+        assert_eq!(ok_text, compiled.fallback_prose_summary());
+        assert_eq!(ok_genui.entries.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inline_report_claude_auto_fallback_rebuilds_fresh_mcp_config_and_memory_free_prompt() {
+        use crate::providers::{IsolationScope, ResolvedPermission, SupportedProvider};
+
+        let dir = std::env::temp_dir().join(format!("af-d17-s3-cafb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db");
+        let (session, _) = db
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        let writable = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            false,
+        );
+        let instructions = crate::providers::TurnInstructions::empty();
+        let account_env = crate::providers::AccountRuntimeEnv::default();
+        let trace = super::InvocationTrace::root();
+        let memory_free_prompt = "plain prompt without recalled memory";
+
+        let old_active = super::maybe_prepare_inline_report_mcp_for_turn(
+            &dir,
+            SupportedProvider::Claude,
+            &session,
+            writable,
+            true,
+            false,
+            true,
+        )
+        .await
+        .expect("old active");
+        let old_path = old_active
+            .attachment
+            .mcp_config_path
+            .clone()
+            .expect("old config path")
+            .display()
+            .to_string();
+        let old_gate = old_active.turn_gate();
+        let memory_free_base = SupportedProvider::Claude.launch(&crate::providers::TurnRequest {
+            prompt: memory_free_prompt,
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: writable,
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            inline_report_mcp: Some(old_active.attachment.clone()),
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: Some(&dir),
+        });
+        let injected_active = SupportedProvider::Claude.launch(&crate::providers::TurnRequest {
+            prompt: "SECRET_RECALLED_MEMORY\n\nplain prompt without recalled memory",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: writable,
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            inline_report_mcp: Some(old_active.attachment.clone()),
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: Some(&dir),
+        });
+        let initial_base = crate::approved_recall::memory_free_fallback_base(
+            &injected_active,
+            true,
+            Some(&memory_free_base),
+        )
+        .expect("memory-free base");
+        let initial_fallback =
+            crate::providers::claude::transport_with_claude_accept_edits_fallback(initial_base)
+                .unwrap_or_else(|| memory_free_base.clone());
+
+        old_active.discard();
+        assert_eq!(
+            old_gate.state(),
+            crate::inline_report_mcp::InlineReportTurnState::Discarded
+        );
+        assert!(!std::path::Path::new(&old_path).exists());
+
+        let fresh_active = super::maybe_prepare_inline_report_mcp_for_turn(
+            &dir,
+            SupportedProvider::Claude,
+            &session,
+            writable,
+            true,
+            false,
+            true,
+        )
+        .await
+        .expect("fresh active");
+        let fresh_path = fresh_active
+            .attachment
+            .mcp_config_path
+            .clone()
+            .expect("fresh config path")
+            .display()
+            .to_string();
+        assert_ne!(old_path, fresh_path);
+        assert!(std::path::Path::new(&fresh_path).exists());
+
+        let rebuilt = super::rebuild_claude_auto_fallback_transport(
+            true,
+            initial_fallback,
+            Some(&fresh_active),
+            &trace,
+            |inline_report_mcp| {
+                let mut transport =
+                    SupportedProvider::Claude.launch(&crate::providers::TurnRequest {
+                        prompt: memory_free_prompt,
+                        resume_token: None,
+                        model: None,
+                        effort: None,
+                        instructions: &instructions,
+                        handoff_context: None,
+                        permission: writable,
+                        isolation: IsolationScope::Session,
+                        account_env: &account_env,
+                        routing: None,
+                        readonly_mcp: None,
+                        session_work_items_mcp: None,
+                        lsp_bridge_mcp: None,
+                        inline_report_mcp,
+                        skill_mcp: None,
+                        external_mcp: None,
+                        attachments: &[],
+                        extra_readable_dirs: &[],
+                        cwd: Some(&dir),
+                    });
+                if let crate::providers::TurnTransport::OneShotCli { spawn, .. } = &mut transport {
+                    if let Some(pos) = spawn.args.iter().position(|a| a == "--permission-mode")
+                        && pos + 1 < spawn.args.len()
+                    {
+                        spawn.args[pos + 1] = "auto".to_string();
+                    } else {
+                        spawn.args.push("--permission-mode".to_string());
+                        spawn.args.push("auto".to_string());
+                    }
+                }
+                Some(transport)
+            },
+        )
+        .expect("rebuilt fallback transport");
+        match rebuilt {
+            crate::providers::TurnTransport::OneShotCli { spawn, .. } => {
+                assert!(
+                    spawn.args.iter().any(|arg| arg == &fresh_path),
+                    "missing fresh config path: {:?}",
+                    spawn.args
+                );
+                assert!(
+                    spawn.args.iter().all(|arg| arg != &old_path),
+                    "stale deleted config path leaked: {:?}",
+                    spawn.args
+                );
+                assert!(
+                    spawn
+                        .args
+                        .windows(2)
+                        .any(|w| { w[0] == "--permission-mode" && w[1] == "acceptEdits" }),
+                    "expected acceptEdits fallback mode: {:?}",
+                    spawn.args
+                );
+                assert_eq!(spawn.input.as_deref(), Some(memory_free_prompt));
+                assert!(
+                    !spawn
+                        .input
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("SECRET_RECALLED_MEMORY")
+                );
+            }
+            other => panic!("expected one-shot cli transport, got {other:?}"),
+        }
+
+        fresh_active.discard();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inline_report_failover_respects_auto_turn_flag() {
+        use crate::providers::{ResolvedPermission, SupportedProvider};
+
+        let dir = std::env::temp_dir().join(format!("af-d17-s3-foauto-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db");
+        let (session, _) = db
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        let writable = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            false,
+        );
+
+        assert!(
+            super::maybe_prepare_inline_report_mcp_for_turn(
+                &dir,
+                SupportedProvider::Claude,
+                &session,
+                writable,
+                true,
+                true,
+                true,
+            )
+            .await
+            .is_none()
+        );
+        let active = super::maybe_prepare_inline_report_mcp_for_turn(
+            &dir,
+            SupportedProvider::Claude,
+            &session,
+            writable,
+            true,
+            false,
+            true,
+        )
+        .await;
+        assert!(active.is_some());
+        if let Some(a) = active {
+            a.discard();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
