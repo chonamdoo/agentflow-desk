@@ -1270,11 +1270,25 @@ async fn dispatch_session_turn_action_locked(
         }
         if !is_duplicate && !saved_attachments.is_empty() {
             let project_id = db.get_session(&sid_c).ok().and_then(|s| s.project_id);
+            let (thread_id, item_id) = match (
+                !is_control,
+                val.get("threadId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty()),
+                val.get("itemId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty()),
+            ) {
+                (true, Some(tid), Some(iid)) => (Some(tid), Some(iid)),
+                _ => (None, None),
+            };
             register_saved_attachments_as_artifacts_on_db(
                 db,
                 &data_dir_for_db,
                 project_id.as_deref(),
                 Some(&sid_c),
+                thread_id,
+                item_id,
                 &saved_attachments,
             );
         }
@@ -3279,11 +3293,26 @@ pub async fn handle(
                     )?;
                 }
                 if !is_dup && !saved_attachments.is_empty() {
+                    let (thread_id, item_id) = match (
+                        turn_val
+                            .get("threadId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty()),
+                        turn_val
+                            .get("itemId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty()),
+                    ) {
+                        (Some(tid), Some(iid)) => (Some(tid), Some(iid)),
+                        _ => (None, None),
+                    };
                     register_saved_attachments_as_artifacts_on_db(
                         db,
                         &data_dir_for_db,
                         project_id_for_art.as_deref(),
                         Some(&sid_c),
+                        thread_id,
+                        item_id,
                         &saved_attachments,
                     );
                 }
@@ -5208,11 +5237,13 @@ async fn handle_queue(
         let _guard = lock.lock().await;
         let res = run_db(ctx.db, move |db| {
             let mut pending = saved_attachments;
+            let new_ids = pending.artifact_ids();
             let mut added = false;
             let result = db.enqueue_session_message(
                 &sid,
                 &input,
                 sender.as_deref(),
+                &new_ids,
                 Some(&mut || {
                     added = true;
                     pending.publish()
@@ -5222,13 +5253,15 @@ async fn handle_queue(
                 crate::policy_shadow::remember_turn_sender_db(db, &sid, &result.0.id, sent_by);
             }
             let saved_attachments = pending.finish();
-            if !saved_attachments.is_empty() {
+            if added && !saved_attachments.is_empty() {
                 let project_id = db.get_session(&sid).ok().and_then(|s| s.project_id);
                 register_saved_attachments_as_artifacts_on_db(
                     db,
                     &data_dir_for_db,
                     project_id.as_deref(),
                     Some(&sid),
+                    None,
+                    None,
                     &saved_attachments,
                 );
             }
@@ -5371,10 +5404,28 @@ async fn handle_queue(
             Ok(val) => val,
             Err(err) => return Some(session_turn_error_response(ctx, err, &b1)),
         };
+        let bind_target = match (
+            dispatched
+                .get("threadId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            dispatched
+                .get("itemId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(tid), Some(iid)) => Some((tid.to_string(), iid.to_string())),
+            _ => None,
+        };
         let mid_del = mid.to_string();
         let sid_del = sid.clone();
         let (popped, messages) = match run_db(ctx.db, move |db| {
-            db.delete_or_send_queued_message(&sid_del, &mid_del, true)
+            let target = bind_target
+                .as_ref()
+                .map(|(tid, iid)| (tid.as_str(), iid.as_str()));
+            db.finish_send_now_queued_message(&sid_del, &mid_del, target)
         })
         .await
         {
@@ -5439,7 +5490,9 @@ async fn handle_queue(
             let data_dir_for_db = ctx.data_dir.to_path_buf();
             let edited_id = mid_owned.clone();
             let res = run_db(ctx.db, move |db| {
-                let result = db.update_queued_message(&sid, &mid_owned, &input)?;
+                let new_ids: Vec<String> =
+                    saved_attachments.iter().map(|att| att.id.clone()).collect();
+                let result = db.update_queued_message(&sid, &mid_owned, &input, &new_ids)?;
                 if !saved_attachments.is_empty() {
                     let project_id = db.get_session(&sid).ok().and_then(|s| s.project_id);
                     register_saved_attachments_as_artifacts_on_db(
@@ -5447,6 +5500,8 @@ async fn handle_queue(
                         &data_dir_for_db,
                         project_id.as_deref(),
                         Some(&sid),
+                        None,
+                        None,
                         &saved_attachments,
                     );
                 }

@@ -22,7 +22,7 @@ class AgentFlowApplication : Application(), SingletonImageLoader.Factory {
 
     override fun onCreate() {
         super.onCreate()
-        approvalNotifier.refreshChannelWording()
+        approvalNotifier.ensureChannels()
     }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader =

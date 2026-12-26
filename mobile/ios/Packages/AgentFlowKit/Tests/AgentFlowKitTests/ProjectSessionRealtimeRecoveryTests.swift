@@ -442,6 +442,8 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
                 state = reducer.reduce(state: state, intent: .realtimeResync).state
             case .subagentUpdated(let sid, let subagent):
                 state = reducer.reduce(state: state, intent: .realtimeSubagentUpdated(sessionId: sid, subagent: subagent)).state
+            case .followupsUpdated(let sid, let followups):
+                state = reducer.reduce(state: state, intent: .realtimeFollowupsUpdated(sessionId: sid, followups: followups)).state
             case .disconnected(let sid):
                 state = reducer.reduce(state: state, intent: .realtimeDisconnected(sessionId: sid)).state
             }

@@ -3,6 +3,16 @@ import AgentFlowDomain
 import SwiftUI
 
 public struct HealthStudioView: View {
+    private enum ReproField: Hashable {
+        case title
+        case baseline
+        case target
+        case route
+        case url
+        case summary
+        case log
+    }
+
     @Environment(\.colorScheme) private var colorScheme
     private let store: HealthStudioStore
     private let connection: ConnectionStore
@@ -18,6 +28,7 @@ public struct HealthStudioView: View {
     @State private var draftTargetUrl = ""
     @State private var draftValidationError: String?
     @State private var healthDiagnosticsExpanded = false
+    @FocusState private var focusedReproField: ReproField?
 
     public init(
         store: HealthStudioStore,
@@ -489,6 +500,7 @@ public struct HealthStudioView: View {
                 placeholder: "예: 봇 대화 화면에서 503 오류 발생",
                 text: $draftTitle,
                 mono: false,
+                field: .title,
                 disabled: formDisabled,
                 identifier: "oncall-repro-title-field",
                 palette: palette
@@ -500,6 +512,7 @@ public struct HealthStudioView: View {
                     placeholder: HealthStudioConstants.defaultBaselineRef,
                     text: $draftBaselineRef,
                     mono: true,
+                    field: .baseline,
                     disabled: formDisabled,
                     identifier: "oncall-repro-baseline-field",
                     palette: palette
@@ -509,6 +522,7 @@ public struct HealthStudioView: View {
                     placeholder: HealthStudioConstants.defaultTargetRef,
                     text: $draftTargetRef,
                     mono: true,
+                    field: .target,
                     disabled: formDisabled,
                     identifier: "oncall-repro-target-field",
                     palette: palette
@@ -520,6 +534,7 @@ public struct HealthStudioView: View {
                 placeholder: "/bots 또는 /api/bots/health-summary",
                 text: $draftAffectedRoute,
                 mono: true,
+                field: .route,
                 disabled: formDisabled,
                 identifier: "oncall-repro-route-field",
                 palette: palette
@@ -530,6 +545,7 @@ public struct HealthStudioView: View {
                 placeholder: "https://example.com/bots",
                 text: $draftTargetUrl,
                 mono: true,
+                field: .url,
                 disabled: formDisabled,
                 identifier: "oncall-repro-url-field",
                 palette: palette
@@ -541,6 +557,7 @@ public struct HealthStudioView: View {
                 text: $draftSummary,
                 mono: false,
                 axis: .vertical,
+                field: .summary,
                 disabled: formDisabled,
                 identifier: "oncall-repro-summary-field",
                 palette: palette
@@ -552,6 +569,7 @@ public struct HealthStudioView: View {
                 text: $draftErrorLog,
                 mono: true,
                 axis: .vertical,
+                field: .log,
                 disabled: formDisabled,
                 identifier: "oncall-repro-log-field",
                 palette: palette
@@ -603,10 +621,16 @@ public struct HealthStudioView: View {
         .padding(AgentFlowSpace.u4)
         .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard()
+        .onChange(of: formDisabled, initial: true) { _, locked in
+            if SafeTextInput.shouldClearFocus(isLocked: locked) {
+                focusedReproField = nil
+            }
+        }
         .accessibilityIdentifier("oncall-repro-form-card")
     }
 
     private func submitReproDraft() {
+        focusedReproField = nil
         let draft = CreateOncallReproPlanInput(
             title: draftTitle,
             incidentSummary: draftSummary,
@@ -772,29 +796,39 @@ public struct HealthStudioView: View {
         text: Binding<String>,
         mono: Bool,
         axis: Axis = .horizontal,
+        field: ReproField,
         disabled: Bool,
         identifier: String,
         palette: AgentFlowPalette
     ) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
             fieldLabel(label, palette: palette)
-            TextField(placeholder, text: text, axis: axis)
-                .font(mono ? AgentFlowFont.monoSmall : AgentFlowFont.body)
-                .foregroundStyle(palette.fg)
-                .lineLimit(axis == .vertical ? 2...5 : 1...1)
-                .urlInputTraits()
-                .environment(\.isEnabled, !disabled)
-                .padding(.horizontal, AgentFlowSpace.u3)
-                .padding(.vertical, AgentFlowSpace.u2_5)
-                .background(
-                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                        .fill(palette.s2)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                        .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
-                )
-                .accessibilityIdentifier(identifier)
+            TextField(
+                placeholder,
+                text: SafeTextInput.binding(text, isLocked: disabled),
+                axis: axis
+            )
+            .font(mono ? AgentFlowFont.monoSmall : AgentFlowFont.body)
+            .foregroundStyle(palette.fg)
+            .lineLimit(axis == .vertical ? 2...5 : 1...1)
+            .urlInputTraits()
+            .focused($focusedReproField, equals: field)
+            .safeTextInputLocked(disabled, isFocused: focusedReproField == field) {
+                if focusedReproField == field {
+                    focusedReproField = nil
+                }
+            }
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .padding(.vertical, AgentFlowSpace.u2_5)
+            .background(
+                RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                    .fill(palette.s2)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                    .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
+            )
+            .accessibilityIdentifier(identifier)
         }
     }
 }

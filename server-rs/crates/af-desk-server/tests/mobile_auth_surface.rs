@@ -593,15 +593,101 @@ async fn f1_readonly_session_disconnects_itself_but_nothing_else() {
     assert!(preflight["allowed"].is_boolean());
     let phone_b = pair_device(port, "dev-phone-b", None).await;
 
-    let (st, refused) = send_http(
+    let (st, reg_b) = send_http(
+        port,
+        "POST",
+        "/api/mobile/push-token",
+        Some(&phone_b.token),
+        Some(&json!({ "platform": "apns", "token": "tok-b" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "phone b push register: {reg_b}");
+
+    let (st, reg_own) = send_http(
         port,
         "POST",
         "/api/mobile/push-token",
         Some(&viewer.token),
-        Some(&json!({ "platform": "apns", "token": "t" })),
+        Some(&json!({
+            "deviceId": phone_b.session_id,
+            "platform": "apns",
+            "token": "tok-viewer",
+        })),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "readonly write: {refused}");
+    assert_eq!(st, StatusCode::OK, "readonly own push register: {reg_own}");
+    assert_eq!(reg_own["registered"], true);
+
+    let tokens = server
+        .srv
+        .state()
+        .db
+        .as_ref()
+        .expect("db")
+        .list_mobile_push_tokens()
+        .expect("list push tokens");
+    assert_eq!(
+        tokens
+            .iter()
+            .find(|t| t.device_id == viewer.session_id)
+            .map(|t| t.token.as_str()),
+        Some("tok-viewer")
+    );
+    assert_eq!(
+        tokens
+            .iter()
+            .find(|t| t.device_id == phone_b.session_id)
+            .map(|t| t.token.as_str()),
+        Some("tok-b")
+    );
+
+    let (st, del_own) = send_http(
+        port,
+        "DELETE",
+        "/api/mobile/push-token",
+        Some(&viewer.token),
+        Some(&json!({ "deviceId": phone_b.session_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "readonly own push delete: {del_own}");
+    assert_eq!(del_own["removed"], true);
+
+    let tokens = server
+        .srv
+        .state()
+        .db
+        .as_ref()
+        .expect("db")
+        .list_mobile_push_tokens()
+        .expect("list push tokens after delete");
+    assert!(tokens.iter().all(|t| t.device_id != viewer.session_id));
+    assert_eq!(
+        tokens
+            .iter()
+            .find(|t| t.device_id == phone_b.session_id)
+            .map(|t| t.token.as_str()),
+        Some("tok-b")
+    );
+
+    for (method, path, body) in [
+        (
+            "PUT",
+            "/api/mobile/push-token",
+            Some(json!({ "platform": "apns", "token": "tok-put" })),
+        ),
+        (
+            "POST",
+            "/api/mobile/biometric-key",
+            Some(json!({ "deviceId": phone_b.session_id, "publicKey": "KEY_X" })),
+        ),
+    ] {
+        let (st, refused) = send_http(port, method, path, Some(&viewer.token), body.as_ref()).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "readonly {method} {path}: {refused}"
+        );
+    }
 
     for path in [
         format!("/api/mobile/devices/{}", phone_b.session_id),

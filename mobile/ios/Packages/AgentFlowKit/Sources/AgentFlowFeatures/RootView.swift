@@ -495,6 +495,7 @@ public struct RootView: View {
                 stores.projects.send(.load)
             }
             stores.syncConnectionBoundary()
+            stores.syncPushRegistration()
             if nextProfileId != nil, previousProfileId != nextProfileId {
                 stores.orchestrator.send(.load)
                 stores.bots.send(.load)
@@ -561,7 +562,15 @@ public struct RootView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active, stores.shouldPoll { stores.refreshData() }
+            if phase == .active, stores.shouldPoll {
+                stores.refreshData()
+                stores.syncPushRegistration()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
+            if stores.shouldPoll {
+                stores.syncPushRegistration()
+            }
         }
         .onChange(of: stores.bots.state.acceptedSubmissions) { _, _ in
             stores.refreshData()
@@ -730,6 +739,7 @@ public struct RootView: View {
                 connectionStore: stores.connection,
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
                 hostResourcesStore: stores.hostResources,
+                hasPendingApproval: stores.inbox.state.approvals.contains { $0.source == .sessionTool && $0.botId == sessionId },
                 liveSurfaceClient: stores.connection.state.workspace?.liveSurfaceClient()
             )
             .followingMovedSession { movedId in
@@ -810,6 +820,7 @@ public struct RootView: View {
                 botSummary: bot,
                 activeConversationId: stores.bots.state.chatConversationIdByBotId[botId],
                 chatMessages: stores.bots.state.chatMessagesByBotId[botId] ?? [],
+                chatLoads: stores.bots.state.chatLoadsByBotId[botId] ?? 0,
                 chatMessagesError: stores.bots.state.chatMessagesErrorByBotId[botId],
                 isFetchingChatMessages: stores.bots.state.fetchingChatBotIds.contains(botId),
                 checkActiveChatMessageIds: {
@@ -1082,6 +1093,7 @@ public struct RootView: View {
                 estopActive: stores.halt.state.estop.active,
                 onOpenQa: { router.push(.qaList) },
                 onOpenHealthStudio: { router.push(.healthStudio) },
+                onQuietHoursChanged: { stores.syncPushRegistration() },
                 onOpenUsage: { router.push(.usage) },
                 onOpenIncidents: { router.push(.incidents) },
                 onOpenCapabilities: { router.push(.capabilities) },

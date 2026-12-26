@@ -128,6 +128,8 @@ interface DeskSnapshotRepository {
     suspend fun fetchSnapshot(): Result<DeskSnapshot>
     suspend fun dismissInboxItems(ids: List<String>): Result<InboxDismissResult> =
         Result.failure(UnsupportedOperationException("알림 정리가 지원되지 않습니다"))
+    suspend fun resolveInboxItem(id: String, status: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("알림 처리를 지원하지 않습니다."))
 }
 
 interface ApprovalRepository {
@@ -267,9 +269,19 @@ interface DeviceRepository {
     suspend fun revokeCurrent(): Result<Unit>
 }
 
+data class PushQuietHours(
+    val enabled: Boolean,
+    val start: String,
+    val end: String,
+    val timezone: String,
+)
+
 interface PushRegistrationRepository {
     /** Registers an FCM token for this paired device. Returns whether the host can actually send pushes. */
-    suspend fun registerFcmToken(token: String): Result<Boolean>
+    suspend fun registerFcmToken(
+        token: String,
+        quietHours: PushQuietHours? = null,
+    ): Result<Boolean>
 
     suspend fun remove(): Result<Unit>
 }

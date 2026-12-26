@@ -89,16 +89,23 @@ private struct RunTextAnswer: View {
     let ready: Bool
     let onSend: (String) -> Void
     @State private var text = ""
+    @FocusState private var fieldFocused: Bool
 
     private var isBlank: Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
-        TextField("답변 입력", text: $text, axis: .vertical)
+        TextField("답변 입력", text: SafeTextInput.binding($text, isLocked: !ready), axis: .vertical)
             .lineLimit(1...5)
             .textFieldStyle(.roundedBorder)
-            .disabled(!ready)
+            .focused($fieldFocused)
+            .safeTextInputLocked(!ready, isFocused: fieldFocused) {
+                fieldFocused = false
+            }
             .accessibilityIdentifier("run-action-text-\(action.index)")
-        ResultButton(title: "답변 보내기", phase: .idle) { onSend(text) }
+        ResultButton(title: "답변 보내기", phase: .idle) {
+            fieldFocused = false
+            onSend(text)
+        }
             .disabled(!ready || isBlank)
     }
 }

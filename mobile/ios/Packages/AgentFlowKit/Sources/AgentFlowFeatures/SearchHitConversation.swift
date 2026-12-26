@@ -45,7 +45,8 @@ extension SearchHitHost {
                     projectsStore: stores.projects,
                     connectionStore: stores.connection,
                     recallClient: connection.workspace?.conversationRecallClient(),
-                    hostResourcesStore: stores.hostResources
+                    hostResourcesStore: stores.hostResources,
+                    hasPendingApproval: stores.inbox.state.approvals.contains { $0.source == .sessionTool && $0.botId == target.sessionId }
                 )
             }
         )

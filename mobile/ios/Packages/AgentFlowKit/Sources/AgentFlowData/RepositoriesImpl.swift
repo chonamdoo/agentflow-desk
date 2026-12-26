@@ -1571,6 +1571,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     ) async throws -> ApprovalOutcome {
         let (profile, token) = try await activeContext()
         switch approval.source {
+        case .stoppedRun:
+            return try await StoppedRunCancel.send(approval, decision: decision, api: apiClient, baseURL: profile.baseURL, token: token)
         case .sessionTool:
             guard decision != .approve || biometricAttested else { throw DomainError.biometricRequired }
             return try await submitToolDecision(approval, decision: decision, reason: Self.cleanedReason(denialReason))
@@ -1914,6 +1916,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 activeTodoPlan: detail.activeTodoPlan,
                 observedSubagents: detail.observedSubagents,
                 userQuestions: detail.userQuestions,
+                followups: detail.followups,
                 queuedMessages: detail.queuedMessages,
                 completionChecks: detail.completionChecks,
                 automaticReturns: detail.automaticReturns
@@ -1934,6 +1937,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 activeTodoPlan: detail.activeTodoPlan,
                 observedSubagents: detail.observedSubagents,
                 userQuestions: detail.userQuestions,
+                followups: detail.followups,
                 queuedMessages: detail.queuedMessages,
                 completionChecks: detail.completionChecks,
                 automaticReturns: detail.automaticReturns
@@ -1949,6 +1953,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 activeTodoPlan: detail.activeTodoPlan,
                 observedSubagents: detail.observedSubagents,
                 userQuestions: detail.userQuestions,
+                followups: detail.followups,
                 queuedMessages: detail.queuedMessages,
                 completionChecks: detail.completionChecks,
                 automaticReturns: detail.automaticReturns

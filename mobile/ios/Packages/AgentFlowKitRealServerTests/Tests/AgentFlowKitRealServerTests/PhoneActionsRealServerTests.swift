@@ -757,6 +757,56 @@ final class PhoneActionsRealServerTests: XCTestCase {
         }
     }
 
+    func testFollowupsItemRoundTripsFromServerDetailAndClearsAfterUserMessage() async throws {
+        let workDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("af-ios-followups-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+        try await LiveDesk.run { desk in
+            let project = try await desk.call("POST", "/api/projects", ["name": "추천 문구 시험", "path": workDir.path])
+            let projectId = try XCTUnwrap((project["project"] as? [String: Any])?["id"] as? String ?? project["id"] as? String)
+            let created = try await desk.call("POST", "/api/sessions", [
+                "projectId": projectId, "cwd": workDir.path, "title": "추천 문구 대화",
+                "provider": "claude", "role": "agent", "autonomy": "supervised"
+            ])
+            let sessionId = try XCTUnwrap((created["session"] as? [String: Any])?["id"] as? String ?? created["id"] as? String)
+            let phone = try await desk.pair(.standard)
+            let repository = phone.repository()
+            let threadId = try desk.sql("SELECT id FROM threads WHERE session_id = '\(sessionId)' LIMIT 1;")
+            XCTAssertFalse(threadId.isEmpty)
+            let followupsJson = #"{"id":"fu-srv-1","kind":"followups","status":"completed","source":"utility","suggestions":[{"prompt":"   "},{"prompt":"첫 추천","label":"1번"},{"prompt":"둘째 추천"},{"prompt":"셋째 추천"},{"prompt":"넷째 추천"},{"prompt":"다섯째 제외"}]}"#
+            try desk.sql("""
+            INSERT OR IGNORE INTO turns (session_id, id, thread_id, status, started_at, completed_at)
+            VALUES ('\(sessionId)', 'turn-fu-1', '\(threadId)', 'completed', '2026-12-26T00:00:00Z', '2026-12-26T00:00:01Z');
+            INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+            VALUES ('\(sessionId)', 'fu-srv-1', '\(threadId)', 'turn-fu-1', 10, 'followups', 'completed', '\(followupsJson)', '2026-12-26T00:00:01Z', '2026-12-26T00:00:01Z');
+            """)
+            let firstDetail = try await repository.fetchSessionDetail(sessionId: sessionId)
+            XCTAssertEqual(firstDetail.followups?.itemId, "fu-srv-1")
+            XCTAssertEqual(firstDetail.followups?.suggestions.map(\.prompt), ["첫 추천", "둘째 추천", "셋째 추천", "넷째 추천"])
+            XCTAssertEqual(firstDetail.followups?.suggestions.first?.label, "1번")
+
+            let workspace = WorkspaceClient(api: phone.api, profiles: phone.profiles, host: phone.profile)
+            let defaultSettings = try await workspace.fetchFollowupsSettings()
+            XCTAssertEqual(defaultSettings, FollowupsSettings(enabled: true, sendOnClick: false))
+
+            _ = try await desk.call("PATCH", "/api/settings", ["followups": ["enabled": false, "sendOnClick": true]])
+            let updatedSettings = try await workspace.fetchFollowupsSettings()
+            XCTAssertEqual(updatedSettings, FollowupsSettings(enabled: false, sendOnClick: true))
+            var sessionState = ProjectSessionState(sessionId: sessionId)
+            sessionState.session = firstDetail.session
+            sessionState.followups = firstDetail.followups
+            XCTAssertNil(sessionState.visibleFollowupSuggestion(settings: updatedSettings, canCompose: true))
+
+            let visible = try XCTUnwrap(sessionState.visibleFollowupSuggestion(settings: defaultSettings, canCompose: true))
+            XCTAssertEqual(visible.suggestion.prompt, "첫 추천")
+            _ = try await desk.call("PATCH", "/api/settings", ["followups": ["enabled": true, "sendOnClick": false]])
+            _ = try await repository.sendSessionMessage(sessionId: sessionId, text: visible.suggestion.prompt, model: nil)
+            let secondDetail = try await repository.fetchSessionDetail(sessionId: sessionId)
+            XCTAssertNil(secondDetail.followups)
+        }
+    }
+
     func testQueuedMessagesDeleteSendNowAndMissingSessionReturnsStructuredUnavailable() async throws {
         let folder = try workFolder()
         defer { try? FileManager.default.removeItem(at: folder) }
