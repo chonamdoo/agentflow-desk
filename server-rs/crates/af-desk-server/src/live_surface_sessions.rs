@@ -160,6 +160,11 @@ pub enum LiveSurfaceBroadcast {
         surface_id: String,
         reason: String,
     },
+    SessionRevoked {
+        viewer_id: String,
+        reason_code: String,
+        message: String,
+    },
     Shutdown {
         surface_id: String,
         generation: u64,
@@ -937,7 +942,7 @@ impl LiveSurfaceSlot {
         })
     }
 
-    fn release_control_if_owner(&self, viewer_id: &str, reason_code: &str) {
+    pub fn release_control_if_owner(&self, viewer_id: &str, reason_code: &str) {
         let event = {
             let mut inner = write_lock(&self.inner);
             if inner.control_owner_viewer_id.as_deref() != Some(viewer_id) {
@@ -1379,6 +1384,85 @@ impl LiveSurfaceSessionManager {
         }
     }
 
+    pub fn revoke_mobile_session(self: &Arc<Self>, mobile_session_id: Option<&str>) {
+        self.revoke_tickets_for_mobile_session(mobile_session_id);
+        {
+            let mut leases = mutex_lock(&self.mobile_active_leases);
+            match mobile_session_id {
+                Some(sid) => leases.retain(|key, _| key != sid),
+                None => leases.clear(),
+            }
+        }
+        let slots: Vec<Arc<LiveSurfaceSlot>> =
+            read_lock(&self.surfaces).values().cloned().collect();
+        for slot in slots {
+            let (revoked_ids, released_event, should_arm_idle) = {
+                let mut inner = write_lock(&slot.inner);
+                let revoked_ids: Vec<String> = inner
+                    .viewers
+                    .iter()
+                    .filter(|(_, entry)| match mobile_session_id {
+                        Some(sid) => entry.mobile_lease_key.as_deref() == Some(sid),
+                        None => entry.mobile_lease_key.is_some(),
+                    })
+                    .map(|(vid, _)| vid.clone())
+                    .collect();
+                if revoked_ids.is_empty() {
+                    continue;
+                }
+                for vid in &revoked_ids {
+                    inner.viewers.remove(vid);
+                }
+                let released_event = if inner
+                    .control_owner_viewer_id
+                    .as_deref()
+                    .is_some_and(|owner| revoked_ids.iter().any(|vid| vid == owner))
+                {
+                    let previous = inner.control_epoch;
+                    inner.control_epoch = inner.control_epoch.saturating_add(1);
+                    inner.control_owner = LiveSurfaceControlOwnerKind::None;
+                    inner.control_owner_viewer_id = None;
+                    inner.control_owner_label = None;
+                    Some(ControlEpochEvent {
+                        surface_id: slot.surface_id.clone(),
+                        control_epoch: inner.control_epoch,
+                        control_owner: LiveSurfaceControlOwnerKind::None,
+                        control_owner_label: None,
+                        can_control: !inner.state.is_terminal(),
+                        previous_epoch: Some(previous),
+                        reason_code: Some("session_revoked".to_owned()),
+                    })
+                } else {
+                    None
+                };
+                let should_arm_idle = count_active_viewers(&inner.viewers) == 0
+                    && !inner.state.is_terminal()
+                    && !inner.shutdown_flag;
+                (revoked_ids, released_event, should_arm_idle)
+            };
+            if let Some(event) = released_event {
+                let _ = slot.control_tx.send(LiveSurfaceBroadcast::Event(
+                    LiveSurfaceServerMessage::ControlChanged(event),
+                ));
+            }
+            for viewer_id in revoked_ids {
+                let _ = slot.control_tx.send(LiveSurfaceBroadcast::SessionRevoked {
+                    viewer_id,
+                    reason_code: "unauthorized".to_owned(),
+                    message: "Mobile session revoked.".to_owned(),
+                });
+            }
+            if should_arm_idle {
+                self.arm_idle_stop_if_zero(&slot);
+            }
+        }
+        let mut leases = mutex_lock(&self.mobile_active_leases);
+        match mobile_session_id {
+            Some(sid) => leases.retain(|key, _| key != sid),
+            None => leases.clear(),
+        }
+    }
+
     pub fn register_viewer(
         self: &Arc<Self>,
         slot: &Arc<LiveSurfaceSlot>,
@@ -1409,6 +1493,16 @@ impl LiveSurfaceSessionManager {
         };
         let viewer_id = format!("lsv-{}", Uuid::new_v4().simple());
         let resolved_fps = max_fps.unwrap_or(slot.default_max_fps).clamp(1, 30);
+        let is_closed = {
+            let inner = read_lock(&slot.inner);
+            inner.state.is_terminal() || inner.shutdown_flag
+        };
+        if is_closed {
+            return Err(LiveSurfaceError::conflict(
+                "live_surface_closed",
+                "Live surface is closed",
+            ));
+        }
         let replaced = if effective_mode == LiveSurfaceViewerMode::MobileSingle
             && let Some(key) = mobile_lease_key.as_ref()
         {
@@ -1425,11 +1519,51 @@ impl LiveSurfaceSessionManager {
             }
         }
         slot.cancel_idle_timer();
-        let (current_gen, server_forced_pause, resumed_event) = {
+        let registration = {
             let mut inner = write_lock(&slot.inner);
             if inner.state.is_terminal() || inner.shutdown_flag {
+                Err(mobile_lease_key.clone())
+            } else {
+                let forced_pause = inner.state == LiveSurfaceState::Paused
+                    && is_server_forced_pause(inner.pause_reason);
+                let resumed = if inner.state == LiveSurfaceState::Paused && !forced_pause {
+                    inner.state = LiveSurfaceState::Live;
+                    inner.pause_reason = None;
+                    inner.reason_code = None;
+                    inner.message = None;
+                    inner.generation = inner.generation.saturating_add(1);
+                    inner.next_frame_seq = 1;
+                    Some(SurfaceStateEvent {
+                        surface_id: slot.surface_id.clone(),
+                        state: inner.state,
+                        generation: inner.generation,
+                        last_frame_at: inner.last_frame_at.clone(),
+                        pause_reason: None,
+                        reason_code: None,
+                        message: None,
+                    })
+                } else {
+                    None
+                };
+                if effective_mode == LiveSurfaceViewerMode::MobileSingle {
+                    inner.mobile_single_owner_key = mobile_lease_key.clone();
+                }
+                inner.viewers.insert(
+                    viewer_id.clone(),
+                    ViewerPresence {
+                        viewer_mode: effective_mode,
+                        paused: false,
+                        mobile_lease_key,
+                    },
+                );
+                Ok((inner.generation, forced_pause, resumed))
+            }
+        };
+        let (current_gen, server_forced_pause, resumed_event) = match registration {
+            Ok(ok) => ok,
+            Err(rollback_key) => {
                 if effective_mode == LiveSurfaceViewerMode::MobileSingle
-                    && let Some(key) = mobile_lease_key.as_ref()
+                    && let Some(key) = rollback_key.as_ref()
                 {
                     let mut leases = mutex_lock(&self.mobile_active_leases);
                     if leases.get(key).map(|(_, vid)| vid.as_str()) == Some(viewer_id.as_str()) {
@@ -1441,39 +1575,6 @@ impl LiveSurfaceSessionManager {
                     "Live surface is closed",
                 ));
             }
-            let forced_pause = inner.state == LiveSurfaceState::Paused
-                && is_server_forced_pause(inner.pause_reason);
-            let resumed = if inner.state == LiveSurfaceState::Paused && !forced_pause {
-                inner.state = LiveSurfaceState::Live;
-                inner.pause_reason = None;
-                inner.reason_code = None;
-                inner.message = None;
-                inner.generation = inner.generation.saturating_add(1);
-                inner.next_frame_seq = 1;
-                Some(SurfaceStateEvent {
-                    surface_id: slot.surface_id.clone(),
-                    state: inner.state,
-                    generation: inner.generation,
-                    last_frame_at: inner.last_frame_at.clone(),
-                    pause_reason: None,
-                    reason_code: None,
-                    message: None,
-                })
-            } else {
-                None
-            };
-            if effective_mode == LiveSurfaceViewerMode::MobileSingle {
-                inner.mobile_single_owner_key = mobile_lease_key.clone();
-            }
-            inner.viewers.insert(
-                viewer_id.clone(),
-                ViewerPresence {
-                    viewer_mode: effective_mode,
-                    paused: false,
-                    mobile_lease_key,
-                },
-            );
-            (inner.generation, forced_pause, resumed)
         };
         if let Some(ev) = resumed_event {
             let _ = slot.control_tx.send(LiveSurfaceBroadcast::Event(

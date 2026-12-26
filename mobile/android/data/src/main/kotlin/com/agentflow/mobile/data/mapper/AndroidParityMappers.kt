@@ -485,7 +485,7 @@ object AndroidParityMappers {
 
     fun mapProjectAddReceipt(
         dto: ProjectAddReceiptDto,
-        requestedPath: String,
+        requestedPath: String? = null,
     ): ProjectAddReceipt {
         val timedOut = requireValue(dto.timedOut, "timedOut")
         val code = requireValue(dto.code, "code")
@@ -507,10 +507,12 @@ object AndroidParityMappers {
         val projectPath = (project["path"] as? JsonPrimitive)?.contentOrNull?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: invalid("등록된 프로젝트 경로가 응답에 없습니다.", "registration_missing_path")
-        val normalizedReq = requestedPath.trim().trimEnd('/').ifEmpty { "/" }
-        val normalizedResp = projectPath.trimEnd('/').ifEmpty { "/" }
-        if (normalizedResp != normalizedReq) {
-            invalid("서버에 등록된 경로($projectPath)가 요청 경로($requestedPath)와 다릅니다.", "registration_path_mismatch")
+        if (requestedPath != null) {
+            val normalizedReq = requestedPath.trim().trimEnd('/').ifEmpty { "/" }
+            val normalizedResp = projectPath.trimEnd('/').ifEmpty { "/" }
+            if (normalizedResp != normalizedReq) {
+                invalid("서버에 등록된 경로($projectPath)가 요청 경로($requestedPath)와 다릅니다.", "registration_path_mismatch")
+            }
         }
         val name = (project["name"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
         return ProjectAddReceipt(

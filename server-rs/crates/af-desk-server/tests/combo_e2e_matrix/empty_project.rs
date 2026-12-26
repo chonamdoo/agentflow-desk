@@ -523,6 +523,13 @@ async fn the_default_place_must_be_a_folder_and_keeps_what_was_in_it() {
         refusal(&refused),
         (StatusCode::BAD_REQUEST, "project_folder_unavailable")
     );
+    assert_eq!(
+        refused.1["error"]["message"],
+        format!(
+            "{}가 폴더가 아니라 파일이나 링크예요. 이름을 바꾸거나 이미 있는 폴더를 등록해 주세요.",
+            place.display()
+        )
+    );
     assert_eq!(fs::read_to_string(&place).expect("owner file"), "mine");
     fs::remove_file(&place).expect("remove file");
     for target in [&elsewhere, &missing] {
@@ -533,6 +540,13 @@ async fn the_default_place_must_be_a_folder_and_keeps_what_was_in_it() {
             (StatusCode::BAD_REQUEST, "project_folder_unavailable"),
             "{}",
             target.display()
+        );
+        assert_eq!(
+            refused.1["error"]["message"],
+            format!(
+                "{}가 폴더가 아니라 파일이나 링크예요. 이름을 바꾸거나 이미 있는 폴더를 등록해 주세요.",
+                place.display()
+            )
         );
         assert_eq!(&fs::read_link(&place).expect("owner link"), target);
         fs::remove_file(&place).expect("remove link");
@@ -566,6 +580,23 @@ async fn the_default_place_must_be_a_folder_and_keeps_what_was_in_it() {
         fs::read_to_string(place.join("note")).expect("owner file"),
         "keep"
     );
+}
+
+#[tokio::test]
+async fn without_a_home_folder_the_error_names_real_actions() {
+    let server = ChildSandbox::start("empty-no-home", &[("HOME", "")]);
+    install_af(&server.root, ADDS);
+    install_git(&server.root, "");
+    let refused = create(server.port, json!({ "name": "first" })).await;
+    assert_eq!(
+        refusal(&refused),
+        (StatusCode::BAD_REQUEST, "project_folder_unavailable")
+    );
+    assert_eq!(
+        refused.1["error"]["message"],
+        "이 컴퓨터의 홈 폴더를 찾지 못했어요. 이미 있는 폴더를 등록하거나 Git에서 복제해 주세요."
+    );
+    assert_eq!(added(&server.root), Vec::<String>::new());
 }
 
 #[tokio::test]

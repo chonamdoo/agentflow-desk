@@ -49,11 +49,12 @@ use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
     AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, CliUpdateSpec,
     DiscoveryContext, ExternalMcpAttachment, InstallHint, InstructionChannel, InstructionPolicy,
-    IsolationScope, LoginStoreSpec, LoginVerification, ModelDiscoverer, ModelPolicy,
-    ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
-    ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec,
-    StartupTimeout, SubscriptionGuard, SupportedProvider, TurnLauncher, TurnOutput, TurnRequest,
-    TurnSpec, TurnTransport, VisualDecisionSupport,
+    IsolationScope, LoginStoreSpec, LoginVerification, ModelDiscoverer, ModelOrchestrationEntry,
+    ModelOrchestrationQuery, ModelPolicy, ModelRefreshPolicy, OrchestrationTransport,
+    PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
+    QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout,
+    SubscriptionGuard, SupportedProvider, TurnLauncher, TurnOutput, TurnRequest, TurnSpec,
+    TurnTransport, VisualDecisionSupport, resolve_model_orchestration_from_table,
 };
 use crate::publish_credential::{
     is_publish_credential_isolation_active_in_env, is_stripped_publish_credential_env_key,
@@ -63,6 +64,10 @@ use crate::setup_status::{
     elapsed_ms, find_executable, fix_cmd, locate_provider_binary, parse_version,
 };
 pub use crate::turn_files::FileEvidence;
+use af_protocol::pm_delegation::{
+    ModelOrchestrationMode, NativeControlSupport, OrchestrationCapability,
+    OrchestrationEvidenceKind,
+};
 use af_protocol::providers::{ProviderId, ProviderRegistration};
 
 const SANDBOX_ARG: &str = "--sandbox";
@@ -92,8 +97,49 @@ pub struct AgyAdapter;
 
 const REGISTRATION: &ProviderRegistration = ProviderId::Agy.registration();
 
+pub const AGY_CANDIDATE_ORCHESTRATOR_MODEL_IDS: [&str; 3] = [
+    "gemini-pro-orchestrator-neon",
+    "gemini-pro-orchestrator",
+    "gemini-pro-orchestrator-argon",
+];
+
+const AGY_CANDIDATE_ORCHESTRATOR_CAPABILITY: OrchestrationCapability = OrchestrationCapability {
+    mode: ModelOrchestrationMode::Unknown,
+    evidence: OrchestrationEvidenceKind::Candidate,
+    native_control: NativeControlSupport::ALL_DISABLED,
+    host_channel_available: false,
+    max_children: 0,
+    max_depth: 0,
+};
+
+const AGY_ORCHESTRATION_DESCRIPTORS: [ModelOrchestrationEntry; 3] = [
+    ModelOrchestrationEntry {
+        model_id: AGY_CANDIDATE_ORCHESTRATOR_MODEL_IDS[0],
+        transport: OrchestrationTransport::AcpStdio,
+        verified_cli_version: None,
+        capability: AGY_CANDIDATE_ORCHESTRATOR_CAPABILITY,
+    },
+    ModelOrchestrationEntry {
+        model_id: AGY_CANDIDATE_ORCHESTRATOR_MODEL_IDS[1],
+        transport: OrchestrationTransport::AcpStdio,
+        verified_cli_version: None,
+        capability: AGY_CANDIDATE_ORCHESTRATOR_CAPABILITY,
+    },
+    ModelOrchestrationEntry {
+        model_id: AGY_CANDIDATE_ORCHESTRATOR_MODEL_IDS[2],
+        transport: OrchestrationTransport::AcpStdio,
+        verified_cli_version: None,
+        capability: AGY_CANDIDATE_ORCHESTRATOR_CAPABILITY,
+    },
+];
+
+fn is_agy_orchestration_alias(raw: &str) -> bool {
+    raw.eq_ignore_ascii_case("default")
+}
+
 impl ProviderAdapter for AgyAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::SandboxedStdio;
+    const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::AcpStdio;
     const ACCOUNT_CAPABILITIES: af_protocol::ProviderAccountCapabilities =
         af_protocol::ProviderAccountCapabilities {
             official_login: crate::agy_account::AGY_MULTI_ACCOUNT_CAPABILITIES.official_login,
@@ -126,7 +172,7 @@ impl ProviderAdapter for AgyAdapter {
             login_command: "agy acp --login",
             login_args: &["acp", "--login"],
             login_verification: LoginVerification::DeferredToSession,
-            legacy_account_aliases: &["default:agy", "legacy:agy"],
+            legacy_account_aliases: REGISTRATION.legacy_account_aliases,
             sdk_required: false,
         },
         instructions: InstructionPolicy {
@@ -237,6 +283,18 @@ impl ProviderAdapter for AgyAdapter {
             install_methods: crate::provider_update::AGY_INSTALL_METHODS,
         },
     };
+
+    fn resolve_model_orchestration(
+        &self,
+        query: &ModelOrchestrationQuery<'_>,
+    ) -> OrchestrationCapability {
+        resolve_model_orchestration_from_table(
+            &AGY_ORCHESTRATION_DESCRIPTORS,
+            query,
+            Self::ORCHESTRATION_TRANSPORT,
+            is_agy_orchestration_alias,
+        )
+    }
 
     fn build_login_command_payload(
         &self,
@@ -2238,5 +2296,121 @@ done\n"
         assert!(err.chars().count() <= MAX_ACP_ERROR_CHARS);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agy_orchestration_protects_exact_candidate_ids_without_substring_guessing() {
+        use super::{
+            AGY_CANDIDATE_ORCHESTRATOR_MODEL_IDS, AgyAdapter, ModelOrchestrationMode,
+            ModelOrchestrationQuery, OrchestrationCapability, OrchestrationEvidenceKind,
+            OrchestrationTransport, ProviderAdapter,
+        };
+        use crate::providers::ObservedNativeOrchestrationSignal;
+
+        for id in AGY_CANDIDATE_ORCHESTRATOR_MODEL_IDS {
+            let cap = AgyAdapter.resolve_model_orchestration(&ModelOrchestrationQuery {
+                model_id: Some(id),
+                resolved_model_id: None,
+                cli_version: None,
+                fingerprint_matched: true,
+                transport: OrchestrationTransport::AcpStdio,
+                probe_ok: true,
+                observed_signal: ObservedNativeOrchestrationSignal::None,
+            });
+            assert_eq!(cap.mode, ModelOrchestrationMode::Unknown, "{id}");
+            assert_eq!(cap.evidence, OrchestrationEvidenceKind::Candidate, "{id}");
+            assert!(!cap.allows_native_exclusive(), "{id}");
+            assert!(!cap.allows_host_exclusive(), "{id}");
+
+            let conflict_cap = AgyAdapter.resolve_model_orchestration(&ModelOrchestrationQuery {
+                model_id: Some(id),
+                resolved_model_id: None,
+                cli_version: None,
+                fingerprint_matched: true,
+                transport: OrchestrationTransport::AcpStdio,
+                probe_ok: true,
+                observed_signal: ObservedNativeOrchestrationSignal::SingleAgentObserved,
+            });
+            assert_eq!(
+                conflict_cap,
+                OrchestrationCapability::UNKNOWN_FAIL_CLOSED,
+                "{id}"
+            );
+
+            let native_unverified =
+                AgyAdapter.resolve_model_orchestration(&ModelOrchestrationQuery {
+                    model_id: Some(id),
+                    resolved_model_id: None,
+                    cli_version: None,
+                    fingerprint_matched: true,
+                    transport: OrchestrationTransport::AcpStdio,
+                    probe_ok: true,
+                    observed_signal: ObservedNativeOrchestrationSignal::NativeSwarmObserved,
+                });
+            assert_eq!(
+                native_unverified,
+                OrchestrationCapability::UNKNOWN_FAIL_CLOSED,
+                "{id}"
+            );
+        }
+
+        for non_candidate in [
+            "gemini-pro-orchestrator-carbon",
+            "gemini-pro-orchestrator-neon-high",
+            "gemini-4-neon",
+            "default",
+            "",
+        ] {
+            let cap = AgyAdapter.resolve_model_orchestration(&ModelOrchestrationQuery {
+                model_id: Some(non_candidate),
+                resolved_model_id: None,
+                cli_version: None,
+                fingerprint_matched: true,
+                transport: OrchestrationTransport::AcpStdio,
+                probe_ok: true,
+                observed_signal: ObservedNativeOrchestrationSignal::None,
+            });
+            assert_eq!(
+                cap,
+                OrchestrationCapability::UNKNOWN_FAIL_CLOSED,
+                "{non_candidate}"
+            );
+        }
+
+        for failing in [
+            ModelOrchestrationQuery {
+                model_id: Some("gemini-pro-orchestrator-neon"),
+                resolved_model_id: None,
+                cli_version: None,
+                fingerprint_matched: false,
+                transport: OrchestrationTransport::AcpStdio,
+                probe_ok: true,
+                observed_signal: ObservedNativeOrchestrationSignal::None,
+            },
+            ModelOrchestrationQuery {
+                model_id: Some("gemini-pro-orchestrator-neon"),
+                resolved_model_id: None,
+                cli_version: None,
+                fingerprint_matched: true,
+                transport: OrchestrationTransport::AcpStdio,
+                probe_ok: false,
+                observed_signal: ObservedNativeOrchestrationSignal::None,
+            },
+            ModelOrchestrationQuery {
+                model_id: Some("gemini-pro-orchestrator-neon"),
+                resolved_model_id: None,
+                cli_version: None,
+                fingerprint_matched: true,
+                transport: OrchestrationTransport::StreamJson,
+                probe_ok: true,
+                observed_signal: ObservedNativeOrchestrationSignal::None,
+            },
+        ] {
+            assert_eq!(
+                AgyAdapter.resolve_model_orchestration(&failing),
+                OrchestrationCapability::UNKNOWN_FAIL_CLOSED,
+                "{failing:?}"
+            );
+        }
     }
 }

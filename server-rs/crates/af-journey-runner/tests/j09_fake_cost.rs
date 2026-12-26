@@ -95,7 +95,7 @@ async fn factory_tick_throttles_cost_unknown_and_allows_start_when_cost_known() 
                 "name": "J9 Cost Gate",
                 "path": repo_main,
                 "kind": "github",
-                "github": { "owner": "acme", "repo": "demo" }
+                "github": { "owner": "acme", "repo": "demo", "remoteUrl": "https://github.com/acme/demo.git", "defaultBranch": "main" }
             })),
         )
         .await
@@ -232,7 +232,7 @@ async fn factory_tick_enforces_daily_budget_pause_and_clears_on_budget_increase(
                 "name": "J9 F5 Budget",
                 "path": repo_main,
                 "kind": "github",
-                "github": { "owner": "acme", "repo": "demo" }
+                "github": { "owner": "acme", "repo": "demo", "remoteUrl": "https://github.com/acme/demo.git", "defaultBranch": "main" }
             })),
         )
         .await

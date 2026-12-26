@@ -9,15 +9,24 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use af_desk_db::DeskDb;
 use bytes::Bytes;
+use futures_util::StreamExt;
 use http::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SET_COOKIE, UPGRADE};
 use http::{HeaderValue, Method, Response, StatusCode};
 use http_body_util::Full;
-use hyper::upgrade::OnUpgrade;
+use hyper::upgrade::{OnUpgrade, Upgraded};
+use hyper_util::rt::TokioIo;
 use serde_json::json;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
+
+use crate::auth::SessionSubscription;
 
 use crate::capability::{Capability, Reason, unavailable_response};
 use crate::computer_use::ComputerUseManager;
@@ -191,7 +200,40 @@ pub async fn try_handle_batch4_http(
     None
 }
 
+const SESSION_REVOKED_CLOSE_CODE: u16 = 4001;
+const SESSION_REVOKED_CLOSE_REASON: &str = "session_revoked";
+const SESSION_REVOKED_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+async fn wait_session_end(session: Option<SessionSubscription>) {
+    match session {
+        Some(mut sub) => {
+            if sub.is_active() {
+                let _ = sub.wait_revoked().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn close_revoked_ws(ws: &mut WebSocketStream<TokioIo<Upgraded>>) {
+    let _ = tokio::time::timeout(SESSION_REVOKED_CLOSE_TIMEOUT, async {
+        let _ = ws
+            .close(Some(CloseFrame {
+                code: CloseCode::Library(SESSION_REVOKED_CLOSE_CODE),
+                reason: SESSION_REVOKED_CLOSE_REASON.into(),
+            }))
+            .await;
+        while let Some(Ok(msg)) = ws.next().await {
+            if matches!(msg, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
 pub struct Batch4WsParams<'a> {
+    pub(crate) session: Option<SessionSubscription>,
     pub personal: Option<crate::personal_access::PersonalSocket>,
     pub subagent_control: Option<Arc<crate::subagent_control::WsSubagentControl>>,
     pub project_scope: crate::approved_recall::RecallProjectScope,
@@ -290,13 +332,22 @@ pub fn try_handle_batch4_ws(
     let server_version = params.server_version.to_string();
     let owner = params.owner;
     let project_scope = params.project_scope;
+    let personal = params.personal;
+    let subagent_control = params.subagent_control;
+    let session = params.session;
     let fut: NativeWsFuture = Box::pin(async move {
         let Ok(upgraded) = on_upgrade.await else {
             return;
         };
         if path == "/runner" {
-            runner_hub::serve_runner_ws(upgraded, db, realtime).await;
-        } else if path == "/ws/live-surface" {
+            tokio::select! {
+                biased;
+                () = wait_session_end(session) => {}
+                () = runner_hub::serve_runner_ws(upgraded, db, realtime) => {}
+            }
+            return;
+        }
+        if path == "/ws/live-surface" {
             if let Some(ticket) = live_surface_ticket {
                 live_surface_ws::serve_live_surface_ws(
                     upgraded,
@@ -311,32 +362,48 @@ pub fn try_handle_batch4_ws(
                 )
                 .await;
             }
-        } else if path == "/ws/browser" {
-            crate::features::browser_live::workbench_ws::serve_workbench_browser_ws(
-                upgraded,
-                owner,
-                project_scope,
-                db,
-                live_browser,
-                raw_query,
-            )
-            .await;
-        } else {
-            ws_hub::serve_socket(
-                path,
-                upgraded,
-                db,
-                realtime,
-                server_version,
-                raw_query,
-                ws_hub::SocketContext {
-                    data_dir,
-                    personal: params.personal,
-                    subagent_control: params.subagent_control,
-                    project_scope,
-                },
-            )
-            .await;
+            return;
+        }
+        let mut ws =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
+        let revoked = {
+            let serve = async {
+                if path == "/ws/browser" {
+                    crate::features::browser_live::workbench_ws::serve_workbench_browser_ws(
+                        &mut ws,
+                        owner,
+                        project_scope,
+                        db,
+                        live_browser,
+                        raw_query,
+                    )
+                    .await;
+                } else {
+                    ws_hub::serve_socket(
+                        path,
+                        &mut ws,
+                        db,
+                        realtime,
+                        server_version,
+                        raw_query,
+                        ws_hub::SocketContext {
+                            data_dir,
+                            personal,
+                            subagent_control,
+                            project_scope,
+                        },
+                    )
+                    .await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = wait_session_end(session) => true,
+                () = serve => false,
+            }
+        };
+        if revoked {
+            close_revoked_ws(&mut ws).await;
         }
     });
     Some((resp, Some(fut)))

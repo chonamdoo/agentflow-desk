@@ -43,6 +43,7 @@ const HISTORY_FILES_MAX: usize = 64;
 const HISTORY_PATCH_BYTES_MAX: usize = 16_384;
 const CANONICAL_WIRE_ROLE_SQL: &str = "TRIM(role) IN ('orchestrator', 'pm', 'agent', 'worker')";
 const PROJECT_ARCHIVED_WIRE_ROLE_SQL: &str = "TRIM(role) IN ('agent', 'pm', 'worker')";
+const PROJECT_ARCHIVED_NOT_SIDE_CHAT_SQL: &str = "COALESCE(CASE WHEN forked_from IS NOT NULL AND json_valid(forked_from) THEN json_extract(forked_from, '$.kind') END, '') != 'side_chat'";
 
 pub(crate) use af_desk_db_core::{PROJECT_SELECT, get_project_on_conn, row_to_project};
 
@@ -491,7 +492,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             let sql = format!(
                 "SELECT project_id, COUNT(*) FROM sessions
-                 WHERE {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL AND deleted_at IS NULL AND project_id IS NOT NULL
+                 WHERE {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND {PROJECT_ARCHIVED_NOT_SIDE_CHAT_SQL} AND archived_at IS NOT NULL AND deleted_at IS NULL AND project_id IS NOT NULL
                  GROUP BY project_id"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -547,7 +548,7 @@ impl DeskDb {
             let limit_param = args.len();
             let sql = format!(
                 "{SESSION_SELECT}
-                 WHERE project_id = ?1 AND {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL AND deleted_at IS NULL{cursor_clause}
+                 WHERE project_id = ?1 AND {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND {PROJECT_ARCHIVED_NOT_SIDE_CHAT_SQL} AND archived_at IS NOT NULL AND deleted_at IS NULL{cursor_clause}
                  ORDER BY archived_at DESC, id DESC LIMIT ?{limit_param}"
             );
             let mut stmt = conn.prepare(&sql)?;

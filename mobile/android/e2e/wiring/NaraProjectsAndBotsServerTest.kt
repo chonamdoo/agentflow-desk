@@ -9,12 +9,15 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.HostMode
@@ -22,26 +25,41 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationEntry
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.network.api.WorkspaceApi
+import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
 import com.agentflow.mobile.domain.repository.ImageEngine
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
+import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
+import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.viewmodel.BotCatalogUiState
+import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.io.File
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.jsonObject
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -191,6 +209,169 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         val submitBounds = compose.onNode(hasText("변경 사항 저장") and hasClickAction()).assertIsDisplayed().getUnclippedBoundsInRoot()
         val submitHeight = submitBounds.bottom - submitBounds.top
         assertTrue("Expected submit button >= 44.dp tall, got $submitHeight", submitHeight >= 44.dp)
+    }
+
+    @Test
+    fun archivedSessionOpensReadOnlyAndUnarchivesDirectlyWhileReadonlyIsBlocked() {
+        val workDir = File(root, "work")
+        val projectId = call(
+            "POST",
+            "/api/projects",
+            """{"name":"archive-proj-2794","source":{"type":"local","path":"${workDir.absolutePath}"}}""",
+        ).getValue("project").jsonObject.text("id")
+        val sessionId = call(
+            "POST",
+            "/api/sessions",
+            """{"provider":"claude","role":"worker","autonomy":"supervised","cwd":"${workDir.absolutePath}","projectId":"$projectId","title":"보관할 대화 2794"}""",
+        ).text("sessionId")
+        call("POST", "/api/sessions/$sessionId/archive", "{}")
+
+        val ownerToken = pairedToken(MobileScope.MOBILE_STANDARD)
+        val readonlyToken = pairedToken(MobileScope.MOBILE_READONLY)
+        val ownerDevice = Device(ownerToken, MobileScope.MOBILE_STANDARD.wire)
+        val (ownerHost, ownerRepo) = workspaceFor(ownerToken, MobileScope.MOBILE_STANDARD.wire)
+        val (readonlyHost, readonlyRepo) = workspaceFor(readonlyToken, MobileScope.MOBILE_READONLY.wire)
+
+        val archivedPage = runBlocking { ownerRepo.archive(ownerHost, projectId, null).getOrThrow() }
+        val archivedSummary = archivedPage.records.single { it.sessionId == sessionId }
+        assertTrue(archivedSummary.isArchived)
+        assertNotNull(archivedSummary.archivedAt)
+
+        val archivedDetail = runBlocking { ownerDevice.sessions.loadSession(sessionId).getOrThrow() }
+        assertTrue(archivedDetail.session.isArchived)
+
+        val readonlyResult = runBlocking { readonlyRepo.edit(readonlyHost, WorkspaceEdit.Archive(sessionId, restore = true)) }
+        assertTrue(readonlyResult.isFailure)
+        val readonlyHttpStatus = OkHttpClient().newCall(
+            Request.Builder()
+                .url(desks.first().baseUrl.trimEnd('/') + "/api/sessions/$sessionId/unarchive")
+                .header("Authorization", "Bearer $readonlyToken")
+                .post("{}".toRequestBody("application/json".toMediaType()))
+                .build(),
+        ).execute().use { it.code }
+        assertEquals(403, readonlyHttpStatus)
+
+        val snapshot = runBlocking { ownerDevice.snapshots.fetchSnapshot().getOrThrow() }
+        val ownerVm = WorkspaceViewModel(ownerRepo, DevicePrefs(RuntimeEnvironment.getApplication()))
+        val readonlyVm = WorkspaceViewModel(readonlyRepo, DevicePrefs(RuntimeEnvironment.getApplication()))
+        var mode by mutableStateOf("readonly-archive")
+        var selectedProject by mutableStateOf<String?>(projectId)
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                when (mode) {
+                    "session" -> ProjectSessionScreen(
+                        state = ProjectSessionUiState(
+                            sessionId = sessionId,
+                            projectName = "archive-proj-2794",
+                            session = archivedDetail.session,
+                            messages = archivedDetail.messages,
+                        ),
+                        scope = ownerHost.scope,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        onEditInput = {},
+                        onSendMessage = {},
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        onRetry = {},
+                        onBack = {},
+                    )
+                    "readonly-archive" -> WorkspaceScreen(
+                        host = readonlyHost,
+                        snapshot = snapshot,
+                        splitProjects = false,
+                        selected = selectedProject,
+                        onSelectProject = { selectedProject = it },
+                        online = true,
+                        scope = readonlyHost.scope,
+                        workspace = readonlyVm,
+                        onRefresh = {},
+                        onSearch = {},
+                        onRequest = {},
+                        onSession = { _, _ -> },
+                        onEvidence = {},
+                        onModels = { Result.success(emptyList()) },
+                        onBack = {},
+                        onOpenDrawer = {},
+                        onAllWork = {},
+                        lastReadEpochMs = 0L,
+                    )
+                    else -> WorkspaceScreen(
+                        host = ownerHost,
+                        snapshot = snapshot,
+                        splitProjects = false,
+                        selected = selectedProject,
+                        onSelectProject = { selectedProject = it },
+                        online = true,
+                        scope = ownerHost.scope,
+                        workspace = ownerVm,
+                        onRefresh = {},
+                        onSearch = {},
+                        onRequest = {},
+                        onSession = { _, _ -> },
+                        onEvidence = {},
+                        onModels = { Result.success(emptyList()) },
+                        onBack = {},
+                        onOpenDrawer = {},
+                        onAllWork = {},
+                        lastReadEpochMs = 0L,
+                    )
+                }
+            }
+        }
+
+        compose.onNodeWithTag("project-manage-toggle").performClick()
+        compose.onNodeWithText("보관함").performClick()
+        await { compose.onAllNodesWithTag("archive-open-$sessionId").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("archive-open-$sessionId").assertIsDisplayed()
+        compose.onNodeWithTag("archive-unarchive-$sessionId").assertDoesNotExist()
+
+        compose.runOnIdle { mode = "session" }
+        compose.onNodeWithTag("project-session-archived-notice").assertIsDisplayed()
+        compose.onNodeWithText("보관한 대화라 읽기만 할 수 있어요. 이어서 쓰려면 보관을 해제하세요.").assertIsDisplayed()
+        compose.onNodeWithText("프로젝트 대화에 메시지 보내기").assertDoesNotExist()
+
+        compose.runOnIdle { mode = "owner-archive" }
+        compose.onNodeWithTag("project-manage-toggle").performClick()
+        compose.onNodeWithText("보관함").performClick()
+        await { compose.onAllNodesWithTag("archive-unarchive-$sessionId").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("archive-open-$sessionId").assertIsDisplayed()
+        compose.onNodeWithTag("archive-unarchive-$sessionId").performScrollTo().performClick()
+        compose.onNodeWithText("취소").assertDoesNotExist()
+        await { compose.onAllNodesWithTag("archive-unarchive-notice").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("archive-unarchive-notice").assertIsDisplayed()
+        compose.onAllNodesWithTag("archive-row-$sessionId").assertCountEquals(0)
+
+        val restoredDetail = runBlocking { ownerDevice.sessions.loadSession(sessionId).getOrThrow() }
+        assertFalse(restoredDetail.session.isArchived)
+        assertNull(restoredDetail.session.archivedAt)
+    }
+
+    private fun workspaceFor(token: String, profileScope: String): Pair<HostProfile, WorkspaceRepository> {
+        val host = HostProfile(
+            id = "live-2559",
+            displayName = "Live Desk",
+            baseUrl = desks.first().baseUrl,
+            scope = profileScope,
+            transportKind = TailscaleTransportKind.LAN_FALLBACK,
+            isActive = true,
+            pairedAtEpochMs = System.currentTimeMillis(),
+        )
+        val hosts = InMemoryHostRepository(listOf(host), token)
+        val expiry = SessionExpiry()
+        val registry = ActiveHostRegistry().apply { update(host.baseUrl, token, host.id, host.pairedAtEpochMs) }
+        val http = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+        val retrofit = NetworkModule.provideRetrofit(http, json)
+        val repo = WorkspaceRepository(
+            profiles = hosts,
+            registry = registry,
+            api = retrofit.create(WorkspaceApi::class.java),
+            sessionExpiry = expiry,
+            notes = object : dagger.Lazy<com.agentflow.mobile.data.repository.WorkspaceNotes> {
+                override fun get(): com.agentflow.mobile.data.repository.WorkspaceNotes = error("unused")
+            },
+        )
+        return host to repo
     }
 
     private class NoopWorkspace : Workspace {

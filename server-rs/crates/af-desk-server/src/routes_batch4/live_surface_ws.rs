@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use af_desk_db::DeskDb;
 use af_protocol::live_surface::{
@@ -15,7 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
 use crate::approved_recall::RecallProjectScope;
-use crate::auth::SessionSubscription;
+use crate::auth::{SessionEndReason, SessionSubscription};
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::run_db;
 use crate::live_surface_sessions::{
@@ -25,7 +26,7 @@ use crate::live_surface_sessions::{
 };
 use crate::mobile_project_scope::session_in_scope;
 
-pub type AllowedProjectsResolver = Arc<dyn Fn(&str) -> Option<Vec<String>> + Send + Sync>;
+pub type AllowedProjectsResolver = Arc<dyn Fn(&str) -> Option<RecallProjectScope> + Send + Sync>;
 
 pub struct LiveSurfaceWsContext {
     pub db: Arc<DeskDb>,
@@ -56,6 +57,42 @@ async fn wait_scope_change(sub: &mut Option<SessionSubscription>) -> bool {
         Some(session) => session.wait_scope_changed().await,
         None => std::future::pending().await,
     }
+}
+
+async fn wait_revoked(sub: &mut Option<SessionSubscription>) -> SessionEndReason {
+    match sub {
+        Some(session) => session.wait_revoked().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn session_end_message(reason: SessionEndReason, is_mobile: bool) -> &'static str {
+    match (reason, is_mobile) {
+        (SessionEndReason::Expired, true) => "Mobile session expired.",
+        (SessionEndReason::Expired, false) => "Session expired.",
+        (SessionEndReason::Revoked, true) => "Mobile session revoked.",
+        (SessionEndReason::Revoked, false) => "Session revoked.",
+    }
+}
+
+fn session_end_reason_code(reason: SessionEndReason) -> &'static str {
+    match reason {
+        SessionEndReason::Expired => "session_expired",
+        SessionEndReason::Revoked => "session_revoked",
+    }
+}
+
+async fn close_with_error(
+    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+    code: &str,
+    message: &str,
+    control_epoch: Option<u64>,
+) {
+    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+        let _ = send_error(ws, code, message, control_epoch, None).await;
+        let _ = ws.close(None).await;
+    })
+    .await;
 }
 
 async fn session_allows_surface(
@@ -119,6 +156,20 @@ pub async fn serve_live_surface_ws(upgraded: Upgraded, ctx: LiveSurfaceWsContext
     }
 
     let is_mobile = ticket.actor.starts_with("mobile:");
+    if let Some(reason) = session_subscription
+        .as_ref()
+        .and_then(SessionSubscription::end_reason)
+    {
+        close_with_error(
+            &mut ws,
+            "unauthorized",
+            session_end_message(reason, is_mobile),
+            None,
+        )
+        .await;
+        return;
+    }
+
     let mobile_session_id = if is_mobile {
         let Some(sid) = ticket.mobile_session_id.clone() else {
             let _ = send_server_msg(
@@ -180,6 +231,24 @@ pub async fn serve_live_surface_ws(upgraded: Upgraded, ctx: LiveSurfaceWsContext
         armed: true,
     };
 
+    if let Some(reason) = session_subscription
+        .as_ref()
+        .and_then(SessionSubscription::end_reason)
+    {
+        slot.release_control_if_owner(&viewer.viewer_id, session_end_reason_code(reason));
+        let epoch = slot.current_control_epoch();
+        close_with_error(
+            &mut ws,
+            "unauthorized",
+            session_end_message(reason, is_mobile),
+            Some(epoch),
+        )
+        .await;
+        guard.armed = false;
+        manager.unregister_viewer(&slot, &viewer.viewer_id);
+        return;
+    }
+
     let ready = slot.ready_event(viewer.can_control);
     if send_server_msg(&mut ws, &LiveSurfaceServerMessage::Ready(ready))
         .await
@@ -190,32 +259,83 @@ pub async fn serve_live_surface_ws(upgraded: Upgraded, ctx: LiveSurfaceWsContext
         return;
     }
 
+    let mut current_scope = project_scope;
+    let mut revoke_subscription = session_subscription.clone();
     let input_sink = manager.input_sink();
 
     loop {
         tokio::select! {
+            reason = wait_revoked(&mut revoke_subscription) => {
+                slot.release_control_if_owner(&viewer.viewer_id, session_end_reason_code(reason));
+                let epoch = slot.current_control_epoch();
+                close_with_error(
+                    &mut ws,
+                    "unauthorized",
+                    session_end_message(reason, is_mobile),
+                    Some(epoch),
+                ).await;
+                break;
+            }
             changed = wait_scope_change(&mut session_subscription) => {
                 if !changed {
+                    let reason = session_subscription
+                        .as_ref()
+                        .and_then(SessionSubscription::end_reason)
+                        .unwrap_or(SessionEndReason::Revoked);
+                    slot.release_control_if_owner(
+                        &viewer.viewer_id,
+                        session_end_reason_code(reason),
+                    );
+                    let epoch = slot.current_control_epoch();
+                    close_with_error(
+                        &mut ws,
+                        "unauthorized",
+                        session_end_message(reason, is_mobile),
+                        Some(epoch),
+                    ).await;
                     break;
                 }
                 if let Some(sid) = mobile_session_id.as_deref() {
-                    let updated_allowed = allowed_projects
+                    let updated_scope = allowed_projects
                         .as_ref()
                         .and_then(|resolve| resolve(sid));
-                    let Some(ids) = updated_allowed else {
+                    let Some(resolved_scope) = updated_scope else {
+                        let reason = session_subscription
+                            .as_ref()
+                            .and_then(SessionSubscription::end_reason)
+                            .unwrap_or(SessionEndReason::Revoked);
+                        slot.release_control_if_owner(
+                            &viewer.viewer_id,
+                            session_end_reason_code(reason),
+                        );
+                        let epoch = slot.current_control_epoch();
+                        close_with_error(
+                            &mut ws,
+                            "unauthorized",
+                            session_end_message(reason, is_mobile),
+                            Some(epoch),
+                        ).await;
                         break;
                     };
-                    let new_scope = RecallProjectScope::from_allowed(Some(ids));
-                    if !session_allows_surface(&db, &slot.session_id, &new_scope).await {
+                    let new_scope = match resolved_scope {
+                        RecallProjectScope::Unrestricted if current_scope.is_restricted() => {
+                            RecallProjectScope::Projects(Vec::new())
+                        }
+                        other => other,
+                    };
+                    current_scope = new_scope;
+                    if !session_allows_surface(&db, &slot.session_id, &current_scope).await {
+                        slot.release_control_if_owner(
+                            &viewer.viewer_id,
+                            LIVE_SURFACE_ERROR_FORBIDDEN,
+                        );
                         let epoch = slot.current_control_epoch();
-                        let _ = send_error(
+                        close_with_error(
                             &mut ws,
                             LIVE_SURFACE_ERROR_FORBIDDEN,
                             "Live surface is outside allowed project scope.",
                             Some(epoch),
-                            None,
                         ).await;
-                        let _ = ws.close(None).await;
                         break;
                     }
                 }
@@ -287,14 +407,24 @@ pub async fn serve_live_surface_ws(upgraded: Upgraded, ctx: LiveSurfaceWsContext
                     Ok(LiveSurfaceBroadcast::ViewerReplaced { viewer_id, reason, .. }) => {
                         if viewer_id == viewer.viewer_id {
                             let epoch = slot.current_control_epoch();
-                            let _ = send_error(
+                            close_with_error(
                                 &mut ws,
                                 LIVE_SURFACE_ERROR_VIEWER_LIMIT,
                                 &reason,
                                 Some(epoch),
-                                None,
                             ).await;
-                            let _ = ws.close(None).await;
+                            break;
+                        }
+                    }
+                    Ok(LiveSurfaceBroadcast::SessionRevoked { viewer_id, reason_code, message }) => {
+                        if viewer_id == viewer.viewer_id {
+                            let epoch = slot.current_control_epoch();
+                            close_with_error(
+                                &mut ws,
+                                &reason_code,
+                                &message,
+                                Some(epoch),
+                            ).await;
                             break;
                         }
                     }
@@ -312,7 +442,13 @@ pub async fn serve_live_surface_ws(upgraded: Upgraded, ctx: LiveSurfaceWsContext
                         break;
                     }
                     Err(RecvError::Lagged(_)) => {
-                        if resync_after_lag(&mut ws, &slot, &mut viewer).await {
+                        if resync_after_lag(
+                            &mut ws,
+                            &slot,
+                            &mut viewer,
+                            session_subscription.as_ref(),
+                            is_mobile,
+                        ).await {
                             break;
                         }
                     }
@@ -342,6 +478,8 @@ async fn resync_after_lag(
     ws: &mut WebSocketStream<TokioIo<Upgraded>>,
     slot: &Arc<LiveSurfaceSlot>,
     viewer: &mut LiveSurfaceViewer,
+    session_subscription: Option<&SessionSubscription>,
+    is_mobile: bool,
 ) -> bool {
     match slot.resync_snapshot(&viewer.viewer_id, viewer.can_control) {
         ResyncSnapshot::Closed {
@@ -367,6 +505,17 @@ async fn resync_after_lag(
             reason,
             control_epoch,
         } => {
+            if let Some(end_reason) = session_subscription.and_then(SessionSubscription::end_reason)
+            {
+                close_with_error(
+                    ws,
+                    "unauthorized",
+                    session_end_message(end_reason, is_mobile),
+                    Some(control_epoch),
+                )
+                .await;
+                return true;
+            }
             let _ = send_error(
                 ws,
                 LIVE_SURFACE_ERROR_VIEWER_LIMIT,
@@ -383,6 +532,21 @@ async fn resync_after_lag(
             control,
             server_forced_pause,
         } => {
+            if let Some(end_reason) = session_subscription.and_then(SessionSubscription::end_reason)
+            {
+                slot.release_control_if_owner(
+                    &viewer.viewer_id,
+                    session_end_reason_code(end_reason),
+                );
+                close_with_error(
+                    ws,
+                    "unauthorized",
+                    session_end_message(end_reason, is_mobile),
+                    Some(slot.current_control_epoch()),
+                )
+                .await;
+                return true;
+            }
             if server_forced_pause {
                 viewer.apply_server_forced_pause(state.generation);
             } else {

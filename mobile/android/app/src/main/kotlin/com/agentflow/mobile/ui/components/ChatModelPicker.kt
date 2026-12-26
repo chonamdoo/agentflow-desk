@@ -36,6 +36,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import kotlinx.coroutines.ensureActive
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
@@ -158,9 +159,12 @@ internal fun ChatModelPicker(
 ) {
     val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
-    var open by remember(threadId) { mutableStateOf(false) }
-    var effortSheetOpen by remember(threadId) { mutableStateOf(false) }
-    var reloadNonce by remember(threadId) { mutableIntStateOf(0) }
+    val host = LocalComposerUsage.current
+    val cacheKey = listOf(host?.hostId, host?.baseUrl, host?.pairedAt, threadId)
+    var open by remember(cacheKey) { mutableStateOf(false) }
+    var effortSheetOpen by remember(cacheKey) { mutableStateOf(false) }
+    var reloadNonce by remember(cacheKey) { mutableIntStateOf(0) }
+    var result by remember(cacheKey) { mutableStateOf<Result<List<ChatModelOption>>?>(null) }
     val chipEnabled = enabled && threadId.isNotBlank()
     val labelText = selected?.label ?: currentModel?.takeIf { it.isNotBlank() } ?: "기본 모델"
 
@@ -216,10 +220,12 @@ internal fun ChatModelPicker(
     }
 
     if (open) {
-        var result by remember(threadId) { mutableStateOf<Result<List<ChatModelOption>>?>(null) }
-        LaunchedEffect(threadId, reloadNonce) {
-            result = null
+        LaunchedEffect(cacheKey, reloadNonce) {
+            if (result?.isFailure == true) {
+                result = null
+            }
             val loaded = onLoad(threadId)
+            ensureActive()
             result = loaded
             val choices = loaded.getOrNull()
             if (choices != null) {
