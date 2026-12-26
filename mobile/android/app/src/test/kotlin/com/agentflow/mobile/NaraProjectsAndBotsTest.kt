@@ -3,8 +3,10 @@ package com.agentflow.mobile
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
@@ -18,7 +20,9 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ActionClass
@@ -31,6 +35,7 @@ import com.agentflow.mobile.core.model.BotSilhouette
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
@@ -426,6 +431,82 @@ class NaraProjectsAndBotsTest {
         val bounds = compose.onNode(hasText("변경 사항 저장") and hasClickAction()).assertIsDisplayed().getUnclippedBoundsInRoot()
         val height = bounds.bottom - bounds.top
         assertTrue("Expected submit button >= 44.dp tall, got $height", height >= 44.dp)
+    }
+
+    @Test
+    fun editingEmptyProjectNameClearsConflictWithoutShowingStaleErrorBanner() {
+        val snapshot = DeskSnapshot(
+            serverVersion = "1",
+            generatedAt = "",
+            estop = EstopState(false),
+            bots = emptyList(),
+            approvals = emptyList(),
+            rooms = emptyList(),
+            boardCards = emptyList(),
+            notifications = emptyList(),
+            evidence = emptyList(),
+            orchestratorSessionId = null,
+            projects = emptyList(),
+        )
+        val workspace = WorkspaceViewModel(StubWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+        var selected by mutableStateOf<String?>(null)
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                WorkspaceScreen(
+                    host = host,
+                    snapshot = snapshot,
+                    splitProjects = false,
+                    selected = selected,
+                    onSelectProject = { selected = it },
+                    online = true,
+                    scope = host.scope,
+                    workspace = workspace,
+                    onRefresh = {},
+                    onSearch = {},
+                    onRequest = {},
+                    onSession = { _, _ -> },
+                    onEvidence = {},
+                    onModels = { Result.success(emptyList()) },
+                    onBack = {},
+                    onOpenDrawer = {},
+                    onAllWork = {},
+                    onCreateEmptyProject = { _, _ ->
+                        Result.success(
+                            EmptyProjectOutcome.AlreadyExists(
+                                message = "같은 이름의 폴더가 이미 있어요",
+                                snapshotChecked = true,
+                            ),
+                        )
+                    },
+                    lastReadEpochMs = 0L,
+                )
+            }
+        }
+
+        compose.onNodeWithText("필터 및 작업").performClick()
+        compose.onNodeWithText("프로젝트 추가").performClick()
+        compose.onNodeWithTag("local-project-path-input")
+            .performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString("/tmp/existing")) }
+        compose.onNodeWithTag("local-project-submit").assertIsEnabled()
+        compose.onNodeWithTag("empty-project-submit").assertIsNotEnabled()
+
+        compose.onNodeWithTag("empty-project-name-input")
+            .performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString("dup")) }
+        compose.onNodeWithTag("empty-project-submit")
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        compose.onNodeWithText("같은 이름의 폴더가 있어요").assertIsDisplayed()
+        compose.onNodeWithText("이미 있는 프로젝트예요").assertDoesNotExist()
+        compose.onNodeWithText("같은 이름의 폴더가 이미 있어요").assertIsDisplayed()
+        compose.onNodeWithText("프로젝트를 추가하지 못했어요").assertDoesNotExist()
+
+        compose.onNodeWithTag("empty-project-name-input")
+            .performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString("dup-2")) }
+        compose.waitForIdle()
+        compose.onNodeWithText("같은 이름의 폴더가 있어요").assertDoesNotExist()
+        compose.onNodeWithText("이미 있는 프로젝트예요").assertDoesNotExist()
+        compose.onNodeWithText("같은 이름의 폴더가 이미 있어요").assertDoesNotExist()
+        compose.onNodeWithText("프로젝트를 추가하지 못했어요").assertDoesNotExist()
     }
 
     private class StubWorkspace(private val visionText: String = "") : Workspace {

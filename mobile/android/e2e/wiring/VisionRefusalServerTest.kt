@@ -42,6 +42,28 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h1400dp-xhdpi")
 class VisionRefusalServerTest : WiringServerCase() {
+    override fun startServer() {
+        startDesk { deskRoot ->
+            val af = File(deskRoot, "bin/af").apply {
+                writeText(
+                    listOf(
+                        "#!/bin/sh",
+                        "if [ \"\$1\" = \"project\" ] && [ \"\$2\" = \"add\" ]; then",
+                        "  p=\"\$3\"",
+                        "  name=\$(basename \"\$p\")",
+                        "  mkdir -p \"\$p/.git/agent-flow\"",
+                        "  printf '{\"project\":{\"id\":\"proj-%s\",\"path\":\"%s\",\"name\":\"%s\"},\"added\":true}\\n' \"\$name\" \"\$p\" \"\$name\"",
+                        "  exit 0",
+                        "fi",
+                        "exit 0",
+                    ).joinToString("\n", postfix = "\n"),
+                )
+                setExecutable(true)
+            }
+            mapOf("AF_BIN" to af.absolutePath)
+        }
+    }
+
     @Test
     fun aRealRefusalIsShownOnTheVisionScreen() {
         val folder = File(root, "shop").apply { mkdirs() }
@@ -123,6 +145,7 @@ class VisionRefusalServerTest : WiringServerCase() {
         var busy by mutableStateOf(false)
         var error by mutableStateOf<String?>(null)
         var conflict by mutableStateOf<EmptyProjectOutcome.AlreadyExists?>(null)
+        var created by mutableStateOf<EmptyProjectOutcome.Created?>(null)
         compose.setContent {
             val scope = rememberCoroutineScope()
             CompositionLocalProvider(LocalCursorBlinkEnabled provides false) {
@@ -142,12 +165,13 @@ class VisionRefusalServerTest : WiringServerCase() {
                             busy = true
                             error = null
                             conflict = null
+                            created = null
                             scope.launch {
                                 try {
                                     afRepo.createEmptyProject(owner.host, name).onSuccess { outcome ->
-                                        if (outcome is EmptyProjectOutcome.AlreadyExists) {
-                                            conflict = outcome
-                                            error = outcome.message
+                                        when (outcome) {
+                                            is EmptyProjectOutcome.AlreadyExists -> conflict = outcome
+                                            is EmptyProjectOutcome.Created -> created = outcome
                                         }
                                     }.onFailure { error = it.message }
                                 } finally {
@@ -156,7 +180,10 @@ class VisionRefusalServerTest : WiringServerCase() {
                             }
                         },
                         emptyProjectConflict = conflict,
-                        onEmptyNameChange = { conflict = null },
+                        onEmptyNameChange = {
+                            conflict = null
+                            error = null
+                        },
                         busyEmptyProject = busy,
                     )
                 }
@@ -164,7 +191,8 @@ class VisionRefusalServerTest : WiringServerCase() {
         }
         compose.onNodeWithTag("empty-project-name-input").performScrollTo()
             .performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString("..bad")) }
-        compose.onNodeWithTag("empty-project-submit").performScrollTo().performClick()
+        compose.onNodeWithTag("empty-project-submit")
+            .performSemanticsAction(SemanticsActions.OnClick)
         await { !busy && error != null }
         assertTrue(error.orEmpty().contains("프로젝트 이름을 다시 정해 주세요"))
         assertTrue(compose.onAllNodesWithText("프로젝트 이름을 다시 정해 주세요", substring = true).fetchSemanticsNodes().isNotEmpty())
@@ -172,11 +200,37 @@ class VisionRefusalServerTest : WiringServerCase() {
 
         compose.onNodeWithTag("empty-project-name-input").performScrollTo()
             .performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString("dup")) }
-        compose.onNodeWithTag("empty-project-submit").performScrollTo().performClick()
+        compose.onNodeWithTag("empty-project-submit")
+            .performSemanticsAction(SemanticsActions.OnClick)
         await { !busy && conflict != null }
         assertTrue(conflict?.snapshotChecked == true)
         assertTrue(conflict?.message.orEmpty().contains("같은 이름의 폴더가 이미 있어요"))
         assertTrue(compose.onAllNodesWithText("같은 이름의 폴더가 이미 있어요", substring = true).fetchSemanticsNodes().isNotEmpty())
         compose.onNodeWithTag("empty-project-name-input").assertTextContains("dup")
+
+        compose.onNodeWithTag("empty-project-name-input").performScrollTo()
+            .performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString("fresh-2882")) }
+        compose.waitForIdle()
+        assertTrue(compose.onAllNodesWithText("같은 이름의 폴더가 이미 있어요", substring = true).fetchSemanticsNodes().isEmpty())
+        assertTrue(compose.onAllNodesWithText("프로젝트를 추가하지 못했어요", substring = true).fetchSemanticsNodes().isEmpty())
+
+        compose.onNodeWithTag("empty-project-submit")
+            .performSemanticsAction(SemanticsActions.OnClick)
+        await { !busy && (created != null || error != null || conflict != null) }
+        assertTrue("Expected created, got error=$error conflict=$conflict", created != null)
+        val receipt = checkNotNull(created?.receipt)
+        assertTrue(receipt.verifiedInSnapshot)
+        assertTrue(File(receipt.projectPath).isDirectory)
+        assertTrue(File(receipt.projectPath, ".git").isDirectory)
+        val snapshotProjects = runBlocking { owner.snapshots.fetchSnapshot().getOrThrow() }.projects
+        assertTrue(snapshotProjects.any { it.projectId == receipt.projectId && it.path == receipt.projectPath })
+
+        val sessionId = call(
+            "POST",
+            "/api/sessions",
+            """{"provider":"claude","role":"worker","autonomy":"supervised","cwd":"${receipt.projectPath}","projectId":"${receipt.projectId}","title":"첫 대화"}""",
+        ).text("sessionId")
+        val sendResult = runBlocking { owner.sessions.sendMessage(sessionId, "첫 메시지", null) }
+        assertTrue(sendResult.isSuccess)
     }
 }

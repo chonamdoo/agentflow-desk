@@ -163,7 +163,6 @@ internal fun WorkspaceScreen(
                         }
                         is EmptyProjectOutcome.AlreadyExists -> {
                             emptyConflict = outcome
-                            error = outcome.message
                             if (outcome.snapshotChecked) onRefresh()
                         }
                     }
@@ -652,7 +651,10 @@ internal fun WorkspaceScreen(
                 onCreateEmptyProject = if (onCreateEmptyProject != null) ::createEmptyProject else null,
                 emptyProjectConflict = emptyConflict,
                 onOpenExistingProject = ::openExistingProject,
-                onEmptyNameChange = { emptyConflict = null },
+                onEmptyNameChange = {
+                    emptyConflict = null
+                    error = null
+                },
                 busyEmptyProject = busyEmptyProject,
             )
         }

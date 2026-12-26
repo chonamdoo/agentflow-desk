@@ -603,7 +603,9 @@ class AndroidParityRepositoriesTest {
             server.takeRequest()
 
             server.enqueue(
-                MockResponse().setResponseCode(409).setBody("""{"error":{"code":"project_folder_exists","message":"already exists"}}"""),
+                MockResponse().setResponseCode(409).setBody(
+                    """{"error":{"code":"project_folder_exists","message":"같은 이름의 폴더가 이미 있어요. 다른 이름을 써 주세요: /Users/dev/AgentFlow/dup"}}""",
+                ),
             )
             server.enqueue(
                 MockResponse().setResponseCode(200).setBody(
@@ -617,6 +619,42 @@ class AndroidParityRepositoriesTest {
             assertTrue(exists.message.contains("/Users/dev/AgentFlow/dup"))
             assertEquals("POST /api/projects/empty", server.takeRequest().let { "${it.method} ${it.path}" })
             assertEquals("/api/snapshot", server.takeRequest().path)
+
+            server.enqueue(
+                MockResponse().setResponseCode(409).setBody("""{"error":{"code":"project_folder_exists","message":"already exists"}}"""),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"projects":[{"id":"p-dup","path":"/Users/dev/AgentFlow/dup","name":"dup"}]}""",
+                ),
+            )
+            val noPath = h.afRepo.createEmptyProject(h.host, "dup").getOrThrow() as EmptyProjectOutcome.AlreadyExists
+            assertTrue(noPath.snapshotChecked)
+            assertNull(noPath.existingProjectId)
+            assertNull(noPath.existingProjectPath)
+            server.takeRequest()
+            server.takeRequest()
+
+            server.enqueue(
+                MockResponse().setResponseCode(409).setBody(
+                    """{"error":{"code":"project_folder_exists","message":"같은 이름의 폴더가 이미 있어요. 다른 이름을 써 주세요: /Users/dev/AgentFlow/dup"}}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"projects":[
+                        {"id":"p-other-home","path":"/Users/other/AgentFlow/dup","name":"dup"},
+                        {"id":"p-other-dir","path":"/tmp/work/dup","name":"dup"}
+                    ]}""",
+                ),
+            )
+            val unmatched = h.afRepo.createEmptyProject(h.host, "dup").getOrThrow() as EmptyProjectOutcome.AlreadyExists
+            assertTrue(unmatched.snapshotChecked)
+            assertNull(unmatched.existingProjectId)
+            assertNull(unmatched.existingProjectPath)
+            assertTrue(unmatched.message.contains("등록된 프로젝트 목록에는 아직 없어요"))
+            server.takeRequest()
+            server.takeRequest()
         } finally {
             server.shutdown()
         }

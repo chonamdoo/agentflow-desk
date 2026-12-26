@@ -72,7 +72,7 @@ private val SERVER_ERROR_REASONS_KO = mapOf(
     "unsupported_attachment_type" to "지원하지 않는 첨부 파일입니다.",
     "symlink_rejected" to "보안을 위해 심볼릭 링크 경로는 허용되지 않습니다.",
     "shutting_down" to "컴퓨터의 서버가 꺼지는 중입니다. 잠시 후 다시 시도해 주세요.",
-    "invalid_project_name" to "프로젝트 이름을 다시 확인해 주세요. 비워 두거나 점(.)으로 시작할 수 없고 /, \\, .., 줄바꿈 없이 255바이트까지 쓸 수 있어요.",
+    "invalid_project_name" to "프로젝트 이름을 다시 정해 주세요. 비워 두거나, 점(.)으로 시작하거나, /, \\, .., 줄바꿈을 넣을 수 없고 255바이트까지 쓸 수 있어요.",
     "project_folder_unavailable" to "이 자리에 새 프로젝트 폴더를 만들 수 없어요. 컴퓨터의 폴더 위치를 확인해 주세요.",
     "project_folder_exists" to "같은 이름의 폴더나 파일이 이미 있어요. 다른 이름을 써 주세요.",
     "git_not_found" to "이 컴퓨터에 Git이 없어 프로젝트를 만들 수 없어요. Git을 설치한 뒤 다시 시도해 주세요.",

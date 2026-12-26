@@ -864,19 +864,14 @@ class AfParityRepositoryImpl @Inject constructor(
                 snapshotChecked = false,
             )
         }
-        val matches = matchingExistingProjects(snapshot.projects, cleanName, cleanParent)
-        val match = if (cleanParent != null) {
-            matches.firstOrNull()
-        } else {
-            matches.firstOrNull { normalizeProjectPath(it.path).endsWith("/AgentFlow/$cleanName") }
-                ?: matches.singleOrNull()
-        }
+        val matches = matchingExistingProjects(snapshot.projects, cleanName, cleanParent, conflictMessage)
+        val match = matches.singleOrNull()
         val message = when {
             match != null -> {
                 val label = match.name?.trim()?.takeIf { it.isNotEmpty() } ?: cleanName
                 "같은 이름의 폴더가 이미 있어 새로 만들지 않았어요. 목록에 \"$label\" (${match.path}) 프로젝트가 있어요."
             }
-            cleanParent == null && matches.size > 1 ->
+            matches.size > 1 ->
                 "같은 이름의 폴더가 이미 있어요. 목록을 다시 불러왔으니 같은 이름의 프로젝트가 있는지 확인해 주세요."
             else ->
                 "$conflictMessage\n등록된 프로젝트 목록에는 아직 없어요."
@@ -894,14 +889,32 @@ class AfParityRepositoryImpl @Inject constructor(
         projects: List<ProjectDto>,
         cleanName: String,
         cleanParent: String?,
-    ): List<ProjectDto> = if (cleanParent != null) {
-        val expected = if (cleanParent == "/") "/$cleanName" else "${cleanParent.trimEnd('/')}/$cleanName"
+        conflictMessage: String,
+    ): List<ProjectDto> {
+        val reportedPath = extractConflictPath(conflictMessage)
+        if (reportedPath == null && cleanParent == null) {
+            return emptyList()
+        }
+        val expected = if (cleanParent != null) {
+            if (cleanParent == "/") "/$cleanName" else "${cleanParent.trimEnd('/')}/$cleanName"
+        } else {
+            checkNotNull(reportedPath)
+        }
         val normalizedExpected = normalizeProjectPath(expected)
-        projects.filter { normalizeProjectPath(it.path) == normalizedExpected }
-    } else {
-        projects.filter { normalizeProjectPath(it.path).substringAfterLast('/') == cleanName }
+        return projects.filter { project ->
+            project.archivedAt.isNullOrBlank() && normalizeProjectPath(project.path) == normalizedExpected
+        }
+    }
+
+    private fun extractConflictPath(message: String): String? {
+        val match = EXISTING_FOLDER_PATH_REGEX.find(message) ?: return null
+        return match.groupValues.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
     }
 
     private fun normalizeProjectPath(raw: String): String =
         raw.trim().trimEnd('/').ifEmpty { "/" }
+
+    companion object {
+        private val EXISTING_FOLDER_PATH_REGEX = Regex(""": ((?:/|[A-Za-z]:[\\/]).*)$""", setOf(RegexOption.DOT_MATCHES_ALL))
+    }
 }

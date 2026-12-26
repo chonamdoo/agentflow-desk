@@ -82,7 +82,7 @@ internal fun ProjectEditor(
         }
     }
     val valid = when (form) {
-        ProjectForm.ADD -> input.isNotBlank() && path.trim().startsWith('/')
+        ProjectForm.ADD -> path.trim().startsWith('/')
         ProjectForm.NAME, ProjectForm.RENAME, ProjectForm.START -> input.isNotBlank()
         ProjectForm.VISION -> loaded && input.isNotBlank()
         ProjectForm.ENV -> changed || input.trim() != project?.defaultBranch.orEmpty()
@@ -223,7 +223,11 @@ internal fun ProjectEditor(
                     }
                     if (emptyProjectConflict != null) {
                         NaraNote(
-                            title = "이미 있는 프로젝트예요",
+                            title = if (emptyProjectConflict.existingProjectId != null) {
+                                "이미 있는 프로젝트예요"
+                            } else {
+                                "같은 이름의 폴더가 있어요"
+                            },
                             reason = emptyProjectConflict.message,
                         )
                         val existingId = emptyProjectConflict.existingProjectId
