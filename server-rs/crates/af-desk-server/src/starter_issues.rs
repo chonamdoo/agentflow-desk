@@ -283,7 +283,10 @@ pub async fn handle(
             };
             let af_signals = read_af_failure_signals(&project_id, ctx);
             let res = run_db(ctx.db, move |db| {
-                db.list_starter_issues(&project_id, limit, &af_signals)
+                let mut storage_id = project_id;
+                crate::features::read_api::registry::Registry::aliases(db)?
+                    .storage_id(&mut storage_id);
+                db.list_starter_issues(&storage_id, limit, &af_signals)
             })
             .await;
             Some(match res {
@@ -325,8 +328,11 @@ pub async fn handle(
                 {
                     return Ok(Err(reason));
                 }
+                let mut storage_id = project_id;
+                crate::features::read_api::registry::Registry::aliases(db)?
+                    .storage_id(&mut storage_id);
                 db.revalidate_starter_issue(
-                    &project_id,
+                    &storage_id,
                     number,
                     expected_repo.as_deref(),
                     &af_signals,
@@ -579,6 +585,124 @@ mod tests {
             .expect("handled");
             assert_eq!(read_resp.status(), StatusCode::OK);
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn alias_project_id_resolves_storage_id_for_list_and_revalidate() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("af-starter-alias-{}-{nanos}", std::process::id()));
+        let repo_dir = root.join("demo-repo");
+        std::fs::create_dir_all(&repo_dir).expect("temp dirs");
+
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open(&root.join("agentflow.db"), Some(&migrations)).expect("db"));
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        let repo_str = repo_dir.to_string_lossy().into_owned();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, is_git_repo, autonomy_mode, vision_path, kill_switch, pinned, sort_order, github, created_at, updated_at)
+                 VALUES ('stored-proj-1', 'github', 'demo', 'demo', ?1, 1, 'assisted', 'VISION.md', 0, 0, 0, '{\"owner\":\"acme\",\"repo\":\"desk\"}', ?2, ?2)",
+                af_desk_db::rusqlite::params![repo_str, now],
+            )?;
+            Ok(())
+        })
+        .expect("seed project");
+
+        {
+            let conn =
+                af_desk_db::rusqlite::Connection::open(root.join("projection.db")).expect("proj");
+            conn.execute_batch(
+                "CREATE TABLE projects (id TEXT PRIMARY KEY, path TEXT, kit_json TEXT);
+                 CREATE TABLE runs (project TEXT, run TEXT, origin TEXT, card_state TEXT, desired TEXT, row_json TEXT, PRIMARY KEY (project, run));
+                 CREATE TABLE cards (project TEXT, key TEXT, origin TEXT, title TEXT, provider TEXT, host TEXT, request_id TEXT, run TEXT, card_state TEXT, exec_args_json TEXT, PRIMARY KEY (project, key));
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);",
+            )
+            .expect("schema");
+            conn.execute(
+                "INSERT INTO projects (id, path, kit_json) VALUES ('public-alias-1', ?1, 'null')",
+                af_desk_db::rusqlite::params![repo_str],
+            )
+            .expect("insert alias");
+            conn.execute(
+                "INSERT INTO meta (k, v) VALUES ('board_schema', 'af-board/1')",
+                [],
+            )
+            .expect("insert meta");
+        }
+
+        let state = Arc::new(Batch2State::default());
+        let host_state = HostRuntimeState::new(crate::config::HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let ctx = Batch2Context {
+            db: &db,
+            state: &state,
+            server_state: None,
+            tailscale_serve: None,
+            ssh_attach: None,
+            ingress_mode: &ingress,
+            attach_session: None,
+            actor: "desktop_owner:local-human",
+            origin: None,
+            peer_ip: None,
+            bearer_token: Some("install-tok"),
+            tailscale_ingress_host: None,
+            tailscale_authenticated: false,
+            data_dir: &root,
+            host_state: &host_state,
+            model_discovery: None,
+            install_token: "install-tok",
+            version: "0.0.0-test",
+            port: 4317,
+            csp_host: None,
+            skip_csp: true,
+            raw_query: None,
+            content_type: None,
+            body: &[],
+        };
+
+        let list_resp = handle(
+            &Method::GET,
+            "/projects/public-alias-1/starter-issues",
+            &ctx,
+        )
+        .await
+        .expect("list handled");
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_raw = list_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("list body")
+            .to_bytes();
+        let list_body: Value = serde_json::from_slice(&list_raw).expect("list json");
+        assert_eq!(list_body["status"], json!("never_synced"));
+
+        let rev_ctx = Batch2Context {
+            raw_query: Some("repo=acme/desk"),
+            ..ctx
+        };
+        let rev_resp = handle(
+            &Method::GET,
+            "/projects/public-alias-1/starter-issues/42",
+            &rev_ctx,
+        )
+        .await
+        .expect("revalidate handled");
+        assert_eq!(rev_resp.status(), StatusCode::OK);
+        let rev_raw = rev_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("rev body")
+            .to_bytes();
+        let rev_body: Value = serde_json::from_slice(&rev_raw).expect("rev json");
+        assert_eq!(rev_body["status"], json!("never_synced"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

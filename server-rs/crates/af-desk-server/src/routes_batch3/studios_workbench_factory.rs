@@ -3350,6 +3350,31 @@ async fn current_branch(workdir: &Path) -> Result<String, GitRefusal> {
         })
 }
 
+async fn is_configured_git_remote(workdir: &Path, remote: &str) -> bool {
+    let Ok(output) = run_git_readonly(workdir, &["remote"]).await else {
+        return false;
+    };
+    output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|name| name == remote)
+}
+
+fn should_set_push_upstream(branch: Option<&str>) -> bool {
+    let Some(raw) = branch else {
+        return true;
+    };
+    let stripped = raw.strip_prefix('+').unwrap_or(raw);
+    if stripped.is_empty() || stripped.starts_with(':') || stripped.contains('*') {
+        return false;
+    }
+    if let Some((src, dst)) = stripped.split_once(':') {
+        !src.is_empty() && !dst.is_empty() && !dst.contains(':')
+    } else {
+        true
+    }
+}
+
 async fn workbench_git_push(
     ctx: &Batch3Context<'_>,
     session_id: &str,
@@ -3396,6 +3421,7 @@ async fn workbench_git_push(
     if force_with_lease {
         args.push("--force-with-lease".to_string());
     }
+    let upstream_candidate = should_set_push_upstream(branch.as_deref());
     args.push(remote.clone());
     if let Some(ref b) = branch {
         args.push(b.clone());
@@ -3424,6 +3450,10 @@ async fn workbench_git_push(
                     args.push(format!("refs/heads/{current}:refs/heads/{current}"));
                     branch = Some(current);
                 }
+            }
+            if upstream_candidate && is_configured_git_remote(&workdir, &remote).await {
+                let insert_at = if force_with_lease { 2 } else { 1 };
+                args.insert(insert_at, "-u".to_string());
             }
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
             match run_git_with_timeout(&workdir, &arg_refs, false, GIT_PUSH_TIMEOUT).await {
