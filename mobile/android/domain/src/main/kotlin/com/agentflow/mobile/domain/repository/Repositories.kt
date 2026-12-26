@@ -340,6 +340,11 @@ interface ProjectSessionRepository {
         itemId: String,
         controlId: String,
     ): Result<SubagentStopResult>
+    suspend fun createSideChat(
+        parentSessionId: String,
+        question: String,
+    ): Result<ProjectSessionSummary> =
+        Result.failure(UnsupportedOperationException("잠깐 물어보기가 지원되지 않습니다"))
 }
 
 interface NotificationReadStore {

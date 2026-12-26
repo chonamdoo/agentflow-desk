@@ -735,6 +735,36 @@ class ProjectSessionRepositoryImpl @Inject constructor(
             ),
         )
     }
+
+    override suspend fun createSideChat(
+        parentSessionId: String,
+        question: String,
+    ): Result<ProjectSessionSummary> = runSuspendCatching {
+        requireWritableHost(hostRepository)
+        val response = api.createSideChat(
+            sessionId = parentSessionId,
+            body = com.agentflow.mobile.core.network.dto.SideChatRequestDto(question = question),
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                com.agentflow.mobile.core.model.serverErrorMessageKo(err?.code, err?.message)
+                    ?: "잠깐 물어보기를 보내지 못했어요 (HTTP ${response.code()})",
+            )
+        }
+        val mapped = body.session?.let { DeskMappers.mapProjectSession(it) }
+            ?: ProjectSessionSummary(
+                sessionId = body.sessionId,
+                projectId = "",
+                title = question.take(40),
+                status = "running",
+                parentSessionId = parentSessionId,
+                forkKind = "side_chat",
+            )
+        mapped
+    }
 }
 
 internal inline fun <T> runSuspendCatching(block: () -> T): Result<T> = try {

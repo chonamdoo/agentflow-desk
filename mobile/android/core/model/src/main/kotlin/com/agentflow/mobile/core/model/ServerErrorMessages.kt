@@ -48,6 +48,7 @@ private val SERVER_ERROR_REASONS_KO = mapOf(
     "project_not_found" to "프로젝트를 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요.",
     "bot_not_found" to "봇을 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요.",
     "conversation_not_found" to "대화를 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요.",
+    "side_chat_nested" to "따로 물어본 대화 안에서는 다시 따로 물어볼 수 없어요.",
     "not_found" to NOT_FOUND_KO,
     "request_not_found" to "이 질문을 찾을 수 없습니다. 새로 고친 뒤 다시 확인해 주세요.",
     "request_already_settled" to "이미 처리된 질문입니다. 새로 고쳐 최신 상태를 확인해 주세요.",

@@ -206,6 +206,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                 }
 
             val parallelReviewAvailable = ParallelReviewMapper.isParallelReviewAvailable(snapBody.capabilities)
+            val sideChatAvailable = snapBody.capabilities?.items?.get("sessions.side_chat")?.state == "available"
             Result.success(
                 DeskSnapshot(
                     serverVersion = snapBody.serverVersion,
@@ -237,6 +238,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     projects = DeskMappers.mapRegisteredProjects(snapBody.projects, snapBody.sessions, snapBody.af),
                     approvalFeedState = approvalFeedState,
                     parallelReviewAvailable = parallelReviewAvailable,
+                    sideChatAvailable = sideChatAvailable,
                     projectMaterialsAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
                         ?.items?.get("projects.materials")?.state == "available",
                     providers = mapProviderDirectory(snapBody.providers),

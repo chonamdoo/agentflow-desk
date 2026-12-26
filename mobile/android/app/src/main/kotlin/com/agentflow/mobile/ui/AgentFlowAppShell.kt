@@ -500,10 +500,12 @@ fun AgentFlowAppShell(
     val resolvedDevicePrefs = devicePrefs ?: remember(prefsContext) { DevicePrefs(prefsContext.applicationContext) }
     val recordLastConversation: (String, String) -> Unit = { sessionId, projectName ->
         val hostId = activeHost?.id
-        val projectId = snapshot?.projects.orEmpty().firstOrNull { project ->
+        val matchedProject = snapshot?.projects.orEmpty().firstOrNull { project ->
             project.sessions.any { it.sessionId == sessionId }
-        }?.projectId ?: snapshot?.projects.orEmpty().firstOrNull { it.name == projectName }?.projectId
-        if (!hostId.isNullOrBlank() && !projectId.isNullOrBlank()) {
+        }
+        val matchedSession = matchedProject?.sessions?.firstOrNull { it.sessionId == sessionId }
+        val projectId = matchedProject?.projectId ?: snapshot?.projects.orEmpty().firstOrNull { it.name == projectName }?.projectId
+        if (!hostId.isNullOrBlank() && !projectId.isNullOrBlank() && matchedSession?.isSideChat != true) {
             resolvedDevicePrefs.setLastConversation(hostId, projectId, sessionId)
         }
     }
@@ -1031,6 +1033,20 @@ fun AgentFlowAppShell(
                         hostResourcesState = hostResourcesState,
                         currentProjectId = currentHostProjectId,
                         onOpenHostResourcesSheet = hostResourcesViewModel::openSheet,
+                        sideChatAvailable = snapshot?.sideChatAvailable == true,
+                        providerSupportsReadOnly = snapshot?.providers?.entry(
+                            projectSessionState.session?.provider ?: cachedMatch?.second?.provider,
+                        )?.supportsReadOnly == true,
+                        onOpenSideChat = { prefill ->
+                            val allSessions = snapshot?.projects.orEmpty().flatMap { it.sessions }
+                            projectSessionViewModel.syncSideChatHistory(allSessions)
+                            projectSessionViewModel.openSideChat(prefill)
+                        },
+                        onCloseSideChat = projectSessionViewModel::closeSideChat,
+                        onEditSideChatDraft = projectSessionViewModel::editSideChatDraft,
+                        onSelectSideChat = projectSessionViewModel::selectSideChat,
+                        onNewSideChatQuestion = projectSessionViewModel::startNewSideChatQuestion,
+                        onSendSideChat = projectSessionViewModel::sendSideChatQuestion,
                         compactAction = {
                             SessionCompactAction(
                                 enabled = allowEdit && sessionSynced && !sessionOffline &&

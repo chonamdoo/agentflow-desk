@@ -784,4 +784,10 @@ interface AgentFlowApiService {
         @Path("providerId") providerId: String,
         @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
     ): Response<ProviderCliUpdateStatusDto>
+
+    @POST("/api/sessions/{sessionId}/side-chat")
+    suspend fun createSideChat(
+        @Path("sessionId") sessionId: String,
+        @Body body: com.agentflow.mobile.core.network.dto.SideChatRequestDto,
+    ): Response<com.agentflow.mobile.core.network.dto.SideChatResponseDto>
 }

@@ -999,6 +999,8 @@ object DeskMappers {
             updatedAtEpochMs = updatedAtEpochMs,
             afRun = resolvedAfRun,
             linkedCardState = resolvedAfRun?.let { afRunCardStates[it] },
+            parentSessionId = dto.forkedFrom?.sessionId?.takeIf { it.isNotBlank() },
+            forkKind = dto.forkedFrom?.kind?.takeIf { it.isNotBlank() },
         )
     }
 

@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -15,9 +16,12 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -47,6 +51,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRun
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.nara.partitionInlineReportBlocks
 import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
 import com.agentflow.mobile.core.designsystem.components.DsCard
@@ -74,11 +79,14 @@ import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.core.model.appendQuotedReply
+import com.agentflow.mobile.core.model.formatReplyQuote
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.HostResourcesFormatter
 import com.agentflow.mobile.ui.components.HostResourcesUiState
+import com.agentflow.mobile.ui.components.SideChatSheet
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.viewmodel.ProjectSessionQueueActions
@@ -163,6 +171,14 @@ fun ProjectSessionScreen(
     hostResourcesState: HostResourcesUiState = HostResourcesUiState(),
     currentProjectId: String? = null,
     onOpenHostResourcesSheet: (() -> Unit)? = null,
+    sideChatAvailable: Boolean = false,
+    providerSupportsReadOnly: Boolean = false,
+    onOpenSideChat: (String) -> Unit = {},
+    onCloseSideChat: () -> Unit = {},
+    onEditSideChatDraft: (String) -> Unit = {},
+    onSelectSideChat: (String) -> Unit = {},
+    onNewSideChatQuestion: () -> Unit = {},
+    onSendSideChat: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -419,9 +435,24 @@ fun ProjectSessionScreen(
                     )
                     return@items
                 }
+                val showSideChatEntry = sideChatAvailable && session?.isArchived != true && session?.isSideChat != true
+                val sideChatAllowedNow = canSendRole && providerSupportsReadOnly
                 SessionMessageRow(
                     state.messages[index],
                     onChoiceSubmit = if (canSendRole && index == state.messages.lastIndex && state.canSubmitChoice) onChoiceSelected else null,
+                    onFollowUpQuote = if (canSendRole && session?.isArchived != true && !effectiveOffline) {
+                        { replyText ->
+                            onEditInput(appendQuotedReply(state.inputText, replyText))
+                            runCatching { composerFocusRequester.requestFocus() }
+                        }
+                    } else {
+                        null
+                    },
+                    onSideChatQuote = if (showSideChatEntry && sideChatAllowedNow) {
+                        { replyText -> onOpenSideChat(formatReplyQuote(replyText)) }
+                    } else {
+                        null
+                    },
                 )
             }
             reportedTodoItem(state.reportedTodo, onOpenList = { todoSheetOpen = true })
@@ -777,14 +808,40 @@ fun ProjectSessionScreen(
                 directoryTarget = state.sessionId.trim().takeIf { it.isNotEmpty() }?.let { ComposerDirectoryTarget.Session(it) },
             )
             if (showAttachmentSheet) {
+                val showSideChatEntry = sideChatAvailable && session?.isArchived != true && session?.isSideChat != true
+                val sideChatAllowed = canSendRole && providerSupportsReadOnly
+                val sideChatSubtitle = when {
+                    !canSendRole -> "보기만 권한에서는 잠깐 물어보기를 쓸 수 없어요."
+                    !providerSupportsReadOnly -> "이 AI는 읽기 전용 모드를 지원하지 않아 잠깐 물어보기를 쓸 수 없어요."
+                    else -> "원래 대화를 멈추지 않고 읽기 전용으로 따로 물어봅니다"
+                }
                 ChatAttachmentSheet(
                     onDismiss = { showAttachmentSheet = false },
                     onTakePhoto = picker.launchCamera,
                     onPickPhoto = picker.launchPhotoPicker,
                     onPickFile = picker.launchFilePicker,
                     onOpenRecallQuote = recallActions.onOpenSearchSheet,
+                    showSideChat = showSideChatEntry,
+                    sideChatEnabled = sideChatAllowed,
+                    sideChatSubtitle = sideChatSubtitle,
+                    onOpenSideChat = { onOpenSideChat("") },
                 )
             }
+        }
+        if (state.sideChat.isOpen) {
+            SideChatSheet(
+                draft = state.sideChat.draft,
+                activeChildSessionId = state.sideChat.activeChildSessionId,
+                messages = state.sideChat.messages,
+                history = state.sideChat.history,
+                isSending = state.sideChat.isSending,
+                errorMessage = state.sideChat.errorMessage,
+                onEditDraft = onEditSideChatDraft,
+                onSelectHistory = onSelectSideChat,
+                onNewQuestion = onNewSideChatQuestion,
+                onSend = onSendSideChat,
+                onDismiss = onCloseSideChat,
+            )
         }
         if (state.recall.isSearchSheetOpen) {
             OwnerRecallSearchSheet(
@@ -811,7 +868,12 @@ fun ProjectSessionScreen(
 }
 
 @Composable
-internal fun SessionMessageRow(message: ProjectSessionMessage, onChoiceSubmit: ((String) -> Unit)?) {
+internal fun SessionMessageRow(
+    message: ProjectSessionMessage,
+    onChoiceSubmit: ((String) -> Unit)?,
+    onFollowUpQuote: ((String) -> Unit)? = null,
+    onSideChatQuote: ((String) -> Unit)? = null,
+) {
     val tokens = AgentFlowTokens.colors
     when {
         message.role == BotChatRole.USER -> {
@@ -863,7 +925,46 @@ internal fun SessionMessageRow(message: ProjectSessionMessage, onChoiceSubmit: (
                         color = tokens.fg3,
                     )
                     if (message.content.isNotBlank()) {
-                        CopyTextButton(text = message.content)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CopyTextButton(text = message.content)
+                            if (onFollowUpQuote != null || onSideChatQuote != null) {
+                                var menuOpen by remember(message.messageId) { mutableStateOf(false) }
+                                Box {
+                                    TextButton(
+                                        onClick = { menuOpen = true },
+                                        modifier = Modifier
+                                            .heightIn(min = NaraTouchMetrics.touchTarget)
+                                            .testTag("assistant-msg-more-${message.messageId}"),
+                                    ) {
+                                        Text("더 보기", color = tokens.fg2)
+                                    }
+                                    DropdownMenu(
+                                        expanded = menuOpen,
+                                        onDismissRequest = { menuOpen = false },
+                                        containerColor = tokens.s1,
+                                    ) {
+                                        if (onFollowUpQuote != null) {
+                                            DropdownMenuItem(
+                                                text = { Text("이 답변으로 이어 묻기", color = tokens.fg) },
+                                                onClick = {
+                                                    menuOpen = false
+                                                    onFollowUpQuote(message.content)
+                                                },
+                                            )
+                                        }
+                                        if (onSideChatQuote != null) {
+                                            DropdownMenuItem(
+                                                text = { Text("하던 일은 두고 잠깐 물어보기", color = tokens.fg) },
+                                                onClick = {
+                                                    menuOpen = false
+                                                    onSideChatQuote(message.content)
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 val (reportBlocks, otherBlocks) = remember(message.genuiBlocks) {

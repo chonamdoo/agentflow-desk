@@ -560,6 +560,7 @@ data class DeskSnapshot(
     val approvalFeedState: ApprovalFeedState = ApprovalFeedState.Loaded(approvals),
     val parallelReviewAvailable: Boolean = false,
     val projectMaterialsAvailable: Boolean = false,
+    val sideChatAvailable: Boolean = false,
     val providers: ProviderDirectory = ProviderDirectory(),
 ) {
     val isApprovalFeedAuthoritative: Boolean
@@ -863,7 +864,12 @@ data class ProjectSessionSummary(
     val updatedAtEpochMs: Long = 0L,
     val afRun: String? = null,
     val linkedCardState: CardState? = null,
+    val parentSessionId: String? = null,
+    val forkKind: String? = null,
 ) {
+    val isSideChat: Boolean
+        get() = forkKind == "side_chat"
+
     val isActiveTurn: Boolean
         get() = isActiveTurnStatus(status)
 
@@ -929,6 +935,19 @@ data class ProjectSessionMessage(
 }
 
 data class InlineA2UiFence(val index: Int, val json: String, val firstLine: Int, val lastLine: Int)
+
+fun formatReplyQuote(text: String, maxChars: Int = 280): String {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty()) return ""
+    val clipped = if (trimmed.length > maxChars) trimmed.take(maxChars).trimEnd() + "…" else trimmed
+    return clipped.lineSequence().joinToString("\n") { line -> "> $line" }
+}
+
+fun appendQuotedReply(draft: String, replyText: String, maxChars: Int = 280): String {
+    val quote = formatReplyQuote(replyText, maxChars)
+    if (quote.isEmpty()) return draft
+    return if (draft.isEmpty()) quote else "$draft\n\n$quote"
+}
 
 fun isRustWhitespace(c: Char): Boolean = when (c) {
     in '\u0009'..'\u000D', ' ', '\u0085', '\u00A0', '\u1680', in '\u2000'..'\u200A', '\u2028', '\u2029', '\u202F', '\u205F', '\u3000' -> true

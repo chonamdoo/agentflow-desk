@@ -1,0 +1,331 @@
+package com.agentflow.mobile
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.view.View
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheetController
+import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.ChatAttachmentDraft
+import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ProjectSessionDetail
+import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.QuoteRef
+import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.SubagentStopResult
+import com.agentflow.mobile.core.model.appendQuotedReply
+import com.agentflow.mobile.core.model.formatReplyQuote
+import com.agentflow.mobile.domain.repository.ProjectSessionRepository
+import com.agentflow.mobile.navigation.AppDestination
+import com.agentflow.mobile.navigation.resolveStartupDestination
+import com.agentflow.mobile.ui.components.ChatAttachmentSheet
+import com.agentflow.mobile.ui.components.SideChatSheetBody
+import com.agentflow.mobile.ui.screens.SessionMessageRow
+import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
+import java.io.File
+import java.io.FileOutputStream
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
+class SideChatAndReplyQuoteTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    @Test
+    fun quoteHelperTruncatesAt280CharsAndAppendsBelowDraft() {
+        val longReply = "가".repeat(300)
+        val quote = formatReplyQuote(longReply)
+        assertTrue(quote.startsWith("> "))
+        assertTrue(quote.endsWith("…"))
+        assertEquals(283, quote.length)
+
+        val appended = appendQuotedReply("쓰던 글", "첫 줄\n둘째 줄")
+        assertEquals("쓰던 글\n\n> 첫 줄\n> 둘째 줄", appended)
+    }
+
+    @Test
+    fun startupRestoreSkipsSideChatSessionsWhileKeepingThemInList() {
+        val normal = ProjectSessionSummary("s-main", "p1", "메인 대화", "idle", updatedAtEpochMs = 100L)
+        val side = ProjectSessionSummary(
+            sessionId = "s-side",
+            projectId = "p1",
+            title = "잠깐 질문",
+            status = "idle",
+            updatedAtEpochMs = 999L,
+            parentSessionId = "s-main",
+            forkKind = "side_chat",
+        )
+        val project = RegisteredProject("p1", "프로젝트", sessions = persistentListOf(normal, side))
+        val target = resolveStartupDestination(listOf(project), null)
+        assertEquals(AppDestination.ProjectSession("s-main", "프로젝트"), target)
+        assertEquals(2, project.sessions.size)
+    }
+
+    @Test
+    fun sideChatViewModelCreatesChildWithoutParentSendAndKeepsDraftOnFailure() {
+        val dispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(dispatcher)
+        try {
+            runTest(dispatcher) {
+                val sentParent = mutableListOf<String>()
+                var failNext = true
+                val parentSummary = ProjectSessionSummary("p-sess", "proj-1", "원래 대화", "running")
+                val childSummary = ProjectSessionSummary(
+                    sessionId = "c-sess",
+                    projectId = "proj-1",
+                    title = "원인 확인",
+                    status = "idle",
+                    parentSessionId = "p-sess",
+                    forkKind = "side_chat",
+                )
+                val repo = object : ProjectSessionRepository {
+                    override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
+                        if (sessionId == "p-sess") {
+                            Result.success(ProjectSessionDetail(session = parentSummary))
+                        } else {
+                            Result.success(
+                                ProjectSessionDetail(
+                                    session = childSummary,
+                                    messages = persistentListOf(
+                                        ProjectSessionMessage("u1", BotChatRole.USER, "원인 확인"),
+                                        ProjectSessionMessage("a1", BotChatRole.ASSISTANT, "타임아웃입니다."),
+                                    ),
+                                ),
+                            )
+                        }
+
+                    override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?) =
+                        Result.success(sessionId.also { if (it == "p-sess") sentParent += text })
+
+                    override suspend fun sendMessage(
+                        sessionId: String,
+                        text: String,
+                        selection: ChatModelOption?,
+                        attachments: List<ChatAttachmentDraft>,
+                        quoteRefs: List<QuoteRef>,
+                        excludeMemoryIds: List<String>,
+                        clientMessageId: String?,
+                    ) = sendMessage(sessionId, text, selection)
+
+                    override suspend fun interruptSession(sessionId: String) = Result.success("ok")
+                    override suspend fun stopSubagent(sessionId: String, itemId: String, controlId: String): Result<SubagentStopResult> =
+                        Result.failure(UnsupportedOperationException())
+
+                    override suspend fun createSideChat(parentSessionId: String, question: String): Result<ProjectSessionSummary> =
+                        if (failNext) {
+                            Result.failure(IllegalStateException("잠깐 물어보기를 보내지 못했어요"))
+                        } else {
+                            Result.success(childSummary)
+                        }
+                }
+
+                val vm = ProjectSessionViewModel(repo)
+                vm.openSession("p-sess")
+                runCurrent()
+                vm.editInput("원래 입력 초안")
+
+                vm.openSideChat()
+                vm.editSideChatDraft("원인 확인")
+                vm.sendSideChatQuestion()
+                runCurrent()
+
+                assertEquals("원인 확인", vm.state.value.sideChat.draft)
+                assertEquals("잠깐 물어보기를 보내지 못했어요", vm.state.value.sideChat.errorMessage)
+                assertEquals("원래 입력 초안", vm.state.value.inputText)
+                assertTrue(sentParent.isEmpty())
+
+                failNext = false
+                vm.sendSideChatQuestion()
+                runCurrent()
+
+                assertEquals("c-sess", vm.state.value.sideChat.activeChildSessionId)
+                assertEquals("", vm.state.value.sideChat.draft)
+                assertEquals("원래 입력 초안", vm.state.value.inputText)
+                assertTrue(sentParent.isEmpty())
+                assertEquals(listOf("c-sess"), vm.state.value.sideChat.history.map { it.sessionId })
+
+                vm.closeSideChat()
+                assertFalse(vm.state.value.sideChat.isOpen)
+                vm.openSideChat()
+                runCurrent()
+                assertEquals("타임아웃입니다.", vm.state.value.sideChat.messages.last().content)
+                vm.closeSession("p-sess")
+                vm.resetConnection()
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun attachmentSheetRespectsCapabilityAndReadOnlyFlag() {
+        var show by mutableStateOf(false)
+        var enabled by mutableStateOf(false)
+        var subtitle by mutableStateOf("이 AI는 읽기 전용 모드를 지원하지 않아 잠깐 물어보기를 쓸 수 없어요.")
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ChatAttachmentSheet(
+                    onDismiss = {},
+                    onTakePhoto = {},
+                    onPickPhoto = {},
+                    onPickFile = {},
+                    showSideChat = show,
+                    sideChatEnabled = enabled,
+                    sideChatSubtitle = subtitle,
+                    onOpenSideChat = {},
+                )
+            }
+        }
+
+        compose.onAllNodesWithTag("composer-side-chat-option").assertCountEquals(0)
+        compose.runOnIdle { show = true }
+        compose.onNodeWithTag("composer-side-chat-option").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithText(subtitle).assertIsDisplayed()
+        compose.onAllNodesWithText("PM 대화에 알려 주기", substring = true).assertCountEquals(0)
+    }
+
+    @Test
+    fun assistantMoreMenuHasOnlyQuoteAndSideChatWith44dpTargetAndHidesOnUserAndError() {
+        var quoted = ""
+        val assistantMsg = ProjectSessionMessage("m-a", BotChatRole.ASSISTANT, "핵심 답변 내용")
+        val userMsg = ProjectSessionMessage("m-u", BotChatRole.USER, "내 질문")
+        val errorMsg = ProjectSessionMessage("m-e", BotChatRole.ASSISTANT, "오류 발생", isError = true)
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                androidx.compose.foundation.layout.Column {
+                    SessionMessageRow(
+                        message = assistantMsg,
+                        onChoiceSubmit = null,
+                        onFollowUpQuote = { quoted = appendQuotedReply("원래 글", it) },
+                        onSideChatQuote = {},
+                    )
+                    SessionMessageRow(message = userMsg, onChoiceSubmit = null, onFollowUpQuote = {}, onSideChatQuote = {})
+                    SessionMessageRow(message = errorMsg, onChoiceSubmit = null, onFollowUpQuote = {}, onSideChatQuote = {})
+                }
+            }
+        }
+
+        compose.onAllNodesWithTag("assistant-msg-more-m-u").assertCountEquals(0)
+        compose.onAllNodesWithTag("assistant-msg-more-m-e").assertCountEquals(0)
+        val moreBounds = compose.onNodeWithTag("assistant-msg-more-m-a").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue((moreBounds.bottom - moreBounds.top) >= 44.dp)
+
+        compose.onNodeWithTag("assistant-msg-more-m-a").performClick()
+        compose.onNodeWithText("이 답변으로 이어 묻기").assertIsDisplayed().performClick()
+        assertEquals("원래 글\n\n> 핵심 답변 내용", quoted)
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w320dp-h640dp-xhdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun captureSideChatSheetAt320dpLightAndDark() {
+        var darkTheme by mutableStateOf(false)
+        var hostView: View? = null
+        val outDir = File("build/reports/screenshots/side-chat")
+        val history = listOf(
+            ProjectSessionSummary("c1", "p1", "원인 질문", "idle", parentSessionId = "p1", forkKind = "side_chat"),
+        ).toImmutableList()
+        val messages = listOf(
+            ProjectSessionMessage("u1", BotChatRole.USER, "이 테스트가 왜 실패하나요?"),
+            ProjectSessionMessage("a1", BotChatRole.ASSISTANT, "읽기 전용 타임아웃 때문입니다."),
+        ).toImmutableList()
+        val controller = NaraSheetController()
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                ProvideNaraSheetHost(controller) {
+                    hostView = LocalView.current
+                    Box(
+                        modifier = Modifier
+                            .background(AgentFlowTokens.colors.bg)
+                            .padding(AgentFlowSpacing.s3u),
+                    ) {
+                        SideChatSheetBody(
+                            draft = "재실행 조건은?",
+                            activeChildSessionId = "c1",
+                            messages = messages,
+                            history = history,
+                            isSending = false,
+                            errorMessage = null,
+                            onEditDraft = {},
+                            onSelectHistory = {},
+                            onNewQuestion = {},
+                        )
+                    }
+                }
+            }
+        }
+        savePng(renderView { hostView }, File(outDir, "side-chat-light-320.png"))
+        compose.runOnIdle { darkTheme = true }
+        compose.waitForIdle()
+        savePng(renderView { hostView }, File(outDir, "side-chat-dark-320.png"))
+    }
+
+    private fun renderView(provider: () -> View?): Bitmap {
+        compose.waitForIdle()
+        return compose.runOnIdle {
+            val v = requireNotNull(provider())
+            val width = v.width.takeIf { it > 0 } ?: v.measuredWidth
+            val height = v.height.takeIf { it > 0 } ?: v.measuredHeight
+            assertTrue(width > 0 && height > 0)
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            v.draw(Canvas(bitmap))
+            bitmap
+        }
+    }
+
+    private fun savePng(bitmap: Bitmap, outFile: File) {
+        outFile.parentFile?.mkdirs()
+        FileOutputStream(outFile).use { stream ->
+            assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream))
+        }
+        assertTrue(outFile.exists() && outFile.length() > 0L)
+        bitmap.recycle()
+    }
+}

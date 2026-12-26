@@ -164,6 +164,17 @@ data class ProjectSessionSubagentActions(
 )
 
 @Immutable
+data class SideChatUiState(
+    val isOpen: Boolean = false,
+    val activeChildSessionId: String? = null,
+    val draft: String = "",
+    val messages: ImmutableList<ProjectSessionMessage> = persistentListOf(),
+    val history: ImmutableList<ProjectSessionSummary> = persistentListOf(),
+    val isSending: Boolean = false,
+    val errorMessage: String? = null,
+)
+
+@Immutable
 data class ProjectSessionUiState(
     val sessionId: String = "",
     val projectName: String = "",
@@ -191,6 +202,7 @@ data class ProjectSessionUiState(
     val heldQueuedMessageIds: kotlinx.collections.immutable.ImmutableSet<String> = persistentSetOf(),
     val busyQueuedMessageIds: kotlinx.collections.immutable.ImmutableSet<String> = persistentSetOf(),
     val queueNoticeMessage: String? = null,
+    val sideChat: SideChatUiState = SideChatUiState(),
     val errorHttpStatus: Int? = null,
     val errorCode: String? = null,
 ) {
@@ -384,6 +396,169 @@ class ProjectSessionViewModel internal constructor(
     private val terminalTurnIds = ArrayDeque<String>()
     private val pendingSendsById = mutableMapOf<Long, PendingSend>()
     private val draftsBySessionId = mutableMapOf<String, ComposerDraftSnapshot>()
+
+    fun syncSideChatHistory(sessions: List<ProjectSessionSummary>) {
+        val parentId = mutableState.value.sessionId
+        if (parentId.isBlank()) return
+        val children = sessions
+            .filter { it.isSideChat && it.parentSessionId == parentId }
+            .sortedByDescending { it.updatedAtEpochMs }
+        val existingIds = children.map { it.sessionId }.toSet()
+        val keptLocal = mutableState.value.sideChat.history.filter {
+            it.parentSessionId == parentId && it.sessionId !in existingIds
+        }
+        mutableState.value = mutableState.value.copy(
+            sideChat = mutableState.value.sideChat.copy(
+                history = (keptLocal + children).toImmutableList(),
+            ),
+        )
+    }
+
+    fun openSideChat(prefill: String = "") {
+        val current = mutableState.value
+        val nextDraft = if (prefill.isNotBlank() && current.sideChat.draft.isBlank()) prefill else current.sideChat.draft
+        mutableState.value = current.copy(
+            sideChat = current.sideChat.copy(
+                isOpen = true,
+                draft = nextDraft,
+                errorMessage = null,
+            ),
+        )
+        val activeChild = current.sideChat.activeChildSessionId
+        if (!activeChild.isNullOrBlank()) {
+            loadSideChatMessages(activeChild)
+        }
+    }
+
+    fun closeSideChat() {
+        mutableState.value = mutableState.value.copy(
+            sideChat = mutableState.value.sideChat.copy(isOpen = false, errorMessage = null),
+        )
+    }
+
+    fun editSideChatDraft(value: String) {
+        mutableState.value = mutableState.value.copy(
+            sideChat = mutableState.value.sideChat.copy(draft = value),
+        )
+    }
+
+    fun startNewSideChatQuestion() {
+        mutableState.value = mutableState.value.copy(
+            sideChat = mutableState.value.sideChat.copy(
+                activeChildSessionId = null,
+                messages = persistentListOf(),
+                errorMessage = null,
+            ),
+        )
+    }
+
+    fun selectSideChat(childSessionId: String) {
+        mutableState.value = mutableState.value.copy(
+            sideChat = mutableState.value.sideChat.copy(
+                activeChildSessionId = childSessionId,
+                errorMessage = null,
+            ),
+        )
+        loadSideChatMessages(childSessionId)
+    }
+
+    private fun loadSideChatMessages(childSessionId: String) {
+        val parentGen = loadGeneration
+        viewModelScope.launch {
+            repository.loadSession(childSessionId).onSuccess { detail ->
+                if (loadGeneration != parentGen) return@onSuccess
+                val side = mutableState.value.sideChat
+                if (side.activeChildSessionId == childSessionId) {
+                    mutableState.value = mutableState.value.copy(
+                        sideChat = side.copy(messages = detail.messages),
+                    )
+                }
+            }.onFailure { err ->
+                if (loadGeneration != parentGen) return@onFailure
+                mutableState.value = mutableState.value.copy(
+                    sideChat = mutableState.value.sideChat.copy(errorMessage = err.message),
+                )
+            }
+        }
+    }
+
+    fun sendSideChatQuestion() {
+        val current = mutableState.value
+        val question = current.sideChat.draft.trim()
+        val parentId = current.sessionId
+        if (parentId.isBlank() || question.isEmpty() || current.sideChat.isSending) return
+        val parentGen = loadGeneration
+        val existingChildId = current.sideChat.activeChildSessionId
+        mutableState.value = current.copy(
+            sideChat = current.sideChat.copy(isSending = true, errorMessage = null),
+        )
+        viewModelScope.launch {
+            if (existingChildId == null) {
+                repository.createSideChat(parentId, question)
+                    .onSuccess { child ->
+                        if (loadGeneration != parentGen) return@onSuccess
+                        val side = mutableState.value.sideChat
+                        val nextHistory = (listOf(child) + side.history.filterNot { it.sessionId == child.sessionId }).toImmutableList()
+                        mutableState.value = mutableState.value.copy(
+                            sideChat = side.copy(
+                                activeChildSessionId = child.sessionId,
+                                draft = "",
+                                isSending = false,
+                                history = nextHistory,
+                                errorMessage = null,
+                                messages = (side.messages + ProjectSessionMessage(
+                                    messageId = "local-side-${child.sessionId}-q",
+                                    role = BotChatRole.USER,
+                                    content = question,
+                                )).toImmutableList(),
+                            ),
+                        )
+                        loadSideChatMessages(child.sessionId)
+                    }
+                    .onFailure { err ->
+                        if (loadGeneration != parentGen) return@onFailure
+                        mutableState.value = mutableState.value.copy(
+                            sideChat = mutableState.value.sideChat.copy(
+                                isSending = false,
+                                errorMessage = err.message ?: "질문을 보내지 못했어요",
+                            ),
+                        )
+                    }
+            } else {
+                repository.sendMessage(
+                    sessionId = existingChildId,
+                    text = question,
+                    selection = null,
+                )
+                    .onSuccess {
+                        if (loadGeneration != parentGen) return@onSuccess
+                        val side = mutableState.value.sideChat
+                        mutableState.value = mutableState.value.copy(
+                            sideChat = side.copy(
+                                draft = "",
+                                isSending = false,
+                                errorMessage = null,
+                                messages = (side.messages + ProjectSessionMessage(
+                                    messageId = "local-side-${System.currentTimeMillis()}",
+                                    role = BotChatRole.USER,
+                                    content = question,
+                                )).toImmutableList(),
+                            ),
+                        )
+                        loadSideChatMessages(existingChildId)
+                    }
+                    .onFailure { err ->
+                        if (loadGeneration != parentGen) return@onFailure
+                        mutableState.value = mutableState.value.copy(
+                            sideChat = mutableState.value.sideChat.copy(
+                                isSending = false,
+                                errorMessage = err.message ?: "이어 묻기를 보내지 못했어요",
+                            ),
+                        )
+                    }
+            }
+        }
+    }
 
     fun resetConnection() {
         visibleSessionId = null
