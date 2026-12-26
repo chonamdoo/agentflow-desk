@@ -1270,11 +1270,25 @@ async fn dispatch_session_turn_action_locked(
         }
         if !is_duplicate && !saved_attachments.is_empty() {
             let project_id = db.get_session(&sid_c).ok().and_then(|s| s.project_id);
+            let (thread_id, item_id) = match (
+                !is_control,
+                val.get("threadId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty()),
+                val.get("itemId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty()),
+            ) {
+                (true, Some(tid), Some(iid)) => (Some(tid), Some(iid)),
+                _ => (None, None),
+            };
             register_saved_attachments_as_artifacts_on_db(
                 db,
                 &data_dir_for_db,
                 project_id.as_deref(),
                 Some(&sid_c),
+                thread_id,
+                item_id,
                 &saved_attachments,
             );
         }
@@ -3279,11 +3293,26 @@ pub async fn handle(
                     )?;
                 }
                 if !is_dup && !saved_attachments.is_empty() {
+                    let (thread_id, item_id) = match (
+                        turn_val
+                            .get("threadId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty()),
+                        turn_val
+                            .get("itemId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty()),
+                    ) {
+                        (Some(tid), Some(iid)) => (Some(tid), Some(iid)),
+                        _ => (None, None),
+                    };
                     register_saved_attachments_as_artifacts_on_db(
                         db,
                         &data_dir_for_db,
                         project_id_for_art.as_deref(),
                         Some(&sid_c),
+                        thread_id,
+                        item_id,
                         &saved_attachments,
                     );
                 }
@@ -5229,6 +5258,8 @@ async fn handle_queue(
                     &data_dir_for_db,
                     project_id.as_deref(),
                     Some(&sid),
+                    None,
+                    None,
                     &saved_attachments,
                 );
             }
@@ -5447,6 +5478,8 @@ async fn handle_queue(
                         &data_dir_for_db,
                         project_id.as_deref(),
                         Some(&sid),
+                        None,
+                        None,
                         &saved_attachments,
                     );
                 }

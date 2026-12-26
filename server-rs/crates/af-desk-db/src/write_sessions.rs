@@ -366,19 +366,24 @@ pub struct RegisterArtifactParams<'a> {
     pub sha256: Option<&'a str>,
     pub project_id: Option<&'a str>,
     pub session_id: Option<&'a str>,
+    pub thread_id: Option<&'a str>,
+    pub item_id: Option<&'a str>,
 }
 
 pub(crate) fn register_artifact_on_conn(
     conn: &Connection,
     input: &RegisterArtifactParams<'_>,
 ) -> Result<(), DbError> {
+    let thread_id = input.thread_id.map(str::trim).filter(|s| !s.is_empty());
+    let item_id = input.item_id.map(str::trim).filter(|s| !s.is_empty());
     conn.execute(
         "INSERT OR IGNORE INTO artifacts \
          (id, kind, name, media_type, path, size_bytes, sha256, project_id, session_id, thread_id, item_id, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, ?10)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             input.id, input.kind, input.name, input.media_type, input.rel_path,
-            input.size_bytes, input.sha256, input.project_id, input.session_id, now_iso(),
+            input.size_bytes, input.sha256, input.project_id, input.session_id,
+            thread_id, item_id, now_iso(),
         ],
     )?;
     Ok(())

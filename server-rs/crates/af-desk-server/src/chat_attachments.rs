@@ -1622,6 +1622,8 @@ impl PendingUploads {
                     sha256: Some(&sha256),
                     project_id: None,
                     session_id: None,
+                    thread_id: None,
+                    item_id: None,
                 },
             )?;
         }
@@ -1712,6 +1714,8 @@ impl PendingUploads {
                         sha256: Some(&sha256),
                         project_id: None,
                         session_id: None,
+                        thread_id: None,
+                        item_id: None,
                     },
                 )?;
             }
@@ -2010,6 +2014,8 @@ pub fn register_saved_attachments_as_artifacts_on_db(
     data_dir: &Path,
     project_id: Option<&str>,
     session_id: Option<&str>,
+    thread_id: Option<&str>,
+    item_id: Option<&str>,
     attachments: &[SavedChatAttachment],
 ) {
     for att in attachments {
@@ -2028,6 +2034,8 @@ pub fn register_saved_attachments_as_artifacts_on_db(
             sha256: sha256.as_deref(),
             project_id,
             session_id,
+            thread_id,
+            item_id,
         });
     }
 }
