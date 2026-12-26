@@ -1807,3 +1807,183 @@ async fn mobile_single_enforced_on_docked_surfaces_reconnect_idle_gen_and_frame_
     assert!(saw_redact, "frame flood must never drop redaction state");
     assert!(saw_shutdown, "frame flood must never drop shutdown event");
 }
+
+#[tokio::test]
+async fn client_pause_rejects_server_forced_reasons_and_redaction_join_resumes_automatically() {
+    let h = TestHarness::start("r3-regressions").await;
+    let auth = format!("Bearer {TOKEN}");
+
+    let (status, created_val) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": "avd-pixel-10",
+            "viewerMode": "docked",
+            "maxFps": 15
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let surface_id = created_val["surfaceId"]
+        .as_str()
+        .expect("surfaceId")
+        .to_string();
+
+    let (_, t1_val) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/live-surfaces/{surface_id}/ticket"),
+        Some(&auth),
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    let t1 = t1_val["ticket"].as_str().expect("t1").to_string();
+    let mut ws1 = ws_connect(
+        h.server.port(),
+        &format!("/ws/live-surface?surfaceId={surface_id}&ticket={t1}"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("ws1 connect");
+    let ready1 = recv_text_json(&mut ws1).await;
+    assert_eq!(ready1["type"].as_str(), Some("ready"));
+
+    let slot = h
+        .server
+        .state()
+        .batch3_state
+        .live_surfaces
+        .get_slot(&surface_id)
+        .expect("slot");
+
+    for forged_reason in ["sensitive_screen", "device_locked", "unknown_reason"] {
+        ws1.send(Message::Text(
+            json!({ "type": "pause", "reason": forged_reason })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("send forged pause");
+        let err = recv_text_json(&mut ws1).await;
+        assert_eq!(err["type"].as_str(), Some("error"));
+        assert_eq!(
+            err["code"].as_str(),
+            Some(LIVE_SURFACE_ERROR_INVALID_INPUT),
+            "forged reason={forged_reason} err={err}"
+        );
+        assert_eq!(slot.current_state(), LiveSurfaceState::Live);
+    }
+
+    h.server
+        .state()
+        .batch3_state
+        .live_surfaces
+        .redact_sensitive_screen(&surface_id, "Authentication screen active.")
+        .expect("redact");
+    let redact_ev = recv_text_json(&mut ws1).await;
+    assert_eq!(redact_ev["type"].as_str(), Some("state"));
+    assert_eq!(
+        redact_ev["reasonCode"].as_str(),
+        Some(LIVE_SURFACE_ERROR_SENSITIVE_SCREEN)
+    );
+
+    let (_, t2_val) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/live-surfaces/{surface_id}/ticket"),
+        Some(&auth),
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    let t2 = t2_val["ticket"].as_str().expect("t2").to_string();
+    let mut ws2 = ws_connect(
+        h.server.port(),
+        &format!("/ws/live-surface?surfaceId={surface_id}&ticket={t2}"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("ws2 connect while redacted");
+    let ready2 = recv_text_json(&mut ws2).await;
+    assert_eq!(ready2["type"].as_str(), Some("ready"));
+    assert_eq!(ready2["state"].as_str(), Some("paused"));
+
+    let (_, summary_val) = http_json(
+        h.server.port(),
+        Method::GET,
+        &format!("/api/live-surfaces/{surface_id}"),
+        Some(&auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(summary_val["activeViewers"].as_u64(), Some(2));
+
+    let no_frame = tokio::time::timeout(Duration::from_millis(120), ws2.next()).await;
+    assert!(
+        no_frame.is_err(),
+        "viewer joining during redaction must not receive frames"
+    );
+
+    h.server
+        .state()
+        .batch3_state
+        .live_surfaces
+        .clear_server_forced_pause(&surface_id)
+        .expect("clear redaction");
+    let live2 = recv_text_json(&mut ws2).await;
+    assert_eq!(live2["type"].as_str(), Some("state"));
+    assert_eq!(live2["state"].as_str(), Some("live"));
+    let live_gen = live2["generation"].as_u64().expect("live generation");
+
+    slot.publish_frame(
+        LiveSurfaceFrameHeader {
+            version: LIVE_SURFACE_FRAME_VERSION,
+            codec: LiveSurfaceFrameCodec::Jpeg,
+            rotation_deg: 0,
+            generation: live_gen,
+            frame_seq: 1,
+            timestamp_ms: 1798296720500,
+            width: 1080,
+            height: 2400,
+        },
+        vec![0xff, 0xd8, 0x0a, 0xff, 0xd9],
+    )
+    .expect("publish post-redaction frame");
+
+    let mut saw_binary = false;
+    for _ in 0..3 {
+        let msg = tokio::time::timeout(Duration::from_secs(3), ws2.next())
+            .await
+            .expect("ws2 recv timeout")
+            .expect("ws2 open")
+            .expect("ws2 frame");
+        if let Message::Binary(bytes) = msg {
+            let (hdr, payload) = decode_live_surface_frame(&bytes).expect("decode AFLS frame");
+            assert_eq!(hdr.generation, live_gen);
+            assert_eq!(hdr.frame_seq, 1);
+            assert_eq!(payload, &[0xff, 0xd8, 0x0a, 0xff, 0xd9]);
+            saw_binary = true;
+            break;
+        }
+    }
+    assert!(
+        saw_binary,
+        "viewer connected during redaction must receive frames after clear without client resume"
+    );
+
+    h.shutdown().await;
+}

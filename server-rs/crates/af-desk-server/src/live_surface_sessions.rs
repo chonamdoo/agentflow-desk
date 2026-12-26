@@ -229,7 +229,7 @@ impl LiveSurfaceViewer {
             max_fps,
             quality: 80,
             scale: 1.0,
-            paused: server_forced_pause,
+            paused: false,
             server_forced_pause,
             pacer: FramePacer::new(),
             pending_frame: None,
@@ -278,24 +278,19 @@ impl LiveSurfaceViewer {
 
     pub fn apply_server_forced_pause(&mut self, generation: u64) {
         self.server_forced_pause = true;
-        self.paused = true;
         self.reset_generation(generation);
     }
 
     pub fn clear_server_forced_pause(&mut self, generation: u64) {
         if self.server_forced_pause {
             self.server_forced_pause = false;
-            self.paused = false;
             self.reset_generation(generation);
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn dropped_frames(&self) -> u32 {
         self.pacer.dropped_frames()
-    }
-
-    pub fn pacer_generation(&self) -> u64 {
-        self.pacer.generation()
     }
 }
 
@@ -527,14 +522,6 @@ impl LiveSurfaceSlot {
         read_lock(&self.inner).state
     }
 
-    pub fn current_pause_reason(&self) -> Option<LiveSurfacePauseReason> {
-        read_lock(&self.inner).pause_reason
-    }
-
-    pub fn active_viewer_count(&self) -> u32 {
-        count_active_viewers(&read_lock(&self.inner).viewers)
-    }
-
     pub fn cancel_idle_timer(&self) {
         {
             let mut inner = write_lock(&self.inner);
@@ -549,45 +536,6 @@ impl LiveSurfaceSlot {
         if let Some(prev) = mutex_lock(&self.idle_task).replace(handle) {
             prev.abort();
         }
-    }
-
-    pub fn set_seed_control_owner(
-        &self,
-        owner: LiveSurfaceControlOwnerKind,
-        label: Option<String>,
-        epoch: u64,
-    ) {
-        let mut inner = write_lock(&self.inner);
-        inner.control_owner = owner;
-        inner.control_owner_label = label;
-        inner.control_epoch = epoch;
-        inner.control_owner_viewer_id = None;
-    }
-
-    pub fn set_geometry(&self, geometry: LiveSurfaceGeometry) -> LiveSurfaceResult<()> {
-        if !geometry.is_valid() {
-            return Err(LiveSurfaceError::bad_request(
-                LIVE_SURFACE_ERROR_INVALID_INPUT,
-                "Invalid geometry dimensions or rotation",
-            ));
-        }
-        let event = {
-            let mut inner = write_lock(&self.inner);
-            if inner.state.is_terminal() {
-                return Err(LiveSurfaceError::conflict(
-                    "live_surface_closed",
-                    "Live surface is closed",
-                ));
-            }
-            inner.geometry = Some(geometry);
-            LiveSurfaceServerMessage::Geometry(LiveSurfaceGeometryEvent {
-                surface_id: self.surface_id.clone(),
-                generation: inner.generation,
-                geometry,
-            })
-        };
-        let _ = self.control_tx.send(LiveSurfaceBroadcast::Event(event));
-        Ok(())
     }
 
     pub fn transition_state(
@@ -1017,11 +965,6 @@ impl LiveSurfaceSlot {
 
     fn evict_replaced_viewer(&self, replaced_viewer_id: &str, pause_if_empty: bool) {
         self.release_control_if_owner(replaced_viewer_id, LIVE_SURFACE_ERROR_VIEWER_LIMIT);
-        let _ = self.control_tx.send(LiveSurfaceBroadcast::ViewerReplaced {
-            viewer_id: replaced_viewer_id.to_owned(),
-            surface_id: self.surface_id.clone(),
-            reason: "Replaced by a newer mobile live surface.".to_owned(),
-        });
         let paused_event = {
             let mut inner = write_lock(&self.inner);
             inner.viewers.remove(replaced_viewer_id);
@@ -1048,6 +991,11 @@ impl LiveSurfaceSlot {
                 None
             }
         };
+        let _ = self.control_tx.send(LiveSurfaceBroadcast::ViewerReplaced {
+            viewer_id: replaced_viewer_id.to_owned(),
+            surface_id: self.surface_id.clone(),
+            reason: "Replaced by a newer mobile live surface.".to_owned(),
+        });
         if let Some(event) = paused_event {
             let _ = self.control_tx.send(LiveSurfaceBroadcast::Event(
                 LiveSurfaceServerMessage::State(event),
@@ -1160,12 +1108,14 @@ impl LiveSurfaceSessionManager {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_limits(mut self, max_per_session: usize, max_total: usize) -> Self {
         self.max_per_session = max_per_session.max(1);
         self.max_total = max_total.max(1);
         self
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_input_sink(&self, sink: Option<Arc<dyn LiveSurfaceInputSink>>) {
         *write_lock(&self.input_sink) = sink;
     }
@@ -1256,15 +1206,6 @@ impl LiveSurfaceSessionManager {
         read_lock(&self.surfaces).get(surface_id).cloned()
     }
 
-    pub fn get_surface(
-        &self,
-        surface_id: &str,
-        caller_can_control: bool,
-    ) -> Option<LiveSurfaceSummary> {
-        self.get_slot(surface_id)
-            .map(|slot| slot.summary(caller_can_control))
-    }
-
     pub fn delete_surface(&self, surface_id: &str) -> LiveSurfaceResult<()> {
         let slot = write_lock(&self.surfaces)
             .remove(surface_id)
@@ -1276,6 +1217,7 @@ impl LiveSurfaceSessionManager {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn redact_sensitive_screen(
         &self,
         surface_id: &str,
@@ -1293,6 +1235,7 @@ impl LiveSurfaceSessionManager {
         )
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn pause_for_device_lock(
         &self,
         surface_id: &str,
@@ -1526,7 +1469,7 @@ impl LiveSurfaceSessionManager {
                 viewer_id.clone(),
                 ViewerPresence {
                     viewer_mode: effective_mode,
-                    paused: forced_pause,
+                    paused: false,
                     mobile_lease_key,
                 },
             );
@@ -1606,6 +1549,20 @@ impl LiveSurfaceSessionManager {
         paused: bool,
         pause_reason: Option<LiveSurfacePauseReason>,
     ) -> Result<(), ErrorEvent> {
+        if paused
+            && (is_server_forced_pause(pause_reason)
+                || pause_reason == Some(LiveSurfacePauseReason::Unknown))
+        {
+            let control_epoch = read_lock(&slot.inner).control_epoch;
+            return Err(ErrorEvent {
+                code: LIVE_SURFACE_ERROR_INVALID_INPUT.to_owned(),
+                message: "Server-enforced pause reasons cannot be requested by a client."
+                    .to_owned(),
+                retryable: Some(false),
+                control_epoch: Some(control_epoch),
+                input_id: None,
+            });
+        }
         if !paused {
             let inner = read_lock(&slot.inner);
             if inner.state == LiveSurfaceState::Paused && is_server_forced_pause(inner.pause_reason)
@@ -1745,10 +1702,6 @@ impl LiveSurfaceSessionManager {
         for slot in slots {
             slot.close_and_broadcast("server_shutdown", "Server is shutting down.");
         }
-    }
-
-    pub fn ticket_invalid_code() -> &'static str {
-        LIVE_SURFACE_ERROR_TICKET_INVALID
     }
 }
 

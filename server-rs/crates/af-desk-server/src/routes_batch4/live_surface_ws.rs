@@ -145,6 +145,8 @@ pub async fn serve_live_surface_ws(upgraded: Upgraded, ctx: LiveSurfaceWsContext
         slot.viewer_mode
     };
 
+    let mut control_rx = slot.subscribe_control();
+    let mut frame_rx = slot.subscribe_frames();
     let mut viewer = match manager.register_viewer(
         &slot,
         &ticket.actor,
@@ -171,8 +173,6 @@ pub async fn serve_live_surface_ws(upgraded: Upgraded, ctx: LiveSurfaceWsContext
         }
     };
 
-    let mut control_rx = slot.subscribe_control();
-    let mut frame_rx = slot.subscribe_frames();
     let mut guard = ViewerGuard {
         manager: Arc::clone(&manager),
         slot: Arc::clone(&slot),
@@ -522,7 +522,11 @@ async fn handle_client_message(
                 .await
                 .is_err();
             }
-            let _ = manager.set_viewer_paused(slot, viewer, true, pause.reason);
+            if let Err(err_event) = manager.set_viewer_paused(slot, viewer, true, pause.reason) {
+                return send_server_msg(ws, &LiveSurfaceServerMessage::Error(err_event))
+                    .await
+                    .is_err();
+            }
             false
         }
         LiveSurfaceClientMessage::Resume(_) => {
