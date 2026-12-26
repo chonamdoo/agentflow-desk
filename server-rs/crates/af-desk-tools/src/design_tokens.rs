@@ -26,7 +26,7 @@ pub const ANDROID_WIRING_REL: &str = "mobile/android/core/designsystem/src/main/
 pub const IOS_WIRING_REL: &str =
     "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/Theme.swift";
 
-const REQUIRED_COLOR_IDS: [&str; 39] = [
+const REQUIRED_COLOR_IDS: [&str; 44] = [
     "bg",
     "sunk",
     "s1",
@@ -40,6 +40,11 @@ const REQUIRED_COLOR_IDS: [&str; 39] = [
     "hl2",
     "line",
     "line2",
+    "hov",
+    "sel",
+    "tint",
+    "edge",
+    "scrim_bg",
     "ember",
     "ember_ink",
     "action",
@@ -550,6 +555,54 @@ pub fn validate_bundle(bundle: &DesignTokensBundle) -> Result<(), String> {
         ));
     }
 
+    validate_web_color_refs(&bundle.colors, &css_vars)?;
+
+    Ok(())
+}
+
+fn parse_css_var_ref(raw: &str) -> Option<&str> {
+    let inner = raw.strip_prefix("var(")?.strip_suffix(')')?;
+    if is_valid_css_var(inner) {
+        Some(inner)
+    } else {
+        None
+    }
+}
+
+fn validate_web_color_refs(colors: &ColorsSpec, css_vars: &BTreeSet<&str>) -> Result<(), String> {
+    let mut light_refs: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut dark_refs: BTreeMap<&str, &str> = BTreeMap::new();
+    for token in &colors.tokens {
+        for (theme, raw, refs) in [
+            ("light", token.light.web.as_str(), &mut light_refs),
+            ("dark", token.dark.web.as_str(), &mut dark_refs),
+        ] {
+            if let Some(target) = parse_css_var_ref(raw) {
+                if !css_vars.contains(target) {
+                    return Err(format!(
+                        "color {:?} {theme}.web references undefined css var {:?}",
+                        token.id, target
+                    ));
+                }
+                refs.insert(token.symbols.css.as_str(), target);
+            }
+        }
+    }
+    for (theme, refs) in [("light", &light_refs), ("dark", &dark_refs)] {
+        for &start in refs.keys() {
+            let mut visited = BTreeSet::new();
+            let mut current = start;
+            while let Some(&next) = refs.get(current) {
+                if !visited.insert(current) {
+                    return Err(format!(
+                        "cyclic {theme}.web css var reference involving {:?}",
+                        start
+                    ));
+                }
+                current = next;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1022,6 +1075,42 @@ fn validate_motion(motion: &MotionSpec) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_rgba_color(raw: &str, token_id: &str, theme: &str) -> Result<(), String> {
+    let Some(inner) = raw.strip_prefix("rgba(").and_then(|s| s.strip_suffix(')')) else {
+        return Err(format!(
+            "color {token_id:?} {theme}.web has invalid rgba expression {raw:?}"
+        ));
+    };
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err(format!(
+            "color {token_id:?} {theme}.web rgba must have 4 components, got {raw:?}"
+        ));
+    }
+    for ch in &parts[..3] {
+        if ch.is_empty() || !ch.bytes().all(|b| b.is_ascii_digit()) || ch.parse::<u8>().is_err() {
+            return Err(format!(
+                "color {token_id:?} {theme}.web rgba channel {ch:?} out of range 0..=255"
+            ));
+        }
+    }
+    let alpha_raw = parts[3];
+    if alpha_raw.is_empty() || !alpha_raw.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return Err(format!(
+            "color {token_id:?} {theme}.web rgba alpha {alpha_raw:?} is invalid"
+        ));
+    }
+    let alpha: f64 = alpha_raw.parse().map_err(|_| {
+        format!("color {token_id:?} {theme}.web rgba alpha {alpha_raw:?} is invalid")
+    })?;
+    if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+        return Err(format!(
+            "color {token_id:?} {theme}.web rgba alpha {alpha_raw:?} out of range 0..=1"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_web_color(raw: &str, token_id: &str, theme: &str) -> Result<(), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed != raw {
@@ -1033,6 +1122,12 @@ fn validate_web_color(raw: &str, token_id: &str, theme: &str) -> Result<(), Stri
         parse_hex_rgb_or_rgba(trimmed)
             .map(|_| ())
             .map_err(|err| format!("color {token_id:?} {theme}.web: {err}"))
+    } else if trimmed.starts_with("rgba(") {
+        validate_rgba_color(trimmed, token_id, theme)
+    } else if trimmed.starts_with("var(") {
+        parse_css_var_ref(trimmed).map(|_| ()).ok_or_else(|| {
+            format!("color {token_id:?} {theme}.web has invalid var(...) reference {raw:?}")
+        })
     } else if let Some(inner) = trimmed
         .strip_prefix("oklch(")
         .and_then(|s| s.strip_suffix(')'))
@@ -1049,7 +1144,7 @@ fn validate_web_color(raw: &str, token_id: &str, theme: &str) -> Result<(), Stri
         Ok(())
     } else {
         Err(format!(
-            "color {token_id:?} {theme}.web must be oklch(...) or #RRGGBB/#RRGGBBAA, got {raw:?}"
+            "color {token_id:?} {theme}.web must be oklch(...), rgba(...), var(--...), or #RRGGBB/#RRGGBBAA, got {raw:?}"
         ))
     }
 }
