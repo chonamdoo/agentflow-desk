@@ -67,6 +67,8 @@ public struct ProjectSessionView: View {
         self.hostResourcesStore = hostResourcesStore
     }
 
+    var openMovedSession: ((String) -> Void)?
+
     @State private var submittedChoiceBlockIds: Set<String> = []
     @State private var pendingChoiceBlockId: String?
     @State private var workItemsRefreshToken: UInt64 = 0
@@ -358,6 +360,7 @@ public struct ProjectSessionView: View {
         .onChange(of: turnTransitionKey) { _, _ in
             dismissStopConfirmation()
         }
+        .modifier(FollowMovedSession(store: store, sessionId: sessionId, open: openMovedSession))
         .onChange(of: state.confirmedChoiceCount) { _, _ in
             if let pending = pendingChoiceBlockId { submittedChoiceBlockIds.insert(pending) }
             pendingChoiceBlockId = nil

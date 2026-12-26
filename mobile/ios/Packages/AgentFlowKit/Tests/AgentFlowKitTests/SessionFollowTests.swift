@@ -1,0 +1,176 @@
+#if os(macOS)
+@testable import AgentFlowData
+@testable import AgentFlowDomain
+@testable import AgentFlowFeatures
+import SwiftUI
+import XCTest
+
+@MainActor
+private final class Followed {
+    var ids: [String] = []
+}
+
+@MainActor
+final class SessionFollowTests: XCTestCase {
+    private let send = "POST /api/sessions/s/messages"
+    private let heldSend = "desk.tail.ts.net POST /api/sessions/s/messages"
+
+    private struct Opened {
+        let desk: ScreenActionDesk
+        let store: ProjectSessionStore
+        let screen: HostedScreen
+        let followed: Followed
+    }
+
+    private func detail(_ id: String, _ texts: [String] = []) -> String {
+        let items = texts.enumerated().map { index, text in
+            #"{"turnId":"turn-\#(index)","position":\#(index),"item":{"id":"item-\#(index)","kind":"user_message","input":{"text":"\#(text)"}}}"#
+        }
+        return #"{"session":{"id":"\#(id)","projectId":"p","title":"회의","status":"idle","role":"pm","provider":"unheard-of"},"items":[\#(items.joined(separator: ","))]}"#
+    }
+
+    private func receipt(_ sessionId: String?) -> String {
+        let field = sessionId.map { #""sessionId":"\#($0)","# } ?? ""
+        return #"{"ok":true,\#(field)"status":"running"}"#
+    }
+
+    private func open(reply: String, status: Int = 200) async throws -> Opened {
+        let desk = try await ScreenActionDesk()
+        desk.server.reply("GET /api/sessions/s", detail("s"))
+        desk.server.reply("GET /api/sessions/t", detail("t", ["옮길 글"]))
+        desk.server.reply("GET /api/sessions/z", detail("z"))
+        desk.server.reply(send, status: status, reply)
+        let store = AppStores.makeProjectSessionStore(projectRepo: desk.repository)
+        let followed = Followed()
+        let screen = HostedScreen(
+            ProjectSessionView(sessionId: "s", projectName: "", initialTitle: "", store: store)
+                .followingMovedSession { followed.ids.append($0) },
+            width: 360
+        )
+        await waitForScreen("열린 대화") {
+            screen.settle()
+            return store.state.sessionId == "s" && store.state.session != nil && !store.state.isFetching
+        }
+        return Opened(desk: desk, store: store, screen: screen, followed: followed)
+    }
+
+    private func sendAndHold(_ opened: Opened) async {
+        opened.desk.server.hold(heldSend)
+        opened.store.send(.updateComposer("옮길 글"))
+        opened.store.send(.sendMessage)
+        await waitForScreen("보내는 중") { opened.desk.server.waiting(self.heldSend) == 1 }
+        XCTAssertTrue(opened.store.state.isSending)
+    }
+
+    private func finish(_ opened: Opened) async throws {
+        opened.desk.server.release(heldSend)
+        try await Task.sleep(for: .milliseconds(300))
+        opened.screen.settle()
+    }
+
+    func testAnotherSessionIdOpensThatConversationAndKeepsTheLaterDraftBehind() async throws {
+        let opened = try await open(reply: receipt("t"))
+        defer { opened.screen.close() }
+        await sendAndHold(opened)
+        opened.store.send(.updateComposer("남길 글"))
+        try await finish(opened)
+        XCTAssertEqual(opened.followed.ids, ["t"])
+        XCTAssertFalse(opened.store.state.isSending)
+        XCTAssertFalse(opened.store.state.isAwaitingReply)
+
+        opened.store.send(.open(sessionId: "t", projectName: "", cachedSession: nil))
+        await waitForScreen("새 대화") { opened.store.state.messages.map(\.content) == ["옮길 글"] }
+        XCTAssertEqual(opened.store.state.composerText, "")
+        XCTAssertTrue(opened.store.state.attachments.isEmpty)
+        XCTAssertFalse(opened.store.state.isSending)
+
+        opened.store.send(.open(sessionId: "s", projectName: "", cachedSession: nil))
+        XCTAssertEqual(opened.store.state.composerText, "남길 글")
+        XCTAssertFalse(opened.store.state.isSending)
+    }
+
+    func testTheSameMissingOrEmptySessionIdStays() async throws {
+        for reported in ["s", nil, ""] as [String?] {
+            let opened = try await open(reply: receipt(reported))
+            await sendAndHold(opened)
+            try await finish(opened)
+            XCTAssertEqual(opened.followed.ids, [], "\(reported ?? "없음")")
+            XCTAssertEqual(opened.store.state.sessionId, "s")
+            XCTAssertNil(opened.store.state.movedSession)
+            XCTAssertFalse(opened.store.state.isSending)
+            XCTAssertEqual(opened.store.state.composerText, "")
+            opened.screen.close()
+        }
+    }
+
+    func testLeavingForAnotherConversationDuringTheWaitDoesNotPullTheScreenBack() async throws {
+        let opened = try await open(reply: receipt("t"))
+        defer { opened.screen.close() }
+        await sendAndHold(opened)
+        opened.store.send(.open(sessionId: "z", projectName: "", cachedSession: nil))
+        try await finish(opened)
+        XCTAssertEqual(opened.followed.ids, [])
+        XCTAssertEqual(opened.store.state.sessionId, "z")
+        XCTAssertNil(opened.store.state.movedSession)
+    }
+
+    func testSwitchingComputersDuringTheWaitDoesNotFollow() async throws {
+        let opened = try await open(reply: receipt("t"))
+        defer { opened.screen.close() }
+        await sendAndHold(opened)
+        opened.store.send(.resetForConnectionChange)
+        try await finish(opened)
+        XCTAssertEqual(opened.followed.ids, [])
+        XCTAssertNil(opened.store.state.movedSession)
+    }
+
+    func testAFailedSendStaysAndKeepsTheText() async throws {
+        let opened = try await open(
+            reply: #"{"error":{"code":"internal","message":"보내지 못했습니다."}}"#, status: 500
+        )
+        defer { opened.screen.close() }
+        opened.store.send(.updateComposer("옮길 글"))
+        opened.store.send(.sendMessage)
+        await waitForScreen("실패") { opened.store.state.errorMessage != nil && !opened.store.state.isSending }
+        opened.screen.settle()
+        XCTAssertEqual(opened.followed.ids, [])
+        XCTAssertEqual(opened.store.state.sessionId, "s")
+        XCTAssertEqual(opened.store.state.composerText, "옮길 글")
+    }
+
+    func testTheHomeChatReceiptNamesTheNewConversation() async throws {
+        let desk = try await ScreenActionDesk()
+        desk.server.reply(
+            "GET /api/orchestration/orchestrator",
+            #"{"session":{"id":"s","projectId":"p","title":"담당","status":"idle","role":"orchestrator"}}"#
+        )
+        desk.server.reply(send, receipt("t"))
+        let moved = try await desk.repository.sendOrchestratorPrompt(
+            "자료를 봐 주세요", model: nil, attachments: [],
+            materialRef: MaterialRef(id: "m", projectId: "p", sha256: String(repeating: "a", count: 64), kind: .notes)
+        )
+        XCTAssertEqual(moved.sessionId, "t")
+        desk.server.reply(send, receipt(nil))
+        let stayed = try await desk.repository.sendOrchestratorPrompt(
+            "자료를 봐 주세요", model: nil, attachments: [],
+            materialRef: MaterialRef(id: "m", projectId: "p", sha256: String(repeating: "a", count: 64), kind: .notes)
+        )
+        XCTAssertEqual(stayed.sessionId, "s")
+    }
+
+    func testTheNewConversationStacksOnTopSoBackReturnsToTheOldOne() {
+        let old = AppRoute.projectSession(projectId: "p", sessionId: "s", projectName: "", initialTitle: "")
+        let new = AppRoute.projectSession(projectId: "p", sessionId: "t", projectName: "", initialTitle: "")
+        let router = AppRouter()
+        router.selectedTab = .projects
+        router.push(old)
+        router.follow(from: old, to: new)
+        XCTAssertEqual(router.projectsPath, [old, new])
+        router.pop()
+        XCTAssertEqual(router.projectsPath, [old])
+        router.push(.settings)
+        router.follow(from: old, to: new)
+        XCTAssertEqual(router.projectsPath, [old, .settings])
+    }
+}
+#endif

@@ -715,6 +715,16 @@ public struct RootView: View {
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
                 hostResourcesStore: stores.hostResources
             )
+            .followingMovedSession { movedId in
+                stores.projects.send(.load)
+                router.follow(
+                    from: route,
+                    to: .projectSession(
+                        projectId: projectId, sessionId: movedId,
+                        projectName: projectName, initialTitle: initialTitle
+                    )
+                )
+            }
         case .newProjectSession(let projectId, let projectName):
             NewProjectSessionView(
                 projectId: projectId,
