@@ -175,7 +175,6 @@ export function AfCancelHoldDialog({
             {t("project.holdDismiss")}
           </Button>
           <Button
-            variant="destructive"
             disabled={busy}
             className="max-md:min-h-[var(--sz-control-lg)]"
             onClick={async () => {
@@ -514,7 +513,6 @@ export function AfGlobalHoldButton({
                   닫기
                 </Button>
                 <Button
-                  variant="destructive"
                   disabled={busy}
                   onClick={async () => {
                     setCancelDialogOpen(false);
@@ -618,7 +616,6 @@ export function AfGlobalHoldButton({
                 닫기
               </Button>
               <Button
-                variant="destructive"
                 disabled={busy}
                 onClick={async () => {
                   setCancelDialogOpen(false);

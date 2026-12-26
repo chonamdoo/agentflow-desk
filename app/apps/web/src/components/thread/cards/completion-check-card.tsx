@@ -253,7 +253,7 @@ function CompletionCheckCardBody({
               <code className="min-w-0 flex-1 font-mono text-[var(--fg)] [overflow-wrap:anywhere]">
                 {failure.command}
               </code>
-              <span className="shrink-0 tabular-nums text-[var(--failed)]">
+              <span className="shrink-0 tabular-nums text-[var(--fg2)]">
                 {failure.timedOut
                   ? isEn
                     ? "Timed out"

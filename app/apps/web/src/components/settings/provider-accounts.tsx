@@ -1744,7 +1744,6 @@ export function ProviderAccountsSettings({
                   impactData !== null && (
                     <Button
                       type="button"
-                      variant="destructive"
                       data-testid="confirm-impact-action-btn"
                       disabled={confirmBusy}
                       onClick={() => void handleConfirmImpactAction()}

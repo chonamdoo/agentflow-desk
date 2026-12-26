@@ -9,6 +9,7 @@ import {
   type ProviderLoginSessionResponse,
 } from "@codeden/contracts";
 import { useMutation, useQuery } from "@tanstack/react-query";
+import { AlertCircle } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -245,6 +246,9 @@ export function ProviderLoginDialog({
     session.deviceUserCode.length > 0 &&
     !isTerminalLoginAttemptState(session.state);
 
+  const canStart =
+    isLocalOwnerView && !startPending && !session && !copyCommand && Boolean(onStartAttempt);
+
   return (
     <Dialog open={accountId !== null} onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="sm:max-w-lg" data-testid="login-command-dialog">
@@ -263,7 +267,7 @@ export function ProviderLoginDialog({
           <p
             role="status"
             data-testid="login-host-only-notice"
-            className="rounded-md border border-[var(--line)] bg-[var(--s1)] p-[var(--s3u)] text-xs text-[var(--fg2)]"
+            className="rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s3u)] text-xs text-[var(--fg2)]"
           >
             {t("providers.login.hostOnlyNotice")}
           </p>
@@ -278,14 +282,22 @@ export function ProviderLoginDialog({
               <p
                 role="alert"
                 data-testid="login-session-stale-notice"
-                className="rounded-md border border-[var(--line)] bg-[var(--s1)] p-[var(--s2_5u)] text-[var(--fg2)]"
+                className="rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s3u)] text-[var(--fg2)]"
               >
                 {t("providers.login.staleDiscarded")}
               </p>
             )}
             {startErrorMessage && (
-              <p role="alert" data-testid="login-session-error" className="text-[var(--failed)]">
-                {startErrorMessage}
+              <p
+                role="alert"
+                data-testid="login-session-error"
+                className="flex items-start gap-[var(--s2u)] text-[var(--fg)]"
+              >
+                <AlertCircle
+                  className="mt-0.5 size-4 shrink-0 text-[var(--failed)]"
+                  aria-hidden="true"
+                />
+                <span className="min-w-0 break-words">{startErrorMessage}</span>
               </p>
             )}
             {pollErrorMessage && (
@@ -297,10 +309,19 @@ export function ProviderLoginDialog({
               <div
                 data-testid="login-session-status"
                 data-state={session.state}
-                className="space-y-[var(--s2u)] rounded-md border border-[var(--line)] bg-[var(--s1)] p-[var(--s3u)]"
+                className="space-y-[var(--s2u)] rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s3u)]"
               >
-                <p role="status" className="font-medium text-[var(--fg)]">
-                  {statusText}
+                <p
+                  role="status"
+                  className="flex items-start gap-[var(--s2u)] font-medium text-[var(--fg)]"
+                >
+                  {session.state === "failed" && (
+                    <AlertCircle
+                      className="mt-0.5 size-4 shrink-0 text-[var(--failed)]"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span className="min-w-0 break-words">{statusText}</span>
                 </p>
                 {session.deduplicated && (
                   <p className="text-[var(--fg3)]">{t("providers.login.deduplicated")}</p>
@@ -332,7 +353,7 @@ export function ProviderLoginDialog({
               <div className="space-y-[var(--s2u)]">
                 <pre
                   data-testid="login-command-text"
-                  className="overflow-x-auto rounded-md border border-[var(--line)] bg-[var(--s1)] p-[var(--s3u)] font-mono text-xs text-[var(--fg)]"
+                  className="overflow-x-auto rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s3u)] font-mono text-xs text-[var(--fg)]"
                 >
                   {formattedCommand}
                 </pre>
@@ -371,21 +392,15 @@ export function ProviderLoginDialog({
         )}
 
         <DialogFooter className="flex-wrap gap-[var(--s2u)]">
-          {isLocalOwnerView &&
-            !startPending &&
-            !session &&
-            !copyCommand &&
-            onStartAttempt &&
-            accountId && (
-              <Button
-                type="button"
-                variant="outline"
-                data-testid="login-session-start-btn"
-                onClick={() => onStartAttempt(accountId)}
-              >
-                {t("providers.login.start")}
-              </Button>
-            )}
+          {canStart && accountId && (
+            <Button
+              type="button"
+              data-testid="login-session-start-btn"
+              onClick={() => onStartAttempt?.(accountId)}
+            >
+              {t("providers.login.start")}
+            </Button>
+          )}
           {isLocalOwnerView && cancellableAttempt && (
             <Button
               type="button"
@@ -414,7 +429,6 @@ export function ProviderLoginDialog({
           {isLocalOwnerView && copyCommand && (
             <Button
               type="button"
-              variant="outline"
               onClick={() => {
                 void navigator.clipboard?.writeText(formattedCommand);
                 toast.success(t("providers.login.copied"));
@@ -437,7 +451,7 @@ export function ProviderLoginDialog({
               {t("providers.login.recheck")}
             </Button>
           )}
-          <Button type="button" onClick={onClose}>
+          <Button type="button" variant="outline" onClick={onClose}>
             {t("providers.login.close")}
           </Button>
         </DialogFooter>

@@ -1,0 +1,39 @@
+import { ArrowDown } from "lucide-react";
+import { useI18n } from "@/lib/i18n";
+import { cn } from "@/lib/utils";
+
+export function ScrollToEndPill({
+  visible,
+  onSelect,
+  testId,
+  className,
+}: {
+  visible: boolean;
+  onSelect: () => void;
+  testId: string;
+  className?: string;
+}) {
+  const { t } = useI18n();
+  return (
+    <div
+      className={cn(
+        "pointer-events-none absolute inset-x-0 z-10 flex justify-center transition-[opacity,visibility] duration-[var(--dur-2)] motion-reduce:transition-none",
+        visible ? "visible opacity-100" : "invisible opacity-0",
+        className,
+      )}
+    >
+      <button
+        type="button"
+        data-testid={testId}
+        onClick={onSelect}
+        className={cn(
+          "nara-focus-inset relative inline-flex h-8 items-center gap-1.5 rounded-[var(--r-pill)] border border-[var(--line)] bg-[var(--s1)] px-[var(--s3u)] text-[length:var(--t-ui)] font-medium whitespace-nowrap text-[var(--fg)] shadow-[var(--lift-2)] hover:bg-[var(--s2)] dark:bg-[var(--s2)] dark:hover:bg-[var(--s3)] touch:after:absolute touch:after:inset-x-0 touch:after:-inset-y-1.5 touch:after:content-['']",
+          visible && "pointer-events-auto",
+        )}
+      >
+        <ArrowDown className="size-4 text-[var(--fg3)]" aria-hidden="true" />
+        {t("transcript.latest")}
+      </button>
+    </div>
+  );
+}

@@ -176,7 +176,6 @@ export function ArchiveProjectDialog({
           <AlertDialogCancel disabled={busy}>취소</AlertDialogCancel>
           {notStoppedCount !== null ? (
             <AlertDialogAction
-              variant="destructive"
               data-testid="archive-project-retry-stop-btn"
               disabled={actionsDisabled}
               onClick={(event) => {
@@ -188,7 +187,6 @@ export function ArchiveProjectDialog({
             </AlertDialogAction>
           ) : hasOpenWorkTasks ? (
             <AlertDialogAction
-              variant="destructive"
               data-testid="archive-project-stop-work-tasks-btn"
               disabled={actionsDisabled}
               onClick={(event) => {
@@ -200,7 +198,6 @@ export function ArchiveProjectDialog({
             </AlertDialogAction>
           ) : (
             <AlertDialogAction
-              variant="destructive"
               data-testid={`archive-project-confirm-${project.id}`}
               disabled={actionsDisabled}
               onClick={(event) => {

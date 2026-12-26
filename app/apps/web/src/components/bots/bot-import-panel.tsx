@@ -417,7 +417,7 @@ export function BotImportPanel({
           {localCandidates.status === "error" ? (
             <div
               role="alert"
-              style={toneSurfaceStyle("failed")}
+              style={toneSurfaceStyle()}
               className="rounded-[var(--r-md)] px-[var(--s2_5u)] py-[var(--s2u)] text-[length:var(--t-2xs)] text-[var(--failed,var(--status-failed))]"
             >
               로컬 봇 후보를 확인하지 못했습니다. 로컬 환경 탭을 다시 눌러 주세요.
@@ -477,7 +477,7 @@ export function BotImportPanel({
         <div
           role="alert"
           data-testid="from-a-link-error"
-          style={toneSurfaceStyle("failed")}
+          style={toneSurfaceStyle()}
           className="rounded-[9px] px-2.5 py-2 text-[11px] text-[var(--failed,var(--status-failed))]"
         >
           {errorMsg}
@@ -488,7 +488,7 @@ export function BotImportPanel({
         <ul
           role="alert"
           data-testid="import-blocker-alerts"
-          style={toneSurfaceStyle("failed")}
+          style={toneSurfaceStyle()}
           className="flex flex-col gap-1 rounded-[12px] px-3 py-2 font-mono text-[11px]"
         >
           {activeBlockers.map((b) => (

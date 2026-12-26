@@ -770,7 +770,7 @@ export function RoutineEditor({
       {bootHold ? (
         <div
           data-testid="routine-boothold-banner"
-          style={toneSurfaceStyle("needs")}
+          style={toneSurfaceStyle()}
           className="rounded-[10px] px-3 py-2 text-[11px] text-[var(--needs,var(--status-waiting))]"
         >
           재개 대기(boot-hold) 상태이므로 스케줄 실행과 안전 테스트가 잠시 잠겨 있습니다.
@@ -778,7 +778,7 @@ export function RoutineEditor({
       ) : estopActive ? (
         <div
           data-testid="routine-estop-banner"
-          style={toneSurfaceStyle("refusal")}
+          style={toneSurfaceStyle()}
           className="rounded-[10px] px-3 py-2 text-[11px] text-[var(--refusal)]"
         >
           전체 봇 멈춤이 켜져 있어 예약 실행을 새로 켤 수 없습니다.
@@ -788,7 +788,7 @@ export function RoutineEditor({
       {errorMsg ? (
         <div
           role="alert"
-          style={toneSurfaceStyle("failed")}
+          style={toneSurfaceStyle()}
           className="rounded-[10px] px-3 py-2 text-[11px] text-[var(--failed,var(--status-failed))]"
         >
           {errorMsg}
@@ -916,7 +916,7 @@ export function RoutineEditor({
             {dryRun ? (
               <div
                 data-testid={`routine-dry-run-result-${routine.routineId}`}
-                style={toneSurfaceStyle(dryRunTone(dryRun.state))}
+                style={toneSurfaceStyle()}
                 className="rounded-[9px] px-2.5 py-2 text-[11px]"
               >
                 <div className="font-semibold text-foreground">

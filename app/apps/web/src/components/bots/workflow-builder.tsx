@@ -1341,7 +1341,7 @@ function SingleBotWorkflowBuilder({
       {bootHold ? (
         <div
           data-testid="workflow-boothold-banner"
-          style={toneSurfaceStyle("needs")}
+          style={toneSurfaceStyle()}
           className="rounded-[10px] px-3 py-2 text-[11px] text-[var(--needs,var(--status-waiting))]"
         >
           재개 대기(boot-hold) 중이라 워크플로우 실행이 잠겨 있습니다.
@@ -1349,7 +1349,7 @@ function SingleBotWorkflowBuilder({
       ) : estopActive ? (
         <div
           data-testid="workflow-estop-banner"
-          style={toneSurfaceStyle("refusal")}
+          style={toneSurfaceStyle()}
           className="rounded-[10px] px-3 py-2 text-[11px] text-[var(--refusal)]"
         >
           전체 봇 멈춤이 켜져 있어 워크플로우를 실행할 수 없습니다.
@@ -1359,7 +1359,7 @@ function SingleBotWorkflowBuilder({
       {shownError ? (
         <div
           role="alert"
-          style={toneSurfaceStyle("failed")}
+          style={toneSurfaceStyle()}
           className="rounded-[10px] px-3 py-2 text-[11px] text-[var(--failed,var(--status-failed))]"
         >
           {shownError}
@@ -1369,7 +1369,7 @@ function SingleBotWorkflowBuilder({
       {dryRunSummary ? (
         <div
           data-testid="workflow-dry-run-banner"
-          style={toneSurfaceStyle("needs")}
+          style={toneSurfaceStyle()}
           className="rounded-[10px] px-3 py-2 text-[11px] text-foreground"
         >
           {dryRunSummary}
@@ -1810,7 +1810,7 @@ function SingleBotWorkflowBuilder({
                         <div
                           data-testid="workflow-predicate-error"
                           role="alert"
-                          style={toneSurfaceStyle("failed")}
+                          style={toneSurfaceStyle()}
                           className="rounded-[var(--r-md)] px-2 py-1 text-[length:var(--t-3xs)] text-[var(--failed,var(--status-failed))]"
                         >
                           {predicateError}
@@ -2120,7 +2120,7 @@ function SingleBotWorkflowBuilder({
                   <div
                     data-testid="workflow-delegation-status"
                     data-tone={currentDisplay.tone}
-                    style={toneSurfaceStyle(currentDisplay.tone)}
+                    style={toneSurfaceStyle()}
                     className="flex flex-col gap-0.5 rounded-[var(--r-md)] px-2 py-1.5 text-[length:var(--t-3xs)]"
                   >
                     <span className="font-semibold text-foreground">{currentDisplay.label}</span>
@@ -2179,7 +2179,7 @@ function SingleBotWorkflowBuilder({
                       {errorCode ? (
                         <div
                           data-testid="workflow-step-failure"
-                          style={toneSurfaceStyle("failed")}
+                          style={toneSurfaceStyle()}
                           className="flex flex-col gap-0.5 rounded-[var(--r-md)] px-2 py-1 text-[length:var(--t-3xs)] text-[var(--failed,var(--status-failed))]"
                         >
                           <span className="font-mono font-semibold">{errorCode}</span>

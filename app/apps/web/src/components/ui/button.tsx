@@ -4,7 +4,9 @@ import { Slot } from "radix-ui";
 import type * as React from "react";
 
 const STYLED_BUTTON_BASE =
-  "group/button inline-flex shrink-0 items-center justify-center rounded-[var(--r-button)] border border-transparent bg-clip-padding text-[length:var(--t-ui)] font-semibold whitespace-nowrap transition-[background-color,color,transform,box-shadow,border-color] duration-[var(--dur-enter)] ease-[var(--e-spring)] outline-none select-none focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] active:not-aria-[haspopup]:scale-[var(--press-scale)] disabled:pointer-events-none disabled:opacity-[var(--op-disabled)] data-[pending=true]:cursor-progress data-[pending=true]:bg-s1 data-[pending=true]:text-fg3 data-[pending=true]:shadow-[inset_0_0_0_1px_var(--line)] aria-invalid:border-failed aria-invalid:ring-2 aria-invalid:ring-failed/25 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-[var(--sz-icon-md)]";
+  "group/button inline-flex shrink-0 items-center justify-center rounded-[var(--r-button)] border border-transparent bg-clip-padding text-[length:var(--t-ui)] font-semibold whitespace-nowrap transition-[background-color,color,transform,box-shadow,border-color] duration-[var(--dur-enter)] ease-[var(--e-spring)] outline-none select-none focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] active:not-aria-[haspopup]:scale-[var(--press-scale)] disabled:pointer-events-none disabled:bg-s2 disabled:text-fg4 disabled:opacity-100 disabled:shadow-none dark:disabled:bg-s2 data-[pending=true]:cursor-progress data-[pending=true]:bg-s1 data-[pending=true]:text-fg3 data-[pending=true]:shadow-[inset_0_0_0_1px_var(--line)] aria-invalid:border-failed aria-invalid:ring-2 aria-invalid:ring-failed/25 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-[var(--sz-icon-md)]";
+
+const NEUTRAL_BUTTON = `${STYLED_BUTTON_BASE} border-line bg-s2 text-fg shadow-none hover:-translate-y-px hover:bg-s3 hover:shadow-[var(--lift-1)] aria-expanded:bg-s3 dark:bg-s3 dark:hover:bg-[color-mix(in_oklch,var(--s3)_88%,var(--fg))] disabled:border-transparent`;
 
 const buttonVariants = cva("", {
   variants: {
@@ -13,11 +15,11 @@ const buttonVariants = cva("", {
       action: `${STYLED_BUTTON_BASE} bg-action text-action-ink shadow-[var(--lift-1)] hover:-translate-y-px hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))] hover:shadow-[var(--lift-2)]`,
       outline: `${STYLED_BUTTON_BASE} border-line-2 bg-s1 text-fg shadow-[inset_0_1px_0_var(--hl),var(--lift-1)] hover:-translate-y-px hover:bg-s2 hover:shadow-[inset_0_1px_0_var(--hl-2),var(--lift-2)] aria-expanded:bg-s2 aria-expanded:text-fg`,
       field: `${STYLED_BUTTON_BASE} button-field text-fg shadow-none hover:bg-s2 aria-expanded:bg-s2`,
-      secondary: `${STYLED_BUTTON_BASE} bg-s2 text-fg shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line-2),var(--lift-1)] hover:-translate-y-px hover:bg-s3 hover:shadow-[inset_0_1px_0_var(--hl-2),inset_0_0_0_1px_var(--line-2),var(--lift-2)] aria-expanded:bg-s3 aria-expanded:text-fg`,
-      ghost: `${STYLED_BUTTON_BASE} bg-transparent text-fg3 shadow-none hover:bg-s2 hover:text-fg aria-expanded:bg-s2 aria-expanded:text-fg`,
-      destructive: `${STYLED_BUTTON_BASE} bg-[color-mix(in_oklch,var(--failed)_14%,transparent)] text-failed shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed)_38%,transparent)] hover:-translate-y-px hover:bg-[color-mix(in_oklch,var(--failed)_22%,transparent)] focus-visible:border-failed/40 focus-visible:ring-failed/30`,
-      danger: `${STYLED_BUTTON_BASE} bg-[color-mix(in_oklch,var(--failed)_14%,transparent)] text-failed shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed)_38%,transparent)] hover:-translate-y-px hover:bg-[color-mix(in_oklch,var(--failed)_22%,transparent)] focus-visible:border-failed/40 focus-visible:ring-failed/30`,
-      link: `${STYLED_BUTTON_BASE} text-fg underline-offset-4 hover:underline`,
+      secondary: NEUTRAL_BUTTON,
+      ghost: `${STYLED_BUTTON_BASE} bg-transparent text-fg3 shadow-none disabled:bg-transparent dark:disabled:bg-transparent hover:bg-s2 hover:text-fg aria-expanded:bg-s2 aria-expanded:text-fg`,
+      destructive: NEUTRAL_BUTTON,
+      danger: NEUTRAL_BUTTON,
+      link: `${STYLED_BUTTON_BASE} text-fg disabled:bg-transparent dark:disabled:bg-transparent underline-offset-4 hover:underline`,
       unstyled: "",
     },
     size: {

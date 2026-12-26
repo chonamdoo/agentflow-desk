@@ -301,7 +301,6 @@ function WorktreeRemovalDialogBody({
         )}
         <Button
           type="button"
-          variant="destructive"
           onClick={handleSubmit}
           disabled={!canSubmit}
           data-testid="worktree-removal-submit-btn"

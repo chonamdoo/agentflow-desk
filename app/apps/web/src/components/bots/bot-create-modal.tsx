@@ -337,7 +337,7 @@ export function BotCreateModal({
           <div
             role="alert"
             data-testid="bot-create-error"
-            style={toneSurfaceStyle("failed")}
+            style={toneSurfaceStyle()}
             className="rounded-[var(--r-md)] px-[var(--s3u)] py-[var(--s2u)] text-[length:var(--t-2xs)] text-failed"
           >
             {error}

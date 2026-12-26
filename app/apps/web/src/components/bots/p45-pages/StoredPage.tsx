@@ -1,10 +1,19 @@
 import type { PageBlock } from "@codeden/contracts/bots";
+import { AlertCircle, CheckCircle2, Info, TriangleAlert } from "lucide-react";
 import { createElement, type ReactNode, useMemo } from "react";
+import { cn } from "@/lib/utils";
 import { AF_SURFACE_WELL, toneSurfaceStyle } from "../bot-design-tokens";
 import type { ProjectedSnapshotRow } from "./BotPagesViewer";
 import type { PagePreview } from "./page-preview";
 import { SnapshotTable } from "./SnapshotTable";
 import { StoredChart } from "./StoredChart";
+
+const CALLOUT_ICONS = {
+  info: Info,
+  warn: TriangleAlert,
+  danger: AlertCircle,
+  success: CheckCircle2,
+} as const;
 
 const ALLOWED_TAGS: Record<string, true> = {
   article: true,
@@ -79,19 +88,24 @@ function siblingKeys() {
 
 function BlockContent({ block, rows }: { block: PageBlock; rows: ProjectedSnapshotRow[] }) {
   switch (block.kind) {
-    case "Callout":
+    case "Callout": {
+      const Icon = CALLOUT_ICONS[block.tone];
       return (
-        <p
-          className="whitespace-pre-wrap rounded-[var(--r-lg)] p-3"
-          style={toneSurfaceStyle(
-            ({ info: "running", warn: "needs", danger: "failed", success: "done" } as const)[
-              block.tone
-            ],
-          )}
+        <div
+          className="flex items-start gap-3 rounded-[var(--r-lg)] p-3"
+          style={toneSurfaceStyle()}
         >
-          {block.body}
-        </p>
+          <Icon
+            className={cn(
+              "mt-0.5 size-4 shrink-0",
+              block.tone === "danger" ? "text-[var(--failed)]" : "text-[var(--fg3)]",
+            )}
+            aria-hidden="true"
+          />
+          <p className="min-w-0 flex-1 whitespace-pre-wrap">{block.body}</p>
+        </div>
       );
+    }
     case "KpiGrid":
       return (
         <dl className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,5rem),1fr))] gap-2">

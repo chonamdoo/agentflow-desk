@@ -326,7 +326,7 @@ export const enShell = {
   "diff.restoreFileTitle": "Restore this file?",
   "diff.restoreFileRemoves": "Restoring deletes this file.",
   "diff.restoreFileConfirm": "Restore",
-  "transcript.latest": "Latest",
+  "transcript.latest": "Scroll to end",
   "workItems.aiTodos.title": "AI to-do {done}/{total}",
   "workItems.aiTodos.cleared": "AI plan was cleared.",
   "workItems.myTodos.title": "My to-dos",

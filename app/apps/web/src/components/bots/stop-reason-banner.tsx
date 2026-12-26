@@ -42,7 +42,7 @@ export function StopReasonBanner({ reason, asOf, hideEpoch = false }: StopReason
       <div
         role="alert"
         data-testid="stop-reason-estop"
-        style={toneSurfaceStyle("failed")}
+        style={toneSurfaceStyle()}
         className={BANNER_CLASS}
       >
         <ToneBadge tone="failed" glyph="cancelled" className="text-foreground">
@@ -68,7 +68,7 @@ export function StopReasonBanner({ reason, asOf, hideEpoch = false }: StopReason
       <div
         role="status"
         data-testid="stop-reason-budget-halt"
-        style={toneSurfaceStyle("failed")}
+        style={toneSurfaceStyle()}
         className={BANNER_CLASS}
       >
         <ToneBadge tone="failed" glyph="alert" className="text-foreground">
@@ -84,7 +84,7 @@ export function StopReasonBanner({ reason, asOf, hideEpoch = false }: StopReason
       <div
         role="status"
         data-testid="stop-reason-provider-backoff"
-        style={toneSurfaceStyle("needs")}
+        style={toneSurfaceStyle()}
         className={BANNER_CLASS}
       >
         <ToneBadge tone="needs" glyph="queued" className="text-foreground">
@@ -108,7 +108,7 @@ export function StopReasonBanner({ reason, asOf, hideEpoch = false }: StopReason
       <div
         role="status"
         data-testid="stop-reason-capability-unavailable"
-        style={toneSurfaceStyle("needs")}
+        style={toneSurfaceStyle()}
         className={BANNER_CLASS}
       >
         <ToneBadge tone="needs" glyph="alert" className="text-foreground">
@@ -125,7 +125,7 @@ export function StopReasonBanner({ reason, asOf, hideEpoch = false }: StopReason
     <div
       role="status"
       data-testid="stop-reason-human-hold"
-      style={toneSurfaceStyle("idle")}
+      style={toneSurfaceStyle()}
       className={BANNER_CLASS}
     >
       <ToneBadge tone="idle" glyph="paused" className="text-foreground">

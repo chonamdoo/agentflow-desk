@@ -74,12 +74,7 @@ export function NaraStop({
             disabled={state === "stopping" || state === "offline"}
             onClick={handleTrigger}
             data-testid={`nara-stop-btn-${scope}`}
-            className={cn(
-              "nara-focus-inset inline-flex min-h-9 items-center gap-1.5 rounded-[var(--r-md)] px-3 text-[length:var(--t-ui)] font-medium disabled:opacity-40",
-              scope === "all"
-                ? "bg-[var(--failed)] text-[var(--action-ink)]"
-                : "bg-[var(--s3)] text-[var(--fg)]",
-            )}
+            className="nara-focus-inset inline-flex min-h-9 items-center gap-1.5 rounded-[var(--r-md)] bg-[var(--s3)] px-3 text-[length:var(--t-ui)] font-medium text-[var(--fg)] disabled:bg-[var(--s2)] disabled:text-[var(--fg4)]"
           >
             <Square className="size-3 fill-current" aria-hidden="true" />
             <span>{state === "stopping" ? "멈추는 중..." : `${targetLabel} 멈추기`}</span>

@@ -349,7 +349,7 @@ export function ConfigFileEditor({
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>{t("ambient.cancel")}</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => remove.mutate()}>
+            <AlertDialogAction onClick={() => remove.mutate()}>
               {t("common.delete")}
             </AlertDialogAction>
           </AlertDialogFooter>
