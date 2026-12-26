@@ -1580,7 +1580,7 @@ fn check_gpui_vertical_crush(
     added_lines: &BTreeSet<usize>,
     violations: &mut Vec<Violation>,
 ) {
-    if !path.starts_with("experiments/desk-gpui/crates/desk-gpui/src/") || is_test_path(path) {
+    if !is_gpui_ui_crate_src_path(path) || is_test_path(path) {
         return;
     }
 
@@ -2357,7 +2357,7 @@ fn is_external_ref_target_path(path: &str) -> bool {
     if is_test_path(path) {
         return false;
     }
-    if path.starts_with("experiments/desk-gpui/crates/desk-gpui/src/") {
+    if is_gpui_ui_crate_src_path(path) {
         return !is_gpui_non_ui_host_file(path);
     }
     if path.starts_with("mobile/") {
@@ -2367,18 +2367,14 @@ fn is_external_ref_target_path(path: &str) -> bool {
 }
 
 fn is_gpui_non_ui_host_file(path: &str) -> bool {
-    let file_name = Path::new(path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
     matches!(
-        file_name,
-        "cli.rs"
-            | "backend.rs"
-            | "bench.rs"
-            | "server_host.rs"
-            | "remote_attach.rs"
-            | "chat_transport.rs"
+        path,
+        "experiments/desk-gpui/crates/desk-gpui/src/cli.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/backend.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/bench.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/server_host.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/remote_attach.rs"
+            | "experiments/desk-gpui/crates/desk-gpui/src/chat_transport.rs"
     )
 }
 

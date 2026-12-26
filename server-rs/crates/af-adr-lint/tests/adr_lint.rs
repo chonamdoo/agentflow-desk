@@ -2846,6 +2846,62 @@ fn gpui_multicrate_design_value_and_ssot_boundaries() {
     );
 }
 
+#[test]
+fn gpui_vertical_crush_and_external_refs_cover_multicrate_and_block_backend_bypass() {
+    let crush_body = "pub fn row() { let _ = div().flex().child(div().min_w_0().child(\"t\")).child(div().flex_shrink_0()); }";
+    for path in [
+        "experiments/desk-gpui/crates/desk-ui-kit/src/card.rs",
+        "experiments/desk-gpui/crates/desk-pane-chat/src/card.rs",
+        "experiments/desk-gpui/crates/desk-pane-chat/src/backend.rs",
+    ] {
+        let diff = make_added_file_diff(path, crush_body);
+        assert!(
+            has_rule(
+                &lint_diff_text(&diff, false),
+                "ADR-0001-GPUI-VERTICAL-CRUSH"
+            ),
+            "expected ADR-0001-GPUI-VERTICAL-CRUSH for {path}"
+        );
+    }
+    let proto_crush = make_added_file_diff(
+        "experiments/desk-gpui/crates/desk-protocol/src/card.rs",
+        crush_body,
+    );
+    assert!(!has_rule(
+        &lint_diff_text(&proto_crush, false),
+        "ADR-0001-GPUI-VERTICAL-CRUSH"
+    ));
+
+    let ext_ref_body = "pub fn label() -> &'static str { \"CodeDen\" }";
+    for path in [
+        "experiments/desk-gpui/crates/desk-ui-kit/src/view.rs",
+        "experiments/desk-gpui/crates/desk-pane-chat/src/view.rs",
+        "experiments/desk-gpui/crates/desk-pane-chat/src/backend.rs",
+    ] {
+        let diff = make_added_file_diff(path, ext_ref_body);
+        assert!(
+            has_rule(
+                &lint_diff_text(&diff, false),
+                "ADR-0008-NO-EXTERNAL-REF-NAMES"
+            ),
+            "expected ADR-0008-NO-EXTERNAL-REF-NAMES for {path}"
+        );
+    }
+    for exempt in [
+        "experiments/desk-gpui/crates/desk-protocol/src/lib.rs",
+        "experiments/desk-gpui/crates/desk-gpui/src/backend.rs",
+    ] {
+        let diff = make_added_file_diff(exempt, ext_ref_body);
+        assert!(
+            !has_rule(
+                &lint_diff_text(&diff, false),
+                "ADR-0008-NO-EXTERNAL-REF-NAMES"
+            ),
+            "expected {exempt} exempt from ADR-0008-NO-EXTERNAL-REF-NAMES"
+        );
+    }
+}
+
 fn gpui_pane_diff(added_body: &str) -> String {
     format!(
         "diff --git a/{GPUI_PANE} b/{GPUI_PANE}\n--- a/{GPUI_PANE}\n+++ b/{GPUI_PANE}\n@@ -1,3 +1,6 @@\n fn legacy() -> Div {{\n     div().p(px(12.0)).gap_1()\n }}\n+fn fresh() -> Div {{\n+    {added_body}\n+}}\n"
@@ -3702,6 +3758,7 @@ fn design_token_baseline_scans_sibling_gpui_crates_and_rejects_fake_theme() {
     let pane_view = "experiments/desk-gpui/crates/desk-pane-chat/src/view.rs";
     let fake_theme = "experiments/desk-gpui/crates/desk-pane-chat/src/theme.rs";
     let ui_kit_theme = "experiments/desk-gpui/crates/desk-ui-kit/src/theme.rs";
+    let protocol_lib = "experiments/desk-gpui/crates/desk-protocol/src/lib.rs";
     let repo = token_repo(
         "token-multicrate",
         Some(&token_baseline_json(&[(TOKEN_PANE, [1, 0, 0, 1])])),
@@ -3715,7 +3772,14 @@ fn design_token_baseline_scans_sibling_gpui_crates_and_rejects_fake_theme() {
         ui_kit_theme,
         "pub fn ok() -> Div { div().bg(rgb(0x112233)) }\n",
     );
-    run_git_cmd(repo.path(), &["add", pane_view, fake_theme, ui_kit_theme]);
+    repo.write(
+        protocol_lib,
+        "pub fn proto() -> Div { div().bg(rgb(0x112233)) }\n",
+    );
+    run_git_cmd(
+        repo.path(),
+        &["add", pane_view, fake_theme, ui_kit_theme, protocol_lib],
+    );
 
     let out = check_tokens(&repo);
     assert_eq!(out.status.code(), Some(1));
@@ -3729,6 +3793,7 @@ fn design_token_baseline_scans_sibling_gpui_crates_and_rejects_fake_theme() {
         "{stderr}"
     );
     assert!(!stderr.contains(ui_kit_theme), "{stderr}");
+    assert!(!stderr.contains(protocol_lib), "{stderr}");
 }
 
 #[test]
@@ -3743,7 +3808,7 @@ fn design_token_baseline_fails_fast_without_the_source_tree() {
     assert_eq!(out.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&out.stderr)
-            .contains("no tracked .rs files under experiments/desk-gpui/crates/desk-gpui/src"),
+            .contains("no tracked .rs files under experiments/desk-gpui/crates"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );

@@ -10,13 +10,7 @@ use crate::diff::DiffSource;
 use crate::lexer::{Language, lex_source};
 
 pub const BASELINE_PATH: &str = "experiments/desk-gpui/design-token-baseline.json";
-const SCAN_ROOTS: [&str; 5] = [
-    "experiments/desk-gpui/crates/desk-gpui/src",
-    "experiments/desk-gpui/crates/desk-ui-kit/src",
-    "experiments/desk-gpui/crates/desk-pane-chat/src",
-    "experiments/desk-gpui/crates/desk-pane-bots/src",
-    "experiments/desk-gpui/crates/desk-pane-ops/src",
-];
+const SCAN_ROOT: &str = "experiments/desk-gpui/crates";
 const FILES_KEY: &str = "files";
 
 pub type TokenCounts = BTreeMap<String, PatternCounts>;
@@ -28,18 +22,23 @@ pub enum Snapshot {
 }
 
 pub fn count_tree(repo_root: &Path, snapshot: Snapshot) -> Result<TokenCounts, String> {
-    let mut args = vec!["-c", "core.quotepath=false", "ls-files", "-z", "--"];
-    args.extend(SCAN_ROOTS);
-    let listing = run_git(repo_root, &args)?;
+    let listing = run_git(
+        repo_root,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "ls-files",
+            "-z",
+            "--",
+            SCAN_ROOT,
+        ],
+    )?;
     let rel_paths: Vec<&str> = listing
         .split('\0')
         .filter(|path| path.ends_with(".rs"))
         .collect();
     if rel_paths.is_empty() {
-        return Err(format!(
-            "no tracked .rs files under {}",
-            SCAN_ROOTS.join(", ")
-        ));
+        return Err(format!("no tracked .rs files under {SCAN_ROOT}"));
     }
     let mut counts = TokenCounts::new();
     for rel_path in rel_paths {
@@ -424,8 +423,7 @@ fn renamed_sources(
     if snapshot == Snapshot::Index {
         args.push("--cached");
     }
-    args.extend([base_ref, "--"]);
-    args.extend(SCAN_ROOTS);
+    args.extend([base_ref, "--", SCAN_ROOT]);
     let output = run_git(repo_root, &args)?;
     let mut fields = output.split('\0').filter(|field| !field.is_empty());
     let mut renames = BTreeMap::new();
