@@ -1574,8 +1574,8 @@ public struct BotLiveRunView: View {
                         runStartedAt = Date()
                         lastEventAt = Date()
                         lastSubmittedModel = selectedModel
-                        onSendPrompt(draft, selectedModel, pendingAttachments, deepDrill)
                         composerFocused = false
+                        onSendPrompt(draft, selectedModel, pendingAttachments, deepDrill)
                     }
                 )
                 .composerMaterialPicker(isPresented: $choosingMaterial, access: materialAccess)
