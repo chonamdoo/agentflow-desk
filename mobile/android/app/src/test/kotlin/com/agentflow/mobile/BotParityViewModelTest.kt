@@ -401,7 +401,7 @@ class BotParityViewModelTest {
             stored = items.map {
                 BotDashboardDecisionItem(requireNotNull(it.itemId), it.title, it.reason, it.status, it.evidenceLinks, 2L)
             }
-            version = "v${writes.size + 1}"
+            storedVersion = "v${writes.size + 1}"
             return Result.success(stored)
         }
     }
@@ -841,11 +841,14 @@ class BotParityViewModelTest {
         advanceUntilIdle()
 
         assertEquals(listOf("v1"), repo.sentVersions)
-        assertEquals("그 사이 다른 기기에서 결정 항목이 바뀌었어요. 최신 목록을 불러왔어요.", vm.state.value.dashboardError)
+        assertEquals(
+            "그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 보고 다시 눌러 주세요.",
+            vm.state.value.dashboardError,
+        )
         assertFalse(vm.state.value.dashboardRevoked)
 
         repo.writeFailure = null
-        repo.version = "v9"
+        repo.storedVersion = "v9"
         vm.confirmDecision(shownDecisions(vm).single())
         advanceUntilIdle()
 

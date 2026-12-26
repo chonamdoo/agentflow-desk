@@ -183,7 +183,6 @@ data class DashboardResponseDto(
     val freshness: String? = null,
     val stale: Boolean? = null,
     val completionTruth: String? = null,
-    val decisionsVersion: String? = null,
 )
 
 @Serializable

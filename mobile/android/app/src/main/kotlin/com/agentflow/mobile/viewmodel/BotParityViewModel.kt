@@ -610,15 +610,6 @@ class BotParityViewModel private constructor(
                             ) ?: current.dashboard,
                         )
                     }
-                    val refreshedVersion = repository.loadDashboard(host, botId).getOrNull()?.decisionsVersion
-                    if (refreshedVersion != null && isCurrentBinding(expectedBinding, host, botId)) {
-                        _state.update { current ->
-                            val active = current.dashboard as? BotDashboardSnapshot.Active
-                            current.copy(
-                                dashboard = active?.copy(decisionsVersion = refreshedVersion) ?: current.dashboard,
-                            )
-                        }
-                    }
                 }
             } finally {
                 if (isCurrentBinding(expectedBinding, host, botId)) {
