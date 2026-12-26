@@ -176,8 +176,6 @@ public enum UserFacingCopy {
             return "이 요청은 데스크톱에서 직접 확인해야 합니다."
         case "action_unavailable":
             return "작업 상태가 바뀌어 실행하지 않았어요. 새 상태를 확인해 주세요."
-        case "owner_approval_required":
-            return "이 기기의 권한으로는 실행할 수 없어요."
         case "biometric_verification_required":
             return "모바일에서 승인하려면 Face ID 확인이 필요합니다."
         case "mobile_readonly", "mobile_scope_denied":
