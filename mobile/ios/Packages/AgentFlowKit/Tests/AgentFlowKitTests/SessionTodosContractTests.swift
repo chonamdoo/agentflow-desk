@@ -1,5 +1,6 @@
 @testable import AgentFlowData
 @testable import AgentFlowDomain
+@testable import AgentFlowFeatures
 import Foundation
 import XCTest
 
@@ -179,5 +180,72 @@ final class SessionTodosContractTests: XCTestCase {
         """
         let nullEditorItem = try JSONDecoder().decode(SessionWorkItemDTO.self, from: Data(nullEditorJSON.utf8)).toDomain()
         XCTAssertNil(nullEditorItem.lastEditor)
+    }
+
+    @MainActor
+    func testCardDeckUsesActiveTodoPlanStateAndHidesLegacyFallbackOnActiveAndCleared() {
+        let legacyList = SessionReportedTodoList(
+            id: "legacy-1",
+            turnId: "t-old",
+            status: "in_progress",
+            todos: [
+                SessionReportedTodoEntry(id: "old-1", text: "예전 보고 항목", status: .inProgress)
+            ]
+        )
+
+        let neverEmittedState = ProjectSessionState(
+            sessionId: "s-1",
+            reportedTodoLists: [legacyList],
+            activeTodoPlan: nil
+        )
+        let neverEmittedTodo = ProjectSessionView.deckEntries(state: neverEmittedState, isTurnInFlight: false)
+            .first { $0.id == "todo" }
+        XCTAssertEqual(neverEmittedTodo?.title, "할 일 0/1")
+        XCTAssertEqual(neverEmittedTodo?.detail, "예전 보고 항목")
+
+        let activePlan = ActiveTodoPlan(
+            planId: "p-active",
+            rootThreadId: "thr-1",
+            generation: 1,
+            planRevision: 4,
+            active: true,
+            source: .nativeTool,
+            turnId: "t-2",
+            lastSeq: 12,
+            entries: [
+                ActiveTodoPlanEntry(entryId: "e-1", position: 0, text: "계약 정리", status: .completed),
+                ActiveTodoPlanEntry(entryId: "e-2", position: 1, text: "시뮬레이터 캡처", status: .inProgress)
+            ]
+        )
+        let activeState = ProjectSessionState(
+            sessionId: "s-1",
+            reportedTodoLists: [legacyList],
+            activeTodoPlan: activePlan
+        )
+        let activeTodo = ProjectSessionView.deckEntries(state: activeState, isTurnInFlight: false)
+            .first { $0.id == "todo" }
+        XCTAssertEqual(activeTodo?.title, "할 일 1/2")
+        XCTAssertEqual(activeTodo?.detail, "시뮬레이터 캡처")
+
+        let clearedPlan = ActiveTodoPlan(
+            planId: "p-cleared",
+            rootThreadId: "thr-1",
+            generation: 1,
+            planRevision: 5,
+            active: false,
+            source: .fallbackMcp,
+            turnId: "t-3",
+            lastSeq: 15,
+            entries: []
+        )
+        let clearedState = ProjectSessionState(
+            sessionId: "s-1",
+            reportedTodoLists: [legacyList],
+            activeTodoPlan: clearedPlan
+        )
+        XCTAssertFalse(
+            ProjectSessionView.deckEntries(state: clearedState, isTurnInFlight: false)
+                .contains { $0.id == "todo" }
+        )
     }
 }

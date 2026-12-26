@@ -316,7 +316,7 @@ public struct SessionWorkItemsSectionView: View {
     }
 
     @State private var viewModel = SessionWorkItemsViewModel()
-    @State private var isExpanded = false
+    @State private var isExpanded: Bool
     @State private var showingCreateSheet = false
     @State private var showingHistorySheet = false
     @State private var pendingVerifyItem: SessionWorkItem?
@@ -331,6 +331,7 @@ public struct SessionWorkItemsSectionView: View {
         authContextKey: String? = nil,
         canMutate: Bool,
         refreshTrigger: UInt64 = 0,
+        initiallyExpanded: Bool = false,
         repository: (any SessionWorkItemsRepository)?
     ) {
         self.sessionId = sessionId
@@ -338,6 +339,7 @@ public struct SessionWorkItemsSectionView: View {
         self.authContextKey = authContextKey
         self.canMutate = canMutate
         self.refreshTrigger = refreshTrigger
+        self._isExpanded = State(initialValue: initiallyExpanded)
         self.repository = repository
     }
 

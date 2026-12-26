@@ -582,14 +582,14 @@ public struct ProjectSessionView: View {
         }
     }
 
-    private struct DeckEntry: Identifiable {
+    struct DeckEntry: Identifiable, Equatable {
         let id: String
         let icon: String
         let title: String
         let detail: String?
     }
 
-    private func deckEntries(state: ProjectSessionState, isTurnInFlight: Bool) -> [DeckEntry] {
+    static func deckEntries(state: ProjectSessionState, isTurnInFlight: Bool) -> [DeckEntry] {
         var entries: [DeckEntry] = []
         if isTurnInFlight {
             entries.append(
@@ -601,15 +601,29 @@ public struct ProjectSessionView: View {
                 )
             )
         }
-        if let latestTodo = state.reportedTodoLists.last, latestTodo.totalCount > 0 {
+        switch ActiveTodoPlanState(state.activeTodoPlan) {
+        case .active(let plan):
             entries.append(
                 DeckEntry(
                     id: "todo",
                     icon: "checklist",
-                    title: "할 일 \(latestTodo.completedCount)/\(latestTodo.totalCount)",
-                    detail: latestTodo.todos.first { $0.status != .completed }?.text
+                    title: "할 일 \(plan.completedCount)/\(plan.totalCount)",
+                    detail: plan.entries.first { $0.status != .completed }?.text
                 )
             )
+        case .cleared:
+            break
+        case .neverEmitted:
+            if let latestTodo = state.reportedTodoLists.last, latestTodo.totalCount > 0 {
+                entries.append(
+                    DeckEntry(
+                        id: "todo",
+                        icon: "checklist",
+                        title: "할 일 \(latestTodo.completedCount)/\(latestTodo.totalCount)",
+                        detail: latestTodo.todos.first { $0.status != .completed }?.text
+                    )
+                )
+            }
         }
         let runningSubagents = state.observedSubagents.filter { $0.status == .running }
         if !runningSubagents.isEmpty {
@@ -634,7 +648,7 @@ public struct ProjectSessionView: View {
     ) -> some View {
         let hasPendingQuestion = state.userQuestions.contains(where: state.acceptsQuestionInput)
         if !disconnected && !hasPendingQuestion {
-            let entries = deckEntries(state: state, isTurnInFlight: isTurnInFlight)
+            let entries = Self.deckEntries(state: state, isTurnInFlight: isTurnInFlight)
             if let head = entries.first {
                 let extra = entries.count - 1
                 let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
