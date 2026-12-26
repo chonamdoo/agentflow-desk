@@ -353,6 +353,39 @@ pub fn run() {
             let drawn = probe.lock().expect("read progress probe").clone();
             let badge = drawn.get("bots-room-replies").expect("reply count badge");
             assert!(badge.size.width > px(0.) && badge.size.height > px(0.));
+            let room_badges = drawn.get("bots-room-badges").expect("room header badges");
+            let room_controls = drawn
+                .get("bots-room-controls")
+                .expect("room header controls");
+            let badges_w = f32::from(room_badges.size.width);
+            let badges_h = f32::from(room_badges.size.height);
+            let controls_w = f32::from(room_controls.size.width);
+            let controls_h = f32::from(room_controls.size.height);
+            assert!(
+                badges_w >= 24.0 && badges_h > 0.0 && badges_h <= 80.0,
+                "room header badges crushed or collapsed: w={badges_w:.1} h={badges_h:.1}"
+            );
+            assert!(
+                controls_w >= 24.0 && controls_h > 0.0 && controls_h <= 80.0,
+                "room header controls crushed or collapsed: w={controls_w:.1} h={controls_h:.1}"
+            );
+            let overlap_x = room_badges
+                .left()
+                .max(room_controls.left())
+                < room_badges.right().min(room_controls.right());
+            let overlap_y = room_badges
+                .top()
+                .max(room_controls.top())
+                < room_badges.bottom().min(room_controls.bottom());
+            assert!(
+                !(overlap_x && overlap_y),
+                "room header badges and controls overlap: badges={room_badges:?} controls={room_controls:?}"
+            );
+            assert!(
+                f32::from(room_badges.right()) <= VIEWPORT_W + 1.0
+                    && f32::from(room_controls.right()) <= VIEWPORT_W + 1.0,
+                "room header clipped past viewport: badges={room_badges:?} controls={room_controls:?}"
+            );
             println!(
                 "REPLY_PROGRESS_MEASURE|confirmed={}|total={}|badge={:?}",
                 progress.confirmed(),

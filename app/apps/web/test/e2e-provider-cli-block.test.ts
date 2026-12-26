@@ -65,6 +65,36 @@ describe("e2e provider CLI block", () => {
     expect(() => serverProviderClis(runDir)).toThrow("2 adapters, 1 CLI names, 1 ids");
   });
 
+  it("ignores cfg(test) modules while keeping real binary_name after cfg(test) methods", () => {
+    writeProviderSource(runDir, ["Zephyr"], ["zephyr"]);
+    writeFileSync(
+      join(runDir, "af-desk-server/src/providers/mod.rs"),
+      [
+        "supported_providers! {",
+        "    Zephyr => ZephyrAdapter,",
+        "}",
+        "#[cfg(test)]",
+        "pub(crate) mod tests {",
+        '    fn fixture() { let _ = Adapter { binary_name: "next-cli" }; }',
+        "}",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(runDir, "af-desk-server/src/providers/zephyr.rs"),
+      [
+        "impl ZephyrAdapter {",
+        "    #[cfg(test)]",
+        "    pub(super) fn helper() -> bool { true }",
+        "}",
+        '    binary_name: "zephyr-cli",',
+        "",
+      ].join("\n"),
+    );
+
+    expect(serverProviderClis(runDir)).toEqual({ ids: ["zephyr"], binaryNames: ["zephyr-cli"] });
+  });
+
   it("keeps a test's own fake CLIs first and every outside folder behind the stubs", () => {
     const fake = join(runDir, "fake-bin");
     const env = blockProviderClis(

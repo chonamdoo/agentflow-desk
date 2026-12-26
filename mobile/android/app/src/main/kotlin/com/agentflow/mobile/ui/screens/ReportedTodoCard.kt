@@ -29,6 +29,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
@@ -36,8 +37,11 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.ActiveTodoPlan
 import com.agentflow.mobile.core.model.ReportedTodoList
 import com.agentflow.mobile.core.model.ReportedTodoStatus
+import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.core.model.TodoOuterTurnState
 
 internal enum class TodoMarkerKind { OPEN, RUNNING, BLOCKED, DONE }
 
@@ -45,6 +49,81 @@ internal fun LazyListScope.reportedTodoItem(todoList: ReportedTodoList?, onOpenL
     if (todoList == null || todoList.todos.isEmpty()) return
     item(key = "session-reported-todo") {
         ReportedTodoCard(todoList = todoList, onOpenList = onOpenList)
+    }
+}
+
+internal fun LazyListScope.activeTodoPlanItem(
+    plan: ActiveTodoPlan?,
+    outerTurnState: TodoOuterTurnState = TodoOuterTurnState.ACTIVE,
+    onOpenList: () -> Unit,
+) {
+    if (plan == null) return
+    item(key = "session-active-todo-plan") {
+        ActiveTodoPlanCard(plan = plan, outerTurnState = outerTurnState, onOpenList = onOpenList)
+    }
+}
+
+@Composable
+internal fun ActiveTodoPlanCard(
+    plan: ActiveTodoPlan,
+    outerTurnState: TodoOuterTurnState = TodoOuterTurnState.ACTIVE,
+    onOpenList: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    if (plan.isExplicitClear) {
+        DsCard(modifier = Modifier.testTag("active_todo_plan_cleared")) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "AI 계획이 비워졌어요",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg2,
+                    modifier = Modifier.weight(1f),
+                )
+                TodoLinkButton(
+                    label = "목록",
+                    onClick = onOpenList,
+                    trailingIcon = DsIcons.Chevron,
+                    modifier = Modifier.testTag("reported_todo_open_list"),
+                )
+            }
+        }
+        return
+    }
+    DsCard(modifier = Modifier.testTag("reported_todo_card")) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "할 일 ${plan.completedCount}/${plan.activeCount}",
+                style = MaterialTheme.typography.titleSmall,
+                color = tokens.fg,
+                modifier = Modifier.weight(1f).semantics { heading() },
+            )
+            if (outerTurnState != TodoOuterTurnState.ACTIVE) {
+                StatusPill(
+                    text = outerTurnState.labelKo,
+                    tone = if (outerTurnState == TodoOuterTurnState.INTERRUPTED) StatusTone.NEEDS else StatusTone.IDLE,
+                    modifier = Modifier.testTag("active_todo_outer_turn_badge"),
+                )
+            }
+            TodoLinkButton(
+                label = "목록",
+                onClick = onOpenList,
+                trailingIcon = DsIcons.Chevron,
+                modifier = Modifier.testTag("reported_todo_open_list"),
+            )
+        }
+        Column {
+            plan.entries.forEachIndexed { index, entry ->
+                TodoStepRow(index = index, text = entry.text, status = entry.status)
+            }
+        }
     }
 }
 
@@ -72,40 +151,46 @@ private fun ReportedTodoCard(todoList: ReportedTodoList, onOpenList: () -> Unit)
         }
         Column {
             todoList.todos.forEachIndexed { index, todo ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = AgentFlowSpacing.s7u)
-                        .semantics(mergeDescendants = true) { stateDescription = todo.status.labelKo }
-                        .testTag("reported_todo_row_$index"),
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TodoMarker(
-                        when (todo.status) {
-                            ReportedTodoStatus.COMPLETED -> TodoMarkerKind.DONE
-                            ReportedTodoStatus.IN_PROGRESS -> TodoMarkerKind.RUNNING
-                            ReportedTodoStatus.PENDING,
-                            ReportedTodoStatus.CANCELLED,
-                            ReportedTodoStatus.UNKNOWN,
-                            -> TodoMarkerKind.OPEN
-                        },
-                    )
-                    Text(
-                        text = todo.text,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (todo.status == ReportedTodoStatus.PENDING) tokens.fg2 else tokens.fg,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (todo.status != ReportedTodoStatus.PENDING) {
-                        Text(
-                            text = todo.status.labelKo,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = tokens.fg2,
-                        )
-                    }
-                }
+                TodoStepRow(index = index, text = todo.text, status = todo.status)
             }
+        }
+    }
+}
+
+@Composable
+private fun TodoStepRow(index: Int, text: String, status: ReportedTodoStatus) {
+    val tokens = AgentFlowTokens.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = AgentFlowSpacing.s7u)
+            .semantics(mergeDescendants = true) { stateDescription = status.labelKo }
+            .testTag("reported_todo_row_$index"),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TodoMarker(
+            when (status) {
+                ReportedTodoStatus.COMPLETED -> TodoMarkerKind.DONE
+                ReportedTodoStatus.IN_PROGRESS -> TodoMarkerKind.RUNNING
+                ReportedTodoStatus.PENDING,
+                ReportedTodoStatus.CANCELLED,
+                ReportedTodoStatus.UNKNOWN,
+                -> TodoMarkerKind.OPEN
+            },
+        )
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (status == ReportedTodoStatus.PENDING) tokens.fg2 else tokens.fg,
+            modifier = Modifier.weight(1f),
+        )
+        if (status != ReportedTodoStatus.PENDING) {
+            Text(
+                text = status.labelKo,
+                style = MaterialTheme.typography.labelMedium,
+                color = tokens.fg2,
+            )
         }
     }
 }
