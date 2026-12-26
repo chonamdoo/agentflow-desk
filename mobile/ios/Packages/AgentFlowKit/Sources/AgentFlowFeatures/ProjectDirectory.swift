@@ -386,12 +386,14 @@ struct AddProjectForm: View {
         store: ProjectsStore,
         connection: ConnectionStore,
         onRefresh: @escaping () -> Void,
-        onOpen: @escaping (String) -> Void
+        onOpen: @escaping (String) -> Void,
+        initialName: String = ""
     ) {
         self.store = store
         self.connection = connection
         self.onRefresh = onRefresh
         self.onOpen = onOpen
+        _name = State(initialValue: initialName)
     }
 
     @State private var name = ""

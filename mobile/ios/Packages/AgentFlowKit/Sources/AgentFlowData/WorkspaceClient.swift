@@ -123,6 +123,8 @@ package struct WorkspaceClient: Sendable {
         case DomainError.serverRefused(let rawCode, let message):
             let code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             switch code {
+            case "invalid_request":
+                return "입력한 요청 형식이 올바르지 않아요. 프로젝트 이름과 저장 위치를 다시 확인해 주세요."
             case "invalid_project_name":
                 return "프로젝트 이름을 다시 정해 주세요. 비우거나 점(.)으로 시작하거나 /, \\, .., 줄바꿈을 넣을 수 없고 255바이트까지 쓸 수 있어요."
             case "project_folder_unavailable":
@@ -131,8 +133,12 @@ package struct WorkspaceClient: Sendable {
                 return "같은 이름의 폴더가 이미 있어요. 목록을 다시 읽어 이미 생겼는지 확인해 주세요."
             case "git_not_found":
                 return "Desk 컴퓨터에 Git이 없어 프로젝트를 만들 수 없어요. Git을 설치한 뒤 다시 시도해 주세요."
+            case "git_init_failed":
+                return "빈 폴더의 Git 저장소를 준비하지 못했어요. 저장 위치 권한과 Git 상태를 확인한 뒤 다시 시도해 주세요."
             case "project_add_restricted":
                 return "이 기기는 정해진 프로젝트만 쓸 수 있어 새 프로젝트를 만들 수 없어요. 컴퓨터에서 추가해 주세요."
+            case "mobile_readonly", "readonly_forbidden":
+                return "보기 전용으로 연결된 기기에서는 빈 프로젝트를 만들 수 없어요. 권한이 있는 기기에서 다시 시도해 주세요."
             case "forbidden", "owner_approval_required":
                 return "권한이 없어 빈 프로젝트를 만들 수 없어요. 읽기 전용이 아닌 연결인지 확인해 주세요."
             case "project_add_failed", "kit_upgrade_blocked":

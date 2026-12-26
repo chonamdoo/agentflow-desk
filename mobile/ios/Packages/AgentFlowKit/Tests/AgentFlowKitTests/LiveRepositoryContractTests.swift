@@ -2655,4 +2655,77 @@ extension LiveRepositoryContractTests {
         XCTAssertEqual(outcome.refusalCode, "remote_unreachable")
         XCTAssertTrue(outcome.message.contains("결과를 확인하고 있어요"))
     }
+
+    func testCreateEmptySendsNormalizedParentAndHandlesReceiptFailures() async throws {
+        let (repo, profiles) = try await makeRepository()
+        let activeProfile = await profiles.activeProfile()
+        let active = try XCTUnwrap(activeProfile)
+        let workspace = repo.workspace(for: active)
+        let route = "/api/projects/empty"
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(url.path, route)
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
+            let name = body["name"] as? String
+            if name == "alpha" {
+                XCTAssertNil(body["parentDir"])
+            } else if name == "beta" {
+                XCTAssertEqual(body["parentDir"] as? String, "/tmp/custom")
+            }
+            let payload: String
+            switch name {
+            case "timeout":
+                payload = #"{"timedOut":true}"#
+            case "dup":
+                payload = #"{"code":1,"error":{"code":"project_folder_exists","message":"already exists"}}"#
+            case "blocked":
+                payload = #"{"code":0,"registration":{"project":{"id":"p-2","path":"/tmp/blocked"},"kit":{"action":"blocked"}}}"#
+            default:
+                payload = #"{"code":0,"registration":{"project":{"id":"p-1","path":"/tmp/alpha"},"kit":{"action":"ok"}}}"#
+            }
+            return (try self.response(url, 200), Data(payload.utf8))
+        }
+
+        let created = try await workspace.createEmpty(name: "alpha", parentDir: "   ")
+        XCTAssertEqual(created, WorkspaceClient.CreatedEmptyProject(id: "p-1", path: "/tmp/alpha"))
+        _ = try await workspace.createEmpty(name: "beta", parentDir: " /tmp/custom ")
+
+        do {
+            _ = try await workspace.createEmpty(name: "timeout")
+            XCTFail("Expected timedOut refusal")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "project_add_failed")
+        }
+
+        do {
+            _ = try await workspace.createEmpty(name: "dup")
+            XCTFail("Expected project_folder_exists")
+        } catch {
+            XCTAssertTrue(WorkspaceClient.isProjectFolderExists(error))
+        }
+
+        do {
+            _ = try await workspace.createEmpty(name: "blocked")
+            XCTFail("Expected kit_upgrade_blocked")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "kit_upgrade_blocked")
+        }
+
+        let readonly = RemoteHostProfile(
+            id: "https://ro-desk.tail.ts.net",
+            label: "RO",
+            baseURL: try XCTUnwrap(URL(string: "https://ro-desk.tail.ts.net")),
+            scope: .readonly
+        )
+        try await profiles.saveProfile(readonly, bearerToken: "ro_token")
+        _ = try await profiles.selectProfile(id: readonly.id)
+        let beforeCount = MockDeskURLProtocol.recordedRequests().count
+        do {
+            _ = try await repo.workspace(for: readonly).createEmpty(name: "ro")
+            XCTFail("Expected readonly refusal")
+        } catch {}
+        XCTAssertEqual(MockDeskURLProtocol.recordedRequests().count, beforeCount)
+    }
 }

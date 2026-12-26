@@ -9,18 +9,20 @@ import XCTest
 
 @MainActor
 final class EmptyProjectFormTests: XCTestCase {
-    private let route = "POST /api/projects/empty"
-
     func testEmptyProjectErrorMessagesMapEveryServerCodeAndFallback() {
         let folderExists = DomainError.serverRefused(code: " PROJECT_FOLDER_EXISTS ", message: "exists")
         XCTAssertTrue(WorkspaceClient.isProjectFolderExists(folderExists))
         XCTAssertFalse(WorkspaceClient.isProjectFolderExists(DomainError.serverRefused(code: "invalid_project_name", message: "bad")))
 
+        XCTAssertTrue(WorkspaceClient.emptyProjectErrorMessage(for: DomainError.serverRefused(code: "invalid_request", message: "")).contains("요청 형식"))
         XCTAssertTrue(WorkspaceClient.emptyProjectErrorMessage(for: DomainError.serverRefused(code: "invalid_project_name", message: "")).contains("프로젝트 이름"))
         XCTAssertTrue(WorkspaceClient.emptyProjectErrorMessage(for: DomainError.serverRefused(code: "project_folder_unavailable", message: "")).contains("폴더를 만들 수 없어요"))
         XCTAssertTrue(WorkspaceClient.emptyProjectErrorMessage(for: folderExists).contains("이미 있어요"))
-        XCTAssertTrue(WorkspaceClient.emptyProjectErrorMessage(for: DomainError.serverRefused(code: "git_not_found", message: "")).contains("Git"))
+        XCTAssertTrue(WorkspaceClient.emptyProjectErrorMessage(for: DomainError.serverRefused(code: "git_not_found", message: "")).contains("Git이 없어"))
+        XCTAssertTrue(WorkspaceClient.emptyProjectErrorMessage(for: DomainError.serverRefused(code: "git_init_failed", message: "")).contains("Git 저장소를 준비하지 못했어요"))
         XCTAssertTrue(WorkspaceClient.emptyProjectErrorMessage(for: DomainError.serverRefused(code: "project_add_restricted", message: "")).contains("정해진 프로젝트"))
+        XCTAssertTrue(WorkspaceClient.emptyProjectErrorMessage(for: DomainError.serverRefused(code: "mobile_readonly", message: "")).contains("보기 전용"))
+        XCTAssertTrue(WorkspaceClient.emptyProjectErrorMessage(for: DomainError.serverRefused(code: "readonly_forbidden", message: "")).contains("보기 전용"))
         XCTAssertTrue(WorkspaceClient.emptyProjectErrorMessage(for: DomainError.serverRefused(code: "forbidden", message: "")).contains("권한"))
         XCTAssertTrue(WorkspaceClient.emptyProjectErrorMessage(for: DomainError.serverRefused(code: "owner_approval_required", message: "")).contains("권한"))
         XCTAssertEqual(
@@ -40,59 +42,6 @@ final class EmptyProjectFormTests: XCTestCase {
         XCTAssertTrue(WorkspaceClient.emptyProjectErrorMessage(for: DomainError.noActiveProfile).contains("연결된"))
     }
 
-    func testCreateEmptySendsNormalizedParentAndHandlesReceiptFailures() async throws {
-        let desk = try await ScreenActionDesk(scope: .standard)
-        let workspace = desk.repository.workspace(for: desk.profile)
-
-        desk.server.reply(route, #"{"code":0,"registration":{"project":{"id":"p-1","path":"/tmp/alpha"},"kit":{"action":"ok"}}}"#)
-        let created = try await workspace.createEmpty(name: "alpha", parentDir: "   ")
-        XCTAssertEqual(created, WorkspaceClient.CreatedEmptyProject(id: "p-1", path: "/tmp/alpha"))
-        let firstBody = try XCTUnwrap(
-            JSONSerialization.jsonObject(with: Data(try XCTUnwrap(desk.server.requests(route).first).body.utf8)) as? [String: Any]
-        )
-        XCTAssertEqual(firstBody["name"] as? String, "alpha")
-        XCTAssertNil(firstBody["parentDir"])
-
-        _ = try await workspace.createEmpty(name: "beta", parentDir: " /tmp/custom ")
-        let secondBody = try XCTUnwrap(
-            JSONSerialization.jsonObject(with: Data(try XCTUnwrap(desk.server.requests(route).last).body.utf8)) as? [String: Any]
-        )
-        XCTAssertEqual(secondBody["parentDir"] as? String, "/tmp/custom")
-
-        desk.server.reply(route, #"{"timedOut":true}"#)
-        do {
-            _ = try await workspace.createEmpty(name: "timeout")
-            XCTFail("Expected timedOut refusal")
-        } catch let error as DomainError {
-            guard case .serverRefused(let code, _) = error else { return XCTFail("Unexpected error: \(error)") }
-            XCTAssertEqual(code, "project_add_failed")
-        }
-
-        desk.server.reply(route, #"{"code":1,"error":{"code":"project_folder_exists","message":"already exists"}}"#)
-        do {
-            _ = try await workspace.createEmpty(name: "dup")
-            XCTFail("Expected project_folder_exists")
-        } catch {
-            XCTAssertTrue(WorkspaceClient.isProjectFolderExists(error))
-        }
-
-        desk.server.reply(route, #"{"code":0,"registration":{"project":{"id":"p-2","path":"/tmp/blocked"},"kit":{"action":"blocked"}}}"#)
-        do {
-            _ = try await workspace.createEmpty(name: "blocked")
-            XCTFail("Expected kit_upgrade_blocked")
-        } catch let error as DomainError {
-            guard case .serverRefused(let code, _) = error else { return XCTFail("Unexpected error: \(error)") }
-            XCTAssertEqual(code, "kit_upgrade_blocked")
-        }
-
-        let readonlyDesk = try await ScreenActionDesk(scope: .readonly)
-        do {
-            _ = try await readonlyDesk.repository.workspace(for: readonlyDesk.profile).createEmpty(name: "ro")
-            XCTFail("Expected readonly refusal")
-        } catch {}
-        XCTAssertTrue(readonlyDesk.server.requests(route).isEmpty)
-    }
-
     func testAddProjectFormRendersAt320InLightAndDark() async throws {
         let stdDesk = try await ScreenActionDesk(scope: .standard)
         let roDesk = try await ScreenActionDesk(scope: .readonly)
@@ -106,19 +55,41 @@ final class EmptyProjectFormTests: XCTestCase {
             reducer: ConnectionReducer()
         ) { _, _ in }
 
-        let stdScreen = HostedScreen(
+        let emptyStdScreen = HostedScreen(
             AddProjectForm(store: projects, connection: stdConn, onRefresh: {}, onOpen: { _ in }),
+            width: 320,
+            height: 680
+        )
+        emptyStdScreen.settle()
+        XCTAssertNotNil(emptyStdScreen.element("empty-project-name-input"))
+        XCTAssertFalse(emptyStdScreen.isEnabled("empty-project-create-button"))
+        emptyStdScreen.close()
+
+        let stdScreen = HostedScreen(
+            AddProjectForm(
+                store: projects,
+                connection: stdConn,
+                onRefresh: {},
+                onOpen: { _ in },
+                initialName: "우리 동네 지도"
+            ),
             width: 320,
             height: 680
         )
         defer { stdScreen.close() }
         stdScreen.settle()
-        XCTAssertNotNil(stdScreen.element("empty-project-name-input"))
         XCTAssertNotNil(stdScreen.element("empty-project-create-button"))
-        XCTAssertFalse(stdScreen.isEnabled("empty-project-create-button"))
+        XCTAssertTrue(stdScreen.isEnabled("empty-project-create-button"))
+        XCTAssertFalse(stdScreen.texts().contains { $0.contains("보기 전용으로 연결된 기기에서는") })
 
         let roScreen = HostedScreen(
-            AddProjectForm(store: projects, connection: roConn, onRefresh: {}, onOpen: { _ in }),
+            AddProjectForm(
+                store: projects,
+                connection: roConn,
+                onRefresh: {},
+                onOpen: { _ in },
+                initialName: "우리 동네 지도"
+            ),
             width: 320,
             height: 680
         )
@@ -126,6 +97,7 @@ final class EmptyProjectFormTests: XCTestCase {
         roScreen.settle()
         XCTAssertNotNil(roScreen.element("empty-project-create-button"))
         XCTAssertFalse(roScreen.isEnabled("empty-project-create-button"))
+        XCTAssertTrue(roScreen.texts().contains { $0.contains("보기 전용으로 연결된 기기에서는 프로젝트를 추가할 수 없어요.") })
 
         guard let outDir = ProcessInfo.processInfo.environment["AF_CAPTURE_EMPTY_PROJECT_DIR"],
               !outDir.isEmpty else {
@@ -135,7 +107,13 @@ final class EmptyProjectFormTests: XCTestCase {
 
         func capture(name: String, connection: ConnectionStore, scheme: ColorScheme) throws {
             let palette = AgentFlowPalette.resolved(for: scheme)
-            let root = AddProjectForm(store: projects, connection: connection, onRefresh: {}, onOpen: { _ in })
+            let root = AddProjectForm(
+                store: projects,
+                connection: connection,
+                onRefresh: {},
+                onOpen: { _ in },
+                initialName: "우리 동네 지도"
+            )
                 .formStyle(.grouped)
                 .environment(\.colorScheme, scheme)
                 .background(palette.bg)
