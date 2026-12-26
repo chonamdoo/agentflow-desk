@@ -420,12 +420,14 @@ impl UsageReportQuery {
 
 /// Response payload from `GET /api/usage/report`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "RawUsageReportResponse")]
 pub struct UsageReportResponse {
     #[serde(default, deserialize_with = "null_to_default")]
     pub from: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub to: String,
+    #[serde(skip)]
+    pub has_totals: bool,
     #[serde(default)]
     pub totals: TokenCountsSummary,
     #[serde(default, deserialize_with = "null_to_default")]
@@ -436,6 +438,40 @@ pub struct UsageReportResponse {
     pub by_model: Vec<UsageBucket>,
     #[serde(default, deserialize_with = "null_to_default")]
     pub by_project: Vec<UsageBucket>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawUsageReportResponse {
+    #[serde(default, deserialize_with = "null_to_default")]
+    from: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    to: String,
+    #[serde(default)]
+    totals: Option<TokenCountsSummary>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    by_day: Vec<UsageBucket>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    by_provider: Vec<UsageBucket>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    by_model: Vec<UsageBucket>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    by_project: Vec<UsageBucket>,
+}
+
+impl From<RawUsageReportResponse> for UsageReportResponse {
+    fn from(raw: RawUsageReportResponse) -> Self {
+        Self {
+            from: raw.from,
+            to: raw.to,
+            has_totals: raw.totals.is_some(),
+            totals: raw.totals.unwrap_or_default(),
+            by_day: raw.by_day,
+            by_provider: raw.by_provider,
+            by_model: raw.by_model,
+            by_project: raw.by_project,
+        }
+    }
 }
 
 /// Response payload from `GET /api/usage/sessions/{id}`.
@@ -1598,5 +1634,21 @@ mod tests {
         assert_eq!(ctx_zero.compaction.auto_compact_count, 2);
         assert_eq!(ctx_zero.compaction.manual_compact_count, 1);
         assert_eq!(ctx_zero.compaction.total_compact_count, 3);
+    }
+
+    #[test]
+    fn usage_report_response_tracks_totals_key_presence() {
+        let missing: UsageReportResponse = serde_json::from_str("{}").unwrap();
+        assert!(!missing.has_totals);
+        assert_eq!(missing.totals.turns, 0);
+
+        let null_totals: UsageReportResponse = serde_json::from_str(r#"{"totals":null}"#).unwrap();
+        assert!(!null_totals.has_totals);
+
+        let zero_totals: UsageReportResponse =
+            serde_json::from_str(r#"{"totals":{"turns":0,"totalTokens":0}}"#).unwrap();
+        assert!(zero_totals.has_totals);
+        assert_eq!(zero_totals.totals.turns, 0);
+        assert_eq!(zero_totals.totals.total_tokens, 0);
     }
 }

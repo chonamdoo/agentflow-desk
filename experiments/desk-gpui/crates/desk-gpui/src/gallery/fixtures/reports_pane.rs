@@ -97,6 +97,7 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
         Some(UsageReportResponse {
             from: "2026-11-09".to_string(),
             to: "2026-12-08".to_string(),
+            has_totals: true,
             totals: counts(120_000, 1.84, 14),
             by_day: vec![
                 bucket("2026-12-07", "2026-12-07", 50_000, 0.72, 6),
@@ -182,6 +183,7 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
         Some(UsageReportResponse {
             from: "2026-11-09".to_string(),
             to: "2026-12-08".to_string(),
+            has_totals: true,
             totals: counts(680_000, 11.45, 72),
             by_day: vec![
                 bucket("2026-12-05", "2026-12-05", 140_000, 2.15, 16),
@@ -302,6 +304,7 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
         Some(UsageReportResponse {
             from: "2026-11-09".to_string(),
             to: "2026-12-08".to_string(),
+            has_totals: true,
             totals: counts(210_000, 3.60, 21),
             by_day: vec![bucket("2026-12-08", "2026-12-08", 210_000, 3.60, 21)],
             by_provider: vec![bucket(

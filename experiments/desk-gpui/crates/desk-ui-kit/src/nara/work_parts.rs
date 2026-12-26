@@ -469,18 +469,18 @@ pub fn nara_num_with_body(
         return card.child(body);
     }
     let value_text = format_nara_num_value(num.state, num.value.as_deref(), &num.unit, num.lang);
-    card = card
-        .child(
-            div()
-                .text_size(px(type_scale::H2))
-                .line_height(px(type_scale::LH_H2))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(palette.fg))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(value_text),
-        )
-        .child(
+    card = card.child(
+        div()
+            .text_size(px(type_scale::H2))
+            .line_height(px(type_scale::LH_H2))
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(palette.fg))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .child(value_text),
+    );
+    if !num.comparison.trim().is_empty() {
+        card = card.child(
             div()
                 .text_size(px(type_scale::XS2))
                 .line_height(px(type_scale::LH_XS2))
@@ -489,6 +489,7 @@ pub fn nara_num_with_body(
                 .whitespace_nowrap()
                 .child(num.comparison),
         );
+    }
     if let Some(ratio) = num.limit_ratio {
         let fill_pct = ratio.clamp(0.0, 1.0);
         card = card.child(

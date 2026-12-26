@@ -1634,6 +1634,18 @@ fn resolve_kpi_tile_state(
     }
 }
 
+fn kpi_tile_content(
+    state: PartState,
+    value: String,
+    sub: String,
+) -> (Option<String>, Option<String>) {
+    if state == PartState::Idle {
+        (Some(value), Some(sub))
+    } else {
+        (None, None)
+    }
+}
+
 fn render_kpi_tile(
     label: &'static str,
     value: String,
@@ -1641,12 +1653,13 @@ fn render_kpi_tile(
     state: PartState,
     palette: &'static ThemePalette,
 ) -> Div {
+    let (shown_value, shown_comparison) = kpi_tile_content(state, value, sub);
     nara_num_with_body(
         NaraNumCard {
             label: label.to_string(),
-            value: (state == PartState::Idle).then_some(value),
+            value: shown_value,
             unit: String::new(),
-            comparison: sub,
+            comparison: shown_comparison.unwrap_or_default(),
             limit_ratio: None,
             measured_at: None,
             state,
@@ -3946,7 +3959,7 @@ impl Render for ReportsPane {
             session_loading: self.session_loading,
             session_error: self.session_error.as_deref(),
             project_usage: self.project_usage.as_ref(),
-            has_report: self.report.is_some(),
+            has_report: self.report.as_ref().is_some_and(|r| r.has_totals),
             report_loading: self.report_loading,
             report_error: self.report_error.as_deref(),
             limits_error: self.limits_error.as_deref(),
@@ -4621,6 +4634,35 @@ mod tests {
         assert_eq!(
             resolve_kpi_tile_state(false, false, true, "0"),
             PartState::Idle
+        );
+
+        let missing: UsageReportResponse = serde_json::from_str("{}").unwrap();
+        let zero: UsageReportResponse =
+            serde_json::from_str(r#"{"totals":{"turns":0,"totalTokens":0}}"#).unwrap();
+        assert_eq!(
+            resolve_kpi_tile_state(false, false, missing.has_totals, "0"),
+            PartState::Empty
+        );
+        assert_eq!(
+            resolve_kpi_tile_state(false, false, zero.has_totals, "0"),
+            PartState::Idle
+        );
+
+        assert_eq!(
+            kpi_tile_content(PartState::Loading, "$0.00".into(), "일 평균 $0.00".into()),
+            (None, None)
+        );
+        assert_eq!(
+            kpi_tile_content(PartState::Empty, "$0.00".into(), "일 평균 $0.00".into()),
+            (None, None)
+        );
+        assert_eq!(
+            kpi_tile_content(PartState::Failed, "$0.00".into(), "일 평균 $0.00".into()),
+            (None, None)
+        );
+        assert_eq!(
+            kpi_tile_content(PartState::Idle, "0".into(), "7일 기준 집계".into()),
+            (Some("0".into()), Some("7일 기준 집계".into()))
         );
     }
 }

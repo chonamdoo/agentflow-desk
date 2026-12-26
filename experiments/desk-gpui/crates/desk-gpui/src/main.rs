@@ -29333,6 +29333,7 @@ mod tests {
         let today_report = UsageReportResponse {
             from: "2026-11-30".to_string(),
             to: "2026-11-30".to_string(),
+            has_totals: false,
             totals: Default::default(),
             by_day: Vec::new(),
             by_provider: Vec::new(),
