@@ -93,7 +93,7 @@ export function ComposerBox({
   combobox,
   menu,
   pinnedBanner,
-  suggestionBar,
+  suggestionRow,
   hasOverflow = false,
   contextSession,
   toolItems,
@@ -119,7 +119,7 @@ export function ComposerBox({
   combobox?: { listId: string; open: boolean; activeId?: string };
   menu?: ReactNode;
   pinnedBanner?: ReactNode;
-  suggestionBar?: ReactNode;
+  suggestionRow?: ReactNode;
   hasOverflow?: boolean;
   contextSession?: Session;
   toolItems?: ReactNode;
@@ -379,6 +379,7 @@ export function ComposerBox({
                   : "Temporary storage is unavailable. Your latest changes won't survive a reload."}
             </div>
           )}
+          {!activeVoice && suggestionRow}
           <textarea
             ref={bindTextareaRef}
             value={draft.text}
@@ -433,15 +434,8 @@ export function ComposerBox({
                     !activeVoice && combobox.open ? combobox.activeId : undefined,
                 }
               : {})}
-            className={cn(
-              "message-body keep",
-              !activeVoice &&
-                Boolean(suggestionBar) &&
-                draft.text.length === 0 &&
-                "max-h-[min(260px,45dvh)]",
-            )}
+            className="message-body keep"
           />
-          {!activeVoice && suggestionBar}
           <DictationToolbar
             dictation={dictation}
             busy={voiceBusy}
