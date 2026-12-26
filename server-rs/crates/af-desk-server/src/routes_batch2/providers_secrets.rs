@@ -2022,13 +2022,28 @@ pub async fn handle(
 
     if path == "/secrets" && *method == Method::GET {
         let map = read_secrets_map(ctx.data_dir);
-        let keys: Vec<Value> = map
+        let secrets: Vec<Value> = map
             .keys()
             .map(|k| json!({ "key": k, "configured": true }))
             .collect();
+        let keys: Vec<Value> = CONTRACT_SECRET_KEYS
+            .iter()
+            .filter(|k| map.get(**k).is_some_and(|v| !v.trim().is_empty()))
+            .map(|k| json!({ "key": k, "set": true }))
+            .collect();
+        let provider_keys: Vec<Value> = map
+            .iter()
+            .filter(|(k, v)| is_provider_secret_key(k.as_str()) && !v.trim().is_empty())
+            .map(|(k, _)| json!({ "key": k, "set": true }))
+            .collect();
         return Some(json_response_opts(
             StatusCode::OK,
-            &json!({ "secrets": keys }),
+            &json!({
+                "secrets": secrets,
+                "backend": "file",
+                "keys": keys,
+                "providerKeys": provider_keys,
+            }),
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -5306,6 +5321,29 @@ async fn handle_provider_account_logout(
         ctx.csp_host,
         ctx.skip_csp,
     )
+}
+
+const CONTRACT_SECRET_KEYS: [&str; 5] = [
+    "elevenlabs.apiKey",
+    "openai.apiKey",
+    "gemini.apiKey",
+    "anthropic.apiKey",
+    "github.token",
+];
+
+fn is_provider_secret_key(key: &str) -> bool {
+    let Some(slug) = key
+        .strip_prefix("provider.")
+        .and_then(|rest| rest.strip_suffix(".apiKey"))
+    else {
+        return false;
+    };
+    let bytes = slug.as_bytes();
+    (1..=63).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
 fn is_valid_secret_key(key: &str) -> bool {
