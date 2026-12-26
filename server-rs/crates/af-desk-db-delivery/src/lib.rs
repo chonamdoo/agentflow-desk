@@ -23,9 +23,7 @@ pub mod qa_summary_read;
 pub mod self_improvement;
 pub mod starter_issues;
 
-pub use factory::{
-    FACTORY_AUTONOMY_MODES, is_factory_autonomy_mode, normalize_factory_autonomy_mode,
-};
+pub use factory::{FACTORY_AUTONOMY_MODES, normalize_factory_autonomy_mode};
 pub use starter_issues::{
     DEFAULT_STARTER_ISSUES_LIMIT, DEFAULT_STARTER_ISSUES_STALE_AFTER_SEC,
     MAX_STARTER_ISSUE_TITLE_CHARS, MAX_STARTER_ISSUES_LIMIT, StarterAfFailureSignal,

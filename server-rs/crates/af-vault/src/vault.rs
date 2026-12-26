@@ -9,7 +9,6 @@ use zeroize::Zeroizing;
 use crate::aead::{EncryptedVaultEnvelope, decrypt_envelope, encrypt_envelope};
 use crate::keystore::{
     EnvLookup, KeySource, KeystoreProbeStatus, MasterKeyResolver, MasterKeyStore, ProcessEnvLookup,
-    UnavailableKeyStore,
 };
 use crate::os_keystore::OsKeyringMasterKeyStore;
 use crate::storage::{read_file_no_symlink, refuse_symlink, write_file_atomic_0600};
@@ -135,15 +134,6 @@ impl SecretVault {
             data_dir,
             Arc::new(OsKeyringMasterKeyStore::new()),
             Arc::new(ProcessEnvLookup),
-        )
-    }
-
-    /// Creates a strictly memory-only vault with no disk path and no OS keystore access.
-    pub fn new_memory_only() -> Self {
-        Self::new_with_backends(
-            None,
-            Arc::new(UnavailableKeyStore),
-            Arc::new(crate::keystore::MapEnvLookup::empty()),
         )
     }
 

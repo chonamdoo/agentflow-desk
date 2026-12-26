@@ -4,7 +4,6 @@ use url::Url;
 
 pub const MAX_SANITIZE_PASSES: usize = 16;
 pub const DEFAULT_MAX_UNTRUSTED_WEB_BYTES: usize = 64 * 1024;
-pub const NONCE_HEX_LEN: usize = 32;
 
 const MARKER_REPLACEMENTS: [(&str, &str); 4] = [
     ("END_AF_UNTRUSTED_WEB", "[NEUTRALIZED_END_WEB_FENCE]"),

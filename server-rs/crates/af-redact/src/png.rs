@@ -61,8 +61,6 @@ pub enum PngRejection {
     TrailingBytes,
 }
 
-pub type PngVerifyError = PngRejection;
-
 impl fmt::Display for PngRejection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -418,10 +416,6 @@ impl PngImageBlock {
         let width = png.width();
         let height = png.height();
         Self { png, width, height }
-    }
-
-    pub fn from_verified(png: VerifiedPngBytes) -> Self {
-        Self::new(png)
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, PngRejection> {
