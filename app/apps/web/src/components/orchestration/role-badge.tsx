@@ -27,7 +27,7 @@ export function RoleBadge({
   const text = roleTextKey[role];
   const pmTone =
     role === "pm"
-      ? "border-[color-mix(in_oklch,var(--sealed,oklch(0.720_0.170_278))_34%,transparent)] bg-[color-mix(in_oklch,var(--sealed,oklch(0.720_0.170_278))_12%,transparent)] text-[var(--sealed,oklch(0.720_0.170_278))]"
+      ? "border-[color-mix(in_oklch,var(--sealed)_34%,transparent)] bg-[color-mix(in_oklch,var(--sealed)_12%,transparent)] text-[var(--sealed)]"
       : undefined;
   return (
     <span className={cn(badgePill, pmTone, className)} data-role={role}>

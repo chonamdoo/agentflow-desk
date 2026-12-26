@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -20,13 +19,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.unit.dp
-import com.agentflow.mobile.core.designsystem.components.NoticeBox
-import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
-import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
@@ -61,12 +60,14 @@ internal fun ProjectEditor(
     val providers = LocalProviderDirectory.current
     val id = project?.projectId.orEmpty()
     var input by remember {
-        mutableStateOf(when (form) {
-            ProjectForm.NAME -> project?.name.orEmpty()
-            ProjectForm.RENAME -> session?.title.orEmpty()
-            ProjectForm.ENV -> project?.defaultBranch.orEmpty()
-            else -> ""
-        })
+        mutableStateOf(
+            when (form) {
+                ProjectForm.NAME -> project?.name.orEmpty()
+                ProjectForm.RENAME -> session?.title.orEmpty()
+                ProjectForm.ENV -> project?.defaultBranch.orEmpty()
+                else -> ""
+            },
+        )
     }
     var path by remember { mutableStateOf("") }
     var model by remember { mutableStateOf<ChatModelOption?>(null) }
@@ -87,163 +88,211 @@ internal fun ProjectEditor(
         ProjectForm.ENV -> changed || input.trim() != project?.defaultBranch.orEmpty()
         else -> true
     }
-    AlertDialog(
+    val confirmAction: () -> Unit = {
+        submit(
+            when (form) {
+                ProjectForm.ADD -> WorkspaceEdit.Add(input, path)
+                ProjectForm.NAME -> WorkspaceEdit.Name(id, input)
+                ProjectForm.START -> {
+                    val targetProject = requireNotNull(project)
+                    val (overrideProvider, overrideAccountId) =
+                        newChatAccount(providers, targetProject.defaultProvider, selectedNewChatAccounts)
+                    WorkspaceEdit.Start(
+                        project = targetProject,
+                        title = input,
+                        provider = overrideProvider,
+                        accountId = overrideAccountId,
+                    )
+                }
+                ProjectForm.RENAME -> WorkspaceEdit.Rename(requireNotNull(session).sessionId, input)
+                ProjectForm.ARCHIVE, ProjectForm.RESTORE -> WorkspaceEdit.Archive(requireNotNull(session).sessionId, form == ProjectForm.RESTORE)
+                ProjectForm.DISCONNECT -> WorkspaceEdit.Git(id, true)
+                ProjectForm.VISION -> WorkspaceEdit.Vision(id, input)
+                ProjectForm.ENV -> WorkspaceEdit.Defaults(id, input, model, changed)
+            },
+        )
+    }
+    val confirmLabel = if (busy) {
+        "처리 중"
+    } else {
+        when (form) {
+            ProjectForm.ARCHIVE -> "보관"
+            ProjectForm.RESTORE -> "복원"
+            ProjectForm.DISCONNECT -> "연결 해제"
+            ProjectForm.ADD -> "추가"
+            ProjectForm.START -> "대화 열기"
+            else -> "저장"
+        }
+    }
+    val isAlertForm = form == ProjectForm.ARCHIVE || form == ProjectForm.RESTORE || form == ProjectForm.DISCONNECT
+    if (isAlertForm) {
+        val bodyText = buildString {
+            when (form) {
+                ProjectForm.ARCHIVE -> append("${session?.title} 대화를 보관하면 실행 중인 작업은 중지되고 작업 폴더가 정리될 수 있습니다.")
+                ProjectForm.RESTORE -> append("${session?.title} 대화를 활성 목록으로 옮깁니다.")
+                ProjectForm.DISCONNECT -> append("이 프로젝트의 GitHub 연결을 끊습니다.")
+                else -> Unit
+            }
+            if (!error.isNullOrBlank()) {
+                append("\n")
+                append(error)
+            }
+        }
+        NaraAlert(
+            spec = NaraAlertSpec(
+                title = form.label,
+                body = bodyText,
+                confirmLabel = if (writable) confirmLabel else "닫기",
+                cancelLabel = if (writable) "취소" else null,
+                destructive = form == ProjectForm.DISCONNECT,
+                onConfirm = { if (writable) confirmAction() else onClose() },
+                onDismiss = { if (!busy) onClose() },
+            ),
+            onConfirm = { if (writable && valid && !busy) confirmAction() else if (!writable) onClose() },
+            onDismiss = { if (!busy) onClose() },
+        )
+        return
+    }
+    NaraSheet(
+        title = form.label,
+        sheetId = "project-editor:${form.name}",
+        onDismiss = { if (!busy) onClose() },
+        primaryLabel = if (writable && form != ProjectForm.ADD) confirmLabel else null,
+        primaryEnabled = valid && !busy,
+        onPrimary = if (writable && form != ProjectForm.ADD) confirmAction else null,
         modifier = Modifier.imePadding(),
-        onDismissRequest = { if (!busy) onClose() },
-        title = { Text(form.label) },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
-                if (form != ProjectForm.ADD) Text(project?.name.orEmpty())
-                when (form) {
-                    ProjectForm.ARCHIVE -> Text("${session?.title} 대화를 보관하면 실행 중인 작업은 중지되고 작업 폴더가 정리될 수 있습니다.")
-                    ProjectForm.RESTORE -> Text("${session?.title} 대화를 활성 목록으로 옮깁니다.")
-                    ProjectForm.DISCONNECT -> Text("이 프로젝트의 GitHub 연결을 끊습니다.")
-                    ProjectForm.VISION -> when {
-                        loaded -> OutlinedTextField(input, { input = it }, readOnly = !writable || busy, label = { Text("비전") }, minLines = 4)
-                        failure == null -> Text("비전을 불러오는 중")
-                        else -> { Text(failure.orEmpty()); TextButton({ retry++ }) { Text("다시 시도") } }
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+        ) {
+            if (form != ProjectForm.ADD) Text(project?.name.orEmpty())
+            when (form) {
+                ProjectForm.VISION -> when {
+                    loaded -> OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), readOnly = !writable || busy, label = { Text("비전") }, minLines = 4)
+                    failure == null -> Text("비전을 불러오는 중")
+                    else -> {
+                        NaraNote(title = failure.orEmpty(), actionLabel = "다시 시도", onAction = { retry++ }, isError = true)
                     }
-                    ProjectForm.ENV -> {
-                        Text("새 세션부터 적용됩니다. 실행 권한은 데스크톱에서 변경하세요.")
-                        OutlinedTextField(input, { input = it }, singleLine = true, enabled = !busy, label = { Text("기본 브랜치") })
-                        val source = project?.sessions?.firstOrNull()?.sessionId
-                        if (source != null) {
-                            ChatModelPicker(
-                                threadId = source,
-                                currentModel = if (changed) null else listOfNotNull(project?.defaultModel, project?.defaultEffort).joinToString(" · ").ifBlank { null },
-                                selected = model,
-                                enabled = writable && !busy,
-                                onLoad = { sid -> onModels(sid).map { choices ->
+                }
+                ProjectForm.ENV -> {
+                    Text("새 세션부터 적용됩니다. 실행 권한은 데스크톱에서 변경하세요.")
+                    OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), singleLine = true, enabled = !busy, label = { Text("기본 브랜치") })
+                    val source = project?.sessions?.firstOrNull()?.sessionId
+                    if (source != null) {
+                        ChatModelPicker(
+                            threadId = source,
+                            currentModel = if (changed) null else listOfNotNull(project.defaultModel, project.defaultEffort).joinToString(" · ").ifBlank { null },
+                            selected = model,
+                            enabled = writable && !busy,
+                            onLoad = { sid ->
+                                onModels(sid).map { choices ->
                                     choices.distinctBy { it.provider to it.model }.map {
                                         it.copy(label = "${it.providerLabel ?: it.provider} · ${it.model}")
                                     }
-                                } },
-                                onSelect = { model = it; changed = true },
-                            )
-                            Text("모델과 추론 강도만 저장합니다. 계정은 새 대화에서 선택하세요.")
-                        } else Text("첫 대화를 만든 뒤 모델을 선택할 수 있습니다.")
-                    }
-                    ProjectForm.ADD -> {
-                        val tokens = AgentFlowTokens.colors
-                        OutlinedTextField(
-                            value = input,
-                            onValueChange = {
-                                input = it
-                                onEmptyNameChange?.invoke()
+                                }
                             },
-                            modifier = Modifier.fillMaxWidth().testTag("empty-project-name-input"),
-                            enabled = !busy,
-                            singleLine = true,
-                            label = { Text("이름") },
-                            placeholder = { Text("예: 우리 동네 지도") },
+                            onSelect = { model = it; changed = true },
                         )
-                        if (!writable) {
-                            NoticeBox(
-                                title = "지금은 만들 수 없어요",
-                                body = "연결이 끊겼거나 읽기 전용이라 프로젝트를 추가할 수 없어요.",
-                            )
-                        }
-                        if (emptyProjectConflict != null) {
-                            NoticeBox(
-                                title = "이미 있는 프로젝트예요",
-                                body = emptyProjectConflict.message,
-                                tone = NoticeTone.WARN,
-                                icon = DsIcons.Folder,
-                            )
-                            val existingId = emptyProjectConflict.existingProjectId
-                            if (existingId != null && onOpenExistingProject != null) {
-                                SecondaryActionButton(
-                                    label = "이미 있는 프로젝트 열기",
-                                    onClick = { onOpenExistingProject(existingId) },
-                                    modifier = Modifier.fillMaxWidth().testTag("empty-project-open-existing"),
-                                    enabled = !busy,
-                                )
-                            }
-                        } else if (error != null) {
-                            NoticeBox(
-                                title = "프로젝트를 추가하지 못했어요",
-                                body = error,
-                                tone = NoticeTone.DANGER,
-                            )
-                        }
-                        if (onCreateEmptyProject != null) {
-                            PrimaryActionButton(
-                                label = if (busy && busyEmptyProject) "만드는 중" else "빈 프로젝트 만들기",
-                                onClick = { onCreateEmptyProject(input) },
-                                modifier = Modifier.fillMaxWidth().testTag("empty-project-submit"),
-                                enabled = writable && input.isNotBlank() && !busy,
-                            )
-                        }
-                        HorizontalDivider(color = tokens.line)
-                        SectionLabel("가진 것에서 시작")
-                        Text("이 컴퓨터의 폴더", style = MaterialTheme.typography.titleSmall, color = tokens.fg)
-                        OutlinedTextField(
-                            value = path,
-                            onValueChange = { path = it },
-                            modifier = Modifier.fillMaxWidth().testTag("local-project-path-input"),
-                            enabled = !busy,
-                            singleLine = true,
-                            label = { Text("연결된 컴퓨터의 폴더 절대 경로") },
-                            placeholder = { Text("예: /Users/name/Developer/map") },
-                        )
-                        Text(
-                            "기존 폴더를 등록합니다. 새 폴더를 만들거나 파일을 복사하지 않습니다.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = tokens.fg3,
-                        )
-                        SecondaryActionButton(
-                            label = if (busy && !busyEmptyProject) "추가하는 중" else "이 컴퓨터의 폴더 추가",
-                            onClick = { submit(WorkspaceEdit.Add(input, path)) },
-                            modifier = Modifier.fillMaxWidth().testTag("local-project-submit"),
-                            enabled = writable && valid && !busy,
-                        )
-                    }
-                    else -> {
-                        OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), enabled = !busy, singleLine = true,
-                            label = { Text(if (form == ProjectForm.NAME) "프로젝트 이름" else "대화 제목") })
+                        Text("모델과 추론 강도만 저장합니다. 계정은 새 대화에서 선택하세요.")
+                    } else {
+                        Text("첫 대화를 만든 뒤 모델을 선택할 수 있습니다.")
                     }
                 }
-                if (form != ProjectForm.ADD) {
-                    error?.let { Text(it) }
+                ProjectForm.ADD -> {
+                    val tokens = AgentFlowTokens.colors
+                    OutlinedTextField(
+                        value = input,
+                        onValueChange = {
+                            input = it
+                            onEmptyNameChange?.invoke()
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag("empty-project-name-input"),
+                        enabled = !busy,
+                        singleLine = true,
+                        label = { Text("이름") },
+                        placeholder = { Text("예: 우리 동네 지도") },
+                    )
+                    if (!writable) {
+                        NaraNote(
+                            title = "지금은 만들 수 없어요",
+                            reason = "연결이 끊겼거나 읽기 전용이라 프로젝트를 추가할 수 없어요.",
+                        )
+                    }
+                    if (emptyProjectConflict != null) {
+                        NaraNote(
+                            title = "이미 있는 프로젝트예요",
+                            reason = emptyProjectConflict.message,
+                        )
+                        val existingId = emptyProjectConflict.existingProjectId
+                        if (existingId != null && onOpenExistingProject != null) {
+                            SecondaryActionButton(
+                                label = "이미 있는 프로젝트 열기",
+                                onClick = { onOpenExistingProject(existingId) },
+                                modifier = Modifier.fillMaxWidth().testTag("empty-project-open-existing"),
+                                enabled = !busy,
+                            )
+                        }
+                    } else if (error != null) {
+                        NaraNote(
+                            title = "프로젝트를 추가하지 못했어요",
+                            reason = error,
+                            isError = true,
+                        )
+                    }
+                    if (onCreateEmptyProject != null) {
+                        PrimaryActionButton(
+                            label = if (busy && busyEmptyProject) "만드는 중" else "빈 프로젝트 만들기",
+                            onClick = { onCreateEmptyProject(input) },
+                            modifier = Modifier.fillMaxWidth().testTag("empty-project-submit"),
+                            enabled = writable && input.isNotBlank() && !busy,
+                        )
+                    }
+                    HorizontalDivider(color = tokens.line)
+                    SectionLabel("가진 것에서 시작")
+                    Text("이 컴퓨터의 폴더", style = MaterialTheme.typography.titleSmall, color = tokens.fg)
+                    OutlinedTextField(
+                        value = path,
+                        onValueChange = { path = it },
+                        modifier = Modifier.fillMaxWidth().testTag("local-project-path-input"),
+                        enabled = !busy,
+                        singleLine = true,
+                        label = { Text("연결된 컴퓨터의 폴더 절대 경로") },
+                        placeholder = { Text("예: /Users/name/Developer/map") },
+                    )
+                    Text(
+                        "기존 폴더를 등록합니다. 새 폴더를 만들거나 파일을 복사하지 않습니다.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.fg3,
+                    )
+                    SecondaryActionButton(
+                        label = if (busy && !busyEmptyProject) "추가하는 중" else "이 컴퓨터의 폴더 추가",
+                        onClick = { submit(WorkspaceEdit.Add(input, path)) },
+                        modifier = Modifier.fillMaxWidth().testTag("local-project-submit"),
+                        enabled = writable && valid && !busy,
+                    )
+                }
+                else -> {
+                    OutlinedTextField(
+                        input,
+                        { input = it },
+                        Modifier.fillMaxWidth(),
+                        enabled = !busy,
+                        singleLine = true,
+                        label = { Text(if (form == ProjectForm.NAME) "프로젝트 이름" else "대화 제목") },
+                    )
                 }
             }
-        },
-        confirmButton = {
-            if (writable && form != ProjectForm.ADD) TextButton(
-                enabled = valid && !busy,
-                onClick = {
-                    submit(when (form) {
-                        ProjectForm.ADD -> WorkspaceEdit.Add(input, path)
-                        ProjectForm.NAME -> WorkspaceEdit.Name(id, input)
-                        ProjectForm.START -> {
-                            val targetProject = requireNotNull(project)
-                            val (overrideProvider, overrideAccountId) =
-                                newChatAccount(providers, targetProject.defaultProvider, selectedNewChatAccounts)
-                            WorkspaceEdit.Start(
-                                project = targetProject,
-                                title = input,
-                                provider = overrideProvider,
-                                accountId = overrideAccountId,
-                            )
-                        }
-                        ProjectForm.RENAME -> WorkspaceEdit.Rename(requireNotNull(session).sessionId, input)
-                        ProjectForm.ARCHIVE, ProjectForm.RESTORE -> WorkspaceEdit.Archive(requireNotNull(session).sessionId, form == ProjectForm.RESTORE)
-                        ProjectForm.DISCONNECT -> WorkspaceEdit.Git(id, true)
-                        ProjectForm.VISION -> WorkspaceEdit.Vision(id, input)
-                        ProjectForm.ENV -> WorkspaceEdit.Defaults(id, input, model, changed)
-                    })
-                },
-            ) { Text(if (busy) "처리 중" else when (form) {
-                ProjectForm.ARCHIVE -> "보관"
-                ProjectForm.RESTORE -> "복원"
-                ProjectForm.DISCONNECT -> "연결 해제"
-                ProjectForm.ADD -> "추가"
-                ProjectForm.START -> "대화 열기"
-                else -> "저장"
-            }) }
-        },
-        dismissButton = { TextButton(onClose, enabled = !busy) { Text(if (writable) "취소" else "닫기") } },
-    )
+            if (form != ProjectForm.ADD && !error.isNullOrBlank()) {
+                NaraNote(title = "요청 실패", reason = error, isError = true)
+            }
+            TextButton(onClose, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                Text(if (writable) "취소" else "닫기")
+            }
+        }
+    }
 }
 
 internal fun newChatAccount(

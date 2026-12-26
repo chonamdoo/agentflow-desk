@@ -12,9 +12,8 @@ function echoProvider(base: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     bin,
     [
       `#!${process.execPath}`,
-      "const args = process.argv.slice(2);",
-      'const idx = args.indexOf("-p");',
-      'const raw = idx >= 0 ? (args[idx + 1] ?? "") : "";',
+      'const { readFileSync } = require("node:fs");',
+      'const raw = readFileSync(0, "utf8");',
       'const marker = "[User Message]";',
       "const markerIdx = raw.lastIndexOf(marker);",
       "const prompt = (markerIdx >= 0 ? raw.slice(markerIdx + marker.length) : raw).trim();",

@@ -1186,7 +1186,7 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
                 let count_of = |k: &str| counts.and_then(|c| c.get(k)).copied().unwrap_or(0);
                 let _ = writeln!(
                     stdout,
-                    "PASS: Desk Feature Map selectors verified (testid={}, gpui-id={}, ios-id={}, android-tag={}, api={})",
+                    "PASS: Nara Feature Map selectors verified (testid={}, gpui-id={}, ios-id={}, android-tag={}, api={})",
                     count_of("testid"),
                     count_of("gpui-id"),
                     count_of("ios-id"),
@@ -1196,7 +1196,7 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
             } else {
                 let _ = writeln!(
                     stderr,
-                    "FAIL: Desk Feature Map selector integrity check failed"
+                    "FAIL: Nara Feature Map selector integrity check failed"
                 );
                 if let Some(err) = &report.error {
                     let _ = writeln!(stderr, "  error: {err}");

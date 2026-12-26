@@ -10,29 +10,38 @@ import { Link, useLocation } from "@tanstack/react-router";
 import { AlertTriangle, Factory, FileText, Newspaper, Play, SlidersHorizontal } from "lucide-react";
 import { type CSSProperties, useState } from "react";
 import { toast } from "sonner";
+import { NaraNum } from "@/components/nara";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import { FactoryNotConnectedError } from "@/lib/api/factory-api";
-import { factoryKeys, useFactoryStatus, useGlobalStopSetting } from "@/lib/factory";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
+import {
+  factoryKeys,
+  readyForYouCount,
+  useFactoryStatus,
+  useGlobalStopSetting,
+} from "@/lib/factory";
 import { ago, compact, usd } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { AutonomyDialog, ExperimentalBadge } from "./autonomy-dialog";
 import { DrainChip } from "./drain-chip";
 import { FactoryRunButtons, OpenFactoryViewButton } from "./factory-actions";
 import { ChecksColumn, IgnoredColumn, RecentColumn } from "./factory-columns";
-import { FactoryGuideButton } from "./factory-guide";
+import { FactoryGuideButton } from "./factory-guide-triggers";
 import { FactoryNotConnectedNotice } from "./factory-not-connected";
 import { KillSwitchButton } from "./kill-switch";
 import { LessonsCard } from "./lessons-card";
 import { LOOP_LABEL } from "./meta";
 import { PipelineDiagram } from "./pipeline-diagram";
+import { PostMergeWatchSection, pausedReasonLabel } from "./post-merge-watch";
 import { PullRequestsCard } from "./pull-requests-card";
 import { ScorecardCard } from "./scorecard-card";
 import { SPOT_CHECKS_ANCHOR } from "./spot-checks";
 import { SpotChecksCard } from "./spot-checks-card";
 import { SPEND_UNVERIFIED, StartThrottleNotice } from "./start-throttle-notice";
 import { WipChip } from "./wip-chip";
+import { WorkerRefusalNotice } from "./worker-refusal-notice";
 
 function Meter(props: {
   label: string;
@@ -51,13 +60,8 @@ function Meter(props: {
         ? "var(--needs)"
         : "var(--done)";
   return (
-    <div className="stat min-w-[9rem] flex-1 px-3 py-2.5">
-      <div className="flex items-baseline justify-between gap-2">
-        <span className="l">{label}</span>
-        <span className="text-[13px] font-semibold whitespace-nowrap tabular-nums text-fg">
-          {display}
-        </span>
-      </div>
+    <div className="min-w-[9rem] flex-1 rounded-[var(--r-lg)] bg-[var(--card)] px-3 py-2.5 shadow-[var(--lift-1)]">
+      <NaraNum label={label} value={display} />
       {value !== null && (
         <div className="meter mt-2">
           <i style={{ width: `${pct}%`, background: tone }} />
@@ -104,7 +108,9 @@ function sizeText({ maxReviewableLines, maxReviewableFiles }: FactoryLimits): st
  * agent pool and budget, merge checks, recent results and the issues ignored for their author.
  */
 export function FactoryPanel({ project }: { project: Project }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const isKo = lang === "ko";
+  const watchAvailable = isCapabilityAvailable(useCapabilities(), "factory.regression_watch");
   const projectId = project.id;
   const client = useClient();
   const queryClient = useQueryClient();
@@ -139,27 +145,34 @@ export function FactoryPanel({ project }: { project: Project }) {
   });
 
   if (statusError instanceof FactoryNotConnectedError)
-    return <FactoryNotConnectedNotice startThrottle={statusError.startThrottle} />;
+    return (
+      <FactoryNotConnectedNotice
+        projectId={projectId}
+        startThrottle={statusError.startThrottle}
+        workerRefusal={statusError.workerRefusal}
+      />
+    );
   if (!f) return <Skeleton className="h-72 w-full rounded-xl" />;
   const globalStopped = globalFactory?.killSwitch ?? f.globalKillSwitch;
   const stopped = f.killSwitch || globalStopped || f.loopState === "stopped";
-  const readyCount = f.inProgress.filter(
-    (w) => w.step === "merge" && w.stage === "verifying",
-  ).length;
+  const readyCount = readyForYouCount(f.inProgress);
   const budgetUsd = f.limits.dailyBudget.usd;
   const budgetTokens = f.limits.dailyBudget.tokens;
   const spendUsd = spendTodayUsd(f.spendToday);
   const spendTokens = spendTodayTokens(f.spendToday);
   const useTokenSpend = !budgetUsd && Boolean(budgetTokens) && spendTokens !== null;
   const spendUnverified = Boolean(f.startThrottle);
+  const postMergeItems = watchAvailable
+    ? [...f.inProgress, ...f.recent].filter((w) => w.postMerge != null)
+    : [];
 
   return (
     <section
-      className="overflow-hidden rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
+      className="overflow-hidden rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-1)]"
       data-testid="factory-panel"
     >
       <div className="flex flex-wrap items-center gap-3 border-b border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]/50 px-4 py-3">
-        <span className="flex size-8 items-center justify-center rounded-lg border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] text-[var(--ember,var(--primary))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
+        <span className="flex size-8 items-center justify-center rounded-lg border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] text-[var(--ember,var(--primary))] shadow-[inset_0_1px_0_var(--hl)]">
           <Factory className="size-4" />
         </span>
         <div>
@@ -172,7 +185,7 @@ export function FactoryPanel({ project }: { project: Project }) {
               ? "The scout and trusted issues feed the pipelines; "
               : "Trusted GitHub issues feed the pipelines; "}
             {f.limits.autoMerge
-              ? "AgentFlow merges when every check passes."
+              ? "Nara merges when every check passes."
               : "you merge the pull requests."}
           </div>
         </div>
@@ -212,14 +225,17 @@ export function FactoryPanel({ project }: { project: Project }) {
 
       <div className="space-y-4 px-4 py-4">
         {(globalStopped || f.pausedReason || !f.visionExists) && (
-          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-status-waiting/30 bg-status-waiting/[0.06] px-3 py-2 text-2xs">
+          <div
+            className="flex flex-wrap items-center gap-2 rounded-lg border border-status-waiting/30 bg-status-waiting/[0.06] px-3 py-2 text-2xs"
+            data-testid="factory-paused-banner"
+          >
             <AlertTriangle className="size-3.5 text-status-waiting" />
             <span className="min-w-0 flex-1">
               {globalStopped
                 ? "The global stop setting is on."
                 : !f.visionExists
                   ? "The vision file is missing; the loop will not start work without it."
-                  : `Paused: ${f.pausedReason}`}
+                  : pausedReasonLabel(f.pausedReason ?? "", isKo)}
             </span>
             {globalFactory?.killSwitch && (
               <KillSwitchButton
@@ -231,8 +247,16 @@ export function FactoryPanel({ project }: { project: Project }) {
             )}
           </div>
         )}
+        <PostMergeWatchSection projectId={projectId} items={postMergeItems} />
         {f.startThrottle && (
           <StartThrottleNotice throttle={f.startThrottle} testId="factory-start-throttle" />
+        )}
+        {f.workerRefusal && (
+          <WorkerRefusalNotice
+            refusal={f.workerRefusal}
+            projectId={projectId}
+            testId="factory-worker-refusal"
+          />
         )}
         <div>
           <div className="mb-1 flex items-center gap-2">
@@ -259,8 +283,10 @@ export function FactoryPanel({ project }: { project: Project }) {
             display={
               spendUnverified
                 ? budgetUsd
-                  ? `${SPEND_UNVERIFIED} / ${usd(budgetUsd)}`
-                  : SPEND_UNVERIFIED
+                  ? `${isKo ? SPEND_UNVERIFIED : "Unverified"} / ${usd(budgetUsd)}`
+                  : isKo
+                    ? SPEND_UNVERIFIED
+                    : "Unverified"
                 : budgetUsd
                   ? `${usd(spendUsd)} / ${usd(budgetUsd)}`
                   : useTokenSpend
@@ -343,7 +369,9 @@ export function FactoryPanel({ project }: { project: Project }) {
         )}
         <p className="text-3xs text-muted-foreground/80">
           {spendUnverified
-            ? `오늘 사용 · ${SPEND_UNVERIFIED}`
+            ? isKo
+              ? `오늘 사용 · ${SPEND_UNVERIFIED}`
+              : "Spend today · unverified"
             : spendTokens !== null && spendUsd === 0 && spendTokens > 0
               ? `${compact(spendTokens)} tokens today`
               : `${usd(spendUsd)} spent today`}{" "}

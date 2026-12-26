@@ -1,18 +1,21 @@
 import type { ItemOf } from "@codeden/contracts";
-import { Download, FileText } from "lucide-react";
+import { Download, FileText, ShieldAlert } from "lucide-react";
+import { useState } from "react";
+import { ExecutableFileAlert } from "@/components/common/executable-file-alert";
 import { ImageGallery, ImageThumbnail } from "@/components/common/image-viewer";
 import { useClient } from "@/lib/api";
+import { isExecutableFile } from "@/lib/executable-file";
 import { formatBytes } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 
-/** Data the `share_to_chat` tool attaches to its `shared_artifact` notice. */
 export interface SharedArtifactData {
   artifactId: string;
   name: string;
   mediaType: string;
   sizeBytes?: number;
+  isExecutable?: boolean;
 }
 
-/** Read the artifact reference from a `shared_artifact` notice, if well formed. */
 export function sharedArtifactOf(item: ItemOf<"notice">): SharedArtifactData | null {
   if (item.code !== "shared_artifact") return null;
   const d = item.data as Record<string, unknown> | null | undefined;
@@ -22,12 +25,12 @@ export function sharedArtifactOf(item: ItemOf<"notice">): SharedArtifactData | n
     name: typeof d.name === "string" ? d.name : d.artifactId,
     mediaType: typeof d.mediaType === "string" ? d.mediaType : "application/octet-stream",
     sizeBytes: typeof d.sizeBytes === "number" ? d.sizeBytes : undefined,
+    isExecutable: typeof d.isExecutable === "boolean" ? d.isExecutable : undefined,
   };
 }
 
 const INLINE = /^image\/(png|jpeg|gif|webp)$/;
 
-/** A file or screenshot the agent shared to the chat: images inline, other files as a download. */
 export function SharedArtifactCard({
   item,
   artifact,
@@ -36,8 +39,48 @@ export function SharedArtifactCard({
   artifact: SharedArtifactData;
 }) {
   const client = useClient();
+  const { t } = useI18n();
+  const [guardOpen, setGuardOpen] = useState(false);
   const url = client.artifactUrl(artifact.artifactId);
   const caption = item.message && item.message !== artifact.name ? item.message : null;
+  const executable = isExecutableFile(artifact.name, artifact.isExecutable);
+
+  if (executable) {
+    return (
+      <>
+        <button
+          type="button"
+          data-testid="shared-artifact"
+          data-executable="true"
+          onClick={() => setGuardOpen(true)}
+          className="nara-focus-inset flex max-w-md items-center gap-3 rounded-[var(--r-lg)] bg-[var(--card)] px-3.5 py-2.5 text-left shadow-[var(--lift-1)] transition-colors hover:bg-[var(--hov)] max-md:min-h-[var(--sz-control-lg)]"
+        >
+          <ShieldAlert className="size-5 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-[length:var(--t-ui)] font-medium text-[var(--fg)]">
+              {artifact.name}
+            </span>
+            <span className="block truncate text-[length:var(--t-2xs)] text-[var(--fg3)]">
+              {caption ?? artifact.mediaType}
+              {artifact.sizeBytes !== undefined ? ` · ${formatBytes(artifact.sizeBytes)}` : ""}
+            </span>
+          </span>
+          <span className="shrink-0 rounded-[var(--r-sm)] bg-[var(--hov)] px-1.5 py-0.5 text-[length:var(--t-2xs)] text-[var(--fg3)]">
+            {t("thread.files.execBadge")}
+          </span>
+        </button>
+        <ExecutableFileAlert
+          open={guardOpen}
+          fileName={artifact.name}
+          onClose={() => setGuardOpen(false)}
+          onViewContent={() => {
+            window.open(url, "_blank", "noopener,noreferrer");
+          }}
+        />
+      </>
+    );
+  }
+
   if (INLINE.test(artifact.mediaType)) {
     const image = {
       src: url,
@@ -70,7 +113,7 @@ export function SharedArtifactCard({
       data-testid="shared-artifact"
       className="flex max-w-md items-center gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5 transition-colors hover:bg-accent/40"
     >
-      <FileText className="size-5 shrink-0 text-primary/80" />
+      <FileText className="size-5 shrink-0 text-[var(--fg3)]" />
       <span className="min-w-0 flex-1">
         <span className="block truncate text-[13px] font-medium">{artifact.name}</span>
         <span className="block truncate text-2xs text-muted-foreground">

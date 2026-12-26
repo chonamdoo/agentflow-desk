@@ -70,8 +70,8 @@ import kotlinx.collections.immutable.ImmutableList
 private const val FEATURE_COMPARE_DEEP_DRILL_PROMPT =
     "대상 저장소들의 최근 변경을 단순 이슈 목록으로 나열하지 말고, 실제로 새로 추가된 기능·UX·아키텍처 개선을 중심으로 비교 분석해 주세요.\n\n" +
         "1. 저장소별 새로 추가된 핵심 기능과 해결하려는 문제\n" +
-        "2. 현재 AgentFlow 구현과 비교한 기능·UX 격차\n" +
-        "3. AgentFlow에 반영해야 할 구체적 개선 제안 TOP 3 (도입 이유 · 예상 변경 파일/모듈 · 구현 단계 · 검증 기준)\n" +
+        "2. 현재 Nara 구현과 비교한 기능·UX 격차\n" +
+        "3. Nara에 반영해야 할 구체적 개선 제안 TOP 3 (도입 이유 · 예상 변경 파일/모듈 · 구현 단계 · 검증 기준)\n" +
         "4. 주의할 회귀·보안·운영 교훈"
 
 @Composable

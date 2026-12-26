@@ -5,7 +5,7 @@ use af_desk_db::rusqlite::params;
 use http::StatusCode;
 use serde_json::{Value, json};
 
-use crate::{
+use super::{
     TEST_TOKEN, create_bot, issue_readonly_mobile_token, send_request, spawn_test_server, temp_dir,
 };
 

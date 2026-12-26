@@ -93,9 +93,10 @@ export function DsApprovalCard({
   return (
     <article
       data-slot="ds-approval-card"
+      data-part="ask"
       data-high-risk={isHighRisk ? "true" : undefined}
       className={cn(
-        "ds-amber-rim ds-card-enter rounded-[var(--r-xl)] bg-s1 p-[var(--s4u)]",
+        "ds-card-enter rounded-[var(--r-xl)] bg-[var(--card)] p-[var(--s4u)] shadow-[var(--lift-2)]",
         className,
       )}
     >
@@ -136,6 +137,7 @@ export function DsApprovalCard({
         <li>
           <Button
             variant="action"
+            className="nara-focus-inset"
             pending={pendingDecision === "once"}
             disabled={pendingDecision !== null}
             onClick={() => onDecide?.("once")}
@@ -150,6 +152,7 @@ export function DsApprovalCard({
           <li>
             <Button
               variant="secondary"
+              className="nara-focus-inset"
               pending={pendingDecision === "session"}
               disabled={pendingDecision !== null}
               onClick={() => onDecide?.("session")}
@@ -164,6 +167,7 @@ export function DsApprovalCard({
           <li>
             <Button
               variant="secondary"
+              className="nara-focus-inset"
               pending={pendingDecision === "always"}
               disabled={pendingDecision !== null}
               onClick={() => onDecide?.("always")}
@@ -179,6 +183,7 @@ export function DsApprovalCard({
         <li>
           <Button
             variant="danger"
+            className="nara-focus-inset"
             pending={pendingDecision === "deny"}
             disabled={pendingDecision !== null}
             onClick={() => onDecide?.("deny")}

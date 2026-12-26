@@ -1548,6 +1548,7 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
         readonly_mcp: Some(attachment.clone()),
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
+        inline_report_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &[],
@@ -1583,6 +1584,7 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
         readonly_mcp: None,
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
+        inline_report_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &[],
@@ -1612,6 +1614,7 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
         readonly_mcp: Some(attachment.clone()),
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
+        inline_report_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &[],
@@ -1671,6 +1674,7 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
         readonly_mcp: Some(attachment.clone()),
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
+        inline_report_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &[],
@@ -1753,6 +1757,7 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
         readonly_mcp: Some(attachment),
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
+        inline_report_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &[],
@@ -1964,11 +1969,11 @@ sys.stdout.write(json.dumps({{"type": "result", "result": "claude brief ok", "se
     write_executable(&fake_cli, &script);
 
     let state = Arc::new(Batch3State::default());
-    *state.test_provider_bin.lock().expect("lock") = Some(fake_cli);
+    *state.env.test_provider_bin.lock().expect("lock") = Some(fake_cli);
     let realtime = Arc::new(Batch4State::default());
     let runtime = BotChatRuntime {
         db: Arc::clone(&fixture.db),
-        state: Arc::clone(&state),
+        state: Arc::clone(&state.bot),
         realtime: Arc::clone(&realtime),
         data_dir: fixture.data_dir.clone(),
     };
@@ -2841,11 +2846,11 @@ sys.stdout.write(json.dumps({"type": "item.completed", "item": {"type": "agent_m
     write_executable(&fake_cli, script);
 
     let state = Arc::new(Batch3State::default());
-    *state.test_provider_bin.lock().expect("lock") = Some(fake_cli);
+    *state.env.test_provider_bin.lock().expect("lock") = Some(fake_cli);
     let realtime = Arc::new(Batch4State::default());
     let runtime = BotChatRuntime {
         db: Arc::clone(&fixture.db),
-        state: Arc::clone(&state),
+        state: Arc::clone(&state.bot),
         realtime: Arc::clone(&realtime),
         data_dir: fixture.data_dir.clone(),
     };

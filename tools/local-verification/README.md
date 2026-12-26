@@ -130,6 +130,6 @@ node tools/local-verification/qa-bench.mjs history --commits 200 --list tools/lo
 
 ### 선택한 검사와 실제 결과 대조
 
-[추가 검사 실행 절차](qa-run.md)를 따라 신뢰하는 로컬 실행기를 연결한다. 성공 응답만으로는 실행을 증명할 수 없다. 대상 커밋, 관측값, 실행 건수와 증거를 함께 확인한다. 지침 적용 여부는 [QA 재생 도구](../skill-eval-loop/qa-behavior-replay.mjs)에서 따로 확인한다.
+[추가 검사 실행 절차](qa-run.md)를 따라 신뢰하는 로컬 실행기를 연결한다. 성공 응답만으로는 실행을 증명할 수 없다. 대상 커밋, 관측값(`observations`), 모델 자기 보고(`modelClaim`), 실행 건수와 증거를 구분해 함께 확인한다. 읽기 전용·순수 검사는 격리 조건과 자원 잠금 안에서 기본 2(최대 4, 직렬 1)로 제한 병렬 실행하며, 같은 턴 순수 반복 작업만 정확한 키 일치 하에 억제한다(`AFDESK_B_OFF=1`이면 직렬·비재사용으로 되돌린다). 지침 적용 여부는 [QA 재생 도구](../skill-eval-loop/qa-behavior-replay.mjs)에서 따로 확인한다.
 
 [비용 비교 도구](../skill-eval-loop/qa-behavior-metrics.mjs)로 같은 조건의 작업만 비교한다. 구현에 쓴 사례와 별도 평가 사례를 구분한다. 채점 기준이 바뀌면 두 버전의 결과를 같은 기준으로 다시 평가한다. 제공자가 사용량을 보고하지 않은 경우에는 토큰 절감률을 계산하지 않는다.

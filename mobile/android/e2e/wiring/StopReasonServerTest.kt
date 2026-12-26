@@ -63,7 +63,7 @@ class StopReasonServerTest : WiringServerCase() {
         }
         val target = snapshot.evidence.single()
         val reason = requireNotNull(target.stopReason)
-        assertEquals("비대화형 권한 방식이 없어 대화형 세션이 필요합니다.", reason.summary)
+        assertEquals("자동 실행 권한 설정이 없어 직접 대화를 열어야 해요.", reason.summary)
         assertEquals(reason, load(readonly).evidence.single().stopReason)
 
         var openedRun by mutableStateOf<String?>(null)

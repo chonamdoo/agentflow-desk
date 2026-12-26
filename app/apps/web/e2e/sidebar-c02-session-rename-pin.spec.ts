@@ -11,7 +11,7 @@ async function assertUnlocked(page: Page) {
   });
   expect(status).toBe(200);
   const txt = await page.evaluate(() => document.body?.textContent ?? "");
-  expect(txt).not.toContain("AgentFlow is locked");
+  expect(txt).not.toContain("Nara is locked");
 }
 
 async function activateControl(locator: Locator, isTouch: boolean) {
@@ -344,7 +344,9 @@ test("C02 (#861): 6-cell wide(fine)/touch(coarse) x 3 providers real UI rename, 
         await activateControl(archivedTab, surface.isTouch);
         await expect(page.getByText(renamedTitle).first()).toBeVisible({ timeout: 10_000 });
 
-        const restoreBtn = page.getByRole("button", { name: `Unarchive ${renamedTitle}` });
+        const restoreBtn = page.getByRole("button", {
+          name: new RegExp(`^(?:Unarchive|보관 해제) ${renamedTitle}$`),
+        });
         await expect(restoreBtn).toBeVisible({ timeout: 10_000 });
         const unarchivePromise = page.waitForResponse(
           (res) =>

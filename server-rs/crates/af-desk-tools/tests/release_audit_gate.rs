@@ -62,8 +62,9 @@ fn git(root: &Path, args: &[&str]) {
 
 fn setup_minimal_audit_repo(root: &Path, test_attr: &str, assert_body: &str, include_cap: bool) {
     let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pkg_name = format!("af-journey-fixture-{seq}");
-    let target_name = format!("journey_{seq}");
+    let pid = std::process::id();
+    let pkg_name = format!("af-journey-fixture-{pid}-{seq}");
+    let target_name = format!("journey_{pid}_{seq}");
     let ws = workspace_root();
     let generated = "app/apps/web/src/generated/contracts";
     for entry in fs::read_dir(ws.join(generated)).expect("read generated contracts") {
@@ -98,7 +99,7 @@ fn setup_minimal_audit_repo(root: &Path, test_attr: &str, assert_body: &str, inc
     write_file(root, "tools/g2-contract-pending.txt", "");
     write_file(
         root,
-        "server-rs/crates/af-desk-db/src/settings.rs",
+        "server-rs/crates/af-desk-db-base/src/settings.rs",
         "pub fn default_settings_json() -> serde_json::Value { serde_json::json!({ \"ok\": true }) }\n",
     );
     write_file(
@@ -106,7 +107,7 @@ fn setup_minimal_audit_repo(root: &Path, test_attr: &str, assert_body: &str, inc
         "tools/g3-settings-registry.json",
         &format!(
             r#"{{
-  "schemaSource": "server-rs/crates/af-desk-db/src/settings.rs",
+  "schemaSource": "server-rs/crates/af-desk-db-base/src/settings.rs",
   "schemaFunction": "default_settings_json",
   "entries": [
     {{

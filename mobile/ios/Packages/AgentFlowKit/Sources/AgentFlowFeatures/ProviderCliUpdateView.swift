@@ -18,18 +18,18 @@ public struct ProviderCliUpdateReadOnlySection: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             SectionHeading(text: "제공자 CLI 업데이트 (읽기 전용)")
-            InlineNotice(
-                tone: .idle,
-                icon: "desktopcomputer",
-                title: "컴퓨터에서 관리합니다",
-                detail: ProviderCliUpdateCopy.readOnlyNoticeKo
+            NaraNote(
+                message: "컴퓨터에서 관리합니다",
+                reason: ProviderCliUpdateCopy.readOnlyNoticeKo,
+                tone: .neutral
             )
             .accessibilityIdentifier("ios-cli-update-readonly-notice")
 
             if connection.state.activeProfile == nil {
-                EmptyStateCard(
-                    title: "컴퓨터에서 확인",
-                    detail: "연결된 컴퓨터가 없습니다. 데스크톱 호스트를 연결하면 저장된 CLI 버전 요약을 확인할 수 있습니다."
+                NaraNote(
+                    message: "컴퓨터에서 확인",
+                    reason: "연결된 컴퓨터가 없습니다. 데스크톱 호스트를 연결하면 저장된 CLI 버전 요약을 확인할 수 있습니다.",
+                    tone: .neutral
                 )
                 .accessibilityIdentifier("ios-cli-update-check-on-host")
             } else if isLoading && result == nil {
@@ -44,17 +44,17 @@ public struct ProviderCliUpdateReadOnlySection: View {
                         ProviderCliUpdateReadOnlyCard(item: item)
                     }
                 case .failed(let message):
-                    InlineNotice(
-                        tone: .needs,
-                        icon: "exclamationmark.triangle",
-                        title: "컴퓨터에서 확인",
-                        detail: message
+                    NaraNote(
+                        message: "컴퓨터에서 확인",
+                        reason: message,
+                        tone: .failed
                     )
                     .accessibilityIdentifier("ios-cli-update-check-on-host")
                 case .unsupportedCheckOnHost, nil:
-                    EmptyStateCard(
-                        title: "컴퓨터에서 확인",
-                        detail: "이 서버에서는 모바일용 CLI 업데이트 요약을 아직 제공하지 않습니다. 연결된 컴퓨터의 설정 → 모델·계정 → CLI 업데이트에서 확인하세요."
+                    NaraNote(
+                        message: "컴퓨터에서 확인",
+                        reason: "이 서버에서는 모바일용 CLI 업데이트 요약을 아직 제공하지 않습니다. 연결된 컴퓨터의 설정 → 모델·계정 → CLI 업데이트에서 확인하세요.",
+                        tone: .neutral
                     )
                     .accessibilityIdentifier("ios-cli-update-check-on-host")
                 }

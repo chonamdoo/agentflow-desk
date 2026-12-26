@@ -63,9 +63,11 @@ export function ContainmentGradeBanner({
   return (
     <div
       data-slot="containment-grade-banner"
+      data-part="note"
+      data-tone="failed"
       data-grade={grade}
       className={cn(
-        "rounded-[var(--r-xl)] bg-[color-mix(in_oklch,var(--refusal)_8%,transparent)] p-[var(--s3u)] shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_color-mix(in_oklch,var(--refusal)_34%,transparent)]",
+        "rounded-[var(--r-lg)] bg-[var(--card)] p-[var(--s3u)] shadow-[var(--lift-1)]",
         className,
       )}
     >

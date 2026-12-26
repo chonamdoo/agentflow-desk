@@ -181,5 +181,80 @@ final class RecoveredBehaviorTests: XCTestCase {
         XCTAssertEqual(card(.haltedBudget, "token_budget").displayReasonKo, "토큰 예산 한도에 도달해 중단되었습니다.")
         XCTAssertNil(card(.actionProposal, "  ").displayReasonKo)
     }
+
+    func testServerRoomHaltReasonsWithValuesAreTranslatedAndHangulIsKept() {
+        XCTAssertEqual(
+            UserFacingCopy.roomHaltReasonLabelKo("max_hops_exceeded:5>4"),
+            "봇끼리 주고받을 수 있는 횟수를 넘어 멈췄습니다."
+        )
+        XCTAssertEqual(
+            UserFacingCopy.roomHaltReasonLabelKo("duplicate_edge:a->b"),
+            "같은 전달이 되풀이되어 멈췄습니다."
+        )
+        XCTAssertEqual(
+            UserFacingCopy.roomHaltReasonLabelKo("max_bot_visits_exceeded:bot-a:4"),
+            "한 봇에게 전달이 너무 많이 몰려 멈췄습니다."
+        )
+        XCTAssertEqual(
+            UserFacingCopy.roomHaltReasonLabelKo("duplicate_brief:bot-a"),
+            "같은 전달이 되풀이되어 멈췄습니다."
+        )
+        XCTAssertEqual(
+            UserFacingCopy.roomHaltReasonLabelKo("token_budget_exceeded:120>=100"),
+            "토큰 예산 한도에 도달해 중단되었습니다."
+        )
+        XCTAssertEqual(
+            UserFacingCopy.roomHaltReasonLabelKo("token_budget_exceeded:80+40>=100"),
+            "토큰 예산 한도에 도달해 중단되었습니다."
+        )
+        XCTAssertEqual(
+            UserFacingCopy.roomHaltReasonLabelKo("owner_stopped"),
+            "사용자가 대화를 멈췄습니다."
+        )
+        XCTAssertEqual(
+            UserFacingCopy.roomHaltReasonLabelKo("owner_deleted"),
+            "사용자가 대화를 삭제해 중단되었습니다."
+        )
+        XCTAssertEqual(
+            UserFacingCopy.roomHaltReasonLabelKo("room_member_unavailable"),
+            "대화의 봇을 사용할 수 없어 중단되었습니다."
+        )
+        XCTAssertEqual(
+            UserFacingCopy.roomHaltReasonLabelKo("room_attachment_unavailable"),
+            "첨부 파일이나 자료를 불러오지 못해 중단되었습니다."
+        )
+        XCTAssertEqual(
+            UserFacingCopy.roomHaltReasonLabelKo("room_target_unavailable"),
+            "답장할 대상 봇을 사용할 수 없어 중단되었습니다."
+        )
+        XCTAssertEqual(
+            UserFacingCopy.roomHaltReasonLabelKo("room_admission_failed"),
+            "봇 실행을 시작하지 못해 중단되었습니다."
+        )
+        XCTAssertEqual(
+            UserFacingCopy.roomHaltReasonLabelKo("room_queue_launch_uncertain"),
+            "대기열 실행 상태를 확인하지 못해 중단되었습니다."
+        )
+        XCTAssertEqual(
+            UserFacingCopy.roomHaltReasonLabelKo("invalid_reply_target"),
+            "답장 대상 설정이 올바르지 않아 중단되었습니다."
+        )
+        XCTAssertEqual(
+            UserFacingCopy.roomHaltReasonLabelKo("estop_active"),
+            "전체 봇 멈춤으로 중단되었습니다."
+        )
+        XCTAssertEqual(
+            UserFacingCopy.roomHaltReasonLabelKo("사용자 중단: 확인 필요"),
+            "사용자 중단: 확인 필요"
+        )
+        XCTAssertEqual(
+            UserFacingCopy.roomHaltReasonLabelKo("unknown_code:detail"),
+            "실행이 중단되었습니다."
+        )
+        XCTAssertEqual(
+            RoomOwnerCard(cardId: "c", kind: .haltedLoop, roomId: "r1", chainId: "c1", reason: "max_hops_exceeded:5>4", status: .pending).displayReasonKo,
+            "봇끼리 주고받을 수 있는 횟수를 넘어 멈췄습니다."
+        )
+    }
 }
 #endif

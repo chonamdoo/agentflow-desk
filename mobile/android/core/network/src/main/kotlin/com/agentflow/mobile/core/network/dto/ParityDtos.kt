@@ -182,6 +182,7 @@ data class DashboardResponseDto(
     val freshness: String? = null,
     val stale: Boolean? = null,
     val completionTruth: String? = null,
+    val decisionsVersion: String? = null,
 )
 
 @Serializable
@@ -247,6 +248,7 @@ data class DashboardEvidenceInputDto(
 @Serializable
 data class DashboardDecisionsRequestDto(
     val decisionItems: List<DashboardDecisionInputDto>,
+    val expectedDecisionsVersion: String? = null,
 )
 
 @Serializable

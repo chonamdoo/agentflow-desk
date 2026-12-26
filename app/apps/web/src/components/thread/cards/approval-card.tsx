@@ -1,5 +1,6 @@
 import type { ApprovalDecision, ItemOf, Snapshot } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { Link, useRouter } from "@tanstack/react-router";
 import {
   AlertTriangle,
   Check,
@@ -31,6 +32,7 @@ import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { snapshotKey } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { useWriteBlockedReason } from "@/lib/view-only";
 import { useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { PlanApprovalCard } from "./plan-approval-card";
@@ -60,6 +62,7 @@ export function ApprovalCard({
   actionHash,
   disconnected,
   requireConfirmDialog = false,
+  onOpenDetail,
   onRevisionDraftReady,
   onDecide,
 }: {
@@ -73,11 +76,20 @@ export function ApprovalCard({
   actionHash?: string | null;
   disconnected?: boolean;
   requireConfirmDialog?: boolean;
+  onOpenDetail?: () => void;
   onRevisionDraftReady?: (sessionId: string) => void;
   onDecide?: (decision: ApprovalDecision) => Promise<unknown>;
 }) {
   if (item.action === "plan") {
-    return <PlanApprovalCard item={item} sessionId={sessionId} compact={compact} plan={plan} />;
+    return (
+      <PlanApprovalCard
+        item={item}
+        sessionId={sessionId}
+        compact={compact}
+        plan={plan}
+        disconnected={disconnected}
+      />
+    );
   }
   return (
     <ActionApprovalCard
@@ -90,6 +102,7 @@ export function ApprovalCard({
       actionHash={actionHash}
       disconnected={disconnected}
       requireConfirmDialog={requireConfirmDialog}
+      onOpenDetail={onOpenDetail}
       onRevisionDraftReady={onRevisionDraftReady}
       onDecide={onDecide}
     />
@@ -106,6 +119,7 @@ function ActionApprovalCard({
   actionHash,
   disconnected: disconnectedProp,
   requireConfirmDialog,
+  onOpenDetail,
   onRevisionDraftReady,
   onDecide,
 }: {
@@ -118,10 +132,12 @@ function ActionApprovalCard({
   actionHash?: string | null;
   disconnected?: boolean;
   requireConfirmDialog: boolean;
+  onOpenDetail?: () => void;
   onRevisionDraftReady?: (sessionId: string) => void;
   onDecide?: (decision: ApprovalDecision) => Promise<unknown>;
 }) {
   const client = useClient();
+  const router = useRouter({ warn: false });
   const { t } = useI18n();
   const queryClient = useQueryClient();
   const cachedSnapshot = queryClient.getQueryData<Snapshot>(snapshotKey);
@@ -130,6 +146,7 @@ function ActionApprovalCard({
     ? cachedSnapshot?.projects.find((p) => p.id === session.projectId)
     : undefined;
   const connDisconnected = useConnectionStore((s) => s.disconnected);
+  const writeBlockedReason = useWriteBlockedReason(disconnectedProp);
   const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
   const disconnected = disconnectedProp ?? connDisconnected;
 
@@ -214,9 +231,15 @@ function ActionApprovalCard({
     },
   });
 
+  const toolArgs = inspectToolArguments(item);
+  const argsBlockedReason =
+    toolArgs.kind === "unreadable" ? t("approval.argsUnavailableBlock") : null;
+  const effectiveBlockedReason = evidence.approvalBlockedReason ?? argsBlockedReason;
+
   const submitDecision = (decision: ApprovalDecision) => {
     if (inFlightRef.current || decide.isPending || decide.isSuccess) return;
-    if (decision !== "deny" && evidence.approvalBlockedReason) return;
+    if (writeBlockedReason) return;
+    if (decision !== "deny" && effectiveBlockedReason) return;
     inFlightRef.current = true;
     decide.mutate({
       decision,
@@ -281,32 +304,35 @@ function ActionApprovalCard({
   }
 
   const busy = decide.isPending || decide.isSuccess;
-  const approveDisabled = busy || Boolean(evidence.approvalBlockedReason);
-  const args = toolArguments(item);
+  const blockedReason = writeBlockedReason ?? effectiveBlockedReason;
+  const approveDisabled = busy || Boolean(blockedReason);
+  const denyDisabled = busy || Boolean(writeBlockedReason);
 
   return (
     <div
       data-testid={`approval-card-${item.requestId}`}
+      data-part="ask"
+      data-state="waiting"
       data-approval-id={approvalId}
-      className="ds-amber-rim ds-card-enter overflow-hidden rounded-[var(--r-xl,16px)] bg-[var(--s1,var(--card))]"
+      className="ds-card-enter overflow-hidden rounded-[var(--r-xl)] bg-[var(--card)] shadow-[var(--lift-2)]"
     >
-      <div className="flex flex-wrap items-center gap-[var(--s2u)] border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_22%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-[var(--s3_5u)] py-[var(--s2u)]">
-        <ShieldAlert className="size-4 text-[var(--needs,var(--status-waiting))]" />
-        <span className="text-2xs font-semibold tracking-wider text-[var(--needs,var(--status-waiting))] uppercase">
+      <div className="flex flex-wrap items-center gap-[var(--s2u)] border-b border-[var(--line)] bg-[var(--s2)] px-[var(--s3_5u)] py-[var(--s2u)]">
+        <ShieldAlert className="size-4 text-[var(--needs)]" />
+        <span className="text-2xs font-semibold tracking-wider text-[var(--needs)] uppercase">
           {t("approval.needed")}
         </span>
         <span
           data-testid="approval-lifecycle-phase"
-          className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--accent))] px-[var(--s2u)] py-[var(--s1u)] text-3xs font-medium text-[var(--fg2,var(--foreground))]"
+          className="rounded-[var(--r-pill)] bg-[var(--hov)] px-[var(--s2u)] py-[var(--s1u)] text-3xs font-medium text-[var(--fg2)]"
         >
           {approvalPhaseLabel(lifecyclePhase)}
         </span>
-        <span className="ml-auto rounded-full bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_15%,transparent)] px-[var(--s2u)] py-[var(--s1u)] text-3xs font-medium text-[var(--needs,var(--status-waiting))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--needs,var(--status-waiting))_30%,transparent)]">
+        <span className="ml-auto rounded-[var(--r-pill)] bg-[var(--hov)] px-[var(--s2u)] py-[var(--s1u)] text-3xs font-medium text-[var(--needs)]">
           {actionLabel[item.action]}
         </span>
       </div>
 
-      <div className="space-y-[var(--s2_5u)] px-[var(--s3_5u)] py-[var(--s3u)] wrap-break-word">
+      <div className="min-w-0 space-y-[var(--s2_5u)] px-[var(--s3_5u)] py-[var(--s3u)] wrap-break-word">
         <p className="text-[length:var(--t-body)] font-medium text-[var(--fg,var(--foreground))]">
           {item.title}
         </p>
@@ -385,19 +411,31 @@ function ActionApprovalCard({
           </a>
         ) : null}
 
-        {!compact && args ? (
-          <pre className="max-h-40 overflow-auto rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
-            {args}
-          </pre>
+        <ToolApprovalArguments
+          args={toolArgs}
+          sessionId={sessionId}
+          hasRouter={Boolean(router)}
+          onOpenDetail={onOpenDetail}
+          t={t}
+        />
+
+        {item.cwd ? (
+          <div
+            data-testid="approval-cwd"
+            className="min-w-0 max-w-full break-all font-mono text-3xs text-muted-foreground/80"
+          >
+            <span className="font-sans font-semibold">{t("approval.cwdLabel")}: </span>
+            {item.cwd}
+          </div>
         ) : null}
 
-        {evidence.approvalBlockedReason ? (
+        {blockedReason ? (
           <div
             role="alert"
             data-testid="approval-blocked-reason"
             className="rounded-lg border border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--failed,var(--status-failed))]"
           >
-            {evidence.approvalBlockedReason}
+            {blockedReason}
           </div>
         ) : null}
 
@@ -408,7 +446,7 @@ function ActionApprovalCard({
               size="sm"
               disabled={approveDisabled}
               data-testid="approval-allow-once-btn"
-              className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+              className="nara-focus-inset bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
               onClick={() => {
                 if (needsConfirmDialog) {
                   setConfirmOpen(true);
@@ -435,18 +473,13 @@ function ActionApprovalCard({
             <Button
               size="sm"
               variant="ghost"
-              disabled={busy}
+              disabled={denyDisabled}
               data-testid="approval-deny-btn"
               className="text-muted-foreground hover:text-status-failed"
               onClick={() => submitDecision("deny")}
             >
               {t("approval.deny")}
             </Button>
-          ) : null}
-          {!compact && item.cwd ? (
-            <span className="ml-auto truncate font-mono text-3xs text-muted-foreground/70">
-              {item.cwd}
-            </span>
           ) : null}
         </div>
 
@@ -509,6 +542,35 @@ function ActionApprovalCard({
               완료는 run.done으로 확인됩니다.
             </DialogDescription>
           </DialogHeader>
+          <div className="min-w-0 max-w-full space-y-[var(--s2u)] overflow-hidden">
+            <div className="min-w-0 break-all text-2xs">
+              <span className="font-semibold text-[var(--fg3,var(--muted-foreground))]">
+                {t("approval.toolLabel")}:{" "}
+              </span>
+              <code data-testid="approval-confirm-tool-name" className="font-mono">
+                {item.toolName ?? item.title}
+              </code>
+            </div>
+            {toolArgs.kind === "not_applicable" && item.command ? (
+              <pre className="max-h-40 min-w-0 max-w-full overflow-auto whitespace-pre-wrap break-all rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
+                <span className="text-[var(--fg4,var(--muted-foreground))] select-none">$ </span>
+                {item.command}
+              </pre>
+            ) : null}
+            <ToolApprovalArguments
+              args={toolArgs}
+              sessionId={sessionId}
+              hasRouter={Boolean(router)}
+              onOpenDetail={onOpenDetail}
+              t={t}
+            />
+            {item.cwd ? (
+              <div className="min-w-0 max-w-full break-all font-mono text-3xs text-muted-foreground/80">
+                <span className="font-sans font-semibold">{t("approval.cwdLabel")}: </span>
+                {item.cwd}
+              </div>
+            ) : null}
+          </div>
           <DialogFooter className="flex flex-col gap-[var(--s3u)] sm:flex-col sm:space-x-0">
             <Button
               type="button"
@@ -538,9 +600,209 @@ function ActionApprovalCard({
   );
 }
 
-function toolArguments(item: ItemOf<"approval_request">): string | undefined {
+type ToolArgumentsInspection =
+  | { readonly kind: "not_applicable" }
+  | { readonly kind: "empty" }
+  | { readonly kind: "unreadable" }
+  | {
+      readonly kind: "present";
+      readonly summary: ReadonlyArray<{ readonly key: string; readonly value: string }>;
+      readonly formattedJson: string;
+      readonly previewText: string;
+      readonly collapsible: boolean;
+    };
+
+const CORE_ARG_KEYS = new Set([
+  "url",
+  "uri",
+  "href",
+  "endpoint",
+  "repo",
+  "repository",
+  "owner",
+  "project",
+  "number",
+  "pr",
+  "pr_number",
+  "pull_number",
+  "issue",
+  "issue_number",
+  "id",
+  "command",
+  "cmd",
+  "script",
+  "shell_command",
+  "file_path",
+  "filepath",
+  "path",
+  "target_file",
+  "target_path",
+  "cwd",
+]);
+
+function formatArgValue(value: unknown): string {
+  if (typeof value === "string") return value;
+  try {
+    const serialized = JSON.stringify(value);
+    return serialized ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function inspectToolArguments(item: ItemOf<"approval_request">): ToolArgumentsInspection {
   const input = item.toolInput;
-  if (item.action !== "tool" || input === undefined || input === null) return undefined;
-  if (typeof input === "object" && Object.keys(input).length === 0) return undefined;
-  return JSON.stringify(input, null, 2);
+  const hasToolContext = item.action === "tool" || Boolean(item.toolName);
+  if (input === undefined || input === null) {
+    if (hasToolContext && !item.command && !item.url && !(item.paths && item.paths.length > 0)) {
+      return { kind: "unreadable" };
+    }
+    return { kind: "not_applicable" };
+  }
+  let formattedJson: string;
+  try {
+    const serialized = JSON.stringify(input, null, 2);
+    if (serialized === undefined) return { kind: "unreadable" };
+    formattedJson = serialized;
+  } catch {
+    return { kind: "unreadable" };
+  }
+  if (typeof input === "object" && !Array.isArray(input)) {
+    const entries = Object.entries(input as Record<string, unknown>);
+    if (entries.length === 0) return { kind: "empty" };
+    const core = entries.filter(([key]) => CORE_ARG_KEYS.has(key.toLowerCase()));
+    const picked = core.length > 0 ? core : entries.slice(0, 4);
+    const summary = picked.map(([key, value]) => ({
+      key,
+      value: formatArgValue(value),
+    }));
+    const collapsible = formattedJson.length > 240 || formattedJson.split("\n").length > 8;
+    return {
+      kind: "present",
+      summary,
+      formattedJson,
+      previewText: formattedJson.slice(0, 240),
+      collapsible,
+    };
+  }
+  const collapsible = formattedJson.length > 240 || formattedJson.split("\n").length > 8;
+  return {
+    kind: "present",
+    summary: [],
+    formattedJson,
+    previewText: formattedJson.slice(0, 240),
+    collapsible,
+  };
+}
+
+function ToolApprovalArguments({
+  args,
+  sessionId,
+  hasRouter,
+  onOpenDetail,
+  t,
+}: {
+  readonly args: ToolArgumentsInspection;
+  readonly sessionId: string;
+  readonly hasRouter: boolean;
+  readonly onOpenDetail?: () => void;
+  readonly t: ReturnType<typeof useI18n>["t"];
+}) {
+  if (args.kind === "not_applicable") return null;
+  if (args.kind === "empty") {
+    return (
+      <div
+        data-testid="approval-args-empty"
+        className="rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--fg3,var(--muted-foreground))]"
+      >
+        {t("approval.argsEmpty")}
+      </div>
+    );
+  }
+  if (args.kind === "unreadable") {
+    return (
+      <div
+        data-testid="approval-args-unavailable"
+        className="min-w-0 max-w-full space-y-[var(--s2u)] rounded-lg border border-[color-mix(in_oklch,var(--needs)_40%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,transparent)] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--fg,var(--foreground))]"
+      >
+        <p className="font-medium">{t("approval.argsUnavailable")}</p>
+        <div className="flex flex-wrap items-center gap-[var(--s2u)]">
+          {onOpenDetail ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              data-testid="approval-open-detail-btn"
+              onClick={onOpenDetail}
+            >
+              {t("approval.openDetail")}
+            </Button>
+          ) : null}
+          {hasRouter ? (
+            <Link
+              to="/sessions/$sessionId"
+              params={{ sessionId }}
+              data-testid="approval-open-conversation-link"
+              className="text-2xs font-medium text-[var(--human)] underline-offset-2 hover:underline"
+            >
+              {t("approval.openConversation")}
+            </Link>
+          ) : (
+            <a
+              href={`/sessions/${encodeURIComponent(sessionId)}`}
+              data-testid="approval-open-conversation-link"
+              className="text-2xs font-medium text-[var(--human)] underline-offset-2 hover:underline"
+            >
+              {t("approval.openConversation")}
+            </a>
+          )}
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div
+      data-testid="approval-tool-args"
+      className="min-w-0 max-w-full space-y-[var(--s1_5u)] overflow-hidden"
+    >
+      <div className="text-3xs font-semibold text-[var(--fg3,var(--muted-foreground))]">
+        {t("approval.argsLabel")}
+      </div>
+      {args.collapsible && args.summary.length > 0 ? (
+        <dl
+          data-testid="approval-args-summary"
+          className="scroll-thin max-h-40 min-w-0 max-w-full space-y-[var(--s1u)] overflow-auto rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] text-2xs"
+        >
+          {args.summary.map((entry) => (
+            <div key={entry.key} className="flex min-w-0 flex-wrap gap-x-[var(--s1_5u)]">
+              <dt className="shrink-0 font-mono font-semibold text-[var(--fg3,var(--muted-foreground))]">
+                {entry.key}:
+              </dt>
+              <dd className="min-w-0 break-all font-mono text-[var(--fg,var(--foreground))]/90">
+                {entry.value}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      ) : args.collapsible ? (
+        <pre className="min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap break-all rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
+          {args.previewText}…
+        </pre>
+      ) : null}
+      {args.collapsible ? (
+        <details className="min-w-0 max-w-full">
+          <summary className="cursor-pointer text-2xs font-medium text-[var(--fg3,var(--muted-foreground))] hover:text-[var(--fg,var(--foreground))]">
+            {t("approval.argsShowAll")}
+          </summary>
+          <pre className="mt-[var(--s1u)] max-h-40 min-w-0 max-w-full overflow-auto whitespace-pre-wrap break-all rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
+            {args.formattedJson}
+          </pre>
+        </details>
+      ) : (
+        <pre className="max-h-40 min-w-0 max-w-full overflow-auto whitespace-pre-wrap break-all rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
+          {args.formattedJson}
+        </pre>
+      )}
+    </div>
+  );
 }

@@ -26,6 +26,7 @@ use af_desk_server::factory::ports::{
     PrSnapshot, PrState, PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest,
 };
 use af_desk_server::factory::revert_port::RevertPort;
+use af_desk_server::features::af_cli::attach::{AfAttachConfig, AfAttachSupervisor};
 use af_desk_server::providers::SupportedProvider;
 use af_desk_server::providers::drivers::TestProviderExecEnv;
 use af_desk_server::routes_wave0::HostRuntimeState;
@@ -1315,6 +1316,7 @@ impl BuildEnv {
             protected_touched: false,
             retry_count: 0,
             spec_approval: None,
+            provider: None,
             post_merge: None,
             data,
         };
@@ -1357,6 +1359,7 @@ fn board_run(run: &str, num: u64, desired: BoardRunDesired) -> BoardRunEntry {
         _ => "IDLE",
     };
     BoardRunEntry {
+        provider: None,
         run: RunId::new(run),
         origin: Some(format!("issue:{num}")),
         request_id: None,
@@ -1369,6 +1372,7 @@ fn board_run(run: &str, num: u64, desired: BoardRunDesired) -> BoardRunEntry {
 
 fn live_run(run: &str, num: u64, req: Option<&str>, waiting: WaitingKind) -> BoardRunEntry {
     BoardRunEntry {
+        provider: None,
         run: RunId::new(run),
         origin: Some(format!("issue:{num}")),
         request_id: req.map(ToString::to_string),
@@ -1381,6 +1385,7 @@ fn live_run(run: &str, num: u64, req: Option<&str>, waiting: WaitingKind) -> Boa
 
 fn done_run(run: &str, num: u64, done_sha: DoneSha) -> BoardRunEntry {
     BoardRunEntry {
+        provider: None,
         run: RunId::new(run),
         origin: Some(format!("issue:{num}")),
         request_id: None,
@@ -1411,6 +1416,14 @@ fn pr_ref(number: u64, sha: &str) -> PrRef {
 
 #[tokio::test]
 async fn build_t1_trusted_issue_starts_verifies_run_done_and_publishes_pr() {
+    let (af_off, events_off) = run_build_t1(false).await;
+    let (af_on, events_on) = run_build_t1(true).await;
+    assert!(!events_off.is_empty());
+    assert_eq!(af_on, af_off);
+    assert_eq!(events_on, events_off);
+}
+
+async fn run_build_t1(completion_checks: bool) -> (Vec<String>, Vec<String>) {
     let root = unique_temp_dir("build-t1");
     let home = root.join("home");
     fs::create_dir_all(&home).expect("mkdir home");
@@ -1458,6 +1471,21 @@ async fn build_t1_trusted_issue_starts_verifies_run_done_and_publishes_pr() {
         json!({ "dailyBudgetUsd": 20.0 }),
     )
     .await;
+    let config_dir = env.root.join("repo").join(".codeden");
+    fs::create_dir_all(&config_dir).expect("config dir");
+    let config = json!({ "checks": ["true"] }).to_string();
+    fs::write(config_dir.join("project.json"), config).expect("project config");
+    if completion_checks {
+        env.srv.set_test_completion_checks_enabled(true);
+        let (port, path) = (
+            env.srv.port(),
+            format!("/api/projects/{}/completion-checks", env.pid),
+        );
+        let (_, seen) = http_req(port, &env.token, Method::GET, &path, None).await;
+        let approval = json!({ "enabled": true, "approvedHash": seen["current"]["hash"] });
+        let (st, saved) = http_req(port, &env.token, Method::PUT, &path, Some(approval)).await;
+        assert_eq!(st, StatusCode::OK, "{saved}");
+    }
     env.gh.upsert_issue(
         &env.repo,
         issue(701, "maintainer", "Fix flaky build", 1_764_892_810),
@@ -1510,8 +1538,20 @@ async fn build_t1_trusted_issue_starts_verifies_run_done_and_publishes_pr() {
         .expect("pub");
     assert!(s_idx < p_idx);
 
+    let chains: i64 = env
+        .db()
+        .with_conn(|conn| {
+            let sql = "SELECT COUNT(*) FROM completion_check_chains";
+            Ok(conn.query_row(sql, [], |row| row.get(0))?)
+        })
+        .expect("chains");
+    assert_eq!(chains, 0);
+    let af_calls = lines.iter().map(|l| l.replace(&req_id, "<req>")).collect();
+    let events = env.event_types(&env.item(701).id);
+
     env.finish().await;
     let _ = fs::remove_dir_all(&root);
+    (af_calls, events)
 }
 
 #[tokio::test]
@@ -1725,7 +1765,7 @@ async fn build_t6_crash_recovery_all_four_points_single_run_single_pr() {
     };
     assert_eq!(
         env.event_types(&row_a.id),
-        vec!["issue_seen", "start_initiated"]
+        vec!["issue_seen", "provider_selected", "start_initiated"]
     );
     assert_eq!(
         (env.starts().len(), env.starts()[0].request_id.as_str()),
@@ -1766,7 +1806,12 @@ async fn build_t6_crash_recovery_all_four_points_single_run_single_pr() {
     );
     assert_eq!(
         env.event_types(&row_a.id),
-        vec!["issue_seen", "start_initiated", "start_accepted"]
+        vec![
+            "issue_seen",
+            "provider_selected",
+            "start_initiated",
+            "start_accepted"
+        ]
     );
     assert_eq!(env.publishes(), vec![RunId::new("run-t6c")]);
     assert!(env.item(703).state.live_build_run().is_some());
@@ -1851,7 +1896,12 @@ async fn build_t12_transient_refusal_and_board_capacity_keep_queued_reusing_requ
     assert_eq!(q.state.stage(), ItemStage::Queued);
     assert_eq!(
         env.event_types(&q.id),
-        vec!["issue_seen", "start_initiated", "start_deferred"]
+        vec![
+            "issue_seen",
+            "provider_selected",
+            "start_initiated",
+            "start_deferred"
+        ]
     );
     let req1 = q.state.last_request_id.clone().expect("req1");
     let (_, st) = http_req(
@@ -2481,15 +2531,10 @@ async fn ready_t1_trusted_issue_full_flow_manifest_ci_ready_inbox_and_merge() {
     env.finish().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn merged_large_change_sampling_matrix() {
-    for (mode, percent, expected) in [
-        ("dark_factory", Value::Null, true),
-        ("dark_factory", json!(0), false),
-        ("software_factory", Value::Null, false),
-        ("software_factory", json!(10), true),
-    ] {
-        let (env, af, pr, _) = ready_cli_env("large-public", "maintainer").await;
+    async fn run_case(label: &'static str, mode: &'static str, percent: Value, expected: bool) {
+        let (env, af, pr, _) = ready_cli_env(label, "maintainer").await;
         let port = env.srv.port();
         let token = &env.token;
         let autonomy = format!("/api/projects/{}/autonomy", env.pid);
@@ -2504,18 +2549,41 @@ async fn merged_large_change_sampling_matrix() {
                 )
                 .await
                 .0,
-                StatusCode::BAD_REQUEST
+                StatusCode::BAD_REQUEST,
+                "case {label} bad={bad}"
             );
         }
         let tuning = if percent.is_null() {
-            let (status, ack) = http_req(port, token, Method::PUT, &autonomy, Some(json!({"mode":mode,"tuning":{"spotCheckPercent":if expected {0} else {100}},"limits":{"dailyBudgetUsd":20}}))).await;
-            assert_eq!(status, StatusCode::OK, "{ack}");
+            let (status, ack) = http_req(
+                port,
+                token,
+                Method::PUT,
+                &autonomy,
+                Some(json!({
+                    "mode": mode,
+                    "tuning": { "spotCheckPercent": if expected { 0 } else { 100 } },
+                    "limits": { "dailyBudgetUsd": 20 }
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "case {label}: {ack}");
             Value::Null
         } else {
             json!({"spotCheckPercent":percent})
         };
-        let (status,ack) = http_req(port,token,Method::PUT,&autonomy,Some(json!({"mode":mode,"tuning":tuning,"limits":{"dailyBudgetUsd":20,"maxReviewableLines":1}}))).await;
-        assert_eq!(status, StatusCode::OK, "{ack}");
+        let (status, ack) = http_req(
+            port,
+            token,
+            Method::PUT,
+            &autonomy,
+            Some(json!({
+                "mode": mode,
+                "tuning": tuning,
+                "limits": { "dailyBudgetUsd": 20, "maxReviewableLines": 1 }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "case {label}: {ack}");
         let factory = format!("/api/projects/{}/factory", env.pid);
         let tick = format!("{factory}/tick");
         env.post_ok(&tick, json!({})).await;
@@ -2523,20 +2591,52 @@ async fn merged_large_change_sampling_matrix() {
         env.post_ok(&tick, json!({})).await;
         env.post_ok(&tick, json!({})).await;
         let (_, state) = http_req(port, token, Method::GET, &factory, None).await;
-        assert_eq!(state["items"][0]["stage"], "held", "{state}");
+        assert_eq!(state["items"][0]["stage"], "held", "case {label}: {state}");
         fs::write(pr, "merged").unwrap();
         env.post_ok(&tick, json!({})).await;
         let (_, state) = http_req(port, token, Method::GET, &factory, None).await;
         let row = &state["items"][0];
-        assert_eq!(row["stage"], "merged");
+        assert_eq!(row["stage"], "merged", "case {label}: {row}");
         if expected {
-            assert_eq!(row["item"]["spotCheck"]["reason"], "large_change");
-            assert_eq!(row["item"]["spotCheck"]["state"], "pending");
+            assert_eq!(
+                row["item"]["spotCheck"]["reason"], "large_change",
+                "case {label}: {row}"
+            );
+            assert_eq!(
+                row["item"]["spotCheck"]["state"], "pending",
+                "case {label}: {row}"
+            );
         } else {
-            assert!(row["item"].get("spotCheck").is_none(), "{row}");
+            assert!(
+                row["item"].get("spotCheck").is_none(),
+                "case {label}: {row}"
+            );
         }
         env.finish().await;
     }
+
+    let cases = [
+        ("large-p-d-n", "dark_factory", Value::Null, true),
+        ("large-p-d-0", "dark_factory", json!(0), false),
+        ("large-p-s-n", "software_factory", Value::Null, false),
+        ("large-p-s-10", "software_factory", json!(10), true),
+    ];
+    let handles: Vec<(&'static str, tokio::task::JoinHandle<()>)> = cases
+        .into_iter()
+        .map(|(label, mode, percent, expected)| {
+            (
+                label,
+                tokio::spawn(run_case(label, mode, percent, expected)),
+            )
+        })
+        .collect();
+    let mut failures = Vec::new();
+    for (label, handle) in handles {
+        if let Err(err) = handle.await {
+            failures.push(format!("{label}: {err}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[tokio::test]
@@ -4175,6 +4275,7 @@ async fn safety_t2_and_t14_consecutive_failures_pause_exclude_non_failures_and_r
         "req-821",
     );
     env.set_runs(vec![BoardRunEntry {
+        provider: None,
         run: RunId::new("run-821"),
         origin: Some("issue:821".to_string()),
         request_id: Some("req-821".to_string()),
@@ -5327,6 +5428,7 @@ async fn scout_and_tick_routes_execute_real_intake_and_report_accurate_counts() 
         &env.pid,
         Ok(BoardSnapshot {
             runs: vec![BoardRunEntry {
+                provider: None,
                 run: RunId::new(&run_801),
                 origin: Some("issue:acme/demo#801".to_string()),
                 request_id: item_801.state.last_request_id.clone(),
@@ -5371,6 +5473,7 @@ async fn scout_and_tick_routes_execute_real_intake_and_report_accurate_counts() 
         &env.pid,
         Ok(BoardSnapshot {
             runs: vec![BoardRunEntry {
+                provider: None,
                 run: RunId::new(&run_802),
                 origin: Some("issue:acme/demo#802".to_string()),
                 request_id: item_802.state.last_request_id.clone(),
@@ -5781,6 +5884,399 @@ esac
     let on = held_notice_body(&env, 954).await;
     assert!(on.starts_with("NOTICE_SUMMARY\n\n보호 경로: "), "{on}");
     assert_eq!(calls(), 2);
+    env.finish().await;
+}
 
+const UNSEEN_PROVIDER: &str = "provider-from-the-future";
+
+fn set_default_provider(env: &BuildEnv, provider: Option<&str>) {
+    env.db()
+        .update_project(&env.pid, &json!({ "defaultProvider": provider }))
+        .expect("set project default provider");
+}
+
+fn set_provider_settings(env: &BuildEnv, patch: Value) {
+    env.db()
+        .patch_settings_json(&env.root.join("data"), &json!({ "providers": patch }))
+        .expect("set provider settings");
+}
+
+fn coding_providers() -> Vec<&'static str> {
+    SupportedProvider::ALL
+        .into_iter()
+        .filter(|p| p.descriptor().capabilities.af_coding_delegation)
+        .map(|p| p.id())
+        .collect()
+}
+
+fn other_providers() -> Vec<&'static str> {
+    SupportedProvider::ALL
+        .into_iter()
+        .filter(|p| !p.descriptor().capabilities.af_coding_delegation)
+        .map(|p| p.id())
+        .collect()
+}
+
+fn recorded_run(run: &str, num: u64, req: &str, provider: Option<&str>) -> BoardRunEntry {
+    BoardRunEntry {
+        provider: provider.map(ToString::to_string),
+        ..live_run(run, num, Some(req), WaitingKind::None)
+    }
+}
+
+#[tokio::test]
+async fn factory_unsupported_provider_starts_nothing() {
+    let env = BuildEnv::new_with_db_inbox(
+        "worker-refusal",
+        json!({ "dailyBudgetUsd": 20.0, "maxConcurrentBuilds": 8, "maxOpenPrs": 8 }),
+    )
+    .await;
+    env.gh
+        .upsert_issue(&env.repo, issue(740, "maintainer", "First", 1_764_892_810));
+
+    let mut refused: Vec<(&str, &str)> = other_providers()
+        .into_iter()
+        .map(|id| (id, "unsupported_af_coding_provider"))
+        .collect();
+    assert!(!refused.is_empty());
+    refused.push((UNSEEN_PROVIDER, "unknown_provider"));
+    for (provider, code) in refused {
+        set_default_provider(&env, Some(provider));
+        assert_eq!(env.pass().await.builds_started, 0);
+        assert!(env.starts().is_empty(), "{provider} must not start");
+        let row = env.item(740);
+        assert_eq!(row.state.stage(), ItemStage::Queued);
+        assert_eq!(row.state.provider, None);
+        let status = factory_status(&env).await;
+        let refusal = &status["workerRefusal"];
+        assert_eq!(refusal["provider"], provider, "{status}");
+        assert_eq!(refusal["code"], code);
+        assert_eq!(status["startThrottle"], Value::Null);
+        assert_eq!(status["loop"]["loop"]["consecutiveFailures"], 0);
+        let open = get_inbox(&env, "open").await;
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert_eq!(open[0]["kind"], "message");
+        let title = open[0]["title"].as_str().expect("title");
+        assert!(title.contains(refusal["message"].as_str().expect("message")));
+    }
+
+    let mut started = Vec::new();
+    for (offset, provider) in (0_u64..).zip(coding_providers()) {
+        set_default_provider(&env, Some(provider));
+        let number = 740 + offset;
+        env.gh.upsert_issue(
+            &env.repo,
+            issue(number, "maintainer", "Supported", 1_764_892_810),
+        );
+        assert_eq!(env.pass().await.builds_started, 1, "{provider}");
+        assert_eq!(env.item(number).state.provider.as_deref(), Some(provider));
+        started.push(provider.to_string());
+        let status = factory_status(&env).await;
+        assert_eq!(status["workerRefusal"], Value::Null);
+    }
+    let sent: Vec<String> = env.starts().into_iter().map(|s| s.provider).collect();
+    assert_eq!(sent, started);
+    assert!(get_inbox(&env, "open").await.is_empty());
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn factory_retry_keeps_selected_provider() {
+    let providers = coding_providers();
+    for (first, changed) in [(providers[0], providers[1]), (providers[1], providers[0])] {
+        let env = BuildEnv::new("worker-retry", json!({ "dailyBudgetUsd": 20.0 })).await;
+        set_default_provider(&env, Some(first));
+        env.gh
+            .upsert_issue(&env.repo, issue(741, "maintainer", "Retry", 1_764_892_810));
+        env.af
+            .enqueue_start(Err(PortError::TimedOut("lost answer".to_string())));
+        assert_eq!(env.pass().await.builds_started, 0);
+
+        set_default_provider(&env, Some(changed));
+        assert_eq!(env.pass().await.builds_started, 1);
+        let row = env.item(741);
+        let run = row.state.live_build_run().expect("run").to_string();
+        let req = row.state.last_request_id.clone().expect("request");
+
+        let mut aborted = recorded_run(&run, 741, &req, Some(first));
+        aborted.desired = BoardRunDesired::Aborted;
+        aborted.card_state = "ABORTED".to_string();
+        env.set_runs(vec![aborted]);
+        env.pass().await;
+        env.post_ok(
+            &format!("/api/projects/{}/factory/items/{}/retry", env.pid, row.id),
+            json!({}),
+        )
+        .await;
+        assert_eq!(env.pass().await.builds_started, 1);
+
+        let starts = env.starts();
+        assert_eq!(starts.len(), 3);
+        assert_eq!(starts[0].request_id, starts[1].request_id);
+        assert_ne!(starts[1].request_id, starts[2].request_id);
+        assert!(starts.iter().all(|s| s.provider == first), "{starts:?}");
+        env.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn unstarted_build_returns_to_the_queue_when_its_provider_is_refused() {
+    let env = BuildEnv::new("worker-unstarted", json!({ "dailyBudgetUsd": 20.0 })).await;
+    let provider = coding_providers()[0];
+    set_default_provider(&env, Some(provider));
+    env.gh
+        .upsert_issue(&env.repo, issue(742, "maintainer", "Off", 1_764_892_810));
+    env.af
+        .enqueue_start(Err(PortError::TimedOut("lost answer".to_string())));
+    env.pass().await;
+    let req = env.item(742).state.last_request_id;
+    set_provider_settings(&env, json!({ "disabled": [provider] }));
+    env.af.clear_calls();
+
+    assert_eq!(env.pass().await.builds_started, 0);
+    assert!(env.starts().is_empty());
+    assert_eq!(env.item(742).state.stage(), ItemStage::Queued);
+    let status = factory_status(&env).await;
+    assert_eq!(status["workerRefusal"]["code"], "provider_disabled");
+    assert_eq!(status["loop"]["loop"]["consecutiveFailures"], 0);
+
+    set_provider_settings(&env, json!({ "disabled": [] }));
+    assert_eq!(env.pass().await.builds_started, 1);
+    assert_eq!(env.starts().len(), 1);
+    assert_eq!(Some(env.starts()[0].request_id.clone()), req);
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn unrecorded_run_keeps_running_with_notice() {
+    let env =
+        BuildEnv::new_with_db_inbox("worker-unrecorded", json!({ "dailyBudgetUsd": 20.0 })).await;
+    env.seed_build(743, "req-743", Some("run-743"));
+    env.set_runs(vec![recorded_run("run-743", 743, "req-743", None)]);
+
+    env.pass().await;
+    assert_eq!(env.item(743).state.live_build_run(), Some("run-743"));
+    assert_eq!(env.item(743).state.provider, None);
+    assert!(
+        !env.af
+            .calls()
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::Abort { .. } | AfCallRecord::Start { .. }))
+    );
+    let open = get_inbox(&env, "open").await;
+    assert_eq!(open.len(), 1, "{open:?}");
+    let worker = SupportedProvider::unrecorded_worker().expect("fallback worker");
+    let title = open[0]["title"].as_str().expect("title");
+    assert!(title.contains(worker.descriptor().display_name), "{title}");
+    assert!(title.contains("#743"), "{title}");
+
+    env.af
+        .set_board(&env.pid, Err(PortError::TimedOut("board".to_string())));
+    env.pass().await;
+    assert_eq!(get_inbox(&env, "open").await.len(), 1);
+
+    env.set_runs(vec![recorded_run("run-743", 743, "req-743", None)]);
+    let key = format!("unrecorded:{}", env.item(743).id);
+    let blocked = json!({ "workerNotices": { key: "blocked before the restart" } });
+    let db = env.db();
+    let state = db
+        .get_factory_loop_row(&env.pid)
+        .expect("loop row")
+        .expect("saved loop")
+        .state;
+    db.merge_factory_loop_state_checking_resume(&env.pid, 0, &state, &blocked, &state, &blocked)
+        .expect("seed the notice state");
+    let (_stop, stop_rx) = watch::channel(false);
+    env.srv
+        .factory_supervisor()
+        .expect("supervisor")
+        .set_attach_supervisor(Some(AfAttachSupervisor::new(
+            env.root.join("attach-home"),
+            HostRuntimeState::new(HostMode::Normal).mode_handle(),
+            None,
+            stop_rx,
+            AfAttachConfig::default(),
+        )));
+    env.pass().await;
+    let saved = db
+        .get_factory_loop_row(&env.pid)
+        .expect("loop row")
+        .expect("saved loop");
+    assert_eq!(saved.loop_data["workerNotices"], blocked["workerNotices"]);
+
+    let recorded = coding_providers()
+        .into_iter()
+        .find(|id| *id != worker.id())
+        .expect("another coding provider");
+    env.set_runs(vec![recorded_run(
+        "run-743",
+        743,
+        "req-743",
+        Some(recorded),
+    )]);
+    env.pass().await;
+    assert_eq!(env.item(743).state.provider.as_deref(), Some(recorded));
+    assert_eq!(env.item(743).state.live_build_run(), Some("run-743"));
+    assert!(get_inbox(&env, "open").await.is_empty());
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn null_project_default_uses_global() {
+    for provider in coding_providers() {
+        let env = BuildEnv::new("worker-global", json!({ "dailyBudgetUsd": 20.0 })).await;
+        set_default_provider(&env, None);
+        set_provider_settings(&env, json!({ "default": provider }));
+        env.gh
+            .upsert_issue(&env.repo, issue(744, "maintainer", "Global", 1_764_892_810));
+        assert_eq!(env.pass().await.builds_started, 1);
+        let starts = env.starts();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].provider, provider);
+        env.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn worker_refusal_inbox_deduped() {
+    let env = BuildEnv::new_with_db_inbox(
+        "worker-inbox",
+        json!({ "dailyBudgetUsd": 20.0, "maxConcurrentBuilds": 4 }),
+    )
+    .await;
+    set_default_provider(&env, Some(UNSEEN_PROVIDER));
+    for number in [745, 746] {
+        env.gh.upsert_issue(
+            &env.repo,
+            issue(number, "maintainer", "Waiting", 1_764_892_810),
+        );
+    }
+    env.pass().await;
+    env.pass().await;
+    let open = get_inbox(&env, "open").await;
+    assert_eq!(open.len(), 1, "{open:?}");
+    let first_id = open[0]["id"].as_str().expect("id").to_string();
+
+    let dismissed = env
+        .post_ok("/api/inbox/dismiss", json!({ "ids": [first_id.clone()] }))
+        .await;
+    assert_eq!(dismissed["updated"], 1, "{dismissed}");
+    env.pass().await;
+    assert!(get_inbox(&env, "open").await.is_empty());
+
+    set_default_provider(&env, Some("another-unseen-provider"));
+    env.pass().await;
+    let open = get_inbox(&env, "open").await;
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_ne!(open[0]["id"], first_id.as_str());
+
+    env.gh
+        .set_viewer_login(Err(PortError::GhUnauthenticated(None, "out".to_string())));
+    env.clock.advance(DEFAULT_VIEWER_LOGIN_TTL_SECS + 1);
+    set_default_provider(&env, Some(coding_providers()[0]));
+    assert_eq!(
+        env.pass().await.worker,
+        FactoryWorkerStatus::gh_unauthenticated()
+    );
+    assert!(get_inbox(&env, "open").await.is_empty());
+    assert_eq!(factory_status(&env).await["workerRefusal"], Value::Null);
+    env.gh.set_viewer_login(Ok("maintainer".to_string()));
+    set_default_provider(&env, Some("third-unseen-provider"));
+    env.pass().await;
+    assert_eq!(get_inbox(&env, "open").await.len(), 1);
+
+    let (st, _) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::PUT,
+        &format!("/api/projects/{}/autonomy", env.pid),
+        Some(json!({ "mode": "manual" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(get_inbox(&env, "open").await.is_empty());
+    assert_eq!(factory_status(&env).await["workerRefusal"], Value::Null);
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn paused_factory_keeps_the_pause_reason_and_does_not_judge_the_worker() {
+    let env = BuildEnv::new("worker-paused", json!({ "dailyBudgetUsd": 20.0 })).await;
+    set_default_provider(&env, Some(UNSEEN_PROVIDER));
+    env.gh
+        .upsert_issue(&env.repo, issue(747, "maintainer", "Paused", 1_764_892_810));
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::known(
+            1_764_892_800,
+            21.0,
+            std::collections::BTreeMap::new(),
+        )),
+    );
+    env.pass().await;
+    let paused = factory_status(&env).await;
+    assert_eq!(paused["loop"]["loop"]["pausedReason"], "daily_budget");
+    assert_eq!(paused["workerRefusal"], Value::Null);
+    assert!(env.starts().is_empty());
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn paused_factory_clears_a_refusal_that_no_longer_applies() {
+    let env =
+        BuildEnv::new_with_db_inbox("worker-paused-clear", json!({ "dailyBudgetUsd": 20.0 })).await;
+    set_default_provider(&env, Some(UNSEEN_PROVIDER));
+    env.gh
+        .upsert_issue(&env.repo, issue(748, "maintainer", "Paused", 1_764_892_810));
+    env.pass().await;
+    assert_eq!(
+        factory_status(&env).await["workerRefusal"]["code"],
+        "unknown_provider"
+    );
+
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::known(
+            1_764_892_800,
+            21.0,
+            std::collections::BTreeMap::new(),
+        )),
+    );
+    env.pass().await;
+    let paused = factory_status(&env).await;
+    assert_eq!(paused["loop"]["loop"]["pausedReason"], "daily_budget");
+    assert_eq!(paused["workerRefusal"]["code"], "unknown_provider");
+
+    set_default_provider(&env, Some(coding_providers()[0]));
+    env.pass().await;
+    let cleared = factory_status(&env).await;
+    assert_eq!(cleared["loop"]["loop"]["pausedReason"], "daily_budget");
+    assert_eq!(cleared["workerRefusal"], Value::Null);
+    let open = get_inbox(&env, "open").await;
+    assert!(
+        open.iter().all(|entry| !entry["title"]
+            .as_str()
+            .is_some_and(|title| title.contains(UNSEEN_PROVIDER))),
+        "{open:?}"
+    );
+    assert!(env.starts().is_empty());
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn an_item_waiting_for_plan_approval_is_not_refused_yet() {
+    let env = BuildEnv::new(
+        "worker-spec-wait",
+        json!({ "dailyBudgetUsd": 20.0, "specApproval": true }),
+    )
+    .await;
+    set_default_provider(&env, Some(UNSEEN_PROVIDER));
+    env.gh
+        .upsert_issue(&env.repo, issue(749, "maintainer", "Plan", 1_764_892_810));
+    env.pass().await;
+    assert_eq!(factory_status(&env).await["workerRefusal"], Value::Null);
+    env.pass().await;
+    assert_eq!(factory_status(&env).await["workerRefusal"], Value::Null);
+    assert!(env.starts().is_empty());
     env.finish().await;
 }

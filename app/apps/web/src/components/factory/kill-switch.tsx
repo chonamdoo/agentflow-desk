@@ -271,7 +271,12 @@ export function KillSwitchButton({
   }
 
   return (
-    <>
+    <span
+      data-part="stop"
+      data-scope={global ? "all" : "task"}
+      data-state={on ? "stopped" : drain ? "stopping" : "idle"}
+      className="inline-flex items-center gap-1"
+    >
       {controls}
       <AlertDialog open={confirm !== null} onOpenChange={(open) => !open && setPrompt(null)}>
         {confirm && (
@@ -319,6 +324,6 @@ export function KillSwitchButton({
           </AlertDialogContent>
         )}
       </AlertDialog>
-    </>
+    </span>
   );
 }

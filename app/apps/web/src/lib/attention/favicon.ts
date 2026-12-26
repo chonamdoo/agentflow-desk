@@ -49,12 +49,12 @@ function loadBrowserImage(src: string): Promise<CanvasImageSource> {
 export function createFaviconBadge(opts: FaviconBadgeOptions = {}): FaviconBadge {
   const doc = opts.doc ?? document;
   const loadImage = opts.loadImage ?? loadBrowserImage;
-  let original: { href: string; type: string } | null = null;
+  const originals = new Map<HTMLLinkElement, { href: string; type: string }>();
   let badged: string | null = null;
   let pending: Promise<string | null> | null = null;
   let active = false;
 
-  const link = () => doc.querySelector<HTMLLinkElement>('link[rel~="icon"]');
+  const links = () => doc.querySelectorAll<HTMLLinkElement>('link[rel~="icon"]');
 
   const render = async (src: string): Promise<string | null> => {
     try {
@@ -71,35 +71,44 @@ export function createFaviconBadge(opts: FaviconBadgeOptions = {}): FaviconBadge
     }
   };
 
-  const apply = (el: HTMLLinkElement, url: string | null) => {
+  const apply = (url: string | null) => {
     // The badge may have been turned off while the image was loading.
     if (!active || !url) return;
-    el.setAttribute("type", "image/png");
-    el.setAttribute("href", url);
-    el.dataset.attention = "waiting";
+    for (const el of originals.keys()) {
+      el.setAttribute("type", "image/png");
+      el.setAttribute("href", url);
+      el.dataset.attention = "waiting";
+    }
+  };
+
+  const restore = () => {
+    for (const [el, original] of originals) {
+      el.setAttribute("href", original.href);
+      if (original.type) el.setAttribute("type", original.type);
+      else el.removeAttribute("type");
+      delete el.dataset.attention;
+    }
   };
 
   return {
     set(next) {
       if (next === active) return;
       active = next;
-      const el = link();
-      if (!el) return;
-      original ??= { href: el.getAttribute("href") ?? "/favicon.svg", type: el.type };
-      if (!next) {
-        el.setAttribute("href", original.href);
-        if (original.type) el.setAttribute("type", original.type);
-        else el.removeAttribute("type");
-        delete el.dataset.attention;
-        return;
+      for (const el of links()) {
+        if (!originals.has(el)) {
+          originals.set(el, { href: el.getAttribute("href") ?? "/favicon.svg", type: el.type });
+        }
       }
-      if (badged) return apply(el, badged);
-      pending ??= render(original.href).then((url) => {
+      const [source] = originals.values();
+      if (!source) return;
+      if (!next) return restore();
+      if (badged) return apply(badged);
+      pending ??= render(source.href).then((url) => {
         badged = url;
         pending = null;
         return url;
       });
-      void pending.then((url) => apply(el, url));
+      void pending.then(apply);
     },
   };
 }

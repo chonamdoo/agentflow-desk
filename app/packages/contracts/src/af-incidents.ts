@@ -171,6 +171,7 @@ export type AfIncidentOccurrence = z.infer<typeof AfIncidentOccurrence>;
 export const AfIncidentDraft = z.object({
   schema: z.number().int().default(1),
   draft_id: z.string().min(1),
+  title: z.string().optional(),
   fingerprint: z.string().nullable().optional(),
   aliases: z.array(z.string()).default([]),
   contract_id: z.string(),
@@ -483,24 +484,19 @@ export const AfIncidentsOverviewResponse = z.object({
 export type AfIncidentsOverviewResponse = z.infer<typeof AfIncidentsOverviewResponse>;
 
 export const AfIncidentReportRequest = z.object({
-  occurrenceId: SafeIncidentId,
-  contractId: AfIncidentContractId.default("unclassified"),
-  observationPointId: AfIncidentObservationPointId.default("user_reported_unclassified"),
-  reasonCode: AfIncidentReasonCode.default("user_impact"),
-  source: AfIncidentEvidenceSource.default("user_report"),
-  ownerRepo: AfIncidentOwnerRepo.default("desk"),
-  cliReproduced: z.boolean().optional(),
-  coreSnapshotValid: z.boolean().optional(),
-  deskOnly: z.boolean().optional(),
-  bothConfirmed: z.boolean().optional(),
-  sensitive: z.boolean().optional(),
-  version: z.string().min(1).max(64).optional(),
-  kitVersion: z.string().min(1).max(64).optional(),
-  binarySha256: SafeSha256.optional(),
-  runAlias: SafeIncidentId.optional(),
-  note: z.string().max(1000).optional(),
+  title: z.string().trim().min(1).max(200),
+  summary: z.string().trim().min(1).max(4000),
+  ownerRepo: AfIncidentOwnerRepo,
+  sensitive: z.boolean(),
+  idempotencyKey: SafeIncidentId,
 });
 export type AfIncidentReportRequest = z.infer<typeof AfIncidentReportRequest>;
+
+export const AfIncidentReportResponse = z.object({
+  id: SafeIncidentId,
+  duplicate: z.boolean(),
+});
+export type AfIncidentReportResponse = z.infer<typeof AfIncidentReportResponse>;
 
 export const AfIncidentForwardDiagnosticRequest = z.object({
   diagnosticDraftId: SafeIncidentId,
@@ -706,7 +702,7 @@ export function deriveDraftExpectationSummary(draft: AfIncidentDraft): {
     hook_delivery: "훅 알림과 스풀이 유실·거부 없이 수집되어야 함",
     scope_isolation: "실행 scope 경계 밖 동작과 격리가 유지되어야 함",
     verify_judge_integrity: "검증 판정이 위변조 없이 무결성을 유지해야 함",
-    desk_projection_parity: "Core board 스냅숏 상태가 기한 내에 Desk 화면에 일치 반영되어야 함",
+    desk_projection_parity: "Core board 스냅숏 상태가 기한 내에 Nara 화면에 일치 반영되어야 함",
     state_transition: "상태 전이가 계약에 정의된 순서만 따라야 함",
     unclassified: "계약 분류 전 사용자 신고(재현·계약 매핑 필요)",
   };
@@ -721,7 +717,7 @@ export function deriveDraftExpectationSummary(draft: AfIncidentDraft): {
     collection_rejected: "수집이 거부됨 (collection_rejected)",
     scope_bypass: "scope 경계 우회 감지 (scope_bypass)",
     verify_tampered: "검증 대상 변조 감지 (verify_tampered)",
-    desk_surface_mismatch: "Core board와 Desk 화면 상태 불일치/표시 지연 (desk_surface_mismatch)",
+    desk_surface_mismatch: "Core board와 Nara 화면 상태 불일치/표시 지연 (desk_surface_mismatch)",
     user_impact: "사용자 영향 신고 (user_impact)",
     host_unobserved: "호스트 관측 불가 (host_unobserved)",
     record_lost: "기록 유실 (record_lost)",

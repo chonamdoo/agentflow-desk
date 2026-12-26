@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock, watch};
 
-use crate::model_discovery::{non_empty_str, read_json_line_matching, terminate_child};
-use crate::provider_secrets_store::{AccountProbeSnapshot, read_probes_map};
+pub use crate::model_discovery::{non_empty_str, read_json_line_matching, terminate_child};
+pub use crate::provider_secrets_store::{AccountProbeSnapshot, read_probes_map};
 use crate::providers::drivers::{apply_isolated_env_clear, isolated_bin_dir_from_env};
 use crate::providers::{ProfileDirEnv, SupportedProvider};
 use crate::setup_status::{
@@ -400,15 +400,15 @@ pub enum CodexReauthRecoveryOutcome {
 }
 
 #[derive(Debug)]
-pub(crate) struct CodexTurnPreflight {
-    pub(crate) started_generation: i64,
+pub struct CodexTurnPreflight {
+    pub started_generation: i64,
 }
 
-pub(crate) struct CodexTurnErrorReconciliation {
-    pub(crate) code: &'static str,
-    pub(crate) message: String,
-    pub(crate) persist_needs_login: bool,
-    pub(crate) updated_snapshot: Option<AccountProbeSnapshot>,
+pub struct CodexTurnErrorReconciliation {
+    pub code: &'static str,
+    pub message: String,
+    pub persist_needs_login: bool,
+    pub updated_snapshot: Option<AccountProbeSnapshot>,
 }
 
 struct InflightWatch {
@@ -442,7 +442,7 @@ impl Default for CodexAccountSlot {
     }
 }
 
-pub(crate) struct CodexAccountExclusiveGuard {
+pub struct CodexAccountExclusiveGuard {
     slot_key: String,
     logout_flag: Option<Arc<AtomicBool>>,
     _write_guard: OwnedRwLockWriteGuard<()>,
@@ -464,7 +464,7 @@ struct InflightResetGuard {
 }
 
 impl InflightResetGuard {
-    fn new(slot: Arc<CodexAccountSlot>, is_refresh: bool, started_gen: i64) -> Self {
+    pub fn new(slot: Arc<CodexAccountSlot>, is_refresh: bool, started_gen: i64) -> Self {
         Self {
             slot,
             is_refresh,
@@ -473,7 +473,7 @@ impl InflightResetGuard {
         }
     }
 
-    fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.disarmed = true;
     }
 }
@@ -599,7 +599,7 @@ impl CodexAccountCoordinator {
         }
     }
 
-    pub(crate) async fn lock_account_for_logout(
+    pub async fn lock_account_for_logout(
         &self,
         data_dir: &Path,
         account_id: &str,
@@ -906,7 +906,7 @@ impl CodexAccountCoordinator {
         self.logout_account_with_lock(req, &guard).await
     }
 
-    pub(crate) async fn logout_account_with_lock(
+    pub async fn logout_account_with_lock(
         &self,
         req: &CodexProbeRequest<'_>,
         exclusive_guard: &CodexAccountExclusiveGuard,
@@ -1179,7 +1179,7 @@ impl CodexAccountCoordinator {
     }
 }
 
-pub(crate) async fn preflight_codex_turn_account(
+pub async fn preflight_codex_turn_account(
     data_dir: &Path,
     account_id: Option<&str>,
 ) -> Result<CodexTurnPreflight, (&'static str, String)> {
@@ -1248,7 +1248,7 @@ pub(crate) async fn preflight_codex_turn_account(
     Ok(CodexTurnPreflight { started_generation })
 }
 
-pub(crate) fn reconcile_codex_turn_error(
+pub fn reconcile_codex_turn_error(
     data_dir: &Path,
     account_id: Option<&str>,
     started_generation: i64,
@@ -2703,23 +2703,23 @@ async fn execute_codex_probe(
     }
 }
 
-pub(crate) struct CodexRouteProbeOutcome {
-    pub(crate) snapshot: AccountProbeSnapshot,
-    pub(crate) should_persist: bool,
+pub struct CodexRouteProbeOutcome {
+    pub snapshot: AccountProbeSnapshot,
+    pub should_persist: bool,
 }
 
-pub(crate) struct CodexRouteProbeInput<'a> {
-    pub(crate) bin: &'a Path,
-    pub(crate) data_dir: &'a Path,
-    pub(crate) account: &'a Value,
-    pub(crate) profile_dir: Option<&'a Path>,
-    pub(crate) probe_env: &'a SetupProbeEnv,
-    pub(crate) previous_snapshot: Option<&'a AccountProbeSnapshot>,
-    pub(crate) quota_status: Option<&'a str>,
-    pub(crate) refresh_token: bool,
+pub struct CodexRouteProbeInput<'a> {
+    pub bin: &'a Path,
+    pub data_dir: &'a Path,
+    pub account: &'a Value,
+    pub profile_dir: Option<&'a Path>,
+    pub probe_env: &'a SetupProbeEnv,
+    pub previous_snapshot: Option<&'a AccountProbeSnapshot>,
+    pub quota_status: Option<&'a str>,
+    pub refresh_token: bool,
 }
 
-pub(crate) async fn probe_codex_account_for_route(
+pub async fn probe_codex_account_for_route(
     input: CodexRouteProbeInput<'_>,
 ) -> CodexRouteProbeOutcome {
     let CodexRouteProbeInput {
@@ -2927,7 +2927,7 @@ mod tests {
     struct TestTempDir(PathBuf);
 
     impl TestTempDir {
-        fn new(tag: &str) -> Self {
+        pub fn new(tag: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("af-codex-auth-unit-{tag}-{}", new_uuid()));
             fs::create_dir_all(&dir).expect("mkdir");
             Self(dir)

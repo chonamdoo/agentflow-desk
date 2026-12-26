@@ -37,7 +37,7 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
   - `DeskDb::open`을 진단 CLI에서 그대로 호출하는 안은 기각했다. `DeskDb::open`은 DB 파일이 없을 때 디렉터리와 빈 DB를 만들고 WAL 모드 설정과 마이그레이션을 실행하므로, 읽기 전용이어야 할 진단 도구가 운영 상태를 변조한다.
   - 설치 토큰(`install-token`)을 읽어 인증이 필요한 엔드포인트까지 호출하는 안도 기각했다. `AGENTS.md §3`은 비밀·로그인 파일·토큰을 읽거나 옮기는 동작을 금지한다.
 - **확정 설계**:
-  - **읽기 전용 DB 프로브 (`af-desk-db/src/doctor_probe.rs`)**: `probe_readonly(db_path, migrations_dir)`는 대상 파일이 없으면 생성하지 않고 `exists: false`를 반환한다. 파일이 있으면 `file:<escaped>?immutable=1` URI와 `OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX`로 열고 `PRAGMA query_only = ON`과 `PRAGMA quick_check`를 수행한다. `-wal`/`-shm` 파일 생성을 원천 차단해 읽기 전용(`0555`) 홈 디렉터리에서도 동작한다.
+  - **읽기 전용 DB 프로브 (`af-desk-db-base/src/doctor_probe.rs`)**: `probe_readonly(db_path, migrations_dir)`는 대상 파일이 없으면 생성하지 않고 `exists: false`를 반환한다. 파일이 있으면 `file:<escaped>?immutable=1` URI와 `OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX`로 열고 `PRAGMA query_only = ON`과 `PRAGMA quick_check`를 수행한다. `-wal`/`-shm` 파일 생성을 원천 차단해 읽기 전용(`0555`) 홈 디렉터리에서도 동작한다.
   - **시크릿 비열람과 마스킹**: `install-token` 등 민감 파일은 존재 여부와 파일 권한 메타데이터만 확인하고 본문을 읽지 않는다. 외부 명령 출력이나 경로 문자열은 `af_redact::redact_sensitive_text`를 거쳐 출력한다.
   - **루프백 전용 `--url` SSRF 가드**: `desk-doctor`의 `--url` 인자는 `http://127.0.0.1`, `http://localhost`, `http://[::1]` 루프백 주소만 허용한다. 외부 호스트, `http` 외 비허용 스킴, `--url`과 `--port`의 동시 지정은 종료 코드 `2`로 즉시 거부한다.
   - **출력 스키마와 종료 코드 (`desk-doctor/1`)**:
@@ -49,7 +49,7 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
   - 어떤 오류·타임아웃 경로에서도 시크릿 평문이 stdout·stderr에 출력되지 않아야 한다.
 - **검증 명령**:
   ```bash
-  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-db --test doctor_probe
+  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-db --test all -- doctor_probe::
   cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test desk_doctor_cli
   ```
 
@@ -107,8 +107,9 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
   - 원문 프롬프트와 비밀 문자열은 `usage_ledger`나 CSV에 저장하지 않는다.
 - **검증 명령**:
   ```bash
-  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-db --test usage_cache_metrics
-  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test cache_prefix_hygiene --test bot_resume_reseed_e2e
+  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-db --test all -- usage_cache_metrics::
+  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test s8_bundle_4 -- bot_resume_reseed_e2e::
+  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test s8_bundle_1 -- cache_prefix_hygiene::
   ```
 
 ### 3.4 D4 — `#169`/`#170` `qa:node` 스코프 격리, 세션 바인딩, 원자적 아티팩트, `deploy/vm` 순수 Rust 전환 및 `af-qa-node` 분리
@@ -200,7 +201,7 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
 
 | 구성 요소 | 성격 | `af` 코어 원장 영향 | 깨끗한 제거 이음새 (Unship Seam) |
 | --- | --- | --- | --- |
-| `desk-doctor` (`server-rs/crates/af-desk-server/src/bin/desk-doctor.rs`, `af-desk-db/src/doctor_probe.rs`) | 읽기 전용 진단 바이너리 | 없음(쓰기 0건) | 바이너리·`doctor_probe` 모듈과 테스트 제거만으로 분리 가능; 서버 런타임·DB 스키마 무영향 |
+| `desk-doctor` (`server-rs/crates/af-desk-server/src/bin/desk-doctor.rs`, `af-desk-db-base/src/doctor_probe.rs`) | 읽기 전용 진단 바이너리 | 없음(쓰기 0건) | 바이너리·`doctor_probe` 모듈과 테스트 제거만으로 분리 가능; 서버 런타임·DB 스키마 무영향 |
 | `af-qa-node` (`server-rs/crates/af-qa-node/**`) | 독립 Mac QA 노드 CLI 크레이트 | 없음(`af_cli` 비의존) | `server-rs/Cargo.toml` 멤버 목록과 크레이트 디렉터리 삭제만으로 제거 가능; 서버·원장 무영향 |
 | `server-rs/crates/af-desk-tools/` + `tools/skill-eval-loop/fixtures/` (`ADR-0019` 순수 Rust 이관) | 오프라인 유계 스킬 평가 하네스 | 없음(오프라인 도구) | `af-desk-tools` 크레이트·`tools/skill-eval-loop/fixtures/` 및 `tools/check-adr-ci.sh` Stage 10 호출 삭제만으로 제거 가능 |
 | `control-desk` + Feature Map (`skills/desk/control-desk/`, `docs/qa/desk-feature-map.md`, `af-feature-map-check`, `.github/workflows/feature-map-selectors-ci.yml`) | 사용자 관점 QA 스킬·정적 셀렉터 검증 | 없음(증거 전용) | 번들 디렉터리·`skills/skills.lock.json` 항목·체커 바이너리·워크플로 제거만으로 분리 가능 |

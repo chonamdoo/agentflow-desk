@@ -4,10 +4,29 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use af_desk_tools::release_audit_gate::{self, AuditOptions};
 use af_desk_tools::settings_effect_gate::{self, GateOptions};
 use af_desk_tools::test_binaries::{TestBinaries, worktree_tree_hash};
+
+static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    pkg: String,
+}
+
+impl Fixture {
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+fn unique_pkg() -> String {
+    let seq = FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("sample-crate-{}-{seq}", std::process::id())
+}
 
 const PASSING: &str = "#[test]\nfn same() {}\n";
 const FAILING: &str = "#[test]\nfn same() { panic!(\"rebuilt from source\"); }\n";
@@ -76,7 +95,17 @@ fn load(list: &OsStr, root: &Path) -> Result<TestBinaries, String> {
     TestBinaries::load(list, Some(OsStr::new(&runner_tree(root))), root)
 }
 
-fn fixture(lib: &str, merged: &str, standalone: &str, cases: &[(&str, &str)]) -> tempfile::TempDir {
+fn fixture(lib: &str, merged: &str, standalone: &str, cases: &[(&str, &str)]) -> Fixture {
+    fixture_with_pkg(&unique_pkg(), lib, merged, standalone, cases)
+}
+
+fn fixture_with_pkg(
+    pkg: &str,
+    lib: &str,
+    merged: &str,
+    standalone: &str,
+    cases: &[(&str, &str)],
+) -> Fixture {
     let dir = tempfile::tempdir().expect("temp dir");
     let root = dir.path();
     run_in(root, "git", &["init", "-q"]);
@@ -93,12 +122,14 @@ fn fixture(lib: &str, merged: &str, standalone: &str, cases: &[(&str, &str)]) ->
     write(
         root,
         "server-rs/Cargo.lock",
-        "version = 4\n\n[[package]]\nname = \"sample-crate\"\nversion = \"0.1.0\"\n",
+        &format!("version = 4\n\n[[package]]\nname = \"{pkg}\"\nversion = \"0.1.0\"\n"),
     );
     write(
         root,
         "server-rs/crates/sample-crate/Cargo.toml",
-        "[package]\nname = \"sample-crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[test]]\nname = \"all\"\npath = \"tests/suite/all.rs\"\ntest = false\n",
+        &format!(
+            "[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[test]]\nname = \"all\"\npath = \"tests/suite/all.rs\"\ntest = false\n"
+        ),
     );
     write(
         root,
@@ -140,7 +171,7 @@ fn fixture(lib: &str, merged: &str, standalone: &str, cases: &[(&str, &str)]) ->
                 "consumerPath": "server-rs/crates/sample-crate/src/lib.rs",
                 "consumerSymbol": "apply",
                 "behaviorRunner": "cargo",
-                "behaviorPackage": "sample-crate",
+                "behaviorPackage": pkg,
                 "behaviorTargetKind": if lib_case { "lib" } else { "test" },
                 "behaviorTestPath": if lib_case {
                     "server-rs/crates/sample-crate/src/lib.rs".to_string()
@@ -166,11 +197,15 @@ fn fixture(lib: &str, merged: &str, standalone: &str, cases: &[(&str, &str)]) ->
         &registry.to_string(),
     );
     write(root, settings_effect_gate::PENDING_PATH, "");
-    dir
+    Fixture {
+        dir,
+        pkg: pkg.to_string(),
+    }
 }
 
-fn build_binary_list(root: &Path) -> (PathBuf, serde_json::Value) {
-    let root = fs::canonicalize(root).expect("canonical root");
+fn build_binary_list(fixture: &Fixture) -> (PathBuf, serde_json::Value) {
+    let root = fs::canonicalize(fixture.path()).expect("canonical root");
+    let pkg = &fixture.pkg;
     let mut cargo = Command::new("cargo");
     for (name, _) in std::env::vars_os() {
         if name
@@ -182,15 +217,7 @@ fn build_binary_list(root: &Path) -> (PathBuf, serde_json::Value) {
     }
     let out = cargo
         .args(["test", "--locked", "--no-run", "--message-format=json"])
-        .args([
-            "-p",
-            "sample-crate",
-            "--lib",
-            "--test",
-            "all",
-            "--test",
-            "bar",
-        ])
+        .args(["-p", pkg, "--lib", "--test", "all", "--test", "bar"])
         .arg("--manifest-path")
         .arg(root.join("server-rs/Cargo.toml"))
         .output()
@@ -218,9 +245,9 @@ fn build_binary_list(root: &Path) -> (PathBuf, serde_json::Value) {
             continue;
         }
         let id = if kind == "lib" {
-            "sample-crate".to_string()
+            pkg.clone()
         } else {
-            format!("sample-crate::{name}")
+            format!("{pkg}::{name}")
         };
         let copy = root.join(format!("listed-{kind}-{name}"));
         fs::copy(executable, &copy).expect("copy test binary");
@@ -244,7 +271,7 @@ fn build_binary_list(root: &Path) -> (PathBuf, serde_json::Value) {
             "linked-paths": [],
             "build-script-out-dirs": {},
             "non-test-binaries": {
-                package_id: [{"name": "sample-crate", "kind": "bin-exe", "path": "debug/sample-crate"}]
+                package_id: [{"name": pkg, "kind": "bin-exe", "path": format!("debug/{pkg}")}]
             },
             "platforms": {"host": {"libdir": {"status": "unavailable"}}}
         },
@@ -267,7 +294,7 @@ fn listed_binaries_run_without_cargo() {
         PASSING,
         &[("lib", "tests::same"), ("foo", "same"), ("bar", "same")],
     );
-    let (list, _) = build_binary_list(dir.path());
+    let (list, _) = build_binary_list(&dir);
     let binaries = load(list.as_os_str(), dir.path()).expect("load list");
     write(dir.path(), "server-rs/Cargo.toml", "not a manifest");
 
@@ -280,40 +307,43 @@ fn listed_binaries_run_without_cargo() {
 
 #[test]
 fn listed_binaries_judge_every_test_like_cargo_does() {
-    let tests = r#"
+    let pkg = unique_pkg();
+    let tests = format!(
+        r#"
 #[test]
-fn passes() {}
+fn passes() {{}}
 
 #[test]
-fn fails() { panic!("expected boom"); }
+fn fails() {{ panic!("expected boom"); }}
 
 #[test]
 #[ignore]
-fn skipped() {}
+fn skipped() {{}}
 
 #[test]
-fn cargo_environment() {
+fn cargo_environment() {{
     let var = |name| std::env::var(name).ok();
     assert_eq!(var("CARGO_MANIFEST_DIR").as_deref(), Some(env!("CARGO_MANIFEST_DIR")));
     assert_eq!(var("CARGO_PKG_NAME").as_deref(), Some(env!("CARGO_PKG_NAME")));
     assert_eq!(var("CARGO_PKG_VERSION").as_deref(), Some(env!("CARGO_PKG_VERSION")));
     assert_eq!(var("CARGO_PKG_VERSION_MINOR").as_deref(), Some(env!("CARGO_PKG_VERSION_MINOR")));
     assert_eq!(std::env::current_dir().expect("cwd"), std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
-    assert_eq!(var("CARGO_MANIFEST_PATH"), var("CARGO_MANIFEST_DIR").map(|dir| format!("{dir}/Cargo.toml")));
-    assert_eq!(var("CARGO_BIN_EXE_sample-crate").as_deref(), Some(env!("CARGO_BIN_EXE_sample-crate")));
+    assert_eq!(var("CARGO_MANIFEST_PATH"), var("CARGO_MANIFEST_DIR").map(|dir| format!("{{dir}}/Cargo.toml")));
+    assert_eq!(var("CARGO_BIN_EXE_{pkg}").as_deref(), Some(env!("CARGO_BIN_EXE_{pkg}")));
     assert!(var("CARGO").is_some());
-}
-"#;
+}}
+"#
+    );
     let mut cases = Vec::new();
     for target in ["foo", "bar"] {
         for test_id in ["passes", "fails", "skipped", "absent", "cargo_environment"] {
             cases.push((target, test_id));
         }
     }
-    let dir = fixture("", tests, tests, &cases);
+    let dir = fixture_with_pkg(&pkg, "", &tests, &tests, &cases);
 
     let cargo = gate(dir.path(), None);
-    let (list, _) = build_binary_list(dir.path());
+    let (list, _) = build_binary_list(&dir);
     let binaries = load(list.as_os_str(), dir.path()).expect("load list");
     let listed = gate(dir.path(), Some(&binaries));
 
@@ -351,7 +381,7 @@ fn cargo_environment() {
 #[test]
 fn broken_binary_lists_are_errors_instead_of_cargo_runs() {
     let dir = fixture("", PASSING, PASSING, &[("foo", "same")]);
-    let (path, list) = build_binary_list(dir.path());
+    let (path, list) = build_binary_list(&dir);
     let refused = |value: &OsStr| load(value, dir.path()).expect_err("broken list");
 
     let absent = dir.path().join("absent.json");
@@ -369,7 +399,7 @@ fn broken_binary_lists_are_errors_instead_of_cargo_runs() {
     fs::write(&broken, "{").expect("write broken list");
     assert!(refused(broken.as_os_str()).contains("parse failed"));
     let mut missing = list.clone();
-    missing["rust-binaries"]["sample-crate::all"]["binary-path"] =
+    missing["rust-binaries"][format!("{}::all", dir.pkg)]["binary-path"] =
         serde_json::json!(dir.path().join("gone"));
     fs::write(&broken, missing.to_string()).expect("write list without executable");
     assert!(refused(broken.as_os_str()).contains("missing executable"));
@@ -390,22 +420,25 @@ fn gate_commands_ignore_the_test_binary_list_and_rebuild_with_cargo() {
     write(
         root,
         release_audit_gate::AUDIT_MANIFEST_PATH,
-        r#"{
+        &format!(
+            r#"{{
   "schemaVersion": 1,
   "g1PendingPath": null,
   "journeyTests": [
-    {
-      "package": "sample-crate",
+    {{
+      "package": "{}",
       "targetName": "bar",
       "testPath": "server-rs/crates/sample-crate/tests/bar.rs",
       "testId": "same"
-    }
+    }}
   ],
   "nonWorksItems": []
-}"#,
+}}"#,
+            dir.pkg
+        ),
     );
     write(root, release_audit_gate::PENDING_PATH, "");
-    let (list, _) = build_binary_list(root);
+    let (list, _) = build_binary_list(&dir);
     let built_tree = runner_tree(root);
     let binaries = load(list.as_os_str(), root).expect("load list");
     write(root, "server-rs/crates/sample-crate/tests/foo.rs", FAILING);
@@ -445,7 +478,7 @@ fn gate_commands_ignore_the_test_binary_list_and_rebuild_with_cargo() {
 fn listed_binaries_are_refused_once_the_source_tree_differs() {
     let dir = fixture("", PASSING, PASSING, &[("foo", "same")]);
     let root = dir.path();
-    let (list, _) = build_binary_list(root);
+    let (list, _) = build_binary_list(&dir);
     let built = runner_tree(root);
     let judge = || TestBinaries::load(list.as_os_str(), Some(OsStr::new(&built)), root);
     let refused_as_stale = || {
@@ -474,7 +507,7 @@ fn listed_binaries_are_refused_once_the_source_tree_differs() {
 fn a_missing_or_malformed_tree_hash_is_refused() {
     let dir = fixture("", PASSING, PASSING, &[("foo", "same")]);
     let root = dir.path();
-    let (list, _) = build_binary_list(root);
+    let (list, _) = build_binary_list(&dir);
     let current = runner_tree(root);
     let upper = current.to_uppercase();
     for (given, shown, reason) in [

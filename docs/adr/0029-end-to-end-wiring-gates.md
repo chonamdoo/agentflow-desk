@@ -87,7 +87,7 @@ G1(배선 실패)과 G3(미소비 설정 필드)의 초기 허용목록은 [`ADR
 
 ### 3.1 CI에서 돌지 않는 시험 목록 (`unrun-tests-shrink-only`)
 
-`tools/ci-unrun-tests-pending.txt`는 `server-rs` 워크스페이스와 `desk-protocol`의 시험 대상 가운데 `tools/check-adr-ci.sh`의 어느 CI 단계도 돌리지 않는 것을 한 줄에 하나씩 적는다. 시험 대상은 `cargo metadata --no-deps --offline`이 알려 주는 대로 센다. 줄 형식은 다음과 같다.
+`tools/ci-unrun-tests-pending.txt`는 `server-rs` 워크스페이스와 `desk-protocol`의 시험 대상 가운데 `tools/check-adr-ci.sh`의 어느 CI 단계도 돌리지 않는 것을 한 줄에 하나씩 적는다. 시험 대상은 `cargo metadata --no-deps --offline`이 알려 주는 대로 센다. `autotests = false`인 크레이트는 디스크의 `tests/*.rs`와 `tests/*/main.rs`도 함께 스캔해 CI가 실행하는 `[[test]]` 대상이거나 `mod`/`#[path]`로 전이 포함되지 않은 시험 파일을 `unrun-tests-shrink-only` 위반으로 잡는다. 줄 형식은 다음과 같다.
 
 - 통합 시험: 대상 파일의 저장소 기준 경로(예: `server-rs/crates/af-desk-server/tests/foo.rs`).
 - 단위 시험: `<크레이트 경로>#lib` 또는 `<크레이트 경로>#bin:<이름>`. 라이브러리나 바이너리의 소스 트리에 `#[test]`, `#[<경로>::test]`, `cfg(test)`가 코드로 있을 때만 대상이 된다(주석과 문자열은 보지 않는다). 소스 트리는 `src/` 아래 파일로 근사하며, `mod`를 따라가지는 않는다.

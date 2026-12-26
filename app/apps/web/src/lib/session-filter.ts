@@ -3,6 +3,10 @@ import type { Session, Snapshot } from "@codeden/contracts";
 /** Which of a project's sessions the project home lists. */
 export type SessionView = "active" | "archived";
 
+export function isWorkSession(session: Pick<Session, "role">): boolean {
+  return session.role === "agent" || session.role === "worker";
+}
+
 /**
  * A project's active agent sessions, most recently updated first. Archived ones are paged from
  * the server (`useArchivedSessions`): the snapshot carries only the recent ones.

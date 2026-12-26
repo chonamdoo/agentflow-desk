@@ -347,7 +347,7 @@ class HostConnectionRepositoryImpl internal constructor(
     }
 
     override suspend fun signOutActiveDevice(): Result<Unit> {
-        val active = mutableActiveProfile.value ?: return Result.failure(IllegalStateException("연결된 Desk 호스트가 없습니다"))
+        val active = mutableActiveProfile.value ?: return Result.failure(IllegalStateException("연결된 Nara 호스트가 없습니다"))
         val response = runCatching { apiService.signOut() }.getOrElse { return Result.failure(it) }
         if (!response.isSuccessful) {
             return Result.failure(IllegalStateException("연결 해제 요청 실패 (HTTP ${response.code()})"))

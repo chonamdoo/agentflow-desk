@@ -128,10 +128,16 @@ describe("RoleChat before the role session exists", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
-    expect(send).toHaveBeenCalledWith("pm", "p-storefront", {
-      text: "What is in this screenshot?",
-      attachments: [pastedImage],
-    });
+    expect(send).toHaveBeenCalledWith(
+      "pm",
+      "p-storefront",
+      {
+        text: "What is in this screenshot?",
+        attachments: [pastedImage],
+      },
+      "queue",
+      { clientMessageId: expect.any(String) },
+    );
     expect(getDraft(useComposerStore.getState(), roleDraftKey("pm", "p-storefront"))).toEqual({
       text: "",
       attachments: [],

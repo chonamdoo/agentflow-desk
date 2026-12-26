@@ -22,7 +22,7 @@ function cleanLegacyJargon(text: string): string {
     .replace(LEGACY_AF_DELEGATE_RE, "작업 맡기기")
     .replace(LEGACY_AF_RUN_RE, "프로젝트 작업")
     .replace(LEGACY_RUN_DONE_RE, "완료 검증")
-    .replace(LEGACY_BRAND_RE, "AgentFlow")
+    .replace(LEGACY_BRAND_RE, "Nara")
     .replace(LEGACY_PAREN_TIER_RE, "")
     .replace(LEGACY_STANDALONE_TIER_RE, "")
     .replace(LEGACY_STANDALONE_AF_RE, "")

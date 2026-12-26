@@ -1,16 +1,16 @@
 mod bots;
 mod channels;
 mod github;
-pub(crate) mod misc;
+pub mod misc;
 pub use misc::UNSHIP_TRIGGER as LSP_CAPABILITY_UNSHIP_TRIGGER;
-pub(crate) use misc::lsp_bridge_state_for_turn;
+pub use misc::lsp_bridge_state_for_turn;
 mod mobile;
 mod sessions;
 mod studio;
 
-pub(crate) use sessions::{
+pub use sessions::{
     APPROVED_RECALL_PREREQUISITES_VERIFIED, approved_recall_state_for_data_dir,
-    conversation_quote_state, conversation_quote_state_for_data_dir,
+    conversation_quote_state, conversation_quote_state_for_data_dir, inline_reports_state,
     pm_work_tasks_enabled_for_data_dir,
 };
 
@@ -19,22 +19,14 @@ pub use af_protocol::capabilities::{
     CapabilityState, CapabilityUnavailableReason as Reason,
 };
 use bytes::Bytes;
-use http::{Method, StatusCode};
+use http::Method;
 use http_body_util::Full;
 use hyper::Response;
 #[cfg(any(test, feature = "test-support"))]
 use serde_json::Value;
 
-use crate::features::browser_live::LiveBrowserManager;
-use crate::qa_browser::QaBrowserManager;
+pub use crate::capability_status::reason_status;
 use crate::routes_wave0::{ErrorBody, ErrorEnvelope, json_response_opts};
-
-pub fn reason_status(reason: Reason) -> StatusCode {
-    match reason {
-        Reason::NotBuilt | Reason::UnsupportedPlatform => StatusCode::NOT_IMPLEMENTED,
-        Reason::MissingDependency | Reason::Disabled => StatusCode::SERVICE_UNAVAILABLE,
-    }
-}
 
 fn reason_message(reason: Reason) -> &'static str {
     match reason {
@@ -52,7 +44,7 @@ pub enum State {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FeatureSupport {
+pub enum FeatureSupport {
     Supported,
     Unsupported,
     MissingDependency,
@@ -72,12 +64,12 @@ impl FeatureSupport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AfCliCapabilitySummary {
-    pub(crate) gc_run: FeatureSupport,
-    pub(crate) stage_models: FeatureSupport,
-    pub(crate) parallel_review: FeatureSupport,
-    pub(crate) effort_max: FeatureSupport,
-    pub(crate) managed_cost_observation: FeatureSupport,
+pub struct AfCliCapabilitySummary {
+    pub gc_run: FeatureSupport,
+    pub stage_models: FeatureSupport,
+    pub parallel_review: FeatureSupport,
+    pub effort_max: FeatureSupport,
+    pub managed_cost_observation: FeatureSupport,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,25 +119,29 @@ pub trait ComputerUseHelper {
     fn helper_installed(&self) -> bool;
 }
 
+pub trait QaBrowserProbe {
+    fn has_browser_binary(&self) -> bool;
+}
+
 type PersonalConnectorProbe<'a> = (
     &'a af_desk_db::DeskDb,
     &'a af_desk_db::bot_workflows::personal::WorkflowServer,
 );
 
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct DirectApiCapabilityProbe {
-    pub(crate) anthropic_impl_ready: bool,
-    pub(crate) openai_impl_ready: bool,
-    pub(crate) google_impl_ready: bool,
-    pub(crate) anthropic_pricing_ready: bool,
-    pub(crate) openai_pricing_ready: bool,
-    pub(crate) google_pricing_ready: bool,
-    pub(crate) schema_ready: bool,
-    pub(crate) boot_reconciled: bool,
-    pub(crate) vault_accessible: bool,
-    pub(crate) anthropic_approved: bool,
-    pub(crate) openai_approved: bool,
-    pub(crate) google_approved: bool,
+pub struct DirectApiCapabilityProbe {
+    pub anthropic_impl_ready: bool,
+    pub openai_impl_ready: bool,
+    pub google_impl_ready: bool,
+    pub anthropic_pricing_ready: bool,
+    pub openai_pricing_ready: bool,
+    pub google_pricing_ready: bool,
+    pub schema_ready: bool,
+    pub boot_reconciled: bool,
+    pub vault_accessible: bool,
+    pub anthropic_approved: bool,
+    pub openai_approved: bool,
+    pub google_approved: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -153,8 +149,8 @@ pub struct ProbeCtx<'a> {
     data_dir: Option<&'a std::path::Path>,
     settings: Option<&'a serde_json::Value>,
     computer_use: Option<&'a (dyn ComputerUseHelper + Sync)>,
-    qa_browser: Option<&'a QaBrowserManager>,
-    live_browser: Option<&'a LiveBrowserManager>,
+    qa_browser: Option<&'a (dyn QaBrowserProbe + Sync)>,
+    live_browser_available: bool,
     lsp_runtime_disabled: Option<bool>,
     personal_reply_style: Option<State>,
     personal_connector_read: Option<PersonalConnectorProbe<'a>>,
@@ -163,6 +159,7 @@ pub struct ProbeCtx<'a> {
     cli_auto_update: Option<State>,
     af_cli_capabilities: Option<AfCliCapabilitySummary>,
     completion_checks_override: Option<State>,
+    inline_reports_override: Option<State>,
     direct_api: Option<DirectApiCapabilityProbe>,
 }
 
@@ -173,7 +170,7 @@ impl<'a> ProbeCtx<'a> {
             settings: None,
             computer_use,
             qa_browser: None,
-            live_browser: None,
+            live_browser_available: false,
             lsp_runtime_disabled: None,
             personal_reply_style: None,
             personal_connector_read: None,
@@ -182,11 +179,12 @@ impl<'a> ProbeCtx<'a> {
             cli_auto_update: None,
             af_cli_capabilities: None,
             completion_checks_override: None,
+            inline_reports_override: None,
             direct_api: None,
         }
     }
 
-    pub(crate) fn with_direct_api(self, direct_api: DirectApiCapabilityProbe) -> Self {
+    pub fn with_direct_api(self, direct_api: DirectApiCapabilityProbe) -> Self {
         Self {
             direct_api: Some(direct_api),
             ..self
@@ -197,46 +195,43 @@ impl<'a> ProbeCtx<'a> {
         self.direct_api
     }
 
-    pub(crate) fn with_data_dir(self, data_dir: Option<&'a std::path::Path>) -> Self {
+    pub fn with_data_dir(self, data_dir: Option<&'a std::path::Path>) -> Self {
         Self { data_dir, ..self }
     }
 
-    pub(crate) fn with_settings(self, settings: &'a serde_json::Value) -> Self {
+    pub fn with_settings(self, settings: &'a serde_json::Value) -> Self {
         Self {
             settings: Some(settings),
             ..self
         }
     }
 
-    pub(crate) fn with_qa_browser(self, qa_browser: Option<&'a QaBrowserManager>) -> Self {
+    pub fn with_qa_browser(self, qa_browser: Option<&'a (dyn QaBrowserProbe + Sync)>) -> Self {
         Self { qa_browser, ..self }
     }
 
-    pub(crate) fn with_live_browser(self, live_browser: Option<&'a LiveBrowserManager>) -> Self {
+    pub fn with_live_browser_available(self, available: bool) -> Self {
         Self {
-            live_browser,
+            live_browser_available: available,
             ..self
         }
     }
 
-    pub(crate) fn with_lsp_runtime_disabled(self, disabled: bool) -> Self {
+    pub fn with_lsp_runtime_disabled(self, disabled: bool) -> Self {
         Self {
             lsp_runtime_disabled: Some(disabled),
             ..self
         }
     }
 
-    pub(crate) fn with_personal_connector_read(
-        self,
-        enabled: Option<PersonalConnectorProbe<'a>>,
-    ) -> Self {
+    pub fn with_personal_connector_read(self, enabled: Option<PersonalConnectorProbe<'a>>) -> Self {
         Self {
             personal_connector_read: enabled,
             ..self
         }
     }
 
-    pub(crate) fn with_db(self, db: Option<&'a af_desk_db::DeskDb>) -> Self {
+    pub fn with_db(self, db: Option<&'a af_desk_db::DeskDb>) -> Self {
         Self { db, ..self }
     }
 
@@ -244,7 +239,7 @@ impl<'a> ProbeCtx<'a> {
         self.db
     }
 
-    pub(crate) fn with_personal_device_query(self, state: State) -> Self {
+    pub fn with_personal_device_query(self, state: State) -> Self {
         Self {
             personal_device_query: Some(state),
             ..self
@@ -256,19 +251,19 @@ impl<'a> ProbeCtx<'a> {
             .unwrap_or(State::Unavailable(Reason::Disabled))
     }
 
-    pub(crate) fn with_personal_reply_style(self, state: State) -> Self {
+    pub fn with_personal_reply_style(self, state: State) -> Self {
         Self {
             personal_reply_style: Some(state),
             ..self
         }
     }
 
-    pub(crate) fn personal_reply_style_state(&self) -> State {
+    pub fn personal_reply_style_state(&self) -> State {
         self.personal_reply_style
             .unwrap_or(State::Unavailable(Reason::Disabled))
     }
 
-    pub(crate) fn with_cli_auto_update(self, state: State) -> Self {
+    pub fn with_cli_auto_update(self, state: State) -> Self {
         Self {
             cli_auto_update: Some(state),
             ..self
@@ -280,7 +275,7 @@ impl<'a> ProbeCtx<'a> {
             .unwrap_or(State::Unavailable(Reason::Disabled))
     }
 
-    pub(crate) fn with_af_cli_capabilities(self, caps: Option<AfCliCapabilitySummary>) -> Self {
+    pub fn with_af_cli_capabilities(self, caps: Option<AfCliCapabilitySummary>) -> Self {
         Self {
             af_cli_capabilities: caps,
             ..self
@@ -291,7 +286,7 @@ impl<'a> ProbeCtx<'a> {
         self.af_cli_capabilities
     }
 
-    pub(crate) fn with_completion_checks_state(self, state: State) -> Self {
+    pub fn with_completion_checks_state(self, state: State) -> Self {
         Self {
             completion_checks_override: Some(state),
             ..self
@@ -300,6 +295,17 @@ impl<'a> ProbeCtx<'a> {
 
     pub(crate) fn completion_checks_override(&self) -> Option<State> {
         self.completion_checks_override
+    }
+
+    pub fn with_inline_reports_state(self, state: State) -> Self {
+        Self {
+            inline_reports_override: Some(state),
+            ..self
+        }
+    }
+
+    pub(crate) fn inline_reports_override(&self) -> Option<State> {
+        self.inline_reports_override
     }
 
     pub(crate) fn data_dir_path(&self) -> Option<&'a std::path::Path> {
@@ -329,10 +335,7 @@ fn disabled(_: &ProbeCtx<'_>) -> State {
 }
 
 fn live_browser_available(probe: &ProbeCtx<'_>) -> State {
-    if probe
-        .live_browser
-        .is_some_and(LiveBrowserManager::has_browser_binary)
-    {
+    if probe.live_browser_available {
         State::Available
     } else {
         State::Unavailable(Reason::MissingDependency)
@@ -342,7 +345,7 @@ fn live_browser_available(probe: &ProbeCtx<'_>) -> State {
 fn qa_headless_browser(probe: &ProbeCtx<'_>) -> State {
     if probe
         .qa_browser
-        .is_some_and(QaBrowserManager::has_browser_binary)
+        .is_some_and(QaBrowserProbe::has_browser_binary)
     {
         State::Available
     } else {
@@ -351,7 +354,7 @@ fn qa_headless_browser(probe: &ProbeCtx<'_>) -> State {
 }
 
 fn qa_mobile_tooling(_: &ProbeCtx<'_>) -> State {
-    if crate::qa_browser::mobile::device_tooling_present() {
+    if crate::qa_tooling::device_tooling_present() {
         State::Available
     } else {
         State::Unavailable(Reason::MissingDependency)
@@ -362,7 +365,7 @@ fn qa_ios_simulator_input(_: &ProbeCtx<'_>) -> State {
     if !cfg!(target_os = "macos") {
         return State::Unavailable(Reason::UnsupportedPlatform);
     }
-    if crate::qa_browser::mobile::ios_input_tooling_present() {
+    if crate::qa_tooling::ios_input_tooling_present() {
         State::Available
     } else {
         State::Unavailable(Reason::MissingDependency)
@@ -476,7 +479,7 @@ pub fn gate(
     }
 }
 
-pub(crate) fn capability_state(capability: Capability, probe: &ProbeCtx<'_>) -> State {
+pub fn capability_state(capability: Capability, probe: &ProbeCtx<'_>) -> State {
     rows()
         .find(|row| row.capability == capability)
         .map_or(State::Unavailable(Reason::Disabled), |row| {
@@ -484,7 +487,7 @@ pub(crate) fn capability_state(capability: Capability, probe: &ProbeCtx<'_>) -> 
         })
 }
 
-pub(crate) fn direct_api_runtime_unavailable_with_probe(
+pub fn direct_api_runtime_unavailable_with_probe(
     raw: &str,
     probe: &ProbeCtx<'_>,
 ) -> Option<(Capability, Reason)> {
@@ -566,6 +569,7 @@ fn segment_matches(expected: &str, actual: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::StatusCode;
 
     #[test]
     fn path_matches_single_and_multi_segment_wildcards() {
@@ -716,6 +720,7 @@ mod tests {
             skip_csp: true,
             proxy_only: false,
             has_upstream: false,
+            host_resources: None,
         };
         let status_resp =
             crate::routes_wave0::try_handle_wave0(&Method::GET, "/api/host/status", &ctx)
@@ -727,11 +732,17 @@ mod tests {
             .await
             .expect("status body")
             .to_bytes();
+        let status_val: serde_json::Value =
+            serde_json::from_slice(&status_bytes).expect("status json");
+        assert!(status_val.get("hostResources").is_none());
+        assert!(status_val.get("servers").is_none());
         let status_dto: HostStatusResponse =
             serde_json::from_slice(&status_bytes).expect("decode HostStatusResponse");
         assert_eq!(status_dto.mode, HostMode::BootHold);
         assert!(status_dto.headless_host && status_dto.can_resume);
         assert_eq!(status_dto.instance_id, "inst-wire-1");
+        assert!(status_dto.host_resources.is_none());
+        assert!(status_dto.servers.is_none());
 
         let resume_resp =
             crate::routes_wave0::try_handle_wave0(&Method::POST, "/api/host/resume", &ctx)

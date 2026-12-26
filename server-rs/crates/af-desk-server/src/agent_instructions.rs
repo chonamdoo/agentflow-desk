@@ -2565,7 +2565,7 @@ fn clean_single_cli_target(home: &Path, target: &str) -> CliSyncTargetOutcome {
             root,
             rel_path,
             "cleaned",
-            Some("Removed AgentFlow managed section".to_string()),
+            Some("Removed Nara managed section".to_string()),
             backup_path,
         ),
         Err(err) => outcome_with_status(root, rel_path, "error", Some(err), backup_path),
@@ -3202,21 +3202,33 @@ fn normalize_hook_handler(raw: &Value) -> Value {
     }
 }
 
+struct HooksFile<'a> {
+    provider: &'a str,
+    path: &'a Path,
+    guard_dir: &'a Path,
+    scope: &'a str,
+    project_id: Option<&'a str>,
+}
+
 fn push_hooks_source_and_entries(
-    path: &Path,
-    guard_dir: &Path,
-    scope: &str,
-    project_id: Option<&str>,
+    file: HooksFile<'_>,
     sources: &mut Vec<Value>,
     hooks: &mut Vec<Value>,
     disabled_by: &mut Option<String>,
 ) {
+    let HooksFile {
+        provider,
+        path,
+        guard_dir,
+        scope,
+        project_id,
+    } = file;
     let file_str = path.display().to_string();
     let raw = match read_regular_utf8_guarded_outcome(path, Some(guard_dir)) {
         GuardedReadOutcome::Present(text) => text,
         GuardedReadOutcome::NotFound => {
             sources.push(json!({
-                "provider": "claude",
+                "provider": provider,
                 "scope": scope,
                 "projectId": project_id,
                 "file": file_str,
@@ -3227,7 +3239,7 @@ fn push_hooks_source_and_entries(
         }
         GuardedReadOutcome::Rejected => {
             sources.push(json!({
-                "provider": "claude",
+                "provider": provider,
                 "scope": scope,
                 "projectId": project_id,
                 "file": file_str,
@@ -3243,7 +3255,7 @@ fn push_hooks_source_and_entries(
         Ok(Value::Object(map)) => map,
         Ok(_) => {
             sources.push(json!({
-                "provider": "claude",
+                "provider": provider,
                 "scope": scope,
                 "projectId": project_id,
                 "file": file_str,
@@ -3255,7 +3267,7 @@ fn push_hooks_source_and_entries(
         }
         Err(err) => {
             sources.push(json!({
-                "provider": "claude",
+                "provider": provider,
                 "scope": scope,
                 "projectId": project_id,
                 "file": file_str,
@@ -3275,7 +3287,7 @@ fn push_hooks_source_and_entries(
     }
 
     sources.push(json!({
-        "provider": "claude",
+        "provider": provider,
         "scope": scope,
         "projectId": project_id,
         "file": file_str,
@@ -3311,7 +3323,7 @@ fn push_hooks_source_and_entries(
                         .and_then(Value::as_bool)
                         .unwrap_or(group_enabled);
                     hooks.push(json!({
-                        "provider": "claude",
+                        "provider": provider,
                         "scope": scope,
                         "projectId": project_id,
                         "file": file_str,
@@ -3326,7 +3338,7 @@ fn push_hooks_source_and_entries(
             } else {
                 let handler = normalize_hook_handler(group);
                 hooks.push(json!({
-                    "provider": "claude",
+                    "provider": provider,
                     "scope": scope,
                     "projectId": project_id,
                     "file": file_str,
@@ -3354,12 +3366,27 @@ pub fn discover_hooks_with_sources(
     let mut disabled_by: Option<String> = None;
     let clean_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
 
+    let Some(hooks_provider) = SupportedProvider::ALL
+        .into_iter()
+        .find(|p| p.descriptor().capabilities.hooks)
+        .map(SupportedProvider::id)
+    else {
+        return json!({
+            "sources": sources,
+            "hooks": hooks,
+            "disabledBy": disabled_by,
+        });
+    };
+
     let user_claude = home.join(".claude");
     push_hooks_source_and_entries(
-        &user_claude.join("settings.json"),
-        &user_claude,
-        "user",
-        None,
+        HooksFile {
+            provider: hooks_provider,
+            path: &user_claude.join("settings.json"),
+            guard_dir: &user_claude,
+            scope: "user",
+            project_id: None,
+        },
         &mut sources,
         &mut hooks,
         &mut disabled_by,
@@ -3367,10 +3394,13 @@ pub fn discover_hooks_with_sources(
     if let Some(proj_dir) = project_dir {
         let proj_claude = proj_dir.join(".claude");
         push_hooks_source_and_entries(
-            &proj_claude.join("settings.json"),
-            &proj_claude,
-            "project",
-            clean_pid,
+            HooksFile {
+                provider: hooks_provider,
+                path: &proj_claude.join("settings.json"),
+                guard_dir: &proj_claude,
+                scope: "project",
+                project_id: clean_pid,
+            },
             &mut sources,
             &mut hooks,
             &mut disabled_by,
@@ -3379,10 +3409,13 @@ pub fn discover_hooks_with_sources(
     if let Some(local_dir) = local_project_dir.or(project_dir) {
         let local_claude = local_dir.join(".claude");
         push_hooks_source_and_entries(
-            &local_claude.join("settings.local.json"),
-            &local_claude,
-            "local",
-            clean_pid,
+            HooksFile {
+                provider: hooks_provider,
+                path: &local_claude.join("settings.local.json"),
+                guard_dir: &local_claude,
+                scope: "local",
+                project_id: clean_pid,
+            },
             &mut sources,
             &mut hooks,
             &mut disabled_by,
@@ -3593,10 +3626,13 @@ pub fn discover_agent_skills_with_overrides(
     let file_entries = discover_native_skill_file_entries(home, project_dir, clean_pid);
     let mut skills = Vec::with_capacity(file_entries.len());
     for file_entry in file_entries {
-        let provider = file_entry
+        let Some(provider) = file_entry
             .get("provider")
             .and_then(Value::as_str)
-            .unwrap_or("claude");
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
         let scope = file_entry
             .get("scope")
             .and_then(Value::as_str)
@@ -4342,31 +4378,46 @@ mod tests {
     fn sync_instructions_to_installed_clis_writes_installed_skips_missing_and_rejects_symlinks() {
         use std::os::unix::fs::symlink;
 
+        let targets: Vec<_> = SupportedProvider::ALL
+            .into_iter()
+            .filter_map(|p| p.descriptor().cli_sync.map(|sync| (p.id(), sync)))
+            .collect();
+        assert!(targets.len() >= 2);
+
         let root = temp_dir("sync");
         let home = root.join("home");
         let outside = root.join("outside.md");
-        fs::create_dir_all(home.join(".claude")).unwrap();
-        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(home.join(targets[0].1.user_dir)).unwrap();
+        fs::create_dir_all(home.join(targets[1].1.user_dir)).unwrap();
         fs::write(&outside, "keep-untouched").unwrap();
-        symlink(&outside, home.join(".codex").join("AGENTS.md")).unwrap();
+        symlink(
+            &outside,
+            home.join(targets[1].1.user_dir)
+                .join(targets[1].1.file_name),
+        )
+        .unwrap();
 
         let outcomes = sync_instructions_to_installed_clis("Follow ADR-0012.", &home, None);
-        assert_eq!(outcomes.len(), 3);
+        assert_eq!(outcomes.len(), targets.len());
 
-        let claude = outcomes.iter().find(|o| o.root == "claude").unwrap();
-        assert_eq!(claude.status, "synced");
+        let (first_id, first_sync) = targets[0];
+        let first = outcomes.iter().find(|o| o.root == first_id).unwrap();
+        assert_eq!(first.status, "synced");
         assert_eq!(
-            fs::read_to_string(home.join(".claude").join("CLAUDE.md")).unwrap(),
+            fs::read_to_string(home.join(first_sync.user_dir).join(first_sync.file_name)).unwrap(),
             "Follow ADR-0012."
         );
 
-        let codex = outcomes.iter().find(|o| o.root == "codex").unwrap();
-        assert_eq!(codex.status, "error");
+        let (second_id, _) = targets[1];
+        let second = outcomes.iter().find(|o| o.root == second_id).unwrap();
+        assert_eq!(second.status, "error");
         assert_eq!(fs::read_to_string(&outside).unwrap(), "keep-untouched");
 
-        let agy = outcomes.iter().find(|o| o.root == "agy").unwrap();
-        assert_eq!(agy.status, "skipped");
-        assert!(!home.join(".gemini").exists());
+        for (missing_id, missing_sync) in &targets[2..] {
+            let skipped = outcomes.iter().find(|o| o.root == *missing_id).unwrap();
+            assert_eq!(skipped.status, "skipped", "{missing_id}");
+            assert!(!home.join(missing_sync.user_dir).exists(), "{missing_id}");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -4589,7 +4640,7 @@ mod tests {
             let auto = resolve(&policy).expect("stack match");
             assert_eq!(auto.loaded_receipt.len(), 1);
             assert_ne!(auto.loaded_receipt[0].slug, id);
-            assert!(!auto.prompt_section.contains(id));
+            assert!(!auto.prompt_section.contains(&format!("{id}@sha256:")));
             let disabled = AutoSkillsPolicy {
                 enabled: false,
                 ..policy

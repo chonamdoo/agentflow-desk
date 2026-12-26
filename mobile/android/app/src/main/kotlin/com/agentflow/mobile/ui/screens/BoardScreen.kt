@@ -25,10 +25,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.FilterPill
 import com.agentflow.mobile.core.designsystem.components.HeaderActionButton
 import com.agentflow.mobile.core.designsystem.components.MonoTag
@@ -37,6 +38,7 @@ import com.agentflow.mobile.core.designsystem.components.WaitingKindChip
 import com.agentflow.mobile.core.designsystem.components.waitingKindIcon
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ApprovalFeedState
@@ -80,7 +82,7 @@ fun BoardHeader(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(44.dp)
+                        .size(NaraTouchMetrics.minTouchTarget)
                         .clip(CircleShape)
                         .background(tokens.s1, CircleShape)
                         .border(AgentFlowBorder.hairline, tokens.line, CircleShape),
@@ -177,8 +179,8 @@ fun BoardScreen(
         if (state.activeHost == null) {
             item {
                 EmptyStateCard(
-                    title = "연결된 Desk가 없습니다",
-                    body = "같은 Tailnet의 Desk 데스크톱과 기기를 연결하면 확인 항목이 표시됩니다.",
+                    title = "연결된 Nara가 없습니다",
+                    body = "같은 Tailnet의 Nara 데스크톱과 기기를 연결하면 확인 항목이 표시됩니다.",
                     actionLabel = "기기 연결",
                     onAction = onOpenPairing,
                 )
@@ -188,13 +190,9 @@ fun BoardScreen(
 
         if (state.authExpired) {
             item {
-                EmptyStateCard(
-                    title = "다시 연결이 필요합니다",
-                    body = state.errorMessage ?: "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
-                    actionLabel = "기기 다시 연결",
-                    onAction = onOpenPairing,
-                    secondaryActionLabel = "다시 시도",
-                    onSecondaryAction = onRetry,
+                NaraReconnectionNote(
+                    draftCleared = false,
+                    onReconnect = onOpenPairing,
                 )
             }
             return@ScreenList
@@ -221,8 +219,8 @@ fun BoardScreen(
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
                     ) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(AgentFlowLegacySpacing.dp18),
+                            strokeWidth = AgentFlowBorder.focus,
                             color = tokens.fg3,
                         )
                         Text("확인 목록을 불러오는 중입니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
@@ -322,7 +320,7 @@ private fun BoardCardRow(card: BoardCard, nowMs: Long, onClick: () -> Unit) {
             BotAvatar(
                 seed = card.avatarSeed,
                 state = DeskMappers.mapCharacterState(card.cardState, estopped = false),
-                size = 44.dp,
+                size = NaraTouchMetrics.minTouchTarget,
             )
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                 Text(card.title, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = tokens.fg)
