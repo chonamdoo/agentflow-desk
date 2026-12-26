@@ -887,6 +887,7 @@ data class ProjectSessionSummary(
     val linkedCardState: CardState? = null,
     val parentSessionId: String? = null,
     val forkKind: String? = null,
+    val archivedAt: String? = null,
 ) {
     val isSideChat: Boolean
         get() = forkKind == "side_chat"
@@ -895,7 +896,7 @@ data class ProjectSessionSummary(
         get() = isActiveTurnStatus(status)
 
     val isArchived: Boolean
-        get() = status.trim().equals("archived", ignoreCase = true)
+        get() = !archivedAt.isNullOrBlank() || status.trim().equals("archived", ignoreCase = true)
 
     companion object {
         private val ACTIVE_TURN_STATUSES = setOf("running", "starting", "queued")

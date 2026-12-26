@@ -16,38 +16,53 @@ export const SERIES_COLORS: { light: string; dark: string }[] = [
 
 export const OTHER_COLOR = { light: "#a3a29c", dark: "#6b6a65" };
 
-/** Providers keep the same color everywhere. */
-const FIXED_SLOTS: Record<string, number> = {
-  codex: 0,
-  claude: 1,
-  opencode: 2,
-  cursor: 3,
-  gemini: 4,
-  agy: 5,
-};
+function compareAscii(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 /**
- * A color slot per key. Providers have fixed slots; other values take the remaining slots in
- * palette order, in the order given (largest first), so neighbouring segments keep the
- * palette's validated contrast. The ninth value onwards is "Other" (neutral).
+ * A color slot per key. With `stable`, registered keys in `orderedIds` keep their server
+ * registration index (adjacent validated contrast pairs), and remaining keys take free slots
+ * in deterministic ASCII order regardless of input order. Otherwise values take palette order
+ * (largest first). The ninth value onwards is "Other".
  */
-export function colorSlots(keys: string[]): Map<string, number> {
+export function colorSlots(
+  keys: string[],
+  options?: { readonly stable?: boolean; readonly orderedIds?: readonly string[] },
+): Map<string, number> {
   const out = new Map<string, number>();
   const taken = new Set<number>();
-  for (const key of keys) {
-    const slot = FIXED_SLOTS[key];
-    if (slot !== undefined && !taken.has(slot)) {
-      out.set(key, slot);
-      taken.add(slot);
+  if (options?.stable) {
+    const limited = [...new Set(keys)]
+      .filter((key) => key !== "__other")
+      .slice(0, SERIES_COLORS.length);
+    const limitedSet = new Set(limited);
+    const orderedIds = options.orderedIds ?? [];
+    for (let i = 0; i < orderedIds.length && i < SERIES_COLORS.length; i++) {
+      const id = orderedIds[i];
+      if (id !== undefined && limitedSet.has(id) && !out.has(id) && !taken.has(i)) {
+        out.set(id, i);
+        taken.add(i);
+      }
     }
+    const remaining = limited.filter((key) => !out.has(key)).sort(compareAscii);
+    let next = 0;
+    for (const key of remaining) {
+      while (taken.has(next) && next < SERIES_COLORS.length) next++;
+      if (next >= SERIES_COLORS.length) break;
+      out.set(key, next);
+      taken.add(next);
+      next++;
+    }
+    return out;
   }
   let next = 0;
   for (const key of keys) {
     if (out.has(key) || key === "__other") continue;
-    while (taken.has(next) && next < SERIES_COLORS.length) next++;
     if (next >= SERIES_COLORS.length) break;
     out.set(key, next);
     taken.add(next);
+    next++;
   }
   return out;
 }

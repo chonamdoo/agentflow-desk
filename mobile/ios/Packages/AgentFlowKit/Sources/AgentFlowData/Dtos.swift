@@ -377,6 +377,14 @@ public struct InboxItemDTO: Decodable, Sendable {
     public let sessionId: String?
     public let requestId: String?
     public let createdAt: FlexibleTimestamp?
+    let resolution: JsonValue?
+
+    var runAction: RunActionTarget? {
+        let af = resolution?.objectValue?["af"]?.objectValue
+        return RunActionMapper.target(af?["body"]?.objectValue, action: af?["action"]?.objectValue)
+    }
+
+    var isRunApproval: Bool { resolution?.objectValue?["af"]?.objectValue != nil }
 }
 
 public struct RuntimeApprovalResponseDTO: Encodable, Sendable {
@@ -522,6 +530,11 @@ public struct SessionItemDTO: Decodable, Sendable {
     }
 }
 
+public struct SessionTurnDTO: Decodable, Sendable {
+    public let id: String?
+    public let kind: String?
+}
+
 public struct QueuedMessageDTO: Decodable, Sendable {
     public let id: String
     public let sessionId: String?
@@ -539,12 +552,14 @@ public struct QueueMutationResponseDTO: Decodable, Sendable {
 public struct SessionDetailResponseDTO: Decodable, Sendable {
     public let session: SnapshotResponseDTO.SessionDTO?
     public let items: [SessionItemDTO]?
+    public let turns: [SessionTurnDTO]?
     public let queuedMessages: [QueuedMessageDTO]?
     public let activeTodoPlan: ActiveTodoPlan?
 
     private enum CodingKeys: String, CodingKey {
         case session
         case items
+        case turns
         case queuedMessages
         case activeTodoPlan
     }
@@ -552,11 +567,13 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
     public init(
         session: SnapshotResponseDTO.SessionDTO?,
         items: [SessionItemDTO]?,
+        turns: [SessionTurnDTO]? = nil,
         queuedMessages: [QueuedMessageDTO]?,
         activeTodoPlan: ActiveTodoPlan? = nil
     ) {
         self.session = session
         self.items = items
+        self.turns = turns
         self.queuedMessages = queuedMessages
         self.activeTodoPlan = activeTodoPlan
     }
@@ -565,6 +582,7 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.session = try container.decodeIfPresent(SnapshotResponseDTO.SessionDTO.self, forKey: .session)
         self.items = try container.decodeIfPresent([SessionItemDTO].self, forKey: .items)
+        self.turns = try container.decodeIfPresent([SessionTurnDTO].self, forKey: .turns)
         self.queuedMessages = try container.decodeIfPresent([QueuedMessageDTO].self, forKey: .queuedMessages)
         do {
             self.activeTodoPlan = try container.decodeIfPresent(ActiveTodoPlan.self, forKey: .activeTodoPlan)
@@ -587,6 +605,7 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         return SessionDetailResponseDTO(
             session: session,
             items: items,
+            turns: turns,
             queuedMessages: queuedMessages,
             activeTodoPlan: activeTodoPlan
         )
@@ -871,7 +890,9 @@ enum DtoMapper {
             tainted: false,
             policyEpoch: 1,
             createdAt: createdAt,
-            expiresAt: createdAt.addingTimeInterval(3600)
+            expiresAt: createdAt.addingTimeInterval(3600),
+            runAction: dto.runAction,
+            needsRunScreen: dto.isRunApproval && dto.runAction == nil
         )
     }
 
@@ -2076,7 +2097,13 @@ extension DtoMapper {
                 let rid = rhs.item?.objectValue?["id"]?.stringValue ?? "\(rhs.turnId ?? "")-\(rp)"
                 return lid < rid
             }
-        let messages = sortedItems.compactMap(mapSessionItem)
+        let automaticTurnIds = CompletionCheckMapper.automaticTurnIds(
+            items: sortedItems, turns: dto.turns ?? [], sessionId: session.id
+        )
+        let mappedMessages = sortedItems.map { entry -> ProjectSessionMessage? in
+            CompletionCheckMapper.isAutomaticMessage(entry, automaticTurnIds: automaticTurnIds) ? nil : mapSessionItem(entry)
+        }
+        let messages = mappedMessages.compactMap { $0 }
         let reportedTodoLists = sortedItems.compactMap(mapSessionTodoList)
         let observedSubagents = SessionObservedSubagent.sanitizedControls(
             sortedItems.compactMap(mapSessionSubagent),
@@ -2092,7 +2119,18 @@ extension DtoMapper {
             activeTodoPlan: dto.activeTodoPlan,
             observedSubagents: observedSubagents,
             userQuestions: mapSessionUserQuestions(sortedItems) { mapSessionItem($0)?.id },
-            queuedMessages: queuedMessages
+            queuedMessages: queuedMessages,
+            completionChecks: CompletionCheckMapper.map(
+                sortedItems,
+                messageIds: mappedMessages.map { $0?.id },
+                sessionId: session.id
+            ),
+            automaticReturns: CompletionCheckMapper.automaticReturns(
+                sortedItems,
+                messageIds: mappedMessages.map { $0?.id },
+                automaticTurnIds: automaticTurnIds,
+                sessionId: session.id
+            )
         )
     }
 

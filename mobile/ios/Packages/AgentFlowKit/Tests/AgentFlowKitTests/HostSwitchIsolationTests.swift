@@ -38,6 +38,7 @@ private struct RecordedHostRequest: Sendable {
     let method: String
     let host: String
     let path: String
+    let query: String?
     let authorization: String?
 }
 
@@ -69,6 +70,7 @@ private final class HostSwitchURLProtocol: URLProtocol, @unchecked Sendable {
             method: currentRequest.httpMethod ?? "GET",
             host: currentRequest.url?.host ?? "",
             path: currentRequest.url?.path ?? "",
+            query: currentRequest.url?.query,
             authorization: currentRequest.value(forHTTPHeaderField: "Authorization")
         )
         Self.lock.lock()
@@ -136,6 +138,31 @@ private actor AsyncSwitchGate {
         releaseWaiters.removeAll()
         for waiter in waiters {
             waiter.resume()
+        }
+    }
+}
+
+private actor UsageRequestBarrier {
+    private let target: Int
+    private var arrived: Set<String> = []
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(target: Int) {
+        self.target = target
+    }
+
+    func arrive(_ path: String) async {
+        arrived.insert(path)
+        if arrived.count >= target {
+            let pending = waiters
+            waiters.removeAll()
+            for waiter in pending {
+                waiter.resume()
+            }
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
         }
     }
 }
@@ -542,5 +569,136 @@ final class HostSwitchIsolationTests: XCTestCase {
         }
 
         XCTAssertTrue(HostSwitchURLProtocol.recorded().isEmpty)
+    }
+
+    func testFetchUsageStartsAllFourRequestsInParallelWithTwentyNineDayRangeAndUnknownProvider() async throws {
+        let fixture = try await makeFixture()
+        let barrier = UsageRequestBarrier(target: 4)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 12)))
+
+        HostSwitchURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            await barrier.arrive(url.path)
+            let body: String
+            switch url.path {
+            case "/api/usage/report":
+                body = #"{"timezone":"UTC","days":["2026-11-26","2026-12-25"],"totals":{"costUsd":3.5,"unpricedTurns":0},"series":{"provider":[{"dailyCostUsd":[1.5,2.0]}]},"billing":{"vendor-never-seen":"subscription"}}"#
+            case "/api/usage/limits":
+                body = #"{"windows":[]}"#
+            case "/api/usage/budgets":
+                body = #"{"budgets":[{"budget":{"id":"b1","projectId":"p1","period":"daily","limitUsd":10.0,"warnAtPercent":80},"spentUsd":3.5,"state":"ok"}]}"#
+            case "/api/snapshot":
+                body = #"{"projects":[{"id":"p1","name":"Alpha","path":"/work/alpha"}]}"#
+            default:
+                body = #"{}"#
+            }
+            return (try Self.makeHTTPResponse(url), Data(body.utf8))
+        }
+
+        let overview = try await fixture.surfaceRepo.fetchUsage(now: now)
+        let recorded = HostSwitchURLProtocol.recorded()
+        XCTAssertEqual(recorded.count, 4)
+        XCTAssertEqual(
+            Set(recorded.map(\.path)),
+            ["/api/usage/report", "/api/usage/limits", "/api/usage/budgets", "/api/snapshot"]
+        )
+
+        let reportRequest = try XCTUnwrap(recorded.first { $0.path == "/api/usage/report" })
+        let query = try XCTUnwrap(reportRequest.query)
+        let queryItems = try XCTUnwrap(URLComponents(string: "https://example.test/api/usage/report?\(query)")?.queryItems)
+        let fromString = try XCTUnwrap(queryItems.first { $0.name == "from" }?.value)
+        let toString = try XCTUnwrap(queryItems.first { $0.name == "to" }?.value)
+        XCTAssertEqual(fromString, "2026-11-26")
+        XCTAssertEqual(toString, "2026-12-25")
+
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        let fromDate = try XCTUnwrap(formatter.date(from: fromString))
+        let toDate = try XCTUnwrap(formatter.date(from: toString))
+        XCTAssertEqual(calendar.dateComponents([.day], from: fromDate, to: toDate).day, 29)
+
+        XCTAssertEqual(overview.totalCostUsd, 3.5)
+        XCTAssertTrue(overview.billedBySubscription)
+        XCTAssertTrue(overview.limits.isEmpty)
+        XCTAssertEqual(overview.budgets.first?.scopeName, "Alpha")
+        XCTAssertEqual(overview.rangeFrom, "2026-11-26")
+        XCTAssertEqual(overview.rangeTo, "2026-12-25")
+    }
+
+    func testFetchUsageRejectsHostSwitchAndPropagatesSingleRequestFailure() async throws {
+        let fixture = try await makeFixture()
+        let gate = AsyncSwitchGate()
+        let now = Date(timeIntervalSince1970: 1_798_156_800)
+
+        HostSwitchURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let body: String
+            switch url.path {
+            case "/api/usage/report":
+                await gate.pause()
+                body = #"{"timezone":"UTC","days":["2026-11-26","2026-12-25"],"totals":{"costUsd":99.0,"unpricedTurns":0},"series":{},"billing":{}}"#
+            case "/api/usage/limits":
+                body = #"{"windows":[]}"#
+            case "/api/usage/budgets":
+                body = #"{"budgets":[]}"#
+            case "/api/snapshot":
+                body = #"{"projects":[]}"#
+            default:
+                body = #"{}"#
+            }
+            return (try Self.makeHTTPResponse(url), Data(body.utf8))
+        }
+
+        let switchedTask = Task {
+            try await fixture.surfaceRepo.fetchUsage(now: now)
+        }
+        await gate.waitUntilEntered()
+        _ = try await fixture.profileStore.selectProfile(id: fixture.profileB.id)
+        await gate.release()
+
+        do {
+            _ = try await switchedTask.value
+            XCTFail("Delayed Host A usage response must not return after switching to Host B")
+        } catch let error as DomainError {
+            XCTAssertEqual(error, .noActiveProfile)
+        }
+
+        let switchedRecorded = HostSwitchURLProtocol.recorded()
+        XCTAssertTrue(switchedRecorded.allSatisfy { $0.host == "host-a.tail.ts.net" && $0.authorization == "Bearer tok_host_a" })
+
+        _ = try await fixture.profileStore.selectProfile(id: fixture.profileA.id)
+        HostSwitchURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            switch url.path {
+            case "/api/usage/limits":
+                return (
+                    try Self.makeHTTPResponse(url, status: 503),
+                    Data(#"{"error":{"code":"usage_unavailable","message":"한도를 불러오지 못했습니다"}}"#.utf8)
+                )
+            case "/api/usage/report":
+                return (
+                    try Self.makeHTTPResponse(url),
+                    Data(#"{"timezone":"UTC","days":["2026-11-26","2026-12-25"],"totals":{"costUsd":1.0,"unpricedTurns":0},"series":{},"billing":{}}"#.utf8)
+                )
+            case "/api/usage/budgets":
+                return (try Self.makeHTTPResponse(url), Data(#"{"budgets":[]}"#.utf8))
+            case "/api/snapshot":
+                return (try Self.makeHTTPResponse(url), Data(#"{"projects":[]}"#.utf8))
+            default:
+                return (try Self.makeHTTPResponse(url), Data(#"{}"#.utf8))
+            }
+        }
+
+        do {
+            _ = try await fixture.surfaceRepo.fetchUsage(now: now)
+            XCTFail("Single usage endpoint failure must propagate")
+        } catch let error as DomainError {
+            XCTAssertEqual(error, .serverRefused(code: "usage_unavailable", message: "한도를 불러오지 못했습니다"))
+        }
     }
 }

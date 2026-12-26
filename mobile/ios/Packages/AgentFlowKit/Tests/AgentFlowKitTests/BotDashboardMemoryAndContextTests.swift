@@ -156,6 +156,25 @@ private final class BotHttpStubRecorder: @unchecked Sendable {
     }
 }
 
+private actor UnauthorizedRecallClientStub: ConversationRecallClientProtocol {
+    func loadCapabilities() async throws -> ConversationRecallCapabilities { throw DomainError.unauthorized }
+    func searchOwnerTranscripts(
+        query: String,
+        projectId: String?,
+        sessionId: String?,
+        role: String?,
+        includeArchived: Bool,
+        limit: Int,
+        cursor: String?
+    ) async throws -> OwnerTranscriptSearchResponse { throw DomainError.unauthorized }
+    func fetchItemSource(sessionId: String, itemId: String) async throws -> OwnerItemSource { throw DomainError.unauthorized }
+    func listMemories(projectId: String?, excludeMemoryIds: [String]) async throws -> RecallMemoryListResponse { throw DomainError.unauthorized }
+    func getMemory(memoryId: String) async throws -> RecallMemoryResponse { throw DomainError.unauthorized }
+    func approveMemory(_ request: ApproveRecallMemoryRequest) async throws -> ApproveRecallMemoryResponse { throw DomainError.unauthorized }
+    func revokeMemory(memoryId: String) async throws -> RevokeRecallMemoryResponse { throw DomainError.unauthorized }
+    func listAudit(limit: Int) async throws -> RecallAuditListResponse { throw DomainError.unauthorized }
+}
+
 private actor FakeBotDashboardMemoryClient: BotDashboardMemoryClientProtocol {
     var dashboardResult: Result<BotDashboardSnapshot, Error> = .success(BotDashboardSnapshot(botId: "bot-1"))
     var toneResult: Result<BotToneFile?, Error> = .success(nil)
@@ -1618,5 +1637,108 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
             }
         }
         #endif
+    }
+
+    @MainActor
+    func testParallelLoadAllKeepsOtherResultsWhenDashboardFails() async {
+        let fakeClient = FakeBotDashboardMemoryClient()
+        let sampleTone = BotToneFile(fileName: "tone.md", content: "간결하게 답합니다.", sha256: "1234567890", bytes: 24, updatedAt: 1)
+        let samplePage = BotPageSummary(pageId: "pg-1", botId: "bot-1", title: "리포트", sourceKind: "markdown")
+        let sampleNote = BotMemoryNote(botId: "bot-1", noteId: "n-1", title: "메모", body: "본문", status: .active)
+        let samplePack = BotMemoryPackSnapshot(botId: "bot-1", memoryGeneration: 3)
+
+        await fakeClient.setDashboard(.failure(DomainError.networkFailure("dashboard failed")))
+        await fakeClient.setTone(.success(sampleTone))
+        await fakeClient.setPages(.success([samplePage]))
+        await fakeClient.setNotes(.success([sampleNote]))
+        await fakeClient.setPack(.success(samplePack))
+
+        let vm = BotDashboardMemoryViewModel()
+        await vm.loadAll(
+            botId: "bot-1",
+            hostId: "desk-rw",
+            authContextKey: "desk-rw:rw",
+            canMutate: true,
+            mutationDisabledReason: nil,
+            client: fakeClient
+        )
+
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertNotNil(vm.dashboardError)
+        XCTAssertNil(vm.dashboard)
+        XCTAssertEqual(vm.tone, sampleTone)
+        XCTAssertNil(vm.toneError)
+        XCTAssertEqual(vm.pages, [samplePage])
+        XCTAssertNil(vm.pagesError)
+        XCTAssertEqual(vm.memoryNotes, [sampleNote])
+        XCTAssertNil(vm.memoryError)
+        XCTAssertEqual(vm.memoryPack, samplePack)
+    }
+
+    @MainActor
+    func testParallelLoadAllCallsUnauthorizedOnceAndPreservesClearedState() async {
+        @MainActor final class UnauthorizedCounter {
+            var count = 0
+        }
+
+        let fakeClient = FakeBotDashboardMemoryClient()
+        let sampleTone = BotToneFile(fileName: "tone.md", content: "간결하게 답합니다.", sha256: "1234567890", bytes: 24, updatedAt: 1)
+        let samplePage = BotPageSummary(pageId: "pg-1", botId: "bot-1", title: "리포트", sourceKind: "markdown")
+        let sampleNote = BotMemoryNote(botId: "bot-1", noteId: "n-1", title: "메모", body: "본문", status: .active)
+        let samplePack = BotMemoryPackSnapshot(botId: "bot-1", memoryGeneration: 3)
+
+        await fakeClient.setDashboard(.success(BotDashboardSnapshot(botId: "bot-1", state: .confirmed, goal: "기존 목표")))
+        await fakeClient.setTone(.success(sampleTone))
+        await fakeClient.setPages(.success([samplePage]))
+        await fakeClient.setNotes(.success([sampleNote]))
+        await fakeClient.setPack(.success(samplePack))
+
+        let vm = BotDashboardMemoryViewModel()
+        await vm.loadAll(
+            botId: "bot-1",
+            hostId: "desk-rw",
+            authContextKey: "desk-rw:rw",
+            canMutate: true,
+            mutationDisabledReason: nil,
+            client: fakeClient
+        )
+        XCTAssertEqual(vm.dashboard?.goal, "기존 목표")
+
+        await fakeClient.setDashboard(.failure(DomainError.unauthorized))
+        await fakeClient.setTone(.failure(DomainError.unauthorized))
+        await fakeClient.setPages(.failure(DomainError.unauthorized))
+        await fakeClient.setNotes(.failure(DomainError.unauthorized))
+        await fakeClient.setPack(.failure(DomainError.unauthorized))
+
+        let unauthorized = UnauthorizedCounter()
+        await vm.loadAll(
+            botId: "bot-1",
+            hostId: "desk-rw",
+            authContextKey: "desk-rw:rw",
+            canMutate: true,
+            mutationDisabledReason: nil,
+            client: fakeClient,
+            recallClient: UnauthorizedRecallClientStub(),
+            onUnauthorized: {
+                unauthorized.count += 1
+                vm.resetForConnectionChange(hostId: nil, canMutate: false)
+            }
+        )
+
+        XCTAssertEqual(unauthorized.count, 1)
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertNil(vm.dashboard)
+        XCTAssertNil(vm.dashboardError)
+        XCTAssertFalse(vm.dashboardRevoked)
+        XCTAssertNil(vm.tone)
+        XCTAssertNil(vm.toneError)
+        XCTAssertTrue(vm.pages.isEmpty)
+        XCTAssertNil(vm.pagesError)
+        XCTAssertTrue(vm.memoryNotes.isEmpty)
+        XCTAssertNil(vm.memoryPack)
+        XCTAssertNil(vm.memoryError)
+        XCTAssertTrue(vm.globalApprovedMemories.isEmpty)
+        XCTAssertTrue(vm.recallAuditEntries.isEmpty)
+        XCTAssertNil(vm.globalRecallNotice)
     }
 }

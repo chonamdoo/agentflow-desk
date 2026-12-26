@@ -2481,25 +2481,43 @@ pub fn calls_a_bot(db: &DeskDb, message: &Value) -> Result<bool, DbError> {
 pub const CHAT_ACCOUNT_UNAVAILABLE: &str =
     "이 대화에서 쓰던 계정을 사용할 수 없습니다. 사용할 계정을 골라 주세요.";
 
+pub fn effective_chat_account_id(
+    db: &DeskDb,
+    session_id: &str,
+    provider: &str,
+    chosen_account: Option<&str>,
+) -> Result<Option<String>, DbError> {
+    if let Some(id) = chosen_account.map(str::trim).filter(|id| !id.is_empty()) {
+        return Ok(Some(id.to_string()));
+    }
+    let norm_provider = af_protocol::policy::normalize_provider_key(provider);
+    if norm_provider.is_empty() {
+        return Ok(None);
+    }
+    Ok(db
+        .session_login_in_use(session_id, &norm_provider)?
+        .flatten())
+}
+
 pub fn chat_account_is_unavailable(
     db: &DeskDb,
     session_id: &str,
     provider: &str,
     chosen_account: Option<&str>,
 ) -> Result<bool, DbError> {
-    let Ok(provider) = SupportedProvider::from_id(provider) else {
+    let norm_provider = af_protocol::policy::normalize_provider_key(provider);
+    if norm_provider.is_empty() {
+        return Ok(false);
+    }
+    let Some(used) = effective_chat_account_id(db, session_id, &norm_provider, chosen_account)?
+    else {
         return Ok(false);
     };
-    let used = match chosen_account.map(str::trim).filter(|id| !id.is_empty()) {
-        Some(id) => Some(id.to_string()),
-        None => db
-            .session_login_in_use(session_id, provider.id())?
-            .flatten(),
-    };
-    let Some(used) = used.filter(|id| !names_host_login(provider, id)) else {
-        return Ok(false);
-    };
-    Ok(usable_account(&db.list_provider_accounts()?, provider, &used).is_none())
+    Ok(!crate::policy_shadow::is_requested_account_ready_on_db(
+        db,
+        &norm_provider,
+        Some(&used),
+    )?)
 }
 
 #[cfg(test)]
@@ -7138,6 +7156,11 @@ async fn run_gated_session_turn_attempt(
                 &fresh_session,
                 gate_provenance,
             );
+        let account_ready = crate::policy_shadow::is_requested_account_ready_on_db(
+            d,
+            &gate_provider,
+            gate_account.as_deref(),
+        )?;
         Ok(crate::policy_shadow::enforce_provider_policy_with_stop(
             crate::policy_shadow::ProviderPolicyStopParams {
                 stop: af_protocol::policy::StopInput {
@@ -7155,7 +7178,7 @@ async fn run_gated_session_turn_attempt(
                 requested_provider: &gate_provider,
                 requested_model: gate_model.as_deref(),
                 requested_account: gate_account.as_deref(),
-                account_ready: true,
+                account_ready,
                 backup_accounts: Vec::new(),
                 write_targets,
                 autonomy: fresh_autonomy,
@@ -9005,6 +9028,16 @@ pub fn spawn_session_turn_with_provenance(
                     &policy_session,
                     provenance,
                 );
+            let requested_account = crate::policy_shadow::precheck_account(
+                d,
+                &policy_provider,
+                policy_session.account_id.as_deref(),
+            );
+            let account_ready = crate::policy_shadow::is_requested_account_ready_on_db(
+                d,
+                &policy_provider,
+                requested_account,
+            )?;
             let enforced = crate::policy_shadow::enforce_provider_policy_with_stop(
                 crate::policy_shadow::ProviderPolicyStopParams {
                     stop: af_protocol::policy::StopInput {
@@ -9021,12 +9054,8 @@ pub fn spawn_session_turn_with_provenance(
                     ),
                     requested_provider: &policy_provider,
                     requested_model: policy_session.model.as_deref(),
-                    requested_account: crate::policy_shadow::precheck_account(
-                        d,
-                        &policy_provider,
-                        policy_session.account_id.as_deref(),
-                    ),
-                    account_ready: true,
+                    requested_account,
+                    account_ready,
                     backup_accounts: Vec::new(),
                     write_targets,
                     autonomy: autonomy_input,
@@ -15337,6 +15366,92 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 expected
             );
         }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_account_unavailable_applies_to_unseen_local_provider() {
+        let dir =
+            std::env::temp_dir().join(format!("af-chat-unseen-local-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir temp");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = af_desk_db::DeskDb::open(&dir.join("agentflow.db"), Some(&migrations))
+            .expect("open db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO provider_accounts \
+                 (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+                  profile_dir, created_at, updated_at, archived_at) \
+                 VALUES ('acc-acme-ready', 'acme-local', 'Ready', 'local_none', 1, 'host_default', \
+                         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO provider_accounts \
+                 (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+                  profile_dir, created_at, updated_at, archived_at) \
+                 VALUES ('acc-acme-off', 'acme-local', 'Off', 'local_none', 0, 'host_default', \
+                         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO provider_accounts \
+                 (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+                  profile_dir, created_at, updated_at, archived_at) \
+                 VALUES ('acc-acme-arch', 'acme-local', 'Arch', 'local_none', 1, 'host_default', \
+                         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed unseen local accounts");
+
+        assert!(
+            !super::chat_account_is_unavailable(&db, "sid-acme", "acme-local", None)
+                .expect("default host login")
+        );
+        assert!(
+            !super::chat_account_is_unavailable(
+                &db,
+                "sid-acme",
+                "acme-local",
+                Some("default:acme-local"),
+            )
+            .expect("own default alias")
+        );
+        assert!(
+            !super::chat_account_is_unavailable(
+                &db,
+                "sid-acme",
+                "acme-local",
+                Some("acc-acme-ready"),
+            )
+            .expect("ready local_none account")
+        );
+        for unavailable in [
+            "acc-acme-off",
+            "acc-acme-arch",
+            "acc-acme-deleted",
+            "default:codex",
+        ] {
+            assert!(
+                super::chat_account_is_unavailable(
+                    &db,
+                    "sid-acme",
+                    "acme-local",
+                    Some(unavailable),
+                )
+                .expect("unavailable account"),
+                "expected unavailable for {unavailable}"
+            );
+        }
+        db.set_session_login_in_use("sid-acme", "acme-local", Some("acc-acme-off"))
+            .expect("record login in use");
+        assert!(
+            super::chat_account_is_unavailable(&db, "sid-acme", "acme-local", None)
+                .expect("unavailable from login in use")
+        );
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
