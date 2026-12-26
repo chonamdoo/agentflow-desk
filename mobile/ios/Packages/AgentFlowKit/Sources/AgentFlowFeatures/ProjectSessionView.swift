@@ -234,12 +234,13 @@ public struct ProjectSessionView: View {
                     )
                 }
 
-                if !state.reportedTodoLists.isEmpty || !state.observedSubagents.isEmpty {
+                if state.activeTodoPlan != nil || !state.reportedTodoLists.isEmpty || !state.observedSubagents.isEmpty {
                     let connectionAllowsControl = connectionStore.map {
                         $0.state.activeProfile != nil && !$0.state.requiresRepair
                     } ?? true
                     SessionProgressObservationCard(
                         reportedTodoLists: state.reportedTodoLists,
+                        activeTodoPlan: state.activeTodoPlan,
                         observedSubagents: state.observedSubagents,
                         subagentStopPhases: state.subagentStopPhases,
                         canStopSubagent: { child in
@@ -581,14 +582,14 @@ public struct ProjectSessionView: View {
         }
     }
 
-    private struct DeckEntry: Identifiable {
+    struct DeckEntry: Identifiable, Equatable {
         let id: String
         let icon: String
         let title: String
         let detail: String?
     }
 
-    private func deckEntries(state: ProjectSessionState, isTurnInFlight: Bool) -> [DeckEntry] {
+    static func deckEntries(state: ProjectSessionState, isTurnInFlight: Bool) -> [DeckEntry] {
         var entries: [DeckEntry] = []
         if isTurnInFlight {
             entries.append(
@@ -600,15 +601,29 @@ public struct ProjectSessionView: View {
                 )
             )
         }
-        if let latestTodo = state.reportedTodoLists.last, latestTodo.totalCount > 0 {
+        switch ActiveTodoPlanState(state.activeTodoPlan) {
+        case .active(let plan):
             entries.append(
                 DeckEntry(
                     id: "todo",
                     icon: "checklist",
-                    title: "할 일 \(latestTodo.completedCount)/\(latestTodo.totalCount)",
-                    detail: latestTodo.todos.first { $0.status != .completed }?.text
+                    title: "할 일 \(plan.completedCount)/\(plan.totalCount)",
+                    detail: plan.entries.first { $0.status != .completed }?.text
                 )
             )
+        case .cleared:
+            break
+        case .neverEmitted:
+            if let latestTodo = state.reportedTodoLists.last, latestTodo.totalCount > 0 {
+                entries.append(
+                    DeckEntry(
+                        id: "todo",
+                        icon: "checklist",
+                        title: "할 일 \(latestTodo.completedCount)/\(latestTodo.totalCount)",
+                        detail: latestTodo.todos.first { $0.status != .completed }?.text
+                    )
+                )
+            }
         }
         let runningSubagents = state.observedSubagents.filter { $0.status == .running }
         if !runningSubagents.isEmpty {
@@ -633,7 +648,7 @@ public struct ProjectSessionView: View {
     ) -> some View {
         let hasPendingQuestion = state.userQuestions.contains(where: state.acceptsQuestionInput)
         if !disconnected && !hasPendingQuestion {
-            let entries = deckEntries(state: state, isTurnInFlight: isTurnInFlight)
+            let entries = Self.deckEntries(state: state, isTurnInFlight: isTurnInFlight)
             if let head = entries.first {
                 let extra = entries.count - 1
                 let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
@@ -1040,6 +1055,7 @@ public struct ProjectSessionView: View {
 public struct SessionProgressObservationCard: View {
     @Environment(\.colorScheme) private var colorScheme
     private let reportedTodoLists: [SessionReportedTodoList]
+    private let activeTodoPlan: ActiveTodoPlan?
     private let observedSubagents: [SessionObservedSubagent]
     private let subagentStopPhases: [String: SubagentStopPhase]
     private let canStopSubagent: (SessionObservedSubagent) -> Bool
@@ -1047,12 +1063,14 @@ public struct SessionProgressObservationCard: View {
 
     public init(
         reportedTodoLists: [SessionReportedTodoList],
+        activeTodoPlan: ActiveTodoPlan? = nil,
         observedSubagents: [SessionObservedSubagent],
         subagentStopPhases: [String: SubagentStopPhase] = [:],
         canStopSubagent: @escaping (SessionObservedSubagent) -> Bool = { _ in false },
         onStopSubagent: ((SessionObservedSubagent) -> Void)? = nil
     ) {
         self.reportedTodoLists = reportedTodoLists
+        self.activeTodoPlan = activeTodoPlan
         self.observedSubagents = observedSubagents
         self.subagentStopPhases = subagentStopPhases
         self.canStopSubagent = canStopSubagent
@@ -1061,8 +1079,65 @@ public struct SessionProgressObservationCard: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let planState = ActiveTodoPlanState(activeTodoPlan)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2_5) {
-            if !reportedTodoLists.isEmpty {
+            switch planState {
+            case .neverEmitted:
+                EmptyView()
+            case .cleared(let clearedPlan):
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        Text("AI 자율 실행 계획")
+                            .font(AgentFlowFont.ui.weight(.semibold))
+                            .foregroundStyle(palette.fg)
+                        Spacer(minLength: 0)
+                        StatusPill(text: "비워짐", tone: .idle)
+                            .accessibilityIdentifier("session-active-todo-progress")
+                    }
+                    Text("AI가 현재 실행 계획을 명시적으로 비웠습니다(r\(clearedPlan.planRevision)). 사용자 체크리스트나 서버 완료 판정과는 별개입니다.")
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(AgentFlowSpace.u3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .agentFlowCard()
+                .accessibilityIdentifier("session-active-todo-cleared")
+            case .active(let plan):
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        Text("AI 자율 실행 계획")
+                            .font(AgentFlowFont.ui.weight(.semibold))
+                            .foregroundStyle(palette.fg)
+                        Spacer(minLength: 0)
+                        StatusPill(
+                            text: "완료 \(plan.completedCount)/\(plan.totalCount)",
+                            tone: plan.active ? .running : .idle
+                        )
+                        .accessibilityIdentifier("session-active-todo-progress")
+                    }
+                    Text("AI가 관리하는 임시 실행 계획입니다. 사용자 체크리스트나 서버의 완료 판정(run.done)과는 별개입니다.")
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                    ForEach(plan.entries) { entry in
+                        HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
+                            StatusPill(text: entry.status.labelKo, tone: entry.status.tone)
+                            Text(entry.text)
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .accessibilityIdentifier("session-active-todo-\(entry.entryId)")
+                    }
+                }
+                .padding(AgentFlowSpace.u3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .agentFlowCard()
+                .accessibilityIdentifier("session-active-todo-section")
+            }
+
+            if case .neverEmitted = planState, !reportedTodoLists.isEmpty {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                     HStack(spacing: AgentFlowSpace.u2) {
                         Text("보고된 진행 체크리스트")
