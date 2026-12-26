@@ -33,8 +33,11 @@ extension ProjectSessionReducer {
             state: state,
             intent: .messageSent(sessionId: sessionId, sentText: sentText, sendToken: sendToken)
         )
-        guard !sent.effects.isEmpty else { return sent }
         var next = sent.state
+        if sendToken <= state.nextSendToken {
+            next.movedToBySessionId[sessionId] = destination
+        }
+        guard !sent.effects.isEmpty else { return ReduceResult(state: next) }
         next.isAwaitingReply = false
         next.awaitingReplyBaselineCount = nil
         next.turnStartedAt = nil

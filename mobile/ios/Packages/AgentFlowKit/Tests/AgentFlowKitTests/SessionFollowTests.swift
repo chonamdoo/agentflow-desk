@@ -2,6 +2,7 @@
 @testable import AgentFlowData
 @testable import AgentFlowDomain
 @testable import AgentFlowFeatures
+import AppKit
 import SwiftUI
 import XCTest
 
@@ -32,6 +33,35 @@ final class SessionFollowTests: XCTestCase {
     private func receipt(_ sessionId: String?) -> String {
         let field = sessionId.map { #""sessionId":"\#($0)","# } ?? ""
         return #"{"ok":true,\#(field)"status":"running"}"#
+    }
+
+    private let card = "moved-session-open"
+
+    private func shown(_ id: String, _ store: ProjectSessionStore) async -> HostedScreen {
+        let screen = HostedScreen(
+            ProjectSessionView(sessionId: id, projectName: "", initialTitle: "", store: store),
+            width: 360
+        )
+        await waitForScreen("\(id) 대화") {
+            screen.settle()
+            return store.state.sessionId == id && store.state.session != nil && !store.state.isFetching
+        }
+        return screen
+    }
+
+    private func moved() async throws -> Opened {
+        let opened = try await open(reply: receipt("t"))
+        await sendAndHold(opened)
+        try await finish(opened)
+        return opened
+    }
+
+    private func reopenOld(_ opened: Opened) async {
+        opened.store.send(.open(sessionId: "s", projectName: "", cachedSession: nil))
+        await waitForScreen("이전 대화") {
+            opened.screen.settle()
+            return opened.store.state.session?.id == "s" && !opened.store.state.isFetching
+        }
     }
 
     private func open(reply: String, status: Int = 200) async throws -> Opened {
@@ -100,6 +130,8 @@ final class SessionFollowTests: XCTestCase {
             XCTAssertEqual(opened.followed.ids, [], "\(reported ?? "없음")")
             XCTAssertEqual(opened.store.state.sessionId, "s")
             XCTAssertNil(opened.store.state.movedSession)
+            XCTAssertEqual(opened.store.state.movedToBySessionId, [:])
+            XCTAssertNil(opened.screen.element(card), "\(reported ?? "없음")")
             XCTAssertFalse(opened.store.state.isSending)
             XCTAssertEqual(opened.store.state.composerText, "")
             opened.screen.close()
@@ -115,6 +147,10 @@ final class SessionFollowTests: XCTestCase {
         XCTAssertEqual(opened.followed.ids, [])
         XCTAssertEqual(opened.store.state.sessionId, "z")
         XCTAssertNil(opened.store.state.movedSession)
+        XCTAssertEqual(opened.store.state.movedToBySessionId, ["s": "t"])
+        await reopenOld(opened)
+        XCTAssertNotNil(opened.screen.element(card))
+        XCTAssertEqual(opened.followed.ids, [])
     }
 
     func testSwitchingComputersDuringTheWaitDoesNotFollow() async throws {
@@ -125,6 +161,8 @@ final class SessionFollowTests: XCTestCase {
         try await finish(opened)
         XCTAssertEqual(opened.followed.ids, [])
         XCTAssertNil(opened.store.state.movedSession)
+        XCTAssertEqual(opened.store.state.movedToBySessionId, [:])
+        XCTAssertNil(opened.screen.element(card))
     }
 
     func testAFailedSendStaysAndKeepsTheText() async throws {
@@ -139,6 +177,98 @@ final class SessionFollowTests: XCTestCase {
         XCTAssertEqual(opened.followed.ids, [])
         XCTAssertEqual(opened.store.state.sessionId, "s")
         XCTAssertEqual(opened.store.state.composerText, "옮길 글")
+        XCTAssertNil(opened.screen.element(card))
+    }
+
+    func testTheOldConversationShowsACardThatOpensTheNewOne() async throws {
+        let opened = try await moved()
+        defer { opened.screen.close() }
+        opened.store.send(.updateComposer("남길 글"))
+        opened.screen.settle()
+        let label: String? = (opened.screen.element(card) as AnyObject?)?.accessibilityLabel?()
+        XCTAssertEqual(label, "새 대화 열기")
+        XCTAssertTrue(opened.screen.press(card))
+        XCTAssertEqual(opened.followed.ids, ["t", "t"])
+        XCTAssertEqual(opened.store.state.sessionId, "s")
+        XCTAssertEqual(opened.store.state.composerText, "남길 글")
+    }
+
+    func testTheCardIsOnlyOnTheConversationThatMoved() async throws {
+        let opened = try await moved()
+        defer { opened.screen.close() }
+        XCTAssertNotNil(opened.screen.element(card))
+        let other = await shown("z", opened.store)
+        defer { other.close() }
+        XCTAssertNil(other.element(card))
+        let new = await shown("t", opened.store)
+        defer { new.close() }
+        XCTAssertNil(new.element(card))
+        let old = await shown("s", opened.store)
+        defer { old.close() }
+        XCTAssertNotNil(old.element(card))
+    }
+
+    func testAnotherComputerDoesNotSeeTheCard() async throws {
+        let opened = try await moved()
+        defer { opened.screen.close() }
+        XCTAssertNotNil(opened.screen.element(card))
+        opened.store.send(.resetForConnectionChange)
+        await reopenOld(opened)
+        XCTAssertEqual(opened.store.state.movedToBySessionId, [:])
+        XCTAssertNil(opened.screen.element(card))
+    }
+
+    func testALaterMessageThatStaysHereRemovesTheCard() async throws {
+        let opened = try await moved()
+        defer { opened.screen.close() }
+        XCTAssertNotNil(opened.screen.element(card))
+        opened.desk.server.reply(send, receipt("s"))
+        opened.store.send(.updateComposer("다시 여기로"))
+        opened.store.send(.sendMessage)
+        await waitForScreen("여기 남은 보내기") {
+            opened.screen.settle()
+            return !opened.store.state.isSending
+        }
+        XCTAssertEqual(opened.store.state.movedToBySessionId, [:])
+        XCTAssertNil(opened.screen.element(card))
+    }
+
+    func testOpeningADeletedNewConversationLeavesTheOldOneAsItWas() async throws {
+        let opened = try await moved()
+        defer { opened.screen.close() }
+        opened.desk.server.reply(
+            "GET /api/sessions/t", status: 404, #"{"error":{"code":"not_found","message":"없는 대화입니다."}}"#
+        )
+        opened.store.send(.updateComposer("남길 글"))
+        XCTAssertTrue(opened.screen.press(card))
+        XCTAssertEqual(opened.followed.ids, ["t", "t"])
+        opened.store.send(.open(sessionId: "t", projectName: "", cachedSession: nil))
+        await waitForScreen("없는 대화") { opened.store.state.errorMessage != nil && !opened.store.state.isFetching }
+        XCTAssertEqual(opened.store.state.messages, [])
+        await reopenOld(opened)
+        XCTAssertNil(opened.store.state.errorMessage)
+        XCTAssertEqual(opened.store.state.composerText, "남길 글")
+        XCTAssertNotNil(opened.screen.element(card))
+    }
+
+    func testOpeningAnArchivedNewConversationLeavesTheOldOneAsItWas() async throws {
+        let opened = try await moved()
+        defer { opened.screen.close() }
+        opened.desk.server.reply(
+            "GET /api/sessions/t",
+            detail("t", ["옮길 글"]).replacingOccurrences(of: #""status":"idle""#, with: #""status":"archived""#)
+        )
+        opened.store.send(.updateComposer("남길 글"))
+        XCTAssertTrue(opened.screen.press(card))
+        XCTAssertEqual(opened.followed.ids, ["t", "t"])
+        opened.store.send(.open(sessionId: "t", projectName: "", cachedSession: nil))
+        await waitForScreen("보관된 대화") {
+            opened.store.state.session?.isArchived == true && !opened.store.state.isFetching
+        }
+        XCTAssertNil(opened.store.state.errorMessage)
+        await reopenOld(opened)
+        XCTAssertEqual(opened.store.state.composerText, "남길 글")
+        XCTAssertNotNil(opened.screen.element(card))
     }
 
     func testTheHomeChatReceiptNamesTheNewConversation() async throws {

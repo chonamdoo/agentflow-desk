@@ -149,6 +149,7 @@ final class SessionFollowRealServerTests: XCTestCase {
             try await wait("보낸 뒤") { !store.state.isSending }
             XCTAssertNil(store.state.errorMessage)
             XCTAssertNil(store.state.movedSession)
+            XCTAssertEqual(store.state.movedToBySessionId, [:])
             XCTAssertEqual(store.state.sessionId, sessionId)
             XCTAssertEqual(store.state.composerText, "")
             try await waitForTurns(server, sessionId: sessionId, count: 2)

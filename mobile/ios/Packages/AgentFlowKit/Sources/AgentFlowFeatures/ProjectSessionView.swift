@@ -303,6 +303,8 @@ public struct ProjectSessionView: View {
                     disconnected: disconnected,
                     palette: palette
                 )
+
+                MovedSessionCard(destination: state.movedToBySessionId[sessionId], open: openMovedSession)
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u3)
