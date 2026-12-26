@@ -7049,16 +7049,44 @@ impl BotsDb<'_> {
             self.with_conn(|conn| {
                 with_write_tx(conn, |tx| {
                     ensure_not_estopped_on_conn(tx)?;
-                    let changed = tx.execute(
-                        "UPDATE bot_watch_cursors SET watch_disabled = ?2, updated_at = ?3 WHERE watch_id = ?1",
-                        params![watch_id, i64::from(disabled), now],
-                    )?;
-                    if changed == 0 {
+                    let row: Option<(String, String, i64)> = tx
+                        .query_row(
+                            "SELECT bot_id, routine_id, watch_disabled FROM bot_watch_cursors WHERE watch_id = ?1 LIMIT 1",
+                            [&watch_id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()?;
+                    let Some((bid, routine_id, prev_disabled)) = row else {
                         return Err(DbError::NotFound {
                             code: "watch_not_found",
                             message: format!("Watch cursor {watch_id} not found"),
                         });
+                    };
+                    tx.execute(
+                        "UPDATE bot_watch_cursors SET watch_disabled = ?2, updated_at = ?3 WHERE watch_id = ?1",
+                        params![watch_id, i64::from(disabled), now],
+                    )?;
+                    if (prev_disabled != 0) != disabled {
+                        crate::workflow_routine_webhook::sync_routine_cursor_pause_state_on_tx(
+                            tx,
+                            &bid,
+                            &routine_id,
+                            1,
+                            disabled,
+                            now,
+                        )?;
                     }
+                    append_event_on_conn(
+                        tx,
+                        None,
+                        "bot.watch.upserted",
+                        &json!({
+                            "watchId": watch_id,
+                            "botId": bid,
+                            "routineId": routine_id,
+                            "watchDisabled": disabled,
+                        }),
+                    )?;
                     Ok(())
                 })
             })?;
@@ -7586,6 +7614,13 @@ impl BotsDb<'_> {
                         }
                     }
                 }
+                let next_schedule_version = meta
+                    .get("scheduleVersion")
+                    .or_else(|| meta.get("schedule_version"))
+                    .and_then(Value::as_i64)
+                    .filter(|&v| v >= 1)
+                    .unwrap_or(1);
+                let prev_disabled = cur_disabled != 0;
                 if let Some(wm_obj) = wm.as_object_mut() {
                     wm_obj.insert("routineMeta".to_string(), Value::Object(meta));
                     if reset_first_chat_state {
@@ -7605,6 +7640,16 @@ impl BotsDb<'_> {
                         "UPDATE bot_watch_cursors SET watermark_json = ?3, watch_disabled = ?4, updated_at = ?5 \
                          WHERE bot_id = ?1 AND routine_id = ?2",
                         params![bid, resolved, next_wm, i64::from(new_disabled), now],
+                    )?;
+                }
+                if new_disabled != prev_disabled {
+                    crate::workflow_routine_webhook::sync_routine_cursor_pause_state_on_tx(
+                        tx,
+                        &bid,
+                        &resolved,
+                        next_schedule_version,
+                        new_disabled,
+                        now,
                     )?;
                 }
                 let next_state = if new_disabled { "paused" } else { "enabled" };

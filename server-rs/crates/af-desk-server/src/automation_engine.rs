@@ -4292,6 +4292,7 @@ pub(crate) fn pr_feedback_slot_work_key(event_type: &str, payload: &Value) -> Op
     ))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn dispatch_automation_event(
     runtime: &AutomationRuntime,
     event_type: &str,
@@ -4345,6 +4346,26 @@ pub async fn dispatch_automation_event_with_outcome(
     payload: &Value,
     scope: &RecallProjectScope,
 ) -> (Vec<AutomationRunRecord>, bool) {
+    let mut completed = HashSet::new();
+    dispatch_automation_event_skipping_completed(
+        runtime,
+        event_type,
+        project_id,
+        payload,
+        scope,
+        &mut completed,
+    )
+    .await
+}
+
+async fn dispatch_automation_event_skipping_completed(
+    runtime: &AutomationRuntime,
+    event_type: &str,
+    project_id: Option<&str>,
+    payload: &Value,
+    scope: &RecallProjectScope,
+    completed: &mut HashSet<String>,
+) -> (Vec<AutomationRunRecord>, bool) {
     if is_internal_lifecycle_event(event_type) {
         return (Vec::new(), false);
     }
@@ -4358,6 +4379,9 @@ pub async fn dispatch_automation_event_with_outcome(
     let mut dispatched = Vec::new();
     let mut deferred = false;
     for auto in automations {
+        if completed.contains(&auto.id) {
+            continue;
+        }
         if !jstr(&auto.trigger, "type")
             .unwrap_or("manual")
             .eq_ignore_ascii_case("event")
@@ -4417,7 +4441,10 @@ pub async fn dispatch_automation_event_with_outcome(
         .await;
         let resolved_pid = match ev_check {
             Ok(Ok(Some(pid))) => pid,
-            Ok(Ok(None)) => continue,
+            Ok(Ok(None)) => {
+                completed.insert(auto.id.clone());
+                continue;
+            }
             Ok(Err(())) | Err(_) => {
                 deferred = true;
                 continue;
@@ -4433,7 +4460,10 @@ pub async fn dispatch_automation_event_with_outcome(
         )
         .await
         {
-            Ok(run) => dispatched.push(run),
+            Ok(run) => {
+                completed.insert(auto.id.clone());
+                dispatched.push(run);
+            }
             Err(AutomationExecuteError::PolicyDenied(
                 af_protocol::policy::PolicyDenyReason::HostBootHold
                 | af_protocol::policy::PolicyDenyReason::EstopActive
@@ -4447,14 +4477,149 @@ pub async fn dispatch_automation_event_with_outcome(
             Err(AutomationExecuteError::Db(DbError::InvalidInput {
                 code: "automation_slot_taken",
                 ..
-            })) => {}
+            })) => {
+                completed.insert(auto.id.clone());
+            }
             Err(AutomationExecuteError::Db(_)) => {
                 deferred = true;
             }
-            Err(AutomationExecuteError::PolicyDenied(_)) => {}
+            Err(AutomationExecuteError::PolicyDenied(_)) => {
+                completed.insert(auto.id.clone());
+            }
         }
     }
     (dispatched, deferred)
+}
+
+async fn handle_automation_event(
+    runtime: &AutomationRuntime,
+    session_id: Option<String>,
+    event_type: &str,
+    payload: &Value,
+    completed: &mut HashSet<String>,
+) -> (Vec<AutomationRunRecord>, bool) {
+    if event_type == "session.pr_feedback" {
+        return (Vec::new(), false);
+    }
+    if let Some(sid) = session_id {
+        match run_db_err(&runtime.db, move |db| db.is_automation_run_session(&sid)).await {
+            Ok(true) => return (Vec::new(), false),
+            Ok(false) => {}
+            Err(_) => return (Vec::new(), true),
+        }
+    }
+    let scope = RecallProjectScope::Unrestricted;
+    dispatch_automation_event_skipping_completed(
+        runtime,
+        event_type,
+        payload.get("projectId").and_then(Value::as_str),
+        payload,
+        &scope,
+        completed,
+    )
+    .await
+}
+
+async fn replay_automation_events_from_cursor_with_batch(
+    runtime: &AutomationRuntime,
+    last_event_seq: &mut i64,
+    completed_by_seq: &mut HashMap<i64, HashSet<String>>,
+    batch_limit: usize,
+) -> Result<(usize, bool), DbError> {
+    let batch_limit = batch_limit.max(1);
+    let target_seq = run_db_err(&runtime.db, |db| db.head_seq()).await?;
+    let mut dispatched = 0usize;
+    let mut deferred = false;
+    while *last_event_seq < target_seq {
+        let after_seq = *last_event_seq;
+        let events = run_db_err(&runtime.db, move |db| {
+            db.list_events_in_range(after_seq, target_seq, batch_limit)
+        })
+        .await?;
+        if events.is_empty() {
+            break;
+        }
+        let mut progressed = false;
+        for ev in events {
+            let entry = completed_by_seq.entry(ev.seq).or_default();
+            let (runs, ev_deferred) =
+                handle_automation_event(runtime, ev.session_id, &ev.event_type, &ev.payload, entry)
+                    .await;
+            dispatched += runs.len();
+            if ev_deferred {
+                deferred = true;
+                break;
+            }
+            completed_by_seq.remove(&ev.seq);
+            if ev.seq > *last_event_seq {
+                *last_event_seq = ev.seq;
+                progressed = true;
+            }
+        }
+        if deferred || !progressed {
+            break;
+        }
+    }
+    Ok((dispatched, deferred))
+}
+
+pub async fn replay_automation_events_from_cursor(
+    runtime: &AutomationRuntime,
+    last_event_seq: &mut i64,
+    completed_by_seq: &mut HashMap<i64, HashSet<String>>,
+) -> Result<(usize, bool), DbError> {
+    const BATCH_LIMIT: usize = 200;
+    replay_automation_events_from_cursor_with_batch(
+        runtime,
+        last_event_seq,
+        completed_by_seq,
+        BATCH_LIMIT,
+    )
+    .await
+}
+
+fn capture_automation_cursor_and_subscribe(
+    db: &DeskDb,
+    realtime: &Batch4State,
+) -> (
+    Option<i64>,
+    broadcast::Receiver<crate::event_hub::RealtimeEvent>,
+) {
+    let initial_seq = db.head_seq().ok();
+    let event_rx = realtime.subscribe();
+    (initial_seq, event_rx)
+}
+
+fn record_uninitialized_live_event_seq(
+    last_event_seq: &Option<i64>,
+    earliest_live_seq_seen: &mut Option<i64>,
+    ev_seq: i64,
+) {
+    if last_event_seq.is_none() && ev_seq > 0 {
+        *earliest_live_seq_seen =
+            Some(earliest_live_seq_seen.map_or(ev_seq, |existing| existing.min(ev_seq)));
+    }
+}
+
+async fn ensure_automation_cursor_initialized(
+    runtime: &AutomationRuntime,
+    last_event_seq: &mut Option<i64>,
+    earliest_live_seq_seen: &mut Option<i64>,
+) -> bool {
+    if last_event_seq.is_some() {
+        return true;
+    }
+    match run_db_err(&runtime.db, |db| db.head_seq()).await {
+        Ok(head_seq) => {
+            let init_seq = match earliest_live_seq_seen.take() {
+                Some(earliest) if earliest > 0 => head_seq.min(earliest.saturating_sub(1)),
+                _ => head_seq,
+            };
+            *last_event_seq = Some(init_seq);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 pub fn spawn_automation_scheduler(
@@ -4465,7 +4630,8 @@ pub fn spawn_automation_scheduler(
     power_gate: Arc<PowerGate>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut event_rx = realtime.subscribe();
+    let (mut last_event_seq, mut event_rx) =
+        capture_automation_cursor_and_subscribe(&db, &realtime);
     let runtime = AutomationRuntime {
         db,
         state,
@@ -4483,6 +4649,15 @@ pub fn spawn_automation_scheduler(
             );
         })
         .await;
+        let mut completed_by_seq: HashMap<i64, HashSet<String>> = HashMap::new();
+        let mut earliest_live_seq_seen: Option<i64> = None;
+        let mut needs_replay = true;
+        if let Some(ref mut seq) = last_event_seq
+            && let Ok((_, deferred)) =
+                replay_automation_events_from_cursor(&runtime, seq, &mut completed_by_seq).await
+        {
+            needs_replay = deferred;
+        }
         let mut sched_state = AutomationSchedulerState::new(boot_ms);
         let mut ticker = tokio::time::interval(Duration::from_secs(AUTOMATION_SCHEDULER_TICK_SECS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -4492,23 +4667,104 @@ pub fn spawn_automation_scheduler(
             tokio::select! {
                 _ = ticker.tick() => {
                     if *shutdown_rx.borrow() { break; }
+                    if !ensure_automation_cursor_initialized(
+                        &runtime,
+                        &mut last_event_seq,
+                        &mut earliest_live_seq_seen,
+                    )
+                    .await
+                    {
+                        continue;
+                    }
+                    if needs_replay
+                        && let Some(ref mut seq) = last_event_seq
+                        && let Ok((_, deferred)) = replay_automation_events_from_cursor(
+                            &runtime,
+                            seq,
+                            &mut completed_by_seq,
+                        )
+                        .await
+                    {
+                        needs_replay = deferred;
+                    }
                     let _ = run_automation_scheduler_tick(&runtime, &power_gate, &mut sched_state, now_millis()).await;
                 }
                 ev_res = event_rx.recv(), if events_open => {
                     if *shutdown_rx.borrow() { break; }
                     match ev_res {
                         Ok(ev) => {
-                            if ev.event_type == "session.pr_feedback" {
-                                continue;
-                            }
-                            if let Some(sid) = ev.session_id.clone()
-                                && run_db_err(&runtime.db, move |db| db.is_automation_run_session(&sid)).await.unwrap_or(false)
+                            record_uninitialized_live_event_seq(
+                                &last_event_seq,
+                                &mut earliest_live_seq_seen,
+                                ev.seq,
+                            );
+                            if !ensure_automation_cursor_initialized(
+                                &runtime,
+                                &mut last_event_seq,
+                                &mut earliest_live_seq_seen,
+                            )
+                            .await
                             {
                                 continue;
                             }
-                            let _ = dispatch_automation_event(&runtime, &ev.event_type, ev.payload.get("projectId").and_then(Value::as_str), &ev.payload).await;
+                            let Some(seq) = last_event_seq.as_mut() else {
+                                continue;
+                            };
+                            if needs_replay {
+                                match replay_automation_events_from_cursor(
+                                    &runtime,
+                                    seq,
+                                    &mut completed_by_seq,
+                                )
+                                .await
+                                {
+                                    Ok((_, deferred)) => needs_replay = deferred,
+                                    Err(_) => continue,
+                                }
+                                if needs_replay {
+                                    continue;
+                                }
+                            }
+                            if ev.seq > 0 && ev.seq <= *seq {
+                                continue;
+                            }
+                            let entry = completed_by_seq.entry(ev.seq).or_default();
+                            let (_, ev_deferred) = handle_automation_event(
+                                &runtime,
+                                ev.session_id,
+                                &ev.event_type,
+                                &ev.payload,
+                                entry,
+                            )
+                            .await;
+                            if ev_deferred {
+                                needs_replay = true;
+                            } else {
+                                completed_by_seq.remove(&ev.seq);
+                                if ev.seq > *seq {
+                                    *seq = ev.seq;
+                                }
+                            }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            needs_replay = true;
+                            if ensure_automation_cursor_initialized(
+                                &runtime,
+                                &mut last_event_seq,
+                                &mut earliest_live_seq_seen,
+                            )
+                            .await
+                                && let Some(ref mut seq) = last_event_seq
+                                && let Ok((_, deferred)) = replay_automation_events_from_cursor(
+                                    &runtime,
+                                    seq,
+                                    &mut completed_by_seq,
+                                )
+                                .await
+                            {
+                                needs_replay = deferred;
+                            }
+                        }
                         Err(broadcast::error::RecvError::Closed) => events_open = false,
                     }
                 }
@@ -7549,7 +7805,9 @@ mod tests {
                 use af_desk_db::rusqlite::hooks::{AuthAction, AuthContext, Authorization};
                 conn.authorizer(Some(move |ctx: AuthContext<'_>| {
                     match ctx.action {
-                        AuthAction::Insert { table_name } if table_name == "sessions" => {
+                        AuthAction::Insert {
+                            table_name: "sessions",
+                        } => {
                             sess_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                         }
                         AuthAction::Read { table_name, .. }
@@ -7623,7 +7881,9 @@ mod tests {
                 use af_desk_db::rusqlite::hooks::{AuthAction, AuthContext, Authorization};
                 conn.authorizer(Some(move |ctx: AuthContext<'_>| {
                     match ctx.action {
-                        AuthAction::Insert { table_name } if table_name == "sessions" => {
+                        AuthAction::Insert {
+                            table_name: "sessions",
+                        } => {
                             repeat_sess_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                         }
                         AuthAction::Read {
@@ -8552,6 +8812,404 @@ mod tests {
         );
         std::fs::write(&gate_file, "stop").expect("release hold cli");
         cancel_active_turn(&runtime.state, &sid);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn watch_disable_event_and_lag_replay_idempotency() {
+        let (root, runtime, pid) = test_db_runtime("3381-7");
+
+        let bot = runtime
+            .db
+            .create_bot(&json!({
+                "displayName": "Watch Bot",
+                "role": "ops",
+                "agentHarness": "codex"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+        runtime
+            .db
+            .create_bot_routine(
+                &bot_id,
+                &json!({
+                    "routineId": "rt-watch-7",
+                    "title": "Routine 7",
+                    "scheduleMode": "daily",
+                    "timeOfDay": "09:00"
+                }),
+            )
+            .expect("create routine");
+        runtime
+            .db
+            .upsert_bot_watch_cursor(&json!({
+                "botId": bot_id,
+                "watchId": "watch-3381-7",
+                "routineId": "rt-watch-7"
+            }))
+            .expect("create watch");
+        let before_disable_seq = runtime.db.head_seq().expect("head seq before disable");
+        runtime
+            .db
+            .upsert_bot_watch_cursor(&json!({
+                "action": "set_disabled",
+                "watchId": "watch-3381-7",
+                "disabled": true
+            }))
+            .expect("disable watch");
+        let watch_events = runtime
+            .db
+            .list_events_in_range(before_disable_seq, i64::MAX, 20)
+            .expect("list watch events");
+        assert!(
+            watch_events.iter().any(|ev| {
+                ev.event_type == "bot.watch.upserted"
+                    && ev.payload.get("watchId").and_then(Value::as_str) == Some("watch-3381-7")
+                    && ev.payload.get("botId").and_then(Value::as_str) == Some(bot_id.as_str())
+                    && ev.payload.get("watchDisabled").and_then(Value::as_bool) == Some(true)
+            }),
+            "set_disabled must record bot.watch.upserted: {watch_events:?}"
+        );
+
+        let auto = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Lag Replay Auto",
+                "enabled": true,
+                "trigger": { "type": "event", "event": "session.finished" },
+                "action": {
+                    "type": "start_session",
+                    "prompt": "replay check",
+                    "provider": "never-registered"
+                },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create event automation");
+        let initial_seq = runtime.db.head_seq().expect("head seq before lagged event");
+        let mut cursor = initial_seq;
+        runtime
+            .db
+            .with_conn(|conn| {
+                let _ = af_desk_db::write::append_event_on_conn(
+                    conn,
+                    None,
+                    "session.finished",
+                    &json!({ "projectId": pid }),
+                )?;
+                Ok(())
+            })
+            .expect("append missed event directly to db");
+
+        let mut completed_by_seq = HashMap::new();
+        let (replayed, deferred) =
+            replay_automation_events_from_cursor(&runtime, &mut cursor, &mut completed_by_seq)
+                .await
+                .expect("replay after lag");
+        assert!(!deferred);
+        assert_eq!(replayed, 1);
+        assert!(cursor > initial_seq);
+        assert_eq!(stored_run_statuses(&runtime, &auto.id).len(), 1);
+
+        let (replayed_again, deferred_again) =
+            replay_automation_events_from_cursor(&runtime, &mut cursor, &mut completed_by_seq)
+                .await
+                .expect("second replay must be idempotent");
+        assert!(!deferred_again);
+        assert_eq!(replayed_again, 0);
+        assert_eq!(stored_run_statuses(&runtime, &auto.id).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn capture_cursor_before_subscribe_and_replay_handles_many_batches_and_deferral() {
+        let (root, runtime, pid) = test_db_runtime("3381-r2-replay");
+        let auto = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Replay Batch Auto",
+                "enabled": true,
+                "trigger": { "type": "event", "event": "session.finished" },
+                "action": {
+                    "type": "start_session",
+                    "prompt": "batch check",
+                    "provider": "never-registered"
+                },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create event automation");
+
+        let (captured_cursor_opt, _rx) =
+            capture_automation_cursor_and_subscribe(&runtime.db, &runtime.realtime);
+        let mut captured_cursor = captured_cursor_opt.expect("initial cursor");
+        let baseline_seq = captured_cursor;
+        let mut completed_by_seq = HashMap::new();
+
+        runtime
+            .db
+            .with_conn(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                for i in 0..55 {
+                    let event_type = if i == 54 {
+                        "session.finished"
+                    } else {
+                        "noop.event"
+                    };
+                    let _ = af_desk_db::write::append_event_on_conn(
+                        &tx,
+                        None,
+                        event_type,
+                        &json!({ "projectId": pid }),
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .expect("seed 55 events across >50 batches of size 1");
+
+        let head_after_seed = runtime.db.head_seq().expect("head after seed");
+        assert!(head_after_seed >= baseline_seq + 55);
+
+        runtime.db.set_estop(true).expect("enable estop");
+        let (dispatched_deferred, was_deferred) = replay_automation_events_from_cursor_with_batch(
+            &runtime,
+            &mut captured_cursor,
+            &mut completed_by_seq,
+            1,
+        )
+        .await
+        .expect("replay while estopped");
+        assert_eq!(dispatched_deferred, 0);
+        assert!(was_deferred);
+        assert!(
+            captured_cursor < head_after_seed,
+            "cursor must not skip past deferred event (cursor={captured_cursor}, head={head_after_seed})"
+        );
+
+        runtime.db.set_estop(false).expect("clear estop");
+        let head_before_resume = runtime.db.head_seq().expect("head before resume");
+        let (dispatched_ok, still_deferred) = replay_automation_events_from_cursor_with_batch(
+            &runtime,
+            &mut captured_cursor,
+            &mut completed_by_seq,
+            1,
+        )
+        .await
+        .expect("replay after estop cleared");
+        assert_eq!(dispatched_ok, 1);
+        assert!(!still_deferred);
+        assert_eq!(captured_cursor, head_before_resume);
+        assert_eq!(stored_run_statuses(&runtime, &auto.id).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn uninitialized_cursor_skips_history_and_partial_deferral_never_reruns_succeeded_automation()
+     {
+        let (root, runtime, pid_a) = test_db_runtime("3381-r3-cursor");
+
+        let auto_a = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Auto A",
+                "enabled": true,
+                "trigger": { "type": "event", "event": "session.finished" },
+                "action": {
+                    "type": "start_session",
+                    "prompt": "run A once",
+                    "provider": "never-registered"
+                },
+                "target": { "type": "all" }
+            }))
+            .expect("create auto a");
+        let auto_b = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Auto B",
+                "enabled": true,
+                "trigger": { "type": "event", "event": "session.finished" },
+                "action": {
+                    "type": "start_session",
+                    "prompt": "run B after unpause",
+                    "provider": "never-registered"
+                },
+                "target": { "type": "all" }
+            }))
+            .expect("create auto b");
+
+        runtime
+            .db
+            .with_conn(|conn| {
+                let _ = af_desk_db::write::append_event_on_conn(
+                    conn,
+                    None,
+                    "session.finished",
+                    &json!({ "projectId": pid_a }),
+                )?;
+                Ok(())
+            })
+            .expect("seed historical event");
+
+        let mut uninit_cursor: Option<i64> = None;
+        let mut earliest_live_seq_seen: Option<i64> = None;
+        assert!(
+            ensure_automation_cursor_initialized(
+                &runtime,
+                &mut uninit_cursor,
+                &mut earliest_live_seq_seen
+            )
+            .await
+        );
+        let mut cursor = uninit_cursor.expect("initialized to head_seq");
+        let mut completed_by_seq = HashMap::new();
+        let (hist_replayed, hist_deferred) =
+            replay_automation_events_from_cursor(&runtime, &mut cursor, &mut completed_by_seq)
+                .await
+                .expect("replay after late init");
+        assert_eq!(hist_replayed, 0);
+        assert!(!hist_deferred);
+        assert_eq!(stored_run_statuses(&runtime, &auto_a.id).len(), 0);
+        assert_eq!(stored_run_statuses(&runtime, &auto_b.id).len(), 0);
+
+        let before_ev_seq = cursor;
+        runtime
+            .db
+            .with_conn(|conn| {
+                let _ = af_desk_db::write::append_event_on_conn(
+                    conn,
+                    None,
+                    "session.finished",
+                    &json!({ "projectId": pid_a }),
+                )?;
+                Ok(())
+            })
+            .expect("seed live event");
+        let ev_seq = runtime.db.head_seq().expect("ev seq");
+        assert!(ev_seq > before_ev_seq);
+
+        runtime
+            .db
+            .update_automation(&auto_b.id, &json!({ "enabled": true, "guards": {} }))
+            .expect("keep auto_b enabled");
+        let mut partial_completed: HashMap<i64, HashSet<String>> = HashMap::new();
+        partial_completed
+            .entry(ev_seq)
+            .or_default()
+            .insert(auto_a.id.clone());
+
+        let (dispatched_first, deferred_first) =
+            replay_automation_events_from_cursor(&runtime, &mut cursor, &mut partial_completed)
+                .await
+                .expect("replay with A already completed");
+        assert!(!deferred_first);
+        assert_eq!(dispatched_first, 1);
+        assert_eq!(stored_run_statuses(&runtime, &auto_a.id).len(), 0);
+        assert_eq!(stored_run_statuses(&runtime, &auto_b.id).len(), 1);
+        assert!(!partial_completed.contains_key(&ev_seq));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn uninitialized_cursor_recovery_on_live_event_preserves_live_event_without_replaying_history()
+     {
+        let (root, runtime, pid) = test_db_runtime("3508b-m2-live-recovery");
+        let auto = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Recovery Live Auto",
+                "enabled": true,
+                "trigger": { "type": "event", "event": "session.finished" },
+                "action": {
+                    "type": "start_session",
+                    "prompt": "process live event only",
+                    "provider": "never-registered"
+                },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create auto");
+
+        runtime
+            .db
+            .with_conn(|conn| {
+                let _ = af_desk_db::write::append_event_on_conn(
+                    conn,
+                    None,
+                    "session.finished",
+                    &json!({ "projectId": pid, "phase": "history" }),
+                )?;
+                Ok(())
+            })
+            .expect("seed pre-startup historical event");
+        let pre_startup_head = runtime.db.head_seq().expect("pre-startup head");
+
+        runtime
+            .db
+            .with_conn(|conn| {
+                let _ = af_desk_db::write::append_event_on_conn(
+                    conn,
+                    None,
+                    "session.finished",
+                    &json!({ "projectId": pid, "phase": "live-1" }),
+                )?;
+                Ok(())
+            })
+            .expect("seed first live event");
+        let live_seq_1 = runtime.db.head_seq().expect("live seq 1");
+        assert!(live_seq_1 > pre_startup_head);
+
+        runtime
+            .db
+            .with_conn(|conn| {
+                let _ = af_desk_db::write::append_event_on_conn(
+                    conn,
+                    None,
+                    "session.finished",
+                    &json!({ "projectId": pid, "phase": "live-2" }),
+                )?;
+                Ok(())
+            })
+            .expect("seed second live event");
+        let live_seq_2 = runtime.db.head_seq().expect("live seq 2");
+        assert!(live_seq_2 > live_seq_1);
+
+        let mut last_event_seq: Option<i64> = None;
+        let mut earliest_live_seq_seen: Option<i64> = None;
+        record_uninitialized_live_event_seq(
+            &last_event_seq,
+            &mut earliest_live_seq_seen,
+            live_seq_1,
+        );
+        record_uninitialized_live_event_seq(
+            &last_event_seq,
+            &mut earliest_live_seq_seen,
+            live_seq_2,
+        );
+        assert_eq!(earliest_live_seq_seen, Some(live_seq_1));
+
+        assert!(
+            ensure_automation_cursor_initialized(
+                &runtime,
+                &mut last_event_seq,
+                &mut earliest_live_seq_seen
+            )
+            .await
+        );
+        assert_eq!(earliest_live_seq_seen, None);
+        let mut cursor = last_event_seq.expect("initialized cursor");
+        assert_eq!(cursor, live_seq_1.saturating_sub(1));
+
+        let mut completed_by_seq = HashMap::new();
+        let (replayed, deferred) =
+            replay_automation_events_from_cursor(&runtime, &mut cursor, &mut completed_by_seq)
+                .await
+                .expect("replay after live recovery");
+        assert!(!deferred);
+        assert_eq!(replayed, 2);
+        assert_eq!(cursor, live_seq_2);
+        assert_eq!(stored_run_statuses(&runtime, &auto.id).len(), 2);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
