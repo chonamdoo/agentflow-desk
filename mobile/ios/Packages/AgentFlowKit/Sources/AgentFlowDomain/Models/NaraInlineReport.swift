@@ -145,7 +145,7 @@ public enum NaraInlineReportContract {
     public static let maxProgressItems = 6
     public static let maxTableColumns = 6
     public static let maxTableRows = 12
-    public static let maxTitleChars = 80
+    public static let maxTitleChars = 96
     public static let maxSourceChars = 120
     public static let maxAsOfChars = 35
     public static let maxLabelChars = 40

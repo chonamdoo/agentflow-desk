@@ -10,6 +10,27 @@ const SERVER_CRATES_DIR = resolve(import.meta.dirname, "../../../../../server-rs
 const ADAPTERS = /^supported_providers!\s*\{([^}]*)\}/m;
 const BINARY_NAME = /binary_name: "([^"]*)"/g;
 const REGISTRY_ID = /=>\s*ProviderRegistration\s*\{\s*id: "([^"]+)"/g;
+const TEST_MODULE = /^#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{/gm;
+
+function stripTestModules(source: string): string {
+  let out = "";
+  let cursor = 0;
+  TEST_MODULE.lastIndex = 0;
+  for (let match = TEST_MODULE.exec(source); match !== null; match = TEST_MODULE.exec(source)) {
+    out += source.slice(cursor, match.index);
+    let depth = 1;
+    let index = match.index + match[0].length;
+    while (index < source.length && depth > 0) {
+      const ch = source[index];
+      if (ch === "{") depth += 1;
+      else if (ch === "}") depth -= 1;
+      index += 1;
+    }
+    cursor = index;
+    TEST_MODULE.lastIndex = index;
+  }
+  return out + source.slice(cursor);
+}
 
 function captures(source: string, pattern: RegExp): string[] {
   return Array.from(source.matchAll(pattern), (match) => match[1] as string);
@@ -19,7 +40,7 @@ export function serverProviderClis(cratesDir = SERVER_CRATES_DIR): ProviderClis 
   const adapterDir = join(cratesDir, "af-desk-server/src/providers");
   const adapters = readdirSync(adapterDir)
     .filter((name) => name.endsWith(".rs"))
-    .map((name) => readFileSync(join(adapterDir, name), "utf8"));
+    .map((name) => stripTestModules(readFileSync(join(adapterDir, name), "utf8")));
   const registered = adapters.flatMap(
     (source) => ADAPTERS.exec(source)?.[1]?.match(/=>/g) ?? [],
   ).length;

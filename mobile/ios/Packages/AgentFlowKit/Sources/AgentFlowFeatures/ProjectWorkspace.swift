@@ -32,6 +32,7 @@ extension ProjectSummary {
 
 struct ProjectWorkspace: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.providerDirectory) private var providers
     let project: ProjectSummary
     let store: ProjectsStore
     let connection: ConnectionStore
@@ -120,7 +121,7 @@ struct ProjectWorkspace: View {
             case .environment:
                 let autonomyLabel = UserFacingCopy.sessionAutonomyLabelKo(project.autonomy) ?? (project.autonomy ?? "기본값")
                 KeyValueCard(rows: [
-                    ("제공자", project.defaultProvider ?? "작업 공간 기본값"),
+                    ("제공자", project.defaultProvider.map { providers.name(for: $0) } ?? "작업 공간 기본값"),
                     ("모델", project.defaultModel ?? "작업 공간 기본값"),
                     ("추론 강도", project.defaultEffort ?? "기본값"),
                     ("권한", autonomyLabel)
@@ -151,7 +152,7 @@ struct ProjectWorkspace: View {
                 }
             case .pm:
                 if let session = project.visibleManager(fallback: pm) {
-                    KeyValueCard(rows: [("담당 PM", session.title), ("제공자", session.provider.map { ComposerModelFormatters.providerDisplayName($0) } ?? "정보 없음"), ("모델", session.model ?? "정보 없음"), ("상태", session.statusLabelKo)])
+                    KeyValueCard(rows: [("담당 PM", session.title), ("제공자", session.provider.map { providers.name(for: $0) } ?? "정보 없음"), ("모델", session.model ?? "정보 없음"), ("상태", session.statusLabelKo)])
                     Button("담당 PM과 대화 열기") { open?(session, project) }
                 } else {
                     Text("연결된 PM 대화가 없습니다.")
@@ -452,6 +453,7 @@ private struct ProjectVision: View {
 
 private struct EnvironmentEditor: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.providerDirectory) private var providers
     let project: ProjectSummary
     let store: ProjectsStore
     let connection: ConnectionStore
@@ -467,7 +469,7 @@ private struct EnvironmentEditor: View {
             Form {
                 Section("새 세션 기본값") {
                     Text(project.name)
-                    Text("현재: \(project.defaultProvider ?? "기본 제공자") · \(project.defaultModel ?? "기본 모델")")
+                    Text("현재: \(project.defaultProvider.map { providers.name(for: $0) } ?? "기본 제공자") · \(project.defaultModel ?? "기본 모델")")
                     Toggle("작업 공간 기본값 사용", isOn: $reset)
                     if !reset {
                         if loading { ProgressView() }
@@ -476,7 +478,7 @@ private struct EnvironmentEditor: View {
                             Picker("모델", selection: $model) {
                                 Text("모델 선택").tag(Optional<ComposerModel>.none)
                                 ForEach(models, id: \.self) { item in
-                                    Text("\(item.providerLabel ?? item.provider) · \(item.label)").tag(Optional(item))
+                                    Text("\(ComposerModelFormatters.providerDisplayName(item.provider, providerLabel: item.providerLabel, providers: providers)) · \(item.label)").tag(Optional(item))
                                 }
                             }
                             .onChange(of: model) { _, _ in effort = nil }

@@ -235,8 +235,12 @@ async fn batch4_standalone_ws_sse_mcp_runner_and_exclusive_lock() {
     .await
     .expect("pty ws");
     let pty_ready = pty_ws.next().await.expect("pty ready").expect("msg");
-    let pty_ready_json: Value =
-        serde_json::from_str(pty_ready.to_text().expect("txt")).expect("ready json");
+    let pty_ready_payload = pty_ready
+        .to_text()
+        .expect("txt")
+        .strip_prefix('\u{0000}')
+        .expect("ready control prefix");
+    let pty_ready_json: Value = serde_json::from_str(pty_ready_payload).expect("ready json");
     assert_eq!(pty_ready_json["type"], "pty.ready");
     let pty_opened = pty_ws.next().await.expect("pty opened").expect("msg");
     let opened_payload = pty_opened
@@ -545,8 +549,10 @@ async fn recv_pty_handshake_expect_attached(
         .expect("ready stream")
         .expect("ready frame");
     let ready_txt = ready_msg.to_text().expect("ready text");
-    assert!(!ready_txt.starts_with('\u{0000}'));
-    let ready: Value = serde_json::from_str(ready_txt).expect("ready json");
+    let ready_payload = ready_txt
+        .strip_prefix('\u{0000}')
+        .expect("ready control prefix");
+    let ready: Value = serde_json::from_str(ready_payload).expect("ready json");
     assert_eq!(ready["type"], "pty.ready");
 
     let opened_msg = tokio::time::timeout(Duration::from_secs(3), ws.next())

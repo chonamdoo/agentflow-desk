@@ -277,6 +277,37 @@ final class NaraInlineReportTests: XCTestCase {
         XCTAssertTrue(formatted.contains("10:00"))
     }
 
+    func testEightyCharInputAndDerivedTitlesAreAcceptedWhileOverLimitIsRejected() {
+        func parse(title: String) -> NaraInlineReport? {
+            let block: [String: JsonValue] = [
+                "kind": .string("table"),
+                "title": .string(title),
+                "columns": .array([.string("항목"), .string("수치")]),
+                "rows": .array([.array([.string("응답"), .string("10 ms")])])
+            ]
+            let a2ui: [String: JsonValue] = [
+                "version": .string("1.0"),
+                "catalogId": .string("agentflow.a2ui.v1"),
+                "components": .array([.object(["id": .string("root"), "component": .string("Card")])]),
+                "dataModel": .object([
+                    "report": .object([
+                        "role": .string("table"),
+                        "source": .string("테스트")
+                    ])
+                ])
+            ]
+            return NaraInlineReportParser.parseReport(
+                presentation: "report.v1",
+                topLevelKeys: ["blockId", "presentation", "block", "a2ui"],
+                block: block,
+                a2ui: a2ui
+            )
+        }
+        XCTAssertNotNil(parse(title: String(repeating: "가", count: 80)))
+        XCTAssertNotNil(parse(title: String(repeating: "가", count: 80) + " · 요약 보고"))
+        XCTAssertNil(parse(title: String(repeating: "가", count: 97)))
+    }
+
     @MainActor
     func testTableColumnAlignmentMatchesAcrossVariableLengthWideCells() {
         #if os(macOS)
