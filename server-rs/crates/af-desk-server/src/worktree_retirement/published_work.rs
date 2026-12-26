@@ -7,13 +7,17 @@ use af_desk_db::DeskDb;
 use af_desk_db::worktree_claims::{WorktreePublication, WorktreeRetirementClaim};
 use tokio::time::Instant;
 
-use super::{WorktreeRemovalOutcome, git_stdout, kept_while_git_runs, outcome_from_claim_error};
+use super::{
+    WorktreeRemovalOutcome, git_stdout_with_stdin, kept_while_git_runs, outcome_from_claim_error,
+};
 use crate::factory::github_gh::{GhCli, PullRequestHead};
 pub use crate::factory::loop_task::{parse_github_remote_url, resolve_project_repo};
 use crate::factory::ports::{PortError, RepoRef};
 use crate::http_primitives::run_db;
 
 const COMMITS_PER_GIT_CALL: usize = 500;
+const HEAD_HISTORY_ONLY_MESSAGE: &str =
+    "The worktree has commits that exist only in its own HEAD history, so it was kept";
 
 struct HeadPosition {
     commit: String,
@@ -55,17 +59,26 @@ fn unconfirmed(what: &str) -> WorktreeRemovalOutcome {
     )
 }
 
+async fn git_text_with_stdin(
+    worktree: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    what: &str,
+) -> Result<String, WorktreeRemovalOutcome> {
+    let still_running = |err: io::Error| kept_while_git_runs(worktree, &err);
+    git_stdout_with_stdin(worktree, args, stdin)
+        .await
+        .map_err(still_running)?
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .ok_or_else(|| unconfirmed(what))
+}
+
 async fn git_text(
     worktree: &Path,
     args: &[&str],
     what: &str,
 ) -> Result<String, WorktreeRemovalOutcome> {
-    let still_running = |err: io::Error| kept_while_git_runs(worktree, &err);
-    git_stdout(worktree, args)
-        .await
-        .map_err(still_running)?
-        .and_then(|raw| String::from_utf8(raw).ok())
-        .ok_or_else(|| unconfirmed(what))
+    git_text_with_stdin(worktree, args, None, what).await
 }
 
 fn lines(text: &str) -> impl Iterator<Item = &str> {
@@ -432,6 +445,7 @@ async fn has_commits_only_in_history(
     if without_a_ref.is_empty() {
         return Ok(false);
     }
+    let what = "whether every visited commit is still on a branch";
     let branch_log = git_text(
         worktree,
         &[
@@ -442,18 +456,63 @@ async fn has_commits_only_in_history(
             "--branches",
             "--",
         ],
-        "whether every visited commit is still on a branch",
+        what,
     )
     .await?;
-    let kept_by_branches: HashSet<&str> = lines(&branch_log).collect();
-    Ok(history.commits.iter().any(|commit| {
-        without_a_ref.contains(commit) && !kept_by_branches.contains(commit.as_str())
-    }))
+    let kept_by_branches: BTreeSet<&str> = lines(&branch_log).collect();
+    let pending: Vec<&str> = history
+        .commits
+        .iter()
+        .filter(|commit| {
+            without_a_ref.contains(*commit) && !kept_by_branches.contains(commit.as_str())
+        })
+        .map(String::as_str)
+        .collect();
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    if kept_by_branches.is_empty() {
+        return Ok(true);
+    }
+    let mut input = String::new();
+    for &commit in &pending {
+        input.push_str(commit);
+        input.push('\n');
+    }
+    input.push_str("--not\n");
+    for &commit in &kept_by_branches {
+        input.push_str(commit);
+        input.push('\n');
+    }
+    let unpreserved = git_text_with_stdin(
+        worktree,
+        &[
+            "rev-list",
+            "--ignore-missing",
+            "--max-count=1",
+            "--stdin",
+            "--",
+        ],
+        Some(input.as_bytes()),
+        what,
+    )
+    .await?;
+    Ok(lines(&unpreserved).next().is_some())
 }
 
 pub(crate) async fn has_history_only_commits(worktree: &Path) -> Option<bool> {
     let history = read_history(worktree).await.ok()?;
     has_commits_only_in_history(worktree, &history).await.ok()
+}
+
+pub(super) async fn ensure_history_preserved(
+    worktree: &Path,
+) -> Result<(), WorktreeRemovalOutcome> {
+    let history = read_history(worktree).await?;
+    if has_commits_only_in_history(worktree, &history).await? {
+        return Err(unpublished(HEAD_HISTORY_ONLY_MESSAGE));
+    }
+    Ok(())
 }
 
 pub(super) async fn ensure_published(
@@ -539,9 +598,7 @@ pub(super) async fn ensure_published(
         ));
     }
     if has_commits_only_in_history(worktree, &latest).await? {
-        return Err(unpublished(
-            "The worktree has commits that exist only in its own HEAD history, so it was kept",
-        ));
+        return Err(unpublished(HEAD_HISTORY_ONLY_MESSAGE));
     }
     Ok(())
 }

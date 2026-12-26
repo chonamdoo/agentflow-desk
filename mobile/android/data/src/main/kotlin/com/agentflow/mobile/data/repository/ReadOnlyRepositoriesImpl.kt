@@ -57,6 +57,7 @@ import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.IncidentRepository
 import com.agentflow.mobile.domain.repository.NotificationReadStore
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
+import com.agentflow.mobile.domain.repository.SentMessage
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
 import com.agentflow.mobile.domain.repository.RecentSessionLogin
 import com.agentflow.mobile.domain.repository.SessionRecoveryRepository
@@ -65,10 +66,13 @@ import com.agentflow.mobile.domain.repository.UsageRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.time.LocalDate
 import java.time.ZoneOffset
+import java.util.concurrent.ConcurrentHashMap
 import retrofit2.Response
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -85,37 +89,49 @@ class EvidenceRepositoryImpl @Inject constructor(
     private val api: AgentFlowApiService,
 ) : EvidenceRepository {
 
-    override suspend fun loadEvidence(target: EvidenceTarget): Result<EvidenceDetail> = runCatching {
+    override suspend fun loadEvidence(target: EvidenceTarget): Result<EvidenceDetail> = runSuspendCatching {
         hostRepository.requireHost()
-        var files: List<RunDiffFile> = emptyList()
-        var unavailable: String? = null
-        if (target.sessionId == null) {
-            unavailable = "이 작업에 연결된 변경 기록이 없어 Diff를 읽을 수 없습니다."
-        } else {
-            val response = api.getSessionDiff(target.sessionId!!, DiffRequestDto("session"))
-            val body = response.body()
-            if (response.isSuccessful && body != null) {
-                files = body.files.map { UnifiedPatchParser.parse(it.path, it.patch, it.additions, it.deletions) }
+        coroutineScope {
+            val diffDeferred = target.sessionId?.let { sessionId ->
+                async { api.getSessionDiff(sessionId, DiffRequestDto("session")) }
+            }
+            val progressDeferred = async { runSuspendCatching { api.getHarnessProgress(target.runId) }.getOrNull()?.body() }
+            val visualDeferred = async { runSuspendCatching { api.getQaEvidence(target.runId) }.getOrNull()?.body() }
+            var files: List<RunDiffFile> = emptyList()
+            var unavailable: String? = null
+            if (diffDeferred == null) {
+                unavailable = "이 작업에 연결된 변경 기록이 없어 Diff를 읽을 수 없습니다."
             } else {
-                unavailable = "Diff를 불러오지 못했습니다 (HTTP ${response.code()})."
+                val response = diffDeferred.await()
+                val body = response.body()
+                if (response.isSuccessful && body != null) {
+                    files = body.files.map { UnifiedPatchParser.parse(it.path, it.patch, it.additions, it.deletions) }
+                } else if (
+                    response.code() == 409 &&
+                    parseApiError(response.errorBody()?.string())?.code == "session_file_evidence_unavailable"
+                ) {
+                    files = emptyList()
+                    unavailable = null
+                } else {
+                    unavailable = "Diff를 불러오지 못했습니다 (HTTP ${response.code()})."
+                }
             }
-        }
-        val progress = runCatching { api.getHarnessProgress(target.runId) }.getOrNull()?.body()
-        val runDone = progress?.let {
-            RunDoneFacts(
-                afRunId = it.managedRun.runId.ifBlank { target.runId },
-                verified = it.managedRun.runDoneVerified,
-                headCommitSha = target.headSha,
-                cardState = it.managedRun.cardState,
-            )
-        }
-        val visual = runCatching { api.getQaEvidence(target.runId) }.getOrNull()?.body()?.records.orEmpty()
-            .flatMap { record ->
-                record.artifacts
-                    .filter { it.mimeType.startsWith("image/") }
-                    .map { VisualEvidence(record.evidenceId, it.artifactId, it.kind, it.sha256, it.capturedAt) }
+            val runDone = progressDeferred.await()?.let {
+                RunDoneFacts(
+                    afRunId = it.managedRun.runId.ifBlank { target.runId },
+                    verified = it.managedRun.runDoneVerified,
+                    headCommitSha = target.headSha,
+                    cardState = it.managedRun.cardState,
+                )
             }
-        EvidenceDetail(target, files, unavailable, visual, runDone)
+            val visual = visualDeferred.await()?.records.orEmpty()
+                .flatMap { record ->
+                    record.artifacts
+                        .filter { it.mimeType.startsWith("image/") }
+                        .map { VisualEvidence(record.evidenceId, it.artifactId, it.kind, it.sha256, it.capturedAt) }
+                }
+            EvidenceDetail(target, files, unavailable, visual, runDone)
+        }
     }
 }
 
@@ -126,6 +142,62 @@ class UsageRepositoryImpl @Inject constructor(
     private val registry: ActiveHostRegistry,
 ) : UsageRepository {
     private val limits = SubscriptionReader(hostRepository, api, registry)
+
+    private data class DirectoryCacheKey(
+        val hostId: String,
+        val baseUrl: String,
+        val pairedAt: Long,
+        val scope: String,
+        val target: ComposerDirectoryTarget,
+        val skills: Boolean,
+    )
+
+    private val directoryCache = ConcurrentHashMap<DirectoryCacheKey, List<String>>()
+
+    init {
+        registry.addInvalidationListener {
+            directoryCache.clear()
+        }
+    }
+
+    private fun matchesActiveHost(
+        host: HostProfile,
+        endpoint: com.agentflow.mobile.core.network.interceptor.ActiveHostEndpoint,
+    ): Boolean {
+        val active = hostRepository.activeProfile.value ?: return false
+        return active.id == host.id &&
+            active.baseUrl == host.baseUrl &&
+            active.pairedAtEpochMs == host.pairedAtEpochMs &&
+            active.scope == host.scope &&
+            endpoint.hostId == host.id &&
+            endpoint.pairedAtEpochMs == host.pairedAtEpochMs &&
+            endpoint.baseUrl == host.baseUrl &&
+            registry.snapshot() === endpoint
+    }
+
+    override fun cachedComposerDirectory(
+        host: HostProfile,
+        target: ComposerDirectoryTarget,
+        skills: Boolean,
+    ): List<String>? {
+        val endpoint = registry.snapshot() ?: return null
+        if (endpoint.isRevoked ||
+            !matchesActiveHost(host, endpoint) ||
+            !MobileScope.isMobileOwner(host.scope) ||
+            !target.isValid
+        ) {
+            return null
+        }
+        val key = DirectoryCacheKey(
+            hostId = host.id,
+            baseUrl = host.baseUrl,
+            pairedAt = host.pairedAtEpochMs,
+            scope = host.scope,
+            target = target,
+            skills = skills,
+        )
+        return directoryCache[key]
+    }
 
     override fun subscriptionLimits(host: HostProfile) = limits.observe(host)
 
@@ -183,21 +255,11 @@ class UsageRepositoryImpl @Inject constructor(
         skills: Boolean,
     ): Result<List<String>> = runSuspendCatching {
         val endpoint = registry.snapshot() ?: throw HostNotConnectedException()
-        fun matchesActiveHost(): Boolean {
-            val active = hostRepository.activeProfile.value ?: return false
-            return active.id == host.id &&
-                active.baseUrl == host.baseUrl &&
-                active.pairedAtEpochMs == host.pairedAtEpochMs &&
-                active.scope == host.scope &&
-                registry.snapshot() === endpoint
+        check(matchesActiveHost(host, endpoint)) { "연결된 서버가 바뀌었어요." }
+        if (endpoint.isRevoked) {
+            directoryCache.clear()
+            throw UnauthorizedSessionException()
         }
-        check(
-            matchesActiveHost() &&
-                endpoint.hostId == host.id &&
-                endpoint.pairedAtEpochMs == host.pairedAtEpochMs &&
-                endpoint.baseUrl == host.baseUrl,
-        ) { "연결된 서버가 바뀌었어요." }
-        if (endpoint.isRevoked) throw UnauthorizedSessionException()
         check(MobileScope.isMobileOwner(host.scope)) { "읽기 전용 기기에서는 후보를 불러올 수 없어요." }
 
         val targetId = when (target) {
@@ -206,6 +268,14 @@ class UsageRepositoryImpl @Inject constructor(
             is ComposerDirectoryTarget.Session -> requireComposerTargetId(target.sessionId)
             is ComposerDirectoryTarget.Bot -> requireComposerTargetId(target.botId)
         }
+        val cacheKey = DirectoryCacheKey(
+            hostId = host.id,
+            baseUrl = host.baseUrl,
+            pairedAt = host.pairedAtEpochMs,
+            scope = host.scope,
+            target = target,
+            skills = skills,
+        )
 
         if (!skills) {
             if (!target.hasFiles) return@runSuspendCatching emptyList()
@@ -216,31 +286,53 @@ class UsageRepositoryImpl @Inject constructor(
                 is ComposerDirectoryTarget.Bot,
                 -> return@runSuspendCatching emptyList()
             }
-            check(matchesActiveHost()) { "연결된 서버가 바뀌었어요." }
-            if (response.code() == 401 || endpoint.isRevoked) throw UnauthorizedSessionException()
+            check(matchesActiveHost(host, endpoint)) { "연결된 서버가 바뀌었어요." }
+            if (response.code() == 401 || endpoint.isRevoked) {
+                directoryCache.clear()
+                throw UnauthorizedSessionException()
+            }
             val body = response.body()
-            check(response.isSuccessful && body != null) { "파일 목록을 불러올 수 없습니다." }
+            if (!response.isSuccessful || body == null) {
+                directoryCache.remove(cacheKey)
+                throw IllegalStateException("파일 목록을 불러올 수 없습니다.")
+            }
             return@runSuspendCatching body.entries
                 .asSequence()
                 .filter { it.kind == "file" }
                 .mapNotNull { normalizeComposerDirectoryEntry(it.path, skills = false) }
                 .distinct()
                 .toList()
+                .also { items ->
+                    if (matchesActiveHost(host, endpoint) && !endpoint.isRevoked) {
+                        directoryCache[cacheKey] = items
+                    }
+                }
         }
 
         if (target is ComposerDirectoryTarget.Bot) {
             val id = requireNotNull(targetId)
             val response = api.getBotSkills(id, endpoint.binding)
-            check(matchesActiveHost()) { "연결된 서버가 바뀌었어요." }
-            if (response.code() == 401 || endpoint.isRevoked) throw UnauthorizedSessionException()
+            check(matchesActiveHost(host, endpoint)) { "연결된 서버가 바뀌었어요." }
+            if (response.code() == 401 || endpoint.isRevoked) {
+                directoryCache.clear()
+                throw UnauthorizedSessionException()
+            }
             val body = response.body()?.takeIf { it.botId == id }
-            check(response.isSuccessful && body != null) { "스킬 목록을 불러올 수 없습니다." }
+            if (!response.isSuccessful || body == null) {
+                directoryCache.remove(cacheKey)
+                throw IllegalStateException("스킬 목록을 불러올 수 없습니다.")
+            }
             return@runSuspendCatching body.skills
                 .asSequence()
                 .map { pin -> pin.name?.takeIf(String::isNotBlank) ?: pin.skillId }
                 .mapNotNull { normalizeComposerDirectoryEntry(it, skills = true) }
                 .distinct()
                 .toList()
+                .also { items ->
+                    if (matchesActiveHost(host, endpoint) && !endpoint.isRevoked) {
+                        directoryCache[cacheKey] = items
+                    }
+                }
         }
 
         val response = when (target) {
@@ -249,15 +341,26 @@ class UsageRepositoryImpl @Inject constructor(
             is ComposerDirectoryTarget.Session -> api.getSessionCommands(requireNotNull(targetId), endpoint.binding)
             is ComposerDirectoryTarget.Bot -> error("unreachable")
         }
-        check(matchesActiveHost()) { "연결된 서버가 바뀌었어요." }
-        if (response.code() == 401 || endpoint.isRevoked) throw UnauthorizedSessionException()
+        check(matchesActiveHost(host, endpoint)) { "연결된 서버가 바뀌었어요." }
+        if (response.code() == 401 || endpoint.isRevoked) {
+            directoryCache.clear()
+            throw UnauthorizedSessionException()
+        }
         val body = response.body()
-        check(response.isSuccessful && body != null) { "스킬 목록을 불러올 수 없습니다." }
+        if (!response.isSuccessful || body == null) {
+            directoryCache.remove(cacheKey)
+            throw IllegalStateException("스킬 목록을 불러올 수 없습니다.")
+        }
         body.asSequence()
             .filter { it.kind == "skill" }
             .mapNotNull { normalizeComposerDirectoryEntry(it.name, skills = true) }
             .distinct()
             .toList()
+            .also { items ->
+                if (matchesActiveHost(host, endpoint) && !endpoint.isRevoked) {
+                    directoryCache[cacheKey] = items
+                }
+            }
     }
 
     private fun requireComposerTargetId(id: String): String {
@@ -290,7 +393,7 @@ class UsageRepositoryImpl @Inject constructor(
         return cleaned
     }
 
-    override suspend fun load(): Result<UsageSnapshot> = runCatching {
+    override suspend fun load(): Result<UsageSnapshot> = runSuspendCatching {
         hostRepository.requireHost()
         val to = LocalDate.now(ZoneOffset.UTC)
         val from = to.minusDays(29)
@@ -300,17 +403,20 @@ class UsageRepositoryImpl @Inject constructor(
         if (rangeValidation is DateTimeValidationResult.Invalid) {
             throw IllegalArgumentException(rangeValidation.reasonKo)
         }
-        val report = api.getUsageReport(fromIso, toIso)
-        if (report.code() == 401) throw UnauthorizedSessionException()
-        val body = report.body()
-        if (!report.isSuccessful || body == null) {
-            val err = parseApiError(report.errorBody()?.string())
-            val invalidDate = mapInvalidDateTimeError(err?.code)
-            throw IllegalStateException(invalidDate ?: "사용량 조회 실패 (HTTP ${report.code()})")
+        coroutineScope {
+            val reportDeferred = async { api.getUsageReport(fromIso, toIso) }
+            val limitsDeferred = async { runSuspendCatching { api.getUsageLimits() }.getOrNull()?.body() }
+            val budgetsDeferred = async { runSuspendCatching { api.getUsageBudgets() }.getOrNull()?.body() }
+            val report = reportDeferred.await()
+            if (report.code() == 401) throw UnauthorizedSessionException()
+            val body = report.body()
+            if (!report.isSuccessful || body == null) {
+                val err = parseApiError(report.errorBody()?.string())
+                val invalidDate = mapInvalidDateTimeError(err?.code)
+                throw IllegalStateException(invalidDate ?: "사용량 조회 실패 (HTTP ${report.code()})")
+            }
+            DeskMappers.mapUsage(body, limitsDeferred.await(), budgetsDeferred.await())
         }
-        val limits = runCatching { api.getUsageLimits() }.getOrNull()?.body()
-        val budgets = runCatching { api.getUsageBudgets() }.getOrNull()?.body()
-        DeskMappers.mapUsage(body, limits, budgets)
     }
 }
 
@@ -352,9 +458,15 @@ class QuickInstructionRepositoryImpl @Inject constructor(
             endpoint.hostId != host.id || endpoint.pairedAtEpochMs != host.pairedAtEpochMs || endpoint.baseUrl != host.baseUrl
         ) return@runSuspendCatching null
         val response = api.getRecentProjectMaterialKind(projectId, endpoint.binding)
-        if (!response.isSuccessful || registry.snapshot() !== endpoint || endpoint.isRevoked ||
+        if (registry.snapshot() !== endpoint || endpoint.isRevoked ||
             hostRepository.activeProfile.value != host
         ) return@runSuspendCatching null
+        if (!response.isSuccessful) {
+            if (response.code() in 500..599) {
+                throw IllegalStateException("최근 자료를 불러오지 못했습니다 (HTTP ${response.code()})")
+            }
+            return@runSuspendCatching null
+        }
         response.body()?.takeIf { it.projectId == projectId }?.items?.firstOrNull()
             ?.takeIf { it.projectId == projectId }
             ?.let { RecentProjectMaterial(it.kind, it.title, it.excerpt) }
@@ -567,6 +679,23 @@ class ProjectSessionRepositoryImpl @Inject constructor(
         fetchSessionDetailWithSnapshot(hostRepository, api, sessionId)
     }
 
+    override suspend fun loadSessionAround(sessionId: String, itemId: String): Result<ProjectSessionDetail> = runSuspendCatching {
+        hostRepository.requireHost()
+        val body = sessionBody(api.getSessionWindow(sessionId, itemId))
+        val queuedMessages = try {
+            val queueResponse = api.getSessionQueue(sessionId)
+            if (queueResponse.code() == 401) throw UnauthorizedSessionException()
+            queueResponse.takeIf { it.isSuccessful }?.body()?.messages.orEmpty()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: UnauthorizedSessionException) {
+            throw e
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        withLinkedCardState(api, DeskMappers.mapSessionWindow(body, sessionId, queuedMessages))
+    }
+
     override suspend fun loadModels(sessionId: String) = runSuspendCatching {
         hostRepository.requireHost()
         api.getSessionChatModels(sessionId).chatModels()
@@ -601,7 +730,25 @@ class ProjectSessionRepositoryImpl @Inject constructor(
         quoteRefs: List<com.agentflow.mobile.core.model.QuoteRef>,
         excludeMemoryIds: List<String>,
         clientMessageId: String?,
-    ): Result<String> = runSuspendCatching {
+    ): Result<String> = deliverMessage(
+        sessionId,
+        text,
+        selection,
+        attachments,
+        quoteRefs,
+        excludeMemoryIds,
+        clientMessageId,
+    ).map { it.status }
+
+    override suspend fun deliverMessage(
+        sessionId: String,
+        text: String,
+        selection: ChatModelOption?,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+        quoteRefs: List<com.agentflow.mobile.core.model.QuoteRef>,
+        excludeMemoryIds: List<String>,
+        clientMessageId: String?,
+    ): Result<SentMessage> = runSuspendCatching {
         val validatedQuotes = com.agentflow.mobile.core.model.ConversationRecallPolicy.validateQuoteRefsForSend(quoteRefs)
         val validatedExcludes = com.agentflow.mobile.core.model.ConversationRecallPolicy.validateExcludeMemoryIds(excludeMemoryIds)
         val usesRecall = validatedQuotes.isNotEmpty() || validatedExcludes.isNotEmpty()
@@ -616,7 +763,7 @@ class ProjectSessionRepositoryImpl @Inject constructor(
             classifyRecallSend = usesRecall,
         ) { request ->
             api.sendSessionMessage(sessionId, request)
-        }.status
+        }.let { SentMessage(it.status, it.sessionId) }
     }
 
     override suspend fun interruptSession(sessionId: String): Result<String> = runSuspendCatching {
@@ -755,6 +902,36 @@ class ProjectSessionRepositoryImpl @Inject constructor(
             ),
         )
     }
+
+    override suspend fun createSideChat(
+        parentSessionId: String,
+        question: String,
+    ): Result<ProjectSessionSummary> = runSuspendCatching {
+        requireWritableHost(hostRepository)
+        val response = api.createSideChat(
+            sessionId = parentSessionId,
+            body = com.agentflow.mobile.core.network.dto.SideChatRequestDto(question = question),
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                com.agentflow.mobile.core.model.serverErrorMessageKo(err?.code, err?.message)
+                    ?: "잠깐 물어보기를 보내지 못했어요 (HTTP ${response.code()})",
+            )
+        }
+        val mapped = body.session?.let { DeskMappers.mapProjectSession(it) }
+            ?: ProjectSessionSummary(
+                sessionId = body.sessionId,
+                projectId = "",
+                title = question.take(40),
+                status = "running",
+                parentSessionId = parentSessionId,
+                forkKind = "side_chat",
+            )
+        mapped
+    }
 }
 
 internal inline fun <T> runSuspendCatching(block: () -> T): Result<T> = try {
@@ -771,7 +948,11 @@ private suspend fun fetchSessionDetailWithSnapshot(
     sessionId: String,
 ): ProjectSessionDetail {
     hostRepository.requireHost()
-    val response = api.getSessionDetail(sessionId)
+    val body = sessionBody(api.getSessionDetail(sessionId))
+    return withLinkedCardState(api, DeskMappers.mapSessionDetail(body, sessionId))
+}
+
+private fun <T> sessionBody(response: retrofit2.Response<T>): T {
     if (response.code() == 401) throw UnauthorizedSessionException()
     val body = response.body()
     if (!response.isSuccessful || body == null) {
@@ -783,7 +964,10 @@ private suspend fun fetchSessionDetailWithSnapshot(
                 ?: "대화를 불러오지 못했습니다 (HTTP ${response.code()})",
         )
     }
-    val detail = DeskMappers.mapSessionDetail(body, sessionId)
+    return body
+}
+
+private suspend fun withLinkedCardState(api: AgentFlowApiService, detail: ProjectSessionDetail): ProjectSessionDetail {
     val afRun = detail.session.afRun?.takeIf { it.isNotBlank() }
         ?: return detail.copy(hasResolvedCardState = detail.session.linkedCardState != null)
     val snapResponse = try {

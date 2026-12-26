@@ -685,6 +685,8 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 메시지, steer, interrupt, 도구 승인 질문의 응답, 메시지 큐는 CodeDen 그대로다. af를 부르지 않는다. 일반 Desk 세션의 워크트리 등록·보관·기간 정리·수동 삭제는 §49를 따른다.
 
+- **바뀐 것이 없는 읽기 (`#3140`).** `GET /api/sessions`(`?ids=...` 포함), `GET /api/sessions/:id`, `GET /api/snapshot`은 범위 필터가 끝난 최종 응답 본문으로 `ETag`를 계산해 싣고, `Cache-Control: no-cache`(기존 `no-store`가 없으면)와 `Vary: Authorization, Cookie`(기존 토큰 보존)를 붙인다. `GET /api/sessions`와 `GET /api/sessions/:id`는 강한 태그(`"..."`), `GET /api/snapshot`은 시각(`generatedAt`)과 목록 판 번호(`afInboxVersion.revision`)를 뺀 약한 태그(`W/"..."`)다. 요청의 `If-None-Match`가 RFC 9110 약한 비교(쉼표 목록, `*` 포함)로 지금 값과 같으면 본문·`Content-Type`·`Content-Length` 없이 `ETag`·`Cache-Control`·`Vary`를 실어 `304`를 돌려준다. `Cache-Control: no-store` 응답과 오류 응답에는 `ETag`나 `304`를 붙이지 않는다. 이 헤더를 보내지 않은 요청의 응답 본문은 지금과 같다.
+
 - **손으로 압축 (`#2831`).** `POST /api/sessions/:id/compact`는 도는 턴만 멈춘다. 줄 선 말은 지우지 않고 압축한 뒤 차례로 보낸다. 쉬는 대화를 압축하면 남아 있던 말은 그대로 두고, 압축 때문에 보내지 않는다. 응답 `status`는 압축 전 상태가 `idle`이 아니고 줄 선 말이 남으면 `queued`, 나머지는 `idle`이다. 자동 압축도 줄 선 말을 건드리지 않는다. `stop`과 `interrupt`는 이전처럼 줄 선 말을 취소한다.
 
 - **프로젝트 주석 금지 정책 diff 결과 (`commentPolicy`).** `POST /api/sessions/:id/diff` 응답의 선택적 읽기 전용 필드다. 해당 프로젝트의 `noCommentPolicy`가 `true`일 때만 `af-adr-lint` 주석 검사기로 diff 추가 줄(Rust, TS/JS, Kotlin, Swift, Python)을 검사해 `{"checked":true,"violations":[{"file","line","kind","rule","message"}],"totalCount":N,"truncated":bool,"partialContext":bool}` 형식으로 싣는다. `noCommentPolicy`가 `false`이거나 부재하면 검사하지 않고 키를 생략한다. `truncated`는 `violations` 목록이 상한(200건)으로 잘렸거나, 입력 diff가 상한으로 잘려 검사하지 못한 추가 줄이 있거나, 워크트리 전체 본문 읽기 상한(2 MiB/파일·누적 16 MiB·256파일)을 초과한 경우 `true`다. `partialContext`는 전체 파일 본문 대신 diff 변경 구간(`synthesize_content`)만으로 검사한 지원 언어 파일이 1개 이상 있을 때(과거 기록 diff, 본문 읽기 상한 초과, 심볼릭 링크·비정규 파일·디스크 부재·본문 불일치 폴백) `true`다. 표시 전용이며 `af`를 부르지 않고 `run.done`을 막지 않는다.
@@ -733,6 +735,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **일반 세션 워크트리 수동 삭제(#2324).** `GET /api/sessions/:id/worktree-removal`과 `POST /api/sessions/:id/worktree-removal`은 소유자(`desktop_owner` 또는 `ssh_attach`, §49.5)만 호출할 수 있다. 모바일·봇·세션 주체는 `403 owner_required`로 거절한다.
 - **세션 커밋과 푸시(#2777).** `POST /api/sessions/:id/git/commit`과 `POST /api/sessions/:id/git/push`는 소유자(`desktop_owner` 또는 `ssh_attach`)와 표준 휴대폰(`mobile:standard`)이 부를 수 있다. 기본 브랜치에도 추가 인증 없이 푸시한다. 프로젝트가 제한된 휴대폰은 허용된 프로젝트의 세션만 쓴다. 세션의 작업 폴더와 그 git 저장소도 허용된 프로젝트의 것이어야 한다. 아니면 커밋하거나 푸시하기 전에 `403 project_forbidden`으로 거절한다. 저장소를 함께 쓰는 프로젝트가 등록돼 있으면 그 프로젝트가 저장소의 주인이다. 허용된 프로젝트의 worktree는 다른 프로젝트의 폴더 안에 있어도 쓸 수 있다. 휴대폰은 저장소에 등록된 원격에만 푸시한다. 아니면 `400 unregistered_remote`로 거절한다. 휴대폰이 `branch`를 빼면 서버가 지금 브랜치를 같은 이름으로 푸시한다.
 - **휴대폰의 줄 선 말(#2817).** `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 줄 선 말을 지우고(`DELETE /api/sessions/:id/queue/:messageId`) 보낼(`POST /api/sessions/:id/queue/:messageId/send-now`) 수 있다. 어느 기기에서 보낸 말인지는 가리지 않는다. 입력창에서 온 줄 선 말의 내용은 소유자만 고친다(`403 owner_required`). 보낸 말은 처음 보낸 쪽과 보내기를 누른 쪽 중 낮은 권한으로 실행한다. `mobile:readonly`는 `403 forbidden`이다. 허용되지 않은 프로젝트의 대화는 없는 대화와 똑같이 `404 session_not_found`로 답한다.
+- **읽기 전용 휴대폰의 알림 등록 (`#3382`).** `mobile:readonly`는 자기 기기의 푸시 등록과 해제(`POST`·`DELETE /api/mobile/push-token`)를 할 수 있다. 다른 기기의 것은 바꿀 수 없다.
 - **승인한 메시지 보내기(#2877).** `mobile:standard`는 이미 승인된 외부 전송 한 건을 내보내는 `POST /api/connectors/:id/send-execute`만 호출할 수 있다. 서버는 승인, 내용, 받는 곳, 정책 번호를 다시 검사하고, 프로젝트가 제한된 세션은 다른 프로젝트의 봇을 보낼 수 없다. `mobile:readonly`와 그 밖의 `/api/connectors` 쓰기는 `403`으로 거절한다. 실패하거나 같은 승인으로 다시 부르면 응답의 `delivery.state`가 `sent`, `not_sent`, `unknown` 가운데 하나를 알린다. 서버는 스스로 다시 보내지 않으며, `requestAgainOnFailure`는 나가지 않은 것이 확실할 때만 같은 내용의 새 승인을 만든다. 비상 정지 중이거나 봇이 멈췄으면 만들지 않는다.
 - `/ws/pty`는 모바일 세션(`mobile:standard`·`mobile:readonly`, 프로젝트 제한 여부와 무관)이 열 수 없다. 서버는 연결을 올리기 전에 `403 forbidden`으로 거절하고 셸을 시작하지 않는다. 소유자 연결과 SSH 연결의 권한은 바꾸지 않는다.
 - `/ws/live-surface`는 `POST /api/live-surfaces/:id/ticket`으로 발급한 전용 단기 티켓(`ticketScope: "live_surface"`, 기본 TTL `30`초)만 허용하며 `GET /ws/live-surface?surfaceId=:id&ticket=<ticket>` 쿼리로 전달한다. 일반 `/ws` 티켓 재사용과 서버 로그·프록시 출력의 티켓 원문 노출을 금지한다. REST 조회·생성·삭제·티켓 발급, WebSocket 업그레이드, 활성 스트림 유지 중 모두 모바일 세션 철회와 `allowed_project_ids` 프로젝트 스코프를 강제한다. `mobile:readonly`는 허용 프로젝트의 활성 세션에 한해 관측 전용 티켓(`canControl: false`) 발급과 WS 구독(`watch`/`frame.ack`)만 가능하고 생성·삭제·제어 획득(`control.claim`)·입력(`input`)은 `403 forbidden`으로 거절한다. 자격증명·로그인 벽·민감 인증 화면의 원격 미러링과 호스트 클립보드 동기화는 금지한다(세부 계약은 §27.8).
@@ -1210,6 +1213,13 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
   - 입력은 `questions: [{ref, question, scopeRefs}]`(`1..=2`개, 고유 ASCII `ref` `<= 64 B`, 비어 있지 않고 NUL 없는 `question` `<= 2,000 B`, 비어 있지 않은 `scopeRefs` `1..=16`개 각 `<= 256 B`)와 비어 있지 않고 NUL 없는 `expectedBenefit`(`<= 500 B`)만 허용한다(알 수 없는 필드 거절).
   - 응답은 `outcome`(`completed` | `cancelled` | `timed_out` | `denied` | `failed` | `unknown`), `summary`, `unverifiedMarker`, `childCount`, `truncated`, `persistentCardCreated: false`, `worktreeCreated: false`, `codingRunStarted: false`를 담고 직렬화 상한은 `<= 4,096 B`다.
   - 영속 작업 세션·카드·워크트리·코딩 run을 만들지 않는다. 초기 상한은 `maxDepth: 1`, `maxChildren: 2`이며 `child_autonomy_cap`은 `<= 2`(비활성 시 `0`)다. `provenance == user`와 쓰기 권한을 요구하며 `mobile:readonly`는 `403 forbidden`, 비사용자 출처는 `direct_only`(spawn `0`)로 닫는다. 공용 타입과 검증기는 `server-rs/crates/af-protocol/src/pm_delegation.rs`, 공용 fixture는 `design/fixtures/pm-orchestration/v1/`에 둔다.
+- **자율 AI 계획(`session_todos`)과 영속 사용자 체크리스트(`session_work_items`) 단일 쓰기 경계 (D23 S0 + S1C, `ADR-0042`).**
+  - 서버 소유 `session_todos` 표(턴 범위 `items.kind = "todo_list"` 읽기 사본)는 한 턴 시도에 최대 하나의 쓰기 주체(`TodoTrackingMode`)만 가진다. 생성·시작(`in_progress`)·수정·분할(`split`)·삭제(soft-delete + 감사 이력)·명시적 비우기(`[]`)·완료 보고(`completed`)를 지원한다.
+  - `activeTodoPlan` 스냅샷은 `null`(미발행)과 `entries: []`(명시적 비우기)를 구분한다. 턴 종료·취소·실패 시 바깥 카드만 `completed`/`interrupted`로 닫고 안쪽 단계 상태는 바꾸지 않는다.
+  - `session_work_items`는 사람이 소유한다. 선택 필드 `pinned`, `humanProtected`, `lastEditor`(`human` | `agent` | `system`)와 낙관적 동시성 `expectedRevision`(불일치·누락 시 `409 work_item_revision_conflict`, 호출자 지정 ID 생성은 `expectedRevision = 0`)을 둔다. AI는 사람 생성·편집·고정 행을 덮어쓰지 못하고 `verified_done`·`dropped_by_user` 자가 전이, `user_confirmed` 위조, `session_todos` 자동 복사를 금지한다.
+  - AI 계획의 `completed` 개수나 턴 종료는 `run.done`, `verified_done`, 사람 승인을 합성하지 않는다.
+  - 대체 MCP `afdesk_todo`는 `fallback_mcp_todo_tool` 모드에서만 노출하며(`read | replace | patch | split | remove | clear`, `operationId` + `baseRevision` 필수, `sessionId`·사용자 체크리스트 인자 금지), 그 밖의 모드에서는 `tools/list`에서 빼고 직접 호출도 거절한다.
+  - 예산 상수: 항목 `<= 256`, 본문 `<= 280`자, ID `<= 128`자, 압축 요약 `<= 512 B`, 정체 리마인더 `<= 256 B`(턴당 최대 `1`회), `session_work_items <= 200`행. 공용 타입과 검증기는 `server-rs/crates/af-protocol/src/session_todos.rs`, 공용 fixture는 `design/fixtures/session-todos/v1/`에 둔다.
 
 ## 19. `af-board/1`에 더하는 필드 (M1, M2)
 
@@ -2180,6 +2190,8 @@ gates:
 
 `PATCH /api/bots/:id`는 선택 칸 `expectedCapabilities`를 받는다. 값은 `GET /api/bots/:id`가 준 `capabilities` 목록 그대로다. 서버는 저장과 같은 트랜잭션에서 지금 목록과 비교한다. 순서와 `scopeJson`의 글자 모양은 무시하고 권한 이름과 범위의 값만 비교한다. 다르면 `409 bot_capabilities_changed`로 거절하고, 같은 요청의 다른 칸도 저장하지 않는다. 화면은 봇을 다시 읽어 보여 주고, 사람의 변경을 자동으로 다시 보내지 않는다. 이 칸이 없거나 `null`이면 비교하지 않는다(옛 앱). 모양이 틀리거나, 같은 권한을 두 번 적거나, `capabilities` 없이 보내면 `400 invalid_capability`다.
 
+**워크플로의 동시 고치기 (`#3380`).** `PATCH /api/bots/:id/workflows/:wfId`는 선택 값 `expectedVersion`·`expectedSha256`을 받는다. 지금 저장된 것과 다르면 `409 workflow_definition_conflict`이고 쓰기 0이다. 값을 보내지 않은 요청은 전과 같다.
+
 ### 26.12 텔레그램 글 자동으로 받기 (#2877)
 
 1. 서버는 폴링 방식이고 봇이 하나라도 묶인 텔레그램 연결의 새 글을 스스로 받는다. 연결의 `config.autoReceive`(boolean)가 `false`면 스스로 받지 않는다. 값이 없으면 `true`로 본다. 멈춘 연결과 비상 정지 중에는 텔레그램에 요청하지 않는다.
@@ -2357,6 +2369,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **인라인 시각 보고서 표지 (D17 S0, §37 제5~6항, `NotBuilt == 0` 래칫 준수).** `sessions.inline_reports`(`CapabilityId::SessionsInlineReports`)를 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 새 HTTP 라우트가 없으므로 `routes: []`다. `afdesk_report` MCP 연결과 `render_report` 호출만 이 표지로 게이트한다. 꺼져 있어도 이미 DB에 저장된 `report.v1` 기록의 읽기 전용 표시와 재생은 막지 않는다. 같은 실제 서버로 Web·Mac GPUI·Android·iOS 4앱 통합 검증을 통과한 뒤에만 `available`로 연다. `capabilities.schema`는 `1`을 유지한다.
 - **통합 앱 내 실시간 미러링 표지 (D21 S0, §27.8, `NotBuilt == 0` 래칫 준수).** `live.surface`, `live.android`, `live.ios`, `live.chrome`, `live.remote_control` 5종을 등록한다(공용 키 상수는 `af-protocol::live_surface`). 기본 상태는 모두 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다. `live.remote_control`은 `live.surface` 및 대상 플랫폼 표지가 함께 열린 경우에만 동작하며, 표지가 열려도 `mobile:readonly`의 원격 조작·입력은 항상 `403 forbidden`이다. 전환 기간 동안 `/ws/browser`의 기존 가용성 정책은 유지한다. `capabilities.schema`는 `1`을 유지한다.
 - **대표 PM 자율 위임 예약 표지 (D22 Option A, `ADR-0041`).** 기능 표지 ID `"sessions.pm_auto_delegation"`을 예약한다(`routes: []`, 기본 상태 `Unavailable(Disabled)`). 기존 `sessions.pm_work_tasks`(§54.8)와는 별도 표지다. S0-Contract 단계에서는 아직 `CapabilityId`에 등록하지 않으며, 후속 `D22 S2b`에서 타입 생성과 함께 등록해 게이트 릴리스 전까지 `disabled`로 유지한다. `capabilities.schema`는 `1`을 유지한다.
+- **자율 Todo 수명주기 표지 유보 (D23 S0 + S1C, `ADR-0042`).** S0 + S1C 계약 단계에서는 새 `CapabilityId`를 `capabilities.rs`에 등록하지 않는다. 런타임 배선 시 등록하며 `capabilities.schema`는 `1`을 유지한다.
 
 ### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].models[]`, ADR-0013 §2.2)
 
@@ -2386,6 +2399,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **한도 창의 모델 범위.** 모델 하나에만 걸리는 한도 창은 `modelScope`(모델 이름에 들어 있는 낱말, 예: `opus`)로 표시한다. 계정 전체 창이면 필드를 생략한다. 이 필드의 이름과 뜻만 여기서 정한다. 사용량 응답에 싣는 일은 `#2590`이 맡는다.
 - **거절.** 설명자가 없다고 한 기능을 요청받으면 서버는 그 기능의 이름을 담아 거절한다. 다른 프로바이더나 다른 모델로 조용히 바꾸지 않는다. 기존 라우트(예: `historyHide`)의 거절 문구 통일은 소비처 교체 전이며 `#2591`이 맡는다.
 - **턴별 PM 자율 위임 요약 필드 (D22 Option A, `ADR-0041`).** PM 턴 결정 요약은 모델 서술자 `orchestration`과 분리해 `executionMode`(`direct_only` \| `native_exclusive` \| `host_exclusive` \| `denied`), `reason`(`native_verified` \| `host_harness_verified` \| `unknown_capability` \| `binding_changed` \| `native_uncontrolled` \| `budget_unavailable` \| `policy_denied` \| `host_harness_disabled` \| `explicit_direct_only` \| `unknown`), `observability`(`observable` \| `unobservable` \| `unknown`), `cancelScope`(`individual_and_turn` \| `turn_only` \| `none` \| `unknown`), `nativeSpawnEnabled`, `deskSpawnEnabled`, `childAutonomyCap`, `activeChildren`을 따로 기록한다. 미지 `reason`·`observability`·`cancelScope`는 `unknown`으로 해석한다. (`host_harness_disabled`는 `AFDESK_B_OFF=1` 등 호스트 보완 비활성으로 `host_exclusive`를 닫을 때 반환한다. `af-protocol` Class A 공개 와이어에 내부 `class_b` 용어를 두지 않는다.)
+- **자율 Todo 추적 능력 서술자 (`todoTracking`, D23 S0 + S1C, `ADR-0042`).** 프로바이더 이름 분기(`ADR-0013 §2.8`) 없이 `TodoTrackingCapability`(`nativeAvailability`: `available` \| `unavailable` \| `unknown`, `captureKind`: `snapshot` \| `delta` \| `none`, `canDisableNative`: 불리언, `scopedMcp`: 불리언)로 `resolve_todo_tracking_mode`를 결정한다. 누락·미지 값은 `unknown`/`none`으로 fail-closed하며 `observe_only`로 닫는다. 호스트 보완 비활성(`AFDESK_B_OFF=1`) 시 와이어 사유는 `host_harness_disabled`다(`af-protocol` 공개 와이어에 내부 `class_b` 용어 금지).
 
 ---
 
@@ -2489,6 +2503,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **원격 MCP 목록의 허용 주소.** `POST /api/mcp-marketplace/refresh-remote`는 `settings.mcp.remoteRegistryHosts`를 읽는다. 목록이 비어 있으면 주소를 더 제한하지 않는다(https, 사설 주소 차단 등 기존 검사는 그대로다). 하나라도 있으면 요청 주소의 호스트 이름이 목록의 한 항목과 정확히 같을 때만 받고(하위 도메인 제외, 포트는 보지 않음), 아니면 네트워크 요청 없이 `403 remote_registry_host_not_allowed`로 거절한다. 다른 주소로 넘기는 응답(redirect)은 따라가지 않는다. 저장된 목록을 읽지 못하거나 형식이 틀리면 비어 있는 것으로 보지 않고 `409 remote_registry_hosts_unreadable`로 거절한다.
 - **소유자 전용 설정·프로젝트 키.** `POST /api/projects`·`PATCH /api/projects/:id`의 `autonomy`, `PATCH /api/settings`의 `autonomy`·`projects.*`(비객체 삭제 우회 포함)·`providers.blackboxModels`·`mcp.remoteRegistryHosts`(비객체 `mcp`로 지우는 우회 포함)는 소유자 전용이며 비소유자 요청 시 HTTP 403 `owner_required`로 거부한다. 새 설정 키와 기본값은 `settings.autonomy.ownerCap` = `"full"`, `settings.autonomy.unattendedCap` = `"full"`, `settings.providers.blackboxModels` = `[]`이다.
 - **블랙박스 노드.** 프로바이더가 제공하는 자체 오케스트레이터(하위 실행을 스스로 띄우는 모드; `role == "blackbox"`, `startMeta.blackbox`/`nodeKind`/`executionKind`, 또는 정규화·기본 모델 해석 결과가 `settings.providers.blackboxModels`에 일치하는 경우)는 안을 들여다보지 않고 밖에서만 경계 짓는 노드다. 이 절의 정지·프로바이더·모델·권한 판정을 노드 전체에 적용하고, 전체 우회 인자(`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`)를 넘기지 않는다. 노드가 만든 저장소 변경의 완료는 `run.done`으로만 판정한다(§26.1).
+- **자율 Todo 쓰기 권한 (D23 S0 + S1C, `ADR-0042`).** `NoTools`, `UnattendedReject`, 보관·삭제 세션은 `TodoTrackingMode::Disabled`(읽기·쓰기 차단)다. `mobile:readonly`도 `Disabled`로 쓰기를 차단하되 권한이 있는 다른 세션에서 온 읽기 갱신 수신만 허용한다. `ReadOnlyExplorer`는 `observe_only`로 닫고 기존 `session_work_items` 3도구만 유지한다.
 
 ### 30.6 거절, 보호 경로, 자동화 (`P6`, `P7`, `P8`)
 
@@ -2758,6 +2773,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 
 4. **하위 호환 및 층.** Web(non-strict `z.object`), GPUI(`desk-protocol` `Option<bool>` + `#[serde(default)]`), Android·iOS(nullable 불리언·모르는 JSON 키 무시) 모두 신규 필드로 깨지지 않으며 구버전 서버에서는 `undefined`/`None`/`null`로 폴백한다. 읽기 전용 능력 표기이므로 `af` 원장·중단·게이트·`effective_policy`를 바꾸지 않는다.
 5. **자율 위임 권한 비부여 (D22 Option A, `ADR-0041`).** `liveSubagentStream`은 관찰 신호일 뿐 PM 자율 위임 권한이나 `orchestration.mode` 판정 근거로 쓰지 않는다.
+6. **대체 MCP와 `liveTodoStream` 분리 (D23 S0 + S1C, `ADR-0042`).** `afdesk_todo` 대체 MCP가 열려 있어도 네이티브 실시간 스트림을 연결하지 않은 프로바이더의 `liveTodoStream`은 `false`를 유지한다.
 
 ### 33.1 개별 자식 멈춤 (#1747)
 
@@ -3019,6 +3035,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 1. **결정 1 = A (기존 응답 키 유지).**
    - `GET /api/updates`(`UpdateStatus` 21개 키: TS `UpdateStatus` 19개 + 호환 별칭 `currentVersion`·`available` 2개)와 `GET /api/updates/notes`(`ReleaseNotes`)의 공개 응답 키를 그대로 유지한다(Web·GPUI·기존 E2E 하위 호환; `#1996`에서 추가된 선택 캐시 읽기 전용 배열 `cliUpdateSummary`는 기존 21개 키를 유지하며 앱·웹 번들 버전과 분리된다, §32.5).
    - 조회 실패·오류 시 직전 성공 캐시의 `latest`·`checkedAt`을 보존하고 `error`를 채우며 `updateAvailable = false`(호환 별칭 `available = false` 동기화)로 fail-closed 처리한다.
+   - 기존 키에 더해 `checkConfigured: boolean`을 준다. 확인 주소(`AFDESK_UPDATE_CHECK_URL`)가 비어 있으면 `false`이며, 앱은 이때 `error`를 실패가 아니라 "확인하지 않는 서버"로 보여 준다(`#3316`).
 2. **결정 2 = A (플랫폼별 공식 출처 구분 + 서버는 로컬/테스트 피드 및 공통 판정).**
    - 원격 Desk 서버 버전(`serverVersion` / `ctx.version`)이나 프로바이더 CLI 버전(`provider-updates.json`)을 기기 앱·웹 번들 버전으로 혼용하지 않는다.
    - 플랫폼별 현재 버전 및 공식 배포 출처:
@@ -3037,6 +3054,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
    - **4플랫폼 공통 판정·표현 불변식:**
      - `(제품, 플랫폼, 채널, 현재 빌드 버전)`이 모두 일치하는 공식 배포 정보만 비교한다. 비-SemVer(`"dev"`, `"unknown"`, 빈 값)·피드 미설정·출처 불명·오프라인·채널 불일치·기기별 미배포 시 `updateAvailable = false`이며 "최신 버전" 또는 "설치 가능"으로 표시하지 않는다.
      - `error != null`이면 직전 캐시가 있어도 오류 상태를 우선 표시하고 설치/적용 버튼을 숨긴다. 진행 중 중복 요청은 차단하고 늦은 응답은 시퀀스/요청 ID로 버린다.
+     - `checkConfigured`가 `false`면 결정 1의 예외를 따른다(`#3316`).
      - 상태 표시는 미확인(조회 전/미설정) · 조회 실패/오프라인 · 스토어 단계적 미배포 · 설치 완료(재기동·재로딩 뒤 실행 중 버전 재확인 후에만)를 구분한다. "나중에"는 현재 실행 세션의 해당 버전에만 숨기며 설정에서 즉시 해제할 수 있어야 한다.
 5. **Desk 서버의 배포 결과 (`#2575`, 2026-12-22 소유자 승인. 구현 전: `#2577`·`#2578`).**
    - 배포와 복귀는 §23.1의 호스트 명령으로만 한다. `app.self_update`는 계속 `disabled`이고 `POST /api/updates/{install,restart,rollback}`은 계속 `503`이다. `canRollback`도 `false`를 유지한다. 웹에 설치와 되돌리기 버튼을 만들지 않는다.
@@ -4662,6 +4680,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - `allow_session`과 `cancel`은 `work_request_needs_answer`다. `POST /api/inbox/:id/resolve`, `retry`, `POST /api/inbox/dismiss`, `restore`도 이 행을 닫지 못한다.
 - 답할 수 있는 사람은 소유자와 그 프로젝트가 허용된 휴대폰이다. 봇과 세션 토큰은 `403 owner_required`다.
 - 고칠 점과 답은 작업 세션의 다음 턴으로 한 번 전달한다. 전달하지 못한 턴은 DB에 남고, 같은 열쇠로 다시 보내도 한 번만 들어간다.
+- **자율 Todo 도구 범위 보존 (D23 S0 + S1C, `ADR-0042`).** 작업 세션은 소유자가 명시적으로 열기 전까지 닫힌 3도구 범위를 유지한다(`TodoTrackingMode::ObserveOnly`, 사유 `work_task_scope_closed`). `afdesk_todo`를 자동 노출하지 않는다.
 
 ### 54.6 외부 발송
 
@@ -4769,6 +4788,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - 프로바이더 CLI가 자기 폴더에 남긴 기록은 지우지 않는다.
 - 서버가 중간에 멈추면 다시 켠 뒤 이어서 지운다. 백업을 되돌릴 때도 지운 목록을 다시 적용한다.
 - `capabilities`의 `sessions.delete`가 꺼지면 이 경로는 `503 capability_unavailable`이다. 이미 접수한 삭제의 배경 정리는 계속한다.
+- 보관·삭제된 세션의 자율 Todo 추적 모드는 항상 `TodoTrackingMode::Disabled`(쓰기 0건)다(D23 S0 + S1C, `ADR-0042`). 대화 삭제 시 해당 세션의 AI 계획 행도 할 일과 함께 지운다.
 
 ---
 
@@ -4839,6 +4859,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ## 변경 기록
 
+### 2026-12-26 · D23 S0 + S1C 프로바이더 무관 자율 Todo 수명주기 계약 (`ADR-0042`)
+
+`§18.4`·`§28`·`§28.1`·`§30.5`·`§33`·`§54.5`·`§55`에 D23 S0 + S1C 계약을 추가하고, `docs/adr/0042-provider-agnostic-autonomous-todo-lifecycle.md`, `server-rs/crates/af-protocol/src/session_todos.rs`(재내보내기 포함), 공용 fixture 5종(`design/fixtures/session-todos/v1/`)을 신설했다. (1) AI 실행 계획(`session_todos`, 턴당 단일 쓰기 주체)과 사람 소유 체크리스트(`session_work_items`, `pinned`·`humanProtected`·`lastEditor`·`expectedRevision`)를 분리하고, AI 계획 `completed`·턴 종료가 `run.done`·`verified_done`·사람 승인을 합성하지 못하게 고정했다. (2) 프로바이더 이름 분기 없이 `TodoTrackingCapability`로 `resolve_todo_tracking_mode`(`native_structured_plan_tool` | `fallback_mcp_todo_tool` | `observe_only` | `disabled`)를 결정하며 `unknown`·관찰 불가·권한 부족은 fail-closed한다. (3) `capabilities.rs` 새 표지 등록은 런타임 배선 시점으로 유보하고, `liveTodoStream: false`는 대체 MCP 가능 시에도 유지하며, `§54.5` 닫힌 3도구 범위를 보존한다. (4) `AFDESK_B_OFF=1` 시 공개 와이어 사유는 `host_harness_disabled`만 사용한다.
+
 ### 2026-12-26 · D22 S0-Contract 대표 PM 자율 위임 오케스트레이션 계약 (Option A · `ADR-0041`)
 
 `§18.4`·`§28`·`§28.1`·`§33`·`§33.1`·`§53`·`§54`와 `M2.md` `C16`에 Option A 계약을 추가하고, `docs/adr/0041-representative-pm-autonomous-orchestration.md`, `server-rs/crates/af-protocol/src/pm_delegation.rs`(재내보내기 포함), 공용 fixture 5종(`design/fixtures/pm-orchestration/v1/`)을 신설했다. (1) 모델별 `orchestration` 서술자와 턴별 결정 요약(`executionMode`, `reason`, `observability`, `cancelScope`)을 분리하고 누락·미지 값은 `unknown` → `direct_only`로 fail-closed한다(`human_approved == true` 포함). (2) 단일 조정 주체 상호배제(`native_spawn_enabled + desk_spawn_enabled <= 1`) 아래 검증된 `host_exclusive` 턴 + Class B 활성 시에만 6번째 PM 도구 `consult_read_only`(일시 읽기 전용 조사, `maxDepth: 1`, `maxChildren: 2`, `<= 4,096 B`, 4-힌트 모두 `false`)를 노출하며, `native_exclusive` 또는 `AFDESK_B_OFF=1`에서는 PM 자율 위임 도구를 `0`개 노출한다. (3) `sessions.pm_auto_delegation`(`routes: []`, 기본 `disabled`)을 예약하되 `capabilities.rs` 등록은 후속 `D22 S2b`로 미룬다. (4) `liveSubagentStream`·`subagentStop`은 관찰·제어 신호로 한정하고 `K >= 2` 관리형 코딩·작업 세션의 `plan_slices -> 사람 승인 -> 호스트 시작` 경로와 `run.done` 진실은 바꾸지 않는다. 형식 검증 근거는 병합된 D22 S0-Models(`#3727`, `b4aafd72c6`, 5모델·반례 `0`·변이 `53/53`)다.
@@ -4870,6 +4894,18 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-26 · #38 PR 병합 시 `sha`/`headSha` 필수화
 
 `§11`에 `POST /api/prs/:id/merge`의 `sha`/`headSha` 필수 계약을 추가했다. 프로젝트 권한·PR 조회 뒤 두 값이 모두 없거나 `null`·빈 문자열·공백이면 `gh`를 호출하지 않고 `400 missing_head_sha`로 거절한다. 권한 없는 호출자의 `403 project_forbidden`, 불일치·형식 오류의 `400 invalid_request`, 오래된 head SHA의 `409 head_sha_mismatch`는 유지한다. 소유자 승인("전체다 하자")을 받았다. 영향 범위는 `af-desk-server`, `app/packages/contracts`, `app/apps/web`이다.
+
+### 2026-12-25 · #3382 읽기 전용 휴대폰의 알림 등록 (`§7.6`)
+
+소유자 승인(2026-12-25)에 따라 읽기 전용 휴대폰이 자기 기기의 푸시만 등록·해제할 수 있게 권한을 넓혔다. 읽기 전용 휴대폰에서 알림을 켤 수 없었기 때문이다. 적용 대상은 `af-desk-server`다.
+
+### 2026-12-25 · #3316 업데이트 확인 주소가 없을 때 (`§38`)
+
+소유자 승인(2026-12-25)에 따라 업데이트 응답에 `checkConfigured`를 더했다. 확인 주소가 없는 서버를 앱이 실패로 보였기 때문이다. `error`의 뜻은 그대로다. 적용 대상은 `af-desk-server`와 네 앱이다.
+
+### 2026-12-25 · #3140 바뀐 것이 없는 대화와 스냅샷 읽기의 `304`
+
+`§7.4`에 `GET /api/sessions`(`?ids=...` 포함), `GET /api/sessions/:id`, `GET /api/snapshot`의 `ETag`·`Cache-Control: no-cache`·`Vary`·`304` 규칙을 더했다. 휴대폰이 바뀐 것이 없어도 전체를 다시 받던 것을 줄인다. 태그는 범위 필터가 끝난 최종 본문에서 계산하며 `no-store`·오류 응답에는 붙이지 않는다. 응답 본문, 권한, 오류 코드, DB 스키마는 바뀌지 않는다. 소유자가 2026-12-25에 승인했다.
 
 ### 2026-12-25 · #3409 저절로 나가는 줄 선 말의 권한 (§7.4)
 
@@ -4906,6 +4942,10 @@ PM 병렬 계획의 수정·승인·거절·다시 시도를 데스크톱 소유
 ### 2026-12-23 · #2854 리뷰 대화와 옆 대화의 권한 올리기 거절과 포크 권한
 
 `§30.5`에 **리뷰 대화와 옆 대화** 항목을 더했다. 두 대화는 읽기 전용으로만 실행되는데, 권한을 올리는 요청은 받아들여 저장했다. 그래서 화면에 보이는 권한과 실제 권한이 달랐다. 이제 읽기 전용보다 높은 권한을 적은 요청을 `409 session_read_only`로 거절한다. 예전에 높은 권한으로 저장된 대화도 같다. 읽기 전용으로 바꾸는 요청, 제목 같은 다른 값만 바꾸는 요청은 전과 같다. 오류 코드는 되돌리기 거절이 이미 쓰는 것을 그대로 쓴다. 두 대화에서 권한을 적지 않고 포크하면 새 대화가 읽기 전용으로 시작한다. 권한을 직접 적은 포크와 보통 대화의 포크는 전과 같다. 권한과 자동 동작은 늘지 않는다. 소유자가 2026-12-23에 세 문장을 승인했다. 닿는 패키지: `af-desk-db`(`models.rs`, `write_sessions.rs`), `af-desk-server`(`policy_shadow.rs`, `routes_batch3/sessions_inbox_orch.rs`).
+
+### 2026-12-25 · #3380 워크플로의 동시 고치기 (`§26.11`)
+
+소유자 승인(2026-12-25)에 따라 봇 워크플로를 고칠 때 선택 값 `expectedVersion`·`expectedSha256`을 받는다. 둘이 함께 고치면 나중 것이 앞의 것을 덮었기 때문이다. 값을 보내지 않는 앱은 전과 같다. 적용 대상은 `af-desk-db-bots`(`af-desk-db`)와 봇 워크플로 화면이다.
 
 ### 2026-12-25 · #2854 줄 서 있는 요청에도 낮춘 권한 상한을 적용
 

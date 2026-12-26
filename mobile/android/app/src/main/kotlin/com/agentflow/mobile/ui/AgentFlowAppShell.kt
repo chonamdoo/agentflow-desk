@@ -26,6 +26,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
@@ -151,6 +152,24 @@ internal fun HomeUiState.actionScope(reported: String): String = when {
     else -> reported
 }
 
+internal fun navigateToQaDetail(
+    backStack: MutableList<NavKey>,
+    target: AppDestination.QaDetail,
+    clearToHomeList: Boolean,
+    onRefreshSameTop: (AppDestination.QaDetail) -> Unit,
+) {
+    val sameTop = backStack.lastOrNull() == target
+    if (clearToHomeList) {
+        backStack.clear()
+        backStack.add(AppDestination.Home)
+        backStack.add(AppDestination.QaList)
+        backStack.add(target)
+    }
+    if (sameTop) {
+        onRefreshSameTop(target)
+    }
+}
+
 @Composable
 fun AgentFlowAppShell(
     incomingPairingUri: String?,
@@ -191,6 +210,7 @@ fun AgentFlowAppShell(
     val botParityViewModel: BotParityViewModel = hiltViewModel()
     val sessionParityViewModel: SessionParityViewModel = hiltViewModel()
     val afParityViewModel: AfParityViewModel = hiltViewModel()
+    val liveSurfaceViewModel: com.agentflow.mobile.viewmodel.LiveSurfaceViewModel = hiltViewModel()
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
 
@@ -277,11 +297,39 @@ fun AgentFlowAppShell(
             notificationsViewModel.onSnapshotRefreshed()
         }
     }
+    LaunchedEffect(snapshot, homeState.activeHost?.id, homeState.errorMessage, homeState.authExpired, homeState.connectionLost) {
+        val host = homeState.activeHost
+        if (snapshot != null && host != null && homeState.errorMessage == null && !homeState.authExpired && !homeState.connectionLost) {
+            val validSessionIds = snapshot.knownSessionIds
+                ?: snapshot.projects.flatMap { it.sessions }.mapTo(mutableSetOf()) { it.sessionId }
+            workspace.prunePins(host, validSessionIds)
+        }
+    }
 
     LaunchedEffect(haltState.estop.active) { personalAssistantViewModel.onEstopChanged(haltState.estop.active) }
     LaunchedEffect(settingsViewModel) {
         settingsViewModel.estopChanges.collect { active ->
             personalAssistantViewModel.onEstopChanged(active)
+            homeViewModel.refresh()
+        }
+    }
+    LaunchedEffect(settingsViewModel, schedulesViewModel, botParityViewModel) {
+        settingsViewModel.realtimeEvents.collect { event ->
+            schedulesViewModel.onRealtimeEvent(event)
+            botParityViewModel.onRealtimeEvent(event)
+            when (event) {
+                is com.agentflow.mobile.core.model.DeskRealtimeEvent.InboxChanged,
+                is com.agentflow.mobile.core.model.DeskRealtimeEvent.SessionDeleted,
+                is com.agentflow.mobile.core.model.DeskRealtimeEvent.ProjectUpdated,
+                is com.agentflow.mobile.core.model.DeskRealtimeEvent.SettingsUpdated,
+                is com.agentflow.mobile.core.model.DeskRealtimeEvent.ProvidersUpdated,
+                -> homeViewModel.refresh()
+                else -> Unit
+            }
+        }
+    }
+    LaunchedEffect(settingsViewModel) {
+        settingsViewModel.reconnectResyncs.collect {
             homeViewModel.refresh()
         }
     }
@@ -321,39 +369,44 @@ fun AgentFlowAppShell(
 
     LaunchedEffect(incomingQaAnchor) {
         val anchor = incomingQaAnchor ?: return@LaunchedEffect
-        qaViewModel.openDetail(
+        val target = AppDestination.QaDetail(
             afRun = anchor.afRun,
             requestId = anchor.requestId,
             attempt = anchor.attempt,
-            platform = anchor.platform,
+            platform = anchor.platform?.wire,
         )
-        backStack.clear()
-        backStack.add(AppDestination.Home)
-        backStack.add(AppDestination.QaList)
-        backStack.add(
-            AppDestination.QaDetail(
-                afRun = anchor.afRun,
-                requestId = anchor.requestId,
-                attempt = anchor.attempt,
-                platform = anchor.platform?.wire,
-            ),
-        )
+        navigateToQaDetail(backStack, target, clearToHomeList = true) { detail ->
+            qaViewModel.openDetail(
+                afRun = detail.afRun,
+                requestId = detail.requestId,
+                attempt = detail.attempt,
+                platform = QaPlatform.fromWire(detail.platform),
+            )
+        }
         onQaAnchorConsumed()
     }
 
     LaunchedEffect(incomingNotificationRoute) {
         val route = incomingNotificationRoute ?: return@LaunchedEffect
         val target = route.request.target
-        if (target is com.agentflow.mobile.core.model.NotificationDeepLinkTarget.QaDetail) {
-            val anchor = target.anchor
-            qaViewModel.openDetail(
+        val qaTarget = (target as? com.agentflow.mobile.core.model.NotificationDeepLinkTarget.QaDetail)?.anchor?.let { anchor ->
+            AppDestination.QaDetail(
                 afRun = anchor.afRun,
                 requestId = anchor.requestId,
                 attempt = anchor.attempt,
-                platform = anchor.platform,
+                platform = anchor.platform?.wire,
             )
         }
+        val sameQaTop = qaTarget != null && backStack.lastOrNull() == qaTarget
         dispatch(ShellAction.Notification(target))
+        if (sameQaTop) {
+            qaViewModel.openDetail(
+                afRun = qaTarget.afRun,
+                requestId = qaTarget.requestId,
+                attempt = qaTarget.attempt,
+                platform = QaPlatform.fromWire(qaTarget.platform),
+            )
+        }
         onNotificationTargetConsumed()
         if (route.requiresOnlineVerification) {
             snackbarHostState.showAgentFlowSnackbar(
@@ -511,10 +564,12 @@ fun AgentFlowAppShell(
     val resolvedDevicePrefs = devicePrefs ?: remember(prefsContext) { DevicePrefs(prefsContext.applicationContext) }
     val recordLastConversation: (String, String) -> Unit = { sessionId, projectName ->
         val hostId = activeHost?.id
-        val projectId = snapshot?.projects.orEmpty().firstOrNull { project ->
+        val matchedProject = snapshot?.projects.orEmpty().firstOrNull { project ->
             project.sessions.any { it.sessionId == sessionId }
-        }?.projectId ?: snapshot?.projects.orEmpty().firstOrNull { it.name == projectName }?.projectId
-        if (!hostId.isNullOrBlank() && !projectId.isNullOrBlank()) {
+        }
+        val matchedSession = matchedProject?.sessions?.firstOrNull { it.sessionId == sessionId }
+        val projectId = matchedProject?.projectId ?: snapshot?.projects.orEmpty().firstOrNull { it.name == projectName }?.projectId
+        if (!hostId.isNullOrBlank() && !projectId.isNullOrBlank() && matchedSession?.isSideChat != true) {
             resolvedDevicePrefs.setLastConversation(hostId, projectId, sessionId)
         }
     }
@@ -585,6 +640,9 @@ fun AgentFlowAppShell(
         val authJustExpired = homeState.authExpired && !lastAuthExpired
         if (lastHost != activeHost || homeState.authExpired) {
             if (hostIdentityChanged || authJustExpired) {
+                if (hostIdentityChanged) {
+                    showCreateRoomSheet = false
+                }
                 briefingViewModel.resetConnection()
                 botLiveViewModel.resetConnection()
                 projectSessionViewModel.resetConnection()
@@ -612,7 +670,11 @@ fun AgentFlowAppShell(
         }
 
     val workspaceSnapshot = snapshot?.takeIf { realtimeConnected }
-    val projectTabSelection = key(activeHost?.id, realtimeConnected, backStack.firstOrNull() == AppDestination.Projects()) {
+    val projectTabSelection = key(
+        activeHost?.id,
+        activeHost?.pairedAtEpochMs,
+        backStack.firstOrNull() == AppDestination.Projects(),
+    ) {
         rememberSaveable { mutableStateOf<String?>(null) }
     }
     val directoryHost = activeHost?.takeIf {
@@ -624,12 +686,23 @@ fun AgentFlowAppShell(
             effectiveHostStatus?.mode != com.agentflow.mobile.core.model.HostMode.QUARANTINE &&
             effectiveHostStatus?.mode != com.agentflow.mobile.core.model.HostMode.ADOPTING
     }
+    val refreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? =
+        remember(activeHost, allowEdit, workspace) {
+            if (activeHost != null && allowEdit) {
+                { ids, names -> workspace.refreshProviderModels(activeHost, ids, names) }
+            } else {
+                null
+            }
+        }
     val composerDirectorySource = remember(directoryHost, usageViewModel) {
         directoryHost?.let { host ->
             com.agentflow.mobile.ui.components.ComposerDirectorySource(
                 hostId = host.id,
                 baseUrl = host.baseUrl,
                 pairedAt = host.pairedAtEpochMs,
+                cached = { target, skills ->
+                    usageViewModel.cachedComposerDirectory(host, target, skills)
+                },
             ) { target, skills ->
                 usageViewModel.composerDirectory(host, target, skills)
             }
@@ -786,7 +859,10 @@ fun AgentFlowAppShell(
                             onLoadModels = briefingViewModel::loadModels,
                             onRecentSessionLogin = briefingViewModel::recentSessionLogin,
                             onReadMaterial = briefingViewModel::recentProjectMaterial,
+                            onReadMaterialResult = briefingViewModel::recentProjectMaterialResult,
+                            onCachedMaterial = briefingViewModel::cachedProjectMaterial,
                             onSelectModel = briefingViewModel::selectModel,
+                            onRefreshModels = refreshModels,
                             projects = activeProjects,
                             onSelectProjectTarget = { targetId ->
                                 engageHome()
@@ -857,7 +933,9 @@ fun AgentFlowAppShell(
                 entry<AppDestination.Search> {
                     if (activeHost != null && snapshot != null && realtimeConnected) {
                         key(activeHost.id) {
-                            TranscriptSearchScreen(activeHost, snapshot.projects, workspace, ::pop, openSession)
+                            TranscriptSearchScreen(activeHost, snapshot.projects, workspace, ::pop, openSession) { id, name, item ->
+                                push(AppDestination.ProjectSession(id, name, item))
+                            }
                         }
                     } else {
                         androidx.compose.foundation.layout.Column {
@@ -899,7 +977,16 @@ fun AgentFlowAppShell(
                         onResumeSession = sessionRecoveryViewModel::resume,
                     )
                     }
-                    if (route.start == ProjectStart.CHANGES || activeHost == null || workspaceSnapshot == null) {
+                    var hasOpenProjectForm by remember(activeHost?.id) { mutableStateOf(false) }
+                    LaunchedEffect(realtimeConnected, hasOpenProjectForm, route.start) {
+                        if (route.start == ProjectStart.LIST && !realtimeConnected && !hasOpenProjectForm) {
+                            projectTabSelection.value = null
+                        }
+                    }
+                    val workspaceDisplaySnapshot = workspaceSnapshot ?: snapshot?.takeIf {
+                        activeHost != null && homeState.authExpired && hasOpenProjectForm
+                    }
+                    if (route.start == ProjectStart.CHANGES || activeHost == null || workspaceDisplaySnapshot == null) {
                         if (route.start == ProjectStart.LIST) evidence()
                         else Column(Modifier.fillMaxSize()) {
                             BackHeader(onBack = ::pop)
@@ -914,7 +1001,7 @@ fun AgentFlowAppShell(
                             MobileQuickMenuSheet(
                                 statusPill = null,
                                 initiallyRecent = initial == ProjectDrawer.RECENT,
-                                projects = workspaceSnapshot.projects,
+                                projects = workspaceDisplaySnapshot.projects,
                                 onSearch = { dismiss(); push(AppDestination.Search) },
                                 onSession = { project, session -> dismiss(); openSession(session.sessionId, project.name) },
                                 onOpenApprovals = { dismiss(); selectTab(TopLevelTab.APPROVALS) },
@@ -927,7 +1014,7 @@ fun AgentFlowAppShell(
                                 disabled = briefingState.isSending,
                                 unreadCount = unread,
                                 pendingQaCount = qaState.pendingApprovalCount,
-                                estopActive = workspaceSnapshot.estop.active,
+                                estopActive = workspaceDisplaySnapshot.estop.active,
                                 onDismiss = ::dismiss,
                                 onOpenProjects = { dismiss(); selection.value = null },
                                 onOpenQaList = { dismiss(); qaViewModel.loadRequests(); push(AppDestination.QaList) },
@@ -947,8 +1034,8 @@ fun AgentFlowAppShell(
                             selected = selection.value,
                             onSelectProject = { selection.value = it },
                             host = activeHost,
-                            snapshot = workspaceSnapshot,
-                            online = homeState.errorMessage == null,
+                            snapshot = workspaceDisplaySnapshot,
+                            online = homeState.errorMessage == null && !homeState.authExpired,
                             scope = actionScope,
                             workspace = workspace,
                             onRefresh = homeViewModel::refresh,
@@ -958,6 +1045,14 @@ fun AgentFlowAppShell(
                                 selectTab(TopLevelTab.HOME)
                             },
                             onSession = openSession,
+                            onOpenArchivedSession = { archived, projectName ->
+                                projectSessionViewModel.openSession(
+                                    sessionId = archived.sessionId,
+                                    projectName = projectName,
+                                    cachedSession = archived,
+                                )
+                                push(AppDestination.ProjectSession(archived.sessionId, projectName))
+                            },
                             onEvidence = { push(AppDestination.EvidenceDetail(it)) },
                             onModels = projectSessionViewModel::loadModels,
                             onBack = ::pop,
@@ -968,7 +1063,11 @@ fun AgentFlowAppShell(
                                 emptyMap()
                             },
                             onAddProjectAf = afParityViewModel::addProjectAwait,
+                            onCreateEmptyProject = afParityViewModel::createEmptyProjectAwait,
                             lastReadEpochMs = lastRead,
+                            authExpired = homeState.authExpired,
+                            onReconnect = { push(AppDestination.Pairing) },
+                            onFormVisibilityChange = { hasOpenProjectForm = it },
                         )
                     }
                 }
@@ -978,11 +1077,14 @@ fun AgentFlowAppShell(
                             project.sessions.firstOrNull { it.sessionId == key.sessionId }?.let { project to it }
                         }
                     }
-                    LaunchedEffect(key.sessionId) {
+                    LaunchedEffect(key.sessionId, key.focusItemId) {
+                        val existingSession = projectSessionViewModel.state.value.session
+                            ?.takeIf { projectSessionViewModel.state.value.sessionId == key.sessionId }
                         projectSessionViewModel.openSession(
                             sessionId = key.sessionId,
                             projectName = cachedMatch?.first?.name ?: key.projectName,
-                            cachedSession = cachedMatch?.second,
+                            cachedSession = cachedMatch?.second ?: existingSession,
+                            focusItemId = key.focusItemId,
                         )
                     }
                     FollowSessionToolApprovals(
@@ -992,11 +1094,42 @@ fun AgentFlowAppShell(
                         projectSessionViewModel.toolApprovalChanges,
                         sessionParityViewModel,
                     )
+                    val liveSurfaceState by liveSurfaceViewModel.state.collectAsStateWithLifecycle()
+                    val liveSurfaceFrame by liveSurfaceViewModel.frameBytes.collectAsStateWithLifecycle()
+                    val liveSurfaceAvailable = snapshot?.liveSurfaceAvailable == true
+                    var liveSurfaceInitialSyncSkipped by remember(key.sessionId) { mutableStateOf(true) }
+                    LaunchedEffect(key.sessionId, liveSurfaceAvailable, allowEdit) {
+                        liveSurfaceViewModel.attachSession(
+                            sessionId = key.sessionId,
+                            available = liveSurfaceAvailable,
+                            isReadOnly = !allowEdit,
+                        )
+                    }
+                    LaunchedEffect(
+                        key.sessionId,
+                        liveSurfaceAvailable,
+                        projectSessionState.messages.size,
+                        projectSessionState.session?.updatedAt,
+                    ) {
+                        if (liveSurfaceInitialSyncSkipped) {
+                            liveSurfaceInitialSyncSkipped = false
+                            return@LaunchedEffect
+                        }
+                        if (liveSurfaceAvailable && liveSurfaceState.sessionId == key.sessionId) {
+                            liveSurfaceViewModel.refreshSurfaces()
+                        }
+                    }
                     DisposableEffect(lifecycle, key.sessionId) {
                         val observer = LifecycleEventObserver { _, event ->
                             when (event) {
-                                Lifecycle.Event.ON_START -> projectSessionViewModel.setVisible(key.sessionId, true)
-                                Lifecycle.Event.ON_STOP -> projectSessionViewModel.setVisible(key.sessionId, false)
+                                Lifecycle.Event.ON_START -> {
+                                    projectSessionViewModel.setVisible(key.sessionId, true, key.focusItemId)
+                                    liveSurfaceViewModel.onAppForegrounded()
+                                }
+                                Lifecycle.Event.ON_STOP -> {
+                                    projectSessionViewModel.setVisible(key.sessionId, false)
+                                    liveSurfaceViewModel.onAppBackgrounded()
+                                }
                                 else -> Unit
                             }
                         }
@@ -1004,8 +1137,10 @@ fun AgentFlowAppShell(
                         onDispose {
                             lifecycle.removeObserver(observer)
                             projectSessionViewModel.closeSession(key.sessionId)
+                            liveSurfaceViewModel.detachSession(key.sessionId)
                         }
                     }
+                    FollowNewSession(projectSessionState, key.sessionId, backStack) { homeViewModel.refresh() }
                     val sessionSynced = projectSessionState.sessionId == key.sessionId
                     val sessionOffline = homeState.isHostOffline ||
                         projectSessionState.isConnectionLost ||
@@ -1023,6 +1158,7 @@ fun AgentFlowAppShell(
                         authExpired = homeState.authExpired,
                         isOffline = sessionOffline,
                         sessionSynced = sessionSynced,
+                        focusItemId = key.focusItemId,
                         onEditInput = projectSessionViewModel::editInput,
                         onAddAttachment = projectSessionViewModel::addAttachment,
                         onRemoveAttachment = projectSessionViewModel::removeAttachment,
@@ -1032,9 +1168,11 @@ fun AgentFlowAppShell(
                         onInterrupt = { projectSessionViewModel.interruptTurn(key.sessionId) },
                         onLoadModels = projectSessionViewModel::loadModels,
                         onSelectModel = projectSessionViewModel::selectModel,
+                        onRefreshModels = refreshModels,
                         onRetry = {
                             homeViewModel.refresh()
                             projectSessionViewModel.refresh()
+                            liveSurfaceViewModel.refreshSurfaces()
                         },
                         onBack = ::pop,
                         onReconnect = { push(AppDestination.Pairing) },
@@ -1047,10 +1185,29 @@ fun AgentFlowAppShell(
                         hostResourcesState = hostResourcesState,
                         currentProjectId = currentHostProjectId,
                         onOpenHostResourcesSheet = hostResourcesViewModel::openSheet,
+                        sideChatAvailable = snapshot?.sideChatAvailable == true,
+                        providerSupportsReadOnly = snapshot?.providers?.entry(
+                            projectSessionState.session?.provider ?: cachedMatch?.second?.provider,
+                        )?.supportsReadOnly == true,
+                        onOpenSideChat = { prefill ->
+                            val allSessions = snapshot?.projects.orEmpty().flatMap { it.sessions }
+                            projectSessionViewModel.syncSideChatHistory(allSessions)
+                            projectSessionViewModel.openSideChat(prefill)
+                        },
+                        onCloseSideChat = projectSessionViewModel::closeSideChat,
+                        onEditSideChatDraft = projectSessionViewModel::editSideChatDraft,
+                        onSelectSideChat = projectSessionViewModel::selectSideChat,
+                        onNewSideChatQuestion = projectSessionViewModel::startNewSideChatQuestion,
+                        onSendSideChat = projectSessionViewModel::sendSideChatQuestion,
+                        followupsEnabled = prefs.followUps && (snapshot?.followupsEnabled ?: true),
+                        followupsSendOnClick = snapshot?.followupsSendOnClick ?: false,
+                        onSendFollowup = projectSessionViewModel::sendFollowup,
                         compactAction = {
                             SessionCompactAction(
                                 enabled = allowEdit && sessionSynced && !sessionOffline &&
-                                    snapshot?.estop?.active != true,
+                                    snapshot?.estop?.active != true &&
+                                    projectSessionState.session != null &&
+                                    projectSessionState.session?.isArchived != true,
                                 isCompacting = sessionParityState.isCompacting,
                                 noticeMessage = sessionParityState.noticeMessage,
                                 errorMessage = sessionParityState.compactError,
@@ -1087,6 +1244,76 @@ fun AgentFlowAppShell(
                         } else {
                             null
                         },
+                        liveSurfaceChipSlot = if (liveSurfaceState.sessionId == key.sessionId && liveSurfaceAvailable) {
+                            {
+                                com.agentflow.mobile.ui.components.LiveSurfaceChip(
+                                    state = liveSurfaceState,
+                                    onOpen = { liveSurfaceViewModel.openOverlay() },
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        liveSurfaceOverlaySlot = if (liveSurfaceState.sessionId == key.sessionId && liveSurfaceState.isOpen) {
+                            {
+                                val captureScope = androidx.compose.runtime.rememberCoroutineScope()
+                                com.agentflow.mobile.ui.components.LiveSurfaceMirrorOverlay(
+                                    state = liveSurfaceState,
+                                    frameBytes = liveSurfaceFrame,
+                                    onClose = liveSurfaceViewModel::closeOverlay,
+                                    onSwitchSurface = liveSurfaceViewModel::switchSurface,
+                                    onReconnect = liveSurfaceViewModel::reconnect,
+                                    onClaimControl = liveSurfaceViewModel::claimControl,
+                                    onReleaseControl = liveSurfaceViewModel::releaseControl,
+                                    onTap = liveSurfaceViewModel::sendTap,
+                                    onSwipe = liveSurfaceViewModel::sendSwipe,
+                                    onKey = liveSurfaceViewModel::sendKey,
+                                    onToggleTextInput = liveSurfaceViewModel::setTextInputOpen,
+                                    onEditTextDraft = liveSurfaceViewModel::editTextDraft,
+                                    onSubmitText = { composing -> liveSurfaceViewModel.submitTextInput(composing) },
+                                    onCaptureScreenshot = {
+                                        val bytes = liveSurfaceFrame
+                                        val activeId = liveSurfaceState.activeSurfaceId ?: "screen"
+                                        val isJpeg = liveSurfaceState.latestFrameHeader?.codec ==
+                                            com.agentflow.mobile.core.model.LiveSurfaceFrameCodec.JPEG
+                                        val extension = if (isJpeg) "jpg" else "png"
+                                        val mimeType = if (isJpeg) "image/jpeg" else "image/png"
+                                        val currentAttachments = projectSessionState.attachments
+                                        val maxAttachments = com.agentflow.mobile.core.model.ChatAttachmentDraft.MAX_ATTACHMENTS
+                                        val maxSingle = com.agentflow.mobile.core.model.ChatAttachmentDraft.MAX_SINGLE_BYTES
+                                        val maxTotal = com.agentflow.mobile.core.model.ChatAttachmentDraft.MAX_TOTAL_BYTES
+                                        when {
+                                            bytes == null || bytes.isEmpty() ->
+                                                liveSurfaceViewModel.reportScreenshotResult(false, "첨부할 화면이 아직 없어요.")
+                                            bytes.size.toLong() > maxSingle ->
+                                                liveSurfaceViewModel.reportScreenshotResult(false, "화면 크기가 8MB를 넘어 첨부할 수 없어요.")
+                                            currentAttachments.size >= maxAttachments ->
+                                                liveSurfaceViewModel.reportScreenshotResult(false, "첨부 파일은 최대 ${maxAttachments}개까지 넣을 수 있어요.")
+                                            currentAttachments.sumOf { it.sizeBytes } + bytes.size.toLong() > maxTotal ->
+                                                liveSurfaceViewModel.reportScreenshotResult(false, "전체 첨부 용량이 12MB를 넘어 넣을 수 없어요.")
+                                            else -> captureScope.launch {
+                                                val encoded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                                                    android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                                                }
+                                                projectSessionViewModel.addAttachment(
+                                                    com.agentflow.mobile.core.model.ChatAttachmentDraft(
+                                                        id = "live-cap-${System.currentTimeMillis()}",
+                                                        name = "live-surface-$activeId.$extension",
+                                                        mimeType = mimeType,
+                                                        dataBase64 = encoded,
+                                                        sizeBytes = bytes.size.toLong(),
+                                                    ),
+                                                )
+                                                liveSurfaceViewModel.reportScreenshotResult(true, "현재 화면을 대화 첨부에 넣었어요.")
+                                            }
+                                        }
+                                    },
+                                    onFrameRendered = liveSurfaceViewModel::acknowledgeFrame,
+                                )
+                            }
+                        } else {
+                            null
+                        },
                     )
                 }
                 entry<AppDestination.Bots> {
@@ -1119,7 +1346,6 @@ fun AgentFlowAppShell(
                             push(AppDestination.BotCatalog)
                         },
                         onOpenSchedules = {
-                            schedulesViewModel.refresh()
                             push(AppDestination.Schedules)
                         },
                         onOpenHealthStudio = {
@@ -1128,7 +1354,9 @@ fun AgentFlowAppShell(
                         onOpenRoom = { room ->
                             push(AppDestination.RoomThread(room.roomId))
                         },
-                        onCreateRoomClick = { showCreateRoomSheet = true },
+                        onCreateRoomClick = {
+                            if (!homeState.authExpired) showCreateRoomSheet = true
+                        },
                         canCreateRoom = canCreateRoom,
                         resumableSessions = recoveryState.sessions,
                         resumingSessionIds = recoveryState.resumingIds,
@@ -1287,7 +1515,7 @@ fun AgentFlowAppShell(
                         }
                     }
                     DisposableEffect(Unit) {
-                        personalAssistantViewModel.onScreenVisible()
+                        personalAssistantViewModel.onScreenVisible(triggerRefresh = false)
                         onDispose {
                             personalAssistantViewModel.onScreenHidden()
                         }
@@ -1358,6 +1586,12 @@ fun AgentFlowAppShell(
                             }
                         },
                         onBack = ::pop,
+                        writable = allowEdit,
+                        busyIds = notificationsState.busyIds,
+                        actionError = notificationsState.actionError,
+                        onResolve = { id, status ->
+                            notificationsViewModel.resolveItem(id, status) { homeViewModel.refresh() }
+                        },
                     )
                 }
                 entry<AppDestination.GlobalHalt> {
@@ -1516,10 +1750,9 @@ fun AgentFlowAppShell(
                     val onDiscardQa = remember(qaViewModel) {
                         { req: com.agentflow.mobile.core.model.QaRequest -> qaViewModel.discard(req.requestId) }
                     }
-                    val onOpenQaDetail = remember(qaViewModel, backStack) {
+                    val onOpenQaDetail = remember(backStack) {
                         { req: com.agentflow.mobile.core.model.QaRequest ->
                             val latestAttempt = req.attemptNumbers().maxOrNull()
-                            qaViewModel.openDetail(req.afRun, req.requestId, latestAttempt)
                             push(AppDestination.QaDetail(req.afRun, req.requestId, latestAttempt))
                         }
                     }
@@ -1534,8 +1767,25 @@ fun AgentFlowAppShell(
                             .map { it.blockId }
                             .distinct()
                     }
+                    val crossProjectBlocked = com.agentflow.mobile.viewmodel.isCrossProjectBot(
+                        botProjectId = bot?.projectId,
+                        currentHostProjectId = currentHostProjectId,
+                    )
                     LaunchedEffect(activeHost, key.botId) {
                         botParityViewModel.bind(activeHost, key.botId)
+                    }
+                    LaunchedEffect(
+                        activeHost,
+                        key.botId,
+                        snapshot?.estop?.active,
+                        crossProjectBlocked,
+                        effectiveHostStatus?.mode,
+                    ) {
+                        botParityViewModel.updateDashboardGuards(
+                            estopActive = snapshot?.estop?.active == true,
+                            crossProjectBlocked = crossProjectBlocked,
+                            hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                        )
                     }
                     LaunchedEffect(key.botId, checklistBlockIds) {
                         botParityViewModel.syncChecklistBlockIds(checklistBlockIds)
@@ -1558,6 +1808,7 @@ fun AgentFlowAppShell(
                         onToggleDeepDrill = botLiveViewModel::toggleDeepDrill,
                         onLoadModels = botLiveViewModel::loadChatModels,
                         onSelectModel = botLiveViewModel::selectChatModel,
+                        onRefreshModels = refreshModels,
                         canToggleMcp = allowEdit,
                         onToggleMcpInstall = onToggleMcp,
                         onOpenApproval = onOpenApproval,
@@ -1599,6 +1850,10 @@ fun AgentFlowAppShell(
                                     onPageVisible = botParityViewModel::pageVisible,
                                     onRevokePage = botParityViewModel::revokePage,
                                     onConfirmDashboard = { sha -> botParityViewModel.confirmDashboard(sha) },
+                                    onPreviewDashboard = botParityViewModel::previewDashboardGoalAndFirstMilestone,
+                                    onRecordMetric = botParityViewModel::recordMetric,
+                                    onDeleteDashboard = botParityViewModel::deleteDashboard,
+                                    onRestoreDashboard = botParityViewModel::restoreDashboard,
                                     onConfirmDecision = botParityViewModel::confirmDecision,
                                     onEditMemoryDraft = botParityViewModel::editMemoryDraft,
                                     onSaveMemoryDraft = botParityViewModel::saveMemoryDraft,
@@ -1606,6 +1861,8 @@ fun AgentFlowAppShell(
                                     onForgetMemory = botParityViewModel::forgetMemory,
                                     onToggleChecklistItem = botParityViewModel::toggleChecklistItem,
                                     onSelectChecklistBlock = botParityViewModel::selectChecklistBlock,
+                                    onRefreshMemory = botParityViewModel::reloadMemory,
+                                    onAdoptLatestMemoryRev = botParityViewModel::adoptLatestMemoryRev,
                                 )
                             }
                         } else {
@@ -1649,7 +1906,6 @@ fun AgentFlowAppShell(
                             push(AppDestination.HealthStudio)
                         },
                         onOpenPersonalAssistant = {
-                            personalAssistantViewModel.refreshAll()
                             push(AppDestination.PersonalAssistant)
                         },
                         onOpenReference = { push(AppDestination.Reference(it)) },
@@ -1671,6 +1927,7 @@ fun AgentFlowAppShell(
                         onSelectConversationAccount = settingsViewModel::selectConversationAccount,
                         projects = snapshot?.projects.orEmpty(),
                         afParityViewModel = afParityViewModel,
+                        realtimeEvents = settingsViewModel.realtimeEvents,
                     )
                 }
                 entry<AppDestination.Reference> { key ->
@@ -1703,14 +1960,13 @@ fun AgentFlowAppShell(
                         onOpenHostDetail = { push(AppDestination.HostModeDetail) },
                         onOpenRequest = { req ->
                             val latestAttempt = req.attemptNumbers().maxOrNull()
-                            qaViewModel.openDetail(req.afRun, req.requestId, latestAttempt)
                             push(AppDestination.QaDetail(req.afRun, req.requestId, latestAttempt))
                         },
                         onBack = ::pop,
                     )
                 }
                 entry<AppDestination.QaDetail> { key ->
-                    LaunchedEffect(key.requestId, key.attempt) {
+                    LaunchedEffect(key.afRun, key.requestId, key.attempt, key.platform) {
                         qaViewModel.openDetail(
                             afRun = key.afRun,
                             requestId = key.requestId,
@@ -1838,20 +2094,24 @@ fun AgentFlowAppShell(
             currentProjectId = currentHostProjectId,
             onDismiss = hostResourcesViewModel::closeSheet,
         )
-    }
-
-    if (showCreateRoomSheet) {
-        val installedBots = remember(snapshot?.bots) {
-            snapshot?.bots.orEmpty().toImmutableList()
+        if (showCreateRoomSheet) {
+            val installedBots = remember(snapshot?.bots) {
+                snapshot?.bots.orEmpty().toImmutableList()
+            }
+            CreateRoomSheet(
+                installedBots = installedBots,
+                isCreating = roomThreadState.isCreating,
+                onDismiss = { showCreateRoomSheet = false },
+                onCreate = { name, botIds, mode ->
+                    roomThreadViewModel.createRoom(name = name, botIds = botIds, mode = mode)
+                },
+                authExpired = homeState.authExpired,
+                onReconnect = {
+                    showCreateRoomSheet = false
+                    push(AppDestination.Pairing)
+                },
+            )
         }
-        CreateRoomSheet(
-            installedBots = installedBots,
-            isCreating = roomThreadState.isCreating,
-            onDismiss = { showCreateRoomSheet = false },
-            onCreate = { name, botIds, mode ->
-                roomThreadViewModel.createRoom(name = name, botIds = botIds, mode = mode)
-            },
-        )
     }
 }
 

@@ -2,9 +2,11 @@ package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.CompletionCheckUsage
 import com.agentflow.mobile.core.model.CompletionCheckUsageFailure
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
+import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
@@ -23,6 +25,8 @@ import com.agentflow.mobile.core.network.dto.BotChatSendResponseDto
 import com.agentflow.mobile.core.network.dto.BotRunCreatedDto
 import com.agentflow.mobile.core.network.dto.BotRunPromptRequestDto
 import com.agentflow.mobile.core.network.dto.BotRunPromptResponseDto
+import com.agentflow.mobile.core.network.dto.DiffRequestDto
+import com.agentflow.mobile.core.network.dto.DiffResultDto
 import com.agentflow.mobile.core.network.dto.EstopReleaseChallengeResponseDto
 import com.agentflow.mobile.core.network.dto.EstopRequestDto
 import com.agentflow.mobile.core.network.dto.EstopResponseDto
@@ -892,6 +896,52 @@ class HostFeatureRepositoriesTest {
     }
 
     @Test
+    fun revokeCurrentTreats401AsAlreadyRevokedAndRemovesProfile() = runTest {
+        val api = object : StubApiService() {
+            override suspend fun revokeCurrentDevice(): Response<RevokeDeviceResponseDto> =
+                Response.error(401, """{"error":{"code":"unauthorized"}}""".toResponseBody())
+        }
+        val host = FakeHostRepository()
+        val repo = DeviceRepositoryImpl(host, api)
+        assertTrue(repo.revokeCurrent().isSuccess)
+        assertEquals(listOf("pair-desk"), host.removed)
+    }
+
+    @Test
+    fun evidenceRepositoryTreatsSessionFileEvidenceUnavailable409AsEmptyWithoutError() = runTest {
+        var errorCode = "session_file_evidence_unavailable"
+        val api = object : StubApiService() {
+            override suspend fun getSessionDiff(
+                sessionId: String,
+                request: DiffRequestDto,
+            ): Response<DiffResultDto> =
+                Response.error(
+                    409,
+                    """{"error":{"code":"$errorCode","message":"unavailable"}}""".toResponseBody("application/json".toMediaType()),
+                )
+        }
+        val repo = EvidenceRepositoryImpl(FakeHostRepository(), api)
+        val target = EvidenceTarget(
+            runId = "run-1",
+            projectId = "proj-1",
+            title = "증거 테스트",
+            cardState = CardState.WORKING,
+            sessionId = "sess-1",
+            headSha = null,
+            actions = emptyList(),
+        )
+
+        val empty = repo.loadEvidence(target).getOrThrow()
+        assertTrue(empty.files.isEmpty())
+        assertNull(empty.diffUnavailableReason)
+
+        errorCode = "other_conflict"
+        val conflict = repo.loadEvidence(target).getOrThrow()
+        assertTrue(conflict.files.isEmpty())
+        assertEquals("Diff를 불러오지 못했습니다 (HTTP 409).", conflict.diffUnavailableReason)
+    }
+
+    @Test
     fun pushRegistrationSendsAnFcmTokenAndReportsWhetherTheServerCanPush() = runTest {
         var sent: PushTokenRequestDto? = null
         val api = object : StubApiService() {
@@ -1452,5 +1502,71 @@ class HostFeatureRepositoriesTest {
         }
         val repo = BotChatRepositoryImpl(hosts, api, registry)
         assertTrue(repo.stopConversation("bot-1", "conv-1").isFailure)
+    }
+
+    @Test
+    fun composerDirectoryCacheClearsOnHostSwitchScopeChangeAnd401() = runTest {
+        MockWebServer().use { first ->
+            MockWebServer().use { second ->
+                val hosts = FakeHostRepository()
+                val hostA = requireNotNull(hosts.activeProfile.value).copy(
+                    id = "host-a",
+                    baseUrl = first.url("/").toString().trimEnd('/'),
+                    pairedAtEpochMs = 1_000L,
+                    scope = "mobile:standard",
+                )
+                val hostB = hostA.copy(
+                    id = "host-b",
+                    baseUrl = second.url("/").toString().trimEnd('/'),
+                    pairedAtEpochMs = 2_000L,
+                )
+                hosts.activeProfile.value = hostA
+                val registry = ActiveHostRegistry().apply {
+                    update(hostA.baseUrl, "token-a", hostA.id, hostA.pairedAtEpochMs)
+                }
+                val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+                val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+                val repo = UsageRepositoryImpl(hosts, api, registry)
+
+                first.enqueue(MockResponse().setBody("""[{"name":"skill-a","description":"A","kind":"skill"}]"""))
+                assertEquals(
+                    listOf("skill-a"),
+                    repo.composerDirectory(hostA, ComposerDirectoryTarget.Home, skills = true).getOrThrow(),
+                )
+                assertEquals(
+                    listOf("skill-a"),
+                    repo.cachedComposerDirectory(hostA, ComposerDirectoryTarget.Home, skills = true),
+                )
+                assertNull(
+                    repo.cachedComposerDirectory(
+                        hostA.copy(scope = "mobile:readonly"),
+                        ComposerDirectoryTarget.Home,
+                        skills = true,
+                    ),
+                )
+
+                registry.update(hostB.baseUrl, "token-b", hostB.id, hostB.pairedAtEpochMs)
+                hosts.activeProfile.value = hostB
+                assertNull(repo.cachedComposerDirectory(hostA, ComposerDirectoryTarget.Home, skills = true))
+                assertNull(repo.cachedComposerDirectory(hostB, ComposerDirectoryTarget.Home, skills = true))
+
+                second.enqueue(MockResponse().setBody("""[{"name":"skill-b","description":"B","kind":"skill"}]"""))
+                assertEquals(
+                    listOf("skill-b"),
+                    repo.composerDirectory(hostB, ComposerDirectoryTarget.Home, skills = true).getOrThrow(),
+                )
+                assertEquals(
+                    listOf("skill-b"),
+                    repo.cachedComposerDirectory(hostB, ComposerDirectoryTarget.Home, skills = true),
+                )
+
+                second.enqueue(MockResponse().setResponseCode(401))
+                assertTrue(
+                    repo.composerDirectory(hostB, ComposerDirectoryTarget.Home, skills = true).exceptionOrNull()
+                        is UnauthorizedSessionException,
+                )
+                assertNull(repo.cachedComposerDirectory(hostB, ComposerDirectoryTarget.Home, skills = true))
+            }
+        }
     }
 }

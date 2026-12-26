@@ -122,6 +122,12 @@ screens! {
         frame: Center,
         required: [Empty, Typical, Dense, LongText, Blocked],
     },
+    InlineReport => {
+        key: "thread.inline-report",
+        entries: fixtures::inline_report::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText, Blocked],
+    },
     ConnectionsOverview => {
         key: "connections.overview",
         entries: fixtures::connections_overview::ENTRIES,
@@ -413,6 +419,36 @@ screens! {
     NaraShell => {
         key: "nara.shell",
         entries: fixtures::nara_parts::SHELL_ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText, Blocked, Busy],
+    },
+    NaraProjects => {
+        key: "nara.projects",
+        entries: fixtures::nara_projects_bots_rooms::PROJECTS_ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText, Blocked, Busy],
+    },
+    NaraBots => {
+        key: "nara.bots",
+        entries: fixtures::nara_projects_bots_rooms::BOTS_ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText, Blocked, Busy],
+    },
+    NaraRooms => {
+        key: "nara.rooms",
+        entries: fixtures::nara_projects_bots_rooms::ROOMS_ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText, Blocked, Busy],
+    },
+    NaraChat => {
+        key: "nara.chat",
+        entries: fixtures::nara_chat_inbox::CHAT_ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText, Blocked, Busy],
+    },
+    NaraInbox => {
+        key: "nara.inbox",
+        entries: fixtures::nara_chat_inbox::INBOX_ENTRIES,
         frame: Center,
         required: [Typical, Empty, Dense, LongText, Blocked, Busy],
     },

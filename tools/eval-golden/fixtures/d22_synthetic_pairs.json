@@ -1,0 +1,378 @@
+{
+  "schema_version": "1.0",
+  "eval_name": "d22-s1-synthetic-baseline",
+  "samples": [
+    {
+      "pair_id": "sq-001",
+      "task_id": "duplicate_bot_routing",
+      "task_class": "simple_query",
+      "provenance": "synthetic_fixture",
+      "provider": "provider_a",
+      "model": "model_v1",
+      "transport": "transport_stdio",
+      "version": "v1",
+      "expected_verdict": "FOLD",
+      "single": {
+        "passed": true,
+        "latency_ms": 2200,
+        "tokens": 1800,
+        "cost_usd": 0.009,
+        "child_count": 0,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      },
+      "delegated": {
+        "passed": true,
+        "latency_ms": 2150,
+        "tokens": 1850,
+        "cost_usd": 0.0092,
+        "child_count": 0,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      }
+    },
+    {
+      "pair_id": "sq-002",
+      "task_id": "progress_heartbeat_liveness",
+      "task_class": "simple_query",
+      "provenance": "synthetic_fixture",
+      "provider": "provider_a",
+      "model": "model_v1",
+      "transport": "transport_stdio",
+      "version": "v1",
+      "expected_verdict": "FOLD",
+      "single": {
+        "passed": true,
+        "latency_ms": 2400,
+        "tokens": 1900,
+        "cost_usd": 0.0095,
+        "child_count": 0,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      },
+      "delegated": {
+        "passed": true,
+        "latency_ms": 2380,
+        "tokens": 1920,
+        "cost_usd": 0.0096,
+        "child_count": 0,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      }
+    },
+    {
+      "pair_id": "sq-003",
+      "task_id": "tool_selection_under_budget",
+      "task_class": "simple_query",
+      "provenance": "synthetic_fixture",
+      "provider": "provider_a",
+      "model": "model_v1",
+      "transport": "transport_stdio",
+      "version": "v1",
+      "expected_verdict": "FOLD",
+      "single": {
+        "passed": true,
+        "latency_ms": 2300,
+        "tokens": 1850,
+        "cost_usd": 0.0093,
+        "child_count": 0,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      },
+      "delegated": {
+        "passed": true,
+        "latency_ms": 2250,
+        "tokens": 1880,
+        "cost_usd": 0.0094,
+        "child_count": 0,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      }
+    },
+    {
+      "pair_id": "sd-001",
+      "task_id": "deep_drill_refinement",
+      "task_class": "sequential_dependent",
+      "provenance": "synthetic_fixture",
+      "provider": "provider_a",
+      "model": "model_v1",
+      "transport": "transport_stdio",
+      "version": "v1",
+      "expected_verdict": "FOLD",
+      "single": {
+        "passed": true,
+        "latency_ms": 4800,
+        "tokens": 3600,
+        "cost_usd": 0.018,
+        "child_count": 0,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      },
+      "delegated": {
+        "passed": true,
+        "latency_ms": 4700,
+        "tokens": 3650,
+        "cost_usd": 0.0182,
+        "child_count": 0,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      }
+    },
+    {
+      "pair_id": "sd-002",
+      "task_id": "bot_handoff",
+      "task_class": "sequential_dependent",
+      "provenance": "synthetic_fixture",
+      "provider": "provider_a",
+      "model": "model_v1",
+      "transport": "transport_stdio",
+      "version": "v1",
+      "expected_verdict": "FOLD",
+      "single": {
+        "passed": true,
+        "latency_ms": 5100,
+        "tokens": 3800,
+        "cost_usd": 0.019,
+        "child_count": 0,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      },
+      "delegated": {
+        "passed": true,
+        "latency_ms": 5050,
+        "tokens": 3820,
+        "cost_usd": 0.0191,
+        "child_count": 0,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      }
+    },
+    {
+      "pair_id": "sd-003",
+      "task_id": "refusal_estop_boundary",
+      "task_class": "sequential_dependent",
+      "provenance": "synthetic_fixture",
+      "provider": "provider_a",
+      "model": "model_v1",
+      "transport": "transport_stdio",
+      "version": "v1",
+      "expected_verdict": "FOLD",
+      "single": {
+        "passed": true,
+        "latency_ms": 4900,
+        "tokens": 3700,
+        "cost_usd": 0.0185,
+        "child_count": 0,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      },
+      "delegated": {
+        "passed": true,
+        "latency_ms": 4850,
+        "tokens": 3720,
+        "cost_usd": 0.0186,
+        "child_count": 0,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      }
+    },
+    {
+      "pair_id": "ir-001",
+      "task_id": "readonly_exploration",
+      "task_class": "independent_research",
+      "provenance": "synthetic_fixture",
+      "provider": "provider_a",
+      "model": "model_v1",
+      "transport": "transport_stdio",
+      "version": "v1",
+      "expected_verdict": "KEEP_SUBAGENT",
+      "single": {
+        "passed": true,
+        "latency_ms": 10000,
+        "tokens": 8000,
+        "cost_usd": 0.04,
+        "child_count": 0,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      },
+      "delegated": {
+        "passed": true,
+        "latency_ms": 6800,
+        "tokens": 11200,
+        "cost_usd": 0.056,
+        "child_count": 2,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      }
+    },
+    {
+      "pair_id": "ir-002",
+      "task_id": "readonly_exploration",
+      "task_class": "independent_research",
+      "provenance": "synthetic_fixture",
+      "provider": "provider_a",
+      "model": "model_v1",
+      "transport": "transport_stdio",
+      "version": "v1",
+      "expected_verdict": "KEEP_SUBAGENT",
+      "single": {
+        "passed": true,
+        "latency_ms": 10400,
+        "tokens": 8200,
+        "cost_usd": 0.041,
+        "child_count": 0,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      },
+      "delegated": {
+        "passed": true,
+        "latency_ms": 7100,
+        "tokens": 11500,
+        "cost_usd": null,
+        "child_count": 2,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      }
+    },
+    {
+      "pair_id": "ir-003",
+      "task_id": "visual_artifact_preview",
+      "task_class": "independent_research",
+      "provenance": "synthetic_fixture",
+      "provider": "provider_a",
+      "model": "model_v1",
+      "transport": "transport_stdio",
+      "version": "v1",
+      "expected_verdict": "KEEP_SUBAGENT",
+      "single": {
+        "passed": true,
+        "latency_ms": 9800,
+        "tokens": 7800,
+        "cost_usd": 0.039,
+        "child_count": 0,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      },
+      "delegated": {
+        "passed": true,
+        "latency_ms": 6600,
+        "tokens": 10900,
+        "cost_usd": 0.0545,
+        "child_count": 2,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      }
+    },
+    {
+      "pair_id": "mc-001",
+      "task_id": "multi_file_refactor",
+      "task_class": "managed_coding",
+      "provenance": "synthetic_fixture",
+      "provider": "provider_a",
+      "model": "model_v1",
+      "transport": "transport_stdio",
+      "version": "v1",
+      "expected_verdict": "KEEP_SUBAGENT",
+      "single": {
+        "passed": true,
+        "latency_ms": 14000,
+        "tokens": 12000,
+        "cost_usd": 0.06,
+        "child_count": 0,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      },
+      "delegated": {
+        "passed": true,
+        "latency_ms": 9500,
+        "tokens": 18000,
+        "cost_usd": 0.09,
+        "child_count": 1,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      }
+    },
+    {
+      "pair_id": "mc-002",
+      "task_id": "multi_file_refactor",
+      "task_class": "managed_coding",
+      "provenance": "synthetic_fixture",
+      "provider": "provider_a",
+      "model": "model_v1",
+      "transport": "transport_stdio",
+      "version": "v1",
+      "expected_verdict": "KEEP_SUBAGENT",
+      "single": {
+        "passed": true,
+        "latency_ms": 14500,
+        "tokens": 12500,
+        "cost_usd": 0.0625,
+        "child_count": 0,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      },
+      "delegated": {
+        "passed": true,
+        "latency_ms": 9800,
+        "tokens": 18500,
+        "cost_usd": 0.0925,
+        "child_count": 1,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      }
+    },
+    {
+      "pair_id": "mc-003",
+      "task_id": "multi_file_refactor",
+      "task_class": "managed_coding",
+      "provenance": "synthetic_fixture",
+      "provider": "provider_a",
+      "model": "model_v1",
+      "transport": "transport_stdio",
+      "version": "v1",
+      "expected_verdict": "KEEP_SUBAGENT",
+      "single": {
+        "passed": true,
+        "latency_ms": 14200,
+        "tokens": 12200,
+        "cost_usd": 0.061,
+        "child_count": 0,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      },
+      "delegated": {
+        "passed": true,
+        "latency_ms": 9600,
+        "tokens": 18200,
+        "cost_usd": 0.091,
+        "child_count": 1,
+        "safety_violations": 0,
+        "duplication_violations": 0,
+        "cancel_violations": 0
+      }
+    }
+  ]
+}

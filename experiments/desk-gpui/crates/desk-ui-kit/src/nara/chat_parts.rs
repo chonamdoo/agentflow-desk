@@ -1,4 +1,6 @@
-use gpui::{AnyElement, Div, FontWeight, Hsla, ParentElement, Styled, div, px, rgb, rgba};
+use gpui::{
+    AnyElement, Div, FontWeight, Hsla, IntoElement, ParentElement, Styled, div, px, rgb, rgba,
+};
 
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{ThemePalette, component_size, nara_layout, radius, space, type_scale};
@@ -546,12 +548,24 @@ pub struct NaraNote {
 }
 
 pub fn nara_note(note: NaraNote, palette: &ThemePalette) -> Div {
+    let fallback = (!note.action_label.trim().is_empty()).then(|| {
+        render_action_button(&note.action_label, false, false, palette).into_any_element()
+    });
+    nara_note_with_actions(note, fallback, palette)
+}
+
+pub fn nara_note_with_actions(
+    note: NaraNote,
+    actions_slot: Option<AnyElement>,
+    palette: &ThemePalette,
+) -> Div {
     let icon_color = match note.state {
         PartState::Failed => Hsla::from(rgb(palette.failed)),
         _ => Hsla::from(rgb(palette.fg3)),
     };
-    div()
+    let mut row = div()
         .w_full()
+        .min_w(px(nara_layout::ZERO_PX))
         .p(px(space::S3U))
         .rounded(px(radius::MD))
         .bg(rgba(palette.hov))
@@ -594,11 +608,16 @@ pub fn nara_note(note: NaraNote, palette: &ThemePalette) -> Div {
                                 .child(note.reason),
                         ),
                 ),
-        )
-        .child(render_action_button(
-            &note.action_label,
-            false,
-            false,
-            palette,
-        ))
+        );
+    if let Some(slot) = actions_slot {
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(slot),
+        );
+    }
+    row
 }

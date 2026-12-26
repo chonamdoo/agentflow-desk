@@ -78,6 +78,7 @@ data class BotDto(
     val provider: String? = null,
     val model: String? = null,
     val writeMode: String? = null,
+    val projectId: String? = null,
 )
 
 @Serializable
@@ -320,6 +321,25 @@ data class ProjectDto(
 )
 
 @Serializable
+data class SessionForkedFromDto(
+    val sessionId: String = "",
+    val kind: String = "",
+)
+
+@Serializable
+data class SideChatRequestDto(
+    val question: String,
+    val turnId: String? = null,
+)
+
+@Serializable
+data class SideChatResponseDto(
+    val sessionId: String = "",
+    val session: SessionDto? = null,
+    val seq: Long = 0L,
+)
+
+@Serializable
 data class SessionDto(
     val id: String,
     val projectId: String? = null,
@@ -335,6 +355,7 @@ data class SessionDto(
     @SerialName("af_run") val afRun: String? = null,
     @SerialName("afRun") val afRunCamel: String? = null,
     val effort: String? = null,
+    val forkedFrom: SessionForkedFromDto? = null,
 )
 
 @Serializable
@@ -384,6 +405,30 @@ data class SessionDetailResponseDto(
     val threads: List<SessionThreadDto> = emptyList(),
     val turns: List<SessionTurnDto> = emptyList(),
     val queuedMessages: List<QueuedMessageDto> = emptyList(),
+    val activeTodoPlan: JsonElement? = null,
+)
+
+@Serializable
+data class SessionFocusedTurnDto(
+    val items: List<SessionItemDto> = emptyList(),
+    val threads: List<SessionThreadDto> = emptyList(),
+    val turns: List<SessionTurnDto> = emptyList(),
+)
+
+@Serializable
+data class SessionWindowResponseDto(
+    val session: SessionDto? = null,
+    val items: List<SessionItemDto> = emptyList(),
+    val threads: List<SessionThreadDto> = emptyList(),
+    val turns: List<SessionTurnDto> = emptyList(),
+    val focused: SessionFocusedTurnDto? = null,
+    val earlierTurns: Int = 0,
+    val hasMoreTurns: Boolean = false,
+)
+
+@Serializable
+data class SessionQueueResponseDto(
+    val messages: List<QueuedMessageDto> = emptyList(),
 )
 
 @Serializable
@@ -570,12 +615,19 @@ data class CompactionSettingsDto(
 )
 
 @Serializable
+data class FollowupsSettingsDto(
+    val enabled: Boolean = true,
+    val sendOnClick: Boolean = false,
+)
+
+@Serializable
 data class DeskSettingsDto(
     val providers: ProvidersSettingsDto = ProvidersSettingsDto(),
     val mobile: MobileSettingsDto = MobileSettingsDto(),
     val responseStyle: ResponseStyleSettingsDto? = null,
     val compaction: CompactionSettingsDto? = null,
     val autoCompactThresholdPercent: Int? = null,
+    val followups: FollowupsSettingsDto = FollowupsSettingsDto(),
 )
 
 @Serializable

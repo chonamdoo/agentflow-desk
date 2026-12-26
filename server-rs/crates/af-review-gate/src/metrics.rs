@@ -31,10 +31,6 @@ impl RatioMetric {
             ratio,
         }
     }
-
-    pub fn ratio_or_zero(&self) -> f64 {
-        self.ratio.unwrap_or(0.0)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

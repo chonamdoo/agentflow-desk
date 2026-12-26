@@ -345,7 +345,7 @@ async fn public_sample_recovers_the_existing_issue_after_server_restart() {
         )
         .unwrap();
         let (port, _, server) = spawn_test_server(&root, &gh);
-        let (code, project) = http_req(port, Method::POST, "/api/projects", Some(json!({"name":"Regression","kind":"github","github":{"owner":"acme","repo":"demo"},"path":root.join("repo")}))).await;
+        let (code, project) = http_req(port, Method::POST, "/api/projects", Some(json!({"name":"Regression","kind":"github","github":{"owner":"acme","repo":"demo","remoteUrl":"https://github.com/acme/demo.git","defaultBranch":"main"},"path":root.join("repo")}))).await;
         assert_eq!(code, StatusCode::CREATED, "{project}");
         let id = project["project"]["id"].as_str().unwrap();
         let prefix = format!("/api/projects/{id}");

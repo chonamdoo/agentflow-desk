@@ -1,12 +1,21 @@
 import AgentFlowAGUI
+import AgentFlowData
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 public struct ProjectSessionView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.composerUsageSource) private var usageSource
+    @Environment(\.providerDirectory) private var providers
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
+    @State private var checkUsage = CompletionCheckUsageReading()
     private let sessionId: String
     private let projectName: String
     private let initialTitle: String
@@ -21,10 +30,12 @@ public struct ProjectSessionView: View {
     private let projectId: String?
     private let workItemsAuthContextKey: String?
     private let workItemsRepository: (any SessionWorkItemsRepository)?
+    private let swarmBatchRepository: (any SwarmBatchRepository)?
     private let projectsStore: ProjectsStore?
     private let connectionStore: ConnectionStore?
     private let recallClient: (any ConversationRecallClientProtocol)?
     private let hostResourcesStore: HostResourcesStore?
+    private let liveSurfaceClient: (any LiveSurfaceClientProtocol)?
     @FocusState private var composerFocused: Bool
 
     public init(
@@ -42,10 +53,12 @@ public struct ProjectSessionView: View {
         projectId: String? = nil,
         workItemsAuthContextKey: String? = nil,
         workItemsRepository: (any SessionWorkItemsRepository)? = nil,
+        swarmBatchRepository: (any SwarmBatchRepository)? = nil,
         projectsStore: ProjectsStore? = nil,
         connectionStore: ConnectionStore? = nil,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
-        hostResourcesStore: HostResourcesStore? = nil
+        hostResourcesStore: HostResourcesStore? = nil,
+        liveSurfaceClient: (any LiveSurfaceClientProtocol)? = nil
     ) {
         self.sessionId = sessionId
         self.projectName = projectName
@@ -61,11 +74,23 @@ public struct ProjectSessionView: View {
         self.projectId = projectId
         self.workItemsAuthContextKey = workItemsAuthContextKey
         self.workItemsRepository = workItemsRepository
+        self.swarmBatchRepository = swarmBatchRepository
         self.projectsStore = projectsStore
         self.connectionStore = connectionStore
         self.recallClient = recallClient
         self.hostResourcesStore = hostResourcesStore
+        self.liveSurfaceClient = liveSurfaceClient
     }
+
+    private var focus: TranscriptFocus?
+
+    func focusing(_ focus: TranscriptFocus) -> ProjectSessionView {
+        var view = self
+        view.focus = focus
+        return view
+    }
+
+    var openMovedSession: ((String) -> Void)?
 
     @State private var submittedChoiceBlockIds: Set<String> = []
     @State private var pendingChoiceBlockId: String?
@@ -78,6 +103,7 @@ public struct ProjectSessionView: View {
     @State private var cardDeckExpanded = false
     @State private var earlierQueueExpanded = false
     @State private var showStopConfirm = false
+    @State private var liveSurfaceModel = LiveSurfaceMirrorViewModel()
 
     private static let stopConfirmAlertId = "session-stop-confirm"
     private static let recallSearchSheetId = "session-recall-search"
@@ -102,6 +128,25 @@ public struct ProjectSessionView: View {
         let sheetId = activeMaterialSheetId ?? Self.materialPickerSheetId
         activeMaterialSheetId = nil
         sheetCoordinator?.dismissSheet(id: sheetId)
+    }
+
+    private func copyLiveSurfaceScreenshot(_ data: Data) {
+        #if os(iOS)
+        guard let image = UIImage(data: data) else {
+            liveSurfaceModel.setCaptureToast("화면을 복사하지 못했어요")
+            return
+        }
+        UIPasteboard.general.image = image
+        liveSurfaceModel.setCaptureToast("화면을 클립보드에 복사했어요")
+        #elseif os(macOS)
+        guard let image = NSImage(data: data) else {
+            liveSurfaceModel.setCaptureToast("화면을 복사하지 못했어요")
+            return
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.writeObjects([image])
+        liveSurfaceModel.setCaptureToast("화면을 클립보드에 복사했어요")
+        #endif
     }
 
     private func requestStopConfirmation(isTurnInFlight: Bool) {
@@ -156,6 +201,17 @@ public struct ProjectSessionView: View {
         }
     }
 
+    private var checkUsageRequest: CompletionCheckUsageRequest {
+        let isOpen = store.state.sessionId == sessionId
+            && projectsStore?.state.serverCapabilities.supportsCompletionChecks == true
+        return CompletionCheckUsageRequest(
+            source: usageSource,
+            sessionId: sessionId,
+            checks: isOpen ? store.state.completionChecks : [],
+            attempt: checkUsage.attempt
+        )
+    }
+
     private var canCompose: Bool {
         sessionScope != .readonly
             && !estopActive
@@ -164,6 +220,17 @@ public struct ProjectSessionView: View {
     }
 
     public var body: some View {
+        ScrollViewReader { proxy in
+            conversation.modifier(SearchHitScroll(
+                focus: focus,
+                proxy: proxy,
+                isShown: store.state.messages.contains { $0.id == focus?.anchorMessageId }
+            ))
+        }
+    }
+
+    @ViewBuilder
+    private var conversation: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = store.state
         let session = state.session ?? cachedSession
@@ -194,6 +261,7 @@ public struct ProjectSessionView: View {
                     )
                     .accessibilityIdentifier("session-unavailable-banner")
                 }
+                if focus?.hasEarlierTurns == true { SearchHitWindowLine() }
 
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                     if !projectName.isEmpty {
@@ -210,7 +278,7 @@ public struct ProjectSessionView: View {
                             CardStateBadge(state: linkedCardState)
                         }
                         if let provider = session?.provider {
-                            KindTag(ComposerModelFormatters.providerDisplayName(provider))
+                            KindTag(ComposerModelFormatters.providerDisplayName(provider, providers: providers))
                         }
                         if let model = session?.model {
                             KindTag(model)
@@ -228,18 +296,37 @@ public struct ProjectSessionView: View {
                             estopActive: estopActive,
                             hostMode: hostMode,
                             isConnected: hostId != nil
-                        ),
+                        ) && session?.isArchived != true,
                         refreshTrigger: workItemsRefreshToken,
                         repository: workItemsRepository
                     )
                 }
 
-                if !state.reportedTodoLists.isEmpty || !state.observedSubagents.isEmpty {
+                if session?.role == "pm",
+                   let resolvedProjectId = sessionProjectId,
+                   !resolvedProjectId.isEmpty,
+                   let swarmBatchRepository {
+                    SwarmPlanSection(
+                        projectId: resolvedProjectId,
+                        authContextKey: workItemsAuthContextKey,
+                        canMutate: SwarmPlanViewModel.canMutate(
+                            scope: sessionScope,
+                            estopActive: estopActive,
+                            hostMode: hostMode,
+                            isOffline: disconnected
+                        ),
+                        refreshTrigger: workItemsRefreshToken,
+                        repository: swarmBatchRepository
+                    )
+                }
+
+                if state.activeTodoPlan != nil || !state.reportedTodoLists.isEmpty || !state.observedSubagents.isEmpty {
                     let connectionAllowsControl = connectionStore.map {
                         $0.state.activeProfile != nil && !$0.state.requiresRepair
                     } ?? true
                     SessionProgressObservationCard(
                         reportedTodoLists: state.reportedTodoLists,
+                        activeTodoPlan: state.activeTodoPlan,
                         observedSubagents: state.observedSubagents,
                         subagentStopPhases: state.subagentStopPhases,
                         canStopSubagent: { child in
@@ -301,31 +388,99 @@ public struct ProjectSessionView: View {
                     disconnected: disconnected,
                     palette: palette
                 )
+
+                MovedSessionCard(destination: state.movedToBySessionId[sessionId], open: openMovedSession)
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u3)
             .padding(.bottom, AgentFlowSpace.u4)
             #if os(iOS)
-            .background(ChatBottomAnchor(snapToBottomToken: state.nextSendToken))
+            .background(ChatBottomAnchor(
+                snapToBottomToken: state.nextSendToken,
+                isEnabled: focus?.followsLatest(sendToken: state.nextSendToken) ?? true
+            ))
             #endif
         }
         .refreshable {
             store.send(.forceRefresh)
+            checkUsage.retryIfFailed()
             workItemsRefreshToken &+= 1
+            await liveSurfaceModel.refreshSurfaces(client: liveSurfaceClient)
         }
         .scrollDismissesKeyboard(.immediately)
         .screenBackground(palette)
+        .modifier(ReadFinishedAnswers(moment: .session(hostId: hostId, sessionId: sessionId, state: state)))
         .navigationTitle(resolvedTitle)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let focus { SearchHitNotice(focus: focus) }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: AgentFlowSpace.u2) {
                 cardDeckSection(state: state, isTurnInFlight: isTurnInFlight, disconnected: disconnected, palette: palette)
                 queuedMessagesSection(state: state, disconnected: disconnected, palette: palette)
+                if !liveSurfaceModel.isShowingOverlay, let notice = liveSurfaceModel.errorMessage, !notice.isEmpty {
+                    NaraNote(
+                        message: notice,
+                        tone: .neutral,
+                        actionTitle: "닫기",
+                        actionIdentifier: "live-surface-session-notice-dismiss",
+                        onAction: { liveSurfaceModel.clearErrorMessage() }
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                    .accessibilityIdentifier("live-surface-session-notice")
+                }
+                if liveSurfaceModel.canDisplayChip {
+                    HStack {
+                        LiveSurfaceMirrorChip(
+                            text: liveSurfaceModel.chipText,
+                            iconName: liveSurfaceModel.activeSurface?.kind.systemIconName ?? "iphone",
+                            action: { liveSurfaceModel.openOverlay(client: liveSurfaceClient) }
+                        )
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                }
                 composerBar(state: state, palette: palette)
             }
         }
+        .task(id: "\(sessionId)-\(hostId ?? "offline")-\(sessionScope?.rawValue ?? "none")-\(projectsStore?.state.serverCapabilities.liveSurface.surface == true)") {
+            await liveSurfaceModel.load(
+                sessionId: sessionId,
+                scope: sessionScope,
+                capabilities: projectsStore?.state.serverCapabilities.liveSurface,
+                client: liveSurfaceClient
+            )
+        }
+        #if os(iOS)
+        .fullScreenCover(
+            isPresented: Binding(
+                get: { liveSurfaceModel.isShowingOverlay },
+                set: { if !$0 { liveSurfaceModel.closeOverlay(client: liveSurfaceClient) } }
+            )
+        ) {
+            LiveSurfaceMirrorView(
+                viewModel: liveSurfaceModel,
+                client: liveSurfaceClient,
+                onCaptureScreenshot: copyLiveSurfaceScreenshot
+            )
+        }
+        #else
+        .sheet(
+            isPresented: Binding(
+                get: { liveSurfaceModel.isShowingOverlay },
+                set: { if !$0 { liveSurfaceModel.closeOverlay(client: liveSurfaceClient) } }
+            )
+        ) {
+            LiveSurfaceMirrorView(
+                viewModel: liveSurfaceModel,
+                client: liveSurfaceClient,
+                onCaptureScreenshot: copyLiveSurfaceScreenshot
+            )
+        }
+        #endif
         .overlay {
             if showStopConfirm, let alert = sheetCoordinator?.activeAlert, alert.id == Self.stopConfirmAlertId {
                 ZStack {
@@ -351,6 +506,7 @@ public struct ProjectSessionView: View {
             store.send(.open(sessionId: sessionId, projectName: projectName, cachedSession: cachedSession))
         }
         .onDisappear {
+            liveSurfaceModel.disconnect()
             dismissStopConfirmation()
             closeRecallSearch()
             closeMaterialPicker()
@@ -358,12 +514,15 @@ public struct ProjectSessionView: View {
         .onChange(of: turnTransitionKey) { _, _ in
             dismissStopConfirmation()
         }
+        .modifier(FollowMovedSession(store: store, sessionId: sessionId, open: openMovedSession))
         .onChange(of: state.confirmedChoiceCount) { _, _ in
             if let pending = pendingChoiceBlockId { submittedChoiceBlockIds.insert(pending) }
             pendingChoiceBlockId = nil
         }
         .onChange(of: scenePhase) { oldPhase, newPhase in
+            liveSurfaceModel.handleScenePhase(newPhase, client: liveSurfaceClient)
             Self.handleScenePhaseChange(from: oldPhase, to: newPhase, store: store) {
+                checkUsage.retryIfFailed()
                 workItemsRefreshToken &+= 1
             }
         }
@@ -396,6 +555,7 @@ public struct ProjectSessionView: View {
                         closeRecallSearch()
                     }
                 )
+                .environment(\.searchHitHost, nil)
             }
         }
         .task(id: "\(sessionId)-\(scenePhase == .active)-\(isTurnInFlight)") {
@@ -410,12 +570,16 @@ public struct ProjectSessionView: View {
                 onRefresh: refresh
             )
         }
+        .task(id: checkUsageRequest) { await checkUsage.read(checkUsageRequest, from: usageSource) }
         .task(id: "rt-\(sessionId)-\(scenePhase == .active)") {
             guard scenePhase == .active, let realtimeClient else { return }
             for await event in realtimeClient.streamSessionEvents(sessionId: sessionId) {
                 if Task.isCancelled { break }
                 Self.handleRealtimeEvent(event, store: store) {
                     workItemsRefreshToken &+= 1
+                    Task {
+                        await liveSurfaceModel.refreshSurfaces(client: liveSurfaceClient)
+                    }
                 }
             }
         }
@@ -507,20 +671,32 @@ public struct ProjectSessionView: View {
             || sessionScope == nil
             || choiceSession?.isArchived == true
             || isTurnInFlight
-            || state.isSending
+            || state.isSendBusy
             || state.isAwaitingReply
         let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
+        let usageRequest = checkUsageRequest
+        let completionChecks = CompletionCheckPlacement(
+            checks: checkUsage.applied(to: state.completionChecks, for: usageRequest),
+            returns: state.automaticReturns,
+            messageIds: state.messages.map(\.id),
+            isOpen: projectsStore?.state.serverCapabilities.supportsCompletionChecks == true
+        )
         questionCards(after: nil, state: state, isConnected: !disconnected)
+        CompletionCheckList(entries: completionChecks.leading)
         ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
             let trailingHasUser = state.messages[(offset + 1)...].contains { $0.role == .user }
             let isLatest = offset == lastAssistantOffset && !trailingHasUser
+            if message.id == focus?.resumesAtMessageId { SearchHitGapLine() }
             messageCard(
                 message,
                 palette: palette,
                 canChoose: isLatest && canCompose && !choiceBlocked
             )
+            .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
+            CompletionCheckList(entries: completionChecks.after(message.id))
             questionCards(after: message.id, state: state, isConnected: !disconnected)
         }
+        CompletionCheckList(entries: completionChecks.trailing)
         if state.isSending {
             let uploadLabel = state.sendingAttachmentCount > 0
                 ? "파일 전송 중… (\(state.sendingAttachmentCount)개)"
@@ -552,7 +728,7 @@ public struct ProjectSessionView: View {
         let baseLabel: String = waitsForAnswer
             ? "답을 기다리고 있어요"
             : (state.liveProgressLabel?.isEmpty == false ? state.liveProgressLabel! : "답을 만들고 있어요")
-        let actor = session?.provider.map { ComposerModelFormatters.providerDisplayName($0) } ?? "어시스턴트"
+        let actor = session?.provider.map { ComposerModelFormatters.providerDisplayName($0, providers: providers) } ?? "어시스턴트"
         let runState: NaraRunState = waitsForAnswer ? .waiting("내 답") : .running
         return NaraRun(
             actor: actor,
@@ -581,14 +757,14 @@ public struct ProjectSessionView: View {
         }
     }
 
-    private struct DeckEntry: Identifiable {
+    struct DeckEntry: Identifiable, Equatable {
         let id: String
         let icon: String
         let title: String
         let detail: String?
     }
 
-    private func deckEntries(state: ProjectSessionState, isTurnInFlight: Bool) -> [DeckEntry] {
+    static func deckEntries(state: ProjectSessionState, isTurnInFlight: Bool) -> [DeckEntry] {
         var entries: [DeckEntry] = []
         if isTurnInFlight {
             entries.append(
@@ -600,15 +776,29 @@ public struct ProjectSessionView: View {
                 )
             )
         }
-        if let latestTodo = state.reportedTodoLists.last, latestTodo.totalCount > 0 {
+        switch ActiveTodoPlanState(state.activeTodoPlan) {
+        case .active(let plan):
             entries.append(
                 DeckEntry(
                     id: "todo",
                     icon: "checklist",
-                    title: "할 일 \(latestTodo.completedCount)/\(latestTodo.totalCount)",
-                    detail: latestTodo.todos.first { $0.status != .completed }?.text
+                    title: "할 일 \(plan.completedCount)/\(plan.totalCount)",
+                    detail: plan.entries.first { $0.status != .completed }?.text
                 )
             )
+        case .cleared:
+            break
+        case .neverEmitted:
+            if let latestTodo = state.reportedTodoLists.last, latestTodo.totalCount > 0 {
+                entries.append(
+                    DeckEntry(
+                        id: "todo",
+                        icon: "checklist",
+                        title: "할 일 \(latestTodo.completedCount)/\(latestTodo.totalCount)",
+                        detail: latestTodo.todos.first { $0.status != .completed }?.text
+                    )
+                )
+            }
         }
         let runningSubagents = state.observedSubagents.filter { $0.status == .running }
         if !runningSubagents.isEmpty {
@@ -633,7 +823,7 @@ public struct ProjectSessionView: View {
     ) -> some View {
         let hasPendingQuestion = state.userQuestions.contains(where: state.acceptsQuestionInput)
         if !disconnected && !hasPendingQuestion {
-            let entries = deckEntries(state: state, isTurnInFlight: isTurnInFlight)
+            let entries = Self.deckEntries(state: state, isTurnInFlight: isTurnInFlight)
             if let head = entries.first {
                 let extra = entries.count - 1
                 let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
@@ -815,7 +1005,8 @@ public struct ProjectSessionView: View {
             NaraNote(message: "실행 오류", reason: message.content, tone: .failed)
         } else {
             let coreBlocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
-            let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(coreBlocks.map(\.fenceIndex)))
+            let partitioned = NaraInlineReportParser.partition(coreBlocks)
+            let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(partitioned.others.map(\.fenceIndex)))
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                 HStack(spacing: AgentFlowSpace.u1_5) {
                     Text("어")
@@ -832,6 +1023,9 @@ public struct ProjectSessionView: View {
                         CopyTextButton(text: message.content)
                     }
                 }
+                if !partitioned.reports.isEmpty {
+                    NaraInlineReportGroupView(blocks: partitioned.reports.map(\.block))
+                }
                 ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
                     switch segment {
                     case .text(let text):
@@ -843,7 +1037,7 @@ public struct ProjectSessionView: View {
                         )
                         .textSelection(.enabled)
                     case .fence(let fenceIndex):
-                        if let core = coreBlocks.first(where: { $0.fenceIndex == fenceIndex }) {
+                        if let core = partitioned.others.first(where: { $0.fenceIndex == fenceIndex }) {
                             coreBlockView(core, messageId: message.id, canChoose: canChoose)
                         }
                     }
@@ -880,7 +1074,7 @@ public struct ProjectSessionView: View {
     @ViewBuilder
     private func composerBar(state: ProjectSessionState, palette: AgentFlowPalette) -> some View {
         let trimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canSend = canCompose && !state.accessState.isUnavailable && !state.isSending && (!trimmed.isEmpty || !state.attachments.isEmpty)
+        let canSend = canCompose && !state.accessState.isUnavailable && !state.isSendBusy && (!trimmed.isEmpty || !state.attachments.isEmpty)
 
         if !canCompose {
             let notice = estopActive
@@ -1040,6 +1234,7 @@ public struct ProjectSessionView: View {
 public struct SessionProgressObservationCard: View {
     @Environment(\.colorScheme) private var colorScheme
     private let reportedTodoLists: [SessionReportedTodoList]
+    private let activeTodoPlan: ActiveTodoPlan?
     private let observedSubagents: [SessionObservedSubagent]
     private let subagentStopPhases: [String: SubagentStopPhase]
     private let canStopSubagent: (SessionObservedSubagent) -> Bool
@@ -1047,12 +1242,14 @@ public struct SessionProgressObservationCard: View {
 
     public init(
         reportedTodoLists: [SessionReportedTodoList],
+        activeTodoPlan: ActiveTodoPlan? = nil,
         observedSubagents: [SessionObservedSubagent],
         subagentStopPhases: [String: SubagentStopPhase] = [:],
         canStopSubagent: @escaping (SessionObservedSubagent) -> Bool = { _ in false },
         onStopSubagent: ((SessionObservedSubagent) -> Void)? = nil
     ) {
         self.reportedTodoLists = reportedTodoLists
+        self.activeTodoPlan = activeTodoPlan
         self.observedSubagents = observedSubagents
         self.subagentStopPhases = subagentStopPhases
         self.canStopSubagent = canStopSubagent
@@ -1061,8 +1258,65 @@ public struct SessionProgressObservationCard: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let planState = ActiveTodoPlanState(activeTodoPlan)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2_5) {
-            if !reportedTodoLists.isEmpty {
+            switch planState {
+            case .neverEmitted:
+                EmptyView()
+            case .cleared(let clearedPlan):
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        Text("AI 자율 실행 계획")
+                            .font(AgentFlowFont.ui.weight(.semibold))
+                            .foregroundStyle(palette.fg)
+                        Spacer(minLength: 0)
+                        StatusPill(text: "비워짐", tone: .idle)
+                            .accessibilityIdentifier("session-active-todo-progress")
+                    }
+                    Text("AI가 현재 실행 계획을 명시적으로 비웠습니다(r\(clearedPlan.planRevision)). 사용자 체크리스트나 서버 완료 판정과는 별개입니다.")
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(AgentFlowSpace.u3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .agentFlowCard()
+                .accessibilityIdentifier("session-active-todo-cleared")
+            case .active(let plan):
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        Text("AI 자율 실행 계획")
+                            .font(AgentFlowFont.ui.weight(.semibold))
+                            .foregroundStyle(palette.fg)
+                        Spacer(minLength: 0)
+                        StatusPill(
+                            text: "완료 \(plan.completedCount)/\(plan.totalCount)",
+                            tone: plan.active ? .running : .idle
+                        )
+                        .accessibilityIdentifier("session-active-todo-progress")
+                    }
+                    Text("AI가 관리하는 임시 실행 계획입니다. 사용자 체크리스트나 서버의 완료 판정(run.done)과는 별개입니다.")
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                    ForEach(plan.entries) { entry in
+                        HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
+                            StatusPill(text: entry.status.labelKo, tone: entry.status.tone)
+                            Text(entry.text)
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .accessibilityIdentifier("session-active-todo-\(entry.entryId)")
+                    }
+                }
+                .padding(AgentFlowSpace.u3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .agentFlowCard()
+                .accessibilityIdentifier("session-active-todo-section")
+            }
+
+            if case .neverEmitted = planState, !reportedTodoLists.isEmpty {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                     HStack(spacing: AgentFlowSpace.u2) {
                         Text("보고된 진행 체크리스트")

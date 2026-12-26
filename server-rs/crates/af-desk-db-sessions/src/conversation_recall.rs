@@ -12,7 +12,6 @@ use af_desk_db_core::{allowed_projects_param, in_allowed_projects, session_in_al
 use af_desk_db_core::{new_uuid, now_iso, with_write_tx};
 
 pub const VISIBILITY_SCOPE_PRIVATE_SESSION: &str = "private_session";
-pub const VISIBILITY_SCOPE_SHARED_ROOM: &str = "shared_room";
 pub const SPEAKER_ORIGIN_OWNER: &str = "owner";
 pub const MAX_ONE_SHOT_QUOTE_REFS: usize = 8;
 pub const MAX_ONE_SHOT_QUOTE_BYTES: usize = 16 * 1024;

@@ -1,10 +1,27 @@
 package com.agentflow.mobile
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.view.View
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalCursorBlinkEnabled
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
@@ -18,9 +35,15 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheetController
+import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.ActionDescriptor
 import com.agentflow.mobile.core.model.AgentHueSlot
@@ -31,6 +54,7 @@ import com.agentflow.mobile.core.model.BotSilhouette
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
@@ -51,6 +75,8 @@ import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.ConversationFilter
+import com.agentflow.mobile.ui.screens.CreateRoomSheet
+import com.agentflow.mobile.ui.screens.ProjectAddFormContent
 import com.agentflow.mobile.ui.screens.ProjectDrawer
 import com.agentflow.mobile.ui.screens.ProjectListFilter
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
@@ -60,6 +86,8 @@ import com.agentflow.mobile.ui.screens.naraBotSilhouette
 import com.agentflow.mobile.ui.screens.projectWorkspaceSessions
 import com.agentflow.mobile.viewmodel.BotCatalogUiState
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
+import java.io.File
+import java.io.FileOutputStream
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import org.junit.Assert.assertEquals
@@ -71,6 +99,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h800dp-xhdpi")
@@ -426,6 +455,303 @@ class NaraProjectsAndBotsTest {
         val bounds = compose.onNode(hasText("변경 사항 저장") and hasClickAction()).assertIsDisplayed().getUnclippedBoundsInRoot()
         val height = bounds.bottom - bounds.top
         assertTrue("Expected submit button >= 44.dp tall, got $height", height >= 44.dp)
+    }
+
+    @Test
+    fun createRoomSheetPreservesDraftShowsReconnectAndDisablesSubmitWhenAuthExpires() {
+        val initialBots = listOf(
+            BotSummary("b1", "bot-1", "작성 봇", "worker", CardState.IDLE, BotCharacterState.IDLE, AgentHueSlot.SLOT_1, 1),
+            BotSummary("b2", "bot-2", "검토 봇", "worker", CardState.IDLE, BotCharacterState.IDLE, AgentHueSlot.SLOT_3, 1),
+        ).toImmutableList()
+        var bots by mutableStateOf(initialBots)
+        var showSheet by mutableStateOf(true)
+        var authExpired by mutableStateOf(false)
+        var reconnectClicks = 0
+        var createClicks = 0
+        val controller = NaraSheetController()
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost(controller) {
+                    if (showSheet) {
+                        CreateRoomSheet(
+                            installedBots = bots,
+                            isCreating = false,
+                            onDismiss = { showSheet = false },
+                            onCreate = { _, _, _ -> createClicks++ },
+                            authExpired = authExpired,
+                            onReconnect = {
+                                reconnectClicks++
+                                showSheet = false
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        compose.onNode(hasSetTextAction()).performTextInput("주간 릴리스 검토")
+        compose.onNodeWithText("참여 봇 선택 (2명 선택됨 · 최소 2명)").assertIsDisplayed()
+        compose.onNodeWithTag("nara-reconnection-note").assertDoesNotExist()
+
+        compose.runOnIdle {
+            authExpired = true
+            bots = emptyList<BotSummary>().toImmutableList()
+        }
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("nara-part-sheet").assertIsDisplayed()
+        compose.onNodeWithTag("nara-reconnection-note").assertIsDisplayed()
+        compose.onNodeWithText("주간 릴리스 검토").assertIsDisplayed()
+        compose.onNodeWithText("참여 봇 선택 (2명 선택됨 · 최소 2명)").assertIsDisplayed()
+        compose.onNode(hasText("그룹 대화 만들기") and hasClickAction()).assertIsNotEnabled()
+        assertEquals(0, createClicks)
+
+        compose.onNodeWithText("다시 연결").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        assertEquals(1, reconnectClicks)
+        compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
+
+        compose.runOnIdle {
+            authExpired = false
+            bots = initialBots
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
+    }
+
+    @Test
+    fun projectAddSheetPreservesDraftShowsReconnectAndHidesSubmitWhenAuthExpires() {
+        val snapshot = DeskSnapshot(
+            serverVersion = "1",
+            generatedAt = "",
+            estop = EstopState(false),
+            bots = emptyList(),
+            approvals = emptyList(),
+            rooms = emptyList(),
+            boardCards = emptyList(),
+            notifications = emptyList(),
+            evidence = emptyList(),
+            orchestratorSessionId = null,
+            projects = emptyList(),
+        )
+        val workspace = WorkspaceViewModel(StubWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+        var authExpired by mutableStateOf(false)
+        var online by mutableStateOf(true)
+        var reconnectClicks = 0
+        val visibilityEvents = mutableListOf<Boolean>()
+        val controller = NaraSheetController()
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost(controller) {
+                    WorkspaceScreen(
+                        host = host,
+                        snapshot = snapshot,
+                        splitProjects = false,
+                        selected = null,
+                        onSelectProject = {},
+                        online = online,
+                        scope = host.scope,
+                        workspace = workspace,
+                        onRefresh = {},
+                        onSearch = {},
+                        onRequest = {},
+                        onSession = { _, _ -> },
+                        onEvidence = {},
+                        onModels = { Result.success(emptyList()) },
+                        onBack = {},
+                        onOpenDrawer = {},
+                        onAllWork = {},
+                        lastReadEpochMs = 0L,
+                        authExpired = authExpired,
+                        onReconnect = { reconnectClicks++ },
+                        onFormVisibilityChange = { visibilityEvents += it },
+                    )
+                }
+            }
+        }
+
+        compose.onNodeWithText("필터 및 작업").performClick()
+        compose.onNodeWithText("프로젝트 추가").performClick()
+        compose.waitForIdle()
+        assertEquals(true, visibilityEvents.lastOrNull())
+
+        compose.onNodeWithTag("empty-project-name-input").performTextInput("내 앱")
+        compose.onNodeWithTag("local-project-path-input").performTextInput("/tmp/my-app")
+        compose.onNodeWithTag("local-project-submit").assertIsEnabled()
+
+        compose.runOnIdle {
+            authExpired = true
+            online = false
+        }
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("nara-part-sheet").assertIsDisplayed()
+        compose.onNodeWithTag("nara-reconnection-note").assertIsDisplayed()
+        compose.onNodeWithText("내 앱").assertIsDisplayed()
+        compose.onNodeWithText("/tmp/my-app").assertIsDisplayed()
+        compose.onNodeWithTag("local-project-submit").assertIsNotEnabled()
+
+        compose.onNodeWithText("다시 연결").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        assertEquals(1, reconnectClicks)
+        assertEquals(false, visibilityEvents.lastOrNull())
+        compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
+    }
+
+    @Test
+    fun editingEmptyProjectNameClearsConflictWithoutShowingStaleErrorBanner() {
+        val snapshot = DeskSnapshot(
+            serverVersion = "1",
+            generatedAt = "",
+            estop = EstopState(false),
+            bots = emptyList(),
+            approvals = emptyList(),
+            rooms = emptyList(),
+            boardCards = emptyList(),
+            notifications = emptyList(),
+            evidence = emptyList(),
+            orchestratorSessionId = null,
+            projects = emptyList(),
+        )
+        val workspace = WorkspaceViewModel(StubWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+        var selected by mutableStateOf<String?>(null)
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                WorkspaceScreen(
+                    host = host,
+                    snapshot = snapshot,
+                    splitProjects = false,
+                    selected = selected,
+                    onSelectProject = { selected = it },
+                    online = true,
+                    scope = host.scope,
+                    workspace = workspace,
+                    onRefresh = {},
+                    onSearch = {},
+                    onRequest = {},
+                    onSession = { _, _ -> },
+                    onEvidence = {},
+                    onModels = { Result.success(emptyList()) },
+                    onBack = {},
+                    onOpenDrawer = {},
+                    onAllWork = {},
+                    onCreateEmptyProject = { _, _ ->
+                        Result.success(
+                            EmptyProjectOutcome.AlreadyExists(
+                                message = "같은 이름의 폴더가 이미 있어요",
+                                snapshotChecked = true,
+                            ),
+                        )
+                    },
+                    lastReadEpochMs = 0L,
+                )
+            }
+        }
+
+        compose.onNodeWithText("필터 및 작업").performClick()
+        compose.onNodeWithText("프로젝트 추가").performClick()
+        compose.onNodeWithTag("local-project-path-input")
+            .performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString("/tmp/existing")) }
+        compose.onNodeWithTag("local-project-submit").assertIsEnabled()
+        compose.onNodeWithTag("empty-project-submit").assertIsNotEnabled()
+
+        compose.onNodeWithTag("empty-project-name-input")
+            .performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString("dup")) }
+        compose.onNodeWithTag("empty-project-submit")
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        compose.onNodeWithText("같은 이름의 폴더가 있어요").assertIsDisplayed()
+        compose.onNodeWithText("이미 있는 프로젝트예요").assertDoesNotExist()
+        compose.onNodeWithText("같은 이름의 폴더가 이미 있어요").assertIsDisplayed()
+        compose.onNodeWithText("프로젝트를 추가하지 못했어요").assertDoesNotExist()
+
+        compose.onNodeWithTag("empty-project-name-input")
+            .performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString("dup-2")) }
+        compose.waitForIdle()
+        compose.onNodeWithText("같은 이름의 폴더가 있어요").assertDoesNotExist()
+        compose.onNodeWithText("이미 있는 프로젝트예요").assertDoesNotExist()
+        compose.onNodeWithText("같은 이름의 폴더가 이미 있어요").assertDoesNotExist()
+        compose.onNodeWithText("프로젝트를 추가하지 못했어요").assertDoesNotExist()
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(sdk = [34], qualifiers = "w320dp-h740dp-xhdpi")
+    fun captureEmptyProjectSheetScreenshotsWhenRequested() {
+        val dirPath = System.getenv("AF_SCREENSHOT_DIR")?.takeIf { it.isNotBlank() } ?: return
+        val outDir = File(dirPath).apply { mkdirs() }
+        var darkTheme by mutableStateOf(false)
+        var conflict by mutableStateOf<EmptyProjectOutcome.AlreadyExists?>(null)
+        var hostView: View? = null
+        compose.setContent {
+            CompositionLocalProvider(LocalCursorBlinkEnabled provides false) {
+                AgentFlowTheme(darkTheme = darkTheme) {
+                    val tokens = AgentFlowTokens.colors
+                    hostView = LocalView.current.rootView
+                    Surface(color = tokens.s1, modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier.padding(AgentFlowSpacing.s4u),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+                        ) {
+                            Text(
+                                text = "프로젝트 추가",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = tokens.fg,
+                            )
+                            ProjectAddFormContent(
+                                input = if (conflict != null) "demo" else "",
+                                onInputChange = {},
+                                path = "",
+                                onPathChange = {},
+                                writable = true,
+                                busy = false,
+                                busyEmptyProject = false,
+                                validLocalPath = false,
+                                error = null,
+                                emptyProjectConflict = conflict,
+                                onCreateEmptyProject = {},
+                                onOpenExistingProject = {},
+                                onAddLocalProject = {},
+                            )
+                            TextButton(onClick = {}, modifier = Modifier.fillMaxWidth()) {
+                                Text("취소")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fun savePng(fileName: String) {
+            compose.waitForIdle()
+            val view = checkNotNull(hostView)
+            val width = view.width.takeIf { it > 0 } ?: view.measuredWidth
+            val height = view.height.takeIf { it > 0 } ?: view.measuredHeight
+            if (width <= 0 || height <= 0) return
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            compose.runOnUiThread { view.draw(Canvas(bitmap)) }
+            FileOutputStream(File(outDir, fileName)).use { stream ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
+            }
+        }
+        val sampleConflict = EmptyProjectOutcome.AlreadyExists(
+            message = "같은 이름의 폴더가 이미 있어 새로 만들지 않았어요. 목록에 \"demo\" (/sample/AgentFlow/demo) 프로젝트가 있어요.",
+            existingProjectId = "p-demo",
+            existingProjectName = "demo",
+            existingProjectPath = "/sample/AgentFlow/demo",
+            snapshotChecked = true,
+        )
+        savePng("empty-project-sheet-light-320.png")
+        compose.runOnIdle { darkTheme = true }
+        savePng("empty-project-sheet-dark-320.png")
+        compose.runOnIdle {
+            darkTheme = false
+            conflict = sampleConflict
+        }
+        savePng("empty-project-sheet-conflict-light-320.png")
+        compose.runOnIdle { darkTheme = true }
+        savePng("empty-project-sheet-conflict-dark-320.png")
     }
 
     private class StubWorkspace(private val visionText: String = "") : Workspace {

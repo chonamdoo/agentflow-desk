@@ -16,6 +16,7 @@ internal fun mapProviderDirectory(descriptors: List<ProviderDescriptorDto>): Pro
                 aliases = descriptor.aliases.toImmutableList(),
                 usesLogin = !descriptor.loginCommand.isNullOrBlank(),
                 accountCapabilities = descriptor.capabilities.toDomain(),
+                supportsReadOnly = descriptor.capabilities.readOnly,
             )
         }.distinctBy { it.id.wire.lowercase() }.toImmutableList(),
     )

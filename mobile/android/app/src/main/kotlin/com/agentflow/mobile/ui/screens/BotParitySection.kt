@@ -35,6 +35,10 @@ import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -65,6 +69,10 @@ fun BotParitySection(
     onClosePage: () -> Unit,
     onRevokePage: (String) -> Unit,
     onConfirmDashboard: (String) -> Unit,
+    onPreviewDashboard: (goal: String, milestoneTitle: String) -> Unit = { _, _ -> },
+    onRecordMetric: (metricId: String, label: String, rawValue: String, unit: String) -> Unit = { _, _, _, _ -> },
+    onDeleteDashboard: () -> Unit = {},
+    onRestoreDashboard: () -> Unit = {},
     onPageExpired: (String) -> Unit = {},
     onRecheckPage: () -> Unit = {},
     onPageVisible: (Boolean) -> Unit = {},
@@ -75,6 +83,8 @@ fun BotParitySection(
     onToggleChecklistItem: (String, Boolean, String?) -> Unit,
     onSelectChecklistBlock: (String) -> Unit = {},
     onConfirmDecision: (BotDashboardDecisionItem) -> Unit = {},
+    onRefreshMemory: () -> Unit = {},
+    onAdoptLatestMemoryRev: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var selectedTab by rememberSaveable(state.botId) { mutableStateOf(BotParityTab.DASHBOARD) }
@@ -110,7 +120,15 @@ fun BotParitySection(
             NoticeBox("알림", msg, emphasized = false)
         }
         when (selectedTab) {
-            BotParityTab.DASHBOARD -> BotDashboardCard(state, onConfirmDashboard, onConfirmDecision)
+            BotParityTab.DASHBOARD -> BotDashboardCard(
+                state = state,
+                onPreviewDashboard = onPreviewDashboard,
+                onConfirmDashboard = onConfirmDashboard,
+                onRecordMetric = onRecordMetric,
+                onDeleteDashboard = onDeleteDashboard,
+                onRestoreDashboard = onRestoreDashboard,
+                onConfirmDecision = onConfirmDecision,
+            )
             BotParityTab.MEMORY -> BotMemoryCard(state, onEditMemoryDraft, onApproveMemory, onForgetMemory)
             BotParityTab.PAGES -> BotPagesCard(state, onOpenPage, onRevokePage)
             BotParityTab.TONE -> BotToneCard(state)
@@ -165,11 +183,14 @@ fun BotParitySection(
         state.memoryDraft?.let { draft ->
             BotMemoryEditorDialog(
                 draft = draft,
+                latestNote = draft.noteId?.let { id -> state.memoryNotes.firstOrNull { it.noteId == id } },
                 conflict = state.memoryConflict,
                 error = state.memoryError,
                 saving = state.mutatingMemory,
                 writable = state.writable,
                 onChange = onEditMemoryDraft,
+                onRefreshLatest = onRefreshMemory,
+                onAdoptLatestRev = onAdoptLatestMemoryRev,
                 onSave = onSaveMemoryDraft,
                 onDismiss = { onEditMemoryDraft(null) },
             )
@@ -263,15 +284,32 @@ private fun BotPagesCard(
 @Composable
 private fun BotDashboardCard(
     state: BotParityUiState,
+    onPreviewDashboard: (goal: String, milestoneTitle: String) -> Unit,
     onConfirmDashboard: (String) -> Unit,
+    onRecordMetric: (metricId: String, label: String, rawValue: String, unit: String) -> Unit,
+    onDeleteDashboard: () -> Unit,
+    onRestoreDashboard: () -> Unit,
     onConfirmDecision: (BotDashboardDecisionItem) -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
+    var previewSheetOpen by rememberSaveable(state.botId) { mutableStateOf(false) }
+    var metricSheetOpen by rememberSaveable(state.botId) { mutableStateOf(false) }
+    var deleteAlertOpen by rememberSaveable(state.botId) { mutableStateOf(false) }
+    val blockedReason = state.dashboardMutationBlockedReason
+    val canMutate = state.canMutateDashboard && !state.mutatingDashboard
+
     DsCard(Modifier.testTag("bot-dashboard-card")) {
         Text("봇 대시보드", style = MaterialTheme.typography.titleSmall, color = tokens.fg)
         if (state.dashboardRevoked) {
             NoticeBox("대시보드가 철회됐습니다", "이전 내용은 제거됐습니다.", tone = NoticeTone.DANGER)
             return@DsCard
+        }
+        blockedReason?.let { reason ->
+            NaraNote(
+                title = "대시보드 변경 제한",
+                reason = reason,
+                modifier = Modifier.testTag("bot-dashboard-blocked-note"),
+            )
         }
         state.dashboardError?.let { err ->
             NoticeBox("대시보드 알림", err, tone = NoticeTone.WARN)
@@ -284,8 +322,20 @@ private fun BotDashboardCard(
                     if (dash.canRestore) "복구할 수 있는 상태입니다." else "삭제 상태입니다.",
                     tone = NoticeTone.WARN,
                 )
+                if (dash.canRestore) {
+                    PrimaryActionButton(
+                        label = if (state.mutatingDashboard) "복구 중" else "복구하기",
+                        onClick = onRestoreDashboard,
+                        enabled = canMutate,
+                        modifier = Modifier.fillMaxWidth().testTag("bot-dashboard-restore"),
+                    )
+                }
             }
             is BotDashboardSnapshot.Active -> {
+                val canDelete = dash.state != BotDashboardStateKind.EMPTY ||
+                    dash.confirmedVersion > 0L ||
+                    dash.metrics.isNotEmpty() ||
+                    dash.decisionItems.isNotEmpty()
                 StatusPill(dash.state.label, StatusTone.IDLE)
                 if (dash.stale) {
                     Text("오래된 값이 있어요.", style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
@@ -295,8 +345,32 @@ private fun BotDashboardCard(
                 dash.metrics.forEach { metric ->
                     KeyValueRow(metric.label, metric.displayValue)
                 }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                ) {
+                    SecondaryActionButton(
+                        label = "미리보기 만들기",
+                        onClick = { previewSheetOpen = true },
+                        enabled = canMutate,
+                        modifier = Modifier.testTag("bot-dashboard-open-preview"),
+                    )
+                    SecondaryActionButton(
+                        label = "지표 추가",
+                        onClick = { metricSheetOpen = true },
+                        enabled = canMutate,
+                        modifier = Modifier.testTag("bot-dashboard-open-metric"),
+                    )
+                    if (canDelete) {
+                        TextButton(
+                            onClick = { deleteAlertOpen = true },
+                            enabled = canMutate,
+                            modifier = Modifier.testTag("bot-dashboard-open-delete"),
+                        ) { Text("삭제", color = if (canMutate) tokens.failed else tokens.fg3) }
+                    }
+                }
                 val preview = dash.preview
-                if (dash.state == BotDashboardStateKind.PREVIEW && preview != null && state.writable) {
+                if (preview != null && state.canMutateDashboard) {
                     PrimaryActionButton(
                         label = if (state.mutatingDashboard) "확정 중" else "대시보드 확정",
                         onClick = { onConfirmDashboard(preview.previewSha256) },
@@ -309,7 +383,7 @@ private fun BotDashboardCard(
                     dash.decisionItems.forEach { item ->
                         BotDecisionRow(
                             item = item,
-                            canConfirm = state.writable,
+                            canConfirm = state.canMutateDashboard,
                             busy = state.mutatingDashboard,
                             onConfirm = { onConfirmDecision(item) },
                         )
@@ -317,6 +391,130 @@ private fun BotDashboardCard(
                 }
             }
         }
+    }
+
+    val active = state.dashboard as? BotDashboardSnapshot.Active
+    if (previewSheetOpen && active != null) {
+        val initialGoal = active.preview?.layout?.goal?.ifBlank { active.goal } ?: active.goal
+        val initialMilestone = active.preview?.layout?.milestones?.firstOrNull()?.title
+            ?: active.milestones.firstOrNull()?.title.orEmpty()
+        var goal by rememberSaveable(state.botId, previewSheetOpen) { mutableStateOf(initialGoal) }
+        var milestoneTitle by rememberSaveable(state.botId, previewSheetOpen) { mutableStateOf(initialMilestone) }
+        NaraSheet(
+            title = "대시보드 미리보기",
+            sheetId = "bot-dashboard-preview-sheet",
+            onDismiss = { previewSheetOpen = false },
+            primaryLabel = if (state.mutatingDashboard) "생성 중" else "미리보기 저장",
+            primaryEnabled = canMutate && goal.isNotBlank() && milestoneTitle.isNotBlank(),
+            onPrimary = {
+                onPreviewDashboard(goal.trim(), milestoneTitle.trim())
+                previewSheetOpen = false
+            },
+        ) {
+            OutlinedTextField(
+                value = goal,
+                onValueChange = { goal = it },
+                label = { Text("목표") },
+                singleLine = true,
+                enabled = canMutate,
+                modifier = Modifier.fillMaxWidth().testTag("bot-dashboard-goal-input"),
+            )
+            OutlinedTextField(
+                value = milestoneTitle,
+                onValueChange = { milestoneTitle = it },
+                label = { Text("첫 번째 단계") },
+                singleLine = true,
+                enabled = canMutate,
+                modifier = Modifier.fillMaxWidth().testTag("bot-dashboard-milestone-input"),
+            )
+            Text(
+                "미리보기는 확정하기 전까지 실행 승인으로 쓰이지 않습니다.",
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.fg3,
+            )
+        }
+    }
+
+    if (metricSheetOpen && active != null) {
+        var metricId by rememberSaveable(state.botId, metricSheetOpen) { mutableStateOf("") }
+        var label by rememberSaveable(state.botId, metricSheetOpen) { mutableStateOf("") }
+        var rawValue by rememberSaveable(state.botId, metricSheetOpen) { mutableStateOf("") }
+        var unit by rememberSaveable(state.botId, metricSheetOpen) { mutableStateOf("") }
+        val trimmedValue = rawValue.trim()
+        val parsedValue = trimmedValue.toDoubleOrNull()
+        val valueValid = trimmedValue.isEmpty() || (parsedValue != null && parsedValue.isFinite())
+        NaraSheet(
+            title = "지표 추가",
+            sheetId = "bot-dashboard-metric-sheet",
+            onDismiss = { metricSheetOpen = false },
+            primaryLabel = if (state.mutatingDashboard) "저장 중" else "지표 저장",
+            primaryEnabled = canMutate && metricId.isNotBlank() && valueValid,
+            onPrimary = {
+                onRecordMetric(metricId.trim(), label.trim(), trimmedValue, unit.trim())
+                metricSheetOpen = false
+            },
+        ) {
+            OutlinedTextField(
+                value = metricId,
+                onValueChange = { metricId = it },
+                label = { Text("지표 ID") },
+                singleLine = true,
+                enabled = canMutate,
+                modifier = Modifier.fillMaxWidth().testTag("bot-dashboard-metric-id-input"),
+            )
+            OutlinedTextField(
+                value = label,
+                onValueChange = { label = it },
+                label = { Text("표시 이름 (비워 두면 ID 사용)") },
+                singleLine = true,
+                enabled = canMutate,
+                modifier = Modifier.fillMaxWidth().testTag("bot-dashboard-metric-label-input"),
+            )
+            OutlinedTextField(
+                value = rawValue,
+                onValueChange = { rawValue = it },
+                label = { Text("값 (비워 두면 미확인)") },
+                singleLine = true,
+                isError = !valueValid,
+                enabled = canMutate,
+                modifier = Modifier.fillMaxWidth().testTag("bot-dashboard-metric-value-input"),
+            )
+            if (!valueValid) {
+                Text(
+                    "숫자로 입력하거나 비워 두세요.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.failed,
+                )
+            }
+            OutlinedTextField(
+                value = unit,
+                onValueChange = { unit = it },
+                label = { Text("단위 (선택)") },
+                singleLine = true,
+                enabled = canMutate,
+                modifier = Modifier.fillMaxWidth().testTag("bot-dashboard-metric-unit-input"),
+            )
+        }
+    }
+
+    if (deleteAlertOpen && active != null) {
+        val alertSpec = NaraAlertSpec(
+            title = "대시보드를 삭제할까요?",
+            body = "삭제한 뒤에도 복구할 수 있습니다.",
+            confirmLabel = "삭제",
+            cancelLabel = "취소",
+            destructive = true,
+            onConfirm = {
+                deleteAlertOpen = false
+                onDeleteDashboard()
+            },
+            onDismiss = { deleteAlertOpen = false },
+        )
+        NaraAlert(
+            spec = alertSpec,
+            onConfirm = alertSpec.onConfirm,
+            onDismiss = alertSpec.onDismiss,
+        )
     }
 }
 
@@ -456,19 +654,26 @@ private fun BotMemoryCard(
 @Composable
 private fun BotMemoryEditorDialog(
     draft: BotMemoryDraft,
+    latestNote: BotMemoryNote?,
     conflict: Boolean,
     error: String?,
     saving: Boolean,
     writable: Boolean,
     onChange: (BotMemoryDraft) -> Unit,
+    onRefreshLatest: () -> Unit,
+    onAdoptLatestRev: (String) -> Unit,
     onSave: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val tokens = AgentFlowTokens.colors
     AlertDialog(
         onDismissRequest = { if (!saving) onDismiss() },
         title = { Text(if (draft.noteId == null) "기억 추가" else "기억 수정") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            ) {
                 OutlinedTextField(
                     value = draft.title,
                     onValueChange = { onChange(draft.copy(title = it)) },
@@ -488,9 +693,43 @@ private fun BotMemoryEditorDialog(
                 if (conflict) {
                     NoticeBox(
                         "버전 충돌",
-                        "초안을 유지했습니다. 최신 버전을 확인한 뒤 다시 저장하세요.",
+                        "초안을 유지했어요. 최신 내용을 확인한 뒤 다시 저장해 주세요.",
                         tone = NoticeTone.WARN,
                     )
+                    if (latestNote != null) {
+                        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
+                            Text(
+                                "최신본 (${latestNote.status} · r${latestNote.rev}): ${latestNote.title.ifBlank { latestNote.noteId }}",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = tokens.fg,
+                            )
+                            Text(
+                                latestNote.body,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.fg2,
+                            )
+                        }
+                    } else if (draft.noteId != null) {
+                        Text(
+                            "최신 목록에서 이 기억을 찾지 못했어요.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.fg3,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                        TextButton(
+                            onClick = onRefreshLatest,
+                            enabled = !saving,
+                            modifier = Modifier.testTag("bot-memory-refresh-latest"),
+                        ) { Text("최신본 확인") }
+                        if (writable && latestNote != null && latestNote.status == "active" && latestNote.rev != draft.expectedRev) {
+                            TextButton(
+                                onClick = { onAdoptLatestRev(latestNote.noteId) },
+                                enabled = !saving,
+                                modifier = Modifier.testTag("bot-memory-adopt-rev"),
+                            ) { Text("최신 버전 반영") }
+                        }
+                    }
                 }
                 error?.takeIf { !conflict }?.let { err ->
                     NoticeBox("저장 실패", err, tone = NoticeTone.DANGER)

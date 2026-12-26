@@ -184,6 +184,20 @@ public struct ApprovalSummaryDTO: Decodable, Sendable {
     public let createdAt: FlexibleTimestamp?
 }
 
+public struct SkillScriptFileDTO: Decodable, Sendable {
+    public let relPath: String
+    public let sha256: String
+    public let bytes: Int64
+}
+
+public struct SkillScriptApprovalDTO: Decodable, Sendable {
+    public let skillId: String
+    public let skillName: String
+    public let treeSha256: String
+    public let files: [SkillScriptFileDTO]
+    public let keptUntil: String?
+}
+
 public struct ApprovalsListResponseDTO: Decodable, Sendable {
     public struct ApprovalItemDTO: Decodable, Sendable {
         public let approvalId: String
@@ -205,6 +219,7 @@ public struct ApprovalsListResponseDTO: Decodable, Sendable {
         public let expiresAt: FlexibleTimestamp?
         public let summary: ApprovalSummaryDTO?
         public let sendPreview: OutboundSendPreviewDTO?
+        public let skillScript: SkillScriptApprovalDTO?
     }
 
     public struct NeedsYouCardDTO: Decodable, Sendable {
@@ -218,6 +233,21 @@ public struct ApprovalsListResponseDTO: Decodable, Sendable {
         public let descriptor: DescriptorDTO?
         public let summary: ApprovalSummaryDTO?
         public let sendPreview: OutboundSendPreviewDTO?
+        public let source: String?
+        public let skillScript: SkillScriptApprovalDTO?
+        public let status: String?
+        public let botId: String?
+        public let botName: String?
+        public let runId: String?
+        public let actionId: String?
+        public let actionClass: String?
+        public let payloadSha256: String?
+        public let botExplanation: String?
+        public let reversible: Bool?
+        public let tainted: Bool?
+        public let policyEpoch: Int?
+        public let createdAt: FlexibleTimestamp?
+        public let expiresAt: FlexibleTimestamp?
     }
 
     public let approvals: [ApprovalItemDTO]
@@ -365,6 +395,14 @@ public struct InboxItemDTO: Decodable, Sendable {
     public let sessionId: String?
     public let requestId: String?
     public let createdAt: FlexibleTimestamp?
+    let resolution: JsonValue?
+
+    var runAction: RunActionTarget? {
+        let af = resolution?.objectValue?["af"]?.objectValue
+        return RunActionMapper.target(af?["body"]?.objectValue, action: af?["action"]?.objectValue)
+    }
+
+    var isRunApproval: Bool { resolution?.objectValue?["af"]?.objectValue != nil }
 }
 
 public struct RuntimeApprovalResponseDTO: Encodable, Sendable {
@@ -487,6 +525,7 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
     public let af: AfStateDTO?
     public let settings: DeskSettingsDTO?
     public let capabilities: CapabilitiesEnvelopeDTO?
+    public let providers: [ProviderDescriptorDTO]?
 }
 
 public struct SessionItemDTO: Decodable, Sendable {
@@ -509,6 +548,11 @@ public struct SessionItemDTO: Decodable, Sendable {
     }
 }
 
+public struct SessionTurnDTO: Decodable, Sendable {
+    public let id: String?
+    public let kind: String?
+}
+
 public struct QueuedMessageDTO: Decodable, Sendable {
     public let id: String
     public let sessionId: String?
@@ -526,7 +570,44 @@ public struct QueueMutationResponseDTO: Decodable, Sendable {
 public struct SessionDetailResponseDTO: Decodable, Sendable {
     public let session: SnapshotResponseDTO.SessionDTO?
     public let items: [SessionItemDTO]?
+    public let turns: [SessionTurnDTO]?
     public let queuedMessages: [QueuedMessageDTO]?
+    public let activeTodoPlan: ActiveTodoPlan?
+
+    private enum CodingKeys: String, CodingKey {
+        case session
+        case items
+        case turns
+        case queuedMessages
+        case activeTodoPlan
+    }
+
+    public init(
+        session: SnapshotResponseDTO.SessionDTO?,
+        items: [SessionItemDTO]?,
+        turns: [SessionTurnDTO]? = nil,
+        queuedMessages: [QueuedMessageDTO]?,
+        activeTodoPlan: ActiveTodoPlan? = nil
+    ) {
+        self.session = session
+        self.items = items
+        self.turns = turns
+        self.queuedMessages = queuedMessages
+        self.activeTodoPlan = activeTodoPlan
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.session = try container.decodeIfPresent(SnapshotResponseDTO.SessionDTO.self, forKey: .session)
+        self.items = try container.decodeIfPresent([SessionItemDTO].self, forKey: .items)
+        self.turns = try container.decodeIfPresent([SessionTurnDTO].self, forKey: .turns)
+        self.queuedMessages = try container.decodeIfPresent([QueuedMessageDTO].self, forKey: .queuedMessages)
+        do {
+            self.activeTodoPlan = try container.decodeIfPresent(ActiveTodoPlan.self, forKey: .activeTodoPlan)
+        } catch {
+            self.activeTodoPlan = nil
+        }
+    }
 
     static func isolatingGenuiBlocks(
         in data: Data, decode: (Data) throws -> SessionDetailResponseDTO
@@ -535,11 +616,17 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         return try decode(stored?.envelope ?? data).keepingGenuiSources(stored?.sources ?? [])
     }
 
-    private func keepingGenuiSources(_ sources: [String?]) -> SessionDetailResponseDTO {
+    func keepingGenuiSources(_ sources: [String?]) -> SessionDetailResponseDTO {
         guard var items, items.contains(where: { $0.item?.objectValue?["genuiBlocks"] != nil }) else { return self }
         let isAligned = sources.count == items.count
         for index in items.indices { items[index].genuiSource = .response(isAligned ? sources[index] : nil) }
-        return SessionDetailResponseDTO(session: session, items: items, queuedMessages: queuedMessages)
+        return SessionDetailResponseDTO(
+            session: session,
+            items: items,
+            turns: turns,
+            queuedMessages: queuedMessages,
+            activeTodoPlan: activeTodoPlan
+        )
     }
 }
 
@@ -626,6 +713,7 @@ public struct CreateSessionResponseDTO: Decodable, Sendable {
 
 public struct SendSessionMessageResponseDTO: Decodable, Sendable {
     public let ok: Bool?
+    public let sessionId: String?
     public let status: String?
     public let turnId: String?
     public let plannedMemoryIds: [String]?
@@ -735,11 +823,14 @@ enum DtoMapper {
 
     static func mapApproval(
         _ dto: ApprovalsListResponseDTO.ApprovalItemDTO,
-        card: ApprovalsListResponseDTO.NeedsYouCardDTO? = nil
+        card: ApprovalsListResponseDTO.NeedsYouCardDTO? = nil,
+        previewWire: String? = nil,
+        awaitingSend: Bool = false
     ) -> ApprovalRequest {
         let createdAt = dto.createdAt?.date ?? Date()
         let expiresAt = dto.expiresAt?.date ?? createdAt.addingTimeInterval(300)
         let actionClass = ActionClass(rawValue: dto.actionClass) ?? .writeExternal
+        let skillScript = (dto.skillScript ?? card?.skillScript).map(mapSkillScript)
         return ApprovalRequest(
             id: dto.approvalId,
             cardId: dto.cardId ?? card?.cardId,
@@ -749,7 +840,7 @@ enum DtoMapper {
             runId: dto.runId,
             actionId: dto.actionId ?? dto.approvalId,
             actionClass: actionClass,
-            title: dto.title ?? "Approve \(actionClass.rawValue)",
+            title: dto.title ?? (skillScript != nil ? "스크립트가 든 스킬을 쓸까요?" : "Approve \(actionClass.rawValue)"),
             authorityTool: dto.tool ?? dto.summary?.tool ?? card?.descriptor?.tool ?? card?.summary?.tool ?? actionClass.rawValue,
             authorityTarget: dto.target ?? dto.summary?.target ?? card?.descriptor?.target ?? card?.summary?.target ?? dto.runId,
             payloadSha256: dto.payloadSha256 ?? "unverified",
@@ -760,11 +851,23 @@ enum DtoMapper {
             createdAt: createdAt,
             expiresAt: expiresAt,
             summary: mapSummary(dto.summary ?? card?.summary),
-            sendPreview: (dto.sendPreview ?? card?.sendPreview).map(mapSendPreview)
+            sendPreview: (dto.sendPreview ?? card?.sendPreview).map { mapSendPreview($0, wireJson: previewWire) },
+            skillScript: skillScript,
+            awaitingSend: awaitingSend
         )
     }
 
-    static func mapSendPreview(_ dto: OutboundSendPreviewDTO) -> OutboundSendPreview {
+    static func mapSkillScript(_ dto: SkillScriptApprovalDTO) -> SkillScriptApproval {
+        SkillScriptApproval(
+            skillId: dto.skillId,
+            skillName: dto.skillName,
+            treeSha256: dto.treeSha256,
+            files: dto.files.map { SkillScriptFile(relPath: $0.relPath, sha256: $0.sha256, bytes: $0.bytes) },
+            keptUntil: dto.keptUntil
+        )
+    }
+
+    static func mapSendPreview(_ dto: OutboundSendPreviewDTO, wireJson: String? = nil) -> OutboundSendPreview {
         OutboundSendPreview(
             connectorId: dto.connectorId,
             kind: dto.kind,
@@ -775,7 +878,8 @@ enum DtoMapper {
             attachmentCount: dto.attachmentCount ?? (dto.attachmentSha256s?.count ?? 0),
             attachmentSha256s: dto.attachmentSha256s ?? [],
             threadId: dto.threadId,
-            payloadSha256: dto.payloadSha256
+            payloadSha256: dto.payloadSha256,
+            wireJson: wireJson
         )
     }
 
@@ -817,7 +921,9 @@ enum DtoMapper {
             tainted: false,
             policyEpoch: 1,
             createdAt: createdAt,
-            expiresAt: createdAt.addingTimeInterval(3600)
+            expiresAt: createdAt.addingTimeInterval(3600),
+            runAction: dto.runAction,
+            needsRunScreen: dto.isRunApproval && dto.runAction == nil
         )
     }
 
@@ -2022,7 +2128,13 @@ extension DtoMapper {
                 let rid = rhs.item?.objectValue?["id"]?.stringValue ?? "\(rhs.turnId ?? "")-\(rp)"
                 return lid < rid
             }
-        let messages = sortedItems.compactMap(mapSessionItem)
+        let automaticTurnIds = CompletionCheckMapper.automaticTurnIds(
+            items: sortedItems, turns: dto.turns ?? [], sessionId: session.id
+        )
+        let mappedMessages = sortedItems.map { entry -> ProjectSessionMessage? in
+            CompletionCheckMapper.isAutomaticMessage(entry, automaticTurnIds: automaticTurnIds) ? nil : mapSessionItem(entry)
+        }
+        let messages = mappedMessages.compactMap { $0 }
         let reportedTodoLists = sortedItems.compactMap(mapSessionTodoList)
         let observedSubagents = SessionObservedSubagent.sanitizedControls(
             sortedItems.compactMap(mapSessionSubagent),
@@ -2035,9 +2147,21 @@ extension DtoMapper {
             session: session,
             messages: messages,
             reportedTodoLists: reportedTodoLists,
+            activeTodoPlan: dto.activeTodoPlan,
             observedSubagents: observedSubagents,
             userQuestions: mapSessionUserQuestions(sortedItems) { mapSessionItem($0)?.id },
-            queuedMessages: queuedMessages
+            queuedMessages: queuedMessages,
+            completionChecks: CompletionCheckMapper.map(
+                sortedItems,
+                messageIds: mappedMessages.map { $0?.id },
+                sessionId: session.id
+            ),
+            automaticReturns: CompletionCheckMapper.automaticReturns(
+                sortedItems,
+                messageIds: mappedMessages.map { $0?.id },
+                automaticTurnIds: automaticTurnIds,
+                sessionId: session.id
+            )
         )
     }
 
@@ -2550,9 +2674,10 @@ public struct DeskSettingsDTO: Codable, Sendable {
 }
 
 public struct ProviderAccountDetailDTO: Decodable, Sendable {
-    public let id, providerKind, label, authMode, archivedAt, displayAlias: String?
+    public let id, providerKind, providerDisplayName, label, authMode, archivedAt, displayAlias: String?
     public let enabled: Bool?
     public let priority, defaultDisplayNumber: Int?
+    public let capabilities: ProviderAccountCapabilities?
 }
 
 public struct ProviderAccountUsageMetaDTO: Decodable, Sendable {
@@ -2582,6 +2707,8 @@ public struct ProviderAccountEnvelopeDTO: Decodable, Sendable {
 
 public struct ProviderAccountsResponseDTO: Decodable, Sendable {
     public let accounts: [ProviderAccountEnvelopeDTO]?
+    public let providerCapabilities: [String: ProviderAccountCapabilities]?
+    public let providerDisplayNames: [String: String]?
 }
 
 public struct AccountFailoverPatchRequestDTO: Encodable, Sendable {
