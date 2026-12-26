@@ -4,17 +4,24 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheetController
+import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.HostMode
@@ -32,6 +39,7 @@ import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
+import com.agentflow.mobile.ui.screens.CreateRoomSheet
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.viewmodel.BotCatalogUiState
@@ -191,6 +199,56 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         val submitBounds = compose.onNode(hasText("변경 사항 저장") and hasClickAction()).assertIsDisplayed().getUnclippedBoundsInRoot()
         val submitHeight = submitBounds.bottom - submitBounds.top
         assertTrue("Expected submit button >= 44.dp tall, got $submitHeight", submitHeight >= 44.dp)
+    }
+
+    @Test
+    fun realServerCreateRoomSheetKeepsDraftAndBlocksSubmitWhenAuthExpires() {
+        call("POST", "/api/bots", """{"botId":"bot-draft-a","slug":"bot-draft-a","displayName":"기획 봇","role":"ops","agentHarness":"claude"}""")
+        call("POST", "/api/bots", """{"botId":"bot-draft-b","slug":"bot-draft-b","displayName":"개발 봇","role":"ops","agentHarness":"claude"}""")
+        val device = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val snapshot = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
+        assertTrue(snapshot.bots.size >= 2)
+
+        var showSheet by mutableStateOf(true)
+        var authExpired by mutableStateOf(false)
+        var reconnectClicks = 0
+        val controller = NaraSheetController()
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost(controller) {
+                    if (showSheet) {
+                        CreateRoomSheet(
+                            installedBots = snapshot.bots.toImmutableList(),
+                            isCreating = false,
+                            onDismiss = { showSheet = false },
+                            onCreate = { _, _, _ -> error("must not submit while expired") },
+                            authExpired = authExpired,
+                            onReconnect = {
+                                reconnectClicks++
+                                showSheet = false
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        compose.onNode(hasSetTextAction()).performTextInput("초안 보존 확인")
+        compose.runOnIdle { authExpired = true }
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("nara-part-sheet").assertIsDisplayed()
+        compose.onNodeWithTag("nara-reconnection-note").assertIsDisplayed()
+        compose.onNodeWithText("초안 보존 확인").assertIsDisplayed()
+        compose.onNode(hasText("그룹 대화 만들기") and hasClickAction()).assertIsNotEnabled()
+
+        compose.onNodeWithText("다시 연결").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        assertEquals(1, reconnectClicks)
+        compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
+        compose.runOnIdle { authExpired = false }
+        compose.waitForIdle()
+        compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
     }
 
     private class NoopWorkspace : Workspace {

@@ -69,6 +69,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
@@ -1706,6 +1707,8 @@ fun CreateRoomSheet(
     isCreating: Boolean,
     onDismiss: () -> Unit,
     onCreate: (name: String, botIds: List<String>, mode: String) -> Unit,
+    authExpired: Boolean = false,
+    onReconnect: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val eligibleBots = remember(installedBots) {
@@ -1713,10 +1716,19 @@ fun CreateRoomSheet(
     }
     var roomName by remember { mutableStateOf("") }
     var selectedMode by remember { mutableStateOf("coordinator") }
-    var selectedBotIds by remember(eligibleBots) {
+    var selectedBotIds by remember {
         mutableStateOf(eligibleBots.take(2).map { it.botId }.toSet())
     }
-    val canSubmit = selectedBotIds.size >= 2 && !isCreating
+    var botSelectionInitialized by remember {
+        mutableStateOf(eligibleBots.isNotEmpty())
+    }
+    LaunchedEffect(eligibleBots) {
+        if (!botSelectionInitialized && eligibleBots.isNotEmpty()) {
+            selectedBotIds = eligibleBots.take(2).map { it.botId }.toSet()
+            botSelectionInitialized = true
+        }
+    }
+    val canSubmit = !authExpired && !isCreating && eligibleBots.count { it.botId in selectedBotIds } >= 2
 
     NaraSheet(
         title = "새 그룹 대화",
@@ -1725,6 +1737,7 @@ fun CreateRoomSheet(
         primaryLabel = if (isCreating) "만드는 중…" else "그룹 대화 만들기",
         primaryEnabled = canSubmit,
         onPrimary = {
+            if (authExpired) return@NaraSheet
             val ordered = eligibleBots.map { it.botId }.filter { it in selectedBotIds }
             val fallbackName = eligibleBots
                 .filter { it.botId in selectedBotIds }
@@ -1734,6 +1747,12 @@ fun CreateRoomSheet(
             onCreate(roomName.trim().ifBlank { fallbackName }, ordered, selectedMode)
         },
     ) {
+        if (authExpired) {
+            NaraReconnectionNote(
+                draftCleared = false,
+                onReconnect = onReconnect ?: onDismiss,
+            )
+        }
         RoomEditorSheetBody(
             subtitle = "설치된 봇 2명 이상을 골라 함께 대화할 그룹을 만듭니다.",
             roomName = roomName,
