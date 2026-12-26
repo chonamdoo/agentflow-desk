@@ -518,6 +518,7 @@ pub struct ReportsPane {
     cursor_blink: CursorBlink,
     scroll_handle: ScrollHandle,
     theme_mode: ThemeMode,
+    pub display_lang: NaraDisplayLang,
     registry: ProviderRegistry,
     tz_offset_minutes: i32,
     preset: ReportRangePreset,
@@ -586,6 +587,7 @@ impl ReportsPane {
             cursor_blink: CursorBlink::default(),
             scroll_handle: ScrollHandle::new(),
             theme_mode: ThemeMode::Dark,
+            display_lang: NaraDisplayLang::Ko,
             registry: ProviderRegistry::default(),
             tz_offset_minutes,
             preset: ReportRangePreset::ThirtyDays,
@@ -1705,6 +1707,7 @@ fn render_kpi_tile(
     value: String,
     sub: String,
     state: PartState,
+    lang: NaraDisplayLang,
     palette: &'static ThemePalette,
 ) -> Div {
     let (shown_value, shown_comparison) = kpi_tile_content(state, value, sub);
@@ -1717,7 +1720,7 @@ fn render_kpi_tile(
             limit_ratio: None,
             measured_at: None,
             state,
-            lang: NaraDisplayLang::Ko,
+            lang,
         },
         false,
         None,
@@ -1733,6 +1736,7 @@ fn render_kpi_row(
     report_loading: bool,
     has_report_error: bool,
     has_report: bool,
+    lang: NaraDisplayLang,
     palette: &'static ThemePalette,
 ) -> Div {
     let avg_day = totals.cost_usd / (day_count.max(1) as f64);
@@ -1755,40 +1759,65 @@ fn render_kpi_row(
         .flex_wrap()
         .gap(px(space::S2_5U))
         .child(render_kpi_tile(
-            "집계 비용 (추정 포함)",
+            lang.text("집계 비용 (추정 포함)", "Total cost (incl. est.)"),
             cost_val,
-            format!("일 평균 {}", format_usd(avg_day)),
+            match lang {
+                NaraDisplayLang::Ko => format!("일 평균 {}", format_usd(avg_day)),
+                NaraDisplayLang::En => format!("Avg/day {}", format_usd(avg_day)),
+            },
             cost_state,
+            lang,
             palette,
         ))
         .child(render_kpi_tile(
-            "총 토큰",
+            lang.text("총 토큰", "Total tokens"),
             tokens_val,
-            format!(
-                "입력 {} · 출력 {} · 캐시 {}",
-                format_tokens_compact(totals.input_tokens),
-                format_tokens_compact(totals.output_tokens),
-                format_tokens_compact(totals.cache_read_tokens),
-            ),
+            match lang {
+                NaraDisplayLang::Ko => format!(
+                    "입력 {} · 출력 {} · 캐시 {}",
+                    format_tokens_compact(totals.input_tokens),
+                    format_tokens_compact(totals.output_tokens),
+                    format_tokens_compact(totals.cache_read_tokens),
+                ),
+                NaraDisplayLang::En => format!(
+                    "In {} · Out {} · Cache {}",
+                    format_tokens_compact(totals.input_tokens),
+                    format_tokens_compact(totals.output_tokens),
+                    format_tokens_compact(totals.cache_read_tokens),
+                ),
+            },
             tokens_state,
+            lang,
             palette,
         ))
         .child(render_kpi_tile(
-            "캐시 적중률",
+            lang.text("캐시 적중률", "Cache hit rate"),
             cache_val,
-            format!(
-                "쓰기 {} · 추론 {}",
-                format_tokens_compact(totals.cache_write_tokens),
-                format_tokens_compact(totals.reasoning_tokens),
-            ),
+            match lang {
+                NaraDisplayLang::Ko => format!(
+                    "쓰기 {} · 추론 {}",
+                    format_tokens_compact(totals.cache_write_tokens),
+                    format_tokens_compact(totals.reasoning_tokens),
+                ),
+                NaraDisplayLang::En => format!(
+                    "Write {} · Reasoning {}",
+                    format_tokens_compact(totals.cache_write_tokens),
+                    format_tokens_compact(totals.reasoning_tokens),
+                ),
+            },
             cache_state,
+            lang,
             palette,
         ))
         .child(render_kpi_tile(
-            "누적 턴",
+            lang.text("누적 턴", "Total turns"),
             turns_val,
-            format!("{day_count}일 기준 집계"),
+            match lang {
+                NaraDisplayLang::Ko => format!("{day_count}일 기준 집계"),
+                NaraDisplayLang::En => format!("Across {day_count}d"),
+            },
             turns_state,
+            lang,
             palette,
         ))
 }
@@ -2062,6 +2091,7 @@ fn render_af_run_usage_section(
     af_tasks: &[AfTaskUsageRow],
     af_run_summary: Option<&AfRunUsageSummary>,
     dimension: UsageBreakdownDimension,
+    lang: NaraDisplayLang,
     palette: &'static ThemePalette,
 ) -> Option<Div> {
     let is_af_dim = matches!(
@@ -2091,9 +2121,9 @@ fn render_af_run_usage_section(
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
                     .child(if show_tasks {
-                        "작업별 토큰 효율"
+                        lang.text("작업별 토큰 효율", "Token efficiency by task")
                     } else {
-                        "실행 · 작업별 토큰 효율"
+                        lang.text("실행 · 작업별 토큰 효율", "Token efficiency by run & task")
                     }),
             ),
         );
@@ -2133,26 +2163,28 @@ fn render_af_run_usage_section(
                 .child({
                     let state = resolve_kpi_tile_state(false, false, true, &per_run);
                     render_kpi_tile(
-                        "완료 실행당 토큰",
+                        lang.text("완료 실행당 토큰", "Tokens / completed run"),
                         per_run,
                         format!(
                             "완료 {}/{} 실행",
                             summary.completed_runs, summary.total_runs
                         ),
                         state,
+                        lang,
                         palette,
                     )
                 })
                 .child({
                     let state = resolve_kpi_tile_state(false, false, true, &per_task);
                     render_kpi_tile(
-                        "완료 작업당 토큰",
+                        lang.text("완료 작업당 토큰", "Tokens / completed task"),
                         per_task,
                         format!(
                             "완료 {}/{} 작업",
                             summary.completed_tasks, summary.total_tasks
                         ),
                         state,
+                        lang,
                         palette,
                     )
                 })
@@ -2160,7 +2192,7 @@ fn render_af_run_usage_section(
                     let val = format_tokens_compact(summary.total_tokens);
                     let state = resolve_kpi_tile_state(false, false, true, &val);
                     render_kpi_tile(
-                        "추적 실행 토큰",
+                        lang.text("추적 실행 토큰", "Tracked run tokens"),
                         val,
                         format!(
                             "{}턴 · {}세션",
@@ -2168,12 +2200,20 @@ fn render_af_run_usage_section(
                             format_grouped_int(summary.sessions)
                         ),
                         state,
+                        lang,
                         palette,
                     )
                 })
                 .child({
                     let state = resolve_kpi_tile_state(false, false, true, &cost_text);
-                    render_kpi_tile("추적 실행 비용", cost_text, cost_sub, state, palette)
+                    render_kpi_tile(
+                        lang.text("추적 실행 비용", "Tracked run cost"),
+                        cost_text,
+                        cost_sub,
+                        state,
+                        lang,
+                        palette,
+                    )
                 }),
         );
     }
@@ -2237,7 +2277,7 @@ fn render_af_run_usage_section(
                     } else {
                         PartState::Running
                     },
-                    lang: NaraDisplayLang::Ko,
+                    lang,
                 },
                 false,
                 Some(trailing),
@@ -2254,14 +2294,17 @@ fn render_af_run_usage_section(
                     .justify_center()
                     .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
-                    .child("집계된 실행 사용량이 없습니다."),
+                    .child(lang.text(
+                        "집계된 실행 사용량이 없습니다.",
+                        "No tracked run usage yet.",
+                    )),
             );
         }
         for row in af_runs.iter().take(12) {
             let (badge_label, badge_tone) = if row.completed {
-                ("완료", StatusTone::Done)
+                (lang.text("완료", "Done"), StatusTone::Done)
             } else {
-                ("진행 중", StatusTone::Idle)
+                (lang.text("진행 중", "Running"), StatusTone::Idle)
             };
             let label = match row.af_task.as_deref() {
                 Some(task) => format!("{} ({task})", row.af_run),
@@ -2291,13 +2334,13 @@ fn render_af_run_usage_section(
                     summary: truncate_utf8_preview(&label, 34, "…"),
                     actor: format!("{}턴", row.turns),
                     revertable: false,
-                    non_revert_reason: Some("감시 기록".to_string()),
+                    non_revert_reason: Some(lang.text("감시 기록", "Audit log").to_string()),
                     state: if row.completed {
                         PartState::Done
                     } else {
                         PartState::Running
                     },
-                    lang: NaraDisplayLang::Ko,
+                    lang,
                 },
                 false,
                 Some(trailing),
@@ -2353,6 +2396,7 @@ fn render_rate_limits_section(
     accounts: &[ReportQuotaAccount],
     warn_percent: i64,
     limits_error: Option<&str>,
+    lang: NaraDisplayLang,
     palette: &'static ThemePalette,
 ) -> Div {
     let mut header_right = div()
@@ -2423,11 +2467,12 @@ fn render_rate_limits_section(
         );
     }
 
-    card.child(render_quota_grid(
+    card.child(render_quota_grid_for_lang(
         registry,
         windows,
         accounts,
         warn_percent,
+        lang,
         palette,
     ))
 }
@@ -2437,6 +2482,24 @@ pub(crate) fn render_quota_grid(
     windows: &[UsageRateLimitWindowRecord],
     accounts: &[ReportQuotaAccount],
     warn_percent: i64,
+    palette: &'static ThemePalette,
+) -> Div {
+    render_quota_grid_for_lang(
+        registry,
+        windows,
+        accounts,
+        warn_percent,
+        NaraDisplayLang::Ko,
+        palette,
+    )
+}
+
+pub(crate) fn render_quota_grid_for_lang(
+    registry: &ProviderRegistry,
+    windows: &[UsageRateLimitWindowRecord],
+    accounts: &[ReportQuotaAccount],
+    warn_percent: i64,
+    lang: NaraDisplayLang,
     palette: &'static ThemePalette,
 ) -> Div {
     let now = chrono::Utc::now().timestamp();
@@ -2536,7 +2599,7 @@ pub(crate) fn render_quota_grid(
                 limit_ratio: None,
                 measured_at: None,
                 state: PartState::Idle,
-                lang: NaraDisplayLang::Ko,
+                lang,
             },
             false,
             Some(body.into_any_element()),
@@ -2599,6 +2662,7 @@ pub struct ReportsLiveControls<'a> {
     pub limit_box: Option<AnyElement>,
     pub warn_box: Option<AnyElement>,
     pub rate_warn_box: Option<AnyElement>,
+    pub display_lang: NaraDisplayLang,
 }
 
 /// Renders the inner vertical stack of [`ReportsPane`] sections for both live UI and layout verification.
@@ -3761,6 +3825,10 @@ pub fn render_reports_inner(
     let has_report = live.as_ref().is_none_or(|l| l.has_report);
     let calendar_days = inclusive_calendar_days(snap.from_date, snap.to_date)
         .unwrap_or_else(|| usize::try_from(snap.preset.days()).unwrap_or(1));
+    let lang = live
+        .as_ref()
+        .map(|l| l.display_lang)
+        .unwrap_or(NaraDisplayLang::Ko);
     let mut content = root
         .child(render_kpi_row(
             &snap.report.totals,
@@ -3768,6 +3836,7 @@ pub fn render_reports_inner(
             report_loading,
             has_report_error,
             has_report,
+            lang,
             palette,
         ))
         .child(spend_card);
@@ -3776,6 +3845,7 @@ pub fn render_reports_inner(
         snap.af_tasks,
         snap.af_run_summary,
         snap.dimension,
+        lang,
         palette,
     ) {
         content = content.child(af_card);
@@ -3787,6 +3857,7 @@ pub fn render_reports_inner(
             snap.quota_accounts,
             snap.rate_limit_warn_percent,
             limits_error,
+            lang,
             palette,
         ))
         .child(bottom_row)
@@ -4028,6 +4099,7 @@ impl Render for ReportsPane {
             limit_box: Some(limit_box),
             warn_box: Some(warn_box),
             rate_warn_box: Some(rate_warn_box),
+            display_lang: self.display_lang,
         };
 
         render_reports_surface(&snap, &self.scroll_handle, Some(live), palette)

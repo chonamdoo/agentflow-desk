@@ -348,6 +348,7 @@ pub struct InboxPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
     pub english: bool,
+    pub display_lang: NaraDisplayLang,
     pub open_items: Vec<InboxItemView>,
     pub bot_approvals: Vec<BotApprovalCard>,
     pub selected_bot_question_options: HashMap<String, String>,
@@ -394,6 +395,7 @@ impl InboxPane {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
             english: false,
+            display_lang: NaraDisplayLang::Ko,
             open_items: Vec::new(),
             bot_approvals: Vec::new(),
             selected_bot_question_options: HashMap::new(),
@@ -1153,7 +1155,7 @@ impl Render for InboxPane {
                             } else {
                                 PartState::Waiting
                             },
-                            lang: NaraDisplayLang::Ko,
+                            lang: self.display_lang,
                         },
                         false,
                         sift_actions,
@@ -1228,6 +1230,7 @@ fn render_sent_items_view(
     palette: &'static ThemePalette,
     cx: &mut Context<InboxPane>,
 ) -> gpui::Div {
+    let lang = pane.display_lang;
     if pane.sent_items.is_empty() {
         return div()
             .flex_1()
@@ -1242,13 +1245,16 @@ fn render_sent_items_view(
                     .text_size(px(type_scale::BODY))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
-                    .child("아직 보낸 것이 없습니다"),
+                    .child(lang.text("아직 보낸 것이 없습니다", "Nothing sent yet")),
             )
             .child(
                 div()
                     .text_size(px(type_scale::UI))
                     .text_color(rgb(palette.fg3))
-                    .child("처리한 항목과 세션 확인 상태가 여기에 표시됩니다."),
+                    .child(lang.text(
+                        "처리한 항목과 세션 확인 상태가 여기에 표시됩니다.",
+                        "Handled items and session verification states appear here.",
+                    )),
             );
     }
 
@@ -1289,7 +1295,13 @@ fn render_sent_items_view(
         });
         let blocked = item.blocked_reason.clone().or_else(|| {
             if item.status == NaraSentStatus::Unknown {
-                Some("전송 결과를 알 수 없어 다시 보내기를 숨겼습니다.".to_string())
+                Some(
+                    lang.text(
+                        "전송 결과를 알 수 없어 다시 보내기를 숨겼습니다.",
+                        "Delivery outcome is unknown, so resend is hidden.",
+                    )
+                    .to_string(),
+                )
             } else {
                 None
             }
@@ -1298,7 +1310,7 @@ fn render_sent_items_view(
             NaraSentRow {
                 recipient: format!("{} · {}", item.recipient, item.sent_at),
                 summary: item.summary.clone(),
-                delivery_status: item.status.label(NaraDisplayLang::Ko).to_string(),
+                delivery_status: item.status.label(lang).to_string(),
                 action_label: String::new(),
                 state,
             },

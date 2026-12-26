@@ -48,7 +48,8 @@ use crate::theme::{
 };
 use crate::ui_components::factory_stop::FactoryStopControl;
 use crate::ui_components::nara::{
-    NaraFormRow, PartState, RowState, apply_nara_row_style, nara_form_with_slot,
+    NaraDisplayLang, NaraFormRow, PartState, RowState, UiCopyKey, apply_nara_row_style,
+    nara_form_with_slot,
 };
 use crate::ui_components::{
     device_scope_summary_ko, format_remote_device_name, render_device_scope_pill,
@@ -86,16 +87,15 @@ impl SettingsTab {
         SettingsTab::Shortcuts,
     ];
 
-    /// Korean label displayed on each tab button.
-    pub fn label_ko(self) -> &'static str {
+    pub fn label(self, lang: NaraDisplayLang) -> &'static str {
         match self {
-            Self::General => "일반",
-            Self::Models => "모델 · 프로바이더",
-            Self::CodeReview => "코드 리뷰",
-            Self::Environment => "시크릿 · 환경",
-            Self::Media => "미디어 · 음성",
-            Self::UpdatesNetwork => "업데이트 · 네트워크",
-            Self::Shortcuts => "단축키",
+            Self::General => UiCopyKey::SettingsTabGeneral.text(lang),
+            Self::Models => UiCopyKey::SettingsTabModels.text(lang),
+            Self::CodeReview => UiCopyKey::SettingsTabCodeReview.text(lang),
+            Self::Environment => UiCopyKey::SettingsTabEnvironment.text(lang),
+            Self::Media => UiCopyKey::SettingsTabMedia.text(lang),
+            Self::UpdatesNetwork => UiCopyKey::SettingsTabUpdatesNetwork.text(lang),
+            Self::Shortcuts => UiCopyKey::SettingsTabShortcuts.text(lang),
         }
     }
 }
@@ -785,6 +785,7 @@ pub struct SettingsPane {
     pub focus_handle: FocusHandle,
     factory_stop: Entity<FactoryStopControl>,
     pub theme_mode: ThemeMode,
+    pub display_lang: NaraDisplayLang,
     pub active_tab: SettingsTab,
     pub(crate) grouped_navigation: bool,
     pub settings: SettingsDocument,
@@ -861,6 +862,7 @@ impl SettingsPane {
             focus_handle: cx.focus_handle(),
             factory_stop,
             theme_mode: ThemeMode::Dark,
+            display_lang: NaraDisplayLang::Ko,
             active_tab: SettingsTab::General,
             grouped_navigation: false,
             settings: SettingsDocument::default(),
@@ -1055,6 +1057,28 @@ impl SettingsPane {
         );
     }
 
+    pub fn sync_display_lang(&mut self) {
+        self.display_lang = NaraDisplayLang::from_code(Some(self.settings.effective_language()));
+    }
+
+    pub fn set_language(&mut self, code: &str, cx: &mut Context<Self>) {
+        let normalized = if code.trim().eq_ignore_ascii_case("en") {
+            "en"
+        } else {
+            "ko"
+        };
+        let patch = json!({
+            "appearance": { "language": normalized },
+            "locale": normalized
+        });
+        if self.dispatch_settings_patch(patch) {
+            self.settings.appearance.language = normalized.to_string();
+            self.settings.locale = Some(normalized.to_string());
+            self.sync_display_lang();
+        }
+        cx.notify();
+    }
+
     fn dispatch_settings_patch(&mut self, patch: Value) -> bool {
         self.dispatch_settings_patch_kind(patch, false)
     }
@@ -1070,11 +1094,14 @@ impl SettingsPane {
         } else {
             self.response_style_ui
                 .apply_settings_error(&mut self.settings.response_style);
+            self.sync_display_lang();
             self.sync_compaction_input();
             self.sync_idle_compaction_input(self.settings_sync.pending_patches == 0);
             self.busy = false;
             self.notice = Some((
-                "설정을 불러오는 중입니다. 잠시 후 다시 시도해 주세요.".to_string(),
+                UiCopyKey::SettingsLoadingRetry
+                    .text(self.display_lang)
+                    .to_string(),
                 true,
             ));
         }
@@ -1107,6 +1134,7 @@ impl SettingsPane {
             );
         }
         if self.settings_sync.pending_patches == 0 {
+            self.sync_display_lang();
             self.sync_compaction_input();
             self.sync_idle_compaction_input(false);
         }
@@ -1267,14 +1295,25 @@ impl SettingsPane {
             self.idle_compaction_error = None;
         }
         if from_patch || settled {
+            self.sync_display_lang();
             self.sync_compaction_input();
             self.sync_idle_compaction_input(popped_idle && settled);
             self.busy = false;
         }
         if from_patch && saved_style {
-            self.notice = Some(("응답 말투를 저장했습니다.".to_string(), false));
+            self.notice = Some((
+                self.display_lang
+                    .text("응답 말투를 저장했습니다.", "Saved response style.")
+                    .to_string(),
+                false,
+            ));
         } else if popped_idle && !any_idle_remaining {
-            self.notice = Some(("유휴 압축 설정을 저장했습니다.".to_string(), false));
+            self.notice = Some((
+                UiCopyKey::SettingsIdleCompactionSaved
+                    .text(self.display_lang)
+                    .to_string(),
+                false,
+            ));
         }
         cx.notify();
     }
@@ -1291,6 +1330,7 @@ impl SettingsPane {
                 .pending_patch_is_idle_compaction
                 .pop_front()
                 .unwrap_or(false);
+            self.sync_display_lang();
             self.sync_compaction_input();
             self.sync_idle_compaction_input(
                 rolled_back_idle && self.settings_sync.pending_patches == 0,
@@ -2712,12 +2752,11 @@ impl SettingsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang_mode = self.display_lang;
         let mut card = Self::render_section_card(
             palette,
-            "컴퓨터 제어",
-            Some(
-                "봇이 화면을 확인하고 입력을 제어하는 데 필요한 macOS 권한과 헬퍼 상태를 관리합니다.",
-            ),
+            UiCopyKey::SettingsComputerControlTitle.text(lang_mode),
+            Some(UiCopyKey::SettingsComputerControlDesc.text(lang_mode)),
         );
 
         let (ax_badge, sr_badge, helper_badge, helper_help, session_locked) =
@@ -3009,10 +3048,11 @@ impl SettingsPane {
             .find(|(preset_id, _, _)| *preset_id == active_preset)
             .map(|(_, _, desc)| *desc)
             .unwrap_or_else(|| self.settings.response_style.description_ko());
+        let lang_mode = self.display_lang;
         let mut card = Self::render_section_card(
             palette,
-            "응답 말투",
-            Some("모든 에이전트의 기본 답변 말투를 선택합니다."),
+            UiCopyKey::SettingsResponseStyleTitle.text(lang_mode),
+            Some(UiCopyKey::SettingsResponseStyleDesc.text(lang_mode)),
         );
 
         let mut preset_pills = div().max_w_full().flex().flex_wrap().gap(px(space::S1_5U));
@@ -3174,24 +3214,28 @@ impl SettingsPane {
     ) -> gpui::Div {
         let mut col = render_section_stack();
 
+        let ui_lang = self.display_lang;
         let theme_label = match self.theme_mode {
-            ThemeMode::Dark => "다크",
-            ThemeMode::Light => "라이트",
+            ThemeMode::Dark => UiCopyKey::SettingsThemeDark.text(ui_lang),
+            ThemeMode::Light => UiCopyKey::SettingsThemeLight.text(ui_lang),
         };
         let lang = self.settings.effective_language().to_string();
         let mut appearance = Self::render_section_card(
             palette,
-            "외관 · 언어",
-            Some("화면 테마와 인터페이스 언어를 설정합니다."),
+            UiCopyKey::SettingsAppearanceTitle.text(ui_lang),
+            Some(UiCopyKey::SettingsAppearanceDesc.text(ui_lang)),
         );
         appearance = appearance
             .child(Self::render_setting_row(
                 palette,
-                "화면 테마",
-                Some(format!("현재 테마: {theme_label}")),
+                UiCopyKey::SettingsThemeRow.text(ui_lang),
+                Some(match ui_lang {
+                    NaraDisplayLang::Ko => format!("현재 테마: {theme_label}"),
+                    NaraDisplayLang::En => format!("Current theme: {theme_label}"),
+                }),
                 Self::render_action_button(
                     "settings-general-theme-toggle",
-                    "테마 전환",
+                    UiCopyKey::SettingsThemeToggle.text(ui_lang),
                     false,
                     palette,
                     |this, _, _| (this.callbacks.on_toggle_theme)(),
@@ -3200,41 +3244,29 @@ impl SettingsPane {
             ))
             .child(Self::render_setting_row(
                 palette,
-                "표시 언어",
-                Some("웹 콘솔 및 서버 기본 언어 설정과 동기화됩니다.".to_string()),
+                UiCopyKey::SettingsLanguageRow.text(ui_lang),
+                Some(UiCopyKey::SettingsLanguageDesc.text(ui_lang).to_string()),
                 div()
                     .flex()
                     .items_center()
                     .gap(px(space::S1_5U))
                     .child(Self::render_pill_button(
                         "settings-lang-ko",
-                        "한국어",
+                        UiCopyKey::SettingsLanguageKo.text(ui_lang),
                         lang == "ko",
                         palette,
                         |this, _, cx| {
-                            this.settings.appearance.language = "ko".to_string();
-                            this.settings.locale = Some("ko".to_string());
-                            this.dispatch_settings_patch(json!({
-                                "appearance": { "language": "ko" },
-                                "locale": "ko"
-                            }));
-                            cx.notify();
+                            this.set_language("ko", cx);
                         },
                         cx,
                     ))
                     .child(Self::render_pill_button(
                         "settings-lang-en",
-                        "English",
+                        UiCopyKey::SettingsLanguageEn.text(ui_lang),
                         lang == "en",
                         palette,
                         |this, _, cx| {
-                            this.settings.appearance.language = "en".to_string();
-                            this.settings.locale = Some("en".to_string());
-                            this.dispatch_settings_patch(json!({
-                                "appearance": { "language": "en" },
-                                "locale": "en"
-                            }));
-                            cx.notify();
+                            this.set_language("en", cx);
                         },
                         cx,
                     )),
@@ -3262,23 +3294,31 @@ impl SettingsPane {
         let auto_retry = self.settings.sessions.auto_retry;
         let mut behavior = Self::render_section_card(
             palette,
-            "후속 제안 · 세션 동작",
+            ui_lang.text("후속 제안 · 세션 동작", "Follow-ups & Sessions"),
             Some(if pr_feedback_available {
-                "대화 후속 제안 칩과 PR 피드백·자동 재시도 동작을 제어합니다."
+                ui_lang.text(
+                    "대화 후속 제안 칩과 PR 피드백·자동 재시도 동작을 제어합니다.",
+                    "Control follow-up chips, PR feedback, and auto-retry behavior.",
+                )
             } else {
-                "대화 후속 제안 칩과 자동 재시도 동작을 제어합니다."
+                ui_lang.text(
+                    "대화 후속 제안 칩과 자동 재시도 동작을 제어합니다.",
+                    "Control follow-up chips and auto-retry behavior.",
+                )
             }),
         );
+        let on_lbl = UiCopyKey::SettingsToggleOn.text(ui_lang);
+        let off_lbl = UiCopyKey::SettingsToggleOff.text(ui_lang);
         behavior = behavior
             .child(Self::render_setting_row(
                 palette,
-                "후속 제안 표시",
+                UiCopyKey::SettingsFollowupsEnabled.text(ui_lang),
                 None,
                 Self::render_toggle_button(
                     "settings-followups-enabled",
                     followups_enabled,
-                    "켜짐",
-                    "꺼짐",
+                    on_lbl,
+                    off_lbl,
                     palette,
                     |this, _, cx| {
                         let next = !this.settings.followups.enabled;
@@ -3291,13 +3331,17 @@ impl SettingsPane {
             ))
             .child(Self::render_setting_row(
                 palette,
-                "후속 제안 클릭 시 즉시 전송",
-                Some("꺼져 있으면 입력창에 채워 넣기만 합니다.".to_string()),
+                UiCopyKey::SettingsFollowupsSendOnClick.text(ui_lang),
+                Some(
+                    UiCopyKey::SettingsFollowupsSendOnClickDesc
+                        .text(ui_lang)
+                        .to_string(),
+                ),
                 Self::render_toggle_button(
                     "settings-followups-send",
                     followups_send,
-                    "켜짐",
-                    "꺼짐",
+                    on_lbl,
+                    off_lbl,
                     palette,
                     |this, _, cx| {
                         let next = !this.settings.followups.send_on_click;
@@ -3314,15 +3358,20 @@ impl SettingsPane {
                 d.child(div().id("settings-pr-feedback-row").w_full().child(
                     Self::render_setting_row(
                         palette,
-                        "PR 검사 실패 · 리뷰 자동 전달",
+                        ui_lang.text("PR 검사 실패 · 리뷰 자동 전달", "Auto-forward PR checks & reviews"),
                         Some(
-                            "직접 시작한 세션의 PR에서 검사 실패·신뢰된 수정 요청·충돌이 생기면 확인 항목과 PR 피드백 자동화 이벤트를 만듭니다. 커밋당 1회, PR당 최대 3회이며 세션에는 직접 보내지 않습니다.".to_string(),
+                            ui_lang
+                                .text(
+                                    "직접 시작한 세션의 PR에서 검사 실패·신뢰된 수정 요청·충돌이 생기면 확인 항목과 PR 피드백 자동화 이벤트를 만듭니다. 커밋당 1회, PR당 최대 3회이며 세션에는 직접 보내지 않습니다.",
+                                    "Creates inbox items and PR feedback events when checks fail, changes are requested, or conflicts appear. Up to once per commit and 3 times per PR.",
+                                )
+                                .to_string(),
                         ),
                         Self::render_toggle_button(
                             "settings-sessions-pr-feedback",
                             pr_feedback,
-                            "켜짐",
-                            "꺼짐",
+                            on_lbl,
+                            off_lbl,
                             palette,
                             |this, _, cx| {
                                 let next = !this.settings.sessions.pr_feedback;
@@ -3339,13 +3388,20 @@ impl SettingsPane {
             })
             .child(Self::render_setting_row(
                 palette,
-                "일시적 오류 시 자동 재시도",
-                Some("API 과부하 또는 한도 재설정 후 자동으로 이어서 실행합니다.".to_string()),
+                ui_lang.text("일시적 오류 시 자동 재시도", "Auto-retry on transient errors"),
+                Some(
+                    ui_lang
+                        .text(
+                            "API 과부하 또는 한도 재설정 후 자동으로 이어서 실행합니다.",
+                            "Automatically resumes after API overload or rate-limit reset.",
+                        )
+                        .to_string(),
+                ),
                 Self::render_toggle_button(
                     "settings-sessions-auto-retry",
                     auto_retry,
-                    "켜짐",
-                    "꺼짐",
+                    on_lbl,
+                    off_lbl,
                     palette,
                     |this, _, cx| {
                         let next = !this.settings.sessions.auto_retry;
@@ -3358,12 +3414,19 @@ impl SettingsPane {
             ))
             .child({
                 let current_compact_pct = self.settings.effective_auto_compact_threshold_percent();
-                let compact_help = match current_compact_pct {
-                    Some(pct) => format!(
+                let compact_help = match (current_compact_pct, ui_lang) {
+                    (Some(pct), NaraDisplayLang::Ko) => format!(
                         "컨텍스트가 {pct}%에 도달하면 자동 압축을 실행합니다. 세션별로 개별 덮어쓰기·프로바이더 위임·해제할 수 있습니다."
                     ),
-                    None => {
+                    (Some(pct), NaraDisplayLang::En) => format!(
+                        "Auto-compacts when context reaches {pct}%. Sessions can override, delegate, or disable individually."
+                    ),
+                    (None, NaraDisplayLang::Ko) => {
                         "현재 프로바이더 기본 압축 정책에 위임 중입니다. 전역 %를 설정하면 상속 세션에 적용됩니다."
+                            .to_string()
+                    }
+                    (None, NaraDisplayLang::En) => {
+                        "Delegated to each provider's default compaction policy. Set a global % to apply to inheriting sessions."
                             .to_string()
                     }
                 };
@@ -3409,7 +3472,7 @@ impl SettingsPane {
                             ))
                             .child(Self::render_action_button(
                                 "settings-global-compaction-apply",
-                                "적용",
+                                UiCopyKey::SettingsApply.text(ui_lang),
                                 true,
                                 palette,
                                 |this, _, cx| {
@@ -3420,7 +3483,7 @@ impl SettingsPane {
                             .when(current_compact_pct.is_some(), |row| {
                                 row.child(Self::render_action_button(
                                     "settings-global-compaction-clear",
-                                    "해제",
+                                    ui_lang.text("해제", "Clear"),
                                     false,
                                     palette,
                                     |this, _, cx| {
@@ -3432,13 +3495,13 @@ impl SettingsPane {
                     );
                 if current_compact_pct.is_none() {
                     controls = controls.child(crate::ui_components::render_mono_tag_chip(
-                        "프로바이더 기본 위임",
+                        ui_lang.text("프로바이더 기본 위임", "Provider default"),
                         palette,
                     ));
                 }
                 Self::render_setting_row(
                     palette,
-                    "자동 컨텍스트 압축",
+                    UiCopyKey::SettingsCompactionTitle.text(ui_lang),
                     Some(compact_help),
                     controls,
                 )
@@ -3464,8 +3527,8 @@ impl SettingsPane {
                     .child(Self::render_toggle_button(
                         "settings-idle-compaction-toggle",
                         idle_enabled,
-                        "켜짐",
-                        "꺼짐",
+                        on_lbl,
+                        off_lbl,
                         palette,
                         |this, _, cx| {
                             let next = !this
@@ -3500,11 +3563,14 @@ impl SettingsPane {
                             .text_size(px(type_scale::XS2))
                             .line_height(px(type_scale::LH_XS2))
                             .text_color(rgb(palette.fg3))
-                            .child(format!("최소 {idle_min_pct}%")),
+                            .child(match ui_lang {
+                                NaraDisplayLang::Ko => format!("최소 {idle_min_pct}%"),
+                                NaraDisplayLang::En => format!("Min {idle_min_pct}%"),
+                            }),
                     )
                     .child(Self::render_action_button(
                         "settings-idle-compaction-min-apply",
-                        "적용",
+                        UiCopyKey::SettingsApply.text(ui_lang),
                         true,
                         palette,
                         |this, _, cx| {
@@ -3518,8 +3584,15 @@ impl SettingsPane {
                             "idle-compaction-section",
                             div().w_full().child(Self::render_setting_row_with_error(
                                 palette,
-                                "쉬는 대화 미리 압축",
-                                Some(IDLE_COMPACTION_CLARIFICATION_KO.to_string()),
+                                UiCopyKey::SettingsIdleCompactionTitle.text(ui_lang),
+                                Some(
+                                    ui_lang
+                                        .text(
+                                            IDLE_COMPACTION_CLARIFICATION_KO,
+                                            UiCopyKey::SettingsIdleCompactionClarification.en(),
+                                        )
+                                        .to_string(),
+                                ),
                                 idle_error,
                                 idle_input_focused,
                                 idle_controls,
@@ -3531,15 +3604,18 @@ impl SettingsPane {
         col = col.child(behavior);
 
         let ts_levels = [
-            (TokenSaverLevel::Off, "끄기"),
-            (TokenSaverLevel::Lite, "가볍게"),
-            (TokenSaverLevel::Full, "전체"),
-            (TokenSaverLevel::Ultra, "울트라"),
+            (TokenSaverLevel::Off, ui_lang.text("끄기", "Off")),
+            (TokenSaverLevel::Lite, ui_lang.text("가볍게", "Lite")),
+            (TokenSaverLevel::Full, ui_lang.text("전체", "Full")),
+            (TokenSaverLevel::Ultra, ui_lang.text("울트라", "Ultra")),
         ];
         let mut token_card = Self::render_section_card(
             palette,
-            "토큰 절약 모드",
-            Some("새로 시작하거나 재개하는 세션의 시스템 프롬프트에 응답 압축 지침을 반영합니다."),
+            ui_lang.text("토큰 절약 모드", "Token saver"),
+            Some(ui_lang.text(
+                "새로 시작하거나 재개하는 세션의 시스템 프롬프트에 응답 압축 지침을 반영합니다.",
+                "Applies concise response instructions to new and resumed sessions.",
+            )),
         );
         let mut default_pills = div().flex().flex_wrap().gap(px(space::S1U));
         for (lvl, label) in ts_levels {
@@ -3561,7 +3637,7 @@ impl SettingsPane {
         }
         token_card = token_card.child(Self::render_setting_row(
             palette,
-            "전체 기본 수준",
+            ui_lang.text("전체 기본 수준", "Default level"),
             None,
             default_pills,
         ));
@@ -3569,24 +3645,24 @@ impl SettingsPane {
         for (role_key, role_label, current_lvl) in [
             (
                 "orchestrator",
-                "총괄(Orchestrator)",
+                ui_lang.text("총괄(Orchestrator)", "Orchestrator"),
                 self.settings.token_saver.roles.orchestrator,
             ),
             (
                 "pm",
-                "프로젝트 매니저(PM)",
+                ui_lang.text("프로젝트 매니저(PM)", "Project Manager (PM)"),
                 self.settings.token_saver.roles.pm,
             ),
             (
                 "agent",
-                "코딩 에이전트",
+                ui_lang.text("코딩 에이전트", "Coding agent"),
                 self.settings.token_saver.roles.agent,
             ),
         ] {
             let mut row_pills = div().flex().flex_wrap().gap(px(space::S1U));
             row_pills = row_pills.child(Self::render_pill_button(
                 format!("settings-ts-{role_key}-inherit"),
-                "기본값 따름",
+                ui_lang.text("기본값 따름", "Inherit"),
                 current_lvl.is_none(),
                 palette,
                 move |this, _, cx| {
@@ -3637,19 +3713,25 @@ impl SettingsPane {
         let update_mode = self.settings.updates.effective_mode();
         let mut ops_card = Self::render_section_card(
             palette,
-            "백그라운드 · 작업트리 · 업데이트",
-            Some("자동 실행 켜기/끄기, 전체 정지, 작업 폴더 정리, 앱 업데이트 방식을 설정합니다."),
+            ui_lang.text(
+                "백그라운드 · 작업트리 · 업데이트",
+                "Background · Worktrees · Updates",
+            ),
+            Some(ui_lang.text(
+                "자동 실행 켜기/끄기, 전체 정지, 작업 폴더 정리, 앱 업데이트 방식을 설정합니다.",
+                "Manage automations, global stop, worktree cleanup, and app update checks.",
+            )),
         );
         ops_card = ops_card
             .child(Self::render_setting_row(
                 palette,
-                "자동화 전체 허용",
+                ui_lang.text("자동화 전체 허용", "Allow automations"),
                 None,
                 Self::render_toggle_button(
                     "settings-automations-enabled",
                     automations_on,
-                    "켜짐",
-                    "꺼짐",
+                    on_lbl,
+                    off_lbl,
                     palette,
                     |this, _, cx| {
                         let next = !this.settings.automations.enabled;
@@ -3663,10 +3745,17 @@ impl SettingsPane {
             .child(Self::factory_stop_row(palette, self.factory_stop.clone()))
             .child(Self::render_setting_row(
                 palette,
-                "비활성 작업트리 자동 정리",
-                Some(format!(
-                    "미사용 {after_days}일 경과 시 정리 (PR 열림/미커밋 제외)"
-                )),
+                ui_lang.text("비활성 작업트리 자동 정리", "Clean up inactive worktrees"),
+                Some(match ui_lang {
+                    NaraDisplayLang::Ko => {
+                        format!("미사용 {after_days}일 경과 시 정리 (PR 열림/미커밋 제외)")
+                    }
+                    NaraDisplayLang::En => {
+                        format!(
+                            "Remove after {after_days} idle days (skips open PRs & dirty trees)"
+                        )
+                    }
+                }),
                 div()
                     .flex()
                     .items_center()
@@ -3674,8 +3763,8 @@ impl SettingsPane {
                     .child(Self::render_toggle_button(
                         "settings-worktree-cleanup",
                         cleanup,
-                        "켜짐",
-                        "꺼짐",
+                        on_lbl,
+                        off_lbl,
                         palette,
                         |this, _, cx| {
                             let next = !this.settings.worktrees.cleanup;
@@ -3708,7 +3797,10 @@ impl SettingsPane {
                             .text_size(px(type_scale::legacy::T12))
                             .font_family(MONO_FONT_FAMILY)
                             .text_color(rgb(palette.fg))
-                            .child(format!("{after_days}일")),
+                            .child(match ui_lang {
+                                NaraDisplayLang::Ko => format!("{after_days}일"),
+                                NaraDisplayLang::En => format!("{after_days}d"),
+                            }),
                     )
                     .child(Self::render_action_button(
                         "settings-worktree-days-inc",
@@ -3728,7 +3820,7 @@ impl SettingsPane {
             ))
             .child(Self::render_setting_row(
                 palette,
-                "업데이트 확인 방식",
+                ui_lang.text("업데이트 확인 방식", "Update check mode"),
                 None,
                 div()
                     .flex()
@@ -3736,7 +3828,7 @@ impl SettingsPane {
                     .gap(px(space::S1U))
                     .child(Self::render_pill_button(
                         "settings-upd-mode-off",
-                        "끄기",
+                        ui_lang.text("끄기", "Off"),
                         update_mode == UpdateMode::Off,
                         palette,
                         |this, _, cx| {
@@ -3750,7 +3842,7 @@ impl SettingsPane {
                     ))
                     .child(Self::render_pill_button(
                         "settings-upd-mode-notify",
-                        "알림",
+                        ui_lang.text("알림", "Notify"),
                         update_mode == UpdateMode::Notify,
                         palette,
                         |this, _, cx| {
@@ -3766,7 +3858,7 @@ impl SettingsPane {
                     ))
                     .child(Self::render_pill_button(
                         "settings-upd-mode-auto",
-                        "버전 확인",
+                        ui_lang.text("버전 확인", "Auto-check"),
                         update_mode == UpdateMode::Auto,
                         palette,
                         |this, _, cx| {
@@ -3785,7 +3877,7 @@ impl SettingsPane {
             .af_state
             .as_ref()
             .and_then(|s| s.state_root.as_deref().or(s.host_state_root.as_deref()))
-            .unwrap_or("설정되지 않음")
+            .unwrap_or(ui_lang.text("설정되지 않음", "Not configured"))
             .to_string();
         let mismatch = self
             .af_state
@@ -3796,11 +3888,21 @@ impl SettingsPane {
             .af_state
             .as_ref()
             .and_then(|s| s.state_root_warning.clone())
-            .unwrap_or_else(|| "앱과 CLI가 서로 다른 데이터 폴더를 보고 있습니다.".to_string());
+            .unwrap_or_else(|| {
+                ui_lang
+                    .text(
+                        "앱과 CLI가 서로 다른 데이터 폴더를 보고 있습니다.",
+                        "App and CLI point to different data folders.",
+                    )
+                    .to_string()
+            });
         let mut af_card = Self::render_section_card(
             palette,
-            "Nara 데이터 폴더",
-            Some("작업 기록과 앱 상태가 저장되는 기본 폴더입니다. (읽기 전용)"),
+            ui_lang.text("Nara 데이터 폴더", "Nara data folder"),
+            Some(ui_lang.text(
+                "작업 기록과 앱 상태가 저장되는 기본 폴더입니다. (읽기 전용)",
+                "Default folder for task history and app state. (Read only)",
+            )),
         );
         if mismatch {
             let (warn_fg, warn_bg, warn_border) = danger_pill_colors(palette);
@@ -6259,7 +6361,7 @@ impl SettingsPane {
             let active = self.active_tab == tab;
             tabs_bar = tabs_bar.child(Self::render_pill_button(
                 format!("settings-tab-{tab:?}"),
-                tab.label_ko(),
+                tab.label(self.display_lang),
                 active,
                 palette,
                 move |this, _, cx| {

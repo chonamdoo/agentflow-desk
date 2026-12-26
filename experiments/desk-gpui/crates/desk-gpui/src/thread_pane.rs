@@ -2451,6 +2451,7 @@ impl FollowupSuggestionState {
 pub struct ThreadPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
+    pub display_lang: crate::ui_components::nara::NaraDisplayLang,
     pub show_header: bool,
     pub new_task_draft: bool,
     pub new_task_project_name: Option<String>,
@@ -2687,6 +2688,7 @@ impl ThreadPane {
         Self {
             focus_handle: cx.focus_handle().tab_stop(true),
             theme_mode: ThemeMode::Dark,
+            display_lang: crate::ui_components::nara::NaraDisplayLang::Ko,
             show_header: false,
             new_task_draft: false,
             new_task_project_name: None,
@@ -10168,7 +10170,7 @@ impl Render for ThreadPane {
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg2))
                 .when_some(autonomy_level, |d, level| {
-                    let lang = crate::ui_components::nara::NaraDisplayLang::Ko;
+                    let lang = self.display_lang;
                     d.child(
                         div()
                             .id("thread-autonomy-badge")

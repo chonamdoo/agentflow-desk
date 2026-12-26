@@ -1454,6 +1454,149 @@ fn verify_idle_compaction_real_server_journey(cx: &mut App) -> Result<(), String
     Ok(())
 }
 
+fn verify_live_language_real_server_journey(cx: &mut App) -> Result<(), String> {
+    use crate::ui_components::nara::NaraDisplayLang;
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| format!("clock: {e}"))?
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("af-gpui-live-lang-{stamp}"));
+    let data_dir = root.join("data");
+    let fake_home = root.join("home");
+    let empty_bin = root.join("empty-bin");
+    fs::create_dir_all(&data_dir).map_err(|e| format!("mkdir data: {e}"))?;
+    fs::create_dir_all(&fake_home).map_err(|e| format!("mkdir home: {e}"))?;
+    fs::create_dir_all(&empty_bin).map_err(|e| format!("mkdir empty-bin: {e}"))?;
+    let _dir_guard = TempDirGuard(root.clone());
+    let token = "live-lang-journey-token-0123456789abcdef";
+    let (url, mut server) =
+        start_isolated_desk_server(&root, &data_dir, &fake_home, &empty_bin, token);
+    let cfg = DeskConfig::new(&url, token).map_err(|e| format!("config: {e}"))?;
+    let client = DeskClient::new(cfg).map_err(|e| format!("client: {e}"))?;
+    let invalid_cfg = DeskConfig::new(&url, "invalid-token-0123456789abcdef0123456789")
+        .map_err(|e| format!("invalid config: {e}"))?;
+    let invalid_client =
+        DeskClient::new(invalid_cfg).map_err(|e| format!("invalid client: {e}"))?;
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("rt: {e}"))?,
+    );
+
+    let initial = rt
+        .block_on(client.get_settings_document())
+        .map_err(|e| format!("initial GET /api/settings: {e}"))?;
+    let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
+    let pane = cx.new(|cx| {
+        let mut p = SettingsPane::new(cx, factory_stop, SettingsPaneCallbacks::default());
+        p.apply_settings_document(initial.clone(), false, cx);
+        p
+    });
+    if pane.read(cx).display_lang != NaraDisplayLang::Ko {
+        return Err(format!(
+            "expected initial server language Ko, got {:?}",
+            pane.read(cx).display_lang
+        ));
+    }
+
+    let en_patch = json!({
+        "appearance": { "language": "en" },
+        "locale": "en"
+    });
+    let en_doc = rt
+        .block_on(client.patch_settings_document(&en_patch))
+        .map_err(|e| format!("PATCH en failed: {e}"))?;
+    pane.update(cx, |p, cx| p.apply_settings_document(en_doc, true, cx));
+    if pane.read(cx).display_lang != NaraDisplayLang::En
+        || pane.read(cx).settings.effective_language() != "en"
+    {
+        return Err("live switch to English did not update SettingsPane".to_string());
+    }
+
+    let reloaded_en = rt
+        .block_on(client.get_settings_document())
+        .map_err(|e| format!("reload GET en failed: {e}"))?;
+    if reloaded_en.effective_language() != "en" {
+        return Err(format!(
+            "English setting did not persist on server: {}",
+            reloaded_en.effective_language()
+        ));
+    }
+    let restart_stop = cx.new(|_| FactoryStopControl::new(|_| false));
+    let restarted_pane = cx.new(|cx| {
+        let mut p = SettingsPane::new(cx, restart_stop, SettingsPaneCallbacks::default());
+        p.apply_settings_document(reloaded_en, false, cx);
+        p
+    });
+    if restarted_pane.read(cx).display_lang != NaraDisplayLang::En {
+        return Err("restarted SettingsPane did not boot into persisted En language".to_string());
+    }
+
+    let ko_patch = json!({
+        "appearance": { "language": "ko" },
+        "locale": "ko"
+    });
+    let ko_doc = rt
+        .block_on(client.patch_settings_document(&ko_patch))
+        .map_err(|e| format!("PATCH ko failed: {e}"))?;
+    restarted_pane.update(cx, |p, cx| p.apply_settings_document(ko_doc, true, cx));
+    if restarted_pane.read(cx).display_lang != NaraDisplayLang::Ko
+        || restarted_pane.read(cx).settings.effective_language() != "ko"
+    {
+        return Err("live switch back to Korean did not restore SettingsPane".to_string());
+    }
+
+    let rollback_stop = cx.new(|_| FactoryStopControl::new(|_| false));
+    let rollback_pane = cx.new(|cx| {
+        let mut p = SettingsPane::new(
+            cx,
+            rollback_stop,
+            SettingsPaneCallbacks {
+                on_patch_settings: Arc::new(|_| true),
+                ..SettingsPaneCallbacks::default()
+            },
+        );
+        p.apply_settings_document(
+            rt.block_on(client.get_settings_document())
+                .expect("re-fetch ko"),
+            false,
+            cx,
+        );
+        p
+    });
+    let err = match rt.block_on(invalid_client.patch_settings_document(&en_patch)) {
+        Ok(_) => return Err("unauthorized language PATCH must fail".to_string()),
+        Err(DeskError::HttpStatus { status, message }) if status == 401 || status == 403 => message,
+        Err(other) => return Err(format!("unexpected unauthorized PATCH error: {other:?}")),
+    };
+    rollback_pane.update(cx, |p, cx| {
+        p.set_language("en", cx);
+        if p.display_lang != NaraDisplayLang::En {
+            return Err("optimistic set_language(en) did not switch display_lang".to_string());
+        }
+        p.apply_settings_error(err, true, cx);
+        Ok::<_, String>(())
+    })?;
+    if rollback_pane.read(cx).display_lang != NaraDisplayLang::Ko {
+        return Err("rejected language PATCH did not roll back display_lang".to_string());
+    }
+    let after_reject = rt
+        .block_on(client.get_settings_document())
+        .map_err(|e| format!("post-reject GET failed: {e}"))?;
+    if after_reject.effective_language() != "ko" {
+        return Err(format!(
+            "server drifted after rejected language PATCH: {}",
+            after_reject.effective_language()
+        ));
+    }
+
+    server.shutdown();
+    println!("verify_live_language_real_server_journey: PASSED");
+    Ok(())
+}
+
 struct JourneyRoot;
 
 impl Render for JourneyRoot {
@@ -1468,6 +1611,7 @@ impl Render for JourneyRoot {
                 *ran = true;
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     verify_idle_compaction_real_server_journey(cx)?;
+                    verify_live_language_real_server_journey(cx)?;
                     verify_code_review_settings_real_server_journey(window, cx)
                 }));
                 match outcome {

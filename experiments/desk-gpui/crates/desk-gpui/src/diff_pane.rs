@@ -192,6 +192,7 @@ pub struct DiffPaneCallbacks {
 pub struct DiffPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
+    pub display_lang: NaraDisplayLang,
     pub session_id: Option<String>,
     pub displayed_session_id: Option<String>,
     pub active_tab: InspectorTab,
@@ -312,6 +313,7 @@ impl DiffPane {
         let pane = Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
+            display_lang: NaraDisplayLang::Ko,
             session_id: None,
             displayed_session_id: None,
             active_tab: InspectorTab::Files,
@@ -3462,7 +3464,7 @@ impl DiffPane {
             nara_view_with_slots(
                 selected_path.to_string(),
                 view_state,
-                NaraDisplayLang::Ko,
+                self.display_lang,
                 false,
                 Some(header_trailing),
                 viewer_body.into_any_element(),

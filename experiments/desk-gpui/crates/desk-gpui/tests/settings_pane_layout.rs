@@ -2635,6 +2635,180 @@ fn verify_idle_compaction_layout_and_flows(
     Ok(())
 }
 
+fn verify_live_language_layout_and_switching(
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), String> {
+    use crate::project_header_bar::{
+        ProjectHeaderBarActions, ProjectHeaderBarProps, ProjectHeaderLayoutProbe, ProjectHeaderTab,
+        render_project_header_tab_bar,
+    };
+    use crate::ui_components::nara::{NaraDisplayLang, UiCopyKey, has_hangul};
+
+    let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
+    let pane = cx.new(|cx| SettingsPane::new(cx, factory_stop, SettingsPaneCallbacks::default()));
+    let initial_doc: desk_protocol::SettingsDocument = serde_json::from_value(json!({
+        "appearance": { "language": "ko" },
+        "locale": "ko",
+        "compaction": {
+            "autoCompactThresholdPercent": 60,
+            "idleCompactEnabled": true,
+            "idleCompactMinUsedPercent": 50
+        }
+    }))
+    .map_err(|e| format!("parse initial language doc: {e}"))?;
+
+    pane.update(cx, |p, cx| {
+        p.apply_settings_document(initial_doc, false, cx);
+        p.active_tab = SettingsTab::General;
+    });
+    if pane.read(cx).display_lang != NaraDisplayLang::Ko {
+        return Err("expected initial display_lang=Ko".to_string());
+    }
+
+    for tab in SettingsTab::ALL {
+        let en = tab.label(NaraDisplayLang::En);
+        if en.trim().is_empty() || has_hangul(en) {
+            return Err(format!(
+                "SettingsTab::{tab:?} English label invalid: {en:?}"
+            ));
+        }
+    }
+    for &key in UiCopyKey::ALL {
+        if key != UiCopyKey::SettingsLanguageKo && has_hangul(key.en()) {
+            return Err(format!(
+                "Hangul leaked into UiCopyKey::{} English copy: {:?}",
+                key.key_name(),
+                key.en()
+            ));
+        }
+    }
+
+    let en_doc: desk_protocol::SettingsDocument = serde_json::from_value(json!({
+        "appearance": { "language": "en" },
+        "locale": "en",
+        "compaction": {
+            "autoCompactThresholdPercent": 60,
+            "idleCompactEnabled": true,
+            "idleCompactMinUsedPercent": 50
+        }
+    }))
+    .map_err(|e| format!("parse en language doc: {e}"))?;
+    pane.update(cx, |p, cx| {
+        p.apply_settings_document(en_doc, true, cx);
+    });
+    if pane.read(cx).display_lang != NaraDisplayLang::En {
+        return Err("expected live display_lang=En after patch".to_string());
+    }
+
+    for lang in [NaraDisplayLang::En, NaraDisplayLang::Ko] {
+        pane.update(cx, |p, _| p.display_lang = lang);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let palette = ThemePalette::for_mode(mode);
+            for width in [360.0_f32, 900.0_f32, 1280.0_f32] {
+                let probe: SettingsLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+                let content = pane.update(cx, |p, cx| {
+                    p.theme_mode = mode;
+                    p.layout_probe = Some(Rc::clone(&probe));
+                    p.render_pane_content(palette, true, true, cx)
+                });
+                let mut root = div().w(px(width)).child(content).into_any_element();
+                root.prepaint_as_root(
+                    point(px(0.0), px(0.0)),
+                    size(
+                        AvailableSpace::Definite(px(width)),
+                        AvailableSpace::MinContent,
+                    ),
+                    window,
+                    cx,
+                );
+                pane.update(cx, |p, _| p.layout_probe = None);
+                for (tag, b) in probe.borrow().iter() {
+                    if f32::from(b.size.width) <= 0.0
+                        || f32::from(b.size.height) <= 0.0
+                        || f32::from(b.left()) < -0.5
+                        || f32::from(b.right()) > width + 0.5
+                    {
+                        return Err(format!(
+                            "settings overflow in {lang:?}/{mode:?}@{width} tag={tag}: {b:?}"
+                        ));
+                    }
+                }
+            }
+            for width in [640.0_f32, 900.0_f32, 1280.0_f32] {
+                let header_probe = Rc::new(RefCell::new(ProjectHeaderLayoutProbe::default()));
+                let bar = render_project_header_tab_bar(
+                    ProjectHeaderBarProps {
+                        palette,
+                        lang,
+                        active_tab: ProjectHeaderTab::Chat,
+                        task_count: 12,
+                        branch: Some("feat/live-lang-check"),
+                        custom_workflow_count: 2,
+                        has_project: true,
+                        can_start_work: true,
+                    },
+                    ProjectHeaderBarActions {
+                        on_chat: Box::new(|_, _, _| {}),
+                        on_tasks_pr: Box::new(|_, _, _| {}),
+                        on_qa: Box::new(|_, _, _| {}),
+                        on_factory: Box::new(|_, _, _| {}),
+                        on_workflows: Some(Box::new(|_, _, _| {})),
+                        on_new_task: Box::new(|_, _, _| {}),
+                        on_delete_project: Some(Box::new(|_, _, _| {})),
+                    },
+                    Some(Rc::clone(&header_probe)),
+                );
+                let mut root = div()
+                    .w(px(width))
+                    .overflow_hidden()
+                    .child(bar)
+                    .into_any_element();
+                root.prepaint_as_root(
+                    point(px(0.0), px(0.0)),
+                    size(
+                        AvailableSpace::Definite(px(width)),
+                        AvailableSpace::MinContent,
+                    ),
+                    window,
+                    cx,
+                );
+                let measured = header_probe.borrow();
+                for (ix, item) in measured
+                    .left_tabs
+                    .iter()
+                    .chain(measured.right_items.iter())
+                    .enumerate()
+                {
+                    if f32::from(item.size.width) <= 0.0
+                        || f32::from(item.size.height) <= 0.0
+                        || f32::from(item.right()) > width + 0.5
+                    {
+                        return Err(format!(
+                            "project_header overflow in {lang:?}/{mode:?}@{width} item={ix}: {item:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let ko_doc: desk_protocol::SettingsDocument = serde_json::from_value(json!({
+        "appearance": { "language": "ko" },
+        "locale": "ko"
+    }))
+    .map_err(|e| format!("parse ko language doc: {e}"))?;
+    pane.update(cx, |p, cx| {
+        p.apply_settings_document(ko_doc, true, cx);
+    });
+    if pane.read(cx).display_lang != NaraDisplayLang::Ko {
+        return Err("expected live restore display_lang=Ko".to_string());
+    }
+
+    println!("verify_live_language_layout_and_switching: PASSED");
+    Ok(())
+}
+
 struct ProbeRoot;
 
 impl Render for ProbeRoot {
@@ -2645,6 +2819,7 @@ impl Render for ProbeRoot {
                     measure_factory_stop_row(window, cx)?;
                     verify_mac_app_update_layout_and_flows(window, cx)?;
                     verify_idle_compaction_layout_and_flows(window, cx)?;
+                    verify_live_language_layout_and_switching(window, cx)?;
                     let rows = measure_settings_pane_layout_in_window(window, cx)?;
                     verify_account_failover_real_server_e2e(window, cx)?;
                     verify_adr35_pr10_reconnect_capability_lifecycle(window, cx)?;
