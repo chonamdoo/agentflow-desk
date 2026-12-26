@@ -4231,10 +4231,18 @@ fn snapshot_to_auth_check_result(
 }
 
 fn pin_persisted_identity_if_present(ctx: &Batch2Context<'_>, account_id: &str) {
+    pin_persisted_identity_if_present_parts(&ctx.state.auth_checks, ctx.data_dir, account_id);
+}
+
+fn pin_persisted_identity_if_present_parts(
+    auth_checks: &crate::account_auth_runtime::AuthCheckCoordinator,
+    data_dir: &Path,
+    account_id: &str,
+) {
     if account_id.is_empty() {
         return;
     }
-    let probes = read_probes_map(ctx.data_dir);
+    let probes = read_probes_map(data_dir);
     if let Some(prev) = probes.get(account_id) {
         let sub = prev.bound_subject.clone().or_else(|| {
             (prev.effective_verification_state() == "verified")
@@ -4251,9 +4259,7 @@ fn pin_persisted_identity_if_present(ctx: &Batch2Context<'_>, account_id: &str) 
                 .flatten()
         });
         if sub.is_some() || org.is_some() {
-            ctx.state
-                .auth_checks
-                .pin_expected_identity(account_id, sub, org);
+            auth_checks.pin_expected_identity(account_id, sub, org);
         }
     }
 }
@@ -5069,11 +5075,23 @@ fn build_post_login_verify_hook(
                     .await;
             snapshot.auth_generation =
                 Some(snapshot.auth_generation.unwrap_or(acc_gen).max(acc_gen));
+            verify_state
+                .auth_checks
+                .sync_generation(&verify_id, acc_gen);
+            pin_persisted_identity_if_present_parts(
+                &verify_state.auth_checks,
+                &verify_data_dir,
+                &verify_id,
+            );
             let auth_check_result = snapshot_to_auth_check_result(&verify_id, acc_gen, &snapshot);
             let outcome = verify_state.auth_checks.commit_result(
                 &verify_id,
                 auth_check_result,
                 provider.min_usage_fetch_interval_secs(),
+            );
+            let is_committed = matches!(
+                outcome,
+                crate::account_auth_runtime::AuthCommitOutcome::Committed(_)
             );
             let committed_verified = matches!(
                 outcome,
@@ -5096,12 +5114,25 @@ fn build_post_login_verify_hook(
                     Some("verification_cancelled".to_owned())
                 }
             };
-            let verification_state = if committed_verified {
-                af_protocol::provider_login::ProviderLoginVerificationState::Verified
-            } else {
-                map_probe_verification_state(snapshot.effective_verification_state())
+            let snapshot_verification_state =
+                map_probe_verification_state(snapshot.effective_verification_state());
+            let rejection_message = match &outcome {
+                crate::account_auth_runtime::AuthCommitOutcome::RejectedOrgMismatch { .. }
+                | crate::account_auth_runtime::AuthCommitOutcome::RejectedAccountMismatch {
+                    ..
+                } => Some("Account or organization mismatch during verification.".to_owned()),
+                crate::account_auth_runtime::AuthCommitOutcome::RejectedStaleGeneration {
+                    ..
+                } => Some(
+                    "Account auth generation changed before verification completed.".to_owned(),
+                ),
+                crate::account_auth_runtime::AuthCommitOutcome::Cancelled => {
+                    Some("Account verification was cancelled.".to_owned())
+                }
+                crate::account_auth_runtime::AuthCommitOutcome::Committed(_) => None,
             };
-            let message = snapshot.error_message.as_deref().map(redact_sensitive_text);
+            let message = rejection_message
+                .or_else(|| snapshot.error_message.as_deref().map(redact_sensitive_text));
             let ok = persist_checked_probe_outcome_parts(
                 &verify_db,
                 &verify_state,
@@ -5131,6 +5162,11 @@ fn build_post_login_verify_hook(
                     message: None,
                 };
             }
+            let verification_state = if ok && is_committed {
+                snapshot_verification_state
+            } else {
+                af_protocol::provider_login::ProviderLoginVerificationState::Unverified
+            };
             crate::provider_login_sessions::ProviderLoginVerificationResult {
                 verified: false,
                 verification_state,

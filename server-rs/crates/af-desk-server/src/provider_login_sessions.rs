@@ -347,39 +347,74 @@ fn sanitize_login_diagnostic_message(raw: &str) -> Option<String> {
 }
 
 fn is_loopback_http_url(url: &str) -> bool {
-    let Some(rest) = url
-        .get(7..)
-        .filter(|_| url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://"))
-    else {
+    if url.contains('\\') {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+fn slice_http_url_candidate(text: &str) -> &str {
+    let end = text
+        .find(|c: char| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';' | '`')
+        })
+        .unwrap_or(text.len());
+    text[..end].trim_end_matches('.')
 }
 
 fn detect_untrusted_http_url(cleaned: &str) -> bool {
-    for token in cleaned.split_whitespace() {
-        let trimmed = token.trim_matches(|c: char| {
-            matches!(
-                c,
-                '"' | '\'' | '(' | ')' | '<' | '>' | '[' | ']' | ',' | ';'
-            )
-        });
-        let lower = trimmed.to_ascii_lowercase();
-        if let Some(idx) = lower.find("http://") {
-            let candidate = &trimmed[idx..];
-            if !is_loopback_http_url(candidate) {
-                return true;
-            }
+    let lower = cleaned.to_ascii_lowercase();
+    for (idx, _) in lower.match_indices("http://") {
+        let candidate = slice_http_url_candidate(&cleaned[idx..]);
+        if !is_loopback_http_url(candidate) {
+            return true;
         }
     }
     false
+}
+
+fn has_diagnostic_code_prefix(lower_before: &str) -> bool {
+    if let Some(prev_ch) = lower_before.chars().next_back()
+        && !prev_ch.is_whitespace()
+    {
+        return true;
+    }
+    let trimmed = lower_before.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let prev_word = trimmed
+        .rsplit(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | '[' | '{' | ':' | '|'))
+        .next()
+        .unwrap_or("");
+    matches!(
+        prev_word,
+        "error"
+            | "exit"
+            | "status"
+            | "reason"
+            | "return"
+            | "err"
+            | "http"
+            | "response"
+            | "result"
+            | "failure"
+            | "fault"
+    )
 }
 
 fn extract_device_user_code_from_line(line: &str) -> Option<String> {
@@ -390,17 +425,27 @@ fn extract_device_user_code_from_line(line: &str) -> Option<String> {
     if af_redact::contains_known_plaintext_secret_prefix(line) {
         return None;
     }
-    let prefixes = [
+    let explicit_prefixes = [
         "user code:",
         "device code:",
         "one-time code:",
         "enter code:",
-        "code:",
     ];
-    let rest = prefixes.iter().find_map(|prefix| {
-        let pos = lower.find(prefix)?;
-        Some(line[pos + prefix.len()..].trim())
-    })?;
+    let rest = explicit_prefixes
+        .iter()
+        .find_map(|prefix| {
+            let pos = lower.find(prefix)?;
+            Some(line[pos + prefix.len()..].trim())
+        })
+        .or_else(|| {
+            lower.match_indices("code:").find_map(|(pos, _)| {
+                if has_diagnostic_code_prefix(&lower[..pos]) {
+                    None
+                } else {
+                    Some(line[pos + "code:".len()..].trim())
+                }
+            })
+        })?;
     let candidate = rest
         .split_whitespace()
         .next()?
@@ -423,10 +468,25 @@ fn extract_device_user_code_from_line(line: &str) -> Option<String> {
     sanitize_device_user_code(candidate)
 }
 
+const LOGIN_SCAN_LINE_CAP: usize = 1024;
+const LOGIN_SCAN_OVERLAP_BYTES: usize = 512;
+
+fn tail_from_char_boundary(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut start = text.len() - max_bytes;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_owned()
+}
+
 struct OutputScanState {
     buf: Vec<u8>,
     truncated: bool,
     pending_line: String,
+    line_overflowed: bool,
     untrusted_url_detected: bool,
 }
 
@@ -436,6 +496,7 @@ impl OutputScanState {
             buf: Vec::new(),
             truncated: false,
             pending_line: String::new(),
+            line_overflowed: false,
             untrusted_url_detected: false,
         }
     }
@@ -462,8 +523,17 @@ impl OutputScanState {
                 if bad_url {
                     self.untrusted_url_detected = true;
                 }
-            } else if self.pending_line.len() < 1024 {
+            } else {
                 self.pending_line.push(ch);
+                if self.pending_line.len() >= LOGIN_SCAN_LINE_CAP {
+                    let cleaned = strip_ansi_escape_sequences(&self.pending_line);
+                    if detect_untrusted_http_url(&cleaned) {
+                        self.untrusted_url_detected = true;
+                    }
+                    self.line_overflowed = true;
+                    self.pending_line =
+                        tail_from_char_boundary(&self.pending_line, LOGIN_SCAN_OVERLAP_BYTES);
+                }
             }
         }
         (device_code, self.untrusted_url_detected)
@@ -479,13 +549,14 @@ impl OutputScanState {
     }
 
     fn flush_line(&mut self) -> (Option<String>, bool) {
+        let overflowed = std::mem::take(&mut self.line_overflowed);
         if self.pending_line.is_empty() {
             return (None, false);
         }
         let raw = std::mem::take(&mut self.pending_line);
         let cleaned = strip_ansi_escape_sequences(&raw);
         let bad_url = detect_untrusted_http_url(&cleaned);
-        let code = if bad_url {
+        let code = if bad_url || overflowed {
             None
         } else {
             extract_device_user_code_from_line(&cleaned)
@@ -577,25 +648,35 @@ async fn collect_output_readers(
     grace: Duration,
 ) -> (String, String) {
     let deadline = tokio::time::Instant::now() + grace;
-    let take_one = |task_opt: &mut Option<tokio::task::JoinHandle<String>>| {
-        let task = task_opt.take();
-        async move {
-            let Some(mut handle) = task else {
-                return String::new();
-            };
-            match tokio::time::timeout_at(deadline, &mut handle).await {
-                Ok(Ok(text)) => text,
-                Ok(Err(_)) => String::new(),
-                Err(_) => {
-                    handle.abort();
-                    String::new()
-                }
+    let take_one = |task: Option<tokio::task::JoinHandle<String>>| async move {
+        let Some(mut handle) = task else {
+            return String::new();
+        };
+        match tokio::time::timeout_at(deadline, &mut handle).await {
+            Ok(Ok(text)) => text,
+            Ok(Err(_)) => String::new(),
+            Err(_) => {
+                handle.abort();
+                String::new()
             }
         }
     };
-    let stdout_text = take_one(stdout_task).await;
-    let stderr_text = take_one(stderr_task).await;
-    (stdout_text, stderr_text)
+    tokio::join!(take_one(stdout_task.take()), take_one(stderr_task.take()))
+}
+
+async fn reap_login_child(
+    child: &mut Option<tokio::process::Child>,
+    pgid: Option<u32>,
+    reap_grace: Duration,
+) {
+    if let (Some(mut c), Some(pgid)) = (child.take(), pgid) {
+        reap_held_process_group(&mut c, pgid, reap_grace).await;
+    } else if let Some(mut c) = child.take() {
+        let _ = c.kill().await;
+        let _ = c.wait().await;
+    } else if let Some(pgid) = pgid {
+        reap_child_process_group(Some(pgid), reap_grace).await;
+    }
 }
 
 fn format_expiry(ttl: Duration) -> String {
@@ -1413,40 +1494,31 @@ impl ProviderLoginSessionManager {
             WaitOutcome::UntrustedOutput => {
                 {
                     let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = guard.mark_terminal(
-                        &attempt_id,
-                        ProviderLoginAttemptState::Failed,
-                        Some("unrecognized_login_output".to_owned()),
-                        Some(
-                            "Official CLI emitted unrecognized output. Use the host terminal login command."
-                                .to_owned(),
-                        ),
-                        Some(true),
-                    );
+                    if let Some(rec) = guard.attempts.get_mut(&attempt_id)
+                        && !rec.state.is_terminal()
+                    {
+                        rec.device_user_code = None;
+                    }
                 }
-                if let (Some(mut c), Some(pgid)) = (child.take(), pgid) {
-                    reap_held_process_group(&mut c, pgid, reap_grace).await;
-                } else if let Some(mut c) = child.take() {
-                    let _ = c.kill().await;
-                    let _ = c.wait().await;
-                } else if let Some(pgid) = pgid {
-                    reap_child_process_group(Some(pgid), reap_grace).await;
-                }
+                reap_login_child(&mut child, pgid, reap_grace).await;
                 abort_output_readers(&mut stdout_task, &mut stderr_task);
                 let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(rec) = guard.attempts.get_mut(&attempt_id) {
                     rec.pgid = None;
                 }
+                let _ = guard.mark_terminal(
+                    &attempt_id,
+                    ProviderLoginAttemptState::Failed,
+                    Some("unrecognized_login_output".to_owned()),
+                    Some(
+                        "Official CLI emitted unrecognized output. Use the host terminal login command."
+                            .to_owned(),
+                    ),
+                    Some(true),
+                );
             }
             WaitOutcome::Cancelled => {
-                if let (Some(mut c), Some(pgid)) = (child.take(), pgid) {
-                    reap_held_process_group(&mut c, pgid, reap_grace).await;
-                } else if let Some(mut c) = child.take() {
-                    let _ = c.kill().await;
-                    let _ = c.wait().await;
-                } else if let Some(pgid) = pgid {
-                    reap_child_process_group(Some(pgid), reap_grace).await;
-                }
+                reap_login_child(&mut child, pgid, reap_grace).await;
                 abort_output_readers(&mut stdout_task, &mut stderr_task);
                 let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(rec) = guard.attempts.get_mut(&attempt_id) {
@@ -1456,30 +1528,27 @@ impl ProviderLoginSessionManager {
             WaitOutcome::Expired => {
                 {
                     let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = guard.mark_terminal(
-                        &attempt_id,
-                        ProviderLoginAttemptState::Expired,
-                        Some("login_expired".to_owned()),
-                        Some(
-                            "Login session expired. Recheck account status before retrying."
-                                .to_owned(),
-                        ),
-                        Some(true),
-                    );
+                    if let Some(rec) = guard.attempts.get_mut(&attempt_id)
+                        && !rec.state.is_terminal()
+                    {
+                        rec.device_user_code = None;
+                    }
                 }
-                if let (Some(mut c), Some(pgid)) = (child.take(), pgid) {
-                    reap_held_process_group(&mut c, pgid, reap_grace).await;
-                } else if let Some(mut c) = child.take() {
-                    let _ = c.kill().await;
-                    let _ = c.wait().await;
-                } else if let Some(pgid) = pgid {
-                    reap_child_process_group(Some(pgid), reap_grace).await;
-                }
+                reap_login_child(&mut child, pgid, reap_grace).await;
                 abort_output_readers(&mut stdout_task, &mut stderr_task);
                 let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(rec) = guard.attempts.get_mut(&attempt_id) {
                     rec.pgid = None;
                 }
+                let _ = guard.mark_terminal(
+                    &attempt_id,
+                    ProviderLoginAttemptState::Expired,
+                    Some("login_expired".to_owned()),
+                    Some(
+                        "Login session expired. Recheck account status before retrying.".to_owned(),
+                    ),
+                    Some(true),
+                );
             }
             WaitOutcome::Exited(exit_ok) => {
                 child = None;
@@ -2602,30 +2671,62 @@ mod tests {
         assert!(!cleaned.contains("SECRET-Q"));
         assert!(!cleaned.contains("sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"));
         assert!(cleaned.contains("[url-omitted]"));
-        assert!(detect_untrusted_http_url(
-            "Visit http://evil.example.test/login"
-        ));
-        assert!(!detect_untrusted_http_url(
-            "Callback http://127.0.0.1:43210/cb"
-        ));
-        assert!(!detect_untrusted_http_url(
-            "Callback http://localhost:8080/cb"
-        ));
-        assert!(!detect_untrusted_http_url(
-            "Open https://auth.example.test/device"
-        ));
+        for bad in [
+            "Visit http://evil.example.test/login",
+            "Visit http://evil.com\\@127.0.0.1/login",
+            "Visit http://[::1]evil.com/login",
+            "cb=http://127.0.0.1/ok,next=http://evil.com/login",
+            "Visit http://127.0.0.1:8080@evil.com/login",
+            "Visit http://user@127.0.0.1/login",
+            "Visit http://127.0.0.1.evil.com/login",
+            "Visit http://127.0.0.1/cb?next=http://evil.com/login",
+        ] {
+            assert!(detect_untrusted_http_url(bad), "should reject: {bad}");
+        }
+        for ok in [
+            "Callback http://127.0.0.1:43210/cb",
+            "Callback http://localhost:8080/cb",
+            "Callback http://[::1]:43210/cb",
+            "Open https://auth.example.test/device",
+            "Callback (http://127.0.0.1:3000/callback).",
+        ] {
+            assert!(!detect_untrusted_http_url(ok), "should allow: {ok}");
+        }
+        let mut long_scan = OutputScanState::new();
+        let long_payload = format!("{} http://evil.com/login", "a".repeat(1200));
+        let (_, bad_during) = long_scan.push_bytes(long_payload.as_bytes());
+        let (_, bad_after, _) = long_scan.finish();
+        assert!(bad_during || bad_after, "long line bypass not caught");
+
+        let mut split_scan = OutputScanState::new();
+        let split_payload = format!("{} http://evil.com/login\n", "b".repeat(1018));
+        let (_, bad_split) = split_scan.push_bytes(split_payload.as_bytes());
+        assert!(bad_split, "boundary-spanning untrusted URL not caught");
+
         assert_eq!(
             extract_device_user_code_from_line("User code: ABCD-1234"),
             Some("ABCD-1234".to_owned())
         );
         assert_eq!(
-            extract_device_user_code_from_line("code: https://example.test/?code=ABCD"),
-            None
+            extract_device_user_code_from_line("code: ABCD-1234"),
+            Some("ABCD-1234".to_owned())
         );
-        assert_eq!(
-            extract_device_user_code_from_line("code: sk-ant-api03-abcdefghijkl"),
-            None
-        );
+        for diag in [
+            "code: https://example.test/?code=ABCD",
+            "code: sk-ant-api03-abcdefghijkl",
+            "error code: E1234",
+            "exit code: 1234",
+            "status code: 4010",
+            "reason code: auth_err",
+            "return code: 2001",
+            "opcode: ABCD-1234",
+        ] {
+            assert_eq!(
+                extract_device_user_code_from_line(diag),
+                None,
+                "false positive on: {diag}"
+            );
+        }
     }
 
     #[cfg(unix)]

@@ -2499,6 +2499,10 @@ if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
         exit 0
       fi
       NAME="$(basename "$CFG")"
+      if [ "$MODE" = "wrong_org" ]; then
+        echo '{{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"'"$NAME"'@example.test","orgId":"org-mismatch-999","configDirectory":"'"$CFG"'"}}'
+        exit 0
+      fi
       echo '{{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"'"$NAME"'@example.test","orgId":"org-'"$NAME"'","configDirectory":"'"$CFG"'"}}'
       exit 0
       ;;
@@ -2689,6 +2693,45 @@ exit 0
     };
     assert_eq!(rebind_final["state"], "succeeded", "{rebind_final}");
     assert_eq!(rebind_final["authGeneration"], rebind_gen, "{rebind_final}");
+
+    fs::write(&mode_file, "wrong_org").expect("set wrong_org");
+    let (st_org, org_start) = fx
+        .api(
+            Method::POST,
+            "/api/provider-accounts/acc-claude-1/login-command",
+            Some(json!({"action": "start", "requestId": "d20-s3-wrong-org-1", "rebind": false})),
+        )
+        .await;
+    assert_eq!(st_org, StatusCode::OK, "{org_start}");
+    let org_attempt = org_start["attemptId"].as_str().expect("attemptId");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let org_final = loop {
+        let (_, poll) = fx
+            .api(
+                Method::POST,
+                "/api/provider-accounts/acc-claude-1/login-command",
+                Some(json!({"action": "status", "attemptId": org_attempt})),
+            )
+            .await;
+        if matches!(
+            poll["state"].as_str(),
+            Some("succeeded" | "failed" | "cancelled" | "expired")
+        ) {
+            break poll;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "wrong_org timed out: {poll}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(org_final["state"], "failed", "{org_final}");
+    assert_eq!(org_final["verificationState"], "unverified", "{org_final}");
+    assert_eq!(
+        org_final["reasonCode"], "account_org_mismatch",
+        "{org_final}"
+    );
+    assert_eq!(org_final["recheckRequired"], true, "{org_final}");
 
     fs::write(&mode_file, "unverified").expect("set unverified");
     let (st_unv, unv_start) = fx
