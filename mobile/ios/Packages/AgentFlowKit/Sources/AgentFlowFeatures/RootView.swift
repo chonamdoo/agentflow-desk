@@ -710,6 +710,7 @@ public struct RootView: View {
                 projectId: projectId.isEmpty ? nil : projectId,
                 workItemsAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none"):\(stores.connection.state.shouldPollInForeground ? "1" : "0")",
                 workItemsRepository: stores.connection.state.workspace?.workItemsRepository(),
+                swarmBatchRepository: stores.connection.state.workspace?.swarmBatchRepository(),
                 projectsStore: stores.projects,
                 connectionStore: stores.connection,
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),

@@ -258,6 +258,10 @@ package struct WorkspaceClient: Sendable {
         LiveSessionWorkItemsRepository(api: api, profileStore: profiles, boundHost: host)
     }
 
+    package func swarmBatchRepository() -> LiveSwarmBatchClient {
+        LiveSwarmBatchClient(api: api, profileStore: profiles, boundHost: host)
+    }
+
     package func botDashboardMemoryClient() -> LiveBotDashboardMemoryClient {
         LiveBotDashboardMemoryClient(api: api, profileStore: profiles, boundHost: host)
     }

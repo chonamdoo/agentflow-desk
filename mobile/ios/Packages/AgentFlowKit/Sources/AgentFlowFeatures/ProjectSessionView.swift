@@ -21,6 +21,7 @@ public struct ProjectSessionView: View {
     private let projectId: String?
     private let workItemsAuthContextKey: String?
     private let workItemsRepository: (any SessionWorkItemsRepository)?
+    private let swarmBatchRepository: (any SwarmBatchRepository)?
     private let projectsStore: ProjectsStore?
     private let connectionStore: ConnectionStore?
     private let recallClient: (any ConversationRecallClientProtocol)?
@@ -42,6 +43,7 @@ public struct ProjectSessionView: View {
         projectId: String? = nil,
         workItemsAuthContextKey: String? = nil,
         workItemsRepository: (any SessionWorkItemsRepository)? = nil,
+        swarmBatchRepository: (any SwarmBatchRepository)? = nil,
         projectsStore: ProjectsStore? = nil,
         connectionStore: ConnectionStore? = nil,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
@@ -61,6 +63,7 @@ public struct ProjectSessionView: View {
         self.projectId = projectId
         self.workItemsAuthContextKey = workItemsAuthContextKey
         self.workItemsRepository = workItemsRepository
+        self.swarmBatchRepository = swarmBatchRepository
         self.projectsStore = projectsStore
         self.connectionStore = connectionStore
         self.recallClient = recallClient
@@ -231,6 +234,24 @@ public struct ProjectSessionView: View {
                         ),
                         refreshTrigger: workItemsRefreshToken,
                         repository: workItemsRepository
+                    )
+                }
+
+                if session?.role == "pm",
+                   let resolvedProjectId = sessionProjectId,
+                   !resolvedProjectId.isEmpty,
+                   let swarmBatchRepository {
+                    SwarmPlanSection(
+                        projectId: resolvedProjectId,
+                        authContextKey: workItemsAuthContextKey,
+                        canMutate: SwarmPlanViewModel.canMutate(
+                            scope: sessionScope,
+                            estopActive: estopActive,
+                            hostMode: hostMode,
+                            isOffline: disconnected
+                        ),
+                        refreshTrigger: workItemsRefreshToken,
+                        repository: swarmBatchRepository
                     )
                 }
 
