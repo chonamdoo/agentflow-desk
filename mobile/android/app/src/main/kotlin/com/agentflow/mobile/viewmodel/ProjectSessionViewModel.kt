@@ -5,9 +5,11 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.ApproveRecallMemoryInput
 import com.agentflow.mobile.core.model.AttachedQuoteDraft
+import com.agentflow.mobile.core.model.AutomaticReturn
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.CompletionCheck
 import com.agentflow.mobile.core.model.ConversationRecallApiException
 import com.agentflow.mobile.core.model.ConversationRecallBlockReason
 import com.agentflow.mobile.core.model.ConversationRecallContract
@@ -215,6 +217,9 @@ data class ProjectSessionUiState(
     val followups: com.agentflow.mobile.core.model.FollowupList? = null,
     val errorHttpStatus: Int? = null,
     val errorCode: String? = null,
+    val completionChecks: ImmutableList<CompletionCheck> = persistentListOf(),
+    val automaticReturns: ImmutableList<AutomaticReturn> = persistentListOf(),
+    val reloadCount: Int = 0,
 ) {
     val lastSentMessageIndex: Int
         get() = messages.indexOfLast { it.turnState.isSent }
@@ -1043,6 +1048,7 @@ class ProjectSessionViewModel internal constructor(
             val focusChanged = this.focusItemId != focusItemId
             visibleSessionId = sessionId
             this.focusItemId = focusItemId
+            mutableState.value = mutableState.value.copy(reloadCount = mutableState.value.reloadCount + 1)
             ensureRealtime(sessionId)
             loadInternal(
                 sessionId = sessionId,
@@ -1331,6 +1337,7 @@ class ProjectSessionViewModel internal constructor(
         val current = mutableState.value
         val sid = current.sessionId
         if (sid.isBlank()) return
+        mutableState.value = current.copy(reloadCount = current.reloadCount + 1)
         loadInternal(sid, suppressFailureUi = false)
         loadWorkItemsInternal(sid, preserveError = false)
         val projectId = current.session?.projectId?.trim().orEmpty()
@@ -3813,6 +3820,8 @@ class ProjectSessionViewModel internal constructor(
         mutableState.value = current.copy(
             session = mergedSession,
             messages = detail.messages,
+            completionChecks = detail.completionChecks,
+            automaticReturns = detail.automaticReturns,
             selectedModel = nextSelectedModel,
             isLoading = false,
             isDeleted = false,

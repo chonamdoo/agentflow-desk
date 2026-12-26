@@ -1534,12 +1534,20 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     public func fetchPendingApprovals() async throws -> [ApprovalRequest] {
+        try await fetchPendingApprovalsWithWarning().approvals
+    }
+
+    public func fetchPendingApprovalsWithWarning() async throws -> (approvals: [ApprovalRequest], toolApprovalsWarning: String?) {
         try await profileStore.executeIsolated { context in
-            try await fetchPendingApprovals(in: context)
+            try await fetchPendingApprovalsWithWarning(in: context)
         }
     }
 
     func fetchPendingApprovals(in context: HostRequestContext) async throws -> [ApprovalRequest] {
+        try await fetchPendingApprovalsWithWarning(in: context).approvals
+    }
+
+    func fetchPendingApprovalsWithWarning(in context: HostRequestContext) async throws -> (approvals: [ApprovalRequest], toolApprovalsWarning: String?) {
         let answer = try await apiClient.getData(
             baseURL: context.profile.baseURL,
             path: "/api/bots/approvals",
@@ -1573,15 +1581,17 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             results.append(contentsOf: approvalInboxItems)
         }
         try await profileStore.verifyContextActive(context)
+        var toolApprovalsWarning: String?
         do {
             results += try await pendingTools(in: context)
         } catch let error as DomainError where error.revokesApprovalAccess {
             throw error
-        } catch is DomainError {
+        } catch let error as DomainError {
+            toolApprovalsWarning = UserFacingCopy.errorMessageKo(error)
         }
         try Task.checkCancellation()
         try await profileStore.verifyContextActive(context)
-        return results
+        return (results, toolApprovalsWarning)
     }
 
     public func submitApprovalDecision(

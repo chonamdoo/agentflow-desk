@@ -97,6 +97,7 @@ import com.agentflow.mobile.viewmodel.ProjectSessionSubagentActions
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.SessionParityUiState
 import com.agentflow.mobile.viewmodel.SessionWorkItemsActions
+import kotlinx.collections.immutable.persistentListOf
 
 internal enum class ProjectSessionComposerLockReason {
     ESTOP,
@@ -179,6 +180,7 @@ fun ProjectSessionScreen(
     hostResourcesState: HostResourcesUiState = HostResourcesUiState(),
     currentProjectId: String? = null,
     onOpenHostResourcesSheet: (() -> Unit)? = null,
+    showsCompletionChecks: Boolean = false,
     sideChatAvailable: Boolean = false,
     providerSupportsReadOnly: Boolean = false,
     onOpenSideChat: (String) -> Unit = {},
@@ -199,6 +201,19 @@ fun ProjectSessionScreen(
     val session = state.session
     val isInaccessible = state.errorMessage != null &&
         isInaccessibleSessionError(state.errorHttpStatus, state.errorCode)
+    val completionChecks = completionChecksWithUsage(
+        state.sessionId,
+        if (showsCompletionChecks) state.completionChecks else persistentListOf(),
+        state.reloadCount,
+        isPartialHistory = state.hasEarlierTurns || state.resumesAtMessageId != null,
+    )
+    val transcript = remember(state.messages, completionChecks, state.automaticReturns, showsCompletionChecks) {
+        sessionTranscriptRows(
+            state.messages,
+            completionChecks,
+            if (showsCompletionChecks) state.automaticReturns else emptyList(),
+        )
+    }
     val effectiveOffline = isOffline ||
         state.isConnectionLost ||
         (!authExpired && HomeBriefingHelpers.isConnectivityError(state.errorMessage))
@@ -313,6 +328,7 @@ fun ProjectSessionScreen(
                 itemId = focusItemId.takeIf { sessionSynced },
                 indicatorShown = state.isSending || isTurnActive,
                 approvalsAtEndShown = state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd,
+                transcript = transcript,
             ),
         ) {
             item {
@@ -440,7 +456,9 @@ fun ProjectSessionScreen(
                     }
                 }
             }
-            items(state.messages.size, key = { state.messages[it].messageId }) { index ->
+            items(transcript.size, key = { transcript[it].key }) { row ->
+                CompletionCheckTranscriptRow(transcript[row])
+                val index = transcript[row].messageIndex ?: return@items
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
