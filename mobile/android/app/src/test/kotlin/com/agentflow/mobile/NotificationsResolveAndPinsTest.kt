@@ -12,6 +12,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -22,16 +23,27 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationEntry
 import com.agentflow.mobile.core.model.NotificationFilter
+import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.SessionQuestion
+import com.agentflow.mobile.core.model.SessionQuestionOption
+import com.agentflow.mobile.core.model.SessionUserQuestion
 import com.agentflow.mobile.core.network.dto.SessionDto
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.NotificationsScreen
+import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.canResolveInboxEntry
+import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import java.io.File
 import java.io.FileOutputStream
+import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -202,5 +214,108 @@ class NotificationsResolveAndPinsTest {
             setOf("s-active", "s-archived-at", "s-archived-status"),
             prefs.pinnedSessions(hostId),
         )
+    }
+
+    @Test
+    fun protectedKindsFromSiftPolicyCannotBeResolvedOrDismissed() {
+        val protectedKinds = listOf("setup_change", "pr_review", "spec_approval", "triage")
+        val entries = protectedKinds.mapIndexed { idx, kind ->
+            NotificationEntry(
+                id = "ib-protected-$kind",
+                title = "보호 알림 $kind",
+                kindTag = kind,
+                createdAtEpochMs = 1_000L + idx,
+                isOpen = true,
+                isError = false,
+                cardState = CardState.NEEDS_YOU,
+                rawKind = kind,
+            )
+        }
+        entries.forEach { entry ->
+            assertFalse(entry.rawKind, canResolveInboxEntry(entry))
+        }
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Surface(Modifier.fillMaxSize(), color = AgentFlowTokens.colors.bg) {
+                    NotificationsScreen(
+                        entries = entries,
+                        connected = true,
+                        filter = NotificationFilter.ALL,
+                        lastReadEpochMs = 0L,
+                        nowMs = 5_000L,
+                        onSelectFilter = {},
+                        onMarkAllRead = {},
+                        routeFor = { null },
+                        onOpenRoute = {},
+                        onBack = {},
+                        writable = true,
+                        onResolve = { _, _ -> },
+                    )
+                }
+            }
+        }
+        entries.forEach { entry ->
+            compose.onAllNodesWithTag("inbox-dismiss-${entry.id}").assertCountEquals(0)
+            compose.onAllNodesWithTag("inbox-resolve-${entry.id}").assertCountEquals(0)
+        }
+    }
+
+    @Test
+    fun deletedSessionBlocksComposerQuestionsAndHidesLoadErrorCard() {
+        val question = SessionUserQuestion(
+            requestId = "r-del",
+            status = "in_progress",
+            questions = persistentListOf(
+                SessionQuestion(
+                    id = "q0",
+                    question = "계속할까요?",
+                    options = persistentListOf(SessionQuestionOption("o1", "예")),
+                    multiSelect = false,
+                    allowFreeText = false,
+                ),
+            ),
+        )
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Surface(Modifier.fillMaxSize(), color = AgentFlowTokens.colors.bg) {
+                    ProjectSessionScreen(
+                        state = ProjectSessionUiState(
+                            sessionId = "s-del",
+                            session = ProjectSessionSummary(
+                                sessionId = "s-del",
+                                projectId = "p1",
+                                title = "삭제된 대화",
+                                status = "idle",
+                            ),
+                            messages = persistentListOf(
+                                ProjectSessionMessage(
+                                    messageId = "m-q",
+                                    role = BotChatRole.ASSISTANT,
+                                    content = "계속할까요?",
+                                    userQuestion = question,
+                                ),
+                            ),
+                            errorMessage = "대화 없음",
+                            isDeleted = true,
+                        ),
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        onEditInput = {},
+                        onSendMessage = {},
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        onRetry = {},
+                        onBack = {},
+                        onAnswerQuestion = { _, _ -> },
+                    )
+                }
+            }
+        }
+        compose.onNodeWithTag("session-deleted-notice").assertIsDisplayed()
+        compose.onNodeWithText("대화를 불러오지 못했어요").assertDoesNotExist()
+        compose.onNodeWithText("프로젝트 대화에 메시지 보내기").assertDoesNotExist()
+        compose.onNodeWithText("다른 기기에서 삭제된 대화라 답할 수 없어요.").assertExists()
+        compose.onNodeWithTag("session-question-submit-r-del").assertIsNotEnabled()
     }
 }

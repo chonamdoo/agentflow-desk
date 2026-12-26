@@ -186,7 +186,7 @@ fun ProjectSessionScreen(
         isInaccessible = isInaccessible,
         sessionSynced = sessionSynced,
     )
-    val canSendRole = lockReason == null
+    val canSendRole = lockReason == null && !state.isDeleted
     val isTurnActive = !state.isSending &&
         (session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank())
     val canInterrupt = canSendRole && isTurnActive && !state.isInterrupting &&
@@ -299,11 +299,11 @@ fun ProjectSessionScreen(
                             onClick = recallActions.onOpenSearchSheet,
                             modifier = Modifier.testTag("project-session-recall-search-button"),
                         )
-                        compactAction?.invoke()
+                        if (!state.isDeleted) compactAction?.invoke()
                     }
                 }
             }
-            if (isInaccessible) {
+            if (isInaccessible && !state.isDeleted) {
                 item(key = "nara-inaccessible-session-note") {
                     Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                         NaraNote(
@@ -332,7 +332,7 @@ fun ProjectSessionScreen(
                         actions = workItemsActions,
                     )
                 }
-                if (toolApprovalsSlot != null && !showsApprovalsAtEnd) {
+                if (toolApprovalsSlot != null && !showsApprovalsAtEnd && !state.isDeleted) {
                     item(key = "session-tool-approvals") {
                         toolApprovalsSlot()
                     }
@@ -350,7 +350,7 @@ fun ProjectSessionScreen(
                     )
                 }
             }
-            if (state.errorMessage != null && !isInaccessible) {
+            if (state.errorMessage != null && !isInaccessible && !state.isDeleted) {
                 item {
                     NaraNote(
                         title = "대화를 불러오지 못했어요",
@@ -369,7 +369,7 @@ fun ProjectSessionScreen(
                         color = tokens.fg3,
                     )
                 }
-            } else if (state.messages.isEmpty() && state.errorMessage == null) {
+            } else if (state.messages.isEmpty() && state.errorMessage == null && !state.isDeleted) {
                 if (session?.isArchived == true) {
                     item(key = "archived-empty-state") {
                         EmptyStateCard(
@@ -409,6 +409,7 @@ fun ProjectSessionScreen(
                     SessionQuestionCard(
                         userQuestion = userQuestion,
                         disabledReason = when {
+                            state.isDeleted -> "다른 기기에서 삭제된 대화라 답할 수 없어요."
                             lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED -> ""
                             lockReason != null -> projectSessionLockNoticeText(lockReason)
                             session?.isArchived == true -> "보관된 대화에서는 답할 수 없습니다."
@@ -454,7 +455,7 @@ fun ProjectSessionScreen(
             } else {
                 reportedTodoItem(state.reportedTodo, onOpenList = { todoSheetOpen = true })
             }
-            if (state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd) {
+            if (state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd && !state.isDeleted) {
                 item(key = "session-tool-approvals-waiting") {
                     toolApprovalsSlot()
                 }
@@ -645,7 +646,7 @@ fun ProjectSessionScreen(
                 )
             },
             offline = effectiveOffline,
-            controlsEnabled = lockReason == null,
+            controlsEnabled = canSendRole,
             noticeMessage = state.queueNoticeMessage,
             onSendNow = queueActions.onSendNow,
             onKeepAfterTurn = queueActions.onKeepAfterTurn,
