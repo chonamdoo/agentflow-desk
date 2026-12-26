@@ -449,7 +449,7 @@ public enum A2UiSurfaceValidator {
 
     private static func checkTitle(_ block: GenUiBlock, fallback: String) -> A2UiValidationResult {
         let lower = block.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower.contains("agentflow 검증 요약") || lower.contains("actiondescriptor") {
+        if lower.contains("nara 검증 요약") || lower.contains("agentflow 검증 요약") || lower.contains("actiondescriptor") {
             return .rejected(code: "authority_mimicry", message: "Title mimics verification summary", fallbackText: fallback)
         }
         return .valid(block)

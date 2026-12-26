@@ -250,7 +250,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   printf '[dry-run] RL-1 validate: %s\n' "$(format_masked_command xcrun stapler validate "$APP_PATH")"
   printf '[dry-run] RL-1 notarized-check: %s\n' "$(format_check_signature --mode notarized)"
   printf '[dry-run] RL-2 stage: %s\n' "$(format_masked_command ditto "$APP_PATH" "<tmp>/dmg-stage/$APP_BASENAME")"
-  printf '[dry-run] RL-2 dmg-create: %s\n' "$(format_masked_command hdiutil create -volname AgentFlow -srcfolder "<tmp>/dmg-stage" -ov -format UDZO "$DMG_PATH")"
+  printf '[dry-run] RL-2 dmg-create: %s\n' "$(format_masked_command hdiutil create -volname Nara -srcfolder "<tmp>/dmg-stage" -ov -format UDZO "$DMG_PATH")"
   printf '[dry-run] RL-2 dmg-sign: %s\n' "$(format_masked_command codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$DMG_PATH")"
   printf '[dry-run] RL-2 dmg-verify: %s\n' "$(format_masked_command codesign --verify --verbose=2 "$DMG_PATH")"
   printf '[dry-run] RL-2 dmg-notarize: %s\n' "$(format_masked_command xcrun notarytool submit "$DMG_PATH" --keychain-profile "$KEYCHAIN_PROFILE" --wait)"
@@ -293,8 +293,8 @@ DMG_BASE="$(basename -- "$DMG_PATH")"
 mkdir -p "$DMG_DIR"
 rm -f "$DMG_PATH"
 
-printf 'RL-2 creating dmg: %s\n' "$(format_masked_command hdiutil create -volname AgentFlow -srcfolder "$DMG_STAGE_DIR" -ov -format UDZO "$DMG_PATH")"
-run_masked hdiutil create -volname "AgentFlow" -srcfolder "$DMG_STAGE_DIR" -ov -format UDZO "$DMG_PATH" || exit 1
+printf 'RL-2 creating dmg: %s\n' "$(format_masked_command hdiutil create -volname Nara -srcfolder "$DMG_STAGE_DIR" -ov -format UDZO "$DMG_PATH")"
+run_masked hdiutil create -volname "Nara" -srcfolder "$DMG_STAGE_DIR" -ov -format UDZO "$DMG_PATH" || exit 1
 
 printf 'RL-2 signing dmg: %s\n' "$(format_masked_command codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$DMG_PATH")"
 run_masked codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$DMG_PATH" || exit 1

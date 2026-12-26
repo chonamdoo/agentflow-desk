@@ -28,7 +28,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
 import com.agentflow.mobile.core.designsystem.components.AuthoritySummaryCard
 import com.agentflow.mobile.core.designsystem.components.BackHeader
@@ -40,6 +39,8 @@ import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
+import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PhasedActionButton
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
@@ -62,6 +63,7 @@ import com.agentflow.mobile.core.model.BotControlPolicy
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.OutboundSendPreview
+import com.agentflow.mobile.core.model.SkillScriptApproval
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
@@ -80,64 +82,98 @@ fun ApprovalPanel(
     scope: String = MobileScope.MOBILE_STANDARD.wire,
     estopActive: Boolean = false,
     hostMode: HostMode = HostMode.NORMAL,
+    showSkillScriptTitle: Boolean = true,
 ) {
+    if (item.stoppedRun) {
+        StoppedRunPanel(item = item, inbox = inbox, dispatch = dispatch, scope = scope, modifier = modifier)
+        return
+    }
     val tokens = AgentFlowTokens.colors
     val descriptor = item.descriptor
+    val skillScript = item.skillScript
     val phase = when {
         item.approvalId in inbox.pendingApprovalIds -> ButtonPhase.SUBMITTING
         item.approvalId in inbox.awaitingSnapshotIds -> ButtonPhase.WAITING_SNAPSHOT
         else -> ButtonPhase.IDLE
     }
     val busy = phase != ButtonPhase.IDLE
-    val isTerminal = item.approvalId in inbox.terminalApprovalIds
+    val isReadOnly = !MobileScope.isMobileOwner(scope)
+    val sendCard = inbox.outboundSends[item.approvalId]
+    val decides = offersDecision(item, sendCard)
+    val isTerminal = item.approvalId in inbox.terminalApprovalIds && sendCard == null && !item.awaitingSend
     val isOutboundSend = item.sendPreview != null || descriptor.actionClass == ActionClass.SEND
     val scopeAllowsAction = if (isOutboundSend) {
         BotControlPolicy.canApproveOutboundSend(scope, estopActive, hostMode)
     } else {
-        MobileScope.isMobileOwner(scope) &&
+        !isReadOnly &&
             !estopActive &&
             hostMode != HostMode.QUARANTINE &&
             hostMode != HostMode.ADOPTING
     }
     val canAct = !isTerminal && scopeAllowsAction
+    val canCheck = MobileScope.isMobileOwner(scope)
     var rejecting by rememberSaveable(item.approvalId) { mutableStateOf(false) }
     val refusal = inbox.lastOutcome?.takeIf { it.approvalId == item.approvalId && !it.accepted }
+    val requestedAtMs = item.summary?.createdAtEpochMs?.takeIf { it > 0L }
+        ?: item.createdAtEpochMs.takeIf { it > 0L }
 
     DsCard(
         modifier = modifier,
         contentPadding = 16,
-        borderColorOverride = tokens.needs.copy(alpha = 0.42f),
+        borderColorOverride = tokens.line,
     ) {
-        AuthoritySummaryCard(
-            entries = buildList {
-                add(AuthorityEntry("행동", descriptor.toolName))
-                item.summary?.amount?.let { add(AuthorityEntry("금액", it.display)) }
-                add(AuthorityEntry("분류", descriptor.actionClass.kindLabelKo))
-                add(AuthorityEntry("대상", descriptor.target))
-                item.summary?.botName?.takeIf { it.isNotBlank() }?.let { add(AuthorityEntry("봇", it)) }
-                add(AuthorityEntry("영향", if (descriptor.reversible) "되돌릴 수 있음" else "되돌릴 수 없음"))
-                if (descriptor.tainted) {
-                    add(AuthorityEntry("주의", "외부 입력이 포함돼 내용 확인이 필요합니다"))
-                }
-                val requestedAtMs = item.summary?.createdAtEpochMs?.takeIf { it > 0L }
-                    ?: item.createdAtEpochMs.takeIf { it > 0L }
-                requestedAtMs?.let {
-                    add(AuthorityEntry("요청", UiFormat.relativeAgo(nowMs, it)))
-                }
-                add(AuthorityEntry("만료", UiFormat.expiresLabel(nowMs, item.expiresAtEpochMs)))
-            },
-        )
-        item.sendPreview?.let { preview ->
-            OutboundSendPreviewCard(preview = preview)
+        if (skillScript != null) {
+            if (showSkillScriptTitle) {
+                Text(
+                    text = "스크립트가 든 스킬을 쓸까요?",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = tokens.fg,
+                )
+            }
+            AuthoritySummaryCard(
+                headerTitle = "스크립트 파일 확인",
+                entries = buildList {
+                    add(AuthorityEntry("스킬", skillScript.skillName.ifBlank { skillScript.skillId }))
+                    val botName = item.summary?.botName?.takeIf { it.isNotBlank() }
+                        ?: item.botDisplayName.takeIf { it.isNotBlank() }
+                    botName?.let { add(AuthorityEntry("봇", it)) }
+                    requestedAtMs?.let { add(AuthorityEntry("요청", UiFormat.relativeAgo(nowMs, it))) }
+                    add(AuthorityEntry("만료", UiFormat.expiresLabel(nowMs, item.expiresAtEpochMs)))
+                },
+                footer = {
+                    SkillScriptFilesWell(skillScript = skillScript)
+                },
+            )
+        } else {
+            AuthoritySummaryCard(
+                entries = buildList {
+                    add(AuthorityEntry("행동", descriptor.toolName))
+                    item.summary?.amount?.let { add(AuthorityEntry("금액", it.display)) }
+                    add(AuthorityEntry("분류", descriptor.actionClass.kindLabelKo))
+                    add(AuthorityEntry("대상", descriptor.target))
+                    item.summary?.botName?.takeIf { it.isNotBlank() }?.let { add(AuthorityEntry("봇", it)) }
+                    add(AuthorityEntry("영향", if (descriptor.reversible) "되돌릴 수 있음" else "되돌릴 수 없음"))
+                    if (descriptor.tainted) {
+                        add(AuthorityEntry("주의", "외부 입력이 포함돼 내용 확인이 필요합니다"))
+                    }
+                    requestedAtMs?.let {
+                        add(AuthorityEntry("요청", UiFormat.relativeAgo(nowMs, it)))
+                    }
+                    add(AuthorityEntry("만료", UiFormat.expiresLabel(nowMs, item.expiresAtEpochMs)))
+                },
+            )
+            item.sendPreview?.let { preview ->
+                OutboundSendPreviewCard(preview = preview)
+            }
         }
         if (item.botProseNote.isNotBlank()) {
             BotProseCard(text = item.botProseNote)
         }
-        if (!canAct) {
+        if ((!canAct && (decides || offersSend(item, sendCard))) || (!canCheck && offersCheck(sendCard))) {
             val blockReason = when {
                 isTerminal -> "이 승인 요청은 이미 처리되었거나 만료되어 다시 실행할 수 없습니다."
                 estopActive -> "전체 봇 멈춤이 켜져 있어 승인·거절할 수 없습니다."
-                !MobileScope.isMobileOwner(scope) -> "보기만 권한에서는 승인·거절할 수 없습니다."
+                isReadOnly -> "보기만 권한에서는 승인·거절할 수 없습니다."
                 isOutboundSend && hostMode == HostMode.BOOT_HOLD -> "재개 대기 중에는 외부 전송을 승인할 수 없습니다."
                 else -> "현재 호스트 상태(${hostMode.labelKo})에서는 승인·거절할 수 없습니다."
             }
@@ -148,7 +184,8 @@ fun ApprovalPanel(
                 tone = NoticeTone.DANGER,
             )
         }
-        if (descriptor.actionClass.requiresBiometric) {
+        OutboundSendStatus(item, sendCard, canAct, canCheck, dispatch)
+        if (decides && descriptor.actionClass.requiresBiometric) {
             NoticeBox(
                 title = "지문 인증 필수",
                 body = "승인은 이 기기에서 지문으로만 할 수 있습니다. 음성으로는 승인하지 않습니다.",
@@ -156,64 +193,102 @@ fun ApprovalPanel(
                 tone = NoticeTone.WARN,
             )
         }
-        if (canAct) {
-            PhasedActionButton(
-                label = if (descriptor.actionClass.requiresBiometric) "지문으로 승인" else "승인",
-                phase = phase,
-                onClick = { dispatch(InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.ONCE)) },
-                modifier = Modifier.fillMaxWidth(),
-                icon = if (descriptor.actionClass.requiresBiometric) DsIcons.Fingerprint else DsIcons.Check,
-            )
-        } else {
-            PrimaryActionButton(
-                label = if (descriptor.actionClass.requiresBiometric) "지문으로 승인" else "승인",
-                onClick = {},
-                enabled = false,
-                modifier = Modifier.fillMaxWidth(),
-                icon = if (descriptor.actionClass.requiresBiometric) DsIcons.Fingerprint else DsIcons.Check,
-            )
-        }
-        if (canAct && !busy) {
-            Text(
-                text = if (rejecting) {
-                    "이어갈 작업이 있으면 거절 이유를 재작업 지시로 보냅니다."
+        if (skillScript != null) {
+            if (decides && !isReadOnly) {
+                val approveLabel = if (descriptor.actionClass.requiresBiometric) "지문으로 승인하고 쓰기" else "승인하고 쓰기"
+                val approveIcon = if (descriptor.actionClass.requiresBiometric) DsIcons.Fingerprint else DsIcons.Check
+                if (canAct) {
+                    PhasedActionButton(
+                        label = approveLabel,
+                        phase = phase,
+                        onClick = { dispatch(InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.ONCE)) },
+                        modifier = Modifier.fillMaxWidth(),
+                        icon = approveIcon,
+                    )
+                    DangerActionButton(
+                        label = "쓰지 않기",
+                        onClick = { dispatch(InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.REJECT)) },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !busy,
+                        icon = DsIcons.Close,
+                    )
                 } else {
-                    "거절을 누르면 이유를 입력할 수 있습니다. 이어갈 작업이 있으면 보낸 이유가 재작업 지시가 됩니다."
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                color = tokens.fg2,
-            )
-        }
-        AnimatedVisibility(
-            visible = rejecting && canAct,
-            enter = fadeIn(AgentFlowMotion.springSpec()) + expandVertically(AgentFlowMotion.springSpec()),
-            exit = fadeOut(AgentFlowMotion.springSpec()) + shrinkVertically(AgentFlowMotion.springSpec()),
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                OutlinedTextField(
-                    value = inbox.rejectDraftById[item.approvalId].orEmpty(),
-                    onValueChange = { dispatch(InboxUiIntent.UpdateRejectDraft(item.approvalId, it)) },
-                    label = { Text("거절 이유") },
-                    keyboardOptions = KeyboardOptions.Default,
+                    PrimaryActionButton(
+                        label = approveLabel,
+                        onClick = {},
+                        enabled = false,
+                        modifier = Modifier.fillMaxWidth(),
+                        icon = approveIcon,
+                    )
+                    DangerActionButton(
+                        label = "쓰지 않기",
+                        onClick = {},
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = false,
+                        icon = DsIcons.Close,
+                    )
+                }
+            }
+        } else {
+            if (decides && canAct) {
+                PhasedActionButton(
+                    label = if (descriptor.actionClass.requiresBiometric) "지문으로 승인" else "승인",
+                    phase = phase,
+                    onClick = { dispatch(InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.ONCE)) },
                     modifier = Modifier.fillMaxWidth(),
+                    icon = if (descriptor.actionClass.requiresBiometric) DsIcons.Fingerprint else DsIcons.Check,
                 )
+            } else if (decides) {
+                PrimaryActionButton(
+                    label = if (descriptor.actionClass.requiresBiometric) "지문으로 승인" else "승인",
+                    onClick = {},
+                    enabled = false,
+                    modifier = Modifier.fillMaxWidth(),
+                    icon = if (descriptor.actionClass.requiresBiometric) DsIcons.Fingerprint else DsIcons.Check,
+                )
+            }
+            if (decides && canAct && !busy) {
+                Text(
+                    text = if (rejecting) {
+                        "이어갈 작업이 있으면 거절 이유를 재작업 지시로 보냅니다."
+                    } else {
+                        "거절을 누르면 이유를 입력할 수 있습니다. 이어갈 작업이 있으면 보낸 이유가 재작업 지시가 됩니다."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg2,
+                )
+            }
+            AnimatedVisibility(
+                visible = decides && rejecting && canAct,
+                enter = fadeIn(AgentFlowMotion.springSpec()) + expandVertically(AgentFlowMotion.springSpec()),
+                exit = fadeOut(AgentFlowMotion.springSpec()) + shrinkVertically(AgentFlowMotion.springSpec()),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                    OutlinedTextField(
+                        value = inbox.rejectDraftById[item.approvalId].orEmpty(),
+                        onValueChange = { dispatch(InboxUiIntent.UpdateRejectDraft(item.approvalId, it)) },
+                        label = { Text("거절 이유") },
+                        keyboardOptions = KeyboardOptions.Default,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    DangerActionButton(
+                        label = "거절 보내기",
+                        onClick = { dispatch(InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.REJECT)) },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !busy && canAct,
+                        icon = DsIcons.Close,
+                    )
+                }
+            }
+            if (decides && !rejecting) {
                 DangerActionButton(
-                    label = "거절 보내기",
-                    onClick = { dispatch(InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.REJECT)) },
+                    label = "거절",
+                    onClick = { rejecting = true },
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !busy && canAct,
                     icon = DsIcons.Close,
                 )
             }
-        }
-        if (!rejecting) {
-            DangerActionButton(
-                label = "거절",
-                onClick = { rejecting = true },
-                modifier = Modifier.fillMaxWidth(),
-                enabled = !busy && canAct,
-                icon = DsIcons.Close,
-            )
         }
         if (phase == ButtonPhase.WAITING_SNAPSHOT) {
             Text(
@@ -234,11 +309,78 @@ fun ApprovalPanel(
             entries = buildList {
                 add(AuthorityEntry("approvalId", item.approvalId))
                 if (item.runId.isNotBlank()) add(AuthorityEntry("runId", item.runId))
+                if (item.actionId.isNotBlank()) add(AuthorityEntry("actionId", item.actionId))
+                if (skillScript != null) {
+                    if (skillScript.skillId.isNotBlank()) add(AuthorityEntry("skillId", skillScript.skillId))
+                    if (skillScript.treeSha256.isNotBlank()) add(AuthorityEntry("treeSha256", skillScript.treeSha256.take(16)))
+                }
                 add(AuthorityEntry("actionClass", descriptor.actionClass.wireName))
                 add(AuthorityEntry("payloadSha256", descriptor.payloadSha256.take(16)))
                 add(AuthorityEntry("policyEpoch", descriptor.policyEpoch.toString()))
                 item.sendPreview?.let { add(AuthorityEntry("sendPayloadSha256", it.payloadSha256.take(16))) }
             },
+        )
+    }
+}
+
+@Composable
+private fun SkillScriptFilesWell(
+    skillScript: SkillScriptApproval,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    val wellShape = RoundedCornerShape(AgentFlowRadius.md)
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+    ) {
+        Text(
+            text = "포함된 스크립트 파일",
+            style = MaterialTheme.typography.labelLarge,
+            color = tokens.fg3,
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(wellShape)
+                .background(tokens.sunk, wellShape)
+                .border(AgentFlowBorder.hairline, tokens.line, wellShape)
+                .padding(AgentFlowSpacing.s3u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+        ) {
+            if (skillScript.files.isEmpty()) {
+                Text(
+                    text = "포함된 실행 파일 정보가 없습니다.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg3,
+                )
+            } else {
+                skillScript.files.forEach { file ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Text(
+                            text = file.relPath,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                            color = tokens.fg,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = UiFormat.bytes(file.bytes),
+                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                            color = tokens.fg3,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+        Text(
+            text = "내용이 바뀌면 다시 물어봐요",
+            style = MaterialTheme.typography.bodyMedium,
+            color = tokens.fg2,
         )
     }
 }
@@ -252,10 +394,10 @@ fun OutboundSendPreviewCard(
     val wellShape = RoundedCornerShape(AgentFlowRadius.md)
     AuthoritySummaryCard(
         modifier = modifier,
-        headerTitle = "AgentFlow 검증 요약 · 외부 전송 미리보기",
+        headerTitle = "Nara 검증 요약 · 외부 전송 미리보기",
         labelWidth = 78,
         entries = buildList {
-            add(AuthorityEntry("채널", preview.kind.labelKo))
+            add(AuthorityEntry("채널", preview.channelLabelKo))
             add(AuthorityEntry("계정", preview.accountLabel))
             add(AuthorityEntry("대상/수신자", preview.recipientsOrTarget.joinToString(", ")))
             preview.subject?.takeIf { it.isNotBlank() }?.let {
@@ -274,7 +416,7 @@ fun OutboundSendPreviewCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text("본문 미리보기", style = MaterialTheme.typography.labelLarge, color = tokens.fg3)
-                    StatusPill(preview.kind.labelKo, StatusTone.HUMAN)
+                    StatusPill(preview.channelLabelKo, StatusTone.HUMAN)
                 }
                 Column(
                     modifier = Modifier
@@ -388,6 +530,7 @@ fun ApprovalScreen(
     hostMode: HostMode = HostMode.NORMAL,
     readStateOverride: ApprovalScreenReadState? = null,
     onRetry: (() -> Unit)? = null,
+    onReconnect: (() -> Unit)? = null,
     toolApprovalsSlot: (@Composable () -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -397,28 +540,27 @@ fun ApprovalScreen(
         when (effectiveReadState) {
             ApprovalScreenReadState.Disconnected -> {
                 item {
-                    NoticeBox(
+                    NaraNote(
                         title = "승인 요청",
-                        body = "승인 요청을 보려면 호스트에 연결하세요.",
+                        reason = "승인 요청을 보려면 호스트에 연결하세요.",
                     )
                 }
                 return@ScreenList
             }
             ApprovalScreenReadState.AuthExpired -> {
                 item {
-                    NoticeBox(
-                        title = "승인 요청",
-                        body = "인증이 만료되었습니다. 호스트에 다시 연결하세요.",
-                        tone = NoticeTone.WARN,
+                    NaraReconnectionNote(
+                        draftCleared = false,
+                        onReconnect = onReconnect ?: onRetry ?: {},
                     )
                 }
                 return@ScreenList
             }
             ApprovalScreenReadState.Loading -> {
                 item {
-                    NoticeBox(
+                    NaraNote(
                         title = "승인 요청",
-                        body = "승인 요청을 불러오는 중입니다.",
+                        reason = "승인 요청을 불러오는 중입니다.",
                     )
                 }
                 return@ScreenList
@@ -426,20 +568,13 @@ fun ApprovalScreen(
             is ApprovalScreenReadState.Error -> {
                 val localizedError = formatApprovalReadErrorBody(effectiveReadState)
                 item {
-                    if (onRetry != null) {
-                        EmptyStateCard(
-                            title = effectiveReadState.kind.titleKo(),
-                            body = localizedError,
-                            actionLabel = "다시 시도",
-                            onAction = onRetry,
-                        )
-                    } else {
-                        NoticeBox(
-                            title = effectiveReadState.kind.titleKo(),
-                            body = localizedError,
-                            tone = if (effectiveReadState.kind == ApprovalReadFailureKind.FORBIDDEN) NoticeTone.DANGER else NoticeTone.WARN,
-                        )
-                    }
+                    NaraNote(
+                        title = effectiveReadState.kind.titleKo(),
+                        reason = localizedError,
+                        actionLabel = if (onRetry != null) "다시 시도" else null,
+                        onAction = onRetry,
+                        isError = effectiveReadState.kind == ApprovalReadFailureKind.FORBIDDEN,
+                    )
                 }
                 return@ScreenList
             }
@@ -447,25 +582,32 @@ fun ApprovalScreen(
         }
         if (item == null) {
             item {
-                NoticeBox(
+                NaraNote(
                     title = "이 확인 요청은 더 이상 대기 중이 아닙니다",
-                    body = "다른 곳에서 처리됐거나 만료됐습니다. 곧 최신 상태로 갱신됩니다.",
+                    reason = "다른 곳에서 처리됐거나 만료됐습니다. 곧 최신 상태로 갱신됩니다.",
                 )
             }
             return@ScreenList
         }
         item {
-            val isLocalWrite = item.descriptor.actionClass == ActionClass.WRITE_LOCAL && item.sendPreview == null
+            val skillScript = item.skillScript
+            val isLocalWrite = item.descriptor.actionClass == ActionClass.WRITE_LOCAL && item.sendPreview == null &&
+                !item.stoppedRun
             Column(
                 modifier = Modifier.testTag("approval-detail:${item.approvalId}"),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 ScreenTitle(
-                    text = if (isLocalWrite) "로컬 쓰기 승인 대기" else "확인 요청",
-                    subtitle = if (isLocalWrite) {
-                        "${item.botDisplayName} · ${item.descriptor.target}"
-                    } else {
-                        "${item.botDisplayName} 봇 · ${item.descriptor.actionClass.kindLabelKo}"
+                    text = when {
+                        skillScript != null -> "스크립트가 든 스킬을 쓸까요?"
+                        isLocalWrite -> "로컬 쓰기 승인 대기"
+                        else -> "확인 요청"
+                    },
+                    subtitle = when {
+                        skillScript != null -> "${item.botDisplayName} · ${skillScript.skillName.ifBlank { skillScript.skillId }}"
+                        item.stoppedRun -> "${item.botDisplayName} 봇"
+                        isLocalWrite -> "${item.botDisplayName} · ${item.descriptor.target}"
+                        else -> "${item.botDisplayName} 봇 · ${item.descriptor.actionClass.kindLabelKo}"
                     },
                 )
                 CardStateBadge(item.cardState)
@@ -480,6 +622,7 @@ fun ApprovalScreen(
                 scope = scope,
                 estopActive = estopActive,
                 hostMode = hostMode,
+                showSkillScriptTitle = false,
             )
         }
         if (toolApprovalsSlot != null) {
@@ -500,7 +643,7 @@ fun ApprovalScreen(
                                     code.code.toString(),
                                     style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                                     color = tokens.accessibleToneTextColor(code.tone),
-                                    modifier = Modifier.width(28.dp),
+                                    modifier = Modifier.width(AgentFlowSpacing.s7u),
                                 )
                                 Text(code.labelKo, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
                             }

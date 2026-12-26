@@ -13,6 +13,7 @@ import {
   type AfIncidentPublishRequest,
   type AfIncidentReassignRequest,
   type AfIncidentReportRequest,
+  AfIncidentReportResponse,
   type AfIncidentSplitRequest,
   AfIncidentsOverviewResponse,
   AfIncidentTrackingRecord,
@@ -33,8 +34,7 @@ export interface AfIncidentReopenEvalResult {
 
 export interface IncidentsApi {
   getOverview(): Promise<AfIncidentsOverviewResponse>;
-  showDraft(draftId: string): Promise<AfIncidentDraft>;
-  report(input: AfIncidentReportRequest): Promise<Record<string, unknown>>;
+  report(input: AfIncidentReportRequest): Promise<AfIncidentReportResponse>;
   forwardDiagnostic(input: AfIncidentForwardDiagnosticRequest): Promise<Record<string, unknown>>;
   reassign(input: AfIncidentReassignRequest): Promise<AfIncidentDraft>;
   merge(input: AfIncidentMergeRequest): Promise<AfIncidentDraft>;
@@ -48,12 +48,9 @@ export interface IncidentsApi {
 }
 
 export function httpIncidentsApi(http: Fetcher): IncidentsApi {
-  const enc = encodeURIComponent;
   return {
     getOverview: () => http.get("/af/incidents", AfIncidentsOverviewResponse.parse),
-    showDraft: (draftId) => http.get(`/af/incidents/drafts/${enc(draftId)}`, AfIncidentDraft.parse),
-    report: (input) =>
-      http.post("/af/incidents/report", input, (v) => v as Record<string, unknown>),
+    report: (input) => http.post("/af/incidents/report", input, AfIncidentReportResponse.parse),
     forwardDiagnostic: (input) =>
       http.post("/af/incidents/forward-diagnostic", input, (v) => v as Record<string, unknown>),
     reassign: (input) => http.post("/af/incidents/reassign", input, AfIncidentDraft.parse),
@@ -111,7 +108,6 @@ export function mockIncidentsApi(): IncidentsApi {
         tracking: {},
         diagnosticDrafts: [],
       }),
-    showDraft: unavailable,
     report: unavailable,
     forwardDiagnostic: unavailable,
     reassign: unavailable,

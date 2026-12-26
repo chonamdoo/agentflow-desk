@@ -156,7 +156,7 @@ export function EmailSocialCards({
                 key={item.kind}
                 data-testid={`unified-card-${item.kind}`}
                 className="flex flex-col gap-3 rounded-[16px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4"
-                style={{ boxShadow: "inset 0 1px 0 var(--hl, oklch(1 0 0 / 7%)), var(--lift-1)" }}
+                style={{ boxShadow: "inset 0 1px 0 var(--hl), var(--lift-1)" }}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex flex-col gap-1">

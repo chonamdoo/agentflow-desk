@@ -15,6 +15,21 @@ members = [
     "crates/af-tamper-verdict",
     "crates/af-skills-mcp",
     "crates/af-skills-sync",
+    "crates/af-desk-core",
+    "crates/af-desk-qa-browser",
+    "crates/af-desk-direct-api",
+    "crates/af-desk-providers",
+    "crates/af-desk-sessions",
+    "crates/af-desk-factory",
+    "crates/af-desk-bots",
+    "crates/af-desk-routes",
+    "crates/af-desk-db-core",
+    "crates/af-desk-db-base",
+    "crates/af-desk-db-sessions",
+    "crates/af-desk-db-bots",
+    "crates/af-desk-db-usage",
+    "crates/af-desk-db-access",
+    "crates/af-desk-db-delivery",
     "crates/af-desk-db",
     "crates/af-desk-server",
     "crates/af-desk-tools",
@@ -30,10 +45,12 @@ unsafe_code = "forbid"
 all = { level = "warn", priority = -1 }
 
 [profile.dev]
-debug = "line-tables-only"
+debug = 0
+codegen-units = 256
 
 [profile.test]
-debug = "line-tables-only"
+debug = 0
+codegen-units = 256
 
 [profile.dev.package.sha2]
 opt-level = 3
@@ -43,59 +60,124 @@ opt-level = 3
 
 [profile.release]
 opt-level = 3
-lto = "fat"
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 strip = "symbols"
 panic = "unwind"
 
-[profile.release.package.af-desk-server]
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
+[profile.dist.package.af-desk-server]
 opt-level = "z"
 strip = "symbols"
 
-[profile.release.package.af-desk-db]
+[profile.dist.package.af-desk-routes]
 opt-level = "z"
 strip = "symbols"
 
-[profile.release.package.af-factory-core]
+[profile.dist.package.af-desk-bots]
 opt-level = "z"
 strip = "symbols"
 
-[profile.release.package.af-skills-mcp]
+[profile.dist.package.af-desk-factory]
 opt-level = "z"
 strip = "symbols"
 
-[profile.release.package.af-skills-sync]
+[profile.dist.package.af-desk-sessions]
 opt-level = "z"
 strip = "symbols"
 
-[profile.release.package.af-vault]
+[profile.dist.package.af-desk-providers]
 opt-level = "z"
 strip = "symbols"
 
-[profile.release.package.af-shadow-verifier]
+[profile.dist.package.af-desk-core]
 opt-level = "z"
 strip = "symbols"
 
-[profile.release.package.af-adr-lint]
+[profile.dist.package.af-desk-qa-browser]
 opt-level = "z"
 strip = "symbols"
 
-[profile.release.package.af-arch-lint]
+[profile.dist.package.af-desk-direct-api]
 opt-level = "z"
 strip = "symbols"
 
-[profile.release.package.af-review-gate]
+[profile.dist.package.af-desk-db-core]
 opt-level = "z"
 strip = "symbols"
 
-[profile.release.package.zbus]
+[profile.dist.package.af-desk-db-base]
 opt-level = "z"
 strip = "symbols"
 
-[profile.release.package.zvariant]
+[profile.dist.package.af-desk-db-sessions]
 opt-level = "z"
 strip = "symbols"
 
-[profile.release.package.af-tamper-verdict]
+[profile.dist.package.af-desk-db-bots]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-desk-db-usage]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-desk-db-access]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-desk-db-delivery]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-desk-db]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-factory-core]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-skills-mcp]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-skills-sync]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-vault]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-shadow-verifier]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-adr-lint]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-arch-lint]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-review-gate]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.zbus]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.zvariant]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-tamper-verdict]
 opt-level = 3
 strip = "symbols"

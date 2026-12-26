@@ -238,7 +238,13 @@ export function requestChannelPairing(input: {
   requestedScopes: ChannelScope[];
   allowedProjects?: string[];
 }) {
-  return requestJson<{ pending: PendingPairingRequest }>("/pairings/request", {
+  return requestJson<{
+    id?: string;
+    pairingId?: string;
+    status?: string;
+    confirmationCode?: string;
+    pending: PendingPairingRequest;
+  }>("/pairings/request", {
     method: "POST",
     body: JSON.stringify(input),
   });
@@ -425,6 +431,8 @@ export interface ExternalConnectorStatus {
   readonly accountLabel: string | null;
   readonly scopes: readonly string[];
   readonly allowlist: ChannelAllowlistRule;
+  readonly autoReceive?: boolean | null;
+  readonly pollingActive?: boolean | null;
   readonly boundBotCount: number;
   readonly lastInboundAt: string | null;
   readonly lastOutboundAt: string | null;

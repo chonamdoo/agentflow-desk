@@ -1,0 +1,34 @@
+[package]
+name = "af-desk-direct-api"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "af_desk_direct_api"
+path = "../af-desk-server/src/direct_api/mod.rs"
+
+[lints]
+workspace = true
+
+[features]
+test-support = ["af-desk-core/test-support"]
+
+[dependencies]
+af-desk-core = { path = "../af-desk-core" }
+af-desk-db = { path = "../af-desk-db" }
+af-policy = { path = "../af-policy" }
+af-vault = { path = "../af-vault" }
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+url = "2"
+
+[dev-dependencies]
+af-desk-db = { path = "../af-desk-db", features = ["test-support"] }
+tokio = { version = "1", features = ["test-util"] }

@@ -29,9 +29,9 @@ import {
 import { getStarterCopy, resolveStarterBlockKind } from "@/lib/new-session-starters";
 import {
   useEnabledProviders,
+  useOptionalSnapshotData,
   useProject,
   useProjectChecks,
-  useSnapshot,
   useSnapshotData,
 } from "@/lib/queries";
 import {
@@ -60,9 +60,10 @@ import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
  * the session; the draft (text, options, work key) is kept in the browser until then.
  */
 export function NewSessionPage({ projectId }: { projectId: string }) {
-  const loaded = useSnapshot().data !== undefined;
+  const loaded = useSnapshotData(() => true, false);
   const project = useProject(projectId);
   const providers = useEnabledProviders();
+  const providerDescriptors = useOptionalSnapshotData((s) => s.providers, undefined);
   const { lang, t } = useI18n();
   const { drawerNav } = useViewport();
   const starterCopy = useMemo(() => getStarterCopy(lang), [lang]);
@@ -326,15 +327,16 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             hasWorkKey={draft.workKey.trim().length > 0}
             disabled={start.sending || Boolean(start.conflict)}
             onApply={(selection) => {
-              const targetNorm = normalizeHeadroomProvider(selection.provider);
+              const targetNorm = normalizeHeadroomProvider(selection.provider, providerDescriptors);
               const matchedProvider = providers.find(
-                (p) => normalizeHeadroomProvider(p.id) === targetNorm,
+                (p) => normalizeHeadroomProvider(p.id, providerDescriptors) === targetNorm,
               );
               const nextProviderId = matchedProvider?.id ?? selection.provider;
               const nextChoice = applyHeadroomProvider(
                 draft.choice,
                 nextProviderId,
                 resolved.provider?.id ?? null,
+                providerDescriptors,
               );
               setChoice(projectId, nextChoice);
               setHeadroomState({ projectId, selection });

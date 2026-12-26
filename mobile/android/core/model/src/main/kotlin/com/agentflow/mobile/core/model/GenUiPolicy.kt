@@ -177,6 +177,8 @@ data class GenUiRequest(
     val submitLabel: String? = null,
     val conversationId: String? = null,
     val approvalId: String? = null,
+    val presentation: String? = null,
+    val inlineReport: NaraInlineReport? = null,
 )
 
 /** The approval the host created from a submitted form block. */
@@ -232,6 +234,8 @@ sealed interface GenUiGateResult {
         val submitLabel: String? = null,
         val conversationId: String? = null,
         val approvalId: String? = null,
+        val presentation: String? = null,
+        val inlineReport: NaraInlineReport? = null,
     ) : GenUiGateResult {
         val isOpen: Boolean get() = GenUiStatus.isOpen(status)
         val isSubmitted: Boolean get() = status.trim().equals(GenUiStatus.SUBMITTED, ignoreCase = true)
@@ -247,6 +251,7 @@ sealed interface GenUiGateResult {
         val reasonKo: String,
         val plainText: String,
         val conversationId: String? = null,
+        val presentation: String? = null,
     ) : GenUiGateResult
 }
 
@@ -264,6 +269,7 @@ object GenUiPolicyGate {
                 reasonKo = forbidden.reasonKo,
                 plainText = buildFallbackText(request),
                 conversationId = request.conversationId,
+                presentation = request.presentation,
             )
         }
 
@@ -282,6 +288,7 @@ object GenUiPolicyGate {
                 },
                 plainText = buildFallbackText(request),
                 conversationId = request.conversationId,
+                presentation = request.presentation,
             )
 
         if (allowed == GenUiAllowedKind.FORM && containsForbiddenApprovalMimicry(request)) {
@@ -293,6 +300,7 @@ object GenUiPolicyGate {
                 reasonKo = GenUiForbiddenKind.APPROVAL_BUTTON.reasonKo,
                 plainText = buildFallbackText(request),
                 conversationId = request.conversationId,
+                presentation = request.presentation,
             )
         }
 
@@ -305,6 +313,7 @@ object GenUiPolicyGate {
                 reasonKo = "입력 항목이 없는 폼은 글로 내려 표시합니다",
                 plainText = buildFallbackText(request),
                 conversationId = request.conversationId,
+                presentation = request.presentation,
             )
         }
 
@@ -322,12 +331,14 @@ object GenUiPolicyGate {
             submitLabel = request.submitLabel,
             conversationId = request.conversationId,
             approvalId = request.approvalId,
+            presentation = request.presentation,
+            inlineReport = request.inlineReport,
         )
     }
 
     private fun containsForbiddenApprovalMimicry(request: GenUiRequest): Boolean {
         val normalizedTitle = request.title.trim().lowercase()
-        if (normalizedTitle.contains("agentflow 검증 요약") || normalizedTitle.contains("actiondescriptor")) {
+        if (normalizedTitle.contains("nara 검증 요약") || normalizedTitle.contains("agentflow 검증 요약") || normalizedTitle.contains("actiondescriptor")) {
             return true
         }
         return request.payload.fields.any { field ->
@@ -578,7 +589,7 @@ object A2UiSurfaceValidator {
 
     private fun checkTitle(valid: A2UiValidationResult.Valid, fallbackText: String): A2UiValidationResult {
         val lower = valid.title.trim().lowercase()
-        if (lower.contains("agentflow 검증 요약") || lower.contains("actiondescriptor")) {
+        if (lower.contains("nara 검증 요약") || lower.contains("agentflow 검증 요약") || lower.contains("actiondescriptor")) {
             return A2UiValidationResult.Rejected("authority_mimicry", "Title mimics verification summary", fallbackText)
         }
         return valid

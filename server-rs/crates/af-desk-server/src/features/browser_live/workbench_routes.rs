@@ -4,8 +4,9 @@ use http::{Method, Response, StatusCode};
 use http_body_util::Full;
 use serde_json::{Value, json};
 
+use crate::batch1_context::db_error_response;
 use crate::capability::unavailable_response_with_message;
-use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 

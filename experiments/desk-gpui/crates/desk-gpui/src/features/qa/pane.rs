@@ -50,7 +50,7 @@ const REMOTE_PR_SECTION_BADGE: &str = "PR 커밋 기준 검증";
 const REMOTE_PR_SECTION_SUMMARY: &str = "원격 QA 노드가 PR 커밋을 받아 빌드·설치·실행하고 승인·빌드·설치·실행 일치 여부를 순서대로 확인해 증거를 남깁니다.";
 const QA_EVIDENCE_BOUNDARY_TITLE: &str =
     "점검 결과는 참고 증거이며 머지·완료 승인을 대신하지 않습니다";
-const QA_EVIDENCE_BOUNDARY_SUBTITLE: &str = "코딩 완료 판정은 AgentFlow 검증 절차에서만 결정됩니다";
+const QA_EVIDENCE_BOUNDARY_SUBTITLE: &str = "코딩 완료 판정은 Nara 검증 절차에서만 결정됩니다";
 const QA_ARTIFACT_PREVIEW_MAX_TEXT_CHARS: usize = 16_384;
 
 pub(crate) fn remote_pr_hint(available_pr_sha: Option<&str>) -> String {
@@ -346,7 +346,7 @@ impl QaPane {
         });
         if !self.connected {
             self.artifact_preview = Some(QaArtifactPreviewState::Error(
-                "Desk 서버에 연결되지 않았습니다.".to_string(),
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
             ));
             cx.notify();
             return;
@@ -358,7 +358,7 @@ impl QaPane {
             .and_then(|guard| guard.clone())
         else {
             self.artifact_preview = Some(QaArtifactPreviewState::Error(
-                "증거를 불러올 Desk 클라이언트가 연결되지 않았습니다.".to_string(),
+                "증거를 불러올 Nara 클라이언트가 연결되지 않았습니다.".to_string(),
             ));
             cx.notify();
             return;
@@ -2334,7 +2334,7 @@ mod tests {
 
         assert!(QA_EVIDENCE_BOUNDARY_TITLE.contains("머지·완료"));
         assert!(QA_EVIDENCE_BOUNDARY_TITLE.contains("대신하지 않습니다"));
-        assert!(QA_EVIDENCE_BOUNDARY_SUBTITLE.contains("AgentFlow"));
+        assert!(QA_EVIDENCE_BOUNDARY_SUBTITLE.contains("Nara"));
 
         let forbidden: Vec<String> = [
             ("e2", "e"),

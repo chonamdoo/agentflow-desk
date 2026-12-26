@@ -16,7 +16,7 @@ use super::executor::{
 use super::pricing::{DirectApiPricingCatalog, StaticDirectApiPricingCatalog};
 use super::transport::{DirectApiTransport, DirectApiTransportBuilder, ReqwestDirectApiTransport};
 use super::types::{DirectApiError, DirectApiRuntime};
-use crate::capability::{Capability, DirectApiCapabilityProbe, ProbeCtx, Reason, State};
+use af_desk_core::capability::{Capability, DirectApiCapabilityProbe, ProbeCtx, Reason, State};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -97,15 +97,15 @@ impl DirectApiRuntimeState {
         Arc::clone(&self.account_lock)
     }
 
-    pub(crate) fn keychain_read_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+    pub fn keychain_read_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(&self.keychain_read_lock)
     }
 
-    pub(crate) fn pricing_catalog(&self) -> Arc<dyn DirectApiPricingCatalog> {
+    pub fn pricing_catalog(&self) -> Arc<dyn DirectApiPricingCatalog> {
         Arc::clone(&self.pricing.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    pub(crate) fn verified_rates(
+    pub fn verified_rates(
         &self,
         runtime: DirectApiRuntime,
         model: &str,
@@ -178,7 +178,7 @@ impl DirectApiRuntimeState {
         None
     }
 
-    pub(crate) fn probe_snapshot(
+    pub fn probe_snapshot(
         &self,
         db: Option<&DeskDb>,
         data_dir: Option<&Path>,
@@ -237,7 +237,7 @@ impl DirectApiRuntimeState {
         }
     }
 
-    pub(crate) fn runtime_unavailable(
+    pub fn runtime_unavailable(
         &self,
         raw: &str,
         db: Option<&DeskDb>,
@@ -246,10 +246,10 @@ impl DirectApiRuntimeState {
     ) -> Option<(Capability, Reason)> {
         let probe_data = self.probe_snapshot(db, data_dir, keystore);
         let probe = ProbeCtx::default().with_direct_api(probe_data);
-        crate::capability::direct_api_runtime_unavailable_with_probe(raw, &probe)
+        af_desk_core::capability::direct_api_runtime_unavailable_with_probe(raw, &probe)
     }
 
-    pub(crate) fn is_account_ready(
+    pub fn is_account_ready(
         &self,
         db: &DeskDb,
         data_dir: &Path,
@@ -300,7 +300,7 @@ impl DirectApiRuntimeState {
             == Some(expected_reg.as_str())
     }
 
-    pub(crate) fn build_executor(
+    pub fn build_executor(
         &self,
         db: Arc<DeskDb>,
         data_dir: PathBuf,
@@ -436,7 +436,7 @@ impl DirectApiCapabilityGate for RuntimeStateCapabilityGate {
         );
         let probe = ProbeCtx::default().with_direct_api(probe_data);
         matches!(
-            crate::capability::capability_state(runtime.capability(), &probe),
+            af_desk_core::capability::capability_state(runtime.capability(), &probe),
             State::Available
         )
     }

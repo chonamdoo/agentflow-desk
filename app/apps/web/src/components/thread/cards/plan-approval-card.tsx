@@ -1,14 +1,17 @@
 import type { ItemOf, Snapshot } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, ClipboardCheck, ClipboardList, PencilLine } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
+import { createOfflineApiError, isClientDisconnected } from "@/lib/offline-guard";
 import { snapshotKey } from "@/lib/queries";
 import { matchesCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
+import { useWriteBlockedReason } from "@/lib/view-only";
 import { Markdown } from "../markdown";
 
 type Answer = { decision: "allow_once" | "deny"; message?: string };
@@ -23,23 +26,34 @@ export function PlanApprovalCard({
   sessionId,
   compact = false,
   plan,
+  disconnected,
 }: {
   item: ItemOf<"approval_request">;
   sessionId: string;
   compact?: boolean;
   plan?: string;
+  disconnected?: boolean;
 }) {
+  const { lang, t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
+  const blockedReason = useWriteBlockedReason(disconnected);
+  const inFlightRef = useRef(false);
   /** Feedback being written for "Keep planning"; null while the box is closed. */
   const [feedback, setFeedback] = useState<string | null>(null);
   const decide = useMutation({
-    mutationFn: ({ decision, message }: Answer) =>
-      client.respond(sessionId, item.requestId, {
+    networkMode: "always",
+    retry: false,
+    mutationFn: ({ decision, message }: Answer) => {
+      if (isClientDisconnected()) {
+        return Promise.reject(createOfflineApiError(lang));
+      }
+      return client.respond(sessionId, item.requestId, {
         kind: "approval",
         decision,
         ...(message ? { message } : {}),
-      }),
+      });
+    },
     onSuccess: (_data, vars) => {
       const nextStatus = vars.decision === "deny" ? "dismissed" : "resolved";
       queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
@@ -59,14 +73,25 @@ export function PlanApprovalCard({
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
       void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
     },
-    onError: (e) => toast.error("Couldn't send the decision", { description: e.message }),
+    onError: (e) => {
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+      toast.error("Couldn't send the decision", { description: e.message });
+    },
+    onSettled: () => {
+      inFlightRef.current = false;
+    },
   });
 
   if (item.status !== "in_progress") {
     const approved = item.decision !== undefined && item.decision !== "deny";
     const Icon = approved ? ClipboardCheck : ClipboardList;
     return (
-      <div className="flex items-center gap-2 rounded-lg border border-border bg-card/50 px-3 py-2 text-[13px] text-muted-foreground">
+      <div
+        data-part="ask"
+        data-state="done"
+        className="flex items-center gap-2 rounded-[var(--r-md)] bg-[var(--s2)] px-3 py-2 text-[length:var(--t-body)] text-[var(--fg3)]"
+      >
         <Icon
           className={cn("size-4 shrink-0", approved ? "text-status-done" : "text-muted-foreground")}
         />
@@ -81,15 +106,23 @@ export function PlanApprovalCard({
   }
 
   const busy = decide.isPending || decide.isSuccess;
-  const keepPlanning = () => decide.mutate({ decision: "deny", message: feedback?.trim() });
+  const actionDisabled = busy || Boolean(blockedReason);
+  const sendDecision = (answer: Answer) => {
+    if (inFlightRef.current || busy || blockedReason || isClientDisconnected()) return;
+    inFlightRef.current = true;
+    decide.mutate(answer);
+  };
+  const keepPlanning = () => sendDecision({ decision: "deny", message: feedback?.trim() });
   return (
     <div
-      className="overflow-hidden rounded-xl border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] animate-rise"
+      data-part="ask"
+      data-state="waiting"
+      className="overflow-hidden rounded-[var(--r-xl)] bg-[var(--card)] shadow-[var(--lift-2)] animate-rise"
       data-testid="plan-approval"
     >
-      <div className="flex items-center gap-2 border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_22%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-3.5 py-2">
-        <ClipboardCheck className="size-4 text-[var(--needs,var(--status-waiting))]" />
-        <span className="text-2xs font-semibold tracking-wider text-[var(--needs,var(--status-waiting))] uppercase">
+      <div className="flex items-center gap-2 border-b border-[var(--line)] bg-[var(--s2)] px-3.5 py-2">
+        <ClipboardCheck className="size-4 text-[var(--needs)]" />
+        <span className="text-2xs font-semibold tracking-wider text-[var(--needs)] uppercase">
           Plan ready
         </span>
       </div>
@@ -117,7 +150,7 @@ export function PlanApprovalCard({
               if (matchesCombo(e.nativeEvent, "mod+enter")) {
                 e.preventDefault();
                 if (e.repeat) return;
-                if (!busy) keepPlanning();
+                if (!actionDisabled) keepPlanning();
               }
             }}
             placeholder="What should change in the plan? (optional)"
@@ -125,18 +158,31 @@ export function PlanApprovalCard({
             className="min-h-20 text-[13px]"
           />
         )}
+        {blockedReason ? (
+          <div
+            role="alert"
+            className="rounded-lg border border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3 py-2 text-2xs text-[var(--failed,var(--status-failed))]"
+          >
+            {blockedReason}
+          </div>
+        ) : null}
         <div className="flex flex-wrap items-center gap-2 pt-0.5">
           {feedback === null ? (
             <>
               <Button
                 size="sm"
-                disabled={busy}
+                disabled={actionDisabled}
                 className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
-                onClick={() => decide.mutate({ decision: "allow_once" })}
+                onClick={() => sendDecision({ decision: "allow_once" })}
               >
                 <Check /> Approve plan
               </Button>
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => setFeedback("")}>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={actionDisabled}
+                onClick={() => setFeedback("")}
+              >
                 <PencilLine /> Keep planning
               </Button>
             </>
@@ -144,7 +190,7 @@ export function PlanApprovalCard({
             <>
               <Button
                 size="sm"
-                disabled={busy}
+                disabled={actionDisabled}
                 className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
                 onClick={keepPlanning}
               >
@@ -157,7 +203,7 @@ export function PlanApprovalCard({
                 className="text-muted-foreground"
                 onClick={() => setFeedback(null)}
               >
-                Cancel
+                {t("ambient.cancel")}
               </Button>
             </>
           )}

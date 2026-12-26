@@ -828,19 +828,19 @@ impl Render for ConnectionsPane {
                             ConnectionsTab::Pairings => {
                                 this.ops_view.update(cx, |ops, cx| {
                                     ops.set_active_tab(ChannelsOpsTab::Pairings, cx);
-                                    ops.reload_all(cx);
+                                    ops.reload_if_stale(cx);
                                 });
                             }
                             ConnectionsTab::Tickets => {
                                 this.ops_view.update(cx, |ops, cx| {
                                     ops.set_active_tab(ChannelsOpsTab::Tickets, cx);
-                                    ops.reload_all(cx);
+                                    ops.reload_if_stale(cx);
                                 });
                             }
                             ConnectionsTab::Inbound => {
                                 this.ops_view.update(cx, |ops, cx| {
                                     ops.set_active_tab(ChannelsOpsTab::Inbound, cx);
-                                    ops.reload_all(cx);
+                                    ops.reload_if_stale(cx);
                                 });
                             }
                         }

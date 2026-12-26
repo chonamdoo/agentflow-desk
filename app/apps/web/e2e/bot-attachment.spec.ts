@@ -104,8 +104,8 @@ for (const theme of ["light", "dark"] as const) {
         );
         await expect(add).toBeVisible();
         await expect(submit).toBeVisible();
-        await expect(add).toHaveCSS("width", width === 1280 ? "36px" : "40px");
-        await expect(add).toHaveCSS("height", width === 1280 ? "36px" : "40px");
+        await expect(add).toHaveCSS("width", "36px");
+        await expect(add).toHaveCSS("height", "36px");
         const label = form.locator('.message-tools button[data-composer-picker="model"]');
         await assertNoStandaloneBotComposerContext(form, `bot-attachment-${theme}-${width}`);
         await expect(label).toBeVisible();

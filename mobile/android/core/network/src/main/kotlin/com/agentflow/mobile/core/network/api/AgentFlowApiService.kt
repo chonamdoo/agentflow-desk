@@ -19,6 +19,7 @@ import com.agentflow.mobile.core.network.dto.ProjectMaterialKindsDto
 import com.agentflow.mobile.core.network.dto.PushTokenResponseDto
 import com.agentflow.mobile.core.network.dto.RevokeDeviceResponseDto
 import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
+import com.agentflow.mobile.core.network.dto.CancelStoppedRunRequestDto
 import com.agentflow.mobile.core.network.dto.ChatModelsResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
@@ -44,6 +45,8 @@ import com.agentflow.mobile.core.network.dto.CreateRoomRequestDto
 import com.agentflow.mobile.core.network.dto.DeleteBotResponseDto
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
 import com.agentflow.mobile.core.network.dto.DiffResultDto
+import com.agentflow.mobile.core.network.dto.DismissInboxRequestDto
+import com.agentflow.mobile.core.network.dto.DismissInboxResponseDto
 import com.agentflow.mobile.core.network.dto.HarnessRunProgressDto
 import com.agentflow.mobile.core.network.dto.HomeProjectRequestDto
 import com.agentflow.mobile.core.network.dto.HomeProjectRequestResponseDto
@@ -195,6 +198,11 @@ interface AgentFlowApiService {
         @Body request: SignedTicketDispatchRequestDto,
     ): Response<TicketDispatchResponseDto>
 
+    @POST("/api/bots/tickets/dispatch")
+    suspend fun cancelStoppedRun(
+        @Body request: CancelStoppedRunRequestDto,
+    ): Response<TicketDispatchResponseDto>
+
     @POST("/api/bots/tickets/biometric-challenge")
     suspend fun requestBiometricChallenge(
         @Body request: BiometricChallengeRequestDto,
@@ -213,6 +221,11 @@ interface AgentFlowApiService {
         @Path("id") id: String,
         @Body request: ResolveInboxRequestDto,
     ): Response<Unit>
+
+    @POST("/api/inbox/dismiss")
+    suspend fun dismissInboxItems(
+        @Body request: DismissInboxRequestDto,
+    ): Response<DismissInboxResponseDto>
 
     @POST("/api/af/{op}")
     suspend fun invokeAfOp(
@@ -349,6 +362,19 @@ interface AgentFlowApiService {
         @Path("id") sessionId: String,
         @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
     ): Response<SendMessageResponseDto>
+
+    @POST("/api/sessions/{id}/queue/{messageId}/send-now")
+    suspend fun sendQueuedMessageNow(
+        @Path("id") sessionId: String,
+        @Path("messageId") messageId: String,
+        @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<JsonObject>
+
+    @DELETE("/api/sessions/{id}/queue/{messageId}")
+    suspend fun deleteQueuedMessage(
+        @Path("id") sessionId: String,
+        @Path("messageId") messageId: String,
+    ): Response<JsonObject>
 
     @POST("/api/sessions/{id}/subagents/stop")
     suspend fun stopSubagent(

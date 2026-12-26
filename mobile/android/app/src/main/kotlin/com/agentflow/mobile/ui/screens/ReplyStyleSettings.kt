@@ -3,7 +3,6 @@ package com.agentflow.mobile.ui.screens
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -27,8 +26,12 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
-import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.components.nara.NaraForm
+import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.viewmodel.PersonalAuthority
@@ -83,47 +86,68 @@ internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = 
 
 @Composable
 private fun ExampleSettings(authority: PersonalAuthority, grant: PersonalGrant) {
+    val sheetController = LocalNaraSheetController.current
     var confirming by remember(grant) { mutableStateOf(false) }
     val settings = grant.session
     DsCard {
-        SectionLabel("개인 답장 예문")
-        Text("저장한 예문 ${settings.count}개 · 허용한 내 기기에서 함께 사용해요.")
-        OutlinedTextField(
-            value = authority.exampleText,
-            onValueChange = { authority.typeExample(grant, it) },
-            label = { Text("민감한 정보를 빼고 답장 예문을 입력하세요") },
-            enabled = authority.writable,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        authority.exampleNotice?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
-        PrimaryActionButton(
-            "예문 저장",
-            { authority.save(grant) },
-            enabled = authority.writable && settings.canSave(authority.exampleText),
-        )
+        NaraForm(
+            saveLabel = "예문 저장",
+            saveEnabled = authority.writable && settings.canSave(authority.exampleText),
+            onSave = { authority.save(grant) },
+        ) {
+            SectionLabel("개인 답장 예문")
+            NaraRow(
+                title = "저장한 예문 ${settings.count}개",
+                subtitle = "허용한 내 기기에서 함께 사용해요.",
+            )
+            OutlinedTextField(
+                value = authority.exampleText,
+                onValueChange = { authority.typeExample(grant, it) },
+                label = { Text("민감한 정보를 빼고 답장 예문을 입력하세요") },
+                enabled = authority.writable,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            authority.exampleNotice?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+        }
         if (settings.count > 0) {
-            DangerActionButton("모두 삭제하고 철회", { confirming = true }, enabled = authority.writable)
+            DangerActionButton(
+                "모두 삭제하고 철회",
+                {
+                    val spec = NaraAlertSpec(
+                        title = "연결된 내 모든 기기에서 예문을 삭제할까요?",
+                        body = "삭제하면 이 예문은 모든 기기에서 제거됩니다.",
+                        confirmLabel = "모두 삭제하고 철회",
+                        cancelLabel = "취소",
+                        destructive = true,
+                        onConfirm = { authority.revokeExamples(grant) },
+                    )
+                    if (sheetController != null) {
+                        sheetController.openAlert(spec)
+                    } else {
+                        confirming = true
+                    }
+                },
+                enabled = authority.writable,
+            )
         }
     }
     if (confirming) {
-        AlertDialog(
-            onDismissRequest = { confirming = false },
-            title = { Text("연결된 내 모든 기기에서 예문을 삭제할까요?") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        confirming = false
-                        authority.revokeExamples(grant)
-                    },
-                    modifier = Modifier.heightIn(min = AgentFlowComponentSize.controlMd),
-                ) { Text("모두 삭제하고 철회") }
+        val spec = NaraAlertSpec(
+            title = "연결된 내 모든 기기에서 예문을 삭제할까요?",
+            body = "삭제하면 이 예문은 모든 기기에서 제거됩니다.",
+            confirmLabel = "모두 삭제하고 철회",
+            cancelLabel = "취소",
+            destructive = true,
+            onConfirm = {
+                confirming = false
+                authority.revokeExamples(grant)
             },
-            dismissButton = {
-                TextButton(
-                    onClick = { confirming = false },
-                    modifier = Modifier.heightIn(min = AgentFlowComponentSize.controlMd),
-                ) { Text("취소") }
-            },
+            onDismiss = { confirming = false },
+        )
+        NaraAlert(
+            spec = spec,
+            onConfirm = spec.onConfirm,
+            onDismiss = spec.onDismiss,
         )
     }
 }

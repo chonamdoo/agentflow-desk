@@ -13,9 +13,10 @@ use af_skill_bundle::auto_resolve::{
 use af_skill_bundle::registry::reviewed_releases;
 use af_skill_bundle::verify::{
     CHECK_DART_NO_IGNORE, CHECK_KOTLIN_CONCURRENCY, CHECK_LOADED_RECEIPT,
-    CHECK_NO_HARDCODED_SECRET, CHECK_NO_LINT_SUPPRESSION, CHECK_PYTHON_NO_BARE_EXCEPT,
-    CHECK_TEST_EVIDENCE, CHECK_TS_NO_EXPLICIT_ANY, CHECK_UNTRACKED_SCAN_COMPLETE, CheckStatus,
-    LoadedSkillReceiptEntry, VerifyOptions, VerifyVerdict, validate_git_base_ref, verify_diff_text,
+    CHECK_NO_HARDCODED_SECRET, CHECK_NO_LINT_SUPPRESSION, CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN,
+    CHECK_PYTHON_NO_BARE_EXCEPT, CHECK_TEST_EVIDENCE, CHECK_TS_NO_EXPLICIT_ANY,
+    CHECK_UNTRACKED_SCAN_COMPLETE, CheckStatus, LoadedSkillReceiptEntry, SkillComplianceCheck,
+    SkillVerifyReport, VerifyOptions, VerifyVerdict, validate_git_base_ref, verify_diff_text,
     verify_workspace_diff,
 };
 
@@ -53,8 +54,33 @@ impl Drop for TempWorkspace {
 #[test]
 fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     let releases = reviewed_releases().expect("reviewed releases");
-    assert_eq!(releases.len(), 93);
-    let embedded_ids: BTreeSet<&str> = releases.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(releases.len(), 99);
+    let retired_ids = [
+        "tdd",
+        "solid-architecture-review",
+        "code-generation-discipline",
+        "comment-authoring-discipline",
+    ];
+    let embedded_ids: BTreeSet<&str> = releases
+        .iter()
+        .filter(|r| !r.release.revoked)
+        .map(|r| r.id.as_str())
+        .collect();
+    for retired in retired_ids {
+        let matching: Vec<_> = releases.iter().filter(|r| r.id == retired).collect();
+        assert!(
+            !matching.is_empty(),
+            "retired skill '{retired}' missing from lock history"
+        );
+        assert!(
+            matching.iter().all(|r| r.release.revoked),
+            "retired skill '{retired}' must have all releases revoked"
+        );
+        assert!(
+            !embedded_ids.contains(retired),
+            "retired skill '{retired}' must not be active"
+        );
+    }
     assert!(
         embedded_ids.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
         "Bundled coding-and-review-principles skill missing from embedded skills.lock.json"
@@ -139,7 +165,7 @@ fn detects_and_resolves_kotlin_android_compose_workspace_for_coding_and_review()
     );
     assert!(coding_ids.contains(&"android-guides"), "{coding_ids:?}");
     assert!(
-        coding_ids.contains(&"code-generation-discipline"),
+        !coding_ids.contains(&"code-generation-discipline"),
         "{coding_ids:?}"
     );
     assert!(
@@ -167,7 +193,7 @@ fn detects_and_resolves_kotlin_android_compose_workspace_for_coding_and_review()
     );
     assert!(review_ids.contains(&"code-review"), "{review_ids:?}");
     assert!(
-        review_ids.contains(&"solid-architecture-review"),
+        !review_ids.contains(&"solid-architecture-review"),
         "{review_ids:?}"
     );
 }
@@ -196,7 +222,7 @@ fn detects_and_resolves_rust_workspace_for_coding_and_review() {
     .expect("resolve rust coding");
     let coding_ids: Vec<&str> = coding.skills.iter().map(|s| s.id.as_str()).collect();
     assert!(
-        coding_ids.contains(&"code-generation-discipline"),
+        !coding_ids.contains(&"code-generation-discipline"),
         "{coding_ids:?}"
     );
     assert!(
@@ -204,7 +230,7 @@ fn detects_and_resolves_rust_workspace_for_coding_and_review() {
         "{coding_ids:?}"
     );
     assert!(coding_ids.contains(&"codebase-design"), "{coding_ids:?}");
-    assert!(coding_ids.contains(&"tdd"), "{coding_ids:?}");
+    assert!(!coding_ids.contains(&"tdd"), "{coding_ids:?}");
 
     let review = resolve_auto_skills(
         &ws.root,
@@ -220,7 +246,7 @@ fn detects_and_resolves_rust_workspace_for_coding_and_review() {
     );
     assert!(review_ids.contains(&"code-review"), "{review_ids:?}");
     assert!(
-        review_ids.contains(&"solid-architecture-review"),
+        !review_ids.contains(&"solid-architecture-review"),
         "{review_ids:?}"
     );
     assert!(review_ids.contains(&"security-audit"), "{review_ids:?}");
@@ -599,7 +625,7 @@ fn base_ref_rejects_git_flag_injection_and_forged_receipts_block_verification() 
         &VerifyOptions {
             loaded_receipt: vec![
                 LoadedSkillReceiptEntry::parse_pin(
-                    "code-generation-discipline@sha256:0000000000000000",
+                    "codebase-design@sha256:0000000000000000",
                     "host",
                 )
                 .unwrap(),
@@ -1026,7 +1052,7 @@ fn coding_and_review_principles_is_mandatory_for_coding_and_review_but_excluded_
         .rev()
         .find(|r| r.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID)
         .expect("embedded coding-and-review-principles release");
-    assert_eq!(embedded.release.version, "1.1.0");
+    assert_eq!(embedded.release.version, "2.0.0");
     let expected_pin = format!(
         "{MANDATORY_CODING_PRINCIPLES_SKILL_ID}@sha256:{}",
         embedded.release.tree.sha256
@@ -1039,6 +1065,13 @@ fn coding_and_review_principles_is_mandatory_for_coding_and_review_but_excluded_
             .contains("Single Responsibility Principle (SRP)")
     );
     assert!(embedded.parsed.instructions_md.contains("No-Comments"));
+    assert!(
+        embedded
+            .parsed
+            .instructions_md
+            .contains("No Over-Testing and Test Lifecycle")
+    );
+    assert!(embedded.parsed.instructions_md.contains("Mock boundaries"));
     assert!(
         embedded
             .parsed
@@ -1082,7 +1115,7 @@ fn coding_and_review_principles_is_mandatory_for_coding_and_review_but_excluded_
     let verified = verify_diff_text(
         "mandatory-receipt-check",
         &coding_empty,
-        "+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+pub fn ok() -> bool { true }\n",
+        "+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+pub fn ok() -> bool { true }\n+++ b/tests/ok_test.rs\n@@ -1,0 +1,2 @@\n+#[test]\n+fn ok_works() { assert!(ok()); }\n",
         &VerifyOptions {
             require_loaded_receipt: true,
             loaded_receipt: vec![receipt],
@@ -1547,8 +1580,8 @@ fn resolves_app_qa_control_desk_deep_research_and_oncall_repro_without_unrelated
 }
 
 #[test]
-fn comment_authoring_discipline_is_not_auto_injected_but_remains_keyword_discoverable() {
-    let ws = TempWorkspace::new("comment-authoring-unship");
+fn unhooked_discipline_skills_require_explicit_opt_in_with_negation_guard() {
+    let ws = TempWorkspace::new("discipline-opt-in");
     ws.write(
         "Cargo.toml",
         "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
@@ -1563,20 +1596,53 @@ fn comment_authoring_discipline_is_not_auto_injected_but_remains_keyword_discove
             !auto_ids.contains(&"comment-authoring-discipline"),
             "{task_kind:?}: {auto_ids:?}"
         );
+        assert!(
+            !auto_ids.contains(&"code-generation-discipline"),
+            "{task_kind:?}: {auto_ids:?}"
+        );
     }
 
-    let queried = resolve_auto_skills(
-        &ws.root,
-        AutoSkillTaskKind::Coding,
-        Some("comment doc lint suppress"),
-        DEFAULT_MAX_AUTO_SKILLS,
-    )
-    .expect("resolve keyword query");
-    let queried_ids: Vec<&str> = queried.skills.iter().map(|s| s.id.as_str()).collect();
-    assert!(
-        queried_ids.contains(&"comment-authoring-discipline"),
-        "{queried_ids:?}"
-    );
+    for generic_query in [
+        "comment doc lint suppress",
+        "coding implement refactor discipline rust",
+        "do not use code-generation-discipline",
+        "code-generation-discipline 없이 구현해줘",
+        "do not use comment-authoring-discipline",
+        "comment-authoring-discipline 제외",
+    ] {
+        let res = resolve_auto_skills(
+            &ws.root,
+            AutoSkillTaskKind::Coding,
+            Some(generic_query),
+            DEFAULT_MAX_AUTO_SKILLS,
+        )
+        .expect("resolve generic or declined query");
+        let ids: Vec<&str> = res.skills.iter().map(|s| s.id.as_str()).collect();
+        assert!(
+            !ids.contains(&"code-generation-discipline"),
+            "query={generic_query:?}: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"comment-authoring-discipline"),
+            "query={generic_query:?}: {ids:?}"
+        );
+    }
+
+    for skill_id in ["code-generation-discipline", "comment-authoring-discipline"] {
+        let query = format!("Apply {skill_id} for this change");
+        let queried = resolve_auto_skills(
+            &ws.root,
+            AutoSkillTaskKind::Coding,
+            Some(&query),
+            DEFAULT_MAX_AUTO_SKILLS,
+        )
+        .expect("resolve retired skill id query");
+        let queried_ids: Vec<&str> = queried.skills.iter().map(|s| s.id.as_str()).collect();
+        assert!(
+            !queried_ids.contains(&skill_id),
+            "retired skill_id={skill_id} must not resolve: {queried_ids:?}"
+        );
+    }
 }
 
 #[test]
@@ -1689,5 +1755,325 @@ fn express_authoring_requires_an_a2ui_hint() {
             expected,
             "{query}"
         );
+    }
+}
+
+fn committed_crate_in_repo_subdir(label: &str) -> (TempWorkspace, PathBuf) {
+    let ws = TempWorkspace::new(label);
+    ws.write(
+        "pkg/Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    ws.write(
+        "pkg/src/lib.rs",
+        "pub const API_ENDPOINT_PATH: &str = \"a\";\n",
+    );
+    ws.write("pkg/tests/existing.rs", "const SAMPLE: &str = r#\"\n\"#;\n");
+    ws.write(
+        "pkg/.agent-flow/fixtures/rule/negative/tests/sample.rs",
+        "\n",
+    );
+    for args in [
+        &["init"][..],
+        &["add", "."][..],
+        &["commit", "-m", "init"][..],
+    ] {
+        let out = std::process::Command::new("git")
+            .current_dir(&ws.root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .expect("git");
+        assert!(out.status.success());
+    }
+    let pkg = ws.root.join("pkg");
+    (ws, pkg)
+}
+
+fn verify_pkg(pkg: &std::path::Path) -> SkillVerifyReport {
+    let resolution = resolve_auto_skills(pkg, AutoSkillTaskKind::Coding, None, 4).expect("resolve");
+    let options = VerifyOptions {
+        loaded_receipt: resolution
+            .skills
+            .iter()
+            .map(|s| LoadedSkillReceiptEntry::from_resolved(s, "host_pre_turn_injection"))
+            .collect(),
+        max_skills: Some(4),
+        ..VerifyOptions::default()
+    };
+    verify_workspace_diff(pkg, AutoSkillTaskKind::Coding, None, None, &options)
+        .expect("verify workspace")
+}
+
+fn low_value_check(report: &SkillVerifyReport) -> &SkillComplianceCheck {
+    report
+        .compliance_checks
+        .iter()
+        .find(|c| c.check_id == CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN)
+        .expect("antipattern check present")
+}
+
+#[test]
+fn low_value_test_antipattern_check_warns_on_mirrors_and_allows_behavioral_fixtures() {
+    let (ws, pkg) = committed_crate_in_repo_subdir("no-over-testing");
+    ws.write(
+        "pkg/tests/existing.rs",
+        "const SAMPLE: &str = r#\"\nlet _s = include_str!(\"../src/lib.rs\");\n\"#;\n",
+    );
+    ws.write("pkg/tests/data/sample.py", "print(1)\n");
+    ws.write("pkg/tests/cases/input.ts", "export {};\n");
+    ws.write("pkg/tests/fixtures/input.rs", "fn main() {}\n");
+    ws.write(
+        "pkg/tests/fixtures/mod.rs",
+        "pub const INPUT: &str = include_str!(\"input.rs\");\n",
+    );
+    ws.write(
+        "pkg/tests/reads_data.rs",
+        "const A: &str = include_str!(\"data/sample.py\");\nconst B: &str = include_str!(\"cases/input.ts\");\nconst C: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/src/lib.rs\"));\n",
+    );
+    ws.write(
+        "pkg/.agent-flow/fixtures/rule/negative/tests/sample.rs",
+        "const S: &str = include_str!(\"../../../../../src/lib.rs\");\n",
+    );
+    ws.write(
+        "pkg/app/test/tokens.test.ts",
+        "expect(totalVarRefs).toBe(3);\n",
+    );
+    let clean = verify_pkg(&pkg);
+    let check = low_value_check(&clean);
+    assert_eq!(check.status, CheckStatus::Passed, "{:?}", check.evidence);
+    assert_eq!(
+        clean.verdict,
+        VerifyVerdict::Verified,
+        "{:?}",
+        clean.compliance_checks
+    );
+
+    ws.write(
+        "pkg/tests/mirror_bad.rs",
+        r##"fn mirrors() {
+    let _q = ('"', b'"', cr#"a "b"#);
+    let _a = include_str!["../src/lib.rs"];
+    let _b = include_str! {"../src/lib.rs"};
+    let _c = include_str!("fixtures/../../src/lib.rs");
+    let _d = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
+    assert_eq![
+        crate::API_ENDPOINT_PATH,
+        "a, b",
+        "custom msg",
+    ];
+}
+"##,
+    );
+    let warned = verify_pkg(&pkg);
+    assert_eq!(warned.verdict, VerifyVerdict::AdvisoryOnly);
+    assert_eq!(warned.exit_code, 0);
+    let check = low_value_check(&warned);
+    assert_eq!(check.status, CheckStatus::AdvisoryOnly);
+    assert_eq!(check.evidence.len(), 5, "evidence={:?}", check.evidence);
+
+    ws.write("pkg/src/suppressed.rs", "#[allow(dead_code)]\nfn x() {}\n");
+    assert_eq!(verify_pkg(&pkg).verdict, VerifyVerdict::Blocked);
+
+    let mut review_res =
+        resolve_auto_skills(&pkg, AutoSkillTaskKind::CodeReview, None, 4).expect("review");
+    review_res
+        .skills
+        .retain(|s| s.id != MANDATORY_CODING_PRINCIPLES_SKILL_ID);
+    let diff_only = verify_diff_text(
+        "demo",
+        &review_res,
+        "+++ b/tests/x.rs\n@@ -0,0 +1 @@\n+assert_eq!(API_PATH, \"a\");\n",
+        &VerifyOptions::default(),
+    );
+    let check = low_value_check(&diff_only);
+    assert_eq!(check.skill_slug, "code-review");
+    assert_eq!(check.status, CheckStatus::AdvisoryOnly);
+}
+
+#[test]
+fn class_b_off_skips_the_low_value_test_check() {
+    if std::env::var("AFDESK_B_OFF").as_deref() != Ok("1") {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "class_b_off_skips_the_low_value_test_check"])
+            .env("AFDESK_B_OFF", "1")
+            .output()
+            .expect("rerun with Class B off");
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        return;
+    }
+    let (ws, pkg) = committed_crate_in_repo_subdir("class-b-off");
+    ws.write(
+        "pkg/tests/mirror_bad.rs",
+        "const S: &str = include_str!(\"../src/lib.rs\");\n",
+    );
+    let report = verify_pkg(&pkg);
+    assert_eq!(low_value_check(&report).status, CheckStatus::Disabled);
+    assert_eq!(report.verdict, VerifyVerdict::AdvisoryOnly);
+}
+
+#[test]
+fn tdd_and_solid_architecture_review_require_explicit_opt_in() {
+    let rust_ws = TempWorkspace::new("unhook-tdd-solid-rust");
+    rust_ws.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    rust_ws.write(
+        "src/lib.rs",
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    );
+
+    let android_ws = TempWorkspace::new("unhook-solid-android");
+    android_ws.write(
+        "build.gradle.kts",
+        "plugins { id(\"com.android.application\") }\n",
+    );
+    android_ws.write("app/src/main/AndroidManifest.xml", "<manifest />");
+    android_ws.write("app/src/main/kotlin/MainActivity.kt", "class MainActivity");
+
+    let react_ws = TempWorkspace::new("unhook-solid-react");
+    react_ws.write(
+        "package.json",
+        r#"{"dependencies":{"react":"19.0.0","next":"15.0.0"},"devDependencies":{"typescript":"5.8.0"}}"#,
+    );
+    react_ws.write("tsconfig.json", "{}");
+
+    let stacks = [
+        ("rust", &rust_ws.root),
+        ("android", &android_ws.root),
+        ("react", &react_ws.root),
+    ];
+
+    let tdd_positive = [
+        "tdd",
+        "red-green-refactor",
+        "test-first",
+        "test-driven",
+        "테스트 주도 개발로 해줘",
+    ];
+    let tdd_negative = [
+        "테스트 줄여줘",
+        "테스트 정리해줘",
+        "Rust 함수 구현해줘",
+        "reduce test suite",
+        "remove redundant unit tests",
+        "unit 테스트 줄여줘",
+        "fix regression in parser",
+        "do not use tdd",
+        "don't use tdd",
+        "without tdd",
+        "no tdd",
+        "skip tdd",
+        "avoid tdd",
+        "tdd 없이 구현해줘",
+        "tdd 쓰지 마",
+        "tdd 제외",
+        "tdd 말고",
+        "latest-first",
+        "my_tdd_helper",
+        "test suite",
+    ];
+    let solid_positive = [
+        "SOLID architecture review",
+        "SOLID 리뷰해줘",
+        "SOLID 원칙 점검",
+    ];
+    let solid_negative = [
+        "코드 리뷰해줘",
+        "review this PR",
+        "LSP 서버 오류 고쳐줘",
+        "fix the LSP client crash",
+        "ISP 장애 로그 봐줘",
+        "dip in latency graph",
+        "give me a solid review of this PR",
+        "we need a solid design for the button",
+        "solid border color",
+        "solid border color fix",
+        "do not use solid-architecture-review",
+        "without SOLID review",
+        "SOLID 없이 리뷰해줘",
+        "SOLID 제외",
+        "SOLID 말고",
+    ];
+
+    for (label, root) in stacks {
+        for query in tdd_positive {
+            let resolved = resolve_auto_skills(
+                root,
+                AutoSkillTaskKind::Coding,
+                Some(query),
+                DEFAULT_MAX_AUTO_SKILLS,
+            )
+            .expect("resolve retired tdd query");
+            let ids: Vec<&str> = resolved.skills.iter().map(|s| s.id.as_str()).collect();
+            assert!(
+                !ids.contains(&"tdd"),
+                "stack={label} query={query:?} must not select retired tdd: {ids:?}"
+            );
+        }
+
+        for query in tdd_negative {
+            let resolved = resolve_auto_skills(
+                root,
+                AutoSkillTaskKind::Coding,
+                Some(query),
+                DEFAULT_MAX_AUTO_SKILLS,
+            )
+            .expect("resolve negative tdd");
+            let ids: Vec<&str> = resolved.skills.iter().map(|s| s.id.as_str()).collect();
+            assert!(
+                !ids.contains(&"tdd"),
+                "stack={label} query={query:?} must not select tdd: {ids:?}"
+            );
+        }
+
+        let none_review = resolve_auto_skills(
+            root,
+            AutoSkillTaskKind::CodeReview,
+            None,
+            DEFAULT_MAX_AUTO_SKILLS,
+        )
+        .expect("resolve none review");
+        let none_ids: Vec<&str> = none_review.skills.iter().map(|s| s.id.as_str()).collect();
+        assert!(
+            !none_ids.contains(&"solid-architecture-review"),
+            "stack={label} query=None must not select solid-architecture-review: {none_ids:?}"
+        );
+
+        for query in solid_positive {
+            let resolved = resolve_auto_skills(
+                root,
+                AutoSkillTaskKind::CodeReview,
+                Some(query),
+                DEFAULT_MAX_AUTO_SKILLS,
+            )
+            .expect("resolve retired solid review");
+            let ids: Vec<&str> = resolved.skills.iter().map(|s| s.id.as_str()).collect();
+            assert!(
+                !ids.contains(&"solid-architecture-review"),
+                "stack={label} query={query:?} must not select retired solid-architecture-review: {ids:?}"
+            );
+        }
+
+        for query in solid_negative {
+            for task_kind in [AutoSkillTaskKind::Coding, AutoSkillTaskKind::CodeReview] {
+                let resolved =
+                    resolve_auto_skills(root, task_kind, Some(query), DEFAULT_MAX_AUTO_SKILLS)
+                        .expect("resolve negative solid");
+                let ids: Vec<&str> = resolved.skills.iter().map(|s| s.id.as_str()).collect();
+                assert!(
+                    !ids.contains(&"solid-architecture-review"),
+                    "stack={label} task={task_kind:?} query={query:?} must not select solid-architecture-review: {ids:?}"
+                );
+            }
+        }
     }
 }

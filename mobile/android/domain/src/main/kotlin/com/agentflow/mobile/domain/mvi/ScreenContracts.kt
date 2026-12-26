@@ -65,7 +65,12 @@ object ActionButtonReducer {
         if (state is ActionButtonState.Accepted) ActionButtonState.Idle else state
 }
 
-data class NotificationsUiState(val filter: NotificationFilter = NotificationFilter.ALL)
+data class NotificationsUiState(
+    val filter: NotificationFilter = NotificationFilter.ALL,
+    val dismissedIds: Set<String> = emptySet(),
+    val dismissingIds: Set<String> = emptySet(),
+    val dismissNotice: String? = null,
+)
 
 private const val NETWORK_UNREACHABLE_KO =
     "호스트에 연결할 수 없습니다. 데스크톱 상태를 확인한 뒤 다시 시도해 주세요."

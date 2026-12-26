@@ -6,8 +6,54 @@ import { InfoHint } from "@/components/common/info-hint";
 import { useNow } from "@/components/factory-view/hooks";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
+import type { ScheduleCalendarOccurrence, ScheduleCalendarUpcoming } from "@/lib/schedule-calendar";
 
 type Mode = "day" | "week" | "month";
+type BotScheduleEntry = ScheduleCalendarOccurrence | ScheduleCalendarUpcoming;
+type CalendarEntry =
+  | {
+      readonly kind: "automation";
+      readonly key: string;
+      readonly atMs: number;
+      readonly run: ScheduledRun;
+    }
+  | {
+      readonly kind: "bot";
+      readonly key: string;
+      readonly atMs: number;
+      readonly item: BotScheduleEntry;
+    };
+
+function botStatusLabel(status: string, t: ReturnType<typeof useI18n>["t"]): string {
+  switch (status) {
+    case "upcoming":
+      return t("schedules.status.upcoming");
+    case "running":
+      return t("schedules.status.running");
+    case "paused":
+      return t("schedules.status.paused");
+    case "completed":
+      return t("schedules.status.completed");
+    case "failed":
+      return t("schedules.status.failed");
+    case "cancelled":
+    case "canceled":
+      return t("schedules.status.cancelled");
+    default:
+      return status;
+  }
+}
+
+function calendarEntryKey(...parts: readonly (string | number | null | undefined)[]): string {
+  return parts
+    .map((part) => {
+      if (part === null) return "null";
+      if (part === undefined) return "undef";
+      const text = String(part);
+      return `${typeof part === "string" ? "s" : "n"}${text.length}:${text}`;
+    })
+    .join("|");
+}
 
 function deviceDay(instant: Date) {
   return new Date(Date.UTC(instant.getFullYear(), instant.getMonth(), instant.getDate(), 12));
@@ -37,13 +83,17 @@ export function calendarDays(date: Date, mode: Mode) {
 export function ScheduleCalendar({
   projects,
   runs,
+  botOccurrences = [],
+  botUpcoming = [],
   children,
 }: {
   runs: readonly ScheduledRun[];
+  botOccurrences?: readonly ScheduleCalendarOccurrence[];
+  botUpcoming?: readonly ScheduleCalendarUpcoming[];
   projects: ReadonlyMap<string, { id: string; name: string }>;
   children: ReactNode;
 }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const ko = lang === "ko";
   const [mode, setMode] = useState<Mode>("week");
   const [selected, setSelected] = useState<Date | null>(null);
@@ -76,12 +126,31 @@ export function ScheduleCalendar({
     week: ko ? "주간" : "Week",
     month: ko ? "월간" : "Month",
   };
-  const grouped = new Map<number, ScheduledRun[]>();
-  for (const run of runs) {
-    const key = deviceDay(new Date(run.at)).getTime();
+  const grouped = new Map<number, CalendarEntry[]>();
+  const pushGrouped = (entry: CalendarEntry) => {
+    const key = deviceDay(new Date(entry.atMs)).getTime();
     const group = grouped.get(key) ?? [];
-    group.push(run);
+    group.push(entry);
     grouped.set(key, group);
+  };
+  for (const run of runs) {
+    pushGrouped({
+      kind: "automation",
+      key: calendarEntryKey("automation", run.automationId, run.projectId, run.at),
+      atMs: Date.parse(run.at),
+      run,
+    });
+  }
+  for (const occ of botOccurrences) {
+    pushGrouped({
+      kind: "bot",
+      key: calendarEntryKey("bot-occ", occ.id),
+      atMs: occ.scheduledAtMs,
+      item: occ,
+    });
+  }
+  for (const group of grouped.values()) {
+    group.sort((a, b) => a.atMs - b.atMs);
   }
 
   const date = new Intl.DateTimeFormat(lang, {
@@ -91,12 +160,25 @@ export function ScheduleCalendar({
     weekday: "short",
   });
   const entries = grouped.get(anchor.getTime()) ?? [];
-  const later = runs.filter((run) => deviceDay(new Date(run.at)).getTime() > anchor.getTime());
+  const laterMap = new Map<string, CalendarEntry>();
+  for (const run of runs) {
+    const atMs = Date.parse(run.at);
+    if (deviceDay(new Date(atMs)).getTime() <= anchor.getTime()) continue;
+    const key = calendarEntryKey("automation", run.automationId, run.projectId, run.at);
+    laterMap.set(key, { kind: "automation", key, atMs, run });
+  }
+  for (const item of botUpcoming) {
+    if (deviceDay(new Date(item.scheduledAtMs)).getTime() <= anchor.getTime()) continue;
+    const key = calendarEntryKey("bot-up", item.botId, item.routineId, item.scheduledAtMs);
+    laterMap.set(key, { kind: "bot", key, atMs: item.scheduledAtMs, item });
+  }
+  const later = [...laterMap.values()].sort((a, b) => a.atMs - b.atMs);
+  const hasAnyItems = runs.length > 0 || botOccurrences.length > 0 || botUpcoming.length > 0;
   const zone = time.resolvedOptions().timeZone;
-  function list(items: readonly ScheduledRun[], preview: boolean) {
+  function list(items: readonly CalendarEntry[], preview: boolean) {
     if (!items.length)
       return (
-        <p className="rounded-[var(--r-lg)] border bg-card p-[var(--s4u)] text-sm text-muted-foreground">
+        <p className="rounded-[var(--r-lg)] bg-[var(--card)] p-[var(--s4u)] text-[length:var(--t-body)] text-[var(--fg3)] shadow-[var(--lift-1)]">
           {preview
             ? ko
               ? "이후에 표시할 일정이 없습니다."
@@ -107,17 +189,58 @@ export function ScheduleCalendar({
         </p>
       );
     return (
-      <ul className="divide-y rounded-[var(--r-lg)] border bg-card">
-        {items.map((run) => {
+      <ul className="divide-y divide-[var(--line)] rounded-[var(--r-lg)] bg-[var(--card)] shadow-[var(--lift-1)]">
+        {items.map((entry) => {
+          if (entry.kind === "bot") {
+            const { item } = entry;
+            const at = new Date(item.scheduledAtMs);
+            const iso = at.toISOString();
+            return (
+              <li
+                key={entry.key}
+                data-testid={`schedule-bot-item-${item.routineId}`}
+                className="flex items-center gap-[var(--s3u)] p-[var(--s4u)] text-sm"
+              >
+                {!preview && (
+                  <time className="text-xl font-bold text-[var(--fg)] tabular-nums" dateTime={iso}>
+                    {time.format(at)}
+                  </time>
+                )}
+                <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                  <p className="font-semibold">{item.title}</p>
+                  <div className="mt-[var(--s1u)] flex flex-wrap items-center gap-x-[var(--s1_5u)] gap-y-[var(--s0_5u)] text-xs text-muted-foreground">
+                    {preview && (
+                      <time dateTime={iso}>
+                        {date.format(deviceDay(at))} · {time.format(at)} ·
+                      </time>
+                    )}
+                    <span>{item.botName}</span>
+                    {item.scheduleSummary && <span>· {item.scheduleSummary}</span>}
+                    <span>· {botStatusLabel(item.status, t)}</span>
+                  </div>
+                </div>
+                <Link
+                  to="/bots/$botId"
+                  params={{ botId: item.botId }}
+                  title={t("schedules.botScheduleLink")}
+                  aria-label={t("schedules.botScheduleLink")}
+                  className="nara-focus-inset grid size-11 shrink-0 place-items-center rounded-[var(--r-pill)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+                >
+                  <ChevronRight className="size-4" />
+                </Link>
+              </li>
+            );
+          }
+          const { run } = entry;
           const project = run.projectId ? projects.get(run.projectId) : null;
           const at = new Date(run.at);
           return (
             <li
-              key={JSON.stringify([run.automationId, run.projectId, run.at])}
+              key={entry.key}
               className="flex items-center gap-[var(--s3u)] p-[var(--s4u)] text-sm"
             >
               {!preview && (
-                <time className="text-xl font-bold tabular-nums text-primary" dateTime={run.at}>
+                <time className="text-xl font-bold text-[var(--fg)] tabular-nums" dateTime={run.at}>
                   {time.format(at)}
                 </time>
               )}
@@ -146,7 +269,7 @@ export function ScheduleCalendar({
                   params={{ projectId: project.id }}
                   title={ko ? "일정 관리" : "Manage"}
                   aria-label={ko ? "일정 관리" : "Manage"}
-                  className="grid size-11 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-accent"
+                  className="nara-focus-inset grid size-11 shrink-0 place-items-center rounded-[var(--r-pill)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
                 >
                   <ChevronRight className="size-4" />
                 </Link>
@@ -160,6 +283,7 @@ export function ScheduleCalendar({
   return (
     <div className="grid min-w-0 items-start gap-[var(--s5u)] lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
       <section
+        data-part="cal"
         data-testid="schedule-calendar"
         className="min-w-0 space-y-[var(--s3u)]"
         aria-label={ko ? "일정 달력" : "Schedule calendar"}
@@ -200,7 +324,7 @@ export function ScheduleCalendar({
         <div className="flex items-center gap-[var(--s1_5u)]">
           <fieldset
             aria-label={ko ? "일정 보기" : "View"}
-            className="grid min-w-0 flex-1 grid-cols-3 rounded-[var(--r-lg)] bg-muted p-[var(--s1u)] max-md:gap-[var(--s2u)] max-md:bg-transparent"
+            className="grid min-w-0 flex-1 grid-cols-3 rounded-[var(--r-lg)] bg-[var(--sunk)] p-[var(--s1u)] max-md:gap-[var(--s2u)] max-md:bg-transparent"
           >
             {(["day", "week", "month"] as const).map((value) => (
               <button
@@ -208,7 +332,7 @@ export function ScheduleCalendar({
                 type="button"
                 aria-pressed={mode === value}
                 onClick={() => setMode(value)}
-                className="min-h-11 rounded-[var(--r-md)] text-sm font-semibold text-muted-foreground aria-pressed:bg-card aria-pressed:text-primary max-md:border max-md:border-transparent max-md:bg-muted max-md:aria-pressed:border-primary max-md:aria-pressed:bg-accent"
+                className="nara-focus-inset min-h-11 rounded-[var(--r-md)] text-[length:var(--t-body)] font-semibold text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] aria-pressed:bg-[var(--sel)] aria-pressed:text-[var(--fg)] max-md:bg-[var(--sunk)] max-md:aria-pressed:bg-[var(--sel)]"
               >
                 {modes[value]}
               </button>
@@ -224,9 +348,9 @@ export function ScheduleCalendar({
           </InfoHint>
         </div>
         {mode !== "day" && (
-          <div className="grid grid-cols-7 items-center rounded-[var(--r-lg)] border bg-card py-[var(--s2u)] text-center text-sm">
+          <div className="grid grid-cols-7 items-center rounded-[var(--r-lg)] bg-[var(--card)] py-[var(--s2u)] text-center text-[length:var(--t-body)] shadow-[var(--lift-1)]">
             {days.slice(0, 7).map((d) => (
-              <span key={d.getUTCDay()} className="py-[var(--s1u)] text-xs text-muted-foreground">
+              <span key={d.getUTCDay()} className="py-[var(--s1u)] text-xs text-[var(--fg4)]">
                 {weekday.format(d)}
               </span>
             ))}
@@ -240,19 +364,19 @@ export function ScheduleCalendar({
                 <button
                   key={key}
                   type="button"
-                  className="group relative grid min-h-11 place-items-center rounded-[var(--r-md)] hover:bg-accent"
+                  className="nara-focus-inset group relative grid min-h-11 place-items-center rounded-[var(--r-md)] hover:bg-[var(--hov)]"
                   aria-label={busy ? full + (ko ? " 일정 있음" : " has runs") : full}
                   aria-current={key === today.getTime() ? "date" : undefined}
                   aria-pressed={key === anchor.getTime()}
                   onClick={() => setSelected(d)}
                 >
-                  <span className="grid size-8 place-items-center rounded-full group-aria-pressed:bg-primary group-aria-pressed:font-semibold group-aria-pressed:text-primary-foreground">
+                  <span className="grid size-8 place-items-center rounded-[var(--r-pill)] tabular-nums group-aria-pressed:bg-[var(--action)] group-aria-pressed:font-semibold group-aria-pressed:text-[var(--action-ink)]">
                     {d.getUTCDate()}
                   </span>
                   {busy && (
                     <span
                       aria-hidden
-                      className="absolute bottom-0 size-1 rounded-full bg-primary"
+                      className="absolute bottom-0 size-1.5 rounded-[var(--r-pill)] bg-[var(--needs)]"
                     />
                   )}
                 </button>
@@ -260,7 +384,7 @@ export function ScheduleCalendar({
             })}
           </div>
         )}
-        {runs.length === 0 ? (
+        {!hasAnyItems ? (
           children
         ) : (
           <div className="space-y-[var(--s2u)]">
@@ -274,7 +398,7 @@ export function ScheduleCalendar({
                     ? `${date.format(anchor)} 일정`
                     : date.format(anchor)}
               </h3>
-              <span className="rounded-full bg-accent px-[var(--s2u)] py-[var(--s1u)] text-xs font-semibold text-primary">
+              <span className="rounded-[var(--r-pill)] bg-[var(--hov)] px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-2xs)] font-semibold text-[var(--fg2)] tabular-nums">
                 {ko ? `${entries.length}건` : entries.length}
               </span>
             </div>

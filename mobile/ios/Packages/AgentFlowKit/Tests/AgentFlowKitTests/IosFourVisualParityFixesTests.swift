@@ -177,14 +177,18 @@ final class IosFourVisualParityFixesTests: XCTestCase {
         }
     }
 
-    func testFocusAndMemberSelectionUseBlueOnlyForActiveState() {
+    func testFocusRingUsesFg3AndMemberSelectionUsesAccent() {
         for palette in [AgentFlowPalette.dark, .light] {
             XCTAssertEqual(palette.fieldBorder(focused: true), palette.ring)
             XCTAssertEqual(palette.fieldBorder(focused: false), palette.line2)
-            XCTAssertEqual(palette.selectionMark(selected: true), palette.ring)
+            XCTAssertEqual(palette.ring, palette.fg3)
+            XCTAssertEqual(palette.selectionMark(selected: true), palette.accent)
             XCTAssertEqual(palette.selectionMark(selected: false), palette.fg4)
+            XCTAssertNotEqual(palette.accent, palette.ring)
             XCTAssertGreaterThanOrEqual(contrastRatio(foreground: palette.ring, background: palette.s2), 3)
             XCTAssertGreaterThanOrEqual(contrastRatio(foreground: palette.ring, background: palette.s1), 3)
+            XCTAssertGreaterThanOrEqual(contrastRatio(foreground: palette.accent, background: palette.s2), 3)
+            XCTAssertGreaterThanOrEqual(contrastRatio(foreground: palette.accent, background: palette.s1), 3)
         }
     }
 

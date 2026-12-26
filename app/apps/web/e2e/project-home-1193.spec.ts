@@ -586,7 +586,10 @@ for (const theme of ["dark", "light"] as const) {
         await expect(picker).toBeHidden();
 
         await expect(page.getByTestId("pm-d-guide")).toBeVisible();
-        await expect(page.getByTestId("pm-project-context-pill")).toContainText("예약 안내문 교정");
+        await expect(page.getByTestId("pm-project-context-pill")).toHaveAttribute(
+          "title",
+          "예약 안내문 교정",
+        );
         await page.setViewportSize({ width: 1440, height: 900 });
         await expect(page.getByTestId("pm-starter-writing")).toBeVisible();
         await expect(page.getByTestId("pm-starter-todo")).toBeVisible();
@@ -610,12 +613,18 @@ for (const theme of ["dark", "light"] as const) {
           expect(pmComposer).toHaveValue("예약 전용 초안"),
         );
         await linkB.click();
-        await expect(page.getByTestId("pm-project-context-pill")).toContainText("녹취 기록");
+        await expect(page.getByTestId("pm-project-context-pill")).toHaveAttribute(
+          "title",
+          "녹취 기록",
+        );
         await expect(page.getByLabel("메시지", { exact: true })).toHaveValue("");
 
         const linkA = page.locator(`aside a[href="/projects/${projA?.id}"]`).first();
         await linkA.click();
-        await expect(page.getByTestId("pm-project-context-pill")).toContainText("예약 안내문 교정");
+        await expect(page.getByTestId("pm-project-context-pill")).toHaveAttribute(
+          "title",
+          "예약 안내문 교정",
+        );
         await expect(page.getByLabel("메시지", { exact: true })).toHaveValue("예약 전용 초안");
         expect(writeRequests).toHaveLength(0);
       });
@@ -625,7 +634,7 @@ for (const theme of ["dark", "light"] as const) {
         if (!project) throw new Error("Expected a long project name");
         const guide = page.getByTestId("pm-d-guide");
         const header = page.getByRole("heading", { level: 1, name: longName, exact: true });
-        const title = guide.getByRole("heading", { name: longName, exact: true });
+        const title = guide.getByRole("heading", { name: "무엇을 할까요?", exact: true });
         const input = page.getByLabel("메시지", { exact: true });
         const writing = guide.getByTestId("pm-starter-writing");
         const todo = guide.getByTestId("pm-starter-todo");
@@ -641,9 +650,11 @@ for (const theme of ["dark", "light"] as const) {
           const initial = await expectStartComposer(page, longName);
           const pageTitle = await visibleBox(header);
           const heading = await visibleBox(title);
-          for (const item of [header, title]) {
-            await expect(item.getByTitle(longName, { exact: true })).toHaveText(longName);
-          }
+          await expect(header.getByTitle(longName, { exact: true })).toHaveText(longName);
+          await expect(guide.getByTestId("pm-project-context-pill")).toHaveAttribute(
+            "title",
+            longName,
+          );
           expect(pageTitle.bottom).toBeLessThanOrEqual(heading.top);
 
           const expectExamples = async (composerTop: number) => {

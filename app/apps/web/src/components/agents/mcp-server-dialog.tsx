@@ -23,6 +23,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { useProviderChoices } from "@/lib/provider-choices";
 import { PROVIDER_LABELS } from "./agent-config-labels";
 import { emptyMcpForm, formToSpec, type McpForm, mcpFormValid, specToForm } from "./mcp-form";
@@ -70,6 +71,7 @@ export function McpServerDialog({
   existingServers?: readonly McpServerEntry[];
   onSaved: () => void;
 }) {
+  const { t } = useI18n();
   const client = useClient();
   const choices = useProviderChoices(PROVIDER_LABELS);
   const [picked, setPicked] = useState<string | null>(null);
@@ -326,7 +328,7 @@ export function McpServerDialog({
               Test
             </Button>
             <Button variant="ghost" onClick={() => onOpenChange(false)}>
-              Cancel
+              {t("ambient.cancel")}
             </Button>
             <Button disabled={!valid} onClick={() => void preview()}>
               Review & save

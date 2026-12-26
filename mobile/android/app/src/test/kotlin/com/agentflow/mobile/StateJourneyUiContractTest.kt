@@ -20,6 +20,7 @@ import com.agentflow.mobile.core.agui.AgUiRole
 import com.agentflow.mobile.core.agui.AgUiRunOutcome
 import com.agentflow.mobile.core.agui.AgUiStateReducer
 import com.agentflow.mobile.core.agui.AgUiStreamState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.ActionDescriptor
@@ -201,9 +202,8 @@ class StateJourneyUiContractTest {
                 }
             }
         }
-        composeRule.onNodeWithText("다시 연결이 필요합니다").assertIsDisplayed()
-        composeRule.onNodeWithText("기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.").assertIsDisplayed()
-        composeRule.onNodeWithText("기기 다시 연결").performClick()
+        composeRule.onNodeWithText(NaraReconnectionCopy.DEFAULT_EXPIRED).assertIsDisplayed()
+        composeRule.onNodeWithText(NaraReconnectionCopy.ACTION_RECONNECT).performClick()
         assertEquals(1, repairClicks)
 
         val authReason = resolveProjectSessionComposerLockReason(
@@ -213,7 +213,7 @@ class StateJourneyUiContractTest {
             authExpired = true,
         )
         assertEquals(ProjectSessionComposerLockReason.AUTH_EXPIRED, authReason)
-        assertTrue(projectSessionLockNoticeText(authReason!!).contains("기기 인증이 만료됐거나 해제됐습니다"))
+        assertEquals(NaraReconnectionCopy.COMPOSER_CLEARED, projectSessionLockNoticeText(authReason!!))
 
         val readOnlyReason = resolveProjectSessionComposerLockReason(
             scope = MobileScope.MOBILE_READONLY.wire,

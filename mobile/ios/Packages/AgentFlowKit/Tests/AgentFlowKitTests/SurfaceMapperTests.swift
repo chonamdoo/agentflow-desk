@@ -91,6 +91,17 @@ final class SurfaceMapperTests: XCTestCase {
         XCTAssertFalse(try map("approval").isError)
     }
 
+    func testFactoryWorkerRefusalTitleIsShownForAProviderTheAppHasNeverSeen() throws {
+        let title = "데모: 등록되지 않은 프로바이더예요: provider-from-the-future. 다른 프로바이더를 골라 주세요."
+        let dto = try decode(
+            InboxItemDTO.self,
+            #"{"id":"factory:p1:worker:provider-from-the-future:unknown_provider","kind":"message","status":"open","title":"\#(title)","body":"공장이 새 작업을 시작하지 않아요.","projectId":"p1","createdAt":1000}"#
+        )
+        let item = SurfaceMapper.notification(dto)
+        XCTAssertEqual(item.title, title)
+        XCTAssertFalse(item.isError)
+    }
+
     func testAttachStalledDecodesToNeedsYouToneAndLabelAndUnknownFallsBackSafely() throws {
         let dto = try decode(
             InboxItemDTO.self,
@@ -101,11 +112,30 @@ final class SurfaceMapperTests: XCTestCase {
         XCTAssertEqual(stalled.kind.cardState, .needsYou)
         XCTAssertEqual(stalled.kind.cardState.tone, .needs)
         XCTAssertFalse(stalled.isError)
-        XCTAssertNil(stalled.rawKind)
+        XCTAssertEqual(stalled.rawKind, "attach_stalled")
+        XCTAssertTrue(stalled.isProtectedForSift)
 
         let label = UserFacingCopy.boardKindLabelKo("attach_stalled")
         XCTAssertEqual(label, "워커 연결 멈춤")
         XCTAssertFalse((label ?? "").isEmpty)
+
+        for protectedKind in ["approval", "question", "triage", "setup_change", "conflict", "handover", "escalated", "spec_approval", "attach_stalled"] {
+            let itemDto = try decode(
+                InboxItemDTO.self,
+                #"{"id":"inb-\#(protectedKind)","kind":"\#(protectedKind)","status":"open","title":"보호","createdAt":1000}"#
+            )
+            let mapped = SurfaceMapper.notification(itemDto)
+            XCTAssertEqual(mapped.rawKind, protectedKind)
+            XCTAssertTrue(mapped.isProtectedForSift, protectedKind)
+        }
+
+        let infoDto = try decode(
+            InboxItemDTO.self,
+            #"{"id":"inb-info","kind":"info","status":"open","title":"안내","createdAt":1000}"#
+        )
+        let info = SurfaceMapper.notification(infoDto)
+        XCTAssertEqual(info.rawKind, "info")
+        XCTAssertFalse(info.isProtectedForSift)
 
         let unknownDto = try decode(
             InboxItemDTO.self,
@@ -115,7 +145,14 @@ final class SurfaceMapperTests: XCTestCase {
         XCTAssertEqual(unknown.kind, .info)
         XCTAssertFalse(unknown.isError)
         XCTAssertEqual(unknown.rawKind, "future_unknown_kind")
+        XCTAssertFalse(unknown.isProtectedForSift)
         XCTAssertNil(UserFacingCopy.boardKindLabelKo("future_unknown_kind"))
+
+        let afInfoDto = try decode(
+            InboxItemDTO.self,
+            #"{"id":"af:p1:card-1:info","kind":"info","status":"open","title":"자동 안내","createdAt":1000}"#
+        )
+        XCTAssertTrue(SurfaceMapper.notification(afInfoDto).isProtectedForSift)
     }
 
     func testUsageResponsesMapToOverviewWithoutInventingNumbers() throws {

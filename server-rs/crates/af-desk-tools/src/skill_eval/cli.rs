@@ -5,16 +5,19 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::constants::{
-    EXIT_ARCH_OR_CI_GAP, EXIT_BENCHMARK_TAMPERED, EXIT_FAILED, EXIT_OK, EXIT_USAGE_ERROR,
-    MAX_HILL_ROUNDS, VERDICT_BENCHMARK_TAMPERED,
+    DEFAULT_MIN_HOLDOUT_CASES, EXIT_ARCH_OR_CI_GAP, EXIT_BENCHMARK_TAMPERED, EXIT_FAILED, EXIT_OK,
+    EXIT_USAGE_ERROR, MAX_HILL_ROUNDS, VERDICT_BENCHMARK_TAMPERED,
 };
 use super::evaluator::{evaluate_skill_bundle, load_json_object};
 use super::runner::{
-    CandidateProposal, HillClimbConfig, make_candidate_list_proposer, run_hill_climb,
+    CandidateProposal, HillClimbConfig, make_candidate_list_proposer,
+    make_candidate_list_proposer_with_traces, run_hill_climb,
 };
 use super::sealed::{
-    ReceiptError, build_layer2_pass_receipt, capture_benchmark_seal,
-    validate_external_holdout_path, verify_benchmark_seal, write_seal_file,
+    HoldoutValidationError, ReceiptError, build_layer2_pass_receipt, capture_benchmark_seal,
+    capture_external_holdout_dir, holdout_verdict_from_dir_seal, holdout_verdict_from_error,
+    validate_external_holdout_path, validate_single_holdout_min_cases, verify_benchmark_seal,
+    verify_external_holdout_dir_seal, write_seal_file,
 };
 
 fn format_report(payload: &Value, fmt: &str) -> String {
@@ -261,6 +264,7 @@ fn handle_hill_climb(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
     let mut benchmark: Option<PathBuf> = None;
     let mut seal_path: Option<PathBuf> = None;
     let mut traces: Option<PathBuf> = None;
+    let mut candidate_trace_paths: Vec<PathBuf> = Vec::new();
     let mut candidates: Vec<PathBuf> = Vec::new();
     let mut config = HillClimbConfig::default();
     let mut fmt = "json".to_string();
@@ -284,6 +288,16 @@ fn handle_hill_climb(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
             "--traces" => {
                 i += 1;
                 require_arg(args, i, "--traces").map(|v| traces = Some(PathBuf::from(v)))
+            }
+            "--candidate-traces" => {
+                while let Some(nxt) = args.get(i + 1) {
+                    if nxt.starts_with("--") {
+                        break;
+                    }
+                    i += 1;
+                    candidate_trace_paths.push(PathBuf::from(nxt));
+                }
+                Ok(())
             }
             "--candidates" => {
                 while let Some(nxt) = args.get(i + 1) {
@@ -340,6 +354,69 @@ fn handle_hill_climb(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
                     })
                     .map(|v| config.budget_usd = v)
             }
+            "--cost-parity" => {
+                config.enforce_cost_parity = true;
+                Ok(())
+            }
+            "--max-cost-ratio" => {
+                i += 1;
+                require_arg(args, i, "--max-cost-ratio")
+                    .and_then(|v| {
+                        v.parse::<f64>()
+                            .map_err(|_| format!("Invalid float for --max-cost-ratio: '{v}'"))
+                    })
+                    .map(|v| {
+                        config.enforce_cost_parity = true;
+                        config.max_cost_ratio = Some(v);
+                    })
+            }
+            "--min-delta" => {
+                i += 1;
+                require_arg(args, i, "--min-delta")
+                    .and_then(|v| {
+                        v.parse::<f64>()
+                            .map_err(|_| format!("Invalid float for --min-delta: '{v}'"))
+                    })
+                    .map(|v| config.min_delta = Some(v))
+            }
+            "--noise-floor-multiplier" => {
+                i += 1;
+                require_arg(args, i, "--noise-floor-multiplier")
+                    .and_then(|v| {
+                        v.parse::<f64>().map_err(|_| {
+                            format!("Invalid float for --noise-floor-multiplier: '{v}'")
+                        })
+                    })
+                    .map(|v| config.noise_floor_multiplier = Some(v))
+            }
+            "--external-holdout-dir" => {
+                i += 1;
+                require_arg(args, i, "--external-holdout-dir")
+                    .map(|v| config.external_holdout_dir = Some(PathBuf::from(v)))
+            }
+            "--holdout-manifest" => {
+                i += 1;
+                require_arg(args, i, "--holdout-manifest")
+                    .map(|v| config.holdout_manifest = Some(PathBuf::from(v)))
+            }
+            "--require-sealed-holdout" => {
+                config.require_sealed_holdout = true;
+                Ok(())
+            }
+            "--min-holdout-cases" => {
+                i += 1;
+                require_arg(args, i, "--min-holdout-cases")
+                    .and_then(|v| {
+                        v.parse::<usize>()
+                            .map_err(|_| format!("Invalid integer for --min-holdout-cases: '{v}'"))
+                    })
+                    .map(|v| config.min_holdout_cases = Some(v))
+            }
+            "--repo-root" => {
+                i += 1;
+                require_arg(args, i, "--repo-root")
+                    .map(|v| config.repo_root = Some(PathBuf::from(v)))
+            }
             "--executor-model" => {
                 i += 1;
                 require_arg(args, i, "--executor-model")
@@ -389,12 +466,34 @@ fn handle_hill_climb(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         None => None,
     };
 
+    let mut loaded_candidate_traces: Vec<Option<Value>> = Vec::new();
+    for tp in &candidate_trace_paths {
+        match load_json_object(tp) {
+            Ok(doc) => loaded_candidate_traces.push(Some(doc)),
+            Err(err) => {
+                let _ = writeln!(stderr, "ERROR: {err}");
+                return EXIT_FAILED;
+            }
+        }
+    }
+
     let result = if candidates.is_empty() {
         run_hill_climb::<fn(usize, &Value) -> Option<CandidateProposal>>(
             &skill_path,
             &benchmark_path,
             &config,
             None,
+            seal_path.as_deref(),
+            baseline_traces.as_ref(),
+        )
+    } else if !loaded_candidate_traces.is_empty() {
+        let proposer =
+            make_candidate_list_proposer_with_traces(candidates, loaded_candidate_traces);
+        run_hill_climb(
+            &skill_path,
+            &benchmark_path,
+            &config,
+            Some(proposer),
             seal_path.as_deref(),
             baseline_traces.as_ref(),
         )
@@ -432,9 +531,13 @@ fn handle_hill_climb(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
 fn handle_verify_sealed(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let mut skill: Option<PathBuf> = None;
     let mut holdout: Option<PathBuf> = None;
+    let mut external_holdout_dir: Option<PathBuf> = None;
     let mut seal_path: Option<PathBuf> = None;
+    let mut holdout_manifest: Option<PathBuf> = None;
     let mut repo_root: Option<PathBuf> = None;
     let mut receipt_out: Option<PathBuf> = None;
+    let mut require_sealed_holdout = false;
+    let mut min_holdout_cases: Option<usize> = None;
     let mut fmt = "json".to_string();
 
     let mut i = 0usize;
@@ -448,9 +551,19 @@ fn handle_verify_sealed(args: &[String], stdout: &mut dyn Write, stderr: &mut dy
                 i += 1;
                 require_arg(args, i, "--holdout").map(|v| holdout = Some(PathBuf::from(v)))
             }
+            "--external-holdout-dir" => {
+                i += 1;
+                require_arg(args, i, "--external-holdout-dir")
+                    .map(|v| external_holdout_dir = Some(PathBuf::from(v)))
+            }
             "--seal" => {
                 i += 1;
                 require_arg(args, i, "--seal").map(|v| seal_path = Some(PathBuf::from(v)))
+            }
+            "--holdout-manifest" => {
+                i += 1;
+                require_arg(args, i, "--holdout-manifest")
+                    .map(|v| holdout_manifest = Some(PathBuf::from(v)))
             }
             "--repo-root" => {
                 i += 1;
@@ -459,6 +572,19 @@ fn handle_verify_sealed(args: &[String], stdout: &mut dyn Write, stderr: &mut dy
             "--receipt-out" => {
                 i += 1;
                 require_arg(args, i, "--receipt-out").map(|v| receipt_out = Some(PathBuf::from(v)))
+            }
+            "--require-sealed-holdout" => {
+                require_sealed_holdout = true;
+                Ok(())
+            }
+            "--min-holdout-cases" => {
+                i += 1;
+                require_arg(args, i, "--min-holdout-cases")
+                    .and_then(|v| {
+                        v.parse::<usize>()
+                            .map_err(|_| format!("Invalid integer for --min-holdout-cases: '{v}'"))
+                    })
+                    .map(|v| min_holdout_cases = Some(v))
             }
             "--format" => {
                 i += 1;
@@ -475,10 +601,149 @@ fn handle_verify_sealed(args: &[String], stdout: &mut dyn Write, stderr: &mut dy
         i += 1;
     }
 
-    let (Some(skill_path), Some(holdout_path)) = (skill, holdout) else {
+    if let Some(min_c) = min_holdout_cases
+        && min_c == 0
+    {
+        let _ = writeln!(stderr, "ERROR: min_holdout_cases must be >= 1");
+        return EXIT_USAGE_ERROR;
+    }
+
+    let Some(skill_path) = skill else {
+        let _ = writeln!(stderr, "ERROR: verify-sealed requires --skill");
+        return EXIT_USAGE_ERROR;
+    };
+
+    if holdout.is_some() && external_holdout_dir.is_some() {
         let _ = writeln!(
             stderr,
-            "ERROR: verify-sealed requires --skill and --holdout"
+            "ERROR: verify-sealed accepts either --holdout or --external-holdout-dir, not both"
+        );
+        return EXIT_USAGE_ERROR;
+    }
+
+    if holdout_manifest.is_some() && external_holdout_dir.is_none() {
+        let _ = writeln!(
+            stderr,
+            "ERROR: --holdout-manifest requires --external-holdout-dir"
+        );
+        return EXIT_USAGE_ERROR;
+    }
+
+    if let Some(holdout_dir) = external_holdout_dir {
+        let min_cases = min_holdout_cases.unwrap_or(DEFAULT_MIN_HOLDOUT_CASES);
+        let dir_manifest = holdout_manifest.as_deref().or(seal_path.as_deref());
+        let dir_seal = match capture_external_holdout_dir(
+            &holdout_dir,
+            dir_manifest,
+            repo_root.as_deref(),
+            true,
+            min_cases,
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                let exit_code = match err {
+                    HoldoutValidationError::Tampered(_) => EXIT_BENCHMARK_TAMPERED,
+                    _ => EXIT_USAGE_ERROR,
+                };
+                let verdict = holdout_verdict_from_error(&holdout_dir, &err, min_cases);
+                let payload = json!({
+                    "verdict": if exit_code == EXIT_BENCHMARK_TAMPERED { VERDICT_BENCHMARK_TAMPERED } else { "holdout_rejected" },
+                    "exitCode": exit_code,
+                    "reason": err.reason(),
+                    "detail": err.to_string(),
+                    "holdoutVerdict": verdict,
+                });
+                let _ = writeln!(stderr, "ERROR: {err}");
+                let _ = emit_output(&payload, &fmt, None, stdout);
+                return exit_code;
+            }
+        };
+
+        let outcome = match evaluate_skill_bundle(&skill_path, Some(&dir_seal.benchmark_doc), None)
+        {
+            Ok(o) => o,
+            Err(err) => {
+                let _ = writeln!(stderr, "ERROR: {err}");
+                return EXIT_FAILED;
+            }
+        };
+
+        if let Err(err) = verify_external_holdout_dir_seal(&dir_seal) {
+            let verdict = holdout_verdict_from_error(
+                &holdout_dir,
+                &HoldoutValidationError::Tampered(err.clone()),
+                min_cases,
+            );
+            let payload = json!({
+                "verdict": VERDICT_BENCHMARK_TAMPERED,
+                "exitCode": EXIT_BENCHMARK_TAMPERED,
+                "detail": err.to_string(),
+                "reason": err.reason,
+                "holdoutVerdict": verdict,
+            });
+            let _ = emit_output(&payload, &fmt, None, stdout);
+            return EXIT_BENCHMARK_TAMPERED;
+        }
+
+        let eval_passed = outcome
+            .report
+            .get("passed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let eval_score = outcome.report.get("score").and_then(Value::as_f64);
+        let holdout_verdict =
+            holdout_verdict_from_dir_seal(&dir_seal, min_cases, Some(eval_passed), eval_score);
+
+        if !eval_passed {
+            let mut report = outcome.report;
+            if let Some(obj) = report.as_object_mut() {
+                obj.insert("holdoutVerdict".to_string(), holdout_verdict);
+            }
+            let _ = emit_output(&report, &fmt, None, stdout);
+            let has_arch = report
+                .get("taxonomySummary")
+                .and_then(|s| s.get("hasArchOrCiGap"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            return if has_arch {
+                EXIT_ARCH_OR_CI_GAP
+            } else {
+                EXIT_FAILED
+            };
+        }
+
+        let bundle = match super::skill_bundle::load_skill_bundle(&skill_path) {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = writeln!(stderr, "ERROR: {err}");
+                return EXIT_FAILED;
+            }
+        };
+        let passed_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let receipt = json!({
+            "schemaVersion": super::constants::RECEIPT_SCHEMA_VERSION,
+            "skillId": bundle.name(),
+            "version": bundle.version(),
+            "bundleSha256": bundle.bundle_sha256,
+            "sealedSuiteSha256": dir_seal.digest_sha256,
+            "score": outcome.report.get("score").cloned().unwrap_or(json!(0.0)),
+            "totalChecks": outcome.report.get("totalChecks").cloned().unwrap_or(json!(0)),
+            "passedChecks": outcome.report.get("passedChecks").cloned().unwrap_or(json!(0)),
+            "holdoutCaseCount": dir_seal.case_count,
+            "holdoutVerdict": holdout_verdict,
+            "passedAt": passed_at,
+        });
+        if let Err(err) = emit_output(&receipt, &fmt, receipt_out.as_deref(), stdout) {
+            let _ = writeln!(stderr, "ERROR: {err}");
+            return EXIT_FAILED;
+        }
+        return EXIT_OK;
+    }
+
+    let Some(holdout_path) = holdout else {
+        let _ = writeln!(
+            stderr,
+            "ERROR: verify-sealed requires --skill and --holdout or --external-holdout-dir"
         );
         return EXIT_USAGE_ERROR;
     };
@@ -501,6 +766,25 @@ fn handle_verify_sealed(args: &[String], stdout: &mut dyn Write, stderr: &mut dy
             return EXIT_BENCHMARK_TAMPERED;
         }
     };
+
+    if require_sealed_holdout || min_holdout_cases.is_some() {
+        let min_cases = min_holdout_cases.unwrap_or(DEFAULT_MIN_HOLDOUT_CASES);
+        if let Err(err) =
+            validate_single_holdout_min_cases(&seal.benchmark_doc, &holdout_path, min_cases)
+        {
+            let verdict = holdout_verdict_from_error(&holdout_path, &err, min_cases);
+            let payload = json!({
+                "verdict": "holdout_rejected",
+                "exitCode": EXIT_USAGE_ERROR,
+                "reason": err.reason(),
+                "detail": err.to_string(),
+                "holdoutVerdict": verdict,
+            });
+            let _ = writeln!(stderr, "ERROR: {err}");
+            let _ = emit_output(&payload, &fmt, None, stdout);
+            return EXIT_USAGE_ERROR;
+        }
+    }
 
     let outcome = match evaluate_skill_bundle(&skill_path, Some(&seal.benchmark_doc), None) {
         Ok(o) => o,
