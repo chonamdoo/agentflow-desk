@@ -891,4 +891,250 @@ final class WorkspaceNavigationTests: XCTestCase {
         )
         XCTAssertEqual(model?.botIdentity, custom)
     }
+
+    @MainActor
+    func testProjectWorkspacePriorityRowsExposeSessionActionsAndArchiveNotice() {
+        #if os(macOS)
+        let now = Date(timeIntervalSince1970: 9_000)
+        let sNeed = ProjectSessionSummary(id: "need-1", projectId: "p1", title: "승인 대기 대화", status: "idle", updatedAt: now)
+        let sRun = ProjectSessionSummary(id: "run-1", projectId: "p1", title: "실행 중 대화", status: "running", updatedAt: now.addingTimeInterval(-10))
+        let sIdle = ProjectSessionSummary(id: "idle-1", projectId: "p1", title: "쉬는 일반 대화", status: "idle", updatedAt: now.addingTimeInterval(-20))
+        let project = ProjectSummary(id: "p1", name: "Nara", path: "/p1", activeSessions: 1, needsYouCount: 1, cardState: .needsYou, sessions: [sNeed, sRun, sIdle])
+        let needNote = NotificationItem(id: "n-1", title: "배포 승인", kind: .needsYou, isError: false, createdAt: now, sessionId: "need-1", projectId: "p1", isOpen: true)
+        let projects = ProjectsStore(initialState: ProjectsState(projects: [project]), reducer: ProjectsReducer()) { _, _ in }
+
+        let standardConn = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
+        let standardProfile = RemoteHostProfile(id: "h1", label: "Desk", baseURL: URL(string: "http://127.0.0.1:4317")!, scope: .standard)
+        standardConn.send(.pairingSucceeded(standardProfile, attemptId: 0))
+
+        let standardScreen = HostedScreen(
+            ProjectWorkspace(
+                project: project,
+                store: projects,
+                connection: standardConn,
+                open: { _, _ in },
+                onNewSession: { _ in },
+                page: .constant(.overview),
+                contextOverride: ProjectWorkspaceContext(notifications: [needNote])
+            ),
+            width: 390,
+            height: 1600
+        )
+        defer { standardScreen.close() }
+        XCTAssertNotNil(standardScreen.element("session-rename-need-1"))
+        XCTAssertNotNil(standardScreen.element("session-archive-need-1"))
+        XCTAssertTrue(standardScreen.isEnabled("session-archive-need-1"))
+        XCTAssertNotNil(standardScreen.element("session-rename-run-1"))
+        XCTAssertNotNil(standardScreen.element("session-archive-run-1"))
+        XCTAssertFalse(standardScreen.isEnabled("session-archive-run-1"))
+        XCTAssertNotNil(standardScreen.element("session-rename-idle-1"))
+        XCTAssertNotNil(standardScreen.element("session-archive-idle-1"))
+        XCTAssertTrue(standardScreen.isEnabled("session-archive-idle-1"))
+
+        let readonlyConn = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
+        let readonlyProfile = RemoteHostProfile(id: "h1", label: "Desk", baseURL: URL(string: "http://127.0.0.1:4317")!, scope: .readonly)
+        readonlyConn.send(.pairingSucceeded(readonlyProfile, attemptId: 0))
+
+        let readonlyScreen = HostedScreen(
+            ProjectWorkspace(
+                project: project,
+                store: projects,
+                connection: readonlyConn,
+                open: { _, _ in },
+                onNewSession: { _ in },
+                page: .constant(.overview),
+                contextOverride: ProjectWorkspaceContext(notifications: [needNote])
+            ),
+            width: 390,
+            height: 1600
+        )
+        defer { readonlyScreen.close() }
+        XCTAssertNil(readonlyScreen.element("session-rename-need-1"))
+        XCTAssertNil(readonlyScreen.element("session-archive-need-1"))
+        XCTAssertNil(readonlyScreen.element("session-rename-run-1"))
+        XCTAssertNil(readonlyScreen.element("session-archive-run-1"))
+        XCTAssertNil(readonlyScreen.element("session-rename-idle-1"))
+        XCTAssertNil(readonlyScreen.element("session-archive-idle-1"))
+
+        var notices: [String] = []
+        var reloadCount = 0
+        SessionArchiveOutcomeHandler.handle(
+            SessionArchiveOutcome(
+                session: ProjectSessionSummary(id: "need-1", projectId: "p1", title: "승인 대기 대화", status: "archived"),
+                worktree: SessionWorktreeOutcome(
+                    status: .keptChanges,
+                    rawStatus: "kept_changes",
+                    reason: "busy",
+                    message: "작업 폴더 정리가 보류됐어요."
+                ),
+                seq: 1
+            ),
+            onNotice: { notices.append($0) },
+            reload: { reloadCount += 1 }
+        )
+        XCTAssertEqual(notices, ["작업 폴더 정리가 보류됐어요."])
+        XCTAssertEqual(reloadCount, 1)
+        #endif
+    }
+
+    @MainActor
+    func testEvidenceProjectsRootHidesPriorityGroupsAndEmptyNoteDuringSearch() {
+        #if os(macOS)
+        let now = Date(timeIntervalSince1970: 9_500)
+        let sNeed = ProjectSessionSummary(id: "need-1", projectId: "p1", title: "승인 대기 대화", status: "idle", updatedAt: now)
+        let sRun = ProjectSessionSummary(id: "run-1", projectId: "p1", title: "실행 중 대화", status: "running", updatedAt: now.addingTimeInterval(-10))
+        let sIdle = ProjectSessionSummary(id: "idle-1", projectId: "p1", title: "쉬는 일반 대화", status: "idle", updatedAt: now.addingTimeInterval(-20))
+        let project = ProjectSummary(id: "p1", name: "Nara", path: "/p1", activeSessions: 1, needsYouCount: 1, cardState: .needsYou, sessions: [sNeed, sRun, sIdle])
+        let needNote = NotificationItem(id: "n-1", title: "배포 승인", kind: .needsYou, isError: false, createdAt: now, sessionId: "need-1", projectId: "p1", isOpen: true)
+        let projects = ProjectsStore(initialState: ProjectsState(projects: [project]), reducer: ProjectsReducer()) { _, _ in }
+        let board = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { _, _ in }
+        let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
+        let profile = RemoteHostProfile(id: "h1", label: "Desk", baseURL: URL(string: "http://127.0.0.1:4317")!)
+        connection.send(.pairingSucceeded(profile, attemptId: 0))
+
+        let emptyQueryScreen = HostedScreen(
+            EvidenceListView(
+                board: board,
+                selectedProjectId: .constant(nil),
+                projects: projects,
+                connection: connection,
+                workspaceContextOverride: ProjectWorkspaceContext(notifications: [needNote]),
+                onOpen: { _ in },
+                onOpenSession: { _, _ in },
+                onPair: {}
+            ),
+            width: 390,
+            height: 1100
+        )
+        defer { emptyQueryScreen.close() }
+        XCTAssertNotNil(emptyQueryScreen.element("project-priority-session-need-1"))
+
+        let titleSearchScreen = HostedScreen(
+            EvidenceListView(
+                board: board,
+                selectedProjectId: .constant(nil),
+                projects: projects,
+                connection: connection,
+                workspaceContextOverride: ProjectWorkspaceContext(notifications: [needNote]),
+                initialSearchQuery: "실행 중",
+                onOpen: { _ in },
+                onOpenSession: { _, _ in },
+                onPair: {}
+            ),
+            width: 390,
+            height: 1100
+        )
+        defer { titleSearchScreen.close() }
+        XCTAssertNil(titleSearchScreen.element("project-priority-session-need-1"))
+        XCTAssertNil(titleSearchScreen.element("project-priority-session-run-1"))
+        XCTAssertFalse(titleSearchScreen.texts().contains("맞는 대화가 없어요."))
+        XCTAssertNotNil(titleSearchScreen.element("project-search-session-run-1"))
+
+        let approvalSearchScreen = HostedScreen(
+            EvidenceListView(
+                board: board,
+                selectedProjectId: .constant(nil),
+                projects: projects,
+                connection: connection,
+                workspaceContextOverride: ProjectWorkspaceContext(notifications: [needNote]),
+                initialSearchQuery: "배포 승인",
+                onOpen: { _ in },
+                onOpenSession: { _, _ in },
+                onPair: {}
+            ),
+            width: 390,
+            height: 1100
+        )
+        defer { approvalSearchScreen.close() }
+        XCTAssertNil(approvalSearchScreen.element("project-priority-session-need-1"))
+        XCTAssertNotNil(approvalSearchScreen.element("project-search-session-need-1"))
+
+        let noMatchScreen = HostedScreen(
+            EvidenceListView(
+                board: board,
+                selectedProjectId: .constant(nil),
+                projects: projects,
+                connection: connection,
+                workspaceContextOverride: ProjectWorkspaceContext(notifications: [needNote]),
+                initialSearchQuery: "없는검색어",
+                onOpen: { _ in },
+                onOpenSession: { _, _ in },
+                onPair: {}
+            ),
+            width: 390,
+            height: 1100
+        )
+        defer { noMatchScreen.close() }
+        XCTAssertNil(noMatchScreen.element("project-priority-session-need-1"))
+        XCTAssertNil(noMatchScreen.element("project-priority-session-run-1"))
+        XCTAssertFalse(noMatchScreen.texts().contains("맞는 대화가 없어요."))
+        XCTAssertTrue(noMatchScreen.texts().contains("검색 결과가 없어요"))
+
+        XCTAssertTrue(noMatchScreen.press("project-filter-waiting"))
+        XCTAssertFalse(noMatchScreen.texts().contains("맞는 대화가 없어요."))
+        XCTAssertTrue(noMatchScreen.texts().contains("검색 결과가 없어요"))
+        #endif
+    }
+
+    @MainActor
+    func testNarrowWidth320ptProjectsAndBotsLayout() {
+        #if os(macOS)
+        let now = Date(timeIntervalSince1970: 9_800)
+        let sNeed = ProjectSessionSummary(id: "need-1", projectId: "p1", title: "아주 긴 한국어 승인 대기 대화 제목 확인", status: "idle", updatedAt: now)
+        let sRun = ProjectSessionSummary(id: "run-1", projectId: "p1", title: "진행 중인 배포 확인 작업", status: "running", updatedAt: now.addingTimeInterval(-10))
+        let sIdle = ProjectSessionSummary(id: "idle-1", projectId: "p1", title: "일반 대화", status: "idle", updatedAt: now.addingTimeInterval(-20))
+        let project = ProjectSummary(id: "p1", name: "나라 모바일", path: "/p1", activeSessions: 1, needsYouCount: 1, cardState: .needsYou, sessions: [sNeed, sRun, sIdle])
+        let needNote = NotificationItem(id: "n-1", title: "배포 승인 요청", kind: .needsYou, isError: false, createdAt: now, sessionId: "need-1", projectId: "p1", isOpen: true)
+        let projects = ProjectsStore(initialState: ProjectsState(projects: [project]), reducer: ProjectsReducer()) { _, _ in }
+        let board = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { _, _ in }
+        let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
+        let profile = RemoteHostProfile(id: "h1", label: "Desk", baseURL: URL(string: "http://127.0.0.1:4317")!, scope: .standard)
+        connection.send(.pairingSucceeded(profile, attemptId: 0))
+
+        let rootScreen = HostedScreen(
+            EvidenceListView(
+                board: board,
+                selectedProjectId: .constant(nil),
+                projects: projects,
+                connection: connection,
+                workspaceContextOverride: ProjectWorkspaceContext(notifications: [needNote]),
+                onOpen: { _ in },
+                onOpenSession: { _, _ in },
+                onPair: {}
+            ),
+            width: 320,
+            height: 820
+        )
+        defer { rootScreen.close() }
+        XCTAssertNotNil(rootScreen.element("project-filter-capsules"))
+        XCTAssertGreaterThanOrEqual(rootScreen.frame("project-filter-all")?.height ?? 0, AgentFlowComponentSize.controlMd)
+
+        let detailScreen = HostedScreen(
+            ProjectWorkspace(
+                project: project,
+                store: projects,
+                connection: connection,
+                open: { _, _ in },
+                onNewSession: { _ in },
+                page: .constant(.overview),
+                contextOverride: ProjectWorkspaceContext(notifications: [needNote])
+            ),
+            width: 320,
+            height: 920
+        )
+        defer { detailScreen.close() }
+        XCTAssertGreaterThanOrEqual(detailScreen.frame("project-new-session-button")?.height ?? 0, AgentFlowComponentSize.controlMd)
+        XCTAssertNotNil(detailScreen.element("session-rename-need-1"))
+        XCTAssertNotNil(detailScreen.element("session-archive-run-1"))
+
+        let bots = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { _, _ in }
+        let threadsScreen = HostedScreen(
+            ThreadsView(bots: bots, connection: connection, estopActive: false, onOpenBot: { _ in }, onPair: {}),
+            width: 320,
+            height: 760
+        )
+        defer { threadsScreen.close() }
+        XCTAssertGreaterThanOrEqual(threadsScreen.frame("threads-create-room-button")?.height ?? 0, AgentFlowComponentSize.controlMd)
+        #endif
+    }
 }

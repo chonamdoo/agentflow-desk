@@ -310,13 +310,30 @@ struct NaraConversationFilterCapsules: View {
     }
 }
 
-struct NaraPrioritySessionGroupsView: View {
+struct NaraPrioritySessionGroupsView<RowFooter: View>: View {
     @Environment(\.colorScheme) private var scheme
     let projection: ProjectSessionProjection
     @Binding var needsYouExpanded: Bool
     @Binding var runningExpanded: Bool
     let onOpen: (ProjectSessionSummary, ProjectSummary) -> Void
     let onResetFilter: (() -> Void)?
+    let rowFooter: (PrioritizedProjectSession) -> RowFooter
+
+    init(
+        projection: ProjectSessionProjection,
+        needsYouExpanded: Binding<Bool>,
+        runningExpanded: Binding<Bool>,
+        onOpen: @escaping (ProjectSessionSummary, ProjectSummary) -> Void,
+        onResetFilter: (() -> Void)?,
+        @ViewBuilder rowFooter: @escaping (PrioritizedProjectSession) -> RowFooter
+    ) {
+        self.projection = projection
+        _needsYouExpanded = needsYouExpanded
+        _runningExpanded = runningExpanded
+        self.onOpen = onOpen
+        self.onResetFilter = onResetFilter
+        self.rowFooter = rowFooter
+    }
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: scheme)
@@ -408,8 +425,28 @@ struct NaraPrioritySessionGroupsView: View {
                     }
                 }
                 .accessibilityIdentifier("project-priority-session-\(entry.session.id)")
+                rowFooter(entry)
             }
         }
+    }
+}
+
+extension NaraPrioritySessionGroupsView where RowFooter == EmptyView {
+    init(
+        projection: ProjectSessionProjection,
+        needsYouExpanded: Binding<Bool>,
+        runningExpanded: Binding<Bool>,
+        onOpen: @escaping (ProjectSessionSummary, ProjectSummary) -> Void,
+        onResetFilter: (() -> Void)?
+    ) {
+        self.init(
+            projection: projection,
+            needsYouExpanded: needsYouExpanded,
+            runningExpanded: runningExpanded,
+            onOpen: onOpen,
+            onResetFilter: onResetFilter,
+            rowFooter: { _ in EmptyView() }
+        )
     }
 }
 

@@ -40,6 +40,7 @@ struct ProjectWorkspace: View {
     let open: ((ProjectSessionSummary, ProjectSummary) -> Void)?
     var onAttachMaterialToHome: ((ProjectSummary, AttachedMaterialDraft) -> Void)? = nil
     let onNewSession: ((ProjectSummary) -> Void)?
+    var onArchiveNotice: ((String) -> Void)? = nil
     @Binding var page: ProjectPage
     var contextOverride: ProjectWorkspaceContext? = nil
     @State private var action = WorkspaceAction()
@@ -55,9 +56,18 @@ struct ProjectWorkspace: View {
     @State private var sessionQuery = ""
     @State private var needsYouExpanded = false
     @State private var runningExpanded = false
+    @State private var localArchiveNotice: String?
 
     private var activeContext: ProjectWorkspaceContext {
         contextOverride ?? envContext
+    }
+
+    private func handleArchiveNotice(_ message: String) {
+        if let onArchiveNotice {
+            onArchiveNotice(message)
+        } else {
+            localArchiveNotice = message
+        }
     }
 
     var body: some View {
@@ -168,7 +178,18 @@ struct ProjectWorkspace: View {
                         conversationFilter = .all
                         sessionQuery = ""
                     } : nil
-                )
+                ) { entry in
+                    SessionActions(
+                        session: entry.session,
+                        connection: connection,
+                        onArchiveNotice: handleArchiveNotice
+                    ) {
+                        store.send(.load)
+                    }
+                }
+                if let localArchiveNotice {
+                    NaraNote(message: "보관 결과", reason: localArchiveNotice, tone: .neutral)
+                }
                 let hasActiveSessionFilter = conversationFilter != .all || !sessionQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 let regularItems = projection.items.filter { !$0.needsYou && !$0.isRunning }
                 if project.sessions.isEmpty && !hasActiveSessionFilter {
@@ -192,7 +213,11 @@ struct ProjectWorkspace: View {
                                     .foregroundStyle(palette.fg3)
                             }
                             .accessibilityIdentifier("project-regular-session-\(entry.session.id)")
-                            SessionActions(session: entry.session, connection: connection) {
+                            SessionActions(
+                                session: entry.session,
+                                connection: connection,
+                                onArchiveNotice: handleArchiveNotice
+                            ) {
                                 store.send(.load)
                             }
                         }
@@ -278,6 +303,12 @@ struct ProjectWorkspace: View {
                 runningExpanded = false
             }
         }
+        .onChange(of: project.id) { _, _ in
+            localArchiveNotice = nil
+        }
+        .onChange(of: DirectoryScope(connection.state)) { _, _ in
+            localArchiveNotice = nil
+        }
     }
 
     private func pendingCount(_ title: String) -> some View {
@@ -305,8 +336,10 @@ struct ProjectWorkspace: View {
             Button { change(.pinned(project.pinned != true)) } label: {
                 Label(project.pinned == true ? "고정 해제" : "고정", systemImage: project.pinned == true ? "pin.slash" : "pin")
             }
+            .accessibilityIdentifier("project-pin-button")
             Spacer()
             Button("이름 변경") { name = project.name; editingName = true }
+                .accessibilityIdentifier("project-rename-button")
         }
         .frame(minHeight: AgentFlowComponentSize.controlMd)
         .disabled(!connection.state.canEditWorkspace || action.busy)
@@ -416,6 +449,7 @@ struct SessionActions: View {
             HStack {
                 if !effectivelyArchived {
                     Button("이름 변경") { title = session.title; renaming = true }
+                        .accessibilityIdentifier("session-rename-\(session.id)")
                         .alert("대화 이름 변경", isPresented: $renaming) {
                             TextField("대화 이름", text: $title)
                             Button("취소", role: .cancel) {}
@@ -429,9 +463,11 @@ struct SessionActions: View {
                 if action.busy { ProgressView() }
                 if effectivelyArchived && session.isArchived {
                     Button("복원") { archive(false) }
+                        .accessibilityIdentifier("session-restore-\(session.id)")
                 } else if !effectivelyArchived {
                     Button("보관") { confirming = true }
                         .disabled(session.isActiveTurn)
+                        .accessibilityIdentifier("session-archive-\(session.id)")
                         .alert("‘\(session.title)’ 대화를 보관할까요?", isPresented: $confirming) {
                             Button("보관", role: .destructive) { archive(true) }
                             Button("취소", role: .cancel) {}
