@@ -502,13 +502,10 @@ fn verify_session_issue_link(
 }
 
 pub fn session_issue_matches_cached_issue(
-    raw_issue: &str,
+    parsed: &Value,
     cached_number: i64,
     cached_url: &str,
 ) -> bool {
-    let Ok(parsed) = serde_json::from_str::<Value>(raw_issue) else {
-        return false;
-    };
     let Some(obj) = parsed.as_object() else {
         return false;
     };
@@ -522,6 +519,7 @@ pub fn session_issue_matches_cached_issue(
 
     let has_url = obj.get("url").is_some_and(|v| !v.is_null());
     let has_html_url = obj.get("htmlUrl").is_some_and(|v| !v.is_null());
+    let has_host = obj.get("host").is_some_and(|v| !v.is_null());
     let has_repository = obj.get("repository").is_some_and(|v| !v.is_null());
     let has_repo_fields = has_repository
         || obj.get("owner").is_some_and(|v| !v.is_null())
@@ -529,7 +527,7 @@ pub fn session_issue_matches_cached_issue(
         || obj.get("fullName").is_some_and(|v| !v.is_null())
         || obj.get("slug").is_some_and(|v| !v.is_null());
 
-    if !has_url && !has_html_url && !has_repo_fields {
+    if !has_url && !has_html_url && !has_host && !has_repo_fields {
         return true;
     }
 
@@ -538,6 +536,15 @@ pub fn session_issue_matches_cached_issue(
     };
     if expected.number != number {
         return false;
+    }
+
+    if let Some(host_val) = obj.get("host").filter(|v| !v.is_null()) {
+        let Some(host_key) = host_val.as_str().and_then(parse_valid_host) else {
+            return false;
+        };
+        if host_key != expected.host {
+            return false;
+        }
     }
 
     for key in ["url", "htmlUrl"] {
