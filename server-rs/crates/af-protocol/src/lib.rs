@@ -13,6 +13,7 @@ pub mod inline_report;
 pub mod lsp_document;
 pub mod policy;
 pub mod provider_cli_update;
+pub mod provider_login;
 pub mod review_outcomes;
 pub mod review_policy;
 pub mod review_verdict;
@@ -99,6 +100,15 @@ pub use provider_cli_update::{
     ProviderCliUpdateOutcome, ProviderCliUpdateOutcomeDetail, ProviderCliUpdateRecord,
     ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderCliUpdateSummaryDisplayState,
     ProviderCliUpdateSummaryItem, ProviderCliUpdateTrigger,
+};
+pub use provider_login::{
+    PROVIDER_ACCOUNT_ERROR_AUTO_SWITCH_FORBIDDEN, PROVIDER_ACCOUNT_ERROR_NEW_SESSION_REQUIRED,
+    PROVIDER_ACCOUNT_ERROR_RETRY_TRANSFER_FORBIDDEN, PROVIDER_LOGIN_CONTRACT_SCHEMA,
+    PROVIDER_LOGIN_DEFAULT_TTL_SECS, PROVIDER_LOGIN_MAX_ID_LEN,
+    PROVIDER_LOGIN_POLL_INTERVAL_MAX_MS, PROVIDER_LOGIN_POLL_INTERVAL_MIN_MS,
+    ProviderAccountCapabilities, ProviderAccountIsolationStatus, ProviderLoginAttemptState,
+    ProviderLoginCommandRequest, ProviderLoginCopyCommandResponse, ProviderLoginInteraction,
+    ProviderLoginSessionResponse, ProviderLoginVerificationState,
 };
 pub use settings::{
     AF_ATTACH_DEFAULT_BACKOFF_MS, AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS,
