@@ -7165,13 +7165,21 @@ impl DeskApp {
             );
             (approvals, questions)
         };
+        let active_sid = self.active_session_id.clone();
+        let has_transcript_question = active_sid.as_deref().is_some_and(|sid| {
+            self.thread_pane.read(cx).session_id.as_deref() == Some(sid)
+                && self.thread_transcript_user_questions.iter().any(|q| {
+                    q.status == desk_protocol::ItemStatus::InProgress && !q.questions.is_empty()
+                })
+        });
+        let has_pending_question = !matching_questions.is_empty() || has_transcript_question;
         self.thread_pane.update(cx, |pane, cx| {
             let mut changed = false;
             if pane.pending_approvals != matching {
                 pane.pending_approvals = matching;
                 changed = true;
             }
-            if pane.set_has_pending_user_question(!matching_questions.is_empty()) {
+            if pane.set_has_pending_user_question(has_pending_question) {
                 changed = true;
             }
             if changed {

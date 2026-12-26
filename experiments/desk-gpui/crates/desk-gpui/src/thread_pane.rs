@@ -1973,8 +1973,14 @@ struct FollowupSuggestionState {
 
 impl FollowupSuggestionState {
     fn signature_for(followups: &SessionFollowups) -> String {
-        let mut sig = String::with_capacity(followups.item_id.len() + 64);
+        let mut sig = String::with_capacity(
+            followups.item_id.len() + followups.turn_id.as_deref().map_or(0, str::len) + 64,
+        );
         sig.push_str(&followups.item_id);
+        sig.push('\0');
+        if let Some(turn_id) = followups.turn_id.as_deref() {
+            sig.push_str(turn_id);
+        }
         for entry in &followups.suggestions {
             sig.push('\0');
             sig.push_str(&entry.prompt);
@@ -2456,12 +2462,15 @@ impl ThreadPane {
     pub fn visible_followup_suggestion(&self) -> Option<&FollowupSuggestion> {
         if !self.followups_enabled
             || self.new_task_draft
+            || self.displayed_session_id.is_none()
+            || self.displayed_session_id != self.session_id
             || self.is_session_archived()
             || self.loading
             || self.draft_scope_locked
             || self.send_connection().is_none()
             || self.is_turn_active()
             || self.dictation.is_some()
+            || self.composer.is_composing()
             || !self.composer.text().is_empty()
             || !self.pending_attachments.is_empty()
             || self.outbox.recall.is_some()
@@ -3438,6 +3447,7 @@ impl ThreadPane {
         self.send_ready = false;
         self.displayed_session_id = None;
         self.items.clear();
+        self.followup_state.clear();
         self.collapsed_inline_reports.clear();
         self.list_state.reset(0);
         self.reset_working_tracking();
@@ -5718,6 +5728,7 @@ impl ThreadPane {
             model_selection,
         });
         if let Some(intent) = self.outbox.capture(content) {
+            self.followup_state.clear();
             self.dispatch_send(intent, cx);
         }
     }
@@ -8766,6 +8777,15 @@ impl Render for ThreadPane {
                         .w_full()
                         .px(px(crate::theme::voice_toolbar::FIELD_INSET))
                         .pt(px(if narrow { space::S1_5U } else { space::S2U }))
+                        .when_some(self.layout_probe.clone(), |el, probe| {
+                            el.on_children_prepainted(move |children, _, _| {
+                                if let (Ok(mut map), Some(b)) =
+                                    (probe.lock(), children.first().copied())
+                                {
+                                    map.insert("composer-followup-apply", b);
+                                }
+                            })
+                        })
                         .child(
                             div()
                                 .id("composer-followup-apply")
@@ -16027,12 +16047,25 @@ mod tests {
                 label: None,
             }],
         };
-        assert!(state.set(Some(next_turn)));
+        assert!(state.set(Some(next_turn.clone())));
         assert_eq!(
             state.active().map(|s| s.prompt.as_str()),
             Some("새 턴 추천")
         );
         assert!(!state.cycle(1));
+
+        assert!(state.dismiss());
+        assert!(state.active().is_none());
+        let same_item_new_turn = SessionFollowups {
+            item_id: next_turn.item_id,
+            turn_id: Some("turn-3".into()),
+            suggestions: next_turn.suggestions,
+        };
+        assert!(state.set(Some(same_item_new_turn)));
+        assert_eq!(
+            state.active().map(|s| s.prompt.as_str()),
+            Some("새 턴 추천")
+        );
 
         assert!(state.clear());
         assert!(state.active().is_none());

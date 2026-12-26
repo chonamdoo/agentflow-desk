@@ -623,10 +623,7 @@ pub fn latest_followups_from_snapshot(snap: &SessionSnapshot) -> Option<SessionF
     let mut latest: Option<SessionFollowups> = None;
     for rec in records {
         let kind = rec.item.kind_name();
-        if kind.eq_ignore_ascii_case("user_message")
-            || kind.eq_ignore_ascii_case("assistant_message")
-            || kind.eq_ignore_ascii_case("agent_message")
-        {
+        if kind.eq_ignore_ascii_case("user_message") {
             latest = None;
             continue;
         }
@@ -816,7 +813,49 @@ mod tests {
         );
         assert!(latest_followups_from_snapshot(&child_only).is_none());
 
-        let superseded = make_followup_snapshot(
+        let kept_after_assistant = make_followup_snapshot(
+            TurnStatus::Completed,
+            vec![
+                make_item(
+                    "turn-1",
+                    "th-root",
+                    1,
+                    json!({
+                        "id": "fu-keep",
+                        "kind": "followups",
+                        "suggestions": [{ "prompt": "유지될 추천" }]
+                    }),
+                ),
+                make_item(
+                    "turn-1",
+                    "th-root",
+                    2,
+                    json!({
+                        "id": "m-assistant",
+                        "kind": "assistant_message",
+                        "status": "completed",
+                        "text": "닫는 답변"
+                    }),
+                ),
+                make_item(
+                    "turn-1",
+                    "th-root",
+                    3,
+                    json!({
+                        "id": "m-agent",
+                        "kind": "agent_message",
+                        "status": "completed",
+                        "text": "보조 답변"
+                    }),
+                ),
+            ],
+        );
+        assert_eq!(
+            latest_followups_from_snapshot(&kept_after_assistant).map(|f| f.item_id),
+            Some("fu-keep".into())
+        );
+
+        let superseded_by_user = make_followup_snapshot(
             TurnStatus::Completed,
             vec![
                 make_item(
@@ -834,14 +873,41 @@ mod tests {
                     "th-root",
                     2,
                     json!({
-                        "id": "m-after",
-                        "kind": "assistant_message",
+                        "id": "m-user-after",
+                        "kind": "user_message",
                         "status": "completed",
-                        "text": "추가 답변"
+                        "input": { "text": "후속 질문" }
                     }),
                 ),
             ],
         );
-        assert!(latest_followups_from_snapshot(&superseded).is_none());
+        assert!(latest_followups_from_snapshot(&superseded_by_user).is_none());
+
+        let mut superseded_by_new_turn = make_followup_snapshot(
+            TurnStatus::Completed,
+            vec![make_item(
+                "turn-1",
+                "th-root",
+                1,
+                json!({
+                    "id": "fu-turn-1",
+                    "kind": "followups",
+                    "suggestions": [{ "prompt": "옛 턴 추천" }]
+                }),
+            )],
+        );
+        superseded_by_new_turn.turns.push(Turn {
+            id: "turn-2".into(),
+            thread_id: "th-root".into(),
+            session_id: "s-1".into(),
+            status: TurnStatus::Completed,
+            started_at: String::new(),
+            row_id: None,
+            completed_at: None,
+            error: None,
+            fork_point: None,
+            kind: None,
+        });
+        assert!(latest_followups_from_snapshot(&superseded_by_new_turn).is_none());
     }
 }
