@@ -50,6 +50,7 @@ export interface NetworkApi {
   setPassword(
     input: { password: string } | { generate: true },
   ): Promise<SetNetworkPasswordResponse>;
+  deletePassword(): Promise<void>;
   signOutDevice(id: string, options?: { isCurrent?: boolean }): Promise<RevokeDeviceResponse>;
   signOutAll(options?: { includesCurrent?: boolean }): Promise<RevokeAllDevicesResponse>;
   discoverDeviceQueries(
@@ -170,6 +171,9 @@ export function httpNetworkApi(http: Fetcher): NetworkApi {
     setEnabled: (enabled) => http.call("PUT", "/network", { enabled }, parse),
     setPassword: (input) =>
       http.post("/network/password", input, (v) => SetNetworkPasswordResponse.parse(v)),
+    deletePassword: async () => {
+      await http.raw("DELETE", "/network/password");
+    },
     signOutDevice: async (id, options) => {
       const epoch = getComposerDraftAuthEpoch();
       const current = useConnectionStore.getState().draftScope?.deviceId;
@@ -348,6 +352,9 @@ export function mockNetworkApi(): NetworkApi {
       if (problem) throw new ApiRequestError(400, "weak_password", problem);
       const next = set({ passwordSet: true, passwordSetAt: new Date().toISOString(), devices: [] });
       return { status: next, generated };
+    },
+    async deletePassword() {
+      set({ passwordSet: false, passwordSetAt: null });
     },
     signOutDevice: async (id, options) => {
       const existed = status.devices.some((d) => d.id === id);

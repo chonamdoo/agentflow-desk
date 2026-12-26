@@ -7,6 +7,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { useCachedProviders } from "@/lib/queries";
 import { useResolvedTheme } from "@/stores/theme";
 import { money, percent, tokens } from "./format";
 import { colorSlots, OTHER_COLOR, SERIES_COLORS } from "./palette";
@@ -30,8 +31,14 @@ export function BreakdownTable({
   onPick?: (key: string) => void;
 }) {
   const theme = useResolvedTheme();
+  const providers = useCachedProviders();
   const series = report.series[dimension];
-  const slots = colorSlots(series.map((s) => s.key));
+  const slots = colorSlots(
+    series.map((s) => s.key),
+    dimension === "provider"
+      ? { stable: true, orderedIds: providers?.map((p) => p.id) }
+      : undefined,
+  );
   const total = report.totals.costUsd;
   if (series.length === 0) {
     return (

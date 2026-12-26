@@ -342,7 +342,7 @@ test("C29-2: real server manual MCP tab isolates 3 providers, user vs project sc
 
     await page.getByRole("button", { name: /Add server/ }).click();
     dialog = page.getByTestId("mcp-server-dialog");
-    await dialog.getByRole("button", { name: "Claude Code" }).click();
+    await dialog.getByRole("button", { name: "Claude" }).click();
     await dialog.getByLabel("Name", { exact: true }).fill("agy-global");
     await dialog.getByLabel("Command").fill("node");
     await dialog.getByRole("button", { name: "Review & save" }).click();

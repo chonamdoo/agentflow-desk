@@ -184,7 +184,7 @@ internal fun resolveStartupDestination(
 ): AppDestination {
     val activeSessions = projects.flatMap { project ->
         project.sessions
-            .filter { !it.isArchived }
+            .filter { !it.isArchived && !it.isSideChat }
             .map { session -> Triple(project, session, session.updatedAtEpochMs) }
     }
     if (saved != null) {

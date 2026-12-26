@@ -102,6 +102,11 @@ public struct ApprovalDetailView: View {
                         reason: message,
                         tone: .neutral
                     )
+                } else if let refusal = state.refusals[approvalId] {
+                    RefusalNoticeBanner(
+                        title: "요청이 처리되지 않았습니다",
+                        detail: UserFacingCopy.refusalMessageKo(code: refusal.code, fallback: refusal.message)
+                    )
                 } else if state.isLoading || requestedId != approvalId {
                     ProgressView()
                 } else {
@@ -175,7 +180,7 @@ public struct ApprovalDetailView: View {
                     Text(approval.requesterName(providers: providers))
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
-                    Text("\(approval.sessionTool == nil ? approval.actionClass.localizedLabelKo : approval.authorityTool) · \(Self.waitLabel(since: approval.createdAt))")
+                    Text(Self.subtitle(for: approval))
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                 }
@@ -206,33 +211,42 @@ public struct ApprovalDetailView: View {
                     .accessibilityLabel("금액 \(amount.display)")
             }
 
-            AuthoritySummaryCard(
-                summary: approval.source == .decisionInbox
-                    ? AuthoritySummary(
-                        title: "",
-                        runId: approval.runId,
-                        sha256: "",
-                        facts: [
-                            AuthorityFact(label: "행동", value: approval.actionClass.localizedLabelKo),
-                            AuthorityFact(label: "대상", value: approval.authorityTarget),
-                            AuthorityFact(label: "영향", value: approval.reversible ? "되돌릴 수 있음" : "되돌릴 수 없음")
-                        ],
-                        diagnosticFacts: [
-                            AuthorityFact(label: "요청 ID", value: approval.id),
-                            AuthorityFact(label: "세션", value: approval.authorityTarget)
-                        ]
-                    )
-                    : AuthoritySummary(
-                        title: "",
-                        runId: approval.runId,
-                        sha256: approval.payloadSha256,
-                        facts: Self.verifiedFacts(approval),
-                        diagnosticFacts: Self.diagnosticFacts(approval)
-                    )
-            )
+            if let script = approval.skillScript {
+                SkillScriptApprovalCard(
+                    script: script,
+                    runId: approval.runId,
+                    policyEpoch: approval.policyEpoch,
+                    approvalId: approval.id
+                )
+            } else {
+                AuthoritySummaryCard(
+                    summary: approval.source == .decisionInbox
+                        ? AuthoritySummary(
+                            title: "",
+                            runId: approval.runId,
+                            sha256: "",
+                            facts: [
+                                AuthorityFact(label: "행동", value: approval.actionClass.localizedLabelKo),
+                                AuthorityFact(label: "대상", value: approval.authorityTarget),
+                                AuthorityFact(label: "영향", value: approval.reversible ? "되돌릴 수 있음" : "되돌릴 수 없음")
+                            ],
+                            diagnosticFacts: [
+                                AuthorityFact(label: "요청 ID", value: approval.id),
+                                AuthorityFact(label: "세션", value: approval.authorityTarget)
+                            ]
+                        )
+                        : AuthoritySummary(
+                            title: "",
+                            runId: approval.runId,
+                            sha256: approval.payloadSha256,
+                            facts: Self.verifiedFacts(approval),
+                            diagnosticFacts: Self.diagnosticFacts(approval)
+                        )
+                )
 
-            if let sendPreview = approval.sendPreview {
-                OutboundSendPreviewCard(preview: sendPreview)
+                if let sendPreview = approval.sendPreview {
+                    OutboundSendPreviewCard(preview: sendPreview)
+                }
             }
 
             if approval.tainted {
@@ -250,7 +264,7 @@ public struct ApprovalDetailView: View {
                 } else if MobileBotActionGate.isHostBlocked(hostMode) {
                     InlineNotice(tone: .needs, icon: "lock", title: "호스트 재개 대기 중", detail: "호스트가 재개되면 승인할 수 있습니다.")
                 }
-            } else {
+            } else if approval.skillScript == nil {
                 BotProseCard(agentName: approval.requesterName(providers: providers), text: approval.botExplanation)
             }
 
@@ -273,6 +287,15 @@ public struct ApprovalDetailView: View {
                 .accessibilityIdentifier("outbound-send-gate-notice")
             }
 
+            if approval.skillScript != nil && sessionScope == .readonly {
+                InlineNotice(
+                    tone: .needs,
+                    icon: "lock",
+                    title: "보기 전용 기기",
+                    detail: "보기 전용 연결에서는 승인하거나 거절할 수 없어요."
+                )
+            }
+
             let phase = Self.phase(for: approval, state: state)
             if send.replacesDecision {
                 OutboundSendStatusView(
@@ -291,7 +314,7 @@ public struct ApprovalDetailView: View {
                     title: denied ? "거절됨" : "접수됨",
                     detail: state.acceptedMessages[approval.id] ?? (denied ? "요청을 거절했습니다. 다음 상태에서 반영됩니다." : "접수했습니다. 다음 상태에서 반영됩니다.")
                 )
-                ResultButton(title: denied ? "거절" : "승인", phase: .awaitingSnapshot) {}
+                ResultButton(title: denied ? (approval.skillScript != nil ? "쓰지 않기" : "거절") : (approval.skillScript != nil ? "승인하고 쓰기" : "승인"), phase: .awaitingSnapshot) {}
             } else {
                 if case .refused(let code) = phase, let refusal = state.refusals[approval.id] {
                     if code == "remote_unreachable" {
@@ -312,8 +335,10 @@ public struct ApprovalDetailView: View {
                     if case .refused("remote_unreachable") = phase { return .idle }
                     return phase
                 }()
-                ForEach([ApprovalResolution.approve, .deny].filter { approval.orderedActionButtons.contains($0) }, id: \.self) { resolution in
-                    button(resolution, approval: approval, phase: buttonPhase, palette: palette)
+                if !(approval.skillScript != nil && sessionScope == .readonly) {
+                    ForEach([ApprovalResolution.approve, .deny].filter { approval.orderedActionButtons.contains($0) }, id: \.self) { resolution in
+                        button(resolution, approval: approval, phase: buttonPhase, palette: palette)
+                    }
                 }
             }
         }
@@ -330,7 +355,7 @@ public struct ApprovalDetailView: View {
         switch resolution {
         case .approve:
             ResultButton(
-                title: approval.requiresBiometric ? "Face ID로 이번만 승인" : "이번만 승인",
+                title: approval.skillScript != nil ? "승인하고 쓰기" : (approval.requiresBiometric ? "Face ID로 이번만 승인" : "이번만 승인"),
                 systemImage: approval.requiresBiometric ? "faceid" : "checkmark",
                 phase: phase,
                 action: {
@@ -346,15 +371,24 @@ public struct ApprovalDetailView: View {
             .disabled(sendGateBlocked || approveBlocked || approval.needsRunScreen)
             .accessibilityIdentifier("approve-once")
         case .deny:
-            Button {
-                presentDenial(approval)
-            } label: {
-                Label(english ? "Reject with a reason" : "거절하고 이유 적기", systemImage: "xmark")
-                    .frame(maxWidth: .infinity)
+            if approval.skillScript != nil {
+                Button(action: send) {
+                    Text("쓰지 않기")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(DangerButtonStyle())
+                .disabled(isWorking(phase) || readonlyBlocked || estopActive)
+            } else {
+                Button {
+                    presentDenial(approval)
+                } label: {
+                    Label(english ? "Reject with a reason" : "거절하고 이유 적기", systemImage: "xmark")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(DangerButtonStyle())
+                .disabled(isWorking(phase) || readonlyBlocked || approval.runAction != nil || approval.needsRunScreen || (approval.sessionTool == nil && estopActive))
+                .accessibilityIdentifier("deny-open")
             }
-            .buttonStyle(DangerButtonStyle())
-            .disabled(isWorking(phase) || readonlyBlocked || approval.runAction != nil || approval.needsRunScreen || (approval.sessionTool == nil && estopActive))
-            .accessibilityIdentifier("deny-open")
             if approval.runAction != nil || approval.needsRunScreen {
                 Text(approval.needsRunScreen ? UserFacingCopy.runApprovalNeedsRunScreen : UserFacingCopy.runApprovalHasNoReject)
                     .font(AgentFlowFont.xxs)
@@ -508,6 +542,16 @@ public struct ApprovalDetailView: View {
             AuthorityFact(label: "정책 세대", value: "\(summary?.epoch ?? approval.policyEpoch) · 1회용 확인"),
             AuthorityFact(label: "요청 ID", value: approval.id)
         ]
+    }
+
+    private static func subtitle(for approval: ApprovalRequest) -> String {
+        let lead: String
+        if let script = approval.skillScript {
+            lead = script.skillName.isEmpty ? script.skillId : script.skillName
+        } else {
+            lead = approval.sessionTool == nil ? approval.actionClass.localizedLabelKo : approval.authorityTool
+        }
+        return "\(lead) · \(waitLabel(since: approval.createdAt))"
     }
 
     private static func waitLabel(since: Date, now: Date = Date()) -> String {

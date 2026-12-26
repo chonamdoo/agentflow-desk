@@ -27,9 +27,25 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
             try await profileStore.verifyContextActive(context)
             let windows = limitsDto?.windows ?? []
             let providers = ProviderDirectory(descriptors: snapshot.providers)
+            var providerCapabilities: [ProviderId: ProviderAccountCapabilities] = [:]
+            for desc in snapshot.providers ?? [] {
+                if let caps = desc.capabilities, let pid = providers.id(for: desc.id) {
+                    providerCapabilities[pid] = caps
+                }
+            }
+            if let capsMap = accountsDto.providerCapabilities {
+                for (rawKey, caps) in capsMap {
+                    if let pid = providers.id(for: rawKey), providerCapabilities[pid] == nil {
+                        providerCapabilities[pid] = caps
+                    }
+                }
+            }
             let accounts: [ProviderAccountItem] = (accountsDto.accounts ?? []).compactMap { envelope in
                 guard let detail = envelope.account, detail.archivedAt == nil else { return nil }
                 guard let provider = providers.id(for: detail.providerKind) else { return nil }
+                if let detailCaps = detail.capabilities, providerCapabilities[provider] == nil {
+                    providerCapabilities[provider] = detailCaps
+                }
                 let resolvedId = (detail.id?.isEmpty == false ? detail.id : envelope.id) ?? ""
                 guard !resolvedId.isEmpty else { return nil }
                 let authMode = detail.authMode ?? "subscription_cli"
@@ -63,10 +79,13 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
                     providerName: providers.name(for: provider)
                 )
             }
+            let multiAccountAvailable = snapshot.capabilities?.items?["providers.multi_account_login"]?.state == "available"
             return AccountFailoverSnapshot(
                 policies: [:],
                 accounts: accounts,
                 allowConversationAccountSwitch: settingsDto.mobile?.allowConversationAccountSwitch ?? false,
+                multiAccountLoginAvailable: multiAccountAvailable,
+                providerCapabilities: providerCapabilities,
                 providers: providers
             )
         }

@@ -502,6 +502,11 @@ pub enum BackendMsg {
         item_id: String,
         result: Result<(), String>,
     },
+    ResolvedInboxLoaded {
+        generation: u64,
+        request_seq: u64,
+        result: Result<Vec<desk_protocol::InboxItem>, String>,
+    },
     SessionQuestionRespondResult {
         inbox_id: String,
         session_id: String,
@@ -2171,6 +2176,7 @@ pub struct BackendController {
     self_improvement_project_gen: AtomicU64,
     self_improvement_export_gen: AtomicU64,
     work_items_req_seq: AtomicU64,
+    resolved_inbox_seq: AtomicU64,
     settings_order: Mutex<SettingsOrder>,
     quota_requests: QuotaRequests,
     composition_lists: Mutex<CompositionListRequests>,
@@ -2448,6 +2454,7 @@ impl BackendController {
             self_improvement_project_gen: AtomicU64::new(0),
             self_improvement_export_gen: AtomicU64::new(0),
             work_items_req_seq: AtomicU64::new(0),
+            resolved_inbox_seq: AtomicU64::new(0),
             settings_order: Default::default(),
             quota_requests: Default::default(),
             composition_lists: Default::default(),
@@ -6096,6 +6103,17 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+        });
+    }
+
+    pub fn refresh_resolved_inbox(&self) {
+        let Some((client, generation)) = self.tagged_client() else {
+            return;
+        };
+        let request_seq = self.resolved_inbox_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            refresh_resolved_inbox_and_emit(&client, generation, request_seq, &tx).await;
         });
     }
 
@@ -12362,6 +12380,25 @@ async fn refresh_snapshot_and_emit(
     tx: &async_channel::Sender<BackendMsg>,
 ) {
     refresh_connection_snapshot(client, rt_slot, tx, None).await;
+}
+
+async fn refresh_resolved_inbox_and_emit(
+    client: &DeskClient,
+    generation: u64,
+    request_seq: u64,
+    tx: &async_channel::Sender<BackendMsg>,
+) {
+    let result = client
+        .list_resolved_inbox(50)
+        .await
+        .map_err(|err| err.to_string());
+    let _ = tx
+        .send(BackendMsg::ResolvedInboxLoaded {
+            generation,
+            request_seq,
+            result,
+        })
+        .await;
 }
 
 async fn refresh_connection_snapshot(

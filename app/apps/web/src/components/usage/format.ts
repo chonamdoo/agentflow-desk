@@ -156,13 +156,22 @@ export function shiftDay(day: string, n: number): string {
 }
 
 export const PROVIDER_NAMES: Record<string, string> = {
-  claude: "Claude",
-  codex: "Codex",
-  agy: "Antigravity (agy)",
   opencode: "OpenCode",
   cursor: "Cursor",
   gemini: "Gemini CLI",
 };
+
+export function resolveProviderDisplayName(
+  providerId: string,
+  descriptors?: readonly { readonly id: string; readonly displayName?: string }[],
+): string {
+  const matched = descriptors?.find((p) => p.id === providerId)?.displayName;
+  if (matched) return matched;
+  return (
+    (Object.hasOwn(PROVIDER_NAMES, providerId) ? PROVIDER_NAMES[providerId] : undefined) ??
+    providerId
+  );
+}
 
 export function isFiveHourWindow(windowId: string) {
   return ["5h", "five_hour", "5-hour"].includes(windowId.trim().toLowerCase());

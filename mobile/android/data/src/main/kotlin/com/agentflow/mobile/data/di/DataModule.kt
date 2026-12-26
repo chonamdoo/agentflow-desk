@@ -42,6 +42,7 @@ import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
 import com.agentflow.mobile.data.repository.EstopRepositoryImpl
 import com.agentflow.mobile.data.repository.HostConnectionRepositoryImpl
 import com.agentflow.mobile.data.repository.HostModeRepositoryImpl
+import com.agentflow.mobile.data.repository.LiveSurfaceRepositoryImpl
 import com.agentflow.mobile.data.repository.QaRepositoryImpl
 import com.agentflow.mobile.data.repository.RoomRepositoryImpl
 import com.agentflow.mobile.data.repository.SharedPrefsGenUiHoldArchive
@@ -71,6 +72,7 @@ import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.EstopRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostModeRepository
+import com.agentflow.mobile.domain.repository.LiveSurfaceRepository
 import com.agentflow.mobile.domain.repository.PersonalAssistRepository
 import com.agentflow.mobile.domain.repository.QaRepository
 import com.agentflow.mobile.domain.repository.QaResumeStore
@@ -261,4 +263,8 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindAfParityRepository(impl: AfParityRepositoryImpl): AfParityRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindLiveSurfaceRepository(impl: LiveSurfaceRepositoryImpl): LiveSurfaceRepository
 }

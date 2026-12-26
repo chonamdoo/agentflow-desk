@@ -328,13 +328,26 @@ export const enShell = {
   "diff.restoreFileConfirm": "Restore",
   "transcript.latest": "Latest",
   "workItems.aiTodos.title": "AI to-do {done}/{total}",
+  "workItems.aiTodos.cleared": "AI plan was cleared.",
   "workItems.myTodos.title": "My to-dos",
   "workItems.reopen": "Reopen",
+  "workItems.meta.pinned": "Pinned",
+  "workItems.meta.humanProtected": "Protected",
+  "workItems.meta.lastEditor.human": "Edited by human",
+  "workItems.meta.lastEditor.agent": "Edited by agent",
+  "workItems.meta.lastEditor.system": "Edited by system",
   "workItems.error.readOnly": "You can't add or change to-dos in read-only mode.",
   "workItems.error.revisionConflict":
     "This to-do was changed somewhere else first. Loaded the latest list. ({code})",
+  "workItems.error.humanProtected":
+    "This to-do is protected by a human and can't be overwritten by the agent. ({code})",
+  "workItems.error.terminalLocked":
+    "This to-do is locked in a terminal state and can't be changed by the agent. ({code})",
+  "workItems.error.idempotencyMismatch":
+    "The same request key was reused with different content. ({code})",
   "workItems.error.unmetDependencies":
     "Prerequisite to-dos are still open. Loaded the latest list. ({code})",
+  "workItems.error.limitExceeded": "The session to-do row limit has been reached. ({code})",
   "workItems.error.terminalRevivalBlocked":
     "This to-do is already finished and can't be changed. Loaded the latest list. ({code})",
   "workItems.error.duplicate": "Duplicate to-do request was rejected. ({code})",

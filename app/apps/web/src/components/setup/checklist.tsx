@@ -302,7 +302,7 @@ export function SetupChecklist() {
             <span />
           )}
         </div>
-        {id === "claude" && c?.installed && <ClaudeSupportRow />}
+        {c?.sdkRequired === true && c.installed && <ClaudeSupportRow />}
         {registeredIds.includes(id) && c?.installed ? (
           <ProviderCliUpdateRow providerId={id} installed={c.installed} />
         ) : null}
