@@ -363,7 +363,7 @@ struct ProjectChooser: View {
     }
 }
 
-private struct AddProjectForm: View {
+struct AddProjectForm: View {
     private enum PendingAction: Equatable {
         case empty
         case localFolder
@@ -381,6 +381,19 @@ private struct AddProjectForm: View {
     let connection: ConnectionStore
     let onRefresh: () -> Void
     let onOpen: (String) -> Void
+
+    init(
+        store: ProjectsStore,
+        connection: ConnectionStore,
+        onRefresh: @escaping () -> Void,
+        onOpen: @escaping (String) -> Void
+    ) {
+        self.store = store
+        self.connection = connection
+        self.onRefresh = onRefresh
+        self.onOpen = onOpen
+    }
+
     @State private var name = ""
     @State private var parentDir = ""
     @State private var showingParentDir = false
