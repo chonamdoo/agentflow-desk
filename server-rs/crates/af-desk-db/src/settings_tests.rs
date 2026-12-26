@@ -798,3 +798,165 @@ fn legacy_on_disk_auto_failover_keys_preserved_on_read_without_runtime_restorati
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn workflow_defaults_provider_and_steps_follow_provider_registry() {
+    let dir = temp_dir("workflow-provider-registry");
+    let file = dir.join("settings.json");
+    let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+    for provider in af_protocol::providers::ProviderId::ALL {
+        let updated = db
+            .patch_settings_json(
+                &dir,
+                &json!({
+                    "af": {
+                        "workflowDefaults": {
+                            "wf-reg": {
+                                "provider": provider.id(),
+                                "model": "model-1",
+                                "effort": "high",
+                                "steps": {
+                                    "plan": {
+                                        "provider": provider.id(),
+                                        "model": "model-plan",
+                                        "effort": "medium"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }),
+            )
+            .expect("registered provider must save");
+        assert_eq!(
+            updated["af"]["workflowDefaults"]["wf-reg"]["provider"],
+            json!(provider.id())
+        );
+        assert_eq!(
+            updated["af"]["workflowDefaults"]["wf-reg"]["steps"]["plan"]["provider"],
+            json!(provider.id())
+        );
+        for alias in provider.registration().aliases {
+            let updated = db
+                .patch_settings_json(
+                    &dir,
+                    &json!({
+                        "af": {
+                            "workflowDefaults": {
+                                "wf-reg": {
+                                    "provider": alias,
+                                    "steps": {
+                                        "plan": { "provider": alias }
+                                    }
+                                }
+                            }
+                        }
+                    }),
+                )
+                .expect("registered provider alias must save");
+            assert_eq!(
+                updated["af"]["workflowDefaults"]["wf-reg"]["provider"],
+                json!(provider.id())
+            );
+            assert_eq!(
+                updated["af"]["workflowDefaults"]["wf-reg"]["steps"]["plan"]["provider"],
+                json!(provider.id())
+            );
+        }
+    }
+
+    for invalid in ["never-registered", "cursor", "gemini", "", "   ", "../evil"] {
+        let err = db
+            .patch_settings_json(
+                &dir,
+                &json!({
+                    "af": {
+                        "workflowDefaults": {
+                            "wf-reg": { "provider": invalid }
+                        }
+                    }
+                }),
+            )
+            .expect_err("unregistered workflow provider must fail");
+        assert!(
+            matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    ..
+                }
+            ),
+            "{invalid}: {err:?}"
+        );
+        let step_err = db
+            .patch_settings_json(
+                &dir,
+                &json!({
+                    "af": {
+                        "workflowDefaults": {
+                            "wf-reg": {
+                                "steps": { "plan": { "provider": invalid } }
+                            }
+                        }
+                    }
+                }),
+            )
+            .expect_err("unregistered step provider must fail");
+        assert!(
+            matches!(
+                step_err,
+                DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    ..
+                }
+            ),
+            "step {invalid}: {step_err:?}"
+        );
+    }
+
+    let mut seeded = serde_json::Map::new();
+    for provider in af_protocol::providers::ProviderId::ALL {
+        seeded.insert(
+            format!("wf-{}", provider.id()),
+            json!({
+                "provider": provider.id(),
+                "steps": { "build": { "provider": provider.id() } }
+            }),
+        );
+    }
+    seeded.insert(
+        "wf-unknown".to_string(),
+        json!({
+            "provider": "never-registered",
+            "steps": { "build": { "provider": "never-registered" } }
+        }),
+    );
+    fs::write(
+        &file,
+        json!({ "version": 1, "af": { "workflowDefaults": seeded } }).to_string(),
+    )
+    .expect("seed workflow defaults");
+    let view = try_read_settings_json(&dir).expect("read sanitized workflow defaults");
+    for provider in af_protocol::providers::ProviderId::ALL {
+        let key = format!("wf-{}", provider.id());
+        assert_eq!(
+            view["af"]["workflowDefaults"][&key]["provider"],
+            json!(provider.id())
+        );
+        assert_eq!(
+            view["af"]["workflowDefaults"][&key]["steps"]["build"]["provider"],
+            json!(provider.id())
+        );
+    }
+    assert_eq!(
+        view["af"]["workflowDefaults"]["wf-unknown"]["provider"],
+        Value::Null
+    );
+    assert_eq!(
+        view["af"]["workflowDefaults"]["wf-unknown"]["steps"]["build"]["provider"],
+        Value::Null
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

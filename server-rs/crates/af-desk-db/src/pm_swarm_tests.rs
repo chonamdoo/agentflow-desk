@@ -209,3 +209,55 @@ fn pm_plan_revision_invalidates_previous_approval() {
         .expect_err("previous approval must be cleared even with same sha");
     assert_eq!(code_of(&err), "plan_not_approved");
 }
+
+#[test]
+fn pm_swarm_pinned_provider_accepts_valid_slugs_and_rejects_malformed_ids() {
+    let db = open_memory();
+    for (idx, provider) in ["claude", "codex", "agy", "acme-coder", "provider-4"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut input = make_plan_slice(
+            &format!("slice-p-{idx}"),
+            "plan-p",
+            "sha-p",
+            &format!("req-p-{idx}"),
+            0,
+        );
+        input.pinned_provider = provider.to_string();
+        let created = db
+            .create_pm_swarm_slice(input)
+            .unwrap_or_else(|err| panic!("expected {provider} accepted: {err:?}"));
+        assert_eq!(created.pinned_provider, provider);
+    }
+
+    let too_long = "a".repeat(64);
+    for bad in [
+        "",
+        " ",
+        "../evil",
+        "CLAUDE",
+        "bad_id",
+        "-leading",
+        "has space",
+        too_long.as_str(),
+    ] {
+        let mut input = make_plan_slice("slice-bad", "plan-bad", "sha-bad", "req-bad", 0);
+        input.pinned_provider = bad.to_string();
+        let err = db
+            .create_pm_swarm_slice(input)
+            .expect_err("malformed provider must fail");
+        assert_eq!(code_of(&err), "invalid_pinned_provider", "{bad:?}");
+        let sql_err = db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, \
+                 declared_owned_paths_json, authorized_estop_epoch, start_attempted, request_id, \
+                 pinned_provider, pinned_model, created_at, updated_at) \
+                 VALUES ('raw-bad', 'proj-a', 'single', 'draft', 'user', '[]', 0, 0, 'raw-req', ?1, 'm', 't', 't')",
+                [bad],
+            )?;
+            Ok(())
+        });
+        assert!(sql_err.is_err(), "SQLite CHECK must reject {bad:?}");
+    }
+}

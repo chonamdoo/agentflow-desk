@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use af_protocol::image_engines::ImageEngine;
+use af_protocol::providers::ProviderId;
 use chrono::DateTime;
 use serde_json::{Map, Value, json};
 
@@ -184,7 +185,7 @@ fn is_valid_model_ref(entry: &Value) -> bool {
 }
 
 fn is_valid_workflow_provider(raw: &str) -> bool {
-    matches!(raw, "claude" | "codex") || raw.eq_ignore_ascii_case("claude-code")
+    ProviderId::resolve(raw).is_some()
 }
 
 pub(crate) fn validate_settings_versions(settings: &Value) -> Result<(), DbError> {
@@ -197,6 +198,18 @@ pub(crate) fn validate_settings_versions(settings: &Value) -> Result<(), DbError
         )));
     }
     Ok(())
+}
+
+fn normalize_workflow_provider_field(obj: &mut Map<String, Value>) {
+    if let Some(raw) = obj.get("provider").and_then(Value::as_str)
+        && let Some(resolved) = ProviderId::resolve(raw)
+        && raw != resolved.id()
+    {
+        obj.insert(
+            "provider".to_string(),
+            Value::String(resolved.id().to_string()),
+        );
+    }
 }
 
 pub(crate) fn normalize_workflow_defaults_providers_in_place(settings: &mut Value) {
@@ -212,10 +225,13 @@ pub(crate) fn normalize_workflow_defaults_providers_in_place(settings: &mut Valu
         let Some(obj) = entry.as_object_mut() else {
             continue;
         };
-        if let Some(raw) = obj.get("provider").and_then(Value::as_str)
-            && raw.eq_ignore_ascii_case("claude-code")
-        {
-            obj.insert("provider".to_string(), Value::String("claude".to_string()));
+        normalize_workflow_provider_field(obj);
+        if let Some(steps) = obj.get_mut("steps").and_then(Value::as_object_mut) {
+            for step in steps.values_mut() {
+                if let Some(step_obj) = step.as_object_mut() {
+                    normalize_workflow_provider_field(step_obj);
+                }
+            }
         }
     }
 }
@@ -829,6 +845,37 @@ fn validate_af_contract(val: &Value, allow_map_null_deletes: bool) -> Result<(),
                 return Err(invalid_patch(format!(
                     "Invalid af.workflowDefaults.{key}.effort"
                 )));
+            }
+            if let Some(steps) = w.get("steps") {
+                for (step_key, step_val) in
+                    require_object(steps, &format!("af.workflowDefaults.{key}.steps"))?
+                {
+                    if allow_map_null_deletes && step_val.is_null() {
+                        continue;
+                    }
+                    let step_path = format!("af.workflowDefaults.{key}.steps.{step_key}");
+                    let step = require_object(step_val, &step_path)?;
+                    if let Some(provider) = step.get("provider")
+                        && !provider.is_null()
+                        && !provider.as_str().is_some_and(is_valid_workflow_provider)
+                    {
+                        return Err(invalid_patch(format!("Invalid {step_path}.provider")));
+                    }
+                    if let Some(model) = step.get("model")
+                        && !model.is_null()
+                        && model.as_str().is_none_or(|s| js_trimmed_str(s).is_empty())
+                    {
+                        return Err(invalid_patch(format!(
+                            "{step_path}.model must be a non-empty string or null"
+                        )));
+                    }
+                    if let Some(effort) = step.get("effort")
+                        && !effort.is_null()
+                        && !effort.as_str().is_some_and(is_valid_reasoning_effort)
+                    {
+                        return Err(invalid_patch(format!("Invalid {step_path}.effort")));
+                    }
+                }
             }
         }
     }
@@ -1661,6 +1708,36 @@ fn sanitize_token_saver(root: &mut Map<String, Value>) {
     }
 }
 
+fn sanitize_workflow_default_entry(w_obj: &mut Map<String, Value>) {
+    if let Some(provider) = w_obj.get("provider")
+        && !provider.is_null()
+    {
+        match provider.as_str().and_then(ProviderId::resolve) {
+            Some(resolved) => {
+                let canonical = resolved.id();
+                if provider.as_str() != Some(canonical) {
+                    w_obj.insert("provider".to_string(), Value::String(canonical.into()));
+                }
+            }
+            None => {
+                w_obj.insert("provider".to_string(), Value::Null);
+            }
+        }
+    }
+    if let Some(model) = w_obj.get("model")
+        && !model.is_null()
+        && model.as_str().is_none_or(|s| js_trimmed_str(s).is_empty())
+    {
+        w_obj.insert("model".to_string(), Value::Null);
+    }
+    if let Some(effort) = w_obj.get("effort")
+        && !effort.is_null()
+        && !effort.as_str().is_some_and(is_valid_reasoning_effort)
+    {
+        w_obj.insert("effort".to_string(), Value::Null);
+    }
+}
+
 fn sanitize_af_sections(root: &mut Map<String, Value>) {
     let Some(af) = root.get_mut("af") else {
         return;
@@ -1687,30 +1764,19 @@ fn sanitize_af_sections(root: &mut Map<String, Value>) {
                 let Some(w_obj) = entry.as_object_mut() else {
                     return false;
                 };
-                if let Some(provider) = w_obj.get("provider")
-                    && !provider.is_null()
-                {
-                    match provider.as_str() {
-                        Some("claude" | "codex") => {}
-                        Some(raw) if raw.eq_ignore_ascii_case("claude-code") => {
-                            w_obj.insert("provider".to_string(), Value::String("claude".into()));
-                        }
-                        _ => {
-                            w_obj.insert("provider".to_string(), Value::Null);
-                        }
+                sanitize_workflow_default_entry(w_obj);
+                if let Some(steps) = w_obj.get_mut("steps") {
+                    if let Some(steps_map) = steps.as_object_mut() {
+                        steps_map.retain(|_, step_val| {
+                            let Some(step_obj) = step_val.as_object_mut() else {
+                                return false;
+                            };
+                            sanitize_workflow_default_entry(step_obj);
+                            true
+                        });
+                    } else {
+                        w_obj.remove("steps");
                     }
-                }
-                if let Some(model) = w_obj.get("model")
-                    && !model.is_null()
-                    && model.as_str().is_none_or(|s| js_trimmed_str(s).is_empty())
-                {
-                    w_obj.insert("model".to_string(), Value::Null);
-                }
-                if let Some(effort) = w_obj.get("effort")
-                    && !effort.is_null()
-                    && !effort.as_str().is_some_and(is_valid_reasoning_effort)
-                {
-                    w_obj.insert("effort".to_string(), Value::Null);
                 }
                 true
             });
