@@ -48,12 +48,8 @@ struct ChannelPreview {
 }
 
 private extension View {
-    func channelPrimaryAction(_ palette: AgentFlowPalette) -> some View {
-        buttonStyle(.borderedProminent)
-            .buttonBorderShape(.roundedRectangle(radius: AgentFlowRadius.sm))
-            .controlSize(.large)
-            .tint(palette.accent)
-            .foregroundStyle(palette.actionInk)
+    func channelPrimaryAction() -> some View {
+        buttonStyle(AchromaticPrimaryButtonStyle(fillsWidth: false))
     }
 }
 
@@ -146,7 +142,7 @@ struct ChannelManagementPreview: View {
             .foregroundStyle(palette.fg)
         }
         .font(.subheadline)
-        .tint(palette.accent)
+        .tint(palette.action)
     }
 
     private var panel: some View {
@@ -199,9 +195,9 @@ struct ChannelManagementPreview: View {
                         Button("예시 연결 해제") {
                             preview.finishDisconnect()
                             dismiss()
-                        }.channelPrimaryAction(AgentFlowPalette.resolved(for: scheme))
+                        }.channelPrimaryAction()
                     } else {
-                        Button("미리보기 완료") { dismiss() }.channelPrimaryAction(AgentFlowPalette.resolved(for: scheme))
+                        Button("미리보기 완료") { dismiss() }.channelPrimaryAction()
                     }
                 }
             }
@@ -220,7 +216,7 @@ struct ChannelManagementPreview: View {
                 Text(verbatim: account.transportLabelKo)
             }
             HStack {
-                Button("연결 테스트 안내") { testing.toggle() }.buttonStyle(.bordered).controlSize(.large)
+                Button("연결 테스트 안내") { testing.toggle() }.buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
                 Spacer()
                 Button { preview.requestDisconnect() } label: {
                     Text("연결 해제")
@@ -247,7 +243,7 @@ struct TicketPreview: View {
                 }
                 Spacer()
                 Button(preview.ticketVisible ? "예시 티켓 폐기" : "발급 미리보기") { preview.ticketVisible.toggle() }
-                    .buttonStyle(.bordered).controlSize(.large).font(.footnote.weight(.semibold))
+                    .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false)).font(.footnote.weight(.semibold))
             }
             .padding(AgentFlowSpace.u3_5).agentFlowCard(elevated: false, cornerRadius: AgentFlowRadius.md)
             if preview.ticketVisible {
@@ -274,7 +270,7 @@ struct InboundPreview: View {
                     Text("주소와 서명은 데스크톱에서 확인하세요.").font(.caption).foregroundStyle(AgentFlowPalette.resolved(for: scheme).fg2)
                 }
                 Spacer()
-                Button("연결 찾기") { find(current) }.buttonStyle(.bordered).controlSize(.large)
+                Button("연결 찾기") { find(current) }.buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
             }
             Divider()
             if let current {
@@ -329,12 +325,12 @@ private struct MessagePreview: View {
                 Button("메시지 미리보기") {
                     focused = nil
                     preview.preview(.message)
-                }.buttonStyle(.bordered)
+                }.buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
                 Spacer()
                 Button("허용 여부 확인") {
                     focused = nil
                     preview.preview(.unverified)
-                }.channelPrimaryAction(AgentFlowPalette.resolved(for: scheme))
+                }.channelPrimaryAction()
             }
             .controlSize(.large).font(.footnote.weight(.semibold)).disabled(!preview.input.ready)
             switch preview.result {

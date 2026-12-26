@@ -24,8 +24,7 @@ public struct SwarmPlanSection: View {
             title: "병렬 계획을 거절할까요?",
             message: "이 계획은 실행되지 않아요. 필요하면 PM에게 새 계획을 요청할 수 있어요.",
             primaryLabel: "거절",
-            secondaryLabel: "닫기",
-            isDestructive: true
+            secondaryLabel: "닫기"
         )
     }
 
@@ -267,7 +266,7 @@ public struct SwarmPlanSection: View {
             Button("거절") {
                 requestRejectConfirmation(for: batch)
             }
-            .buttonStyle(DangerButtonStyle())
+            .buttonStyle(SurfaceSecondaryButtonStyle())
             .disabled(isDisabled)
             .accessibilityIdentifier("swarm-plan-reject-\(batch.batchId)")
         }

@@ -313,7 +313,7 @@ private struct PersonalDeviceHeaderSectionView: View, Equatable {
 
     private var refreshButton: some View {
         Button(slice.isLoading ? "불러오는 중..." : "상태 새로고침", action: onRefresh)
-            .buttonStyle(.bordered)
+            .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
             .disabled(slice.isLoading)
             .frame(minHeight: 44)
             .accessibilityIdentifier("personal-device-refresh")
@@ -323,7 +323,7 @@ private struct PersonalDeviceHeaderSectionView: View, Equatable {
         Button(slice.isPresenceOnline ? "기기 조회 수신 끄기" : "기기 조회 수신 켜기") {
             onTogglePresence(!slice.isPresenceOnline)
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(AchromaticPrimaryButtonStyle(fillsWidth: false))
         .frame(minHeight: 44)
         .accessibilityIdentifier("personal-device-presence-toggle")
     }
@@ -400,7 +400,7 @@ private struct PersonalQueriesSectionView: View, Equatable {
                     .fixedSize(horizontal: false, vertical: true)
                 if slice.calendarAuth == .notDetermined {
                     Button("캘린더 권한 확인", action: onRequestCalendarAccess)
-                        .buttonStyle(.bordered)
+                        .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
                         .frame(minHeight: 44)
                         .accessibilityIdentifier("personal-calendar-request-auth")
                 }
@@ -503,24 +503,24 @@ private struct PersonalQueriesSectionView: View, Equatable {
             Button("공유 범위 미리보기") {
                 onPrepareCalendar(request)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(AchromaticPrimaryButtonStyle(fillsWidth: false))
             .disabled(slice.isSubmitting || !slice.calendarAuth.canReadBusyIntervals)
             .frame(minHeight: 44)
         case .contactSelected:
             Button("연락처 1명 선택") {
                 onSelectContact(request)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(AchromaticPrimaryButtonStyle(fillsWidth: false))
             .disabled(slice.isSubmitting)
             .frame(minHeight: 44)
         }
     }
 
     private func denyQueryButton(_ request: PersonalDevicePendingRequest) -> some View {
-        Button("거절", role: .destructive) {
+        Button("거절") {
             onDenyQuery(request)
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
         .disabled(slice.isSubmitting)
         .frame(minHeight: 44)
         .accessibilityIdentifier("personal-query-deny-\(request.requestId)")
@@ -593,7 +593,7 @@ private struct PersonalActionsSectionView: View, Equatable {
                             Button(label) {
                                 onReviewAction(action)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(AchromaticPrimaryButtonStyle(fillsWidth: false))
                             .disabled(slice.busyActionId == action.actionId)
                             .frame(minHeight: 44)
                             .accessibilityIdentifier("personal-action-review-\(action.actionId)")
@@ -601,7 +601,7 @@ private struct PersonalActionsSectionView: View, Equatable {
                             Button("실행 결과 확인") {
                                 onReviewAction(action)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(AchromaticPrimaryButtonStyle(fillsWidth: false))
                             .disabled(slice.busyActionId == action.actionId)
                             .frame(minHeight: 44)
                             .accessibilityIdentifier("personal-action-reconcile-\(action.actionId)")
@@ -609,7 +609,7 @@ private struct PersonalActionsSectionView: View, Equatable {
                             Button("변경 기록 보기") {
                                 onReviewAction(action)
                             }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
                             .frame(minHeight: 44)
                             .accessibilityIdentifier("personal-action-audit-\(action.actionId)")
                         }
@@ -651,7 +651,7 @@ private struct PersonalWebHandoffSectionView: View, Equatable {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Button(slice.isRefreshing ? "서버 상태 확인 중..." : "서버 인계 상태 다시 확인", action: onRefreshStatus)
-                    .buttonStyle(.bordered)
+                    .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
                     .disabled(slice.isRefreshing)
                     .frame(minHeight: 44)
                     .accessibilityIdentifier("personal-web-handoff-refresh")
@@ -718,11 +718,11 @@ public struct PersonalConsentPreviewSheet: View {
 
                     VStack(spacing: AgentFlowSpace.u2) {
                         Button(isSubmitting ? "전달 중..." : "최소 범위 공유 승인", action: onConfirm)
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(AchromaticPrimaryButtonStyle())
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .disabled(isSubmitting)
-                        Button("요청 거절", role: .destructive, action: onDeny)
-                            .buttonStyle(.bordered)
+                        Button("요청 거절", action: onDeny)
+                            .buttonStyle(SurfaceSecondaryButtonStyle())
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .disabled(isSubmitting)
                     }
@@ -824,7 +824,7 @@ private struct PersonalActionReviewSheet: View {
                             detail: "승인 직후 자동 실행되지 않습니다. 내용을 확인한 뒤 직접 실행하세요."
                         )
                         Button(isBusy ? "실행 중..." : "외부 작업 실행", action: onExecute)
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(AchromaticPrimaryButtonStyle())
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .disabled(isBusy || isLoadingDetail)
                             .accessibilityIdentifier("personal-action-execute-button")
@@ -838,7 +838,7 @@ private struct PersonalActionReviewSheet: View {
                         TextField("외부 결과 ID (선택)", text: $providerResultId)
                             .textFieldStyle(.roundedBorder)
                         Button(isBusy ? "확인 중..." : "실행 결과 확인", action: onReconcile)
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(AchromaticPrimaryButtonStyle())
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .disabled(isBusy)
                             .accessibilityIdentifier("personal-action-reconcile-button")
@@ -847,11 +847,11 @@ private struct PersonalActionReviewSheet: View {
                             .textFieldStyle(.roundedBorder)
                         VStack(spacing: AgentFlowSpace.u2) {
                             Button(isBusy ? "확인 중..." : "생체 확인 후 승인", action: onApprove)
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(AchromaticPrimaryButtonStyle())
                                 .frame(maxWidth: .infinity, minHeight: 44)
                                 .disabled(isBusy || isLoadingDetail || action.previewSummaryLines.isEmpty)
-                            Button("거절", role: .destructive, action: onReject)
-                                .buttonStyle(.bordered)
+                            Button("거절", action: onReject)
+                                .buttonStyle(SurfaceSecondaryButtonStyle())
                                 .frame(maxWidth: .infinity, minHeight: 44)
                                 .disabled(isBusy)
                         }
@@ -859,7 +859,7 @@ private struct PersonalActionReviewSheet: View {
 
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                         Button(isLoadingAudit ? "기록 불러오는 중..." : "변경 기록 조회", action: onLoadAudit)
-                            .buttonStyle(.bordered)
+                            .buttonStyle(SurfaceSecondaryButtonStyle())
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .disabled(isLoadingAudit)
                             .accessibilityIdentifier("personal-action-load-audit")

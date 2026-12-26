@@ -388,7 +388,7 @@ public struct GenUiFrameView: View {
                             .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(isSelected ? palette.s3 : palette.s2))
                             .overlay(
                                 RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
-                                    .strokeBorder(isSplitChoice ? palette.needs.opacity(AgentFlowOpacity.muted) : Color.clear, lineWidth: AgentFlowBorder.hairline)
+                                    .strokeBorder(isSplitChoice ? palette.line2 : Color.clear, lineWidth: AgentFlowBorder.hairline)
                             )
                         }
                         .buttonStyle(.plain)

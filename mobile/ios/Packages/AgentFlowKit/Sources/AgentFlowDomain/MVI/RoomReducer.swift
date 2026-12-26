@@ -78,6 +78,7 @@ public struct RoomDetailState: Sendable, Equatable {
     public var hasMoreMessages: Bool
     public var nextBeforeSeq: String?
     public var isLoadingOlderMessages: Bool
+    public var olderMessagesLoadFailed = false
     public var draftsByRoomId: [String: RoomComposerDraft]
     public var sendingRoomIds: Set<String>
     public var stoppingRoomIds: Set<String>
@@ -352,6 +353,7 @@ public struct RoomDetailReducer: MviReducer {
                 next.hasMoreMessages = false
                 next.nextBeforeSeq = nil
                 next.isLoadingOlderMessages = false
+                next.olderMessagesLoadFailed = false
                 next.loadOlderRequestToken += 1
                 next.activeLoadOlderRequestToken = nil
                 next.pendingBotHandoff = nil
@@ -488,6 +490,7 @@ public struct RoomDetailReducer: MviReducer {
             let token = next.loadOlderRequestToken
             next.activeLoadOlderRequestToken = token
             next.isLoadingOlderMessages = true
+            next.olderMessagesLoadFailed = false
             next.errorMessage = nil
             return ReduceResult(
                 state: next,
@@ -526,7 +529,8 @@ public struct RoomDetailReducer: MviReducer {
             }
             next.activeLoadOlderRequestToken = nil
             next.isLoadingOlderMessages = false
-            next.errorMessage = message
+            next.olderMessagesLoadFailed = true
+            if UserFacingCopy.isConnectionErrorMessage(message) { next.errorMessage = message }
             return ReduceResult(state: next)
 
         case .updateComposer(let text):

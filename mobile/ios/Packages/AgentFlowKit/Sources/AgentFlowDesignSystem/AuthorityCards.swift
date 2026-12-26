@@ -186,10 +186,7 @@ public struct CopyTextButton: View {
                 .padding(.vertical, AgentFlowSpace.u1)
                 .background(shape.fill(palette.s2))
                 .overlay(
-                    shape.strokeBorder(
-                        copied ? palette.done.opacity(0.45) : palette.line,
-                        lineWidth: AgentFlowBorder.hairline
-                    )
+                    shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
                 )
                 .frame(minWidth: AgentFlowLayout.controlMinHeight, minHeight: AgentFlowLayout.controlMinHeight)
                 .contentShape(Rectangle())

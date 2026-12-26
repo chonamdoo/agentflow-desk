@@ -842,8 +842,7 @@ private struct SettingsDisconnectContent: View {
                 title: "이 기기를 연결 해제할까요?",
                 message: "이 모바일 기기의 연결만 해제합니다. 호스트 CLI 로그인과 계정은 유지됩니다.",
                 primaryLabel: "연결 해제",
-                secondaryLabel: "취소",
-                isDestructive: true
+                secondaryLabel: "취소"
             ) : nil,
             onPrimary: {
                 confirmingDisconnect = false

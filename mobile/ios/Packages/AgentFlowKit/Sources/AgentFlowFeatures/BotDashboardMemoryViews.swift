@@ -1651,7 +1651,7 @@ public struct BotDashboardSectionView: View {
                 }
                 Button("취소", role: .cancel) { pendingConfirmation = nil }
             case .deleteDashboard(let capturedBotId):
-                Button("대시보드 삭제", role: .destructive) {
+                Button("대시보드 삭제") {
                     pendingConfirmation = nil
                     Task {
                         await viewModel.deleteDashboard(
@@ -1663,7 +1663,7 @@ public struct BotDashboardSectionView: View {
                 }
                 Button("취소", role: .cancel) { pendingConfirmation = nil }
             case .revokeDashboard(let capturedBotId):
-                Button("접근 영구 철회", role: .destructive) {
+                Button("접근 영구 철회") {
                     pendingConfirmation = nil
                     Task {
                         await viewModel.revokeDashboard(
@@ -1688,7 +1688,7 @@ public struct BotDashboardSectionView: View {
                 }
                 Button("취소", role: .cancel) { pendingConfirmation = nil }
             case .replaceDraft(let question):
-                Button("기존 초안 덮어쓰기", role: .destructive) {
+                Button("기존 초안 덮어쓰기") {
                     pendingConfirmation = nil
                     Task {
                         if let result = await viewModel.applyStarterQuestion(
@@ -2205,7 +2205,7 @@ public struct BotDetailWorkspaceSheet: View {
             ) { action in
                 switch action {
                 case .revokePage(let page):
-                    Button("문서 접근 철회", role: .destructive) {
+                    Button("문서 접근 철회") {
                         pendingConfirmation = nil
                         Task {
                             await viewModel.revokePage(
@@ -2217,7 +2217,7 @@ public struct BotDetailWorkspaceSheet: View {
                     }
                     Button("취소", role: .cancel) { pendingConfirmation = nil }
                 case .forgetMemory(let note):
-                    Button("기억 철회", role: .destructive) {
+                    Button("기억 철회") {
                         pendingConfirmation = nil
                         Task {
                             await viewModel.forgetMemoryNote(
@@ -2898,7 +2898,7 @@ public struct BotPageBundleViewerSheet: View {
                 ),
                 presenting: pendingRevokePage
             ) { page in
-                Button("접근 철회", role: .destructive) {
+                Button("접근 철회") {
                     pendingRevokePage = nil
                     Task {
                         await viewModel.revokePage(

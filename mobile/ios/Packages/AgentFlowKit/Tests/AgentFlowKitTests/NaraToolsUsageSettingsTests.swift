@@ -83,16 +83,14 @@ final class NaraToolsUsageSettingsTests: XCTestCase {
             title: "컴퓨터 삭제",
             message: "첫 번째 알럿",
             primaryLabel: "삭제",
-            secondaryLabel: "취소",
-            isDestructive: true
+            secondaryLabel: "취소"
         )
         let second = NaraAlertModel(
             id: "settings-disconnect-confirm",
             title: "연결 해제",
             message: "두 번째 알럿",
             primaryLabel: "해제",
-            secondaryLabel: "취소",
-            isDestructive: true
+            secondaryLabel: "취소"
         )
         XCTAssertTrue(coordinator.presentAlert(first))
         XCTAssertFalse(coordinator.presentAlert(second))
@@ -117,8 +115,7 @@ final class NaraToolsUsageSettingsTests: XCTestCase {
             title: "연결 해제",
             message: "재시도 대상",
             primaryLabel: "해제",
-            secondaryLabel: "취소",
-            isDestructive: true
+            secondaryLabel: "취소"
         )
         XCTAssertTrue(coordinator.presentAlert(first))
         var callerTrigger = true

@@ -573,22 +573,11 @@ public struct WorkingCardView: View {
     @ViewBuilder
     private func headerActionButton(palette: AgentFlowPalette) -> some View {
         switch model.state {
-        case .running:
+        case .running, .late:
             if let onStop {
                 WorkingCompactButton(
                     title: WorkingCopyCatalog.stopLabel,
                     glyph: .workingStop,
-                    isDanger: false,
-                    action: onStop
-                )
-                .accessibilityIdentifier("working-card-stop")
-            }
-        case .late:
-            if let onStop {
-                WorkingCompactButton(
-                    title: WorkingCopyCatalog.stopLabel,
-                    glyph: .workingStop,
-                    isDanger: true,
                     action: onStop
                 )
                 .accessibilityIdentifier("working-card-stop")
@@ -598,7 +587,6 @@ public struct WorkingCardView: View {
                 WorkingCompactButton(
                     title: WorkingCopyCatalog.retryLabel,
                     glyph: .workingRetry,
-                    isDanger: false,
                     action: onRetry
                 )
                 .accessibilityIdentifier("working-card-retry")
@@ -607,8 +595,7 @@ public struct WorkingCardView: View {
             if model.hasExpandableContent {
                 WorkingCompactButton(
                     title: isExpanded ? WorkingCopyCatalog.hideDetailsLabel : WorkingCopyCatalog.showDetailsLabel,
-                    glyph: isExpanded ? .workingChevronUp : .workingChevronDown,
-                    isDanger: false
+                    glyph: isExpanded ? .workingChevronUp : .workingChevronDown
                 ) {
                     withAnimation(reduceMotion ? nil : AgentFlowMotion.quickSpring) {
                         isExpanded.toggle()
@@ -621,7 +608,6 @@ public struct WorkingCardView: View {
                 WorkingCompactButton(
                     title: WorkingCopyCatalog.stopLabel,
                     glyph: .workingStop,
-                    isDanger: false,
                     action: onStop
                 )
             }
@@ -762,8 +748,7 @@ public struct WorkingCardView: View {
 
                         WorkingCompactButton(
                             title: copiedFeedback ? WorkingCopyCatalog.copiedLabel : WorkingCopyCatalog.copyLabel,
-                            glyph: copiedFeedback ? .workingCheck : .workingCopy,
-                            isDanger: false
+                            glyph: copiedFeedback ? .workingCheck : .workingCopy
                         ) {
                             copyCommandToClipboard(command)
                             onCopyCommand?(command)
@@ -863,17 +848,14 @@ public struct WorkingCardView: View {
 
     private func headerBackgroundColor(palette: AgentFlowPalette) -> Color {
         switch model.state {
-        case .late: return palette.needs.opacity(0.10)
-        case .failed: return palette.failed.opacity(0.10)
         case .done: return palette.sunk
-        case .running, .waiting, .stopped: return palette.s1
+        case .running, .waiting, .stopped, .late, .failed: return palette.s1
         }
     }
 
     private func headerBottomBorderColor(palette: AgentFlowPalette) -> Color? {
         switch model.state {
-        case .late: return palette.needs.opacity(0.28)
-        case .failed: return palette.failed.opacity(0.28)
+        case .late, .failed: return palette.line
         default: return nil
         }
     }
@@ -964,8 +946,7 @@ public struct WorkingRoomStackView: View {
                     }
                     .padding(.horizontal, AgentFlowSpace.u2_5)
                     .padding(.vertical, AgentFlowLegacySpace.v3)
-                    .background(Capsule(style: .continuous).fill(palette.running.opacity(0.13)))
-                    .overlay(Capsule(style: .continuous).strokeBorder(palette.running.opacity(0.38), lineWidth: AgentFlowBorder.hairline))
+                    .background(Capsule(style: .continuous).fill(palette.s2))
                 }
 
                 Spacer(minLength: AgentFlowSpace.u1)
@@ -974,7 +955,6 @@ public struct WorkingRoomStackView: View {
                     WorkingCompactButton(
                         title: WorkingCopyCatalog.roomStopButtonLabel(activeCount: activeCount),
                         glyph: .workingStop,
-                        isDanger: false,
                         action: onStopAll
                     )
                     .accessibilityIdentifier("working-room-stop-all")
@@ -1013,34 +993,25 @@ private struct WorkingCompactButton: View {
     @Environment(\.colorScheme) private var colorScheme
     let title: String
     let glyph: DsGlyph
-    let isDanger: Bool
     let action: () -> Void
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-        let foreground = isDanger ? palette.failed : palette.fg
-        let fill = isDanger ? palette.failed.opacity(0.14) : palette.s2
-        let border = isDanger ? palette.failed.opacity(0.38) : palette.line2
 
         Button(action: action) {
             HStack(spacing: AgentFlowLegacySpace.v5) {
-                DsGlyphView(glyph, size: AgentFlowComponentSize.iconSm, color: foreground)
+                DsGlyphView(glyph, size: AgentFlowComponentSize.iconSm, color: palette.fg)
                 Text(title)
                     .font(AgentFlowFont.xxs.weight(.semibold))
-                    .foregroundStyle(foreground)
+                    .foregroundStyle(palette.fg)
                     .lineLimit(1)
                     .fixedSize()
             }
             .padding(.horizontal, AgentFlowSpace.u2_5)
             .frame(minHeight: 28)
-            .background(shape.fill(fill))
-            .overlay {
-                if !isDanger {
-                    TopHighlightOverlay(cornerRadius: AgentFlowRadius.md, color: palette.hl)
-                }
-            }
-            .overlay(shape.strokeBorder(border, lineWidth: AgentFlowBorder.hairline))
+            .background(shape.fill(palette.s2))
+            .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }

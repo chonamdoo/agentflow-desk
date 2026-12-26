@@ -39,6 +39,8 @@ public enum NaraCopy {
     public static let closeAction = "닫기"
     public static let backAction = "뒤로"
     public static let retryAction = "다시 시도"
+    public static let scrollToEnd = "맨 아래로"
+    public static let loadingConversation = "이전 대화를 불러오는 중"
     public static let quoteAction = "골라서 말하기"
     public static let insertAction = "넣기"
     public static let noValue = "아직 값이 없어요"
@@ -133,22 +135,19 @@ public struct NaraAlertModel: Identifiable, Equatable, Sendable {
     public let message: String
     public let primaryLabel: String
     public let secondaryLabel: String?
-    public let isDestructive: Bool
 
     public init(
         id: String,
         title: String,
         message: String,
         primaryLabel: String,
-        secondaryLabel: String? = nil,
-        isDestructive: Bool = false
+        secondaryLabel: String? = nil
     ) {
         self.id = id
         self.title = title
         self.message = message
         self.primaryLabel = primaryLabel
         self.secondaryLabel = secondaryLabel
-        self.isDestructive = isDestructive
     }
 
     public var buttonCount: Int {
@@ -511,13 +510,8 @@ public struct NaraAlert: View {
                     }
                     .buttonStyle(SurfaceSecondaryButtonStyle())
                 }
-                if model.isDestructive {
-                    Button(model.primaryLabel, action: onPrimary)
-                        .buttonStyle(DangerButtonStyle())
-                } else {
-                    Button(model.primaryLabel, action: onPrimary)
-                        .buttonStyle(AchromaticPrimaryButtonStyle())
-                }
+                Button(model.primaryLabel, action: onPrimary)
+                    .buttonStyle(AchromaticPrimaryButtonStyle())
             }
         }
         .padding(AgentFlowSpace.u4)
@@ -685,81 +679,103 @@ public enum NaraNoteTone: Sendable, Equatable {
 
 public struct NaraNote: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isInsideNaraCard) private var isEmbedded
     private let message: String
     private let reason: String?
     private let tone: NaraNoteTone
+    private let systemImage: String?
     private let actionTitle: String?
     private let actionIdentifier: String?
     private let onAction: (() -> Void)?
+    private let onDismiss: (() -> Void)?
 
     public init(
         message: String,
         reason: String? = nil,
         tone: NaraNoteTone = .neutral,
+        systemImage: String? = nil,
         actionTitle: String? = nil,
         actionIdentifier: String? = nil,
-        onAction: (() -> Void)? = nil
+        onAction: (() -> Void)? = nil,
+        onDismiss: (() -> Void)? = nil
     ) {
         self.message = message
         self.reason = reason
         self.tone = tone
+        self.systemImage = systemImage
         self.actionTitle = actionTitle
         self.actionIdentifier = actionIdentifier
         self.onAction = onAction
+        self.onDismiss = onDismiss
     }
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-        let iconName = tone == .failed ? "exclamationmark.triangle" : "info.circle"
-        let iconColor = tone == .failed ? palette.failed : palette.fg3
-        HStack(spacing: AgentFlowSpace.u2) {
-            Image(systemName: iconName)
-                .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
-                .foregroundStyle(iconColor)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                Text(message)
-                    .font(AgentFlowFont.xxs.weight(.semibold))
-                    .foregroundStyle(palette.fg)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let reason, !reason.isEmpty {
-                    Text(reason)
-                        .font(AgentFlowFont.xxxs)
-                        .foregroundStyle(palette.fg3)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: AgentFlowSpace.u1)
-            if let actionTitle, let onAction {
-                let button = Button(action: onAction) {
-                    Text(actionTitle)
+        if isEmbedded {
+            row(palette: palette)
+                .frame(maxWidth: .infinity, minHeight: AgentFlowSpace.u7, alignment: .leading)
+        } else {
+            let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+            row(palette: palette)
+                .padding(AgentFlowSpace.u3)
+                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
+                .background(shape.fill(palette.s1))
+                .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+        }
+    }
+
+    private func row(palette: AgentFlowPalette) -> some View {
+        let iconSize = isEmbedded ? AgentFlowComponentSize.iconMd : AgentFlowComponentSize.iconLg
+        let gap = isEmbedded ? AgentFlowSpace.u2 : AgentFlowSpace.u3
+        let embeddedTitleColor = tone == .failed ? palette.failed : palette.fg3
+        return HStack(spacing: AgentFlowSpace.u2) {
+            HStack(alignment: .top, spacing: gap) {
+                Image(systemName: systemImage ?? (tone == .failed ? "exclamationmark.triangle" : "info.circle"))
+                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
+                    .foregroundStyle(tone == .failed ? palette.failed : palette.fg3)
+                    .frame(width: iconSize, height: iconSize)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                    Text(message)
                         .font(AgentFlowFont.xxs.weight(.semibold))
-                        .foregroundStyle(palette.fg)
-                        .padding(.horizontal, AgentFlowSpace.u3)
-                        .frame(minHeight: AgentFlowComponentSize.controlMd)
-                        .background(
-                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                .fill(palette.s2)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
-                        )
+                        .foregroundStyle(isEmbedded ? embeddedTitleColor : palette.fg)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let reason, !reason.isEmpty {
+                        Text(reason)
+                            .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            if let actionTitle, let onAction {
+                actionButton(actionTitle, palette: palette, action: onAction)
+            }
+            if let onDismiss {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                        .foregroundStyle(palette.fg3)
+                        .frame(width: AgentFlowLayout.controlMinHeight, height: AgentFlowLayout.controlMinHeight)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(TactilePillButtonStyle())
-                if let actionIdentifier {
-                    button.accessibilityIdentifier(actionIdentifier)
-                } else {
-                    button
-                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(NaraCopy.closeAction)
             }
         }
-        .padding(.horizontal, AgentFlowSpace.u3)
-        .padding(.vertical, AgentFlowSpace.u2)
-        .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
-        .background(shape.fill(palette.hov))
+    }
+
+    @ViewBuilder
+    private func actionButton(_ title: String, palette: AgentFlowPalette, action: @escaping () -> Void) -> some View {
+        let button = Button(title, action: action)
+            .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
+            .fixedSize()
+        if let actionIdentifier {
+            button.accessibilityIdentifier(actionIdentifier)
+        } else {
+            button
+        }
     }
 }
 
@@ -840,7 +856,7 @@ public struct NaraStop: View {
             .disabled(isStopping)
             .alert(NaraCopy.stopAllConfirmTitle, isPresented: $confirmingAll) {
                 Button(NaraCopy.cancelFallback, role: .cancel) {}
-                Button(NaraCopy.stopAllAction, role: .destructive, action: onStop)
+                Button(NaraCopy.stopAllAction, action: onStop)
             } message: {
                 Text(NaraCopy.stopAllConfirmDetail)
             }

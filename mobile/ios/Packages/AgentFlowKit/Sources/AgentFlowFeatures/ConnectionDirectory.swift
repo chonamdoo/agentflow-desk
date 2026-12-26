@@ -553,9 +553,9 @@ private struct ChannelBrowser: View {
     private var browseActions: some View {
         HStack(spacing: AgentFlowSpace.u2) {
             Button("연결 관리") { filters = .management }
-                .buttonStyle(.bordered)
+                .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
             NavigationLink("MCP 추가") { ChannelGuide.manual }
-                .buttonStyle(.bordered)
+                .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
             Button { revision += 1 } label: {
                 Image(systemName: "arrow.clockwise")
                     .frame(minWidth: AgentFlowComponentSize.composerButton, minHeight: AgentFlowComponentSize.composerButton)

@@ -29,8 +29,7 @@ final class NaraShellAndPartsTests: XCTestCase {
             title: NaraCopy.stopAllConfirmTitle,
             message: NaraCopy.stopAllConfirmDetail,
             primaryLabel: NaraCopy.stopAllAction,
-            secondaryLabel: NaraCopy.cancelFallback,
-            isDestructive: true
+            secondaryLabel: NaraCopy.cancelFallback
         )
         XCTAssertTrue(router.sheetCoordinator.presentAlert(alert))
         XCTAssertFalse(router.sheetCoordinator.presentAlert(alert))
