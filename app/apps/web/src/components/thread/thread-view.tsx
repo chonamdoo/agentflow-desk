@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
 import { reportAccountUnavailable } from "@/components/composer/account-unavailable";
 import { SessionComposer } from "@/components/composer/composer";
+import { NaraRun } from "@/components/nara";
 import type { HomeProjectInterceptDecision } from "@/components/orchestration/home-project-request-controller";
 import { ArchivedRoleNotice, isArchivedRole } from "@/components/orchestration/start-fresh";
 import { Button } from "@/components/ui/button";
@@ -125,7 +126,7 @@ function FollowupChips({
               focus();
             }
           }}
-          className="h-7 max-w-64 truncate rounded-full border border-border bg-card/70 px-3 text-xs text-muted-foreground shadow-xs transition-colors hover:border-primary/40 hover:bg-primary/[0.06] hover:text-foreground"
+          className="nara-focus-inset h-7 max-w-64 truncate rounded-[var(--r-pill)] bg-[var(--s2)] px-3 text-xs text-[var(--fg2)] transition-colors hover:bg-[var(--s3)] hover:text-[var(--fg)]"
         >
           {s.label ?? s.prompt}
         </button>
@@ -367,21 +368,23 @@ export function ThreadView({
                 className="mx-auto w-full max-w-[46rem] px-3 pb-2 sm:px-6"
                 data-testid="subagent-wait-strip"
               >
-                <div className="flex items-center gap-2 rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3 py-1.5 text-2xs shadow-[var(--lift-1)]">
-                  <span
-                    className="size-1.5 shrink-0 rounded-full bg-[var(--running,var(--status-running))]"
-                    aria-hidden="true"
+                <div className="rounded-[var(--r-lg)] bg-[var(--card)] px-2.5 py-1 shadow-[var(--lift-1)]">
+                  <NaraRun
+                    state="running"
+                    sentence={`Waiting on ${runningSubagents
+                      .slice(0, 3)
+                      .map((s) => s.description || s.agentType || "Subagent")
+                      .join(", ")}${
+                      runningSubagents.length > 3 ? ` +${runningSubagents.length - 3}` : ""
+                    }`}
+                    timeLabel=""
+                    subtasks={runningSubagents.map((s) => ({
+                      id: s.id,
+                      owner: s.agentType || "Subagent",
+                      summary: s.description || "Running",
+                      state: "running",
+                    }))}
                   />
-                  <span className="min-w-0 flex-1 truncate text-[var(--fg2,var(--foreground))]">
-                    Waiting on{" "}
-                    <strong className="font-medium text-[var(--fg,var(--foreground))]">
-                      {runningSubagents
-                        .slice(0, 3)
-                        .map((s) => s.description || s.agentType || "Subagent")
-                        .join(", ")}
-                      {runningSubagents.length > 3 ? ` +${runningSubagents.length - 3}` : ""}
-                    </strong>
-                  </span>
                 </div>
               </div>
             )}
@@ -408,25 +411,26 @@ export function ThreadView({
                     <>
                       {pinnedQuestion ? (
                         <div
+                          data-part="ask"
+                          data-state="waiting"
                           className={cn(
-                            "flex items-center gap-[var(--s2u)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_9%,var(--s1,var(--card)))] px-[var(--s3_5u)] py-[var(--s2u)] text-xs",
-                            pinnedBanner &&
-                              "border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)]",
+                            "flex items-center gap-[var(--s2u)] bg-[var(--card)] px-[var(--s3_5u)] py-[var(--s2u)] text-xs",
+                            pinnedBanner && "border-b border-[var(--line)]",
                           )}
                           data-testid="pinned-question-strip"
                         >
-                          <MessageCircleQuestion className="size-3.5 shrink-0 text-[var(--needs,var(--status-waiting))]" />
-                          <span className="shrink-0 font-semibold text-[var(--needs,var(--status-waiting))]">
+                          <MessageCircleQuestion className="size-3.5 shrink-0 text-[var(--needs)]" />
+                          <span className="shrink-0 font-semibold text-[var(--needs)]">
                             Replying to:
                           </span>
-                          <span className="min-w-0 flex-1 truncate text-[var(--fg,var(--foreground))]">
+                          <span className="min-w-0 flex-1 truncate text-[var(--fg)]">
                             {pinnedQuestion.questions[0]?.question}
                           </span>
                           <button
                             type="button"
                             aria-label="Dismiss pinned question"
                             onClick={() => setDismissedRequestId(pinnedQuestion.requestId)}
-                            className="inline-flex size-5 shrink-0 items-center justify-center rounded-md text-[var(--fg3,var(--muted-foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))]"
+                            className="nara-focus-inset inline-flex size-5 shrink-0 items-center justify-center rounded-[var(--r-sm)] text-[var(--fg3)] transition-colors hover:bg-[var(--hov)] hover:text-[var(--fg)]"
                           >
                             <X className="size-3" />
                           </button>

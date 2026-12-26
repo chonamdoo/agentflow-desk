@@ -114,7 +114,9 @@ export function AccountUnavailableNotice({ sessionId }: { sessionId: string }) {
   return (
     <div
       role="alert"
-      className="flex flex-wrap items-center justify-end gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s2u)] text-sm"
+      data-part="note"
+      data-tone="failed"
+      className="flex flex-wrap items-center justify-end gap-[var(--s2u)] rounded-[var(--r-lg)] bg-[var(--card)] px-[var(--s3u)] py-[var(--s2u)] text-sm shadow-[var(--lift-1)]"
     >
       <span className="min-w-0 basis-full break-keep sm:flex-1 sm:basis-0">
         {t(noneOn ? "account.none" : "account.unavailable")}

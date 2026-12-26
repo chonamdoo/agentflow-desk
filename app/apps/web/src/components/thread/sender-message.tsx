@@ -73,7 +73,7 @@ export function SenderMessage({
       data-testid="sender-message"
       data-sender={from}
       className={cn(
-        "border-shimmer max-w-[80%] min-w-0 rounded-2xl rounded-br-md bg-primary/[0.035] px-3.5 pt-2 pb-2.5",
+        "border-shimmer max-w-[80%] min-w-0 rounded-[var(--r-lg)] bg-[var(--s2)] px-3.5 pt-2 pb-2.5",
         !reducedMotion && "animate-border-shimmer",
       )}
     >

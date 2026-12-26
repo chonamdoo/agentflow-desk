@@ -22,6 +22,7 @@ import {
 import { useState } from "react";
 import { toast } from "sonner";
 import { StatusDot } from "@/components/common/status-dot";
+import { NaraRow } from "@/components/nara";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
@@ -181,12 +182,14 @@ export function TriageCard({ item }: { item: InboxItem }) {
 
   return (
     <div
-      className="ds-amber-rim ds-card-enter overflow-hidden rounded-[var(--r-xl,16px)] bg-[var(--s1,var(--card))]"
+      data-part="ask"
+      data-state={open ? "waiting" : "done"}
+      className="ds-card-enter overflow-hidden rounded-[var(--r-xl)] bg-[var(--card)] shadow-[var(--lift-2)]"
       data-testid="triage-card"
     >
-      <div className="flex items-center gap-2 border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_20%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_7%,transparent)] px-4 py-2 text-2xs">
-        <Filter className="size-3.5 text-[var(--needs,var(--status-waiting))]" />
-        <span className="font-semibold tracking-[0.085em] text-[var(--needs,var(--status-waiting))] uppercase">
+      <div className="flex items-center gap-2 border-b border-[var(--line)] bg-[var(--s2)] px-4 py-2 text-2xs">
+        <Filter className="size-3.5 text-[var(--needs)]" />
+        <span className="font-semibold tracking-[0.085em] text-[var(--needs)] uppercase">
           Should I take this on?
         </span>
         <span
@@ -231,29 +234,27 @@ export function TriageCard({ item }: { item: InboxItem }) {
               <AlertTriangle className="size-3.5 shrink-0" />
               <span>Matching work is already running</span>
             </div>
-            <div className="lst">
+            <div className="space-y-1">
               {activeConflict.map((work) => (
-                <div key={work.id} className="lrow py-2">
-                  <span className="g flex items-center justify-center">
-                    <StatusDot tone={work.status === "running" ? "running" : "waiting"} />
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate t-ui text-[var(--fg)]">{work.purpose}</div>
-                    <div className="mt-0.5 font-mono text-3xs text-[var(--fg4)]">
-                      {work.workKey} · {work.status}
-                    </div>
-                  </div>
-                  {work.sessionId && (
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      className="shrink-0 text-[var(--ember)]"
-                      onClick={() => work.sessionId && openSession(work.sessionId)}
-                    >
-                      Open session
-                    </Button>
-                  )}
-                </div>
+                <NaraRow
+                  key={work.id}
+                  state={work.status === "running" ? "running" : "waiting"}
+                  leading={<StatusDot tone={work.status === "running" ? "running" : "waiting"} />}
+                  title={work.purpose}
+                  subtitle={`${work.workKey} · ${work.status}`}
+                  trailing={
+                    work.sessionId ? (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        className="nara-focus-inset shrink-0 text-[var(--fg2)] hover:text-[var(--fg)]"
+                        onClick={() => work.sessionId && openSession(work.sessionId)}
+                      >
+                        Open session
+                      </Button>
+                    ) : undefined
+                  }
+                />
               ))}
             </div>
             {forcing ? (

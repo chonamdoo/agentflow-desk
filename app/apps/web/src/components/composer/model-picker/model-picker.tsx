@@ -366,7 +366,7 @@ export function ModelPicker({
                 type="button"
                 data-testid="model-picker-connect-shortcut"
                 onClick={() => navigateToConnection("setup")}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium text-primary outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/50"
+                className="nara-focus-inset inline-flex items-center gap-1 rounded-[var(--r-md)] px-2 py-1 font-medium text-[var(--fg)] outline-none hover:bg-[var(--hov)]"
               >
                 Connect provider <ArrowRight className="size-3" aria-hidden />
               </button>
