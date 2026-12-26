@@ -304,8 +304,12 @@ fun LimitNoticeDialog(
         )
     }
     if (sheetController != null) {
-        LaunchedEffect(sheetController, spec) {
-            sheetController.openAlert(spec)
+        var opened by remember(sheetController, spec) { mutableStateOf(false) }
+        val activeAlert = sheetController.activeAlert
+        LaunchedEffect(sheetController, spec, activeAlert) {
+            if (!opened && activeAlert == null) {
+                opened = sheetController.openAlert(spec)
+            }
         }
         DisposableEffect(sheetController, spec) {
             onDispose {

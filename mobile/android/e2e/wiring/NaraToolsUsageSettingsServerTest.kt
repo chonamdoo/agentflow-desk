@@ -8,6 +8,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
@@ -24,8 +25,11 @@ import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
+import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.EvidenceListScreen
+import com.agentflow.mobile.ui.screens.GeneralServerSettingsSection
 import com.agentflow.mobile.ui.screens.UsageScreen
+import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import dagger.Lazy
 import java.io.File
 import kotlinx.coroutines.runBlocking
@@ -38,6 +42,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -116,19 +121,25 @@ class NaraToolsUsageSettingsServerTest : WiringServerCase() {
         var openedSession: String? = null
         var authExpired by mutableStateOf(false)
         var reconnected = false
-        var showUsage by mutableStateOf(false)
+        var screen by mutableStateOf(0)
+        val workspaceVm = WorkspaceViewModel(standardWorkspace, DevicePrefs(RuntimeEnvironment.getApplication()))
 
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
-                if (showUsage) {
-                    UsageScreen(
+                when (screen) {
+                    1 -> UsageScreen(
                         state = Loadable.Loaded(usageSnapshot),
                         nowMs = System.currentTimeMillis(),
                         onRetry = {},
-                        onBack = { showUsage = false },
+                        onBack = { screen = 0 },
                     )
-                } else {
-                    EvidenceListScreen(
+                    2 -> GeneralServerSettingsSection(
+                        host = device.host,
+                        workspace = workspaceVm,
+                        writable = true,
+                        reachable = true,
+                    )
+                    else -> EvidenceListScreen(
                         title = "프로젝트",
                         targets = snapshot.evidence,
                         connected = true,
@@ -154,8 +165,17 @@ class NaraToolsUsageSettingsServerTest : WiringServerCase() {
         compose.onNodeWithText(NaraReconnectionCopy.ACTION_RECONNECT).performClick()
         compose.runOnIdle { assertTrue(reconnected) }
 
-        showUsage = true
+        screen = 1
         compose.onNode(hasScrollAction()).performScrollToNode(hasText(NaraPhoneLock.DESKTOP_ONLY_NOTICE))
         compose.onNodeWithText(NaraPhoneLock.DESKTOP_ONLY_NOTICE).assertIsDisplayed()
+
+        screen = 2
+        compose.waitUntil(timeoutMillis = 10_000) {
+            compose.onAllNodesWithText("짧고 핵심만").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("답변 말투").assertIsDisplayed()
+        compose.onNodeWithText("짧고 핵심만").assertIsDisplayed()
+        compose.onNodeWithText("대화 압축").assertIsDisplayed()
+        compose.onNodeWithText("75%").assertIsDisplayed()
     }
 }

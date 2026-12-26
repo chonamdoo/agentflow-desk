@@ -6,9 +6,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,11 +25,13 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -43,7 +42,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agentflow.mobile.BuildConfig
@@ -71,10 +69,8 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraPhoneLock
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AccountFailoverUiState
@@ -104,10 +100,10 @@ import com.agentflow.mobile.ui.BiometricAuthGate
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.LocalMobileMenu
 import com.agentflow.mobile.ui.components.SubscriptionLinks
-import com.agentflow.mobile.viewmodel.ConnectorsUiState
 import com.agentflow.mobile.viewmodel.UpdatesViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.time.LocalTime
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import com.agentflow.mobile.core.model.BotSummary
 
@@ -160,6 +156,7 @@ fun SettingsScreen(
 ) {
     val tokens = AgentFlowTokens.colors
     val sheetController = LocalNaraSheetController.current
+    val settingsScope = rememberCoroutineScope()
     val context = LocalContext.current
     val resolvedUpdates = if (updatesState == null) {
         rememberHiltUpdatesBinding(host)
@@ -666,11 +663,12 @@ fun SettingsScreen(
         AccountDialog(
             close = { account = false },
             onSaveFailure = { sheetSaveError = it },
+            saveScope = settingsScope,
         ) { edit ->
             workspace.apply(host, edit).onSuccess { accountCreated = true; sheetSaveError = null; onLoadAccountFailover() }
         }
     }
-    if (images && host != null) ImageDialog(host, workspace, writable, onSaveFailure = { sheetSaveError = it }) { images = false }
+    if (images && host != null) ImageDialog(host, workspace, writable, onSaveFailure = { sheetSaveError = it }, saveScope = settingsScope) { images = false }
     if (confirmSignOut) {
         val spec = NaraAlertSpec(
             title = "연결을 끊을까요?",
@@ -724,12 +722,14 @@ fun UsageScreen(
     onCloseSettings: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
+    val usageScope = rememberCoroutineScope()
     var editing by rememberSaveable { mutableStateOf(false) }
     var budgetSaveError by remember { mutableStateOf<String?>(null) }
     if (editing && onBudget != null) {
         BudgetDialog(
             close = { editing = false },
             onSaveFailure = { budgetSaveError = it },
+            saveScope = usageScope,
         ) { amount ->
             onBudget(amount).onSuccess {
                 budgetSaveError = null
@@ -999,6 +999,7 @@ internal fun GeneralServerSettingsSection(
     reachable: Boolean,
 ) {
     val tokens = AgentFlowTokens.colors
+    val sectionScope = rememberCoroutineScope()
     var retry by remember(host.id) { mutableStateOf(0) }
     var loaded by remember(host.id) { mutableStateOf<Loadable<DeskGeneralSettings>>(Loadable.Loading) }
     var saveNotice by remember(host.id) { mutableStateOf<String?>(null) }
@@ -1037,14 +1038,6 @@ internal fun GeneralServerSettingsSection(
                     trailing = if (canEdit) "변경" else null,
                     onClick = if (canEdit) ({ editingStyle = true }) else null,
                 )
-                if (!canEdit) {
-                    Text(
-                        text = NaraPhoneLock.DESKTOP_ONLY_NOTICE,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = tokens.fg3,
-                        modifier = Modifier.padding(horizontal = AgentFlowSpacing.s1u),
-                    )
-                }
             }
             val compactLabel = current.autoCompactThresholdPercent?.let { "${it}%" } ?: "모델에 맡기기"
             NaraRow(
@@ -1053,6 +1046,14 @@ internal fun GeneralServerSettingsSection(
                 trailing = if (canEdit) "변경" else null,
                 onClick = if (canEdit) ({ editingCompact = true }) else null,
             )
+            if (!canEdit) {
+                Text(
+                    text = NaraPhoneLock.DESKTOP_ONLY_NOTICE,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = tokens.fg3,
+                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s1u),
+                )
+            }
             Text(
                 text = "자동 압축 비율을 정합니다. 대화 입력창에는 세션 압축 버튼만 둡니다.",
                 style = MaterialTheme.typography.labelMedium,
@@ -1072,6 +1073,7 @@ internal fun GeneralServerSettingsSection(
                     initialCustomText = current.responseStyleCustomText,
                     onDismiss = { editingStyle = false },
                     onSaveFailure = { saveError = it },
+                    saveScope = sectionScope,
                     onSave = { nextPreset, nextCustom ->
                         workspace.apply(host, WorkspaceEdit.ResponseStyle(nextPreset.wire, nextCustom))
                             .onSuccess {
@@ -1089,6 +1091,7 @@ internal fun GeneralServerSettingsSection(
                     initialPercent = current.autoCompactThresholdPercent,
                     onDismiss = { editingCompact = false },
                     onSaveFailure = { saveError = it },
+                    saveScope = sectionScope,
                     onSave = { nextPct ->
                         workspace.apply(host, WorkspaceEdit.AutoCompact(nextPct))
                             .onSuccess {
@@ -1110,38 +1113,48 @@ private fun ResponseStyleSheet(
     initialCustomText: String,
     onDismiss: () -> Unit,
     onSaveFailure: (String) -> Unit,
+    saveScope: CoroutineScope = rememberCoroutineScope(),
     onSave: suspend (ResponseStylePreset, String) -> Result<String>,
 ) {
     var selected by remember { mutableStateOf(initialPreset) }
     var customText by remember { mutableStateOf(initialCustomText) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
+    var active by remember { mutableStateOf(true) }
+    DisposableEffect(Unit) {
+        active = true
+        onDispose { active = false }
+    }
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
+    val currentOnSaveFailure by rememberUpdatedState(onSaveFailure)
     val customValid = selected != ResponseStylePreset.CUSTOM ||
         (customText.trim().isNotEmpty() && customText.length <= ResponseStylePreset.CUSTOM_MAX_CHARS)
     val tokens = AgentFlowTokens.colors
     NaraSheet(
         title = "답변 말투",
         sheetId = "settings-response-style",
-        onDismiss = { if (!busy) onDismiss() },
+        onDismiss = { currentOnDismiss() },
         primaryLabel = if (busy) "저장 중" else "말투 적용",
         primaryEnabled = customValid && !busy,
         onPrimary = {
             if (busy || !customValid) return@NaraSheet
             busy = true
             error = null
-            scope.launch {
+            saveScope.launch {
                 try {
                     val textToSend = if (selected == ResponseStylePreset.CUSTOM) customText.trim() else initialCustomText
                     onSave(selected, textToSend)
-                        .onSuccess { onDismiss() }
+                        .onSuccess { if (active) currentOnDismiss() }
                         .onFailure { err ->
                             val msg = err.message ?: "답변 말투를 저장하지 못했습니다."
-                            error = msg
-                            onSaveFailure(msg)
+                            if (active) {
+                                error = msg
+                            } else {
+                                currentOnSaveFailure(msg)
+                            }
                         }
                 } finally {
-                    busy = false
+                    if (active) busy = false
                 }
             }
         },
@@ -1183,37 +1196,47 @@ private fun AutoCompactSheet(
     initialPercent: Int?,
     onDismiss: () -> Unit,
     onSaveFailure: (String) -> Unit,
+    saveScope: CoroutineScope = rememberCoroutineScope(),
     onSave: suspend (Int?) -> Result<String>,
 ) {
     var autoMode by remember { mutableStateOf(initialPercent == null) }
     var textValue by remember { mutableStateOf(initialPercent?.toString().orEmpty()) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
+    var active by remember { mutableStateOf(true) }
+    DisposableEffect(Unit) {
+        active = true
+        onDispose { active = false }
+    }
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
+    val currentOnSaveFailure by rememberUpdatedState(onSaveFailure)
     val parsedPct = textValue.trim().toIntOrNull()?.takeIf { it in 1..100 }
     val canSave = autoMode || parsedPct != null
     val presets = listOf(50, 60, 70, 80, 90)
     NaraSheet(
         title = "대화 압축",
         sheetId = "settings-auto-compact",
-        onDismiss = { if (!busy) onDismiss() },
+        onDismiss = { currentOnDismiss() },
         primaryLabel = if (busy) "저장 중" else "저장",
         primaryEnabled = canSave && !busy,
         onPrimary = {
             if (busy || !canSave) return@NaraSheet
             busy = true
             error = null
-            scope.launch {
+            saveScope.launch {
                 try {
                     onSave(if (autoMode) null else parsedPct)
-                        .onSuccess { onDismiss() }
+                        .onSuccess { if (active) currentOnDismiss() }
                         .onFailure { err ->
                             val msg = err.message ?: "대화 압축 설정을 저장하지 못했습니다."
-                            error = msg
-                            onSaveFailure(msg)
+                            if (active) {
+                                error = msg
+                            } else {
+                                currentOnSaveFailure(msg)
+                            }
                         }
                 } finally {
-                    busy = false
+                    if (active) busy = false
                 }
             }
         },

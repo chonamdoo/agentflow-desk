@@ -9,8 +9,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollAction
@@ -25,7 +27,10 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPhoneLock
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheetController
@@ -60,7 +65,24 @@ import com.agentflow.mobile.domain.mvi.GlobalHaltUiState
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.domain.mvi.PairingFailure
 import com.agentflow.mobile.domain.mvi.PairingStep
+import com.agentflow.mobile.core.model.ConnectorHealthSummary
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.model.WorkflowRunSummary
+import com.agentflow.mobile.domain.repository.BotFlow
+import com.agentflow.mobile.domain.repository.CatalogTool
+import com.agentflow.mobile.domain.repository.ChannelTicket
+import com.agentflow.mobile.domain.repository.DeskGeneralSettings
+import com.agentflow.mobile.domain.repository.ImageEngine
+import com.agentflow.mobile.domain.repository.InstalledTool
 import com.agentflow.mobile.domain.repository.PairingFailureReason
+import com.agentflow.mobile.domain.repository.ProjectQuery
+import com.agentflow.mobile.domain.repository.ProjectRecord
+import com.agentflow.mobile.domain.repository.TranscriptHit
+import com.agentflow.mobile.domain.repository.Workspace
+import com.agentflow.mobile.domain.repository.WorkspaceEdit
+import com.agentflow.mobile.domain.repository.WorkspacePage
+import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.push.approvalAlertWording
 import com.agentflow.mobile.ui.components.ComposerContextButton
@@ -68,14 +90,18 @@ import com.agentflow.mobile.ui.components.ComposerUsageSource
 import com.agentflow.mobile.ui.screens.AccountFailoverSectionPanel
 import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
 import com.agentflow.mobile.ui.screens.EvidenceListScreen
+import com.agentflow.mobile.ui.screens.GeneralServerSettingsSection
 import com.agentflow.mobile.ui.screens.GlobalHaltScreen
 import com.agentflow.mobile.ui.screens.LimitNoticeDialog
 import com.agentflow.mobile.ui.screens.PairingActions
 import com.agentflow.mobile.ui.screens.PairingScreen
+import com.agentflow.mobile.ui.screens.SettingsIndex
 import com.agentflow.mobile.ui.screens.UsageScreen
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
+import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -83,6 +109,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -423,5 +450,171 @@ class NaraToolsUsageSettingsTest {
         assertTrue(approvalAlertWording(pushEnabled = false).contains("오지 않습니다"))
         assertFalse(approvalAlertWording(pushEnabled = true).contains("오지 않습니다"))
         assertFalse(DevicePrefsState().isQuietNow(java.time.LocalTime.of(12, 0)))
+    }
+
+    @Test
+    fun budgetDialogDismissWhileSavingClosesSheetAndPreservesFailureNote() {
+        val controller = NaraSheetController()
+        val deferred = CompletableDeferred<Result<String>>()
+        var started = false
+        val snapshot = UsageSnapshot(
+            rangeLabel = "오늘",
+            timezone = "Asia/Seoul",
+            billingLabel = "구독",
+            isApiEquivalent = false,
+            totalCostUsd = 1.0,
+            perDayUsd = 1.0,
+            estimatedCostUsd = 1.0,
+            dailyCostUsd = emptyList(),
+            dailyLabels = emptyList(),
+            windows = emptyList(),
+            budgets = emptyList(),
+        )
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost(controller = controller) {
+                    UsageScreen(
+                        state = Loadable.Loaded(snapshot),
+                        nowMs = 1_765_000_000_000L,
+                        onRetry = {},
+                        onBack = {},
+                        onBudget = {
+                            started = true
+                            deferred.await()
+                        },
+                    )
+                }
+            }
+        }
+        compose.onNode(hasScrollAction()).performScrollToNode(hasText("예산 알림"))
+        compose.onNodeWithText("예산 알림").performClick()
+        compose.onNodeWithTag("nara-part-sheet").assertIsDisplayed()
+        compose.onNodeWithText("한도 (USD)").performTextInput("50")
+        compose.waitForIdle()
+        compose.onNode(hasText("저장") and hasAnyAncestor(hasTestTag("nara-part-sheet")))
+            .assertIsEnabled()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitUntil(timeoutMillis = 5_000) {
+            started && compose.onAllNodesWithText("저장 중").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(hasContentDescription("닫기") and hasAnyAncestor(hasTestTag("nara-part-sheet")))
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("nara-part-sheet").assertCountEquals(0)
+        compose.runOnIdle {
+            assertFalse(controller.hasActiveSheet)
+            assertFalse(controller.handleBack())
+            deferred.complete(Result.failure(IllegalStateException("서버 저장 실패")))
+        }
+        compose.waitUntil(timeoutMillis = 5_000) {
+            compose.onAllNodesWithText("예산 알림을 저장하지 못했어요").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("예산 알림을 저장하지 못했어요").assertIsDisplayed()
+        compose.onNodeWithText("서버 저장 실패").assertIsDisplayed()
+    }
+
+    @Test
+    fun limitNoticeDialogWaitsForActiveAlertAndThenDisplays() {
+        val controller = NaraSheetController()
+        controller.openAlert(
+            NaraAlertSpec(
+                title = "기존 알림",
+                body = "먼저 열린 알림",
+                confirmLabel = "확인",
+                onConfirm = {},
+            ),
+        )
+        val providers = ProviderDirectory(persistentListOf(ProviderEntry(ProviderId("claude"), "Claude", usesLogin = true)))
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost(controller = controller) {
+                    LimitNoticeDialog(
+                        notice = DeskRealtimeEvent.ProviderLimitReached(
+                            sessionId = "s-1",
+                            projectId = "p-1",
+                            provider = "claude",
+                            model = null,
+                            accountId = "c1",
+                            accountLabel = "계정 1",
+                            resetsAt = "12:00",
+                            allBackupsLimited = false,
+                            recommendedBackupAccountId = null,
+                            recommendedBackupAccountLabel = null,
+                            message = "limit reached",
+                            lastPrompt = null,
+                            timestampEpochMs = 1_765_000_000_000L,
+                        ),
+                        providers = providers,
+                        onOpenSettings = {},
+                        onDismiss = {},
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText("기존 알림").assertIsDisplayed()
+        compose.runOnIdle { controller.dismissAlert() }
+        compose.waitForIdle()
+        compose.onNodeWithText("Claude 구독 한도에 도달했습니다").assertIsDisplayed()
+    }
+
+    @Test
+    fun generalServerSettingsShowsDesktopOnlyNoticeForUnknownPresetWhenReadOnly() {
+        val host = HostProfile(
+            id = "desk",
+            displayName = "Desk",
+            baseUrl = "https://desk.tail9f.ts.net",
+            transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+            isActive = true,
+        )
+        val fakeWorkspace = object : Workspace {
+            override suspend fun record(host: HostProfile, project: String, query: ProjectQuery): Result<ProjectRecord> =
+                Result.failure(UnsupportedOperationException())
+            override suspend fun catalog(host: HostProfile): Result<List<CatalogTool>> = Result.success(emptyList())
+            override suspend fun installs(host: HostProfile): Result<List<InstalledTool>> = Result.success(emptyList())
+            override suspend fun connectors(host: HostProfile): Result<List<ConnectorHealthSummary>> = Result.success(emptyList())
+            override suspend fun tickets(host: HostProfile): Result<List<ChannelTicket>> = Result.success(emptyList())
+            override suspend fun flowRuns(host: HostProfile): Result<List<WorkflowRunSummary>> = Result.success(emptyList())
+            override suspend fun flows(host: HostProfile, bot: String): Result<List<BotFlow>> = Result.success(emptyList())
+            override suspend fun imageEngines(host: HostProfile): Result<List<ImageEngine>> = Result.success(emptyList())
+            override suspend fun generalSettings(host: HostProfile): Result<DeskGeneralSettings> =
+                Result.success(DeskGeneralSettings(responseStylePreset = "future_unknown", responseStyleCustomText = "", autoCompactThresholdPercent = 80))
+            override suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?): Result<WorkspacePage<TranscriptHit>> =
+                Result.success(WorkspacePage(emptyList(), null))
+            override suspend fun archive(host: HostProfile, project: String, cursor: String?): Result<WorkspacePage<ProjectSessionSummary>> =
+                Result.success(WorkspacePage(emptyList(), null))
+            override suspend fun vision(host: HostProfile, project: String): Result<String> = Result.success("")
+            override suspend fun edit(host: HostProfile, change: WorkspaceEdit): Result<String> =
+                Result.failure(UnsupportedOperationException())
+        }
+        val vm = WorkspaceViewModel(fakeWorkspace, DevicePrefs(RuntimeEnvironment.getApplication()))
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                GeneralServerSettingsSection(
+                    host = host,
+                    workspace = vm,
+                    writable = false,
+                    reachable = true,
+                )
+            }
+        }
+        compose.waitUntil(timeoutMillis = 5_000) {
+            compose.onAllNodesWithText("80%").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("대화 압축").assertIsDisplayed()
+        compose.onNodeWithText("80%").assertIsDisplayed()
+        compose.onNodeWithText(NaraPhoneLock.DESKTOP_ONLY_NOTICE).assertIsDisplayed()
+        compose.onAllNodesWithText("답변 말투").assertCountEquals(0)
+    }
+
+    @Test
+    fun settingsIndexShowsFullModelsSubtitleAt320dp() {
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                SettingsIndex(query = "", update = {}, onClose = {}, open = {})
+            }
+        }
+        compose.onNode(hasScrollAction()).performScrollToNode(hasText("모델 · 계정"))
+        compose.onNodeWithText("모델 · 계정").assertIsDisplayed()
+        compose.onNodeWithText("프로바이더, 연결 계정과 CLI 업데이트, 이미지와 보조 모델").assertIsDisplayed()
     }
 }

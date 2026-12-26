@@ -30,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
+import androidx.compose.material3.MaterialTheme
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.nara.NaraForm
@@ -53,6 +54,7 @@ import com.agentflow.mobile.ui.components.LocalProviderDirectory
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.time.LocalTime
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 
@@ -151,18 +153,44 @@ internal fun SettingsIndex(
             pages.forEach { page ->
                 item(key = page.name) {
                     val tokens = AgentFlowTokens.colors
-                    NaraRow(
-                        title = page.title,
-                        subtitle = page.detail,
-                        leading = {
-                            Icon(
-                                imageVector = page.icon,
-                                contentDescription = null,
-                                tint = tokens.fg3,
+                    if (page == SettingsPage.MODELS) {
+                        Column(Modifier.fillMaxWidth()) {
+                            NaraRow(
+                                title = page.title,
+                                leading = {
+                                    Icon(
+                                        imageVector = page.icon,
+                                        contentDescription = null,
+                                        tint = tokens.fg3,
+                                    )
+                                },
+                                onClick = { open(page) },
                             )
-                        },
-                        onClick = { open(page) },
-                    )
+                            Text(
+                                text = page.detail,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tokens.fg3,
+                                modifier = Modifier.padding(
+                                    start = AgentFlowSpacing.s9u,
+                                    end = AgentFlowSpacing.s2u,
+                                    bottom = AgentFlowSpacing.s1_5u,
+                                ),
+                            )
+                        }
+                    } else {
+                        NaraRow(
+                            title = page.title,
+                            subtitle = page.detail,
+                            leading = {
+                                Icon(
+                                    imageVector = page.icon,
+                                    contentDescription = null,
+                                    tint = tokens.fg3,
+                                )
+                            },
+                            onClick = { open(page) },
+                        )
+                    }
                 }
             }
         }
@@ -204,6 +232,7 @@ private fun PreferenceDialog(
     enabled: Boolean,
     close: () -> Unit,
     onSaveFailure: ((String) -> Unit)? = null,
+    saveScope: CoroutineScope = rememberCoroutineScope(),
     save: suspend () -> Result<String>,
     content: @Composable (Boolean) -> Unit,
 ) {
@@ -215,21 +244,21 @@ private fun PreferenceDialog(
         onDispose { active = false }
     }
     val currentOnSaveFailure by rememberUpdatedState(onSaveFailure)
-    val scope = rememberCoroutineScope()
+    val currentClose by rememberUpdatedState(close)
     NaraSheet(
         title = title,
         sheetId = "settings-pref:$title",
-        onDismiss = { if (!busy) close() },
+        onDismiss = { currentClose() },
         primaryLabel = if (busy) "저장 중" else "저장",
         primaryEnabled = enabled && !busy,
         onPrimary = {
             if (busy) return@NaraSheet
             busy = true
             error = null
-            scope.launch {
+            saveScope.launch {
                 try {
                     save()
-                        .onSuccess { if (active) close() }
+                        .onSuccess { if (active) currentClose() }
                         .onFailure { err ->
                             val msg = err.message ?: "저장하지 못했습니다."
                             if (active) {
@@ -239,7 +268,7 @@ private fun PreferenceDialog(
                             }
                         }
                 } finally {
-                    busy = false
+                    if (active) busy = false
                 }
             }
         },
@@ -258,11 +287,12 @@ private fun PreferenceDialog(
 internal fun BudgetDialog(
     close: () -> Unit,
     onSaveFailure: ((String) -> Unit)? = null,
+    saveScope: CoroutineScope = rememberCoroutineScope(),
     save: suspend (Double) -> Result<String>,
 ) {
     var amount by rememberSaveable { mutableStateOf("") }
     val value = amount.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }
-    PreferenceDialog("예산 알림", value != null, close, onSaveFailure, { save(requireNotNull(value)) }) { busy ->
+    PreferenceDialog("예산 알림", value != null, close, onSaveFailure, saveScope, { save(requireNotNull(value)) }) { busy ->
         Text("전체 프로젝트의 일일 알림 한도입니다. 80%부터 경고합니다. 기존 모바일 알림은 이 값으로 변경됩니다.")
         OutlinedTextField(amount, { amount = it }, Modifier.fillMaxWidth(), singleLine = true, enabled = !busy,
             label = { Text("한도 (USD)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -274,12 +304,13 @@ internal fun BudgetDialog(
 internal fun AccountDialog(
     close: () -> Unit,
     onSaveFailure: ((String) -> Unit)? = null,
+    saveScope: CoroutineScope = rememberCoroutineScope(),
     save: suspend (WorkspaceEdit.Account) -> Result<String>,
 ) {
     val providers = LocalProviderDirectory.current.entries
     var provider by rememberSaveable { mutableStateOf<String?>(null) }
     var name by rememberSaveable { mutableStateOf("") }
-    PreferenceDialog("계정 추가", provider != null && name.isNotBlank(), close, onSaveFailure, { save(WorkspaceEdit.Account(ProviderId(requireNotNull(provider)), name)) }) { busy ->
+    PreferenceDialog("계정 추가", provider != null && name.isNotBlank(), close, onSaveFailure, saveScope, { save(WorkspaceEdit.Account(ProviderId(requireNotNull(provider)), name)) }) { busy ->
         AccountFields(providers, provider, name, busy, onProvider = { provider = it }, onName = { name = it })
     }
 }
@@ -320,6 +351,7 @@ internal fun ImageDialog(
     workspace: WorkspaceViewModel,
     writable: Boolean,
     onSaveFailure: ((String) -> Unit)? = null,
+    saveScope: CoroutineScope = rememberCoroutineScope(),
     close: () -> Unit,
 ) {
     var engines by remember { mutableStateOf<List<ImageEngine>?>(null) }
@@ -330,7 +362,7 @@ internal fun ImageDialog(
         failure = null
         workspace.imageEngines(host).onSuccess { engines = it }.onFailure { failure = it.message }
     }
-    PreferenceDialog("이미지와 보조 모델", writable && selected != null, close, onSaveFailure,
+    PreferenceDialog("이미지와 보조 모델", writable && selected != null, close, onSaveFailure, saveScope,
         { workspace.apply(host, WorkspaceEdit.Image(requireNotNull(selected))) }) { busy ->
         when {
             failure != null -> NaraRow(failure.orEmpty(), subtitle = "다시 시도", onClick = { retry++ })

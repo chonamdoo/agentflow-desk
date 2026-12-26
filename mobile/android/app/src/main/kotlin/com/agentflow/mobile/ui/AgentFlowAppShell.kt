@@ -1757,18 +1757,18 @@ fun AgentFlowAppShell(
                 )
             }
         }
-    }
 
-    activeLimitNotice?.let { limitNotice ->
-        LimitNoticeDialog(
-            notice = limitNotice,
-            providers = snapshot?.providers ?: ProviderDirectory(),
-            onOpenSettings = {
-                settingsViewModel.dismissLimitNotice()
-                push(AppDestination.Settings())
-            },
-            onDismiss = settingsViewModel::dismissLimitNotice,
-        )
+        activeLimitNotice?.let { limitNotice ->
+            LimitNoticeDialog(
+                notice = limitNotice,
+                providers = snapshot?.providers ?: ProviderDirectory(),
+                onOpenSettings = {
+                    settingsViewModel.dismissLimitNotice()
+                    push(AppDestination.Settings())
+                },
+                onDismiss = settingsViewModel::dismissLimitNotice,
+            )
+        }
     }
 
     if (showCreateRoomSheet) {
