@@ -863,3 +863,103 @@ async fn fourth_provider_emits_all_web_unblock_descriptor_fields_with_safe_defau
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&install.root);
 }
+
+#[tokio::test]
+async fn d20_s3_synthetic_n_accounts_and_fail_closed_login() {
+    let install = Install::existing_before_the_provider_was_registered(NEW, "d20-s3-syn");
+    let srv = install.boot().await;
+    let local = SupportedProvider::SyntheticLocal;
+
+    for idx in 1..=3 {
+        let id = format!("acc-syn-{idx}");
+        let (st, created) = call(
+            srv.port(),
+            Method::POST,
+            "/api/provider-accounts",
+            json!({
+                "id": id,
+                "providerKind": NEW.id(),
+                "label": format!("Synthetic #{idx}"),
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": format!("profiles/{id}"),
+                "enabled": true
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+    }
+
+    let (st_list, list_body) = call(
+        srv.port(),
+        Method::GET,
+        "/api/provider-accounts",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st_list, StatusCode::OK, "{list_body}");
+    let syn_count = list_body["accounts"]
+        .as_array()
+        .expect("accounts")
+        .iter()
+        .filter(|row| row["account"]["providerKind"] == NEW.id())
+        .count();
+    assert!(
+        syn_count >= 3,
+        "expected >=3 synthetic accounts, got {syn_count}"
+    );
+    let caps_by_provider = list_body["accountCapabilitiesByProvider"]
+        .as_object()
+        .expect("accountCapabilitiesByProvider");
+    for provider in [NEW, local] {
+        let wire_caps: af_protocol::ProviderAccountCapabilities =
+            serde_json::from_value(caps_by_provider[provider.id()].clone()).expect("caps");
+        assert_eq!(wire_caps, provider.account_capabilities());
+        assert!(!wire_caps.isolated_multi_profile);
+    }
+
+    let (st_syn_start, syn_start) = call(
+        srv.port(),
+        Method::POST,
+        "/api/provider-accounts/acc-syn-1/login-command",
+        json!({"action": "start", "requestId": "d20-s3-syn-start"}),
+    )
+    .await;
+    assert_eq!(st_syn_start, StatusCode::CONFLICT, "{syn_start}");
+    assert_eq!(
+        syn_start["error"]["code"], "login_unsupported",
+        "{syn_start}"
+    );
+
+    let (st_loc, loc_created) = call(
+        srv.port(),
+        Method::POST,
+        "/api/provider-accounts",
+        json!({
+            "id": "acc-syn-local-1",
+            "providerKind": local.id(),
+            "label": "Synthetic Local #1",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/acc-syn-local-1",
+            "enabled": true
+        }),
+    )
+    .await;
+    assert_eq!(st_loc, StatusCode::CREATED, "{loc_created}");
+    let (st_loc_start, loc_start) = call(
+        srv.port(),
+        Method::POST,
+        "/api/provider-accounts/acc-syn-local-1/login-command",
+        json!({"action": "start", "requestId": "d20-s3-syn-local-start"}),
+    )
+    .await;
+    assert_eq!(st_loc_start, StatusCode::CONFLICT, "{loc_start}");
+    assert_eq!(
+        loc_start["error"]["code"], "login_unsupported",
+        "{loc_start}"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&install.root);
+}

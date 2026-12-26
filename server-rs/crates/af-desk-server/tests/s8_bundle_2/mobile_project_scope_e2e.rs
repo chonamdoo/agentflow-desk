@@ -21,7 +21,7 @@ use af_desk_server::mobile_project_scope::{
 };
 use af_desk_server::server::{ServerState, ShutdownSignals, serve_with_signals};
 use futures_util::{SinkExt, StreamExt, future::join_all};
-use http::{Method, StatusCode};
+use http::{HeaderMap, Method, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
@@ -88,6 +88,27 @@ fn write_phones(data_dir: &Path, port: u16) {
     .expect("write remote-access");
 }
 
+fn test_config(label: &str, port: u16, lock_dir: PathBuf, data_dir: PathBuf) -> Config {
+    Config {
+        host: "127.0.0.1".to_string(),
+        port,
+        token: TEST_TOKEN.to_string(),
+        version: "0.9.0-2616".to_string(),
+        host_mode: HostMode::Normal,
+        attach_port: None,
+        headless_host: true,
+        instance_id: format!("inst-2616-{label}"),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+    }
+}
+
 async fn start_test_server(
     label: &str,
 ) -> (
@@ -120,24 +141,7 @@ async fn start_test_server_prepared(
         .expect("bind");
     let port = listener.local_addr().expect("addr").port();
     write_phones(&data_dir, port);
-    let cfg = Config {
-        host: "127.0.0.1".to_string(),
-        port,
-        token: TEST_TOKEN.to_string(),
-        version: "0.9.0-2616".to_string(),
-        host_mode: HostMode::Normal,
-        attach_port: None,
-        headless_host: true,
-        instance_id: format!("inst-2616-{label}"),
-        legacy_upstream: None,
-        shadow_log: None,
-        allowed_origins: Vec::new(),
-        resume_cmd: None,
-        lock_home: lock_dir,
-        data_dir: Some(data_dir.clone()),
-        web_dir: None,
-        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
-    };
+    let cfg = test_config(label, port, lock_dir, data_dir.clone());
     let state = Arc::new(
         ServerState::from_config(cfg, port, None)
             .await
@@ -322,6 +326,18 @@ async fn send_raw(
     path: &str,
     body: Option<&Value>,
 ) -> (StatusCode, Vec<u8>) {
+    let (status, _, bytes) = send_with_tags(port, bearer, method, path, body, &[]).await;
+    (status, bytes)
+}
+
+async fn send_with_tags(
+    port: u16,
+    bearer: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    if_none_match: &[&str],
+) -> (StatusCode, HeaderMap, Vec<u8>) {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect");
@@ -339,6 +355,9 @@ async fn send_raw(
     if let Some(token) = bearer {
         builder = builder.header("authorization", format!("Bearer {token}"));
     }
+    for tag in if_none_match {
+        builder = builder.header("if-none-match", *tag);
+    }
     let bytes = match body {
         Some(v) => {
             builder = builder.header("content-type", "application/json");
@@ -351,6 +370,7 @@ async fn send_raw(
         .expect("build req");
     let resp = sender.send_request(req).await.expect("send req");
     let status = resp.status();
+    let headers = resp.headers().clone();
     let collected = resp
         .into_body()
         .collect()
@@ -358,7 +378,7 @@ async fn send_raw(
         .expect("collect body")
         .to_bytes()
         .to_vec();
-    (status, collected)
+    (status, headers, collected)
 }
 
 async fn send_json(
@@ -1117,6 +1137,7 @@ fn exhaustive_mobile_read_routes_declare_project_scope_policy() {
         "/api/v1/responses",
         "/api/voice",
         "/api/ws/browser",
+        "/api/ws/live-surface",
     ];
     for known in ["/api/activity", "/api/snapshot", "/api/settings"] {
         assert!(
@@ -9063,4 +9084,245 @@ async fn host_status_and_resources_ws_respect_auth_and_mobile_project_scope() {
     );
 
     fx.stop().await;
+}
+
+#[tokio::test]
+async fn etag_unchanged_reads_answer_304_only_for_the_body_that_caller_would_get() {
+    let root = temp_dir("etag");
+    let data_dir = root.join("data");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    let server = af_desk_server::server::spawn_server_with_isolated_discovery(
+        test_config("etag", 0, root.join("lock"), data_dir.clone()),
+        root.join("home"),
+        root.join("bin"),
+        true,
+    )
+    .await
+    .expect("fixture server");
+    let port = server.port();
+    let state = server.state();
+    write_phones(&data_dir, port);
+    state.batch2_state.load_mobile_sessions(&data_dir);
+    let db = state.db.as_ref().expect("db");
+    let create_session = |project: &str| {
+        let dir = root.join(project);
+        fs::create_dir_all(&dir).expect("mkdir project");
+        db.create_project(&json!({"id": project, "name": project, "path": dir.to_string_lossy()}))
+            .expect("create project");
+        let (session, _) = db
+            .create_session(
+                &json!({"provider": "claude", "projectId": project, "cwd": dir.to_string_lossy()}),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        db.append_session_turn_message(
+            &session.id,
+            "messages",
+            &json!({ "text": "ETAG_FIRST_BODY" }),
+            af_desk_db::write_sessions::TurnOrigin::Host,
+        )
+        .expect("message");
+        session.id
+    };
+    let alpha_id = create_session("proj-alpha");
+    let bravo_id = create_session("proj-bravosecret");
+    let alpha = format!("/api/sessions/{alpha_id}");
+    let bravo = format!("/api/sessions/{bravo_id}");
+    let list_path = "/api/sessions".to_string();
+    let ids_path = format!("/api/sessions?ids={alpha_id},{bravo_id},missing-3140");
+    let phone = "cds_2616_alpha_std";
+    let get = async |token: &str, path: &str, tags: &[&str]| {
+        send_with_tags(port, Some(token), "GET", path, None, tags).await
+    };
+    let tag_of = |headers: &HeaderMap| headers["etag"].to_str().expect("etag").to_string();
+    let without_clock = |bytes: &[u8]| {
+        let mut body: Value = serde_json::from_slice(bytes).expect("json");
+        let obj = body.as_object_mut().expect("object");
+        obj.remove("generatedAt");
+        if let Some(version) = obj.get_mut("afInboxVersion").and_then(Value::as_object_mut) {
+            version.remove("revision");
+        }
+        body
+    };
+
+    let mut tags = Vec::new();
+    for (path, weak) in [
+        (list_path.as_str(), false),
+        (ids_path.as_str(), false),
+        (alpha.as_str(), false),
+        ("/api/snapshot", true),
+    ] {
+        let (status, full, body) = get(phone, path, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let tag = tag_of(&full);
+        assert_eq!(tag.starts_with("W/\""), weak, "{path}: {tag}");
+        assert_eq!(full["cache-control"], "no-cache", "{path}");
+        let vary = full["vary"].to_str().expect("vary").to_ascii_lowercase();
+        assert!(
+            vary.contains("authorization") && vary.contains("cookie"),
+            "{path}: {vary}"
+        );
+        assert!(
+            full.contains_key("content-security-policy") && full.contains_key("referrer-policy"),
+            "{path}"
+        );
+
+        let flipped = if let Some(inner) = tag.strip_prefix("W/") {
+            inner.to_string()
+        } else {
+            format!("W/{tag}")
+        };
+        let (status, unchanged, empty) = get(phone, path, &["\"other\"", flipped.as_str()]).await;
+        assert_eq!(
+            (status, empty.len()),
+            (StatusCode::NOT_MODIFIED, 0),
+            "{path}"
+        );
+        assert_eq!(tag_of(&unchanged), tag, "{path}");
+        assert!(!unchanged.contains_key("content-type"), "{path}");
+        assert!(!unchanged.contains_key("content-length"), "{path}");
+        for name in [
+            "content-security-policy",
+            "referrer-policy",
+            "cache-control",
+            "vary",
+        ] {
+            assert_eq!(unchanged.get(name), full.get(name), "{path} {name}");
+        }
+
+        let (status, wildcard, empty) = get(phone, path, &["*"]).await;
+        assert_eq!(
+            (status, empty.len()),
+            (StatusCode::NOT_MODIFIED, 0),
+            "{path} wildcard"
+        );
+        assert_eq!(tag_of(&wildcard), tag, "{path} wildcard");
+
+        let (status, _, _) = get(phone, path, &["not-a-tag"]).await;
+        assert_eq!(status, StatusCode::OK, "{path} invalid if-none-match");
+
+        let (status, _, again) = get(phone, path, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        if path == "/api/snapshot" {
+            let first: Value = serde_json::from_slice(&body).expect("first snapshot json");
+            let second: Value = serde_json::from_slice(&again).expect("second snapshot json");
+            assert!(first["generatedAt"].is_string(), "{path}");
+            assert!(second["generatedAt"].is_string(), "{path}");
+            let first_rev = first["afInboxVersion"]["revision"]
+                .as_u64()
+                .expect("first afInboxVersion revision");
+            let second_rev = second["afInboxVersion"]["revision"]
+                .as_u64()
+                .expect("second afInboxVersion revision");
+            assert!(second_rev > first_rev, "{first_rev} -> {second_rev}");
+            assert_eq!(without_clock(&again), without_clock(&body), "{path}");
+        } else {
+            assert_eq!(again, body, "{path}");
+        }
+        tags.push((path, tag));
+    }
+
+    for path in [list_path.as_str(), ids_path.as_str(), "/api/snapshot"] {
+        let (status, owner_headers, _) = get(TEST_TOKEN, path, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let owner_tag = tag_of(&owner_headers);
+        let (status, phone_headers, phone_body) = get(phone, path, &[owner_tag.as_str()]).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{path} owner tag must not match phone"
+        );
+        assert_ne!(tag_of(&phone_headers), owner_tag, "{path}");
+        let raw = String::from_utf8_lossy(&phone_body);
+        assert!(!raw.contains("proj-bravosecret"), "{path}: {raw}");
+        assert!(!raw.contains(&bravo_id), "{path}: {raw}");
+    }
+
+    let (status, _, raw) = send_json(
+        port,
+        TEST_TOKEN,
+        "PATCH",
+        &bravo,
+        Some(&json!({"title": "ForeignRename"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    for (path, tag) in &tags[..2] {
+        let (status, unchanged, empty) = get(phone, *path, &[tag.as_str()]).await;
+        assert_eq!(
+            (status, empty.len()),
+            (StatusCode::NOT_MODIFIED, 0),
+            "{path} foreign rename must not alter scoped etag"
+        );
+        assert_eq!(tag_of(&unchanged), *tag, "{path}");
+    }
+
+    let (status, _, raw) = send_json(
+        port,
+        TEST_TOKEN,
+        "PATCH",
+        &alpha,
+        Some(&json!({"title": "Renamed"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    for (path, tag) in &mut tags {
+        let (status, changed, changed_body) = get(phone, *path, &[tag.as_str()]).await;
+        assert_eq!(status, StatusCode::OK, "{path} after rename");
+        let next = tag_of(&changed);
+        assert_ne!(next, *tag, "{path} after rename");
+        assert!(
+            String::from_utf8_lossy(&changed_body).contains("Renamed"),
+            "{path}"
+        );
+        *tag = next;
+    }
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE items SET data = replace(data, 'ETAG_FIRST_BODY', 'ETAG_GROWN_BODY')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("grow message");
+    let (status, grown, body) = get(phone, &alpha, &[tags[2].1.as_str()]).await;
+    assert_eq!(status, StatusCode::OK, "after the message grew");
+    assert_ne!(tag_of(&grown), tags[2].1);
+    assert!(String::from_utf8_lossy(&body).contains("ETAG_GROWN_BODY"));
+
+    fs::write(
+        data_dir.join("settings.json"),
+        json!({ "providers": { "disabled": ["codex"] } }).to_string(),
+    )
+    .expect("write settings");
+    let (status, desc_changed, desc_body) =
+        get(phone, "/api/snapshot", &[tags[3].1.as_str()]).await;
+    assert_eq!(status, StatusCode::OK, "snapshot descriptor change");
+    assert_ne!(tag_of(&desc_changed), tags[3].1);
+    let snap: Value = serde_json::from_slice(&desc_body).expect("snapshot json");
+    assert!(snap["providers"].is_array(), "{snap}");
+
+    let (status, owned, _) = get(TEST_TOKEN, &bravo, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let foreign_tag = tag_of(&owned);
+    let (refused, headers, refusal) = get(phone, &bravo, &[]).await;
+    assert!(
+        !refused.is_success() && !headers.contains_key("etag"),
+        "{refused}"
+    );
+    for guess in [foreign_tag.as_str(), "*"] {
+        let (status, headers, body) = get(phone, &bravo, &[guess]).await;
+        assert_eq!((status, &body), (refused, &refusal), "{guess}");
+        assert!(!headers.contains_key("etag"), "{guess}");
+    }
+    let (status, headers, _) = get(TEST_TOKEN, "/api/sessions/missing", &["*"]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!headers.contains_key("etag"));
+    let (status, headers, _) = get(TEST_TOKEN, "/api/sessions?ids=", &["*"]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!headers.contains_key("etag"));
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
 }
