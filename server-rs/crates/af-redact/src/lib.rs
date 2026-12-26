@@ -2723,6 +2723,10 @@ impl RedactedText {
         redact_spans(raw, MarkerStyle::Sha256)
     }
 
+    pub fn redact_with_style(raw: &str, style: MarkerStyle) -> Self {
+        redact_spans(raw, style)
+    }
+
     pub fn whole(raw: &str) -> Self {
         Self(redacted_marker(raw))
     }

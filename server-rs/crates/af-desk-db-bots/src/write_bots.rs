@@ -6977,6 +6977,30 @@ impl BotsDb<'_> {
         Ok(json!({ "watchId": watch_id, "cursor": cursor }))
     }
 
+    pub fn delete_bot_channel_binding(
+        &self,
+        bot_id: &str,
+        connector_id: &str,
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let changed = tx.execute(
+                    "DELETE FROM bot_channel_bindings WHERE bot_id = ?1 AND connector_id = ?2",
+                    params![bot_id, connector_id],
+                )?;
+                if changed > 0 {
+                    append_event_on_conn(
+                        tx,
+                        None,
+                        "bot.channel_binding.deleted",
+                        &json!({ "botId": bot_id, "connectorId": connector_id }),
+                    )?;
+                }
+                Ok(changed > 0)
+            })
+        })
+    }
+
     pub fn create_bot_routine(&self, bot_id: &str, body: &Value) -> Result<Value, DbError> {
         let bot = self.get_bot(bot_id)?;
         let bid = bot

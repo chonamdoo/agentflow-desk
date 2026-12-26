@@ -2550,6 +2550,10 @@ impl DeskDb {
         })
     }
 
+    pub fn import_automations(&self, items: &[Value]) -> Result<Vec<AutomationRecord>, DbError> {
+        self.import_automations_inner(items, Some("desktop_owner:local"))
+    }
+
     pub fn import_automations_with_actor(
         &self,
         items: &[Value],

@@ -575,6 +575,14 @@ impl DeskDb {
         self.bots().upsert_bot_watch_cursor(body)
     }
 
+    pub fn delete_bot_channel_binding(
+        &self,
+        bot_id: &str,
+        connector_id: &str,
+    ) -> Result<bool, DbError> {
+        self.bots().delete_bot_channel_binding(bot_id, connector_id)
+    }
+
     pub fn create_bot_routine(&self, bot_id: &str, body: &Value) -> Result<Value, DbError> {
         self.bots().create_bot_routine(bot_id, body)
     }

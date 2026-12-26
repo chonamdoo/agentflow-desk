@@ -420,6 +420,10 @@ impl PngImageBlock {
         Self { png, width, height }
     }
 
+    pub fn from_verified(png: VerifiedPngBytes) -> Self {
+        Self::new(png)
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, PngRejection> {
         Ok(Self::new(VerifiedPngBytes::from_bytes(bytes)?))
     }
