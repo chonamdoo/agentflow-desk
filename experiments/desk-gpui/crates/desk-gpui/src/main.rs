@@ -20181,71 +20181,150 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        use ui_components::nara::{
+            NaraDisplayLang, NaraHead, NaraNote, NaraNumCard, PartState, nara_head, nara_note,
+            nara_num,
+        };
         let settings = self.settings_pane.read(cx);
         let source = settings.projects.iter().find(|p| p.id == project.id);
+        let section_label = match detail {
+            ProjectDetail::Overview => "개요",
+            ProjectDetail::Environment => "실행 환경",
+            ProjectDetail::Connections => "연결",
+            ProjectDetail::Manager => "담당 PM",
+        };
+        let header = nara_head(
+            NaraHead {
+                title: project.name.clone(),
+                actions: vec![section_label.to_owned()],
+                has_more: false,
+                state: PartState::Idle,
+                show_brand: false,
+                left_inset_px: crate::theme::nara_layout::ZERO_PX,
+            },
+            palette,
+        );
         let mut body = div()
             .w_full()
-            .min_w_0()
             .p(px(space::S5U))
             .flex()
             .flex_col()
             .gap(px(space::S3U))
             .text_size(px(type_scale::BODY))
-            .text_color(rgb(palette.fg))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(project.name.clone()),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_color(rgb(palette.fg2))
-                    .child(source.map(|p| p.path.clone()).unwrap_or_default()),
-            );
-        if !self.surface_state.connection.connected {
-            body = body.child("오프라인 · 마지막으로 받은 정보입니다.");
-        }
-        if detail == ProjectDetail::Overview || detail == ProjectDetail::Manager {
+            .text_color(rgb(palette.fg));
+        if let Some(path) = source.map(|p| p.path.trim()).filter(|p| !p.is_empty()) {
             body = body.child(
                 div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(space::S2U))
-                    .child(
-                        ui_components::render_secondary_button(
-                            "overview-tasks",
-                            format!(
-                                "작업과 PR · 진행 {} · 병합 준비 {}",
-                                project.working_count, project.merge_ready_count
-                            ),
-                            palette,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.project_overview = None;
-                            this.project_tab = ProjectTab::TasksPr;
-                            cx.notify();
-                        })),
-                    )
-                    .child(self.render_project_archive_button("overview-archive", palette, cx))
-                    .child(
-                        ui_components::render_secondary_button(
-                            "overview-vision",
-                            "프로젝트 비전",
-                            palette,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.switch_session_submode(CenterMode::FactoryIncidents, window, cx);
-                            this.factory_incidents_pane.update(cx, |pane, cx| {
-                                pane.set_tab(
-                                    crate::factory_incidents_pane::FactoryIncidentsTab::Vision,
-                                    cx,
-                                );
-                            });
-                        })),
-                    ),
+                    .w_full()
+                    .truncate()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(path.to_owned()),
             );
+        }
+        if !self.surface_state.connection.connected {
+            body = body.child(nara_note(
+                NaraNote {
+                    title: "연결 끊김".to_owned(),
+                    reason: "오프라인 · 마지막으로 받은 정보입니다.".to_owned(),
+                    action_label: "다시 연결".to_owned(),
+                    state: PartState::Offline,
+                },
+                palette,
+            ));
+        }
+        if detail == ProjectDetail::Overview || detail == ProjectDetail::Manager {
+            body = body
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(space::S2U))
+                        .child(div().flex_1().min_w(px(space::S9U)).child(nara_num(
+                            NaraNumCard {
+                                label: "진행".to_owned(),
+                                value: Some(project.working_count.to_string()),
+                                unit: "개".to_owned(),
+                                comparison: "현재 작업".to_owned(),
+                                measured_at: None,
+                                state: if project.working_count > 0 {
+                                    PartState::Running
+                                } else {
+                                    PartState::Idle
+                                },
+                                limit_ratio: None,
+                                lang: NaraDisplayLang::Ko,
+                            },
+                            palette,
+                        )))
+                        .child(div().flex_1().min_w(px(space::S9U)).child(nara_num(
+                            NaraNumCard {
+                                label: "병합 준비".to_owned(),
+                                value: Some(project.merge_ready_count.to_string()),
+                                unit: "개".to_owned(),
+                                comparison: "확인 대기 PR".to_owned(),
+                                measured_at: None,
+                                state: if project.merge_ready_count > 0 {
+                                    PartState::Waiting
+                                } else {
+                                    PartState::Idle
+                                },
+                                limit_ratio: None,
+                                lang: NaraDisplayLang::Ko,
+                            },
+                            palette,
+                        ))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(space::S2U))
+                        .child(
+                            ui_components::render_secondary_button(
+                                "overview-tasks",
+                                format!(
+                                    "작업과 PR · 진행 {} · 병합 준비 {}",
+                                    project.working_count, project.merge_ready_count
+                                ),
+                                palette,
+                            )
+                            .tab_index(0)
+                            .focus(|s| s.border_color(rgb(palette.ring)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.project_overview = None;
+                                this.project_tab = ProjectTab::TasksPr;
+                                cx.notify();
+                            })),
+                        )
+                        .child(self.render_project_archive_button("overview-archive", palette, cx))
+                        .child(
+                            ui_components::render_secondary_button(
+                                "overview-vision",
+                                "프로젝트 비전",
+                                palette,
+                            )
+                            .tab_index(0)
+                            .focus(|s| s.border_color(rgb(palette.ring)))
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.switch_session_submode(
+                                        CenterMode::FactoryIncidents,
+                                        window,
+                                        cx,
+                                    );
+                                    this.factory_incidents_pane.update(cx, |pane, cx| {
+                                        pane.set_tab(
+                                        crate::factory_incidents_pane::FactoryIncidentsTab::Vision,
+                                        cx,
+                                    );
+                                    });
+                                },
+                            )),
+                        ),
+                );
         }
         match detail {
             ProjectDetail::Overview => {
@@ -20261,6 +20340,8 @@ impl DeskApp {
                                 "일정 보기",
                                 palette,
                             )
+                            .tab_index(0)
+                            .focus(|s| s.border_color(rgb(palette.ring)))
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
                                     this.switch_session_submode(CenterMode::Schedule, window, cx);
@@ -20273,6 +20354,8 @@ impl DeskApp {
                                 "생각 정리",
                                 palette,
                             )
+                            .tab_index(0)
+                            .focus(|s| s.border_color(rgb(palette.ring)))
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
                                     this.switch_session_submode(
@@ -20289,7 +20372,13 @@ impl DeskApp {
                 if let Some(p) = source {
                     let pid = p.id.clone();
                     body = body
-                        .child("새 세션 기본값")
+                        .child(
+                            div()
+                                .text_size(px(type_scale::UI))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg2))
+                                .child("새 세션 기본값"),
+                        )
                         .child(format!(
                             "기본 제공자 · {}",
                             p.default_provider.as_deref().unwrap_or("기본값")
@@ -20308,6 +20397,8 @@ impl DeskApp {
                                 "프로젝트 환경 편집",
                                 palette,
                             )
+                            .tab_index(0)
+                            .focus(|s| s.border_color(rgb(palette.ring)))
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.open_project_environment(&pid, cx);
@@ -20327,7 +20418,13 @@ impl DeskApp {
                     None => "상태 확인 전",
                 };
                 body = body
-                    .child("프로젝트 연결")
+                    .child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("프로젝트 연결"),
+                    )
                     .child(format!("GitHub · {repository}"))
                     .child(format!("GitHub CLI · {auth}"))
                     .child(
@@ -20341,6 +20438,8 @@ impl DeskApp {
                                     "다시 확인",
                                     palette,
                                 )
+                                .tab_index(0)
+                                .focus(|s| s.border_color(rgb(palette.ring)))
                                 .on_click(cx.listener(
                                     |this, _, _, _| {
                                         this.backend.refresh_github_connection();
@@ -20353,6 +20452,8 @@ impl DeskApp {
                                     "MCP 서버와 도구 관리",
                                     palette,
                                 )
+                                .tab_index(0)
+                                .focus(|s| s.border_color(rgb(palette.ring)))
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.navigate_to_settings(None, cx);
@@ -20366,6 +20467,8 @@ impl DeskApp {
                                     "메일과 메신저 연결",
                                     palette,
                                 )
+                                .tab_index(0)
+                                .focus(|s| s.border_color(rgb(palette.ring)))
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
                                         this.switch_session_submode(
@@ -20387,7 +20490,12 @@ impl DeskApp {
                     .read(cx)
                     .project_pm_sessions(&project.id);
                 if sessions.is_empty() {
-                    body = body.child("진행 중인 담당 PM 대화가 없습니다.");
+                    body = body.child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .text_color(rgb(palette.fg3))
+                            .child("진행 중인 담당 PM 대화가 없습니다."),
+                    );
                 }
                 for session in sessions {
                     body = body.child(
@@ -20395,8 +20503,10 @@ impl DeskApp {
                             SharedString::from(format!("overview-pm-{}", session.id)),
                             palette,
                         )
+                        .tab_index(0)
+                        .focus(|s| s.border_color(rgb(palette.ring)))
                         .max_w_full()
-                        .child(div().min_w_0().truncate().child(session.title))
+                        .child(div().truncate().child(session.title))
                         .child(session.detail)
                         .on_click(cx.listener(move |this, _, _, _| {
                             let _ = this
@@ -20412,17 +20522,21 @@ impl DeskApp {
                         "요청의 기본 모델 설정",
                         palette,
                     )
+                    .tab_index(0)
+                    .focus(|s| s.border_color(rgb(palette.ring)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.navigate_to_settings(Some(SettingsTab::Models), cx);
                     })),
                 );
             }
         }
-        render_fill_column().child(render_block_scroll_viewport(
-            "project-overview-scroll",
-            &self.project_overview_scroll,
-            body,
-        ))
+        render_fill_column()
+            .child(header)
+            .child(render_block_scroll_viewport(
+                "project-overview-scroll",
+                &self.project_overview_scroll,
+                body,
+            ))
     }
 
     fn render_project_body(

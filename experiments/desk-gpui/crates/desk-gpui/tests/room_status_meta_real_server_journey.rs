@@ -353,6 +353,17 @@ pub fn run() {
             let drawn = probe.lock().expect("read progress probe").clone();
             let badge = drawn.get("bots-room-replies").expect("reply count badge");
             assert!(badge.size.width > px(0.) && badge.size.height > px(0.));
+            let room_badges = drawn.get("bots-room-badges").expect("room header badges");
+            let room_controls = drawn
+                .get("bots-room-controls")
+                .expect("room header controls");
+            assert!(room_badges.size.width > px(0.) && room_controls.size.width > px(0.));
+            assert_eq!(desk_ui_kit::nara::NaraBotFaceShape::ALL.len(), 4);
+            assert!(!desk_ui_kit::nara::NARA_LIMIT_SWITCH_REASON.is_empty());
+            for member_id in done.room.member_bot_ids() {
+                let (shape, _) = desk_ui_kit::nara::resolve_bot_face_identity(&member_id);
+                assert!(matches!(shape.slug(), "circle" | "drop" | "tri" | "cloud"));
+            }
             println!(
                 "REPLY_PROGRESS_MEASURE|confirmed={}|total={}|badge={:?}",
                 progress.confirmed(),

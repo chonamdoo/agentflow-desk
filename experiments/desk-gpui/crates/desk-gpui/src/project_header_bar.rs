@@ -1,4 +1,3 @@
-use crate::theme::dim;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -9,7 +8,10 @@ use gpui::{
 };
 
 use crate::icons::{IconName, icon_svg};
-use crate::theme::{ThemePalette, primary_action_style, radius, space, type_scale};
+use crate::theme::{
+    MONO_FONT_FAMILY, ThemePalette, border, component_size, nara_layout, primary_action_style,
+    radius, space, transparent, type_scale,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectHeaderTab {
@@ -56,6 +58,83 @@ pub struct ProjectHeaderBarActions {
     pub on_delete_project: Option<ProjectHeaderClickHandler>,
 }
 
+fn nara_header_tab(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .tab_index(0)
+        .flex()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .items_center()
+        .gap(px(space::S1_5U))
+        .min_h(px(nara_layout::FILTER_CAPSULE_HEIGHT_PX))
+        .px(px(space::S2_5U))
+        .py(px(space::S1U))
+        .rounded(px(radius::SM))
+        .cursor_pointer()
+        .bg(if active {
+            rgb(palette.s2)
+        } else {
+            transparent()
+        })
+        .hover(|s| s.bg(palette.sidebar_hover_bg()))
+        .border(px(border::FOCUS))
+        .border_color(transparent())
+        .focus(|s| s.border_color(rgb(palette.ring)))
+        .text_size(px(type_scale::UI))
+        .line_height(px(type_scale::LH_UI))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(if active {
+            rgb(palette.fg)
+        } else {
+            rgb(palette.fg3)
+        })
+        .child(label)
+}
+
+fn nara_header_secondary_btn(
+    id: &'static str,
+    palette: &'static ThemePalette,
+    danger_hover: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let hover_bg = if danger_hover {
+        palette.danger_bg()
+    } else {
+        palette.sidebar_hover_bg()
+    };
+    div()
+        .id(id)
+        .tab_index(0)
+        .flex()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .items_center()
+        .gap(px(space::S1U))
+        .min_h(px(nara_layout::FILTER_CAPSULE_HEIGHT_PX))
+        .px(px(space::S2_5U))
+        .py(px(space::S1U))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s2))
+        .hover(move |s| s.bg(hover_bg))
+        .border(px(border::FOCUS))
+        .border_color(transparent())
+        .focus(|s| s.border_color(rgb(palette.ring)))
+        .text_color(rgb(palette.fg2))
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+}
+
 pub fn render_project_header_tab_bar(
     props: ProjectHeaderBarProps<'_>,
     actions: ProjectHeaderBarActions,
@@ -66,155 +145,44 @@ pub fn render_project_header_tab_bar(
     let tasks_active = props.active_tab == ProjectHeaderTab::TasksPr;
     let qa_active = props.active_tab == ProjectHeaderTab::Qa;
     let (action_bg, action_fg) = primary_action_style(palette, props.can_start_work);
-    let danger_bg = palette.danger_bg();
 
     let mut left_group = div()
         .flex()
         .flex_wrap()
         .items_center()
-        .gap_x(px(space::S1_5U))
-        .gap_y(px(space::S1_5U))
+        .gap_x(px(space::S1U))
+        .gap_y(px(space::S1U))
         .child(
-            div()
-                .id("project-tab-chat")
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .px(px(space::S2_5U))
-                .py(px(space::legacy::PX4_5))
-                .rounded(px(radius::SM))
-                .cursor_pointer()
-                .bg(if chat_active {
-                    rgb(palette.surface_popover)
-                } else {
-                    rgb(palette.surface_elevated)
-                })
-                .hover(|s| s.bg(rgb(palette.surface_popover)))
-                .border_1()
-                .border_color(if chat_active {
-                    palette.active_border()
-                } else {
-                    rgba(palette.border_subtle)
-                })
-                .text_size(px(type_scale::legacy::T11_5))
-                .font_weight(if chat_active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if chat_active {
-                    rgb(palette.text_primary)
-                } else {
-                    rgb(palette.text_secondary)
-                })
-                .on_click(actions.on_chat)
-                .child("대화"),
+            nara_header_tab("project-tab-chat", "대화", chat_active, palette)
+                .on_click(actions.on_chat),
         )
         .child(
-            div()
-                .id("project-tab-tasks-pr")
-                .flex()
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .items_center()
-                .gap(px(space::legacy::PX5))
-                .px(px(space::S2_5U))
-                .py(px(space::legacy::PX4_5))
-                .rounded(px(radius::SM))
-                .cursor_pointer()
-                .bg(if tasks_active {
-                    rgb(palette.surface_popover)
-                } else {
-                    rgb(palette.surface_elevated)
-                })
-                .hover(|s| s.bg(rgb(palette.surface_popover)))
-                .border_1()
-                .border_color(if tasks_active {
-                    palette.active_border()
-                } else {
-                    rgba(palette.border_subtle)
-                })
-                .text_size(px(type_scale::legacy::T11_5))
-                .font_weight(if tasks_active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if tasks_active {
-                    rgb(palette.text_primary)
-                } else {
-                    rgb(palette.text_secondary)
-                })
+            nara_header_tab("project-tab-tasks-pr", "작업 · PR", tasks_active, palette)
                 .on_click(actions.on_tasks_pr)
-                .child("작업 · PR")
                 .when(props.task_count > 0, |d| {
                     d.child(
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px(px(space::legacy::PX5))
-                            .py(px(space::legacy::PX0_5))
-                            .rounded_full()
-                            .bg(rgb(palette.surface_sunk))
-                            .font_family(crate::theme::MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::legacy::T9_5))
-                            .text_color(rgb(palette.text_secondary))
+                            .px(px(space::S1_5U))
+                            .rounded(px(radius::PILL))
+                            .bg(rgb(palette.s1))
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::XS3))
+                            .text_color(rgb(palette.fg3))
                             .child(props.task_count.to_string()),
                     )
                 }),
         )
+        .child(nara_header_tab("project-tab-qa", "QA", qa_active, palette).on_click(actions.on_qa))
         .child(
-            div()
-                .id("project-tab-qa")
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .px(px(space::S2_5U))
-                .py(px(space::legacy::PX4_5))
-                .rounded(px(radius::SM))
-                .cursor_pointer()
-                .bg(if qa_active {
-                    rgb(palette.surface_popover)
-                } else {
-                    rgb(palette.surface_elevated)
-                })
-                .hover(|s| s.bg(rgb(palette.surface_popover)))
-                .border_1()
-                .border_color(if qa_active {
-                    palette.active_border()
-                } else {
-                    rgba(palette.border_subtle)
-                })
-                .text_size(px(type_scale::legacy::T11_5))
-                .font_weight(if qa_active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if qa_active {
-                    rgb(palette.text_primary)
-                } else {
-                    rgb(palette.text_secondary)
-                })
-                .on_click(actions.on_qa)
-                .child("QA"),
-        )
-        .child(
-            div()
-                .id("project-tab-factory-incidents")
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .px(px(space::S2_5U))
-                .py(px(space::legacy::PX4_5))
-                .rounded(px(radius::SM))
-                .cursor_pointer()
-                .bg(rgb(palette.surface_elevated))
-                .hover(|s| s.bg(rgb(palette.surface_popover)))
-                .border_1()
-                .border_color(rgba(palette.border_subtle))
-                .text_size(px(type_scale::legacy::T11_5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(palette.text_secondary))
-                .on_click(actions.on_factory)
-                .child("팩토리 · 장애"),
+            nara_header_tab(
+                "project-tab-factory-incidents",
+                "팩토리 · 장애",
+                false,
+                palette,
+            )
+            .on_click(actions.on_factory),
         );
 
     let mut right_group = div()
@@ -223,25 +191,24 @@ pub fn render_project_header_tab_bar(
         .max_w_full()
         .items_center()
         .gap_x(px(space::S2U))
-        .gap_y(px(space::S1_5U))
+        .gap_y(px(space::S1U))
         .when_some(props.branch, |d, branch| {
             let branch_text = StyledText::new(branch.to_string());
             let branch_probe = probe.clone();
             d.child(
                 div()
-                    .max_w(px(dim::legacy::D140))
+                    .max_w(px(nara_layout::HOST_ALERT_WIDTH_PX))
                     .overflow_hidden()
                     .line_clamp(1)
+                    .whitespace_nowrap()
                     .text_ellipsis()
-                    .px(px(space::legacy::PX7))
-                    .py(px(space::legacy::PX2_5))
+                    .px(px(space::S2U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::SM))
-                    .bg(rgb(palette.surface_sunk))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
-                    .font_family(crate::theme::MONO_FONT_FAMILY)
+                    .bg(rgb(palette.s1))
+                    .font_family(MONO_FONT_FAMILY)
                     .text_size(px(type_scale::XS3))
-                    .text_color(rgb(palette.text_tertiary))
+                    .text_color(rgb(palette.fg3))
                     .when_some(branch_probe, |badge, probe| {
                         let branch_layout = branch_text.layout().clone();
                         badge.on_children_prepainted(move |_, _, _| {
@@ -261,37 +228,19 @@ pub fn render_project_header_tab_bar(
             )
         })
         .when(props.has_project, |d| {
-            let mut btn = div()
-                .id("project-workflows-btn")
-                .flex()
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .items_center()
-                .gap(px(space::legacy::PX5))
-                .px(px(space::legacy::PX9))
-                .py(px(space::S1U))
-                .rounded(px(radius::SM))
-                .bg(rgb(palette.surface_elevated))
-                .hover(|s| s.bg(rgb(palette.surface_popover)))
-                .border_1()
-                .border_color(rgba(palette.border_subtle))
-                .text_color(rgb(palette.text_primary))
-                .text_size(px(type_scale::XS2))
-                .font_weight(FontWeight::MEDIUM)
-                .cursor_pointer()
+            let mut btn = nara_header_secondary_btn("project-workflows-btn", palette, false)
                 .child("작업 흐름")
                 .when(props.custom_workflow_count > 0, |btn| {
                     btn.child(
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px(px(space::legacy::PX5))
-                            .py(px(space::legacy::PX0_5))
-                            .rounded_full()
-                            .bg(rgb(palette.surface_sunk))
-                            .font_family(crate::theme::MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::legacy::T9_5))
-                            .text_color(rgb(palette.text_secondary))
+                            .px(px(space::S1_5U))
+                            .rounded(px(radius::PILL))
+                            .bg(rgb(palette.s1))
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::XS3))
+                            .text_color(rgb(palette.fg3))
                             .child(props.custom_workflow_count.to_string()),
                     )
                 });
@@ -303,46 +252,39 @@ pub fn render_project_header_tab_bar(
         .child(
             div()
                 .id("project-new-task-btn")
+                .tab_index(0)
                 .flex()
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .items_center()
                 .gap(px(space::S1U))
-                .px(px(space::legacy::PX9))
+                .min_h(px(nara_layout::FILTER_CAPSULE_HEIGHT_PX))
+                .px(px(space::S2_5U))
                 .py(px(space::S1U))
-                .rounded(px(radius::SM))
+                .rounded(px(radius::MD))
                 .bg(action_bg)
+                .border(px(border::FOCUS))
+                .border_color(transparent())
+                .focus(|s| s.border_color(rgb(palette.ring)))
                 .text_color(action_fg)
                 .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
                 .font_weight(FontWeight::SEMIBOLD)
                 .cursor_pointer()
                 .on_click(actions.on_new_task)
-                .child(icon_svg(IconName::Plus, 11.0, Hsla::from(action_fg)))
+                .child(icon_svg(
+                    IconName::Plus,
+                    component_size::ICON_SM,
+                    Hsla::from(action_fg),
+                ))
                 .child("새 작업"),
         )
         .when(props.has_project, |d| {
-            let mut btn = div()
-                .id("project-header-delete-btn")
-                .flex()
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .items_center()
-                .gap(px(space::S1U))
-                .px(px(space::S2U))
-                .py(px(space::S1U))
-                .rounded(px(radius::SM))
-                .bg(rgb(palette.surface_elevated))
-                .hover(|s| s.bg(danger_bg))
-                .border_1()
-                .border_color(rgba(palette.border_subtle))
-                .text_color(rgb(palette.text_secondary))
-                .text_size(px(type_scale::XS2))
-                .font_weight(FontWeight::MEDIUM)
-                .cursor_pointer()
+            let mut btn = nara_header_secondary_btn("project-header-delete-btn", palette, true)
                 .child(icon_svg(
                     IconName::Trash,
-                    11.5,
-                    Hsla::from(rgb(palette.text_secondary)),
+                    component_size::ICON_SM,
+                    Hsla::from(rgb(palette.fg3)),
                 ))
                 .child("프로젝트 제거");
             if let Some(on_delete_project) = actions.on_delete_project {
@@ -353,12 +295,13 @@ pub fn render_project_header_tab_bar(
 
     let mut bar = div()
         .w_full()
+        .min_h(px(nara_layout::HEADER_HEIGHT_PX))
         .flex_shrink_0()
-        .px(px(space::S3_5U))
+        .px(px(space::S4U))
         .py(px(space::S2U))
-        .bg(rgb(palette.surface_card))
+        .bg(palette.workspace_header_bg(false))
         .border_b_1()
-        .border_color(rgba(palette.border_subtle))
+        .border_color(rgba(palette.line))
         .flex()
         .flex_wrap()
         .items_center()
