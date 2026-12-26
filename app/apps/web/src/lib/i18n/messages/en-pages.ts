@@ -1200,6 +1200,9 @@ export const enPages = {
   "composer.stopError": "Couldn't stop the turn",
   "composer.archivedProjectReadonly":
     "This project is archived, so its sessions are read-only. Add its folder again to restore it.",
+  "composer.archivedSessionReadonly":
+    "This session is archived and read-only. Unarchive it to continue.",
+  "connection.viewOnlyReadonly": "This connection is view only, so this action is disabled.",
   "composer.voice.unsupported":
     "Dictation isn't available in this browser. Choose a cloud engine in Settings > Voice, or set up Local (Whisper) there.",
   "composer.voice.cancel": "Cancel dictation",
