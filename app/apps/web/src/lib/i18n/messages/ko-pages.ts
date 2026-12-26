@@ -2739,7 +2739,6 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.queue.canceled": "기다리던 말을 취소했어요.",
   "thread.turn.doneSummary": "완료 · 도구 {count}회",
   "thread.turn.stepCount": "{count}단계",
-  "thread.files.bundleTitle": "파일 {count}개 만듦",
   "thread.files.execGuardNote": "실행할 수 있는 파일은 앱에서 바로 실행하지 않아요.",
   "thread.files.execBadge": "실행 주의",
   "thread.files.execAlertTitleDesktop": "이 파일은 바로 실행하지 않아요",
