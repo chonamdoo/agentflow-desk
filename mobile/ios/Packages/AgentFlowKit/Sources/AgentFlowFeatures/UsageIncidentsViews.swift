@@ -110,8 +110,8 @@ public struct UsageView: View {
                                     .foregroundStyle(palette.fg)
                                 Spacer(minLength: 0)
                                 StatusPill(
-                                    text: Self.limitStatusLabel(window.status),
-                                    tone: Self.limitStatusTone(window.status)
+                                    text: Self.limitStatusLabel(for: window),
+                                    tone: Self.limitStatusTone(for: window)
                                 )
                             }
                             NaraNum(
@@ -208,6 +208,16 @@ public struct UsageView: View {
         }
         .frame(height: maxBarHeight, alignment: .bottom)
         .accessibilityHidden(true)
+    }
+
+    public static func limitStatusLabel(for window: UsageLimitWindow) -> String {
+        guard window.usedPercent != nil else { return "미확인" }
+        return limitStatusLabel(window.status)
+    }
+
+    public static func limitStatusTone(for window: UsageLimitWindow) -> StatusTone {
+        guard window.usedPercent != nil else { return .idle }
+        return limitStatusTone(window.status)
     }
 
     public static func limitStatusLabel(_ status: UsageLimitWindow.Status) -> String {

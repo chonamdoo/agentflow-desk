@@ -386,6 +386,36 @@ struct AccountFailoverLimitSheetHost: View {
     let onOpenSettings: () -> Void
     @State private var ownedLimitSheetId: String?
 
+    @MainActor
+    static func syncPending(
+        activeNoticeId: String?,
+        coordinator: NaraSheetCoordinator?,
+        ownedLimitSheetId: inout String?
+    ) {
+        guard let activeNoticeId else {
+            if let owned = ownedLimitSheetId {
+                NaraSheetSlotHelper.release(id: owned, coordinator: coordinator)
+                ownedLimitSheetId = nil
+            }
+            return
+        }
+        let sheetId = "account-limit-notice-\(activeNoticeId)"
+        if let owned = ownedLimitSheetId, owned != sheetId {
+            NaraSheetSlotHelper.release(id: owned, coordinator: coordinator)
+            ownedLimitSheetId = nil
+        }
+        if coordinator?.activeSheetId == sheetId {
+            ownedLimitSheetId = sheetId
+            return
+        }
+        guard ownedLimitSheetId != sheetId || coordinator?.activeSheetId == nil else {
+            return
+        }
+        if NaraSheetSlotHelper.acquire(id: sheetId, coordinator: coordinator) {
+            ownedLimitSheetId = sheetId
+        }
+    }
+
     private var presentedNotice: Binding<ProviderLimitReachedNotice?> {
         Binding(
             get: {
@@ -412,20 +442,20 @@ struct AccountFailoverLimitSheetHost: View {
 
     var body: some View {
         Color.clear.frame(width: 0, height: 0)
-            .onChange(of: store.state.activeLimitNotice?.id, initial: true) { oldId, nextId in
-                if let oldId, oldId != nextId {
-                    NaraSheetSlotHelper.release(id: "account-limit-notice-\(oldId)", coordinator: sheetCoordinator)
-                    if ownedLimitSheetId == "account-limit-notice-\(oldId)" {
-                        ownedLimitSheetId = nil
-                    }
-                }
-                guard let nextId else { return }
-                let sheetId = "account-limit-notice-\(nextId)"
-                if NaraSheetSlotHelper.acquire(id: sheetId, coordinator: sheetCoordinator) {
-                    ownedLimitSheetId = sheetId
-                } else if sheetCoordinator?.activeSheetId == sheetId {
-                    ownedLimitSheetId = sheetId
-                }
+            .onChange(of: store.state.activeLimitNotice?.id, initial: true) { _, nextId in
+                Self.syncPending(
+                    activeNoticeId: nextId,
+                    coordinator: sheetCoordinator,
+                    ownedLimitSheetId: &ownedLimitSheetId
+                )
+            }
+            .onChange(of: sheetCoordinator?.activeSheetId, initial: true) { _, activeId in
+                guard activeId == nil else { return }
+                Self.syncPending(
+                    activeNoticeId: store.state.activeLimitNotice?.id,
+                    coordinator: sheetCoordinator,
+                    ownedLimitSheetId: &ownedLimitSheetId
+                )
             }
             .onDisappear {
                 if let ownedLimitSheetId {

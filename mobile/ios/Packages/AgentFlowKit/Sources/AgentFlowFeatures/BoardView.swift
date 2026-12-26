@@ -41,27 +41,28 @@ public struct BoardView: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = board.state
         VStack(spacing: 0) {
-            NaraHead(
-                title: "\(UserFacingCopy.needsConfirmationLabel) \(state.titleCount)",
-                leading: NaraHeadAction(
-                    id: "board-open-settings",
-                    systemImage: "gearshape",
-                    label: "설정",
-                    action: onOpenSettings
-                ),
-                actions: [
-                    NaraHeadAction(
-                        id: "board-open-notifications",
-                        systemImage: unreadCount > 0 ? "bell.badge" : "bell",
-                        label: unreadCount > 0 ? "알림함, 안 읽음 \(unreadCount)" : "알림함",
-                        action: onOpenNotifications
-                    )
-                ]
-            )
-            .overlay(alignment: .trailing) {
+            HStack(spacing: AgentFlowSpace.u1_5) {
+                NaraHead(
+                    title: "\(UserFacingCopy.needsConfirmationLabel) \(state.titleCount)",
+                    leading: NaraHeadAction(
+                        id: "board-open-settings",
+                        systemImage: "gearshape",
+                        label: "설정",
+                        action: onOpenSettings
+                    ),
+                    actions: [
+                        NaraHeadAction(
+                            id: "board-open-notifications",
+                            systemImage: unreadCount > 0 ? "bell.badge" : "bell",
+                            label: unreadCount > 0 ? "알림함, 안 읽음 \(unreadCount)" : "알림함",
+                            action: onOpenNotifications
+                        )
+                    ]
+                )
                 haltButton(palette: palette)
                     .padding(.trailing, AgentFlowSpace.u3)
             }
+            .background(palette.bg)
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     chips(state: state)

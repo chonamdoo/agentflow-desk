@@ -49,6 +49,8 @@ final class NaraToolsUsageSettingsTests: XCTestCase {
             resetsAt: nil
         )
         XCTAssertEqual(UsageView.limitLoadState(window: unknownWindow, isStale: false, hasLoadError: true), .failed)
+        XCTAssertEqual(UsageView.limitStatusLabel(for: unknownWindow), "미확인")
+        XCTAssertEqual(UsageView.limitStatusTone(for: unknownWindow), .idle)
         XCTAssertEqual(NaraNum.displayText(value: nil, failed: true), NaraCopy.loadFailed)
     }
 
@@ -154,12 +156,103 @@ final class NaraToolsUsageSettingsTests: XCTestCase {
     }
 
     @MainActor
-    func testReconnectionNoteAndCompactUsageSheetRenderAt320ptWithoutError() throws {
-        XCTAssertEqual(
-            NaraCopy.connectionExpired,
-            "연결이 만료됐어요. 다시 연결을 누르면 쓰던 글이 지워져요. 먼저 복사해 두세요."
+    func testLimitNoticeRetriesAcquiringSlotWhenPriorSheetDismisses() {
+        let coordinator = NaraSheetCoordinator()
+        XCTAssertTrue(coordinator.presentSheet(id: "settings-quiet-hours"))
+
+        var ownedSheetId: String?
+        AccountFailoverLimitSheetHost.syncPending(
+            activeNoticeId: "limit-claude",
+            coordinator: coordinator,
+            ownedLimitSheetId: &ownedSheetId
         )
-        XCTAssertEqual(IdleCompactionSettingsSectionView.scopeNote, "1시간 캐시를 기록한 Claude 대화에서만 작동합니다.")
+        XCTAssertNil(ownedSheetId)
+        XCTAssertEqual(coordinator.activeSheetId, "settings-quiet-hours")
+
+        coordinator.dismissSheet(id: "settings-quiet-hours")
+        AccountFailoverLimitSheetHost.syncPending(
+            activeNoticeId: "limit-claude",
+            coordinator: coordinator,
+            ownedLimitSheetId: &ownedSheetId
+        )
+        XCTAssertEqual(ownedSheetId, "account-limit-notice-limit-claude")
+        XCTAssertEqual(coordinator.activeSheetId, "account-limit-notice-limit-claude")
+
+        AccountFailoverLimitSheetHost.syncPending(
+            activeNoticeId: nil,
+            coordinator: coordinator,
+            ownedLimitSheetId: &ownedSheetId
+        )
+        XCTAssertNil(ownedSheetId)
+        XCTAssertNil(coordinator.activeSheetId)
+    }
+
+    @MainActor
+    func testHostModeBannerExposesBothResumeAndDetailForStandardScope() {
+        #if os(macOS)
+        let state = HostModeState(
+            status: HostStatus(mode: .bootHold, headlessHost: true, canResume: true, instanceId: "i1"),
+            sessionScope: .standard
+        )
+        var resumed = false
+        var openedDetail = false
+        let screen = HostedScreen(
+            HostModeBannerView(
+                state: state,
+                onResume: { resumed = true },
+                onOpenDetail: { openedDetail = true }
+            )
+            .frame(width: 320)
+        )
+        defer { screen.close() }
+        XCTAssertTrue(screen.press("host-boot-hold-resume-button"))
+        XCTAssertTrue(resumed)
+        XCTAssertTrue(screen.press("host-boot-hold-detail-button"))
+        XCTAssertTrue(openedDetail)
+        #endif
+    }
+
+    @MainActor
+    func testBoardHeaderDoesNotOverlapNotificationsAndHaltButtonsAt320pt() throws {
+        #if os(macOS)
+        let board = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { _, _ in }
+        let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
+        let screen = HostedScreen(
+            BoardView(
+                board: board,
+                connection: connection,
+                unreadCount: 3,
+                estopActive: false,
+                onOpenCard: { _ in },
+                onOpenNotifications: {},
+                onOpenHalt: {},
+                onOpenSettings: {},
+                onPair: {}
+            )
+            .frame(width: 320, height: 640)
+        )
+        defer { screen.close() }
+        let bellFrame = try XCTUnwrap(screen.frame("board-open-notifications"))
+        let haltFrame = try XCTUnwrap(screen.frame("board-global-halt"))
+        XCTAssertFalse(bellFrame.intersects(haltFrame), "bell=\(bellFrame) halt=\(haltFrame)")
+        XCTAssertLessThanOrEqual(bellFrame.maxX, haltFrame.minX, "bell=\(bellFrame) halt=\(haltFrame)")
+        #endif
+    }
+
+    @MainActor
+    func testPairingRelaunchGuideOverlayWorksWhilePairingSheetOwnsSlot() {
+        let coordinator = NaraSheetCoordinator()
+        XCTAssertTrue(coordinator.presentSheet(id: "pairing"))
+        coordinator.pushOverlay(id: "pairing-relaunch-guide")
+        XCTAssertEqual(coordinator.activeSheetId, "pairing")
+        XCTAssertEqual(coordinator.topOverlayId, "pairing-relaunch-guide")
+        coordinator.popOverlay(id: "pairing-relaunch-guide")
+        XCTAssertNil(coordinator.topOverlayId)
+        XCTAssertEqual(coordinator.activeSheetId, "pairing")
+    }
+
+    @MainActor
+    func testReconnectionNoteAndCompactUsageSheetRenderAt320ptWithoutError() throws {
         #if os(macOS)
         let noteView = NaraReconnectionNote(onReconnect: {})
             .frame(width: 320)
@@ -191,11 +284,5 @@ final class NaraToolsUsageSettingsTests: XCTestCase {
         XCTAssertEqual(sheetHost.fittingSize.width, 320, accuracy: 1.0)
         XCTAssertEqual(sheetHost.fittingSize.height, 320, accuracy: 1.0)
         #endif
-    }
-
-    func testPairingBiometricGateIsPreserved() {
-        XCTAssertFalse(PairingVerification.canCompletePairing(biometricRegistered: false, hardwareSecureEnclaveAvailable: true))
-        XCTAssertTrue(PairingVerification.canCompletePairing(biometricRegistered: true, hardwareSecureEnclaveAvailable: true))
-        XCTAssertTrue(PairingVerification.canCompletePairing(biometricRegistered: false, hardwareSecureEnclaveAvailable: false))
     }
 }

@@ -690,12 +690,27 @@ public struct HealthStudioView: View {
         tone: StatusTone?,
         palette: AgentFlowPalette
     ) -> some View {
-        NaraNum(
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+        return NaraNum(
             label: label,
             value: value,
             comparison: detail,
             failed: false
         )
+        .overlay {
+            if let tone {
+                shape.strokeBorder(palette.color(for: tone).opacity(0.45), lineWidth: AgentFlowBorder.hairline)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if let tone {
+                Circle()
+                    .fill(palette.color(for: tone))
+                    .frame(width: AgentFlowSpace.u1_5, height: AgentFlowSpace.u1_5)
+                    .padding(AgentFlowSpace.u2_5)
+                    .accessibilityHidden(true)
+            }
+        }
     }
 
     private func meterRow(

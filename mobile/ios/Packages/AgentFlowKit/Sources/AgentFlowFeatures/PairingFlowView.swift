@@ -94,6 +94,16 @@ public struct PairingFlowView: View {
                 }
             }
         }
+        .overlay {
+            if showingRelaunchGuide {
+                relaunchGuide(palette: palette)
+            }
+        }
+        .onDisappear {
+            if showingRelaunchGuide {
+                sheetCoordinator?.popOverlay(id: "pairing-relaunch-guide")
+            }
+        }
     }
 
     /// Large mockup title with the "N / 4" counter (and an optional note) under it.
@@ -488,51 +498,43 @@ public struct PairingFlowView: View {
             Button("새 QR 읽기") { connection.send(.dismissPairingResult) }
                 .buttonStyle(AchromaticPrimaryButtonStyle())
             Button("데스크톱에서 코드 다시 띄우기 안내") {
-                if NaraSheetSlotHelper.acquire(id: "pairing-relaunch-guide", coordinator: sheetCoordinator) {
-                    showingRelaunchGuide = true
-                }
+                sheetCoordinator?.pushOverlay(id: "pairing-relaunch-guide")
+                showingRelaunchGuide = true
             }
             .buttonStyle(SurfaceSecondaryButtonStyle())
-            .sheet(
-                isPresented: $showingRelaunchGuide,
-                onDismiss: { NaraSheetSlotHelper.release(id: "pairing-relaunch-guide", coordinator: sheetCoordinator) }
-            ) {
-                relaunchGuide(palette: palette)
-            }
-            .onDisappear {
-                NaraSheetSlotHelper.release(id: "pairing-relaunch-guide", coordinator: sheetCoordinator)
-            }
+            .accessibilityIdentifier("pairing-relaunch-guide-button")
         }
     }
 
     private func relaunchGuide(palette: AgentFlowPalette) -> some View {
-        NaraSheet(
+        NaraOverlay(
             title: "코드 다시 띄우기",
-            onClose: {
-                NaraSheetSlotHelper.release(id: "pairing-relaunch-guide", coordinator: sheetCoordinator)
+            onDismiss: {
                 showingRelaunchGuide = false
-            },
-            footerTitle: "닫기",
-            onFooterAction: {
-                NaraSheetSlotHelper.release(id: "pairing-relaunch-guide", coordinator: sheetCoordinator)
-                showingRelaunchGuide = false
+                sheetCoordinator?.popOverlay(id: "pairing-relaunch-guide")
             }
         ) {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                ForEach(Array([
-                    "데스크톱의 Nara에서 설정의 기기 연결 화면을 엽니다.",
-                    "기존 QR의 유효 시간이 지났거나 이미 사용했다면 QR을 새로 띄웁니다.",
-                    "이 기기에서 새 QR을 읽거나 연결 주소를 붙여 넣고, 데스크톱에 뜬 코드와 화면의 코드를 대조합니다."
-                ].enumerated()), id: \.offset) { index, text in
-                    HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u3) {
-                        Text("\(index + 1)").font(AgentFlowFont.mono.weight(.bold)).foregroundStyle(palette.fg3)
-                        Text(text).font(AgentFlowFont.body).foregroundStyle(palette.fg)
-                            .fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    ForEach(Array([
+                        "데스크톱의 Nara에서 설정의 기기 연결 화면을 엽니다.",
+                        "기존 QR의 유효 시간이 지났거나 이미 사용했다면 QR을 새로 띄웁니다.",
+                        "이 기기에서 새 QR을 읽거나 연결 주소를 붙여 넣고, 데스크톱에 뜬 코드와 화면의 코드를 대조합니다."
+                    ].enumerated()), id: \.offset) { index, text in
+                        HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u3) {
+                            Text("\(index + 1)").font(AgentFlowFont.mono.weight(.bold)).foregroundStyle(palette.fg3)
+                            Text(text).font(AgentFlowFont.body).foregroundStyle(palette.fg)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u4)
+                .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
             }
         }
-        .presentationDetents([.medium])
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("pairing-relaunch-guide-overlay")
     }
 
     private func failureCard(_ reason: PairingFailureReason, palette: AgentFlowPalette) -> some View {

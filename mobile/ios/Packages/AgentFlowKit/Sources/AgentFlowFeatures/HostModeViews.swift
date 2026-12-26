@@ -20,18 +20,33 @@ public struct HostModeBannerView: View {
     }
 
     public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
         if state.showsBootHoldBanner {
-            NaraNote(
-                message: "재개 대기 · 재부팅 뒤 멈춰 있습니다",
-                reason: "조회와 승인은 지금도 됩니다. 자동 실행만 멈춰 있습니다.",
-                tone: .neutral,
-                actionTitle: state.canShowResumeButton ? (state.isResuming ? "재개 중…" : "재개") : "보기",
-                actionIdentifier: state.canShowResumeButton ? "host-boot-hold-resume-button" : "host-boot-hold-detail-button",
-                onAction: state.canShowResumeButton ? onResume : onOpenDetail
-            )
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                NaraNote(
+                    message: "재개 대기 · 재부팅 뒤 멈춰 있습니다",
+                    reason: "조회와 승인은 지금도 됩니다. 자동 실행만 멈춰 있습니다.",
+                    tone: .neutral,
+                    actionTitle: state.canShowResumeButton ? (state.isResuming ? "재개 중…" : "재개") : "보기",
+                    actionIdentifier: state.canShowResumeButton ? "host-boot-hold-resume-button" : "host-boot-hold-detail-button",
+                    onAction: state.canShowResumeButton ? onResume : onOpenDetail
+                )
+                .disabled(state.isResuming)
+                if state.canShowResumeButton {
+                    Button(action: onOpenDetail) {
+                        Text("자세히 보기")
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg2)
+                            .padding(.horizontal, AgentFlowSpace.u3)
+                            .frame(minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("host-boot-hold-detail-button")
+                }
+            }
             .padding(.horizontal, AgentFlowSpace.u3)
             .padding(.vertical, AgentFlowSpace.u1_5)
-            .disabled(state.isResuming)
         } else if state.showsQuarantineNotice {
             NaraNote(
                 message: state.status?.mode == .adopting ? "복원 진행 중 · Serve 오프라인" : "격리됨 · Serve 오프라인",

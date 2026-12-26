@@ -557,44 +557,49 @@ public struct AppUpdateGuideSheet: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
 
-        NaraSheet(
-            title: channel.sheetTitle,
-            onClose: onClose,
-            footerTitle: "확인",
-            onFooterAction: onClose
-        ) {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
-                Text("\(channel.displayName) · \(targetVersion)")
-                    .font(AgentFlowFont.ui.weight(.bold).monospacedDigit())
-                    .foregroundStyle(palette.fg)
+        VStack(spacing: 0) {
+            NaraSheet(
+                title: channel.sheetTitle,
+                onClose: onClose
+            ) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
+                    Text("\(channel.displayName) · \(targetVersion)")
+                        .font(AgentFlowFont.ui.weight(.bold).monospacedDigit())
+                        .foregroundStyle(palette.fg)
 
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                    ForEach(Array(channel.guideSteps.enumerated()), id: \.offset) { index, step in
-                        HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
-                            Text("\(index + 1).")
-                                .font(AgentFlowFont.ui.weight(.medium).monospacedDigit())
-                                .foregroundStyle(palette.fg2)
-                            Text(step)
-                                .font(AgentFlowFont.ui)
-                                .lineSpacing(4)
-                                .foregroundStyle(palette.fg2)
-                                .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        ForEach(Array(channel.guideSteps.enumerated()), id: \.offset) { index, step in
+                            HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
+                                Text("\(index + 1).")
+                                    .font(AgentFlowFont.ui.weight(.medium).monospacedDigit())
+                                    .foregroundStyle(palette.fg2)
+                                Text(step)
+                                    .font(AgentFlowFont.ui)
+                                    .lineSpacing(4)
+                                    .foregroundStyle(palette.fg2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                     }
+
+                    Rectangle()
+                        .fill(palette.line2)
+                        .frame(height: AgentFlowBorder.hairline)
+
+                    Text(storeAvailability.guidanceNoteKo)
+                        .font(AgentFlowFont.body)
+                        .lineSpacing(4)
+                        .foregroundStyle(palette.fg2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-
-                Rectangle()
-                    .fill(palette.line2)
-                    .frame(height: AgentFlowBorder.hairline)
-
-                Text(storeAvailability.guidanceNoteKo)
-                    .font(AgentFlowFont.body)
-                    .lineSpacing(4)
-                    .foregroundStyle(palette.fg2)
-                    .fixedSize(horizontal: false, vertical: true)
             }
+            Button("확인", action: onClose)
+                .buttonStyle(AchromaticPrimaryButtonStyle())
+                .accessibilityIdentifier("app-update-guide-confirm")
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.bottom, AgentFlowSpace.u4)
         }
-        .accessibilityIdentifier("app-update-guide-confirm")
+        .background(palette.s1.ignoresSafeArea())
     }
 }
 
@@ -644,42 +649,47 @@ public struct DeviceUpdateMenuSheet: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        NaraSheet(
-            title: "기기 · 업데이트",
-            onClose: onClose,
-            footerTitle: isConnected ? "기기 · 업데이트 설정" : "기기 연결",
-            onFooterAction: isConnected ? onOpenSettings : onOpenPair
-        ) {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
-                NaraRow(
-                    title: "앱 업데이트",
-                    subtitle: availableVersion.map { "새 버전 \($0) · 현재 v\(installed.version)" }
-                        ?? "이 휴대폰에 설치한 버전 확인 · v\(installed.version)",
-                    action: onOpenUpdates
-                ) {
-                    Image(systemName: "square.stack.3d.up")
-                        .foregroundStyle(palette.fg2)
-                }
-                .agentFlowCard()
-                .accessibilityIdentifier("device-menu-app-updates")
+        VStack(spacing: 0) {
+            NaraSheet(
+                title: "기기 · 업데이트",
+                onClose: onClose
+            ) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
+                    NaraRow(
+                        title: "앱 업데이트",
+                        subtitle: availableVersion.map { "새 버전 \($0) · 현재 v\(installed.version)" }
+                            ?? "이 휴대폰에 설치한 버전 확인 · v\(installed.version)",
+                        action: onOpenUpdates
+                    ) {
+                        Image(systemName: "square.stack.3d.up")
+                            .foregroundStyle(palette.fg2)
+                    }
+                    .agentFlowCard()
+                    .accessibilityIdentifier("device-menu-app-updates")
 
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
-                    Text(activeHostLabel ?? "연결된 Nara 없음")
-                        .font(AgentFlowFont.ui.weight(.semibold))
-                        .foregroundStyle(palette.fg)
-                    Text(Self.connectionDetail(isConnected: isConnected, needsAttention: needsAttention))
-                        .font(AgentFlowFont.body)
-                        .foregroundStyle(palette.fg2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                        Text(activeHostLabel ?? "연결된 Nara 없음")
+                            .font(AgentFlowFont.ui.weight(.semibold))
+                            .foregroundStyle(palette.fg)
+                        Text(Self.connectionDetail(isConnected: isConnected, needsAttention: needsAttention))
+                            .font(AgentFlowFont.body)
+                            .foregroundStyle(palette.fg2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
 
-                if isConnected, let onOpenConnections {
-                    Button("연결 · 채널 관리", action: onOpenConnections)
-                        .buttonStyle(SurfaceSecondaryButtonStyle())
-                        .accessibilityIdentifier("device-menu-connections")
+                    if isConnected, let onOpenConnections {
+                        Button("연결 · 채널 관리", action: onOpenConnections)
+                            .buttonStyle(SurfaceSecondaryButtonStyle())
+                            .accessibilityIdentifier("device-menu-connections")
+                    }
                 }
             }
+            Button(isConnected ? "기기 · 업데이트 설정" : "기기 연결", action: isConnected ? onOpenSettings : onOpenPair)
+                .buttonStyle(AchromaticPrimaryButtonStyle())
+                .accessibilityIdentifier("device-menu-connection-action")
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.bottom, AgentFlowSpace.u4)
         }
-        .accessibilityIdentifier("device-menu-connection-action")
+        .background(palette.s1.ignoresSafeArea())
     }
 }
