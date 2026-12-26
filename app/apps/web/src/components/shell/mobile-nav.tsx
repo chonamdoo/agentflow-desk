@@ -99,7 +99,7 @@ export function MobileBottomNav({
   const isBots = activeTab === "bots";
 
   const tabClass =
-    "outline-none transition-colors focus-visible:outline-2 focus-visible:outline-[var(--ring)] focus-visible:outline-offset-[-2px]";
+    "outline-none transition-colors focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]";
 
   return (
     <nav

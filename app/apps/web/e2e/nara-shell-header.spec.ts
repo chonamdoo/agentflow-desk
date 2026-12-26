@@ -32,13 +32,22 @@ async function ensureProject(page: Page): Promise<{ id: string; name: string }> 
   return { id: created.project.id, name: created.project.name };
 }
 
-function parseRgb(color: string): [number, number, number] {
-  const match = color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+function parseRgba(color: string): [number, number, number, number] {
+  const match = color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
   if (!match) throw new Error(`unexpected color format: ${color}`);
-  return [Number(match[1]), Number(match[2]), Number(match[3])];
+  return [Number(match[1]), Number(match[2]), Number(match[3]), match[4] ? Number(match[4]) : 1];
 }
 
-function luminance([r, g, b]: [number, number, number]): number {
+function compositeOver(fg: string, bg: string): string {
+  const [fr, fgC, fb, fa] = parseRgba(fg);
+  const [br, bgC, bb] = parseRgba(bg);
+  const r = Math.round(fr * fa + br * (1 - fa));
+  const g = Math.round(fgC * fa + bgC * (1 - fa));
+  const b = Math.round(fb * fa + bb * (1 - fa));
+  return `rgb(${r}, ${g}, ${b})`;
+}
+
+function luminance([r, g, b]: [number, number, number, number]): number {
   const channel = (value: number) => {
     const s = value / 255;
     return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
@@ -47,8 +56,8 @@ function luminance([r, g, b]: [number, number, number]): number {
 }
 
 function contrastRatio(fg: string, bg: string): number {
-  const l1 = luminance(parseRgb(fg));
-  const l2 = luminance(parseRgb(bg));
+  const l1 = luminance(parseRgba(fg));
+  const l2 = luminance(parseRgba(bg));
   const lighter = Math.max(l1, l2);
   const darker = Math.min(l1, l2);
   return (lighter + 0.05) / (darker + 0.05);
@@ -277,26 +286,77 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
 
   expect(lightColors.mainBg).toBe("rgb(255, 255, 255)");
   expect(lightColors.sidebarBg).toBe("rgb(246, 246, 247)");
-  expect(lightColors.selectedBg).toBe("rgb(236, 236, 239)");
-  expect(contrastRatio(lightColors.selectedFg, lightColors.selectedBg)).toBeGreaterThanOrEqual(4.5);
+  expect(lightColors.selectedBg).toBe("rgba(0, 0, 0, 0.08)");
+  expect(
+    contrastRatio(
+      lightColors.selectedFg,
+      compositeOver(lightColors.selectedBg, lightColors.sidebarBg),
+    ),
+  ).toBeGreaterThanOrEqual(4.5);
+
+  const hoverTarget = page.locator('[data-testid="app-sidebar"] a[href="/channels"]');
+  await hoverTarget.hover();
+  await page.waitForTimeout(200);
+  const lightHoverBg = await hoverTarget.evaluate((el) => getComputedStyle(el).backgroundColor);
+  const [lhr, lhg, lhb, lha] = parseRgba(lightHoverBg);
+  expect([lhr, lhg, lhb]).toEqual([0, 0, 0]);
+  expect(lha).toBeCloseTo(0.045, 2);
 
   await page.evaluate(() => {
     document.documentElement.classList.add("dark");
     document.documentElement.setAttribute("data-theme", "dark");
   });
 
-  const darkColors = await page.evaluate(() => {
+  const darkColors = await page.evaluate((sessionId) => {
     const main = document.querySelector("main");
     const sidebar = document.querySelector('[data-testid="app-sidebar"]');
-    if (!main || !sidebar) throw new Error("missing shell elements in dark mode");
+    const selectedLink = document.querySelector(
+      `[data-testid="sidebar-project-task-${sessionId}"]`,
+    );
+    const selectedRow = selectedLink?.closest("[data-session-id]") as HTMLElement | null;
+    if (!main || !sidebar || !selectedLink || !selectedRow) {
+      throw new Error("missing shell elements in dark mode");
+    }
     return {
       mainBg: getComputedStyle(main).backgroundColor,
       sidebarBg: getComputedStyle(sidebar).backgroundColor,
+      selectedBg: getComputedStyle(selectedRow).backgroundColor,
+      selectedFg: getComputedStyle(selectedLink).color,
     };
-  });
+  }, created.sessionId);
 
   expect(darkColors.mainBg).toBe("rgb(13, 13, 14)");
   expect(darkColors.sidebarBg).toBe("rgb(13, 13, 14)");
+  expect(darkColors.selectedBg).toBe("rgba(255, 255, 255, 0.1)");
+  expect(
+    contrastRatio(
+      darkColors.selectedFg,
+      compositeOver(darkColors.selectedBg, darkColors.sidebarBg),
+    ),
+  ).toBeGreaterThanOrEqual(4.5);
+
+  await hoverTarget.hover();
+  await page.waitForTimeout(200);
+  const darkHoverBg = await hoverTarget.evaluate((el) => getComputedStyle(el).backgroundColor);
+  const [dhr, dhg, dhb, dha] = parseRgba(darkHoverBg);
+  expect([dhr, dhg, dhb]).toEqual([255, 255, 255]);
+  expect(dha).toBeCloseTo(0.06, 2);
+
+  await page.keyboard.press("Tab");
+  await hoverTarget.focus();
+  const focusOutline = await hoverTarget.evaluate((el) => {
+    const style = getComputedStyle(el);
+    return {
+      width: Number.parseFloat(style.outlineWidth),
+      offset: Number.parseFloat(style.outlineOffset),
+      color: style.outlineColor,
+      fg3: getComputedStyle(document.documentElement).getPropertyValue("--fg3").trim(),
+    };
+  });
+  expect(focusOutline.width).toBeGreaterThanOrEqual(1);
+  expect(focusOutline.width).toBeLessThanOrEqual(1.5);
+  expect(focusOutline.offset).toBe(-focusOutline.width);
+  expect(focusOutline.color).toBe("rgb(162, 162, 168)");
 
   await header.getByTestId("project-title-menu").click();
   await expect(page.getByTestId("project-title-menu-list")).toBeVisible();

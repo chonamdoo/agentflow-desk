@@ -30,9 +30,8 @@ function RailItem({
       <TooltipTrigger asChild>
         <div
           className={cn(
-            "relative flex size-9 shrink-0 pointer-coarse:size-11 items-center justify-center rounded-[var(--r-md,9px)] text-muted-foreground transition-colors hover:bg-[var(--s2,var(--sidebar-accent))] hover:text-foreground [&>a]:flex [&>a]:size-full [&>a]:items-center [&>a]:justify-center [&>button]:flex [&>button]:size-full [&>button]:items-center [&>button]:justify-center",
-            active &&
-              "bg-[var(--s2,var(--sidebar-accent))] text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--sidebar-border))]",
+            "relative flex size-9 shrink-0 pointer-coarse:size-11 items-center justify-center rounded-[var(--r-md)] text-fg3 transition-colors hover:bg-[var(--hov)] hover:text-fg has-[:focus-visible]:bg-[var(--hov)] has-[:focus-visible]:text-fg has-[:focus-visible]:outline-[length:var(--border-focus)] has-[:focus-visible]:outline-solid has-[:focus-visible]:outline-[var(--fg3)] has-[:focus-visible]:outline-offset-[calc(-1*var(--border-focus))] [&>a]:flex [&>a]:size-full [&>a]:items-center [&>a]:justify-center [&>a]:outline-none [&>button]:flex [&>button]:size-full [&>button]:items-center [&>button]:justify-center [&>button]:outline-none",
+            active && "bg-[var(--sel)] text-fg has-[:focus-visible]:bg-[var(--sel)]",
           )}
         >
           {children}

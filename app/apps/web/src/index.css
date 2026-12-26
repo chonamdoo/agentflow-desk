@@ -221,6 +221,10 @@
   --glow: color-mix(in oklch, var(--ember) 16%, transparent);
   --message: var(--s2);
   --surface: var(--s1);
+  --hov: rgba(0, 0, 0, 0.045);
+  --sel: rgba(0, 0, 0, 0.08);
+  --tint: var(--sel);
+  --edge: rgba(0, 0, 0, 0.18);
   --sheet-scrim: rgba(0, 0, 0, 0.32);
   --modal-scrim: rgba(0, 0, 0, 0.32);
 }
@@ -238,6 +242,10 @@
   --muted: var(--s2);
   --accent: var(--s3);
   --glow: color-mix(in oklch, var(--ember) 12%, transparent);
+  --hov: rgba(255, 255, 255, 0.06);
+  --sel: rgba(255, 255, 255, 0.1);
+  --tint: var(--sel);
+  --edge: rgba(255, 255, 255, 0.2);
   --sheet-scrim: rgba(0, 0, 0, 0.6);
   --modal-scrim: rgba(0, 0, 0, 0.6);
 }
@@ -3439,6 +3447,71 @@
   [data-e810-shell="true"] [data-testid="app-sidebar"] {
     background: var(--rail);
     color: var(--sidebar-foreground);
+  }
+
+  [data-e810-shell="true"]
+    :is([data-testid="app-sidebar"], [data-testid="mobile-nav"])
+    [data-sidebar-row] {
+    color: var(--fg3);
+    transition:
+      background-color var(--dur-1),
+      color var(--dur-1);
+  }
+
+  [data-e810-shell="true"]
+    :is([data-testid="app-sidebar"], [data-testid="mobile-nav"])
+    [data-sidebar-row]:has(
+      [data-testid="sidebar-inbox-total-badge"],
+      [data-testid="sidebar-project-inbox-badge"]
+    ) {
+    color: var(--fg2);
+  }
+
+  [data-e810-shell="true"]
+    :is([data-testid="app-sidebar"], [data-testid="mobile-nav"])
+    [data-sidebar-row]:hover {
+    background: var(--hov);
+    color: var(--fg);
+  }
+
+  [data-e810-shell="true"]
+    :is([data-testid="app-sidebar"], [data-testid="mobile-nav"])
+    [data-sidebar-row]:is([data-active="true"], [aria-current="page"]) {
+    background: var(--sel);
+    color: var(--fg);
+  }
+
+  [data-e810-shell="true"]
+    :is([data-testid="app-sidebar"], [data-testid="mobile-nav"])
+    [data-sidebar-row]:is([data-active="true"], [aria-current="page"]):hover {
+    background: color-mix(in srgb, var(--sel), var(--fg) 4%);
+    color: var(--fg);
+  }
+
+  [data-e810-shell="true"]
+    :is([data-testid="app-sidebar"], [data-testid="mobile-nav"])
+    [data-sidebar-row]:is(:focus-visible, :has(> a:focus-visible)) {
+    background: var(--hov);
+    color: var(--fg);
+    outline: var(--border-focus) solid var(--fg3);
+    outline-offset: calc(-1 * var(--border-focus));
+    border-radius: var(--r-md);
+  }
+
+  [data-e810-shell="true"]
+    :is([data-testid="app-sidebar"], [data-testid="mobile-nav"])
+    [data-sidebar-row]:is([data-active="true"], [aria-current="page"]):is(
+      :focus-visible,
+      :has(> a:focus-visible)
+    ) {
+    background: var(--sel);
+  }
+
+  [data-e810-shell="true"]
+    :is([data-testid="app-sidebar"], [data-testid="mobile-nav"])
+    [data-sidebar-row]
+    > a:focus-visible {
+    outline: none;
   }
 
   [data-e810-shell="true"] [data-testid="ambient-footer"].statusbar {
