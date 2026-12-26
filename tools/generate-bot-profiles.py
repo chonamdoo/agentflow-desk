@@ -14,13 +14,23 @@ def load_json(name):
 
 
 def agent_palette(colors, preview, theme):
-    palette = {
-        token["id"]: token[theme]["web"]
-        for token in colors["tokens"]
-        if token["id"].startswith("agent_")
-    }
+    mobile_web_colors = set(preview["mobilePreviewWebColors"])
+    palette = {}
+    for token in colors["tokens"]:
+        token_id = token["id"]
+        if not token_id.startswith("agent_"):
+            continue
+        platform_colors = {
+            token[theme]["web" if platform in ("android", "ios") and token_id in mobile_web_colors else platform]
+            for platform in ("web", "gpui", "android", "ios")
+        }
+        if len(platform_colors) != 1:
+            raise ValueError(f"Different platform colors for {token_id} in {theme}")
+        palette[token_id] = platform_colors.pop()
     for key, value in preview[theme].items():
         if key.startswith("agent_"):
+            if key in palette:
+                raise ValueError(f"Duplicate agent color {key} in {theme}")
             palette[key] = value
     return palette
 

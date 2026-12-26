@@ -134,7 +134,7 @@ export function LiveEffects() {
         // The sticky toast comes from useAttention; this is its desktop notification.
         if (background) {
           const verbKey = blockingVerbKey[item.kind];
-          platform.notify(verbKey ? t(verbKey) : "AgentFlow", {
+          platform.notify(verbKey ? t(verbKey) : "Nara", {
             body: item.title,
             tag: item.id,
             onClick: () => void navigate(attentionTarget(item)),

@@ -11504,7 +11504,7 @@ impl BotsPane {
                             .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child("AgentFlow가 만든 카드"),
+                            .child("Nara가 만든 카드"),
                     ),
             );
 

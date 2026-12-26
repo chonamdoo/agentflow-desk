@@ -349,6 +349,8 @@ STAGE10_CARGO_TEST_SPECS=(
   "$POLICY_PKG|"
   "$PROTOCOL_PKG|"
   "af-desk-core|--lib"
+  "af-desk-qa-browser|--lib"
+  "af-desk-direct-api|--lib"
   "af-desk-providers|--lib"
   "af-desk-sessions|--lib"
   "af-desk-factory|--lib"

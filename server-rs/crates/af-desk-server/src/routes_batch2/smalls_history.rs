@@ -257,7 +257,7 @@ fn unsupported_history_response(provider_id: &str) -> (StatusCode, &'static str,
     (
         StatusCode::CONFLICT,
         "unsupported",
-        format!("{provider_id} has no history of its own that AgentFlow can hide"),
+        format!("{provider_id} has no history of its own that Nara can hide"),
     )
 }
 

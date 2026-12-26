@@ -3204,7 +3204,7 @@ fn resolve_qa_approver(
             )));
         };
         return Ok((
-            sanitize_qa_approver_label(&attach.label, "AgentFlow Desktop"),
+            sanitize_qa_approver_label(&attach.label, "Nara Desktop"),
             "ssh_attach",
         ));
     }

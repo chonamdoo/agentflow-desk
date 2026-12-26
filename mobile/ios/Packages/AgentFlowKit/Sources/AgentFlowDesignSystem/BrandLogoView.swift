@@ -32,7 +32,7 @@ public struct BrandLogoView: View {
                 .scaledToFit()
                 .frame(width: size, height: size)
                 .clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
-                .accessibilityLabel("AgentFlow")
+                .accessibilityLabel("Nara")
         } else {
             drawnMark
         }
@@ -59,6 +59,6 @@ public struct BrandLogoView: View {
                 .padding(showTile ? size * AgentFlowBrandMetrics.tileInsetRatio : 0)
         }
         .frame(width: size, height: size)
-        .accessibilityLabel("AgentFlow")
+        .accessibilityLabel("Nara")
     }
 }

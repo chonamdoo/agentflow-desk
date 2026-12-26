@@ -38,7 +38,7 @@ async function assertUnlocked(page: Page) {
   });
   expect(snapStatus).toBe(200);
   const bodyText = await page.evaluate(() => document.body?.textContent ?? "");
-  expect(bodyText).not.toContain("AgentFlow is locked");
+  expect(bodyText).not.toContain("Nara is locked");
 }
 
 async function switchProductTheme(

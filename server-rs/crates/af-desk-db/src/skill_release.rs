@@ -426,7 +426,7 @@ impl DeskDb {
                 if matches!(estop_val.as_deref(), Some("1") | Some("true") | Some("on")) {
                     return Err(DbError::Forbidden {
                         code: "estop_active",
-                        message: "Desk emergency stop is active".to_string(),
+                        message: "Nara emergency stop is active".to_string(),
                     });
                 }
                 check_pin_consistent_with_catalog(tx, &bid, release_id)?;

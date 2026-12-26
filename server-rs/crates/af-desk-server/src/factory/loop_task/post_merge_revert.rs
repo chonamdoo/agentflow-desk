@@ -92,7 +92,7 @@ fn draft_revert(item_id: &str, merge: Merge<'_>, title: &str) -> DraftRevert {
     let body = [
         format!("Reverts {}#{}", merge.repo.slug(), merge.pr),
         format!(
-            "병합 커밋 {} 뒤에 실패가 확인돼서 Desk가 만든 되돌리기 초안이에요. 내용을 확인한 뒤 사람이 초안을 풀고 병합하세요.",
+            "병합 커밋 {} 뒤에 실패가 확인돼서 Nara가 만든 되돌리기 초안이에요. 내용을 확인한 뒤 사람이 초안을 풀고 병합하세요.",
             merge.sha
         ),
         marker(item_id),

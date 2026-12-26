@@ -307,7 +307,7 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                 _ = estop_rx.changed() => {
                     let _ = acp_cancel_tx.send(());
                     let _ = tokio::time::timeout(Duration::from_millis(600), &mut turn_fut).await;
-                    return Err("estop_active: Desk emergency stop is active.".to_string());
+                    return Err("estop_active: Nara emergency stop is active.".to_string());
                 }
                 res = tokio::time::timeout(self.timeout, &mut turn_fut) => {
                     res.map_err(|_| "triangulation_timeout".to_string())?

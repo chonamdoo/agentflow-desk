@@ -99,10 +99,10 @@ pub fn shared_bot_turn_semaphore() -> Arc<Semaphore> {
 
 pub use crate::bot_shared::tool_profile_for_bot;
 
-pub const DEEP_DRILL_PASS1_PROMPT: &str = "I want a deeper version of this task, not a bigger one. Before rewriting it: (1) say what a top professional in this field would do here that I'm not asking for; (2) name the rawest material they would start from instead of what has already been digested for me; (3) name the specific methods and tools they would use; (4) say what, other than you or me, would show the result is right. Then rewrite my prompt to ask for exactly that.\n\nEmit the final rewritten prompt inside <rewritten_prompt>...</rewritten_prompt> tags. Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. For multi-agent or automation setups, recommend only AgentFlow's own capabilities (bots, workflows, and sessions), never invoke external browsers or external orchestrators, and never mention or recommend external orchestrator or product names unless the user explicitly asks about them.\n\nExecution boundary for Pass 2: Pass 2 executes directly as a single read-only expert analysis and design turn without invoking external browsers or spawning external orchestrators, sub-agents, or requesting macOS Desktop/GUI automation permissions. The <rewritten_prompt> must therefore ask Pass 2 to produce a concrete, self-contained deliverable (architecture, AgentFlow bot/workflow/session specs, prompt templates, evaluation criteria, code/config blueprints, verification rubrics) completely in one read-only turn—never instruct Pass 2 to invoke external browsers, spawn external tools/orchestrators, or access Desktop GUI.";
+pub const DEEP_DRILL_PASS1_PROMPT: &str = "I want a deeper version of this task, not a bigger one. Before rewriting it: (1) say what a top professional in this field would do here that I'm not asking for; (2) name the rawest material they would start from instead of what has already been digested for me; (3) name the specific methods and tools they would use; (4) say what, other than you or me, would show the result is right. Then rewrite my prompt to ask for exactly that.\n\nEmit the final rewritten prompt inside <rewritten_prompt>...</rewritten_prompt> tags. Answer in Korean unless the user asks otherwise. Refer to Nara only as Nara. For multi-agent or automation setups, recommend only Nara's own capabilities (bots, workflows, and sessions), never invoke external browsers or external orchestrators, and never mention or recommend external orchestrator or product names unless the user explicitly asks about them.\n\nExecution boundary for Pass 2: Pass 2 executes directly as a single read-only expert analysis and design turn without invoking external browsers or spawning external orchestrators, sub-agents, or requesting macOS Desktop/GUI automation permissions. The <rewritten_prompt> must therefore ask Pass 2 to produce a concrete, self-contained deliverable (architecture, Nara bot/workflow/session specs, prompt templates, evaluation criteria, code/config blueprints, verification rubrics) completely in one read-only turn—never instruct Pass 2 to invoke external browsers, spawn external tools/orchestrators, or access Desktop GUI.";
 
-const RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. For multi-agent or automation setups, recommend only AgentFlow's own capabilities (bots, workflows, and sessions). Whenever the request involves market trends, competitors, pricing, recent releases, or verifiable external facts and WebSearch/WebFetch tools are available, call WebSearch and WebFetch first to gather real numbers, dates, and source URLs before answering instead of relying on memory. Never invoke external browsers or external orchestrators. Never mention or recommend external orchestrator or product names unless the user explicitly asks about them.";
-const DEEP_DRILL_PASS1_BOUNDARY: &str = "Execution boundary for Pass 2: Pass 2 executes directly as a single read-only expert analysis and design turn without invoking external browsers or spawning external orchestrators, sub-agents, or requesting macOS Desktop/GUI automation permissions. Write <rewritten_prompt> so Pass 2 produces a concrete, self-contained deliverable (architecture, AgentFlow bot/workflow/session specs, prompt templates, evaluation criteria, code/config blueprints, verification rubrics) completely in one read-only turn—never instruct Pass 2 to invoke external browsers, spawn external tools/orchestrators, or access Desktop GUI. Recommend only AgentFlow's own capabilities (bots, workflows, and sessions), and never mention external orchestrator or product names unless the user explicitly asks about them.";
+const RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to Nara only as Nara. For multi-agent or automation setups, recommend only Nara's own capabilities (bots, workflows, and sessions). Whenever the request involves market trends, competitors, pricing, recent releases, or verifiable external facts and WebSearch/WebFetch tools are available, call WebSearch and WebFetch first to gather real numbers, dates, and source URLs before answering instead of relying on memory. Never invoke external browsers or external orchestrators. Never mention or recommend external orchestrator or product names unless the user explicitly asks about them.";
+const DEEP_DRILL_PASS1_BOUNDARY: &str = "Execution boundary for Pass 2: Pass 2 executes directly as a single read-only expert analysis and design turn without invoking external browsers or spawning external orchestrators, sub-agents, or requesting macOS Desktop/GUI automation permissions. Write <rewritten_prompt> so Pass 2 produces a concrete, self-contained deliverable (architecture, Nara bot/workflow/session specs, prompt templates, evaluation criteria, code/config blueprints, verification rubrics) completely in one read-only turn—never instruct Pass 2 to invoke external browsers, spawn external tools/orchestrators, or access Desktop GUI. Recommend only Nara's own capabilities (bots, workflows, and sessions), and never mention external orchestrator or product names unless the user explicitly asks about them.";
 const DEEP_DRILL_PASS2_BOUNDARY: &str = "Execution boundary: execute this request directly in one read-only expert analysis and design turn. Never invoke external browsers or external orchestrators, do not spawn sub-agents, and do not request macOS Desktop/GUI automation permissions; deliver the complete, self-contained architecture, workflow/prompt specification, code/config blueprint, or verification rubric directly.";
 const PASS1_PENDING: &str = "1단계 심화 프롬프트 재작성 중…";
 const SINGLE_PASS_PENDING: &str = "생각 중…";
@@ -3745,7 +3745,7 @@ impl BotCliTurn {
                 let err = if estop_now {
                     CliTurnError::new(
                         "estop_active",
-                        "Desk emergency stop interrupted the bot turn",
+                        "Nara emergency stop interrupted the bot turn",
                     )
                 } else {
                     CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다.")
@@ -4247,7 +4247,7 @@ fn ensure_direct_collaborator_active(bot: &Value) -> Result<(), DbError> {
         Some("active") => Ok(()),
         Some("estopped") => Err(DbError::Forbidden {
             code: "estop_active",
-            message: "Desk emergency stop is active".to_string(),
+            message: "Nara emergency stop is active".to_string(),
         }),
         _ => Err(DbError::Conflict {
             code: "bot_unavailable",
@@ -5126,7 +5126,7 @@ fn build_subagent_roster_prompt(slots: &[ResolvedSubagentSlot], via_routing_tool
         ));
     }
     let instruction = if via_routing_tool {
-        "If parallel sub-agent delegation helps, call the `delegate_subagents` tool of the `afdesk` MCP server with 1 to 3 tasks, each naming a listed slot number. One decision is recorded per turn: if the tool reports an argument error, fix the arguments and call it again; once it succeeds, do not call it again and end your turn without further output. AgentFlow runs the sub-agents and sends you their results in a new message. Otherwise answer the user directly without calling the tool."
+        "If parallel sub-agent delegation helps, call the `delegate_subagents` tool of the `afdesk` MCP server with 1 to 3 tasks, each naming a listed slot number. One decision is recorded per turn: if the tool reports an argument error, fix the arguments and call it again; once it succeeds, do not call it again and end your turn without further output. Nara runs the sub-agents and sends you their results in a new message. Otherwise answer the user directly without calling the tool."
     } else {
         "If parallel sub-agent delegation helps, reply ONLY with a `<subagent_plan>{\"tasks\":[{\"slot\":0,\"task\":\"...\"}]}</subagent_plan>` block (1 to 3 tasks, matching by slot, harness, model, or role). Otherwise answer the user directly without `<subagent_plan>`."
     };
@@ -8711,7 +8711,7 @@ mod tests {
         assert!(!pass2.contains("[Bot Tone"));
 
         for prompt in [&identity, &default_pass1, &custom_pass1, &pass2] {
-            assert!(prompt.contains("Refer to AgentFlow only as AgentFlow"));
+            assert!(prompt.contains("Refer to Nara only as Nara"));
             assert!(prompt.contains("bots, workflows, and sessions"));
             assert!(!prompt.contains("ego-browser"));
             assert!(prompt.contains("Never invoke external browsers or external orchestrators."));

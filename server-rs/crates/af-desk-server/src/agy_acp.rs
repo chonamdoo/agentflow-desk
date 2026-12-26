@@ -60,7 +60,7 @@ pub const ACP_PROTOCOL_VERSION: u64 = 1;
 
 const ACP_PROVIDER: &str = SupportedProvider::Agy.id();
 pub(crate) const ACP_CLIENT_NAME: &str = "agentflow-desk";
-pub(crate) const ACP_CLIENT_TITLE: &str = "AgentFlow Desk";
+pub(crate) const ACP_CLIENT_TITLE: &str = "Nara";
 pub(crate) const ACP_CLIENT_VERSION: &str = "0.7.14";
 pub(crate) const MAX_ACP_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_ACP_ERROR_CHARS: usize = 2000;
@@ -5232,7 +5232,7 @@ mod tests {
     #[test]
     fn client_info_identifies_honestly_as_agentflow_desk() {
         assert_eq!(ACP_CLIENT_NAME, "agentflow-desk");
-        assert_eq!(ACP_CLIENT_TITLE, "AgentFlow Desk");
+        assert_eq!(ACP_CLIENT_TITLE, "Nara");
         assert!(!ACP_CLIENT_VERSION.trim().is_empty());
 
         let init = acp_initialize_params();
@@ -5244,7 +5244,7 @@ mod tests {
             .as_str()
             .expect("clientInfo.title must be a string");
         assert_eq!(name, "agentflow-desk");
-        assert_eq!(title, "AgentFlow Desk");
+        assert_eq!(title, "Nara");
         assert_eq!(client_info["version"].as_str(), Some(ACP_CLIENT_VERSION));
 
         let lower_name = name.to_ascii_lowercase();
@@ -8480,7 +8480,7 @@ done
 
         let fresh_with_turn_context = crate::providers::drivers::frame_prompt(
             resumed_turn_context,
-            Some("You are the AgentFlow Home Orchestrator."),
+            Some("You are the Nara Home Orchestrator."),
             None,
         );
         assert_eq!(

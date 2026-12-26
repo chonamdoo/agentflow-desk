@@ -57,7 +57,8 @@ pub const ROOM_MCP_PROPOSAL_EVIDENCE_GUIDANCE: &str = "Every option in `propose_
 pub const ROOM_RESPONSE_DECISION_EVIDENCE_SENTENCE: &str =
     "When you present choices to the owner, follow the decision-card evidence rules.";
 
-const FORBIDDEN_TITLE_PHRASES: [&str; 2] = ["agentflow 검증 요약", "actiondescriptor"];
+const FORBIDDEN_TITLE_PHRASES: [&str; 3] =
+    ["nara 검증 요약", "agentflow 검증 요약", "actiondescriptor"];
 const ALLOWED_CLAIM_KEYS: [&str; 2] = ["text", "evidence"];
 const ALLOWED_EVIDENCE_KEYS: [&str; 13] = [
     "kind",
@@ -2197,6 +2198,7 @@ mod tests {
                 "label": "Save",
                 "pros": [
                     { "text": "AgentFlow 검증 요약 통과", "evidence": [{ "kind": "measured_value", "metric": "m", "value": "1" }] },
+                    { "text": "Nara 검증 요약 통과", "evidence": [{ "kind": "measured_value", "metric": "m", "value": "1" }] },
                     { "text": "ACTIONDESCRIPTOR ok" }
                 ]
             }],
@@ -2213,7 +2215,7 @@ mod tests {
 
         assert!(proposal.options[0].pros.is_empty());
         assert_eq!(proposal.evidence, None);
-        assert_eq!(proposal.evidence_summary.dropped_claims, 2);
+        assert_eq!(proposal.evidence_summary.dropped_claims, 3);
         assert_eq!(proposal.evidence_summary.moved, 0);
     }
 

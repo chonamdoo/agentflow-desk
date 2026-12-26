@@ -871,3 +871,19 @@ test('design preview catches async offline leak, wrong positive match, and searc
   assert.ok(searchClearRes.result.reasons.includes('failed:focused'))
   assert.deepEqual(readFocusedResult(searchClearRes.result).failures,[{rule:'search_negative',kind:'search_negative_failed'}])
 })
+
+test('modifying only docs/design/nara/app.js selects design-preview and runs focused and pair probes',t=>{
+  const {cwd,evidence,commit,run}=setup(t)
+  const setupBase=seedWebBase(commit,{
+    'docs/design/nara/index.html':'<html><body>base</body></html>\n',
+    'docs/design/nara/app.js':'const state = 0\n'
+  })
+  installFakeWebRuntime(cwd)
+  const head=commit('docs/design/nara/app.js','const state = 1\n')
+  const pass=run(head,{base:setupBase})
+  assert.equal(pass.status,0,JSON.stringify(pass.result?.reasons))
+  assert.deepEqual([pass.result.state,pass.result.selected,pass.result.targets],['passed',['focused','pair'],['design-preview']])
+  assert.deepEqual([pass.result.metrics.selected,pass.result.metrics.started,pass.result.metrics.passed,pass.result.metrics.missing],[2,2,2,0])
+  assert.ok(pass.result.metrics.executed>=8)
+  assert.equal(probeFolders(evidence).length,2)
+})

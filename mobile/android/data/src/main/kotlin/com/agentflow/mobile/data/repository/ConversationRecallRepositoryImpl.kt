@@ -267,7 +267,7 @@ class ConversationRecallRepositoryImpl @Inject constructor(
                 ConversationRecallApiException(
                     statusCode = 409,
                     code = "host_context_changed",
-                    serverMessage = "연결된 Desk 호스트가 바뀌었습니다.",
+                    serverMessage = "연결된 Nara 호스트가 바뀌었습니다.",
                 ),
             )
         if (sessionExpiry.isExpired(active) || endpoint.isRevoked) {
@@ -289,7 +289,7 @@ class ConversationRecallRepositoryImpl @Inject constructor(
                     ConversationRecallApiException(
                         statusCode = 409,
                         code = "host_context_changed",
-                        serverMessage = "연결된 Desk 호스트가 바뀌었습니다.",
+                        serverMessage = "연결된 Nara 호스트가 바뀌었습니다.",
                     ),
                 )
             }

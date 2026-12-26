@@ -220,11 +220,17 @@ files:{v:'4',L:[['','folder','오류 보고 3,180건','','pan:files'],['','img',
 live:{v:'2'},
 side:{v:'3',L:[['','say','저장 실패를 막는 다른 방법','','pan:side'],['','say','1,400건을 되돌려도 되나','','pan:side'],['','say','iPhone에도 같은 문제가 있나','','pan:side']]},
 num:{v:'0.1%'},hist:{v:'31'}}
-const ovc=(full,t,x)=>{const set={ov:2,px:0,pm:0,open:{ov_links:1},...x};SIT.push({g:'오른쪽 목록',k:'chat',t,full,set,b:()=>'',v:()=>{const k={...S};Object.assign(S,structuredClone(set),{job:'J05',at:'chat',pan:'',cd:''});const h=`<div class="ovp" inert>${rstk(1,1)}</div>`;Object.assign(S,k);return h}})}
+const ovc=(full,t,x,lite)=>{const set={ov:2,px:0,pm:0,hk:'',sv:'',open:lite?{}:{ov_links:1},...x};SIT.push({g:'오른쪽 목록',k:'chat',t,full,set,lite,b:()=>'',v:()=>{const k={...S};Object.assign(S,structuredClone(set),{job:'J05',at:'chat',pan:'',cd:''});const h=`<div class="ovp" inert>${rstk(1,!lite)}</div>`;Object.assign(S,k);return h}})}
 ovc('가득 참','오른쪽 목록이 끝까지 찼을 때',{mo:3})
 ovc('가득 참 + Pixel 10','목록이 가득 차고 Android 에뮬레이터가 떠 있을 때',{mo:4,lv:'and'})
 ovc('가득 참 + iPhone 17','목록이 가득 차고 iOS 시뮬레이터가 떠 있을 때',{mo:4,lv:'ios'})
 ovc('작은 화면 접음','떠 있는 작은 화면을 접었을 때',{mo:4,lv:'and',pm:1})
+ovc('CPU 과부하','컴퓨터가 바쁠 때',{mo:4,lv:'and',hk:'cpu'},1)
+ovc('메모리 압박','메모리가 거의 다 찼을 때',{mo:3,hk:'memory'},1)
+ovc('디스크 부족','저장 공간이 부족할 때',{mo:3,hk:'disk'},1)
+ovc('서버 많음 + Pixel 10','서버가 많고 컴퓨터가 바쁘고 Android 에뮬레이터가 떠 있을 때',{mo:4,lv:'and',hk:'cpu',sv:'many',open:{srvm:1,ov_links:1}})
+ovc('서버 많음 + iPhone 17','서버가 많고 컴퓨터가 바쁘고 iOS 시뮬레이터가 떠 있을 때',{mo:4,lv:'ios',hk:'cpu',sv:'many',open:{srvm:1,ov_links:1}})
+ovc('서버 없음','켜진 서버가 없을 때',{mo:3,sv:'none'},1)
 const SG=[...new Set(SIT.map(x=>x.g))]
 const qa0=(t,b)=>SIT.push({g:g12,k:'qme',t,b,nol:1})
 qa0('확인 목록이 아직 없을 때',()=>AQ('직접 볼 것을 정리할까요?','AI가 이 대화에서 고친 것을 보고 확인할 것을 적어요. AI가 한 번 더 답하는 만큼 사용량이 늘어요.',[],act(T('확인 목록을 부탁했어요'),'확인 목록 만들기','p')))

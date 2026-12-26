@@ -8,6 +8,7 @@ const page0 = new URL("index.html", import.meta.url).href;
 const spacingSource = readFileSync(new URL("measure.js", import.meta.url), "utf8");
 const widths = [["Mac", 1440], ["Mac", 1100], ["Mac", 900], ...[1440, 1024, 900, 768, 701, 700, 430, 390, 360, 320].map(w => ["웹", w]), ["모바일 웹", 1440], ["iPhone", 1440], ["iPhone", 360], ["Android", 1440], ["Android", 320]];
 const narrow = [["Mac", 1100], ["Mac", 900], ["웹", 1100], ["웹", 900], ["웹", 768], ["웹", 390]];
+const hostViews = [["Mac", 1440], ["Mac", 1181], ["Mac", 1180], ["Mac", 1100], ["Mac", 900], ["웹", 1440], ["웹", 1100], ["웹", 900], ["웹", 768], ["웹", 390], ["웹", 320], ["iPhone", 1440], ["Android", 1440], ["모바일 웹", 1440]];
 const devices = ["Mac", "웹", "iPhone", "Android", "모바일 웹"];
 const measure = ()=>{const L=c=>{const v=c.map(x=>{x/=255;return x<=.03928?x/12.92:((x+.055)/1.055)**2.4});return .2126*v[0]+.7152*v[1]+.0722*v[2]};
 const P=s=>{let m=s.match(/color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)(?: \/ ([\d.]+))?/);if(m)return[m[1]*255,m[2]*255,m[3]*255,m[4]==null?1:+m[4]];m=s.match(/[\d.]+/g).map(Number);return[m[0],m[1],m[2],m[3]==null?1:m[3]]};
@@ -15,7 +16,7 @@ const bg=e=>{const st=[];for(let x=e;x;x=x.parentElement){const c=P(getComputedS
 const o={con:[],hit:[],cut:[],left:[]},f=document.querySelector('.f'),ph=(f||(()=>{throw Error('빈 화면 '+location.search+' '+document.body.innerText.slice(0,80))})()).classList.contains('phone'),fr=f.getBoundingClientRect();
 for(const e of f.querySelectorAll('*')){const s=getComputedStyle(e),q=e.getBoundingClientRect();if(!q.width||!q.height||s.visibility=='hidden')continue;const txt=[...e.childNodes].filter(x=>x.nodeType==3).map(x=>x.data.trim()).join('');
 if(txt&&!e.closest('svg')){let op=1;for(let x=e;x&&x!=f;x=x.parentElement)op*=+getComputedStyle(x).opacity;const c=P(s.color),g=bg(e),a=c[3]*op,m=[0,1,2].map(i=>c[i]*a+g[i]*(1-a)),A=L(m),B=L(g),r=(Math.max(A,B)+.05)/(Math.min(A,B)+.05);if(r<4.5&&!e.closest('[disabled]'))o.con.push([(e.className&&e.className.baseVal==null?e.className:e.tagName)+'<'+(e.parentElement.className||e.parentElement.tagName),r.toFixed(2),txt.slice(0,14)]);
-if(e.scrollWidth>e.clientWidth+1&&s.display!='inline'&&!(e.matches('.ovi .tx>b')&&s.textOverflow=='ellipsis'&&e.title==txt))o.cut.push([e.className||e.tagName,e.scrollWidth-e.clientWidth,txt.slice(0,20)])}
+if(e.scrollWidth>e.clientWidth+1&&s.display!='inline'&&!(e.matches('.ovi .tx>:is(b,small)')&&s.textOverflow=='ellipsis'&&e.title==txt))o.cut.push([e.className||e.tagName,e.scrollWidth-e.clientWidth,txt.slice(0,20)])}
 if(e.tagName=='BUTTON'){const w=q.width,h=q.height;if(ph?(h<43.5||w<43.5):(h<28||w<28))o.hit.push([e.className+'<'+e.parentElement.className,Math.round(w)+'x'+Math.round(h),(e.textContent||e.getAttribute('aria-label')||'').slice(0,12)]);if(!e.textContent.trim()&&!e.getAttribute('aria-label')&&!e.querySelector('[aria-label],img[alt]'))o.hit.push(['이름없음 '+e.className,'',''])}
 if(e.closest('.log')&&(e.matches('.rt,.say0 .nm,.adn>span,.tl0,.log>.rws .tx,.nums>*:first-child')))o.left.push([e.className||e.tagName,Math.round(q.left-fr.left)])}
 return o};
@@ -42,10 +43,11 @@ const scenarios = async (device, width = 1440) => {
   return `${device} ${width} 시나리오 ${result.length}개, 단계 ${result.reduce((n, c) => n + c.L.length, 0)}개, 깊이 ${depth}`;
 };
 
-const screens = async ([device, light]) => {
+const shards = 3;
+const screens = async ([device, light, shard]) => {
   const errors = [];
   const page = await open(errors);
-  const result = await page.evaluate(([d, l, source]) => {
+  const result = await page.evaluate(([d, l, source, shard, shards]) => {
     const check = eval(`(${source})`);
     const bad = [];
     let count = 0;
@@ -81,25 +83,8 @@ const screens = async ([device, light]) => {
       dead(where);
     };
     S.x0 = 1;
+    let pressed = 0;
     const start = () => { reset(); S.dev = d; S.light = l; S.tab = "job"; S.job = "J05"; S.mo = 1; };
-    for (const id of Object.keys(X)) for (const state of X[id].sh ? [""] : ["", "empty", "load", "fail", "off"]) {
-      start(); S.cd = state; HD.view(id); draw(); inspect(`${id}/${state}`);
-    }
-    SIT.forEach((x, n) => { HD.sxgo(n); S.dev = d; S.light = l; draw(); inspect(x.t); });
-    for (const job in J) J[job].mo.forEach((_, n) => { start(); S.job = job; S.mo = n; draw(); inspect(`${job}.${n}`); });
-    start(); S.sheet = "model"; draw(); inspect("모델 고르기");
-    const choices = root => [...root.querySelectorAll('[role=radio],[role=checkbox]')].filter(e => !e.disabled && e.dataset.a.startsWith("ck:"));
-    const pick = where => {
-      for (let n = 0; n < choices(document.querySelector(".f")).length; n += 1) {
-        const before = choices(document.querySelector(".f"))[n];
-        const [role, was] = [before.getAttribute("role"), before.getAttribute("aria-checked")];
-        before.click();
-        const after = choices(document.querySelector(".f"))[n]?.getAttribute("aria-checked");
-        if (after !== (role === "radio" ? "true" : String(was !== "true"))) bad.push(`${where} 고르기가 바뀌지 않음 ${before.textContent}`);
-      }
-    };
-    for (const id of Object.keys(X)) { start(); HD.view(id); draw(); pick(id); }
-    SIT.forEach((x, n) => { HD.sxgo(n); S.dev = d; draw(); pick(x.t); });
     const settled = e => ["aria-pressed", "aria-selected", "aria-current", "aria-checked"].some(k => ["true", "page"].includes(e.getAttribute(k)));
     const press = (where, open) => {
       open(); draw();
@@ -119,9 +104,28 @@ const screens = async ([device, light]) => {
       }
     };
     if (!l) {
-      for (const id of Object.keys(X)) press(id, () => { start(); HD.view(id); });
-      SIT.forEach((x, n) => press(x.t, () => { HD.sxgo(n); S.dev = d; }));
+      const targets = [...Object.keys(X).map(id => [id, () => { start(); HD.view(id); }]), ...SIT.map((x, n) => [x.t, () => { HD.sxgo(n); S.dev = d; }])];
+      targets.forEach(([where, go], n) => { if (n % shards === shard) { press(where, go); pressed += 1; } });
+      if (shard) return { count: 0, pressed, bad: [...new Set(bad)] };
     }
+    for (const id of Object.keys(X)) for (const state of X[id].sh ? [""] : ["", "empty", "load", "fail", "off"]) {
+      start(); S.cd = state; HD.view(id); draw(); inspect(`${id}/${state}`);
+    }
+    SIT.forEach((x, n) => { HD.sxgo(n); S.dev = d; S.light = l; draw(); inspect(x.t); });
+    for (const job in J) J[job].mo.forEach((_, n) => { start(); S.job = job; S.mo = n; draw(); inspect(`${job}.${n}`); });
+    start(); S.sheet = "model"; draw(); inspect("모델 고르기");
+    const choices = root => [...root.querySelectorAll('[role=radio],[role=checkbox]')].filter(e => !e.disabled && e.dataset.a.startsWith("ck:"));
+    const pick = where => {
+      for (let n = 0; n < choices(document.querySelector(".f")).length; n += 1) {
+        const before = choices(document.querySelector(".f"))[n];
+        const [role, was] = [before.getAttribute("role"), before.getAttribute("aria-checked")];
+        before.click();
+        const after = choices(document.querySelector(".f"))[n]?.getAttribute("aria-checked");
+        if (after !== (role === "radio" ? "true" : String(was !== "true"))) bad.push(`${where} 고르기가 바뀌지 않음 ${before.textContent}`);
+      }
+    };
+    for (const id of Object.keys(X)) { start(); HD.view(id); draw(); pick(id); }
+    SIT.forEach((x, n) => { HD.sxgo(n); S.dev = d; draw(); pick(x.t); });
     if (ph()) for (const id of Object.keys(PL)) for (const rule of PL[id]) if (!LKH.has(`${id} ${rule}`)) bad.push(`휴대폰 잠금 규칙이 걸리는 곳 없음 ${id} ${rule}`);
     for (const row of FMAP) if (typeof row[3] === "string" && (row[3][0] === "=" ? !SIT.some(x => x.t === row[3].slice(1)) : !X[row[3]])) bad.push(`기능 찾기의 없는 화면 ${row[0]} ${row[3]}`);
     start(); HD.view("x_side"); HD.btw(); HD.btw(); S.dev = d; draw();
@@ -139,12 +143,12 @@ const screens = async ([device, light]) => {
       for (let part = 0; part < parts; part += 1) document.querySelectorAll(".pc")[part].querySelectorAll(".chips button")[state]?.click();
       dead(`부품 상태 ${state + 1}`);
     }
-    return { count, bad: [...new Set(bad)] };
-  }, [device, light, measure.toString()]);
+    return { count, pressed, bad: [...new Set(bad)] };
+  }, [device, light, measure.toString(), shard, shards]);
   await page.close();
   assert.deepEqual(errors, []);
   assert.deepEqual(result.bad, [], `${device} ${light ? "라이트" : "다크"}`);
-  return result.count;
+  return [result.count, result.pressed];
 };
 
 const spacing = async ([device, width]) => {
@@ -235,7 +239,7 @@ const rightStack = async ([width, light]) => {
         return { list: list.height, floating };
       };
       SIT.forEach((x, n) => {
-        if (!x.full) return;
+        if (!x.full || x.lite) return;
         S.dev = "Mac"; S.light = l; HD.sxgo(n); draw();
         const before = look(x.full);
         if (before.floating !== (w > 1180 && !x.set.px && x.set.mo === 4)) bad.push(`${w} ${x.full} 작은 화면이 폭에 맞지 않음`);
@@ -348,6 +352,128 @@ const listStates = async light => {
   assert.deepEqual(marking, []);
 };
 
+const hostStatus = async ([device, width, light]) => {
+  const errors = [];
+  const page = await open(errors, width);
+  const found = await page.evaluate(([d, l, tone]) => {
+    const gray = eval(`(${tone})`);
+    const bad = [];
+    let count = 0;
+    const $$ = q => [...document.querySelectorAll(`.f ${q}`)];
+    const box = q => { const b = $$(q)[0]?.getBoundingClientRect(); return b?.height ? b : null; };
+    const text = q => $$(q).map(e => e.innerText).join(" ");
+    const crosses = (a, b) => a && b && Math.min(a.right, b.right) - Math.max(a.left, b.left) > .5 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > .5;
+    const show = (label, x = {}) => { S.dev = d; HD.sxgo(SIT.findIndex(s => s.full === label)); S.dev = d; S.light = l; if (ph()) S.sheet = "pan"; Object.assign(S, x); draw(); };
+    const closed = { ov: 0, sheet: "" };
+    const click = a => document.querySelector(`.f [data-a="${a}"]`).click();
+    const audit = where => {
+      const out = [];
+      count += 1;
+      const say = x => out.push(`${d} ${innerWidth} ${where} ${x}`);
+      const parts = Object.fromEntries([".head", ".hbar", ".ov0", ".pip", ".pst", ".comp"].map(q => [q, box(q)]));
+      const names = Object.keys(parts);
+      if (!S.sheet) names.forEach((a, n) => names.slice(n + 1).forEach(b => { if (crosses(parts[a], parts[b])) say(`${a}와 ${b}가 겹침`); }));
+      if (parts[".ov0"] && parts[".pip"] && Math.abs(parts[".pip"].top - parts[".ov0"].bottom - 12) > .5) say(`목록과 작은 화면 사이 ${parts[".pip"].top - parts[".ov0"].bottom}`);
+      if (parts[".ov0"] && parts[".hbar"]) say("같은 알림이 두 곳에 보임");
+      const frame = document.querySelector(".f").getBoundingClientRect();
+      for (const root of $$(".hsec, .hbar")) for (const e of [root, ...root.querySelectorAll("*")]) {
+        if (e.closest("svg") && e.tagName !== "svg") continue;
+        const [s, b] = [getComputedStyle(e), e.getBoundingClientRect()];
+        for (const k of ["color", "backgroundColor", "outlineColor"]) if (!gray(s[k])) say(`색이 있음 ${e.className} ${k} ${s[k]}`);
+        if (b.width && (b.left < frame.left - .5 || b.right > frame.right + .5)) say(`옆으로 넘침 ${e.className}`);
+        if (e.tagName === "BUTTON" && b.width && (ph() ? b.height < 43.5 || b.width < 43.5 : b.height < 28 || b.width < 28)) say(`누르는 곳이 작음 ${e.textContent} ${b.width}x${b.height}`);
+      }
+      for (const e of $$(".ovs, .sheet .list")) if (e.scrollWidth > e.clientWidth + 1) say("목록이 옆으로 밀림");
+      if (/null|undefined|NaN/.test(text(".hsec, .hbar"))) say("빈 값이 글로 보임");
+      if (ph() && /에이전트|호스트|sccache|PostgreSQL|공간 비우기/.test(text(".hsec, .hbar"))) say("휴대폰에 막은 정보가 보임");
+      return out;
+    };
+    const look = where => bad.push(...audit(where));
+    const expect = (ok, where) => { if (!ok) bad.push(`${d} ${innerWidth} ${where}`); };
+    const says = (q, ...words) => words.forEach(w => expect(text(q).replace(/\s+/g, " ").includes(w), `${q}에 "${w}" 없음: ${text(q)}`));
+    const texts = {
+      "CPU 과부하": ["조남두의 MacBook Pro가 바빠요", "작업 2개가 빈 CPU를 기다리고 있어요", "CPU 94% · 대기 2"],
+      "메모리 압박": ["메모리가 거의 다 찼어요", "29.4 / 32 GB 사용 중"],
+      "디스크 부족": ["저장 공간이 부족해요", "남은 공간 4.2 GB · 빌드가 멈출 수 있어요"],
+    };
+    for (const [label, words] of Object.entries(texts)) {
+      show(label); look(label); says(".hno", ...words);
+      expect($$(".hsec .ovi").length === (ph() ? 1 : 3), `${label} 서버 줄 수 ${$$(".hsec .ovi").length}`);
+      show(label, closed); look(`${label} 닫음`); says(".hbn", words[0]);
+      expect(!$$(".hno").length, `${label} 닫아도 남은 알림`);
+      click(ph() ? "sheet:pan" : "ov"); look(`${label} 보기`);
+      expect($$(".hno").length === 1, `${label} 보기를 눌러도 안 열림`);
+      if (!ph()) { show(label, { pan: "diff" }); look(`${label} 옆 칸`); expect($$(".hbn").length === 1, `${label} 옆 칸을 열면 알림이 사라짐`); }
+      show(label, { cd: "off" }); expect(!$$(".hno, .hbn").length, `${label} 끊겨도 남은 알림`);
+    }
+    show("서버 없음"); look("서버 없음"); says(".hsec", "실행 중인 서버", "없음");
+    expect(!$$(".hno, .hbn, .hsec .ovi").length, "평상시 알림이나 줄이 보임");
+    show("서버 없음", closed); expect(!$$(".hbar").length, "평상시 한 줄 알림이 보임");
+    for (const label of ["서버 많음 + Pixel 10", "서버 많음 + iPhone 17"]) {
+      const total = ph() ? 5 : 12;
+      const rows = () => $$(".hsec .ovi").length;
+      show(label); look(label);
+      expect(rows() === total, `${label} 펼친 줄 ${rows()}`);
+      const list = $$(ph() ? ".sheet .list" : ".ovs")[0];
+      list.scrollTop = list.scrollHeight; ovf(); look(`${label} 끝까지 내림`);
+      expect([...list.querySelectorAll(".rw")].pop().getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom + .5, `${label} 마지막 줄이 잘림`);
+      click("open:srvm"); look(`${label} 접음`); expect(rows() === 3 && text(".hsec").includes(`더 보기 ${total - 3}`), `${label} 접은 줄 ${rows()}`);
+      click("open:srv"); look(`${label} 묶음 접음`); expect(!rows(), `${label} 묶음을 접어도 줄이 남음`);
+      if (box(".pip")) {
+        show(label); click("pm"); look(`${label} 작은 화면 접음`);
+        expect(Math.abs(box(".pip").height - 48) < .5, `접은 작은 화면 높이 ${box(".pip").height}`);
+        click("pm"); look(`${label} 작은 화면 폄`);
+      }
+    }
+    const long = "Studio-Rendering-Workstation-Building-3-Floor-12.local";
+    for (const hx of [{ cpuBusyRatio: null, waitingTasksCount: 0 }, { hostName: long }, { diskLow: true, diskFreeBytes: 4.2e9 }, { hostName: "맥북" }, { hostName: null }]) for (const x of [{}, closed]) { show("CPU 과부하", { hx, ...x }); look(JSON.stringify(hx)); }
+    show("CPU 과부하", { hx: { diskLow: true, diskFreeBytes: 4.2e9 } }); says(".hno", "CPU 94% · 대기 2 · 남은 공간 4.2 GB");
+    show("CPU 과부하", { hx: { hostName: "맥북" } }); says(".hno", "맥북이 바빠요");
+    show("CPU 과부하", { hx: { pressureKind: null } }); says(".hno", "바빠요");
+    show("디스크 부족", { hx: { pressureKind: null } }); says(".hno", "저장 공간이 부족해요");
+    show("CPU 과부하"); click("srv:5173");
+    expect(S.pan === "live" && !S.sheet && $$("[role=dialog]").length === (ph() ? 1 : 0), "프로젝트 서버가 실행 화면으로 안 열림");
+    if (!ph()) {
+      show("CPU 과부하"); click("srv:4226"); expect(S.toast.includes("localhost:4226") && !S.pan, "다른 서버가 브라우저로 안 열림");
+      show("CPU 과부하"); click("srvc:3000"); expect(S.toast.includes("http://localhost:3000"), "주소 복사가 안 됨");
+    }
+    clearTimeout(tm);
+    const caught = (name, css, word, x = {}) => {
+      show("CPU 과부하", x);
+      const style = document.head.appendChild(document.createElement("style"));
+      style.textContent = css;
+      const hit = audit(name).some(y => y.includes(word));
+      style.remove();
+      expect(hit, `일부러 깨기를 못 잡음: ${name}`);
+    };
+    caught("파란 알림", ".hno,.hbn{background:#3d8bff!important}", "색이 있음");
+    caught("옆으로 넘친 서버 줄", ".hsec .ovg{width:900px!important}.sheet .list,.ov0,.ovs{overflow:visible!important}", "옆으로 넘침");
+    caught("작은 버튼", ".hsec .ovi{min-height:20px!important;height:20px!important}", "누르는 곳이 작음");
+    caught("띠와 입력창 겹침", ".hbar{position:absolute;inset:auto 0 60px;z-index:9}", "겹침", closed);
+    if (!ph() && innerWidth > 1180) {
+      caught("작은 화면 겹침", ".pip{margin-top:-40px!important}", "겹침");
+      caught("좁은 간격", ".rstack{gap:4px!important}", "목록과 작은 화면 사이");
+    }
+    return { bad, count };
+  }, [device, light, gray.toString()]);
+  const row = page.locator(".hsec .ovi").first();
+  await page.evaluate(d => { S.dev = d; HD.sxgo(SIT.findIndex(s => s.full === "CPU 과부하")); S.dev = d; if (ph()) S.sheet = "pan"; draw(); }, device);
+  const tones = () => row.evaluate(e => { const s = getComputedStyle(e); return [s.backgroundColor, s.color, s.outlineColor, parseFloat(s.outlineOffset) + (s.outlineStyle === "none" ? 0 : parseFloat(s.outlineWidth))]; });
+  const rest = await tones();
+  await row.hover();
+  const over = await tones();
+  await page.mouse.move(0, 0);
+  await page.keyboard.press("Tab");
+  await row.focus();
+  const focus = await tones();
+  assert.notEqual(over[0], rest[0], `${device} ${width} 서버 줄에 마우스를 올려도 그대로`);
+  for (const x of [rest, over, focus]) assert.ok(x.slice(0, 3).every(gray) && x[3] <= 0, `${device} ${width} 서버 줄 상태 ${x}`);
+  await page.close();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(found.bad, []);
+  return found.count;
+};
+
 const suggestions = async () => {
   const errors = [];
   const page = await open(errors);
@@ -392,26 +518,29 @@ const suggestions = async () => {
   assert.deepEqual(errors, []);
 };
 
+const themes = devices.flatMap(d => [[d, 0], [d, 1]]);
+const sum = async list => (await Promise.all(list)).reduce((a, b) => a + b, 0);
+const groups = {
+  scenarios: async () => (await Promise.all([...devices.map(d => [d, 1440]), ...narrow].map(([d, w]) => scenarios(d, w)))).join("\n"),
+  screens: async () => {
+    const jobs = themes.flatMap(([d, l]) => l ? [[d, l, 0]] : Array.from({ length: shards }, (_, n) => [d, l, n]));
+    const counts = await Promise.all(jobs.map(screens));
+    return `화면 상태 ${counts.reduce((a, b) => a + b[0], 0)}개, 버튼을 모두 누른 화면 ${counts.reduce((a, b) => a + b[1], 0)}개 통과`;
+  },
+  spacing: async () => { await Promise.all(widths.map(spacing)); return `여백 실측 기기와 폭 ${widths.length}가지 통과`; },
+  stack: async () => `오른쪽 목록과 작은 화면 ${await sum([1440, 1181, 1180, 1024, 1023, 768].map(w => rightStack([w, w % 2])))}번 실측, 겹침 0px 통과`,
+  host: async () => `자원 부족 알림과 실행 중인 서버 ${await sum(hostViews.flatMap(([d, w]) => [0, 1].map(l => hostStatus([d, w, l]))))}번 실측, 겹침 0px, 무채색 통과`,
+  lists: async () => { await Promise.all([listStates(0), listStates(1)]); return "왼쪽 목록 상태와 부품 강조 통과"; },
+  suggestions: async () => { await suggestions(); return "추천 문구 통과"; },
+  load: async () => { await Promise.all([...devices.map(firstLoad), widened()]); return "막 연 화면 통과"; },
+};
+
 try {
-  const themes = devices.flatMap(d => [[d, 0], [d, 1]]);
-  const [lines, counts, stacks] = await Promise.all([
-    Promise.all([...devices.map(d => [d, 1440]), ...narrow].map(([d, w]) => scenarios(d, w))),
-    Promise.all(themes.map(screens)),
-    Promise.all([1440, 1181, 1180, 1024, 1023, 768].map(w => rightStack([w, w % 2]))),
-    listStates(0),
-    listStates(1),
-    suggestions(),
-    ...widths.map(spacing),
-    ...devices.map(firstLoad),
-    widened(),
-  ]);
-  console.log(lines.join("\n"));
-  console.log(`화면 상태 ${counts.reduce((a, b) => a + b, 0)}개 통과`);
-  console.log(`여백 실측 기기와 폭 ${widths.length}가지 통과`);
-  console.log(`오른쪽 목록과 작은 화면 ${stacks.reduce((a, b) => a + b, 0)}번 실측, 겹침 0px 통과`);
-  console.log("왼쪽 목록 상태와 부품 강조 통과");
-  console.log("추천 문구 통과");
-  console.log("막 연 화면 통과");
+  const chosen = process.argv.slice(2);
+  const unknown = chosen.filter(k => !groups[k]);
+  assert.deepEqual(unknown, [], `검사 묶음: ${Object.keys(groups).join(", ")}`);
+  const run = chosen.length ? chosen : Object.keys(groups);
+  console.log((await Promise.all(run.map(k => groups[k]()))).join("\n"));
 } finally {
   await browser.close();
 }

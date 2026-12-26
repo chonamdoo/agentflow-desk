@@ -41,9 +41,9 @@ const FIRST_COMMIT: [&str; 9] = [
     "Start project",
 ];
 const FIRST_COMMIT_AUTHOR: [(&str, &str); 4] = [
-    ("GIT_AUTHOR_NAME", "AgentFlow Desk"),
+    ("GIT_AUTHOR_NAME", "Nara"),
     ("GIT_AUTHOR_EMAIL", "desk@agentflow.invalid"),
-    ("GIT_COMMITTER_NAME", "AgentFlow Desk"),
+    ("GIT_COMMITTER_NAME", "Nara"),
     ("GIT_COMMITTER_EMAIL", "desk@agentflow.invalid"),
 ];
 

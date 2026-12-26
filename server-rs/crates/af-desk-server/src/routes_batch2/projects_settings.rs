@@ -39,7 +39,7 @@ pub async fn handle(
                 return Some(json_error_opts(
                     StatusCode::FORBIDDEN,
                     "owner_required",
-                    "Only the Desk owner can modify project autonomy settings.",
+                    "Only the Nara owner can modify project autonomy settings.",
                     ctx.csp_host,
                     ctx.skip_csp,
                 ));
@@ -315,7 +315,7 @@ pub async fn handle(
                             return Some(json_error_opts(
                                 StatusCode::FORBIDDEN,
                                 "owner_required",
-                                "Only the Desk owner can modify project autonomy settings.",
+                                "Only the Nara owner can modify project autonomy settings.",
                                 ctx.csp_host,
                                 ctx.skip_csp,
                             ));
@@ -340,7 +340,7 @@ pub async fn handle(
                         return Some(json_error_opts(
                             StatusCode::FORBIDDEN,
                             "owner_required",
-                            "Only the Desk owner can modify project default accounts.",
+                            "Only the Nara owner can modify project default accounts.",
                             ctx.csp_host,
                             ctx.skip_csp,
                         ));
@@ -595,7 +595,7 @@ pub async fn handle(
             return Some(json_error_opts(
                 StatusCode::FORBIDDEN,
                 "owner_required",
-                "Only the Desk owner can modify provider or autonomy policy settings.",
+                "Only the Nara owner can modify provider or autonomy policy settings.",
                 ctx.csp_host,
                 ctx.skip_csp,
             ));

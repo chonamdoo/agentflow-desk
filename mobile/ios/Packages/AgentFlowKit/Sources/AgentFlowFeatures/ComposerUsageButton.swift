@@ -227,7 +227,7 @@ public struct ContextUsageDetailPanel: View {
                             }
                             if compaction.owner.lowercased() == "desk" {
                                 let partialSuffix = compaction.countStatus == "partial" ? " · 이전 미기록" : ""
-                                return "Desk \(compaction.deskCompactCount) · 제공자 \(compaction.providerCompactCount) · 합계 \(compaction.totalCompactCount)\(partialSuffix)"
+                                return "Nara \(compaction.deskCompactCount) · 제공자 \(compaction.providerCompactCount) · 합계 \(compaction.totalCompactCount)\(partialSuffix)"
                             }
                             return "자동 \(compaction.autoCompactCount) · 수동 \(compaction.manualCompactCount) · 합계 \(compaction.totalCompactCount)"
                         }()

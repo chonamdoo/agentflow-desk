@@ -2293,7 +2293,7 @@ fn build_af_op_argv_with_mode(
                         if s == "--host" || s.starts_with("--host=") {
                             return Err((
                                 "invalid_request",
-                                "`--host`는 Desk만 정합니다. 요청의 argv에 넣을 수 없습니다."
+                                "`--host`는 Nara만 정합니다. 요청의 argv에 넣을 수 없습니다."
                                     .to_string(),
                             ));
                         }
@@ -3870,7 +3870,7 @@ pub fn classify_project_add_refusal(
         )),
         Some("state_root_mismatch") => Some((
             "state_root_mismatch",
-            "Repository is registered under a different AgentFlow state root",
+            "Repository is registered under a different Nara state root",
             "af project add --rebind",
             Some("AGENT_FLOW_STATE_ROOT"),
             None,
@@ -3895,7 +3895,7 @@ pub fn classify_project_add_refusal(
             {
                 found = Some((
                     "state_root_mismatch",
-                    "Repository is registered under a different AgentFlow state root",
+                    "Repository is registered under a different Nara state root",
                     "af project add --rebind",
                     Some("AGENT_FLOW_STATE_ROOT"),
                     stderr_msg,

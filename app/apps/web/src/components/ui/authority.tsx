@@ -9,7 +9,7 @@ export interface AuthoritySummaryProps extends React.ComponentProps<"div"> {
 }
 
 export function AuthoritySummary({
-  heading = "AgentFlow 검증 요약 · ActionDescriptor 직접 생성",
+  heading = "Nara 검증 요약 · ActionDescriptor 직접 생성",
   items,
   children,
   className,

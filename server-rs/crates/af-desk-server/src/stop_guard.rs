@@ -184,7 +184,7 @@ pub const fn stop_deny_message(reason: PolicyDenyReason) -> &'static str {
         PolicyDenyReason::HostBootHold => {
             "Host is in boot-hold mode; resume the host before starting new work."
         }
-        PolicyDenyReason::EstopActive => "Desk emergency stop is active.",
+        PolicyDenyReason::EstopActive => "Nara emergency stop is active.",
         PolicyDenyReason::ScopePaused => "Execution scope is paused.",
         PolicyDenyReason::ProjectPaused => "Project execution scope is paused.",
         PolicyDenyReason::ProviderDisabled => "Provider is disabled.",

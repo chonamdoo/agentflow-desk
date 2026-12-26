@@ -2988,7 +2988,7 @@ where
         return Err(ctx.err(
             StatusCode::SERVICE_UNAVAILABLE,
             "shutting_down",
-            "Desk server is shutting down",
+            "Nara server is shutting down",
         ));
     }
     let (mut cancel_rx, _bridge_guard) = match shutdown_rx.take() {
@@ -3016,7 +3016,7 @@ where
             return Err(ctx.err(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "shutting_down",
-                "Desk server is shutting down",
+                "Nara server is shutting down",
             ));
         }
         crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
