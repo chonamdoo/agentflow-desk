@@ -254,6 +254,7 @@ test.describe("Studio tools real server E2E", () => {
     const evidenceDir = process.env.AF_EVIDENCE_DIR ?? process.env.AF_CAPTURE_DIR;
     if (evidenceDir) {
       await page.keyboard.press("Escape");
+      let expectedSessionCount = 1;
       for (const theme of ["light", "dark"] as const) {
         await page.setViewportSize({ width: 1280, height: 800 });
         await page.evaluate(async (nextTheme) => {
@@ -297,7 +298,31 @@ test.describe("Studio tools real server E2E", () => {
         await page.getByTestId("studio-command-input").fill(`/bot status ${studioId}`);
         await page.getByTestId("studio-command-submit").click();
         await expect(page.getByTestId("studio-command-result")).toContainText(
-          `E2E Launch Studio (${studioId}) — 1`,
+          `E2E Launch Studio (${studioId}) — ${expectedSessionCount}`,
+        );
+
+        await page
+          .getByTestId("studio-command-input")
+          .fill(`/bot run ${studioId} Capture Episode ${theme}`);
+        await page.getByTestId("studio-command-submit").click();
+        await expect(page.getByTestId("studio-command-confirm-panel")).toBeVisible();
+        const captureRunRespPromise = page.waitForResponse(
+          (res) =>
+            res.url().endsWith("/api/studios/bot/command") && res.request().method() === "POST",
+        );
+        await page.getByTestId("studio-command-confirm-submit").click();
+        const captureRunResp = await captureRunRespPromise;
+        expect(captureRunResp.status()).toBe(201);
+        const captureRunBody = (await captureRunResp.json()) as {
+          session?: { id: string; status: string };
+        };
+        expect(captureRunBody.session?.status).toBe("not_executed");
+        expectedSessionCount += 1;
+        await expect(page.getByTestId("studio-command-dialog")).toContainText(
+          "세션이 아직 실행되지 않았습니다.",
+        );
+        await expect(page.getByTestId("studio-command-dialog")).not.toContainText(
+          "세션이 시작되었습니다.",
         );
         for (const width of [320, 1440]) {
           await page.setViewportSize({ width, height: 800 });
