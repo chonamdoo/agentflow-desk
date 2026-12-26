@@ -10,11 +10,38 @@ pub const MAX_MOBILE_PUSH_TOKEN_LEN: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MobilePushQuietHours {
+    pub enabled: bool,
+    pub start: String,
+    pub end: String,
+    pub timezone: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MobilePushTokenRecord {
     pub device_id: String,
     pub platform: String,
     pub token: String,
     pub updated_at: i64,
+    pub quiet_hours: Option<MobilePushQuietHours>,
+}
+
+fn quiet_hours_from_columns(
+    enabled: Option<i64>,
+    start: Option<String>,
+    end: Option<String>,
+    timezone: Option<String>,
+) -> Option<MobilePushQuietHours> {
+    match (enabled, start, end, timezone) {
+        (Some(enabled), Some(start), Some(end), Some(timezone)) => Some(MobilePushQuietHours {
+            enabled: enabled != 0,
+            start,
+            end,
+            timezone,
+        }),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,25 +107,68 @@ impl BaseDb<'_> {
         platform: &str,
         token: &str,
     ) -> Result<MobilePushTokenRecord, DbError> {
+        self.upsert_mobile_push_token_with_quiet_hours(device_id, platform, token, None)
+    }
+
+    pub fn upsert_mobile_push_token_with_quiet_hours(
+        &self,
+        device_id: &str,
+        platform: &str,
+        token: &str,
+        quiet_hours: Option<MobilePushQuietHours>,
+    ) -> Result<MobilePushTokenRecord, DbError> {
         let device_id = validate_device_id(device_id)?.to_string();
         let platform = validate_platform(platform)?.to_string();
         let token = validate_push_token(token)?.to_string();
         let now = now_millis();
         self.with_conn(|conn| {
+            let (qh_enabled, qh_start, qh_end, qh_timezone) = match &quiet_hours {
+                Some(qh) => (
+                    Some(i64::from(qh.enabled)),
+                    Some(qh.start.as_str()),
+                    Some(qh.end.as_str()),
+                    Some(qh.timezone.as_str()),
+                ),
+                None => (None, None, None, None),
+            };
             conn.execute(
-                "INSERT INTO mobile_push_tokens (device_id, platform, token, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?4)
+                "INSERT INTO mobile_push_tokens (
+                     device_id,
+                     platform,
+                     token,
+                     created_at,
+                     updated_at,
+                     quiet_hours_enabled,
+                     quiet_hours_start,
+                     quiet_hours_end,
+                     quiet_hours_timezone
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(device_id) DO UPDATE SET
                      platform = excluded.platform,
                      token = excluded.token,
-                     updated_at = excluded.updated_at",
-                params![device_id, platform, token, now],
+                     updated_at = excluded.updated_at,
+                     quiet_hours_enabled = excluded.quiet_hours_enabled,
+                     quiet_hours_start = excluded.quiet_hours_start,
+                     quiet_hours_end = excluded.quiet_hours_end,
+                     quiet_hours_timezone = excluded.quiet_hours_timezone",
+                params![
+                    device_id,
+                    platform,
+                    token,
+                    now,
+                    qh_enabled,
+                    qh_start,
+                    qh_end,
+                    qh_timezone
+                ],
             )?;
             Ok(MobilePushTokenRecord {
                 device_id,
                 platform,
                 token,
                 updated_at: now,
+                quiet_hours,
             })
         })
     }
@@ -141,7 +211,7 @@ impl BaseDb<'_> {
     pub fn list_mobile_push_tokens(&self) -> Result<Vec<MobilePushTokenRecord>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT device_id, platform, token, updated_at
+                "SELECT device_id, platform, token, updated_at, quiet_hours_enabled, quiet_hours_start, quiet_hours_end, quiet_hours_timezone
                  FROM mobile_push_tokens
                  ORDER BY updated_at DESC, device_id ASC",
             )?;
@@ -151,6 +221,12 @@ impl BaseDb<'_> {
                     platform: row.get(1)?,
                     token: row.get(2)?,
                     updated_at: row.get(3)?,
+                    quiet_hours: quiet_hours_from_columns(
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ),
                 })
             })?;
             let mut out = Vec::new();

@@ -1056,3 +1056,102 @@ fn deleted_room_and_session_events_never_resurrect_body_on_replay_and_page_past_
         .expect("count remaining session events");
     assert_eq!(remaining_session_events, 0);
 }
+
+#[test]
+fn mobile_push_quiet_hours_migration_upgrades_legacy_rows_and_survives_restart() {
+    let all_mig_dir = migrations_dir();
+    let temp = unique_temp_dir("mobile-push-quiet-hours");
+    let pre_mig_dir = temp.join("pre_migrations");
+    fs::create_dir_all(&pre_mig_dir).expect("create pre_migrations");
+
+    let target_mig = "20261227020000_mobile_push_quiet_hours";
+    for entry in fs::read_dir(&all_mig_dir).expect("read migrations dir") {
+        let entry = entry.expect("entry");
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !entry.file_type().expect("type").is_dir() || name_str.as_ref() >= target_mig {
+            continue;
+        }
+        let dst = pre_mig_dir.join(&name);
+        fs::create_dir_all(&dst).expect("dst dir");
+        fs::copy(
+            entry.path().join("migration.sql"),
+            dst.join("migration.sql"),
+        )
+        .expect("copy migration.sql");
+    }
+
+    let db_path = temp.join("agentflow.db");
+    {
+        let pre_db = DeskDb::open(&db_path, Some(&pre_mig_dir)).expect("open pre-migration db");
+        pre_db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO mobile_push_tokens (device_id, platform, token, created_at, updated_at)
+                     VALUES ('dev-legacy', 'apns', 'tok-legacy', 100, 100)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("seed legacy token");
+    }
+
+    let quiet = af_desk_db::mobile_push::MobilePushQuietHours {
+        enabled: true,
+        start: "22:00".to_string(),
+        end: "07:00".to_string(),
+        timezone: "Asia/Seoul".to_string(),
+    };
+    {
+        let upgraded = DeskDb::open(&db_path, Some(&all_mig_dir)).expect("upgrade db");
+        let rows = upgraded.list_mobile_push_tokens().expect("list upgraded");
+        let legacy = rows
+            .iter()
+            .find(|r| r.device_id == "dev-legacy")
+            .expect("legacy row preserved");
+        assert_eq!(legacy.token, "tok-legacy");
+        assert!(legacy.quiet_hours.is_none());
+
+        upgraded
+            .upsert_mobile_push_token_with_quiet_hours(
+                "dev-quiet",
+                "fcm",
+                "tok-quiet",
+                Some(quiet.clone()),
+            )
+            .expect("insert quiet row");
+    }
+
+    let reopened = DeskDb::open(&db_path, Some(&all_mig_dir)).expect("reopen upgraded db");
+    let rows = reopened.list_mobile_push_tokens().expect("list reopened");
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.device_id == "dev-legacy")
+            .expect("legacy after restart")
+            .quiet_hours,
+        None
+    );
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.device_id == "dev-quiet")
+            .expect("quiet after restart")
+            .quiet_hours,
+        Some(quiet)
+    );
+
+    reopened
+        .upsert_mobile_push_token_with_quiet_hours("dev-quiet", "fcm", "tok-quiet", None)
+        .expect("clear quiet hours");
+    assert!(
+        reopened
+            .list_mobile_push_tokens()
+            .expect("list after clear")
+            .iter()
+            .find(|r| r.device_id == "dev-quiet")
+            .expect("cleared row")
+            .quiet_hours
+            .is_none()
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+}
