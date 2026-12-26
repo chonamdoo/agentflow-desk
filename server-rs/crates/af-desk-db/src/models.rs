@@ -289,6 +289,11 @@ pub struct ThreadRecord {
     pub created_at: String,
 }
 
+pub const TURN_STOP_REASON_USER_STOP: &str = "user_stop";
+pub const TURN_STOP_REASON_SERVER_RESTART: &str = "server_restart";
+pub const TURN_STOP_REASON_POLICY_STOP: &str = "policy_stop";
+pub const TURN_STOP_REASON_SYSTEM_INTERRUPTED: &str = "system_interrupted";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnRecord {
@@ -301,6 +306,8 @@ pub struct TurnRecord {
     pub error: Option<Value>,
     pub fork_point: Option<String>,
     pub kind: Option<String>,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

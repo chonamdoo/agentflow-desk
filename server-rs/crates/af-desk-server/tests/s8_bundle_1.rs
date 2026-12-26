@@ -54,6 +54,8 @@ mod session_delete_e2e;
 mod setup_status_auth_invalidation_e2e;
 #[path = "s8_bundle_1/turn_error_retryable_e2e.rs"]
 mod turn_error_retryable_e2e;
+#[path = "s8_bundle_1/turn_stop_reason_e2e.rs"]
+mod turn_stop_reason_e2e;
 #[path = "s8_bundle_1/ui_design_skill_e2e.rs"]
 mod ui_design_skill_e2e;
 #[path = "s8_bundle_1/usage_af_run_breakdown_e2e.rs"]
