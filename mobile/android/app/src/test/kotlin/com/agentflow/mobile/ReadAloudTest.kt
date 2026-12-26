@@ -188,6 +188,37 @@ class ReadAloudTest {
         )
     }
 
+    @Test
+    fun fencedThinkingTagsInBlockquotesAndListsAreIgnoredWhileNormalThinkingIsStripped() {
+        val quotedFence = "> 앞\n> ```\n> </think>\n> secret\n> ```\n> 뒤"
+        assertEquals("앞 뒤", speechText(quotedFence, ReadAloudScope.FULL))
+        assertEquals("앞 뒤", speechText(quotedFence, ReadAloudScope.SUMMARY))
+
+        val listBacktickFence = "- 앞\n  ```\n  </think>\n  secret\n  ```\n- 뒤"
+        assertEquals("앞 뒤", speechText(listBacktickFence, ReadAloudScope.FULL))
+        assertEquals("앞 뒤", speechText(listBacktickFence, ReadAloudScope.SUMMARY))
+
+        val listTildeFence = "- 앞\n  ~~~\n  </think>\n  secret\n  ~~~\n- 뒤"
+        assertEquals("앞 뒤", speechText(listTildeFence, ReadAloudScope.FULL))
+        assertEquals("앞 뒤", speechText(listTildeFence, ReadAloudScope.SUMMARY))
+
+        val orderedListIndentedFence = "1. 앞\n    ```\n    </think>\n    secret\n    ```\n2. 뒤"
+        assertEquals("앞 뒤", speechText(orderedListIndentedFence, ReadAloudScope.FULL))
+
+        assertEquals(
+            "앞 뒤",
+            speechText("앞 <THINK>\n여러 줄 생각\n</THINK> 뒤"),
+        )
+        assertEquals(
+            "답이에요.",
+            speechText("열리지 않은 생각\n</THINKING>답이에요."),
+        )
+        assertEquals(
+            "앞 </think> 뒤",
+            speechText("앞 `</think>` 뒤"),
+        )
+    }
+
     private fun project(id: String, role: BotChatRole, error: Boolean = false) =
         ProjectSessionMessage(id, role, id, isError = error)
 
