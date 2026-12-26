@@ -301,8 +301,6 @@ public enum UserFacingCopy {
             return ConversationRecallPolicy.classifyCode(code, fallbackMessage: fallback).userFacingMessageKo
         case "approval_already_consumed", "approval_already_consumed_or_mismatched":
             return "다른 기기에서 먼저 답했거나 요청 상태가 바뀌었어요. 목록을 다시 확인해 주세요."
-        case "approval_not_found":
-            return "이미 처리되었거나 찾을 수 없는 요청이에요. 목록을 다시 확인해 주세요."
         case "script_approval_denied":
             return "이 실행에서 쓰지 않기로 정한 스크립트예요."
         case "script_approval_rejected":
