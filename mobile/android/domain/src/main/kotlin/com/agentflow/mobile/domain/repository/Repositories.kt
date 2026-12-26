@@ -225,6 +225,11 @@ interface UsageRepository {
         target: ComposerDirectoryTarget,
         skills: Boolean,
     ): Result<List<String>>
+    fun cachedComposerDirectory(
+        host: HostProfile,
+        target: ComposerDirectoryTarget,
+        skills: Boolean,
+    ): List<String>? = null
     suspend fun load(): Result<UsageSnapshot>
 }
 
