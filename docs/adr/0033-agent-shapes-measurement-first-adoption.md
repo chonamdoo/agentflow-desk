@@ -89,7 +89,7 @@
 | P5 | 오케스트레이터 + 새 워커 팬아웃 확대 | `A-#17` 일치. `A-#18`은 "100 서브에이전트" 못찾음. `A-#21`은 기업 보고 | 대응 실패 0행. 우리 측정값 없음 | 보류 | `FOLD`/`KEEP_SUBAGENT` 골든셋 결과와 작업 유형별 표본이 생기면 재개 |
 | P6 | 스킬 대량 주입 | `A-#11` 31.11→72.89 일치 | 대응 실패 0행 | 보류 | ADR-0023 §2.5는 선제 스킬 덤프를 줄이는 방향이다. 반대 방향의 근거가 우리 데이터에 없다 |
 | P7 | 조기 포기 대응 | `A-#2` 기업 보고, `A-#27` 제3자 리더보드 | 관측 0건(부재 증거 아님) | 보류 | 등급 미달. 워커 실행 흔적이 결과에 이어진 뒤(P13) 재판단 |
-| P8 | 원문 trace 보존 연장과 모델을 쓴 trace 분석 | 발표자 의견 | `events`는 7일·10,000행 밖을 지운다(`storage_maintenance.rs:11-12,384`) | 보류 | §2 예외 조건 (ii) 미충족. 유료 호출과 ADR-0015 §2.3.5(원문 미저장)에 걸린다 |
+| P8 | 원문 trace 보존 연장과 모델을 쓴 trace 분석 | 발표자 의견 | `events`는 7일·10,000행 밖을 지운다(`server-rs/crates/af-desk-db-base/src/storage_maintenance.rs:25-26,1850`) | 보류 | §2 예외 조건 (ii) 미충족. 유료 호출과 ADR-0015 §2.3.5(원문 미저장)에 걸린다 |
 | P9 | 운영 봇·워커의 웹 도구와 git 이력 **읽기** 차단 | `A-#15`, `A-#16`은 평가 점수 부풀림을 잰 것 | B §2.2. 운영 실패 행 없음 | 보류 | 웹 도구는 제품 기능이다(ADR-0024 §2.4). 워커 차단을 넓히려면 `CONTRACTS.md:484-492` 개정이 필요하다. **쓰기** 쪽은 D5·H4로 옮겼다 |
 | P10 | 실행 중 하네스 자기 수정 | `A-#3`은 인용 수치 없음, `A-#12` 못찾음 | 대응 실패 0행 | 보류 | `CONTRACTS.md:44`가 `staged` 이상 승격을 M7 러너 격리 전까지 닫는다. 현행 `proposed` 상한(ADR-0014 §3.4) 유지 |
 | P11 | 장시간 과제 완수율 | `A-#25` 일치(요약 방식 차이 1건) | — | 보류 | 패턴이 아니라 능력 관측이다. 설계 입력으로 쓸 것이 없다 |
@@ -394,7 +394,7 @@ H5가 (가), H4가 (나)로 정해져 2번과 3번은 "cwd가 저장소 트리�
 | 조건 1: `--project <repoId>`로 board와 summary를 불러 `project.id` 일치, `desired == "done"`, `.summary.sha`, `.summary.verify` 존재 확인(`:1364`) | `--project` 없이 부른다. `desired == "done"`만 본다. `.summary.verify`를 읽는 코드가 없다 | `delegation.rs:1331-1336,359,1416-1421` |
 | 조건 2: `--watch --events`로 `run.done` 줄 원문을 뽑아 해시(`:1365`) | 그 호출이 없다. board·summary 응답에서 계약에 없는 필드 `run_done_event_sha256`을 찾는다. ADR-0016의 관측 표는 board가 그 값을 주지 않는다고 적는다(`:25`) | `delegation.rs:356-357,455-462` |
 | 조건 3: 변조 판정 `passed === true`(`:1366`) | 없다. `tamper_verdict_sha256`은 모든 경로에서 `None` | `rg tamper`(`delegation.rs:838,956,1028,1192,1212,1371,1391,1644,1672`) |
-| 영수증 8필드와 `type = 'af_run'` 산출물 봉인(`:1367-1372`) | 영수증은 `afRunId`·`terminalStatus`·`runDoneVerified`·`summarySha` 등 다른 모양이다. `af_run` 산출물은 읽는 코드만 찾았다 | `delegation.rs:1459-1469`, `af-desk-db/src/project_brief_read.rs:413,503` |
+| 영수증 8필드와 `type = 'af_run'` 산출물 봉인(`:1367-1372`) | 영수증은 `afRunId`·`terminalStatus`·`runDoneVerified`·`summarySha` 등 다른 모양이다. `af_run` 산출물은 읽는 코드만 찾았다 | `delegation.rs:1459-1469`, `af-desk-db-base/src/project_brief_read.rs:550,640` |
 | `origin`은 `^[a-z]+:[A-Za-z0-9_-]{1,64}$`이고 봇 위임은 `bot:<stepId>`(`:73`, `:1362`) | **일치(2026-12-08 개정에서 확인).** `bot:af_delegate_<uuid>` 하나를 넘긴다. 룸·대화 id는 영수증 필드로만 간다. 첫 판이 적은 `room:<id>:card:<id>`, `bot:<id>:conv:<id>`는 옛 기준 커밋의 값이다 | `delegation.rs:166-174,176-200,692,713`, 시험 `:1739-1748` |
 | `--request-id`는 `botRunId + ":" + stepId`의 결정적 UUIDv5, `stepId`는 `^[A-Za-z0-9_-]{1,64}$`(`:1362`) | **`stepId`의 글자 형식만 일치한다.** `stepId`는 `af_delegate_<uuid>`로 콜론이 없다. request-id는 여전히 새로 뽑은 UUIDv4다. 남은 일은 UUIDv5 하나가 아니다. `stepId`가 request-id에서 만들어지고(`delegation.rs:690-691`), run 키(`run_id`)도 두 갈래에서 request-id를 품는다. 카드가 없는 룸 위임(`:701`)과 봇 출처(`:705-707`)다. 계약은 그 두 값에서 request-id를 만들라고 하므로 만드는 순서가 거꾸로다. 두 값을 request-id 없이 먼저 정하도록 바꿔야 한다. `uuid` 크레이트는 `v4` 기능만 켜져 있다 | `delegation.rs:166-170,690-691,701,705-707`, `af-desk-db/src/write.rs:95-97`, `af-desk-server/Cargo.toml:44` |
 | `bot_approvals`의 `af_delegate` 승인 소비 결속(`:1362`) | 이 파일에 `bot_approvals` 참조가 없다 | `rg bot_approvals` 0건 |

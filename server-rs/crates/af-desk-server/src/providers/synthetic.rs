@@ -104,7 +104,7 @@ impl ProviderAdapter for SyntheticAdapter {
             bot_routing: BotRouting::ResponseTags,
             auto_fallback: false,
             auto_fallback_priority: None,
-            af_coding_delegation: false,
+            af_coding_delegation: true,
             text_only_one_shot: false,
             supports_isolated_bot_resume: false,
             supports_session_continuation: true,
@@ -125,6 +125,7 @@ impl ProviderAdapter for SyntheticAdapter {
             project_dir: None,
             override_store: None,
         },
+        unrecorded_worker: false,
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: false,
@@ -265,6 +266,7 @@ impl ProviderAdapter for SyntheticLocalAdapter {
             },
         },
         capabilities: Capabilities {
+            af_coding_delegation: false,
             usage_mode: LOCAL_REGISTRATION.usage_mode,
             usage_tokens: LOCAL_REGISTRATION.usage_tokens,
             ..WITH_LOGIN.capabilities

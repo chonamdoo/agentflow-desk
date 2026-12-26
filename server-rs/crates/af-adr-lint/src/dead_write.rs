@@ -634,7 +634,11 @@ fn summarize_rust_file(rel: &str, path: &Path) -> Result<RustFileSummary, String
     let mut external_fn_refs = BTreeSet::new();
 
     if !is_test_file {
-        if rel == "server-rs/crates/af-desk-db/src/settings.rs" {
+        if matches!(
+            rel,
+            "server-rs/crates/af-desk-db/src/settings.rs"
+                | "server-rs/crates/af-desk-db-base/src/settings.rs"
+        ) {
             let mut summary = SettingsRsSummary {
                 candidates: BTreeMap::new(),
                 mapped_struct_fields: BTreeMap::new(),

@@ -1,9 +1,17 @@
 use std::collections::HashMap;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::DbError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopedQaQueryStats {
+    pub attempts_queries: usize,
+    pub artifacts_queries: usize,
+}
 
 pub const QA_ATTEMPT_COLS: &str =
     "request_id, platform, attempt, cause, state, verdict, code, lease_id,

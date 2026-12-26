@@ -11,6 +11,7 @@ import { type ReactNode, useMemo, useState } from "react";
 import { EmptyState } from "@/components/common/bits";
 import { FactoryNotConnectedNotice } from "@/components/factory/factory-not-connected";
 import { StartThrottleNotice } from "@/components/factory/start-throttle-notice";
+import { WorkerRefusalNotice } from "@/components/factory/worker-refusal-notice";
 import { FactorySideChat } from "@/components/factory-view/factory-side-chat";
 import type { SceneChat } from "@/components/factory-view/floor/floor-scene";
 import { useChatColumn, useNow, useRoomy, useWide } from "@/components/factory-view/hooks";
@@ -209,7 +210,9 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
     return (
       <Frame>
         <FactoryNotConnectedNotice
+          projectId={projectId}
           startThrottle={factoryError.startThrottle}
+          workerRefusal={factoryError.workerRefusal}
           backToProjectId={projectId}
           className="m-6"
         />
@@ -243,6 +246,15 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
         />
         {f.startThrottle && (
           <StartThrottleNotice throttle={f.startThrottle} testId="factory-view-start-throttle" />
+        )}
+        {f.workerRefusal && (
+          <div className="px-3 pt-3">
+            <WorkerRefusalNotice
+              refusal={f.workerRefusal}
+              projectId={projectId}
+              testId="factory-view-worker-refusal"
+            />
+          </div>
         )}
         <div className="flex min-h-0 flex-1">
           {scene ? (

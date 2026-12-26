@@ -57,7 +57,7 @@ pub mod personal_web_sessions;
 pub mod pm_swarm;
 pub mod post_merge_watch;
 pub mod project_brief_read;
-pub mod project_config;
+pub use af_desk_db_base::project_config;
 pub mod projection;
 pub mod projection_writer;
 pub mod qa_nodes_leases;
@@ -75,8 +75,9 @@ pub mod session_cli_processes;
 pub mod session_lifecycle;
 pub mod session_purge;
 pub mod session_tool_approvals;
+#[path = "settings_facade.rs"]
 pub mod settings;
-pub(crate) mod settings_contract;
+pub(crate) use af_desk_db_base::settings_contract;
 pub(crate) mod settings_names;
 pub mod skill_release;
 pub mod skill_script_approvals;
@@ -105,7 +106,11 @@ mod personal_safety_tests;
 #[cfg(test)]
 mod self_improvement_tests;
 #[cfg(test)]
+mod settings_tests;
+#[cfg(test)]
 mod starter_issues_tests;
+#[cfg(test)]
+mod storage_maintenance_tests;
 pub mod work_items;
 pub mod workflow_routine_webhook;
 pub mod worktree_claims;

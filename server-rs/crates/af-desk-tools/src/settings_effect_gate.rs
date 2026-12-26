@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::feature_map::is_rust_test_file;
 use crate::test_binaries::{TestBinaries, remove_cargo_package_env};
 
-pub const DEFAULT_SETTINGS_SOURCE_PATH: &str = "server-rs/crates/af-desk-db/src/settings.rs";
+pub const DEFAULT_SETTINGS_SOURCE_PATH: &str = "server-rs/crates/af-desk-db-base/src/settings.rs";
 pub const DEFAULT_SETTINGS_FN_NAME: &str = "default_settings_json";
 pub const REGISTRY_PATH: &str = "tools/g3-settings-registry.json";
 pub const PENDING_PATH: &str = "tools/g3-settings-pending.txt";

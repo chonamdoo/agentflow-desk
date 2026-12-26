@@ -99,7 +99,7 @@ fn setup_minimal_audit_repo(root: &Path, test_attr: &str, assert_body: &str, inc
     write_file(root, "tools/g2-contract-pending.txt", "");
     write_file(
         root,
-        "server-rs/crates/af-desk-db/src/settings.rs",
+        "server-rs/crates/af-desk-db-base/src/settings.rs",
         "pub fn default_settings_json() -> serde_json::Value { serde_json::json!({ \"ok\": true }) }\n",
     );
     write_file(
@@ -107,7 +107,7 @@ fn setup_minimal_audit_repo(root: &Path, test_attr: &str, assert_body: &str, inc
         "tools/g3-settings-registry.json",
         &format!(
             r#"{{
-  "schemaSource": "server-rs/crates/af-desk-db/src/settings.rs",
+  "schemaSource": "server-rs/crates/af-desk-db-base/src/settings.rs",
   "schemaFunction": "default_settings_json",
   "entries": [
     {{

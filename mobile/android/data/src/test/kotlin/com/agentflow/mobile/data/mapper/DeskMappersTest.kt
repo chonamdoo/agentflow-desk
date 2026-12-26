@@ -579,6 +579,20 @@ class DeskMappersTest {
     }
 
     @Test
+    fun factoryWorkerRefusalTitleIsShownForAProviderTheAppHasNeverSeen() {
+        val title = "데모: 등록되지 않은 프로바이더예요: provider-from-the-future. 다른 프로바이더를 골라 주세요."
+        val dto = Json { ignoreUnknownKeys = true }.decodeFromString(
+            InboxItemDto.serializer(),
+            """{"id":"factory:p1:worker:provider-from-the-future:unknown_provider","kind":"message","status":"open","title":"$title","body":"공장이 새 작업을 시작하지 않아요.","projectId":"p1","createdAt":"2026-12-22T00:00:00Z"}""",
+        )
+        val entry = DeskMappers.mapNotification(dto)
+        assertEquals(title, entry.title)
+        assertTrue(entry.isOpen)
+        assertFalse(entry.isError)
+        assertTrue(entry.kindTag.isNotBlank())
+    }
+
+    @Test
     fun attachStalledInboxItemDecodesToNeedsYouToneAndUnknownKindFallsBackSafely() {
         val json = Json { ignoreUnknownKeys = true }
         val stalledDto = json.decodeFromString(
