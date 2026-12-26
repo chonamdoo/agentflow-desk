@@ -6,8 +6,10 @@ import androidx.compose.runtime.getValue
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.agui.AgUiReconnectPolicy
 import com.agentflow.mobile.core.agui.AgUiSseClient
-import com.agentflow.mobile.core.model.BotState
+import com.agentflow.mobile.core.model.AgentHueSlot
+import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
@@ -51,6 +53,13 @@ class ReadAloudServerTest : WiringServerCase() {
             "case \"\$* \$first\" in *--no-session-persistence*) exit 0 ;; esac",
             "printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"id\":\"msg-1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}}'",
             "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"$text\",\"session_id\":\"cl-1\"}'",
+        ).joinToString("\n", postfix = "\n"),
+    )
+
+    private fun answerBotWith(text: String) = File(root, "bin/claude").writeText(
+        listOf(
+            "#!/bin/sh",
+            "printf '%s\\n' '{\"result\":\"$text\"}'",
         ).joinToString("\n", postfix = "\n"),
     )
 
@@ -113,7 +122,7 @@ class ReadAloudServerTest : WiringServerCase() {
 
     @Test
     fun aRealBotAnswerIsReadOnceAndRepliesAcrossReconnectAreNot() {
-        answerWith("먼저 받은 봇 답이에요.")
+        answerBotWith("먼저 받은 봇 답이에요.")
         call(
             "PATCH",
             "/api/settings",
@@ -140,13 +149,13 @@ class ReadAloudServerTest : WiringServerCase() {
         val ownerBotChat = BotChatRepositoryImpl(ownerHosts, ownerApi, ownerRegistry)
         val botStream = BotStreamRepositoryImpl(
             ownerHosts,
-            AgUiSseClient(ownerHttp, AgUiReconnectPolicy(initialDelayMs = 2_500L, maxDelayMs = 2_500L)),
+            AgUiSseClient(ownerHttp, AgUiReconnectPolicy(initialDelayMs = 500L, maxDelayMs = 1_000L)),
             ownerRegistry,
             ownerExpiry,
         )
         val botRealtime = DeskRealtimeRepositoryImpl(
             ownerHosts,
-            DeskRealtimeClient(ownerHttp, initialReconnectDelayMs = 2_500L, maxReconnectDelayMs = 2_500L),
+            DeskRealtimeClient(ownerHttp, initialReconnectDelayMs = 500L, maxReconnectDelayMs = 1_000L),
             ownerRegistry,
             ownerExpiry,
         )
@@ -183,7 +192,10 @@ class ReadAloudServerTest : WiringServerCase() {
             slug = botId,
             displayName = "낭독 봇",
             role = "reviewer",
-            state = BotState.IDLE,
+            cardState = CardState.QUEUED,
+            characterState = BotCharacterState.WORKING,
+            hueSlot = AgentHueSlot.SLOT_1,
+            policyEpoch = 1,
         )
         compose.setContent {
             val state by botVm.state.collectAsState()
@@ -198,19 +210,19 @@ class ReadAloudServerTest : WiringServerCase() {
                 speaker = rememberSpeaker(),
             )
         }
-        fun showsBot(text: String) = botVm.state.value.chatMessages.any { it.content == text && it.isFinal }
+        fun showsBot(text: String) = botAnswers(botVm.state.value.chatMessages).any { it.markdown == text }
         compose.runOnIdle { botVm.attach(botSummary) }
         await { showsBot("먼저 받은 봇 답이에요.") }
         assertEquals(emptyList<String>(), spokenList())
 
-        answerWith("봇이 보고서를 마쳤어요.")
+        answerBotWith("봇이 보고서를 마쳤어요.")
         compose.runOnIdle { botVm.editChatInput("보고서 써 줘") }
         compose.runOnIdle { botVm.sendChatMessage(botId) }
         await { spokenList() == listOf("봇이 보고서를 마쳤어요.") }
 
         val activeConvId = botVm.state.value.conversationId
         val epochBeforeRestart = botVm.state.value.historyEpoch
-        answerWith("재연결 중에 도착한 봇 답이에요.")
+        answerBotWith("재연결 중에 도착한 봇 답이에요.")
         restartDesk()
         runBlocking { ownerBotChat.sendMessage(botId, "끊긴 사이 봇 지시", activeConvId, null) }.getOrThrow()
         await { "재연결 중에 도착한 봇 답이에요." in storedBotMessages(activeConvId) }
@@ -218,7 +230,7 @@ class ReadAloudServerTest : WiringServerCase() {
         compose.waitForIdle()
         assertEquals(listOf("봇이 보고서를 마쳤어요."), spokenList())
 
-        answerWith("재연결 뒤 새 봇 답이에요.")
+        answerBotWith("재연결 뒤 새 봇 답이에요.")
         compose.runOnIdle { botVm.editChatInput("다시 확인해 줘") }
         compose.runOnIdle { botVm.sendChatMessage(botId) }
         await { spokenList() == listOf("봇이 보고서를 마쳤어요.", "재연결 뒤 새 봇 답이에요.") }
