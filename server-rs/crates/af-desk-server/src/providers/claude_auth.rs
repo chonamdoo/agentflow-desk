@@ -445,10 +445,6 @@ fn compute_identity_hashes(
     (subject_hash, account_hash, email_hash)
 }
 
-pub fn compute_identity_subject_hash(status: &ClaudeAuthStatus) -> Option<String> {
-    compute_identity_hashes(status).0
-}
-
 pub(crate) fn redact_claude_status_error(run: &CommandRun) -> String {
     if run.timed_out {
         return "Claude Code 로그인 상태 확인 시간이 초과되었습니다".to_string();

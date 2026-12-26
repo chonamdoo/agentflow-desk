@@ -2157,10 +2157,6 @@ impl DeskDb {
         })
     }
 
-    pub fn prune_orphaned_home_bound_turns(&self) -> Result<usize, DbError> {
-        self.with_conn(prune_orphaned_home_bound_turns_on_conn)
-    }
-
     pub fn set_automation_schedule_flag(
         &self,
         automation_id: &str,

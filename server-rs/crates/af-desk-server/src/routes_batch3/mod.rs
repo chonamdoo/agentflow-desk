@@ -206,43 +206,6 @@ impl Batch3State {
         self.session.session_switch_lock(session_id)
     }
 
-    pub fn active_turn_count_for_account(&self, account_id: &str) -> u64 {
-        self.session
-            .active_account_turns
-            .lock()
-            .ok()
-            .map(|guard| {
-                guard
-                    .values()
-                    .flat_map(|sessions| sessions.values())
-                    .filter(|aid| aid.as_str() == account_id)
-                    .count() as u64
-            })
-            .unwrap_or(0)
-    }
-
-    pub fn has_conflicting_provider_account_turn(
-        &self,
-        provider: &str,
-        session_id: &str,
-        account_id: &str,
-    ) -> bool {
-        let lower = provider.trim().to_ascii_lowercase();
-        let norm = af_desk_db::normalize_provider_id(&lower);
-        self.session
-            .active_account_turns
-            .lock()
-            .ok()
-            .and_then(|guard| {
-                guard.get(norm).map(|sessions| {
-                    sessions
-                        .iter()
-                        .any(|(sid, aid)| sid != session_id && aid != account_id)
-                })
-            })
-            .unwrap_or(false)
-    }
-
     pub fn try_reserve_active_account_turn(
         &self,
         provider: &str,

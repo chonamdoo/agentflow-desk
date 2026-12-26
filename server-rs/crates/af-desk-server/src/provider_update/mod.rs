@@ -647,10 +647,6 @@ impl ProviderUpdateManager {
         );
     }
 
-    pub fn lookup_cache(&self) -> &Arc<OfficialLookupCache> {
-        &self.lookup_cache
-    }
-
     pub fn cli_auto_update_capability_state(&self) -> crate::capability::State {
         self.auto_ctx.capability_state()
     }
@@ -1194,23 +1190,6 @@ impl ProviderUpdateManager {
             self.record_cached_summary(&snapshot);
         }
         snapshot
-    }
-
-    pub async fn lookup_latest_version(
-        &self,
-        provider: SupportedProvider,
-        data_dir: &Path,
-        setup_cache: &SetupStatusCache,
-    ) -> LatestVersionSnapshot {
-        let probe_env = setup_cache.probe_env(data_dir);
-        let desc = provider.descriptor();
-        let descriptor = CliUpdateDescriptor {
-            id: desc.id.to_string(),
-            binary_name: desc.binary_name.to_string(),
-            spec: desc.cli_update,
-        };
-        self.lookup_latest_version_for_descriptor(&descriptor, &probe_env, true)
-            .await
     }
 
     pub async fn get_status(
