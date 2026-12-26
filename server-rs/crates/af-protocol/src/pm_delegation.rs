@@ -142,10 +142,16 @@ impl OrchestrationCapability {
         matches!(self.mode, ModelOrchestrationMode::NativeSwarm)
             && self.evidence.is_trusted()
             && self.native_control.allows_native_exclusive()
+            && self.max_children > 0
+            && self.max_depth > 0
     }
 
     pub const fn allows_host_exclusive(&self) -> bool {
-        if !self.evidence.is_trusted() || !self.host_channel_available {
+        if !self.evidence.is_trusted()
+            || !self.host_channel_available
+            || self.max_children == 0
+            || self.max_depth == 0
+        {
             return false;
         }
         match self.mode {
@@ -261,6 +267,8 @@ pub enum PmDelegationValidationError {
     ActiveChildrenWithoutSpawn,
     ActiveChildrenExceeded,
     ExecutionModeMismatch,
+    UnobservableWhenSpawnEnabled,
+    CancelScopeNoneWhenSpawnEnabled,
     EmptyQuestions,
     TooManyQuestions,
     InvalidQuestionRef,
@@ -285,6 +293,8 @@ impl PmDelegationValidationError {
             Self::ActiveChildrenWithoutSpawn => "active_children_without_spawn",
             Self::ActiveChildrenExceeded => "active_children_exceeded",
             Self::ExecutionModeMismatch => "execution_mode_mismatch",
+            Self::UnobservableWhenSpawnEnabled => "unobservable_when_spawn_enabled",
+            Self::CancelScopeNoneWhenSpawnEnabled => "cancel_scope_none_when_spawn_enabled",
             Self::EmptyQuestions => "empty_questions",
             Self::TooManyQuestions => "too_many_questions",
             Self::InvalidQuestionRef => "invalid_question_ref",
@@ -370,6 +380,13 @@ impl PmTurnDelegationSummary {
             }
             if self.active_children != 0 {
                 return Err(PmDelegationValidationError::ActiveChildrenWithoutSpawn);
+            }
+        } else {
+            if self.observability == PmObservability::Unobservable {
+                return Err(PmDelegationValidationError::UnobservableWhenSpawnEnabled);
+            }
+            if self.cancel_scope == PmCancelScope::None {
+                return Err(PmDelegationValidationError::CancelScopeNoneWhenSpawnEnabled);
             }
         }
         if self.active_children > PM_INITIAL_MAX_CHILDREN {
@@ -490,6 +507,7 @@ impl ConsultReadOnlyOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsultReadOnlyResponse {
+    #[serde(default)]
     pub outcome: ConsultReadOnlyOutcome,
     #[serde(default)]
     pub summary: String,
@@ -784,8 +802,18 @@ mod tests {
             assert_eq!(expected.child_autonomy_cap, 0, "{name}");
             assert_eq!(expected.active_children, 0, "{name}");
             assert_eq!(
-                case["expectedPmMcpAttached"].as_bool(),
+                case["expectedDelegationToolExposed"].as_bool(),
                 Some(false),
+                "{name}"
+            );
+            assert_eq!(
+                case["expectedExistingPmToolCount"].as_u64(),
+                Some(5),
+                "{name}"
+            );
+            assert_eq!(
+                case["expectedDelegationToolCount"].as_u64(),
+                Some(0),
                 "{name}"
             );
         }
@@ -845,16 +873,34 @@ mod tests {
         );
 
         let exposure = doc["pmToolExposure"].as_array().expect("pmToolExposure");
+        assert_eq!(exposure.len(), 4);
         for row in exposure {
             let scenario = row["scenario"].as_str().expect("scenario");
-            let count = row["toolCount"].as_u64().expect("toolCount");
+            let existing = row["existingPmToolCount"]
+                .as_u64()
+                .expect("existingPmToolCount");
+            let delegation = row["delegationToolCount"]
+                .as_u64()
+                .expect("delegationToolCount");
+            let total = row["totalPmToolCount"].as_u64().expect("totalPmToolCount");
             let consult = row["consultReadOnlyExposed"].as_bool().expect("consult");
-            if scenario == "host_exclusive_enabled" {
-                assert_eq!(count, 6);
-                assert!(consult);
-            } else {
-                assert_eq!(count, 0, "{scenario}");
-                assert!(!consult, "{scenario}");
+            assert_eq!(total, existing + delegation, "{scenario}");
+            assert_eq!(
+                row["existingToolsUnchanged"].as_bool(),
+                Some(true),
+                "{scenario}"
+            );
+            match scenario {
+                "host_exclusive_enabled" => {
+                    assert_eq!((existing, delegation, total, consult), (5, 1, 6, true));
+                }
+                "direct_only" => {
+                    assert_eq!((existing, delegation, total, consult), (5, 0, 5, false));
+                }
+                "native_exclusive" | "host_harness_disabled" => {
+                    assert_eq!((existing, delegation, total, consult), (0, 0, 0, false));
+                }
+                other => panic!("unexpected pmToolExposure scenario: {other}"),
             }
         }
 
@@ -874,5 +920,291 @@ mod tests {
             }
         );
         assert!(unknown_summary.validate().is_ok());
+    }
+
+    #[test]
+    fn capability_rejects_zero_child_or_depth_caps() {
+        let verified_native = OrchestrationCapability {
+            mode: ModelOrchestrationMode::NativeSwarm,
+            evidence: OrchestrationEvidenceKind::LiveModel,
+            native_control: NativeControlSupport {
+                can_block_native_spawn: true,
+                inherits_parent_permissions: true,
+                enforces_budget_cap: true,
+                observable_progress: true,
+                cancels_with_parent: true,
+                supports_individual_cancel: false,
+            },
+            host_channel_available: false,
+            max_children: 2,
+            max_depth: 1,
+        };
+        assert!(verified_native.allows_native_exclusive());
+        assert!(
+            !OrchestrationCapability {
+                max_children: 0,
+                ..verified_native
+            }
+            .allows_native_exclusive()
+        );
+        assert!(
+            !OrchestrationCapability {
+                max_depth: 0,
+                ..verified_native
+            }
+            .allows_native_exclusive()
+        );
+
+        let verified_host = OrchestrationCapability {
+            mode: ModelOrchestrationMode::SingleAgentHarnessEligible,
+            evidence: OrchestrationEvidenceKind::VerifiedDescriptor,
+            native_control: NativeControlSupport::ALL_DISABLED,
+            host_channel_available: true,
+            max_children: 2,
+            max_depth: 1,
+        };
+        assert!(verified_host.allows_host_exclusive());
+        assert!(
+            !OrchestrationCapability {
+                max_children: 0,
+                ..verified_host
+            }
+            .allows_host_exclusive()
+        );
+        assert!(
+            !OrchestrationCapability {
+                max_depth: 0,
+                ..verified_host
+            }
+            .allows_host_exclusive()
+        );
+
+        let omitted_caps: OrchestrationCapability = serde_json::from_value(json!({
+            "mode": "single_agent_harness_eligible",
+            "evidence": "live_model",
+            "hostChannelAvailable": true
+        }))
+        .expect("parse omitted caps");
+        assert!(!omitted_caps.allows_host_exclusive());
+    }
+
+    #[test]
+    fn active_spawn_rejects_unobservable_or_none_cancel_scope_but_allows_unknown() {
+        let base_native = PmTurnDelegationSummary {
+            execution_mode: PmExecutionMode::NativeExclusive,
+            reason: PmDelegationReason::NativeVerified,
+            observability: PmObservability::Observable,
+            cancel_scope: PmCancelScope::TurnOnly,
+            native_spawn_enabled: true,
+            desk_spawn_enabled: false,
+            child_autonomy_cap: 1,
+            active_children: 1,
+        };
+        assert!(base_native.validate().is_ok());
+        assert_eq!(
+            PmTurnDelegationSummary {
+                observability: PmObservability::Unobservable,
+                ..base_native.clone()
+            }
+            .validate(),
+            Err(PmDelegationValidationError::UnobservableWhenSpawnEnabled)
+        );
+        assert_eq!(
+            PmTurnDelegationSummary {
+                cancel_scope: PmCancelScope::None,
+                ..base_native.clone()
+            }
+            .validate(),
+            Err(PmDelegationValidationError::CancelScopeNoneWhenSpawnEnabled)
+        );
+        assert!(
+            PmTurnDelegationSummary {
+                observability: PmObservability::Unknown,
+                cancel_scope: PmCancelScope::Unknown,
+                ..base_native
+            }
+            .validate()
+            .is_ok()
+        );
+
+        let base_host = PmTurnDelegationSummary {
+            execution_mode: PmExecutionMode::HostExclusive,
+            reason: PmDelegationReason::HostHarnessVerified,
+            observability: PmObservability::Observable,
+            cancel_scope: PmCancelScope::TurnOnly,
+            native_spawn_enabled: false,
+            desk_spawn_enabled: true,
+            child_autonomy_cap: 1,
+            active_children: 1,
+        };
+        assert_eq!(
+            PmTurnDelegationSummary {
+                observability: PmObservability::Unobservable,
+                ..base_host.clone()
+            }
+            .validate(),
+            Err(PmDelegationValidationError::UnobservableWhenSpawnEnabled)
+        );
+        assert_eq!(
+            PmTurnDelegationSummary {
+                cancel_scope: PmCancelScope::None,
+                ..base_host.clone()
+            }
+            .validate(),
+            Err(PmDelegationValidationError::CancelScopeNoneWhenSpawnEnabled)
+        );
+        assert!(
+            PmTurnDelegationSummary {
+                observability: PmObservability::Unknown,
+                cancel_scope: PmCancelScope::Unknown,
+                ..base_host
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn consult_read_only_boundary_and_default_edge_cases() {
+        let missing_outcome: ConsultReadOnlyResponse =
+            serde_json::from_value(json!({})).expect("missing outcome defaults to unknown");
+        assert_eq!(missing_outcome.outcome, ConsultReadOnlyOutcome::Unknown);
+
+        let base_req = ConsultReadOnlyRequest {
+            questions: vec![ConsultReadOnlyQuestion {
+                ref_id: "q1".to_owned(),
+                question: "Check contract".to_owned(),
+                scope_refs: vec!["file:a.rs".to_owned()],
+            }],
+            expected_benefit: "Verify edge cases".to_owned(),
+        };
+
+        assert_eq!(
+            ConsultReadOnlyRequest {
+                expected_benefit: "benefit\0nul".to_owned(),
+                ..base_req.clone()
+            }
+            .validate(),
+            Err(PmDelegationValidationError::ExpectedBenefitContainsNul)
+        );
+
+        assert_eq!(
+            ConsultReadOnlyRequest {
+                questions: vec![ConsultReadOnlyQuestion {
+                    ref_id: "r".repeat(CONSULT_MAX_REF_BYTES + 1),
+                    question: "Check".to_owned(),
+                    scope_refs: vec!["file:a.rs".to_owned()],
+                }],
+                ..base_req.clone()
+            }
+            .validate(),
+            Err(PmDelegationValidationError::InvalidQuestionRef)
+        );
+
+        for padded_ref in [" q1", "q1 ", "\tq1"] {
+            assert_eq!(
+                ConsultReadOnlyRequest {
+                    questions: vec![ConsultReadOnlyQuestion {
+                        ref_id: padded_ref.to_owned(),
+                        question: "Check".to_owned(),
+                        scope_refs: vec!["file:a.rs".to_owned()],
+                    }],
+                    ..base_req.clone()
+                }
+                .validate(),
+                Err(PmDelegationValidationError::InvalidQuestionRef)
+            );
+        }
+
+        assert_eq!(
+            ConsultReadOnlyRequest {
+                questions: vec![ConsultReadOnlyQuestion {
+                    ref_id: "q1".to_owned(),
+                    question: "Check".to_owned(),
+                    scope_refs: vec!["s".repeat(CONSULT_MAX_SCOPE_REF_BYTES + 1)],
+                }],
+                ..base_req.clone()
+            }
+            .validate(),
+            Err(PmDelegationValidationError::InvalidScopeRef)
+        );
+
+        assert_eq!(
+            ConsultReadOnlyRequest {
+                questions: vec![ConsultReadOnlyQuestion {
+                    ref_id: "q1".to_owned(),
+                    question: "Check".to_owned(),
+                    scope_refs: vec!["file:a\0b.rs".to_owned()],
+                }],
+                ..base_req.clone()
+            }
+            .validate(),
+            Err(PmDelegationValidationError::InvalidScopeRef)
+        );
+
+        let multibyte_question = "가".repeat(667);
+        assert!(multibyte_question.chars().count() < CONSULT_MAX_QUESTION_BYTES);
+        assert!(multibyte_question.len() > CONSULT_MAX_QUESTION_BYTES);
+        assert_eq!(
+            ConsultReadOnlyRequest {
+                questions: vec![ConsultReadOnlyQuestion {
+                    ref_id: "q1".to_owned(),
+                    question: multibyte_question,
+                    scope_refs: vec!["file:a.rs".to_owned()],
+                }],
+                ..base_req.clone()
+            }
+            .validate(),
+            Err(PmDelegationValidationError::QuestionTooLong)
+        );
+
+        let multibyte_benefit = "가".repeat(167);
+        assert!(multibyte_benefit.chars().count() < CONSULT_MAX_EXPECTED_BENEFIT_BYTES);
+        assert!(multibyte_benefit.len() > CONSULT_MAX_EXPECTED_BENEFIT_BYTES);
+        assert_eq!(
+            ConsultReadOnlyRequest {
+                expected_benefit: multibyte_benefit,
+                ..base_req.clone()
+            }
+            .validate(),
+            Err(PmDelegationValidationError::ExpectedBenefitTooLong)
+        );
+
+        let multibyte_scope = "가".repeat(86);
+        assert!(multibyte_scope.chars().count() < CONSULT_MAX_SCOPE_REF_BYTES);
+        assert!(multibyte_scope.len() > CONSULT_MAX_SCOPE_REF_BYTES);
+        assert_eq!(
+            ConsultReadOnlyRequest {
+                questions: vec![ConsultReadOnlyQuestion {
+                    ref_id: "q1".to_owned(),
+                    question: "Check".to_owned(),
+                    scope_refs: vec![multibyte_scope],
+                }],
+                ..base_req
+            }
+            .validate(),
+            Err(PmDelegationValidationError::InvalidScopeRef)
+        );
+
+        let nested_extra_field = json!({
+            "questions": [
+                {
+                    "ref": "q1",
+                    "question": "Check",
+                    "scopeRefs": ["file:a.rs"],
+                    "writeEnabled": true
+                }
+            ],
+            "expectedBenefit": "Verify nested deny_unknown_fields"
+        });
+        assert!(serde_json::from_value::<ConsultReadOnlyRequest>(nested_extra_field).is_err());
+
+        let direct_question_extra = json!({
+            "ref": "q1",
+            "question": "Check",
+            "scopeRefs": ["file:a.rs"],
+            "extra": "nope"
+        });
+        assert!(serde_json::from_value::<ConsultReadOnlyQuestion>(direct_question_extra).is_err());
     }
 }

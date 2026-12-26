@@ -106,25 +106,34 @@
   "pmToolExposure": [
     {
       "scenario": "host_exclusive_enabled",
-      "toolCount": 6,
+      "existingPmToolCount": 5,
+      "delegationToolCount": 1,
+      "totalPmToolCount": 6,
       "consultReadOnlyExposed": true,
       "existingToolsUnchanged": true
     },
     {
       "scenario": "native_exclusive",
-      "toolCount": 0,
+      "existingPmToolCount": 0,
+      "delegationToolCount": 0,
+      "totalPmToolCount": 0,
       "consultReadOnlyExposed": false,
       "existingToolsUnchanged": true
     },
     {
       "scenario": "direct_only",
-      "toolCount": 0,
+      "existingPmToolCount": 5,
+      "delegationToolCount": 0,
+      "totalPmToolCount": 5,
       "consultReadOnlyExposed": false,
       "existingToolsUnchanged": true
     },
     {
-      "scenario": "class_b_off",
-      "toolCount": 0,
+      "scenario": "host_harness_disabled",
+      "envFlag": "AFDESK_B_OFF=1",
+      "existingPmToolCount": 0,
+      "delegationToolCount": 0,
+      "totalPmToolCount": 0,
       "consultReadOnlyExposed": false,
       "existingToolsUnchanged": true
     }

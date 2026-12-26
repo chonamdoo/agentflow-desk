@@ -185,7 +185,9 @@
         "maxChildren": 2,
         "maxDepth": 1
       },
-      "expectedPmMcpAttached": false,
+      "expectedDelegationToolExposed": false,
+      "expectedExistingPmToolCount": 5,
+      "expectedDelegationToolCount": 0,
       "expectedSummary": {
         "executionMode": "direct_only",
         "reason": "unknown_capability",
@@ -216,7 +218,9 @@
         "maxChildren": 2,
         "maxDepth": 1
       },
-      "expectedPmMcpAttached": false,
+      "expectedDelegationToolExposed": false,
+      "expectedExistingPmToolCount": 5,
+      "expectedDelegationToolCount": 0,
       "expectedSummary": {
         "executionMode": "direct_only",
         "reason": "unknown_capability",
