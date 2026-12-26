@@ -37,7 +37,10 @@ export function DailyChart({
   const theme = useResolvedTheme();
   const [hoveredDay, setHoveredDay] = useState<string | null>(null);
   const series = report.series[dimension];
-  const slots = colorSlots(series.map((s) => s.key));
+  const slots = colorSlots(
+    series.map((s) => s.key),
+    { stable: dimension === "provider" },
+  );
   const colorOf = (key: string): string => {
     const slot = slots.get(key);
     return key === "__other" || slot === undefined

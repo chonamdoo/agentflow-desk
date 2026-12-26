@@ -196,6 +196,24 @@ test.describe("real af-desk-server per-run and per-task token usage E2E", () => 
     await expect(unpricedTaskRow).toContainText(/Unpriced|미집계/);
     await expect(unpricedTaskRow).not.toContainText("$0.00");
 
+    await page
+      .getByRole("tablist", { name: "Break down by" })
+      .getByRole("tab", { name: "Provider" })
+      .click();
+    await page
+      .getByRole("tablist", { name: "Measure" })
+      .getByRole("tab", { name: "Tokens" })
+      .click();
+    const codexBar = page.locator('[data-testid="chart-bar-segment"][data-series="codex"]').first();
+    const agyBar = page.locator('[data-testid="chart-bar-segment"][data-series="agy"]').first();
+    await expect(codexBar).toBeVisible();
+    await expect(agyBar).toBeVisible();
+    const codexBg = await codexBar.evaluate((el) => getComputedStyle(el).backgroundColor);
+    const agyBg = await agyBar.evaluate((el) => getComputedStyle(el).backgroundColor);
+    expect(codexBg).not.toBe(agyBg);
+    expect(codexBg).not.toBe("rgb(163, 162, 156)");
+    expect(agyBg).not.toBe("rgb(163, 162, 156)");
+
     expect(pageErrors).toEqual([]);
   });
 });

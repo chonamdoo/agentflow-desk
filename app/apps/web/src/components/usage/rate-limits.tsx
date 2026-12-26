@@ -5,8 +5,9 @@ import { NaraNum } from "@/components/nara";
 import { Meter } from "@/components/ui/design-system";
 import { ago, until } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import { useOptionalSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
-import { PROVIDER_NAMES } from "./format";
+import { resolveProviderDisplayName } from "./format";
 
 type Tone = "ok" | "warning" | "limited" | "stale";
 
@@ -154,8 +155,12 @@ function groupRateLimitWindows(windows: readonly RateLimitWindow[]): AccountWind
   return [...byKey.values()];
 }
 
-function formatAccountHeading(group: AccountWindowGroup, multiAccount: boolean): string {
-  const providerName = PROVIDER_NAMES[group.provider] ?? group.provider;
+function formatAccountHeading(
+  group: AccountWindowGroup,
+  multiAccount: boolean,
+  providers: readonly { readonly id: string; readonly displayName?: string }[],
+): string {
+  const providerName = resolveProviderDisplayName(group.provider, providers);
   if (group.accountLabel) {
     return group.accountLabel.startsWith(providerName)
       ? group.accountLabel
@@ -169,6 +174,7 @@ function formatAccountHeading(group: AccountWindowGroup, multiAccount: boolean):
 }
 
 export function RateLimitMeters({ data }: { data: RateLimitsResponse | undefined }) {
+  const providers = useOptionalSnapshotData((s) => s.providers, undefined) ?? [];
   const windows = data?.windows ?? [];
   const groups = groupRateLimitWindows(windows);
   if (!data || groups.length === 0) {
@@ -202,7 +208,7 @@ export function RateLimitMeters({ data }: { data: RateLimitsResponse | undefined
               <div className="flex items-center gap-2">
                 <ProviderMark provider={group.provider} className="size-5 text-[10px]" />
                 <span className="t-ui font-semibold text-fg">
-                  {formatAccountHeading(group, multiAccount)}
+                  {formatAccountHeading(group, multiAccount, providers)}
                 </span>
                 <span className="chip ml-auto px-2.5 py-0.5 text-3xs">
                   {billing === "subscription"

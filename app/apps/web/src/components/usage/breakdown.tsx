@@ -31,7 +31,10 @@ export function BreakdownTable({
 }) {
   const theme = useResolvedTheme();
   const series = report.series[dimension];
-  const slots = colorSlots(series.map((s) => s.key));
+  const slots = colorSlots(
+    series.map((s) => s.key),
+    { stable: dimension === "provider" },
+  );
   const total = report.totals.costUsd;
   if (series.length === 0) {
     return (
