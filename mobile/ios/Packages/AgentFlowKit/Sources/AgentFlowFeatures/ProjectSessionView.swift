@@ -231,6 +231,8 @@ public struct ProjectSessionView: View {
             && !estopActive
             && hostMode != .quarantine
             && hostMode != .adopting
+            && (store.state.session ?? cachedSession)?.isArchived != true
+            && !store.state.isDeleted
     }
 
     public var body: some View {
@@ -642,6 +644,8 @@ public struct ProjectSessionView: View {
         case .resync:
             store.send(.realtimeResync)
             onRefresh?()
+        case .deleted(let eventSessionId):
+            store.send(.realtimeDeleted(sessionId: eventSessionId))
         case .subagentUpdated(let eventSessionId, let subagent):
             store.send(.realtimeSubagentUpdated(sessionId: eventSessionId, subagent: subagent))
         case .followupsUpdated(let eventSessionId, let followups):
@@ -676,6 +680,7 @@ public struct ProjectSessionView: View {
                 break
             }
             if Task.isCancelled { break }
+            if store.state.isDeleted { break }
             if store.state.sessionId.isEmpty { continue }
             guard store.state.sessionId == sessionId else { break }
             if !store.state.isLoading && !store.state.isFetching {
@@ -696,6 +701,7 @@ public struct ProjectSessionView: View {
         let choiceSession = state.session ?? cachedSession
         let choiceBlocked = disconnected
             || state.accessState.isUnavailable
+            || state.isDeleted
             || sessionScope == nil
             || choiceSession?.isArchived == true
             || isTurnInFlight
@@ -1118,11 +1124,19 @@ public struct ProjectSessionView: View {
         let canSend = canCompose && !state.accessState.isUnavailable && !state.isSendBusy && (!trimmed.isEmpty || !state.attachments.isEmpty)
 
         if !canCompose {
-            let notice = estopActive
-                ? "전체 정지 중에는 메시지를 보낼 수 없습니다."
-                : (hostMode == .quarantine || hostMode == .adopting
-                    ? "호스트 점검 중에는 메시지를 보낼 수 없습니다."
-                    : "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다.")
+            let notice: String = {
+                if state.isDeleted {
+                    return "다른 기기에서 삭제된 대화라 메시지를 보낼 수 없어요."
+                } else if (state.session ?? cachedSession)?.isArchived == true {
+                    return "보관된 대화에는 메시지를 보낼 수 없어요."
+                } else if estopActive {
+                    return "전체 정지 중에는 메시지를 보낼 수 없습니다."
+                } else if hostMode == .quarantine || hostMode == .adopting {
+                    return "호스트 점검 중에는 메시지를 보낼 수 없습니다."
+                } else {
+                    return "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다."
+                }
+            }()
             VStack(spacing: 0) {
                 if let hostResourcesStore {
                     HostResourcesComposerCardSlot(
@@ -1131,13 +1145,24 @@ public struct ProjectSessionView: View {
                     )
                     .padding(.bottom, AgentFlowSpace.u1_5)
                 }
-                Rectangle().fill(palette.line2).frame(height: 0.5)
+                Rectangle().fill(palette.line2).frame(height: AgentFlowBorder.hairline)
                 Text(notice)
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, AgentFlowSpace.u4)
-                    .padding(.vertical, AgentFlowSpace.u3)
+                    .padding(.top, AgentFlowSpace.u3)
+                if !state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(state.composerText)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg2)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.bottom, AgentFlowSpace.u3)
+                } else {
+                    Spacer().frame(height: AgentFlowSpace.u3)
+                }
             }
             .background(palette.s2, ignoresSafeAreaEdges: .bottom)
         } else {
