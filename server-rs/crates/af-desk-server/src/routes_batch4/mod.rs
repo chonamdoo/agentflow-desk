@@ -1,3 +1,4 @@
+pub mod live_surface_ws;
 pub use crate::features::realtime::mcp_endpoint;
 pub use crate::features::realtime::runner_hub;
 pub use crate::features::realtime::sse_streams;
@@ -203,6 +204,8 @@ pub struct Batch4WsParams<'a> {
     pub db: &'a Arc<DeskDb>,
     pub realtime: &'a Arc<Batch4State>,
     pub live_browser: Option<&'a Arc<LiveBrowserManager>>,
+    pub live_surfaces: &'a Arc<crate::live_surface_sessions::LiveSurfaceSessionManager>,
+    pub live_surface_ticket: Option<crate::live_surface_sessions::VerifiedLiveSurfaceTicket>,
     pub data_dir: Option<&'a Path>,
     pub server_version: &'a str,
     pub on_upgrade: Option<OnUpgrade>,
@@ -222,7 +225,7 @@ pub fn try_handle_batch4_ws(
     }
     if !matches!(
         params.decoded_path,
-        "/ws" | "/ws/pty" | "/ws/browser" | "/runner"
+        "/ws" | "/ws/pty" | "/ws/browser" | "/ws/live-surface" | "/runner"
     ) {
         return None;
     }
@@ -276,6 +279,8 @@ pub fn try_handle_batch4_ws(
     let db = Arc::clone(params.db);
     let realtime = Arc::clone(params.realtime);
     let live_browser = params.live_browser.map(Arc::clone);
+    let live_surfaces = Arc::clone(params.live_surfaces);
+    let live_surface_ticket = params.live_surface_ticket;
     let raw_query = params.parts.uri.query().map(ToString::to_string);
     let data_dir = params.data_dir.map(Path::to_path_buf);
     let server_version = params.server_version.to_string();
@@ -287,6 +292,17 @@ pub fn try_handle_batch4_ws(
         };
         if path == "/runner" {
             runner_hub::serve_runner_ws(upgraded, db, realtime).await;
+        } else if path == "/ws/live-surface" {
+            if let Some(ticket) = live_surface_ticket {
+                live_surface_ws::serve_live_surface_ws(
+                    upgraded,
+                    db,
+                    live_surfaces,
+                    ticket,
+                    project_scope,
+                )
+                .await;
+            }
         } else if path == "/ws/browser" {
             crate::features::browser_live::workbench_ws::serve_workbench_browser_ws(
                 upgraded,

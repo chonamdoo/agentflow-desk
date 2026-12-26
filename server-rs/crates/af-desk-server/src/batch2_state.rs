@@ -444,6 +444,32 @@ impl Batch2State {
         self.with_mobile_session(token, |session| session.subscribe())
     }
 
+    pub fn mobile_subscription_by_id(&self, session_id: &str) -> Option<SessionSubscription> {
+        let now = Instant::now();
+        let mut sessions = self.mobile_sessions.lock().ok()?;
+        sessions.retain(|_, s| s.expires_at > now);
+        sessions
+            .get(session_id)
+            .filter(|s| is_valid_mobile_scope(&s.scope))
+            .map(MobileSessionRecord::subscribe)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_mobile_session_allowed_projects(
+        &self,
+        session_id: &str,
+        project_ids: Vec<String>,
+    ) -> bool {
+        let Ok(mut sessions) = self.mobile_sessions.lock() else {
+            return false;
+        };
+        let Some(record) = sessions.get_mut(session_id) else {
+            return false;
+        };
+        record.allowed_project_ids = project_ids;
+        true
+    }
+
     pub fn set_power_gate(&self, power_gate: Option<Arc<crate::power_gate::PowerGate>>) {
         if let Ok(mut guard) = self.power_gate.lock() {
             *guard = power_gate;

@@ -234,6 +234,7 @@ STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
   "host_cli"
   "idle_compaction_e2e"
   "leader_ro_pm_e2e"
+  "live_surface_e2e"
   "market_research_skill_e2e"
   "mcp_endpoint_spec"
   "mcp_p1_runtime_and_diff_e2e"
