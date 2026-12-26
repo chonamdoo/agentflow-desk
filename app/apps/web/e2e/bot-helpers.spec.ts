@@ -471,14 +471,14 @@ test("a provider that cannot run read-only is shown but not pickable, and a save
     { harness: "agy", accountId: "blocked-key" },
   ]);
 
-  await expect(
-    panel.getByText("프로바이더 목록을 불러오는 중이라 아직 도우미를 고를 수 없어요."),
-  ).toHaveCount(0);
-  await expect(panel.getByTestId("bot-helpers-add").getByRole("button")).toBeEnabled();
   await panel.getByTestId("bot-helpers-add").getByRole("button").click();
   const item = page.getByTestId("bot-model-picker-menu").getByRole("menuitem", { name: /막힌 키/ });
   await expect(item).toBeDisabled();
   await expect(item).toContainText("이 제공자는 읽기 전용을 보장할 수 없어요.");
   await item.scrollIntoViewIfNeeded();
   await page.screenshot({ path: test.info().outputPath("helpers-read-only.png") });
+  await page.keyboard.press("Escape");
+  await page.setViewportSize({ width: 320, height: 844 });
+  await expect(panel).toBeVisible();
+  expect(await panel.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
 });

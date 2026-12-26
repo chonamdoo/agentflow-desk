@@ -47,7 +47,7 @@ function canonicalId(descriptors: readonly SnapshotProviderDescriptor[], provide
 }
 
 function runnable(descriptors: readonly SnapshotProviderDescriptor[], provider: string) {
-  return descriptors.length === 0 || descriptorOf(descriptors, provider) !== undefined;
+  return descriptorOf(descriptors, provider) !== undefined;
 }
 
 function isLive({ account, status }: ProviderAccountWithStatus) {
@@ -207,12 +207,13 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
       </p>
     );
   }
-  if (helpers.isError || accounts.isError || grants.isError || snapshot.isError) {
+  const showSnapshotError = snapshot.isError && !snapshot.data;
+  if (helpers.isError || accounts.isError || grants.isError || showSnapshotError) {
     return (
       <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-xs">
         <p className="min-w-0 flex-1 text-destructive">
           {helpers.error?.message ??
-            (snapshot.isError
+            (showSnapshotError
               ? t("bots.helpers.providersFailed")
               : t("bots.helpers.accountsFailed"))}
         </p>
