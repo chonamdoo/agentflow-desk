@@ -1190,15 +1190,6 @@ data class BotGenUiBlocksResponseDto(
 )
 
 @Serializable
-data class SessionGenUiBlockDto(
-    val blockId: String? = null,
-    val fenceIndex: Int? = null,
-    val presentation: String? = null,
-    val block: JsonObject? = null,
-    val a2ui: JsonObject? = null,
-)
-
-@Serializable
 data class GenUiSubmitRequestDto(
     val values: Map<String, String>,
 )

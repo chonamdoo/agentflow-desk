@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,7 +18,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -24,22 +25,26 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
-import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.NaraInlineReport
 import com.agentflow.mobile.core.model.NaraInlineReportComparisonItem
@@ -54,14 +59,14 @@ private const val REPORT_MESSAGE_ID_PREFIX = "genui:"
 private const val KPI_GRID_COLUMNS = 2
 private const val REPORT_GROUP_MAX_SECTIONS = 4
 
-private val segmentHueSlots = listOf(
-    AgentHueSlot.SLOT_1,
-    AgentHueSlot.SLOT_2,
-    AgentHueSlot.SLOT_4,
-    AgentHueSlot.SLOT_5,
-    AgentHueSlot.SLOT_7,
-    AgentHueSlot.SLOT_3,
-)
+private fun monochromeSegmentColor(tokens: AgentFlowColors, index: Int): Color = when (index % 6) {
+    0 -> tokens.fg
+    1 -> tokens.fg2
+    2 -> tokens.fg3
+    3 -> tokens.line2
+    4 -> tokens.fg4
+    else -> tokens.s3
+}
 
 fun partitionInlineReportBlocks(
     blocks: List<GenUiGateResult>,
@@ -89,13 +94,27 @@ fun partitionInlineReportBlocks(
     return reportBlocks.toImmutableList() to otherBlocks.toImmutableList()
 }
 
+private fun hasRenderableContent(block: GenUiGateResult): Boolean = when (block) {
+    is GenUiGateResult.DegradedToProse -> block.plainText.isNotBlank()
+    is GenUiGateResult.Allowed -> {
+        val isV1 = block.presentation == NaraInlineReportParser.PRESENTATION_V1
+        if (isV1 && block.inlineReport != null) {
+            true
+        } else {
+            block.payload.tableHeaders.isNotEmpty() ||
+                block.payload.tableRows.isNotEmpty() ||
+                block.payload.fallbackText.isNotBlank()
+        }
+    }
+}
+
 @Composable
 fun NaraInlineReportGroup(
     blocks: ImmutableList<GenUiGateResult>,
     modifier: Modifier = Modifier,
 ) {
-    if (blocks.isEmpty()) return
-    val visibleBlocks = blocks.take(REPORT_GROUP_MAX_SECTIONS)
+    val visibleBlocks = blocks.filter(::hasRenderableContent).take(REPORT_GROUP_MAX_SECTIONS)
+    if (visibleBlocks.isEmpty()) return
     val tokens = AgentFlowTokens.colors
     val shape = RoundedCornerShape(AgentFlowRadius.lg)
     Column(
@@ -247,12 +266,14 @@ private fun ReportSectionHeader(
             )
         }
         if (!asOf.isNullOrBlank()) {
+            val formattedAsOf = remember(asOf) { NaraInlineReportParser.formatAsOf(asOf) }
             Text(
-                text = "기준 시각: $asOf",
+                text = "기준 시각: $formattedAsOf",
                 style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
                 color = tokens.fg3,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.testTag("nara-inline-report-asof"),
             )
         }
     }
@@ -341,6 +362,39 @@ private fun formatKpiComparison(item: NaraInlineReportKpiItem): String? {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ReportLabelValueRow(
+    label: String,
+    valueText: String,
+    valueColor: Color,
+) {
+    val tokens = AgentFlowTokens.colors
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = tokens.fg,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = valueText,
+            style = MaterialTheme.typography.bodyMedium.copy(
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium,
+            ),
+            color = valueColor,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
 @Composable
 private fun ReportComparisonList(
     unit: String,
@@ -352,11 +406,10 @@ private fun ReportComparisonList(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
     ) {
-        items.forEachIndexed { index, item ->
+        items.forEach { item ->
             val clampedBps = NaraInlineReportParser.clampBarBps(item.barBps)
             val fraction = NaraInlineReportParser.barFraction(clampedBps)
             val valueText = NaraInlineReportParser.formatValueWithUnit(item.value, unit)
-            val barColor = if (index == 0) tokens.fg2 else tokens.agentHue(AgentHueSlot.SLOT_2)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -365,29 +418,11 @@ private fun ReportComparisonList(
                     },
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = item.label,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.fg,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = valueText,
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Medium,
-                        ),
-                        color = tokens.fg,
-                        maxLines = 1,
-                    )
-                }
+                ReportLabelValueRow(
+                    label = item.label,
+                    valueText = valueText,
+                    valueColor = tokens.fg,
+                )
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -401,7 +436,7 @@ private fun ReportComparisonList(
                                 .fillMaxWidth(fraction)
                                 .fillMaxHeight()
                                 .clip(barShape)
-                                .background(barColor),
+                                .background(tokens.fg2),
                         )
                     }
                     Box(
@@ -447,7 +482,7 @@ private fun ReportProgressSection(items: ImmutableList<NaraInlineReportProgressI
                 items.forEachIndexed { index, item ->
                     val segWeight = (item.total.toFloat() / totalSum.toFloat()).coerceAtLeast(0.01f)
                     val segFraction = NaraInlineReportParser.barFraction(item.barBps)
-                    val segColor = tokens.agentHue(segmentHueSlots[index % segmentHueSlots.size])
+                    val segColor = monochromeSegmentColor(tokens, index)
                     Box(
                         modifier = Modifier
                             .weight(segWeight)
@@ -471,19 +506,14 @@ private fun ReportProgressSection(items: ImmutableList<NaraInlineReportProgressI
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 items.forEachIndexed { index, item ->
-                    val segColor = tokens.agentHue(segmentHueSlots[index % segmentHueSlots.size])
-                    LegendItem(color = segColor, label = item.label)
+                    LegendItem(color = monochromeSegmentColor(tokens, index), label = item.label)
                 }
             }
         }
         items.forEachIndexed { index, item ->
             val clampedBps = NaraInlineReportParser.clampBarBps(item.barBps)
             val fraction = NaraInlineReportParser.barFraction(clampedBps)
-            val fillColor = if (items.size > 1) {
-                tokens.agentHue(segmentHueSlots[index % segmentHueSlots.size])
-            } else {
-                tokens.fg2
-            }
+            val fillColor = if (items.size > 1) monochromeSegmentColor(tokens, index) else tokens.fg2
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -492,29 +522,11 @@ private fun ReportProgressSection(items: ImmutableList<NaraInlineReportProgressI
                     },
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = item.label,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.fg,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = item.display,
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Medium,
-                        ),
-                        color = tokens.fg2,
-                        maxLines = 1,
-                    )
-                }
+                ReportLabelValueRow(
+                    label = item.label,
+                    valueText = item.display,
+                    valueColor = tokens.fg2,
+                )
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -565,13 +577,48 @@ private fun ReportScrollableTable(
     rows: ImmutableList<ImmutableList<String>>,
 ) {
     val tokens = AgentFlowTokens.colors
+    val density = LocalDensity.current
+    val textMeasurer = rememberTextMeasurer()
+    val headerStyle = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+    val textCellStyle = MaterialTheme.typography.bodyMedium
+    val numericCellStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace)
     val tableShape = RoundedCornerShape(AgentFlowRadius.md)
     val minColWidth = AgentFlowSpacing.s9u + AgentFlowSpacing.s5u
     val maxColWidth = AgentFlowSpacing.s9u * 3
-    val numericColumns = headers.indices.map { colIdx ->
-        rows.isNotEmpty() && rows.all { row ->
-            val cell = row.getOrNull(colIdx).orEmpty()
-            cell.isBlank() || NaraInlineReportParser.isNumericCell(cell)
+    val colCount = maxOf(headers.size, rows.maxOfOrNull { it.size } ?: 0)
+    val numericColumns = remember(headers, rows, colCount) {
+        (0 until colCount).map { colIdx ->
+            rows.isNotEmpty() && rows.all { row ->
+                val cell = row.getOrNull(colIdx).orEmpty()
+                cell.isBlank() || NaraInlineReportParser.isNumericCell(cell)
+            }
+        }
+    }
+    val columnWidths: List<Dp> = remember(
+        headers,
+        rows,
+        colCount,
+        numericColumns,
+        density,
+        headerStyle,
+        textCellStyle,
+        numericCellStyle,
+    ) {
+        (0 until colCount).map { colIdx ->
+            var widestPx = 0
+            headers.getOrNull(colIdx)?.let { header ->
+                val w = textMeasurer.measure(text = header, style = headerStyle, softWrap = false).size.width
+                if (w > widestPx) widestPx = w
+            }
+            val cellStyle = if (numericColumns.getOrNull(colIdx) == true) numericCellStyle else textCellStyle
+            rows.forEach { row ->
+                row.getOrNull(colIdx)?.let { cell ->
+                    val w = textMeasurer.measure(text = cell, style = cellStyle, softWrap = false).size.width
+                    if (w > widestPx) widestPx = w
+                }
+            }
+            val measuredDp = with(density) { widestPx.toDp() } + AgentFlowSpacing.s2u
+            measuredDp.coerceIn(minColWidth, maxColWidth)
         }
     }
     Box(
@@ -591,15 +638,18 @@ private fun ReportScrollableTable(
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        headers.forEachIndexed { colIdx, header ->
+                        (0 until colCount).forEach { colIdx ->
+                            val header = headers.getOrNull(colIdx).orEmpty()
                             Text(
                                 text = header,
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                style = headerStyle,
                                 color = tokens.fg2,
                                 textAlign = if (numericColumns.getOrNull(colIdx) == true) TextAlign.End else TextAlign.Start,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.widthIn(min = minColWidth, max = maxColWidth),
+                                modifier = Modifier
+                                    .width(columnWidths[colIdx])
+                                    .testTag("nara-inline-report-col-header-$colIdx"),
                             )
                         }
                     }
@@ -617,19 +667,17 @@ private fun ReportScrollableTable(
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
                         verticalAlignment = Alignment.Top,
                     ) {
-                        headers.indices.forEach { colIdx ->
+                        (0 until colCount).forEach { colIdx ->
                             val cell = row.getOrNull(colIdx).orEmpty()
                             val isNumeric = numericColumns.getOrNull(colIdx) == true
                             Text(
                                 text = cell,
-                                style = if (isNumeric) {
-                                    MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace)
-                                } else {
-                                    MaterialTheme.typography.bodyMedium
-                                },
+                                style = if (isNumeric) numericCellStyle else textCellStyle,
                                 color = tokens.fg,
                                 textAlign = if (isNumeric) TextAlign.End else TextAlign.Start,
-                                modifier = Modifier.widthIn(min = minColWidth, max = maxColWidth),
+                                modifier = Modifier
+                                    .width(columnWidths[colIdx])
+                                    .testTag("nara-inline-report-cell-$rowIdx-$colIdx"),
                             )
                         }
                     }

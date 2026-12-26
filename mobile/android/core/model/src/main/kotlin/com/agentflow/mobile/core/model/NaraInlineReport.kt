@@ -3,11 +3,13 @@
 package com.agentflow.mobile.core.model
 
 import androidx.compose.runtime.Immutable
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlinx.collections.immutable.ImmutableList
-import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.UseSerializers
@@ -141,7 +143,6 @@ object NaraInlineReportParser {
     const val MAX_UNIT_CHARS = 16
     const val MAX_COLUMN_CHARS = 24
     const val MAX_CELL_CHARS = 96
-    const val MAX_INPUT_BYTES = 16_384
     const val MAX_COMPILED_BLOCKS_BYTES = 98_304
 
     val ALLOWED_COMPONENTS: Set<String> = setOf("Card", "Column", "Row", "Text", "Divider")
@@ -160,6 +161,7 @@ object NaraInlineReportParser {
         "(?i)(authorization\\s*:\\s*bearer\\s+\\S+|password\\s*[=:]\\s*\\S+|api[_-]?key\\s*[=:]\\s*\\S+|private\\s+key|bearer\\s+[a-z0-9._-]{12,})",
     )
     private val numericCellPattern = Regex("^[+-]?\\d+(?:[.,]\\d+)*(?:\\s*(?:%|ms|s|건/초|건|회|개|KB|MB|GB|bps))?$")
+    private val earlyHundredPercentPattern = Regex("(?<!\\d)100(?:\\.0+)?\\s*%")
 
     fun isReportPresentation(presentation: String?): Boolean =
         presentation?.trim()?.startsWith(PRESENTATION_PREFIX) == true
@@ -168,9 +170,28 @@ object NaraInlineReportParser {
 
     fun barFraction(barBps: Int): Float = clampBarBps(barBps) / MAX_BAR_BPS.toFloat()
 
+    fun charCount(text: String): Int = text.codePointCount(0, text.length)
+
     fun isNumericCell(text: String): Boolean {
         val trimmed = text.trim()
         return trimmed.isNotEmpty() && (trimmed == "—" || numericCellPattern.matches(trimmed))
+    }
+
+    fun formatAsOf(
+        raw: String,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        locale: Locale = Locale.getDefault(),
+    ): String {
+        val trimmed = raw.trim()
+        return runCatching {
+            val instant = OffsetDateTime.parse(trimmed).atZoneSameInstant(zoneId)
+            val pattern = if (locale.language == Locale.KOREAN.language) {
+                "yyyy. M. d. HH:mm"
+            } else {
+                "yyyy-MM-dd HH:mm"
+            }
+            DateTimeFormatter.ofPattern(pattern, locale).format(instant)
+        }.getOrDefault(trimmed)
     }
 
     fun formatNumber(value: Double): String {
@@ -229,7 +250,7 @@ object NaraInlineReportParser {
         if (block.nonNullString("kind") != "table") return null
         if (block.keys.any { it in forgedKeys }) return null
         val title = block.nonNullString("title")?.trim().orEmpty()
-        if (isAuthorityTitle(title) || hasHostileOrSecret(title)) return null
+        if (charCount(title) > MAX_TITLE_CHARS || isAuthorityTitle(title) || hasHostileOrSecret(title)) return null
 
         val a2ui = entry["a2ui"] as? JsonObject ?: return null
         if (!isValidSurfaceHeader(a2ui)) return null
@@ -240,11 +261,11 @@ object NaraInlineReportParser {
 
         val role = NaraInlineReportRole.fromWire(report.nonNullString("role")) ?: return null
         val source = report.nonNullString("source")?.trim() ?: return null
-        if (source.isEmpty() || source.length > MAX_SOURCE_CHARS || hasHostileOrSecret(source)) return null
+        if (source.isEmpty() || charCount(source) > MAX_SOURCE_CHARS || hasHostileOrSecret(source)) return null
 
         val asOf = if ("asOf" in report && report["asOf"] !is JsonNull) {
             val raw = report.nonNullString("asOf")?.trim() ?: return null
-            if (raw.isEmpty() || raw.length > MAX_AS_OF_CHARS || hasHostileOrSecret(raw)) return null
+            if (raw.isEmpty() || charCount(raw) > MAX_AS_OF_CHARS || hasHostileOrSecret(raw)) return null
             raw
         } else {
             null
@@ -256,105 +277,6 @@ object NaraInlineReportParser {
             NaraInlineReportRole.PROGRESS -> parseProgress(report, source, asOf)
             NaraInlineReportRole.TABLE -> parseTable(report, block, source, asOf)
         }
-    }
-
-    fun isSafeInputCandidate(input: JsonObject): Boolean {
-        val compactBytes = input.toString().encodeToByteArray().size
-        if (compactBytes > MAX_INPUT_BYTES) return false
-        if (input.keys.any { it in forgedKeys }) return false
-        val version = input.strictLong("version") ?: return false
-        if (version != 1L) return false
-        val allowedRoot = setOf("version", "title", "source", "asOf", "kpis", "comparison", "progress", "table")
-        if (!input.keys.all { it in allowedRoot }) return false
-        val title = input.nonNullString("title")?.trim() ?: return false
-        if (title.isEmpty() || title.length > MAX_TITLE_CHARS || isAuthorityTitle(title) || hasHostileOrSecret(title)) return false
-        val source = input.nonNullString("source")?.trim() ?: return false
-        if (source.isEmpty() || source.length > MAX_SOURCE_CHARS || hasHostileOrSecret(source)) return false
-        val kpis = input["kpis"] as? JsonArray
-        val comparison = input["comparison"] as? JsonObject
-        val progress = input["progress"] as? JsonArray
-        val table = input["table"] as? JsonObject
-        if (kpis == null && comparison == null && progress == null && table == null) return false
-        if (kpis != null && !isValidKpiInput(kpis)) return false
-        if (comparison != null && !isValidComparisonInput(comparison)) return false
-        if (progress != null && !isValidProgressInput(progress)) return false
-        if (table != null && !isValidTableInput(table)) return false
-        return true
-    }
-
-    private fun isValidKpiInput(kpis: JsonArray): Boolean {
-        if (kpis.isEmpty() || kpis.size > MAX_KPI_ITEMS) return false
-        for (el in kpis) {
-            val obj = el as? JsonObject ?: return false
-            if (!obj.keys.all { it in setOf("label", "value", "unit", "baseline") }) return false
-            val label = obj.nonNullString("label")?.trim() ?: return false
-            if (label.isEmpty() || label.length > MAX_LABEL_CHARS || hasHostileOrSecret(label)) return false
-            val unit = obj.nonNullString("unit")?.trim() ?: return false
-            if (unit.isEmpty() || unit.length > MAX_UNIT_CHARS || hasHostileOrSecret(unit)) return false
-            val value = obj.strictFiniteDouble("value") ?: return false
-            if (abs(value) > MAX_VALUE_ABS) return false
-            if ("baseline" in obj && obj["baseline"] !is JsonNull) {
-                val baseline = obj.strictFiniteDouble("baseline") ?: return false
-                if (abs(baseline) > MAX_VALUE_ABS) return false
-            }
-        }
-        return true
-    }
-
-    private fun isValidComparisonInput(comp: JsonObject): Boolean {
-        if (!comp.keys.all { it in setOf("title", "unit", "items") }) return false
-        val title = comp.nonNullString("title")?.trim() ?: return false
-        if (title.isEmpty() || title.length > MAX_TITLE_CHARS || isAuthorityTitle(title) || hasHostileOrSecret(title)) return false
-        val unit = comp.nonNullString("unit")?.trim() ?: return false
-        if (unit.isEmpty() || unit.length > MAX_UNIT_CHARS || hasHostileOrSecret(unit)) return false
-        val items = comp["items"] as? JsonArray ?: return false
-        if (items.size !in MIN_COMPARISON_ITEMS..MAX_COMPARISON_ITEMS) return false
-        val labels = mutableSetOf<String>()
-        for (el in items) {
-            val obj = el as? JsonObject ?: return false
-            if (!obj.keys.all { it in setOf("label", "value") }) return false
-            val label = obj.nonNullString("label")?.trim() ?: return false
-            if (label.isEmpty() || label.length > MAX_LABEL_CHARS || !labels.add(label) || hasHostileOrSecret(label)) return false
-            val value = obj.strictFiniteDouble("value") ?: return false
-            if (value < 0.0 || value > MAX_VALUE_ABS) return false
-        }
-        return true
-    }
-
-    private fun isValidProgressInput(progress: JsonArray): Boolean {
-        if (progress.isEmpty() || progress.size > MAX_PROGRESS_ITEMS) return false
-        for (el in progress) {
-            val obj = el as? JsonObject ?: return false
-            if (!obj.keys.all { it in setOf("label", "current", "total") }) return false
-            val label = obj.nonNullString("label")?.trim() ?: return false
-            if (label.isEmpty() || label.length > MAX_LABEL_CHARS || hasHostileOrSecret(label)) return false
-            val current = obj.strictLong("current") ?: return false
-            val total = obj.strictLong("total") ?: return false
-            if (total !in 1L..MAX_PROGRESS_TOTAL || current !in 0L..total) return false
-        }
-        return true
-    }
-
-    private fun isValidTableInput(table: JsonObject): Boolean {
-        if (!table.keys.all { it in setOf("columns", "rows") }) return false
-        val cols = table["columns"] as? JsonArray ?: return false
-        if (cols.isEmpty() || cols.size > MAX_TABLE_COLUMNS) return false
-        val seenCols = mutableSetOf<String>()
-        for (c in cols) {
-            val text = (c as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content?.trim() ?: return false
-            if (text.isEmpty() || text.length > MAX_COLUMN_CHARS || !seenCols.add(text) || hasHostileOrSecret(text)) return false
-        }
-        val rows = table["rows"] as? JsonArray ?: return false
-        if (rows.isEmpty() || rows.size > MAX_TABLE_ROWS) return false
-        for (r in rows) {
-            val row = r as? JsonArray ?: return false
-            if (row.size != cols.size) return false
-            for (cell in row) {
-                val text = (cell as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content ?: return false
-                if (text.length > MAX_CELL_CHARS || hasHostileOrSecret(text)) return false
-            }
-        }
-        return true
     }
 
     private fun isValidSurfaceHeader(a2ui: JsonObject): Boolean {
@@ -381,9 +303,9 @@ object NaraInlineReportParser {
             val obj = el as? JsonObject ?: return null
             if (!obj.keys.all { it in kpiItemKeys }) return null
             val label = obj.nonNullString("label")?.trim() ?: return null
-            if (label.isEmpty() || label.length > MAX_LABEL_CHARS || hasHostileOrSecret(label)) return null
+            if (label.isEmpty() || charCount(label) > MAX_LABEL_CHARS || hasHostileOrSecret(label)) return null
             val unit = obj.nonNullString("unit")?.trim() ?: return null
-            if (unit.isEmpty() || unit.length > MAX_UNIT_CHARS || hasHostileOrSecret(unit)) return null
+            if (unit.isEmpty() || charCount(unit) > MAX_UNIT_CHARS || hasHostileOrSecret(unit)) return null
             val value = obj.strictFiniteDouble("value") ?: return null
             if (abs(value) > MAX_VALUE_ABS) return null
             val baseline = if ("baseline" in obj && obj["baseline"] !is JsonNull) {
@@ -422,7 +344,7 @@ object NaraInlineReportParser {
     private fun parseComparison(report: JsonObject, source: String, asOf: String?): NaraInlineReport.Comparison? {
         if (!report.keys.all { it in comparisonReportKeys }) return null
         val unit = report.nonNullString("unit")?.trim() ?: return null
-        if (unit.isEmpty() || unit.length > MAX_UNIT_CHARS || hasHostileOrSecret(unit)) return null
+        if (unit.isEmpty() || charCount(unit) > MAX_UNIT_CHARS || hasHostileOrSecret(unit)) return null
         val barBpsArr = report["barBps"] as? JsonArray ?: return null
         val rawItems = report["items"] as? JsonArray ?: return null
         if (rawItems.size !in MIN_COMPARISON_ITEMS..MAX_COMPARISON_ITEMS) return null
@@ -440,7 +362,7 @@ object NaraInlineReportParser {
             val obj = el as? JsonObject ?: return null
             if (!obj.keys.all { it in comparisonItemKeys }) return null
             val label = obj.nonNullString("label")?.trim() ?: return null
-            if (label.isEmpty() || label.length > MAX_LABEL_CHARS || !labels.add(label) || hasHostileOrSecret(label)) return null
+            if (label.isEmpty() || charCount(label) > MAX_LABEL_CHARS || !labels.add(label) || hasHostileOrSecret(label)) return null
             val value = obj.strictFiniteDouble("value") ?: return null
             if (value < 0.0 || value > MAX_VALUE_ABS) return null
             val itemBps = obj["barBps"]?.strictBarBps() ?: return null
@@ -474,7 +396,7 @@ object NaraInlineReportParser {
             val obj = el as? JsonObject ?: return null
             if (!obj.keys.all { it in progressItemKeys }) return null
             val label = obj.nonNullString("label")?.trim() ?: return null
-            if (label.isEmpty() || label.length > MAX_LABEL_CHARS || hasHostileOrSecret(label)) return null
+            if (label.isEmpty() || charCount(label) > MAX_LABEL_CHARS || hasHostileOrSecret(label)) return null
             val current = obj.strictLong("current") ?: return null
             val total = obj.strictLong("total") ?: return null
             if (total !in 1L..MAX_PROGRESS_TOTAL || current !in 0L..total) return null
@@ -484,7 +406,7 @@ object NaraInlineReportParser {
             if (display.isEmpty() || hasHostileOrSecret(display)) return null
             val isComplete = (obj["isComplete"] as? JsonPrimitive)?.takeUnless(JsonPrimitive::isString)?.booleanOrNull ?: return null
             if (isComplete != (current == total)) return null
-            if (current < total && itemBps >= MAX_BAR_BPS) return null
+            if (current < total && (itemBps >= MAX_BAR_BPS || earlyHundredPercentPattern.containsMatchIn(display))) return null
             items.add(
                 NaraInlineReportProgressItem(
                     label = label,
@@ -513,10 +435,11 @@ object NaraInlineReportParser {
         if (!report.keys.all { it in commonReportKeys }) return null
         val fallback = parseFallbackTable(block)
         if (fallback.columns.isEmpty() || fallback.columns.size > MAX_TABLE_COLUMNS) return null
+        if (fallback.columns.any { it.isBlank() || charCount(it) > MAX_COLUMN_CHARS || hasHostileOrSecret(it) }) return null
         if (fallback.columns.toSet().size != fallback.columns.size) return null
         if (fallback.rows.isEmpty() || fallback.rows.size > MAX_TABLE_ROWS) return null
         if (fallback.rows.any { it.size != fallback.columns.size }) return null
-        if (fallback.rows.any { row -> row.any { it.length > MAX_CELL_CHARS || hasHostileOrSecret(it) } }) return null
+        if (fallback.rows.any { row -> row.any { charCount(it) > MAX_CELL_CHARS || hasHostileOrSecret(it) } }) return null
         return NaraInlineReport.Table(source = source, asOf = asOf)
     }
 
