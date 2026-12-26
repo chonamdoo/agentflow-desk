@@ -177,7 +177,7 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
     expect(banner.textContent).toContain(
       "원래 컴퓨터를 없애고, 그 컴퓨터의 GitHub 로그인과 Tailscale 연결도 끊으세요",
     );
-    expect(banner.textContent).toContain("AgentFlow 서버를 멈추고");
+    expect(banner.textContent).toContain("Nara 서버를 멈추고");
     expect(
       within(banner)
         .getAllByRole("listitem")
@@ -217,7 +217,7 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
 
     const banner = await screen.findByTestId("host-mode-banner");
     expect(banner.getAttribute("data-mode")).toBe("adopting");
-    expect(banner.textContent).toContain("AgentFlow 서버를 멈춘 채로");
+    expect(banner.textContent).toContain("Nara 서버를 멈춘 채로");
     expect(
       within(banner)
         .getAllByRole("listitem")
@@ -294,5 +294,55 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
     } finally {
       stopHeartbeat();
     }
+  });
+
+  it("delays socket-closed banner briefly, hides lock copy before heartbeat disconnect, and deduplicates retry probes", async () => {
+    vi.useFakeTimers();
+    let rejectProbe: (() => void) | null = null;
+    const getHealth = vi.fn(
+      () =>
+        new Promise<never>((_, reject) => {
+          rejectProbe = () => reject(new Error("offline"));
+        }),
+    );
+    const client = { ...createMockClient(), getHealth };
+    renderWithClient(<HostDisconnectBanner />, client);
+
+    act(() => {
+      useConnectionStore.getState().setSocket("closed");
+    });
+    expect(screen.queryByTestId("host-disconnect-banner")).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(450);
+    });
+    const banner = screen.getByTestId("host-disconnect-banner");
+    expect(banner.textContent).not.toContain("상태 변경 버튼이 잠깁니다");
+
+    const retry = screen.getByTestId<HTMLButtonElement>("host-disconnect-retry");
+    fireEvent.click(retry);
+    fireEvent.click(retry);
+    expect(getHealth).toHaveBeenCalledTimes(1);
+    expect(retry.disabled).toBe(true);
+
+    await act(async () => {
+      rejectProbe?.();
+    });
+    expect(screen.getByTestId("host-disconnect-error")).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.getState().setSocket("connecting");
+    });
+    expect(screen.getByTestId("host-disconnect-banner")).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.getState().setSocket("closed");
+    });
+    expect(screen.getByTestId("host-disconnect-banner")).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.getState().setSocket("open");
+    });
+    expect(screen.queryByTestId("host-disconnect-banner")).toBeNull();
   });
 });

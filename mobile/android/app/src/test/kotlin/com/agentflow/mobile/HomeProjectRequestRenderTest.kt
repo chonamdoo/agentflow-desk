@@ -148,7 +148,7 @@ class HomeProjectRequestRenderTest {
         composeRule.onNode(hasText("Test Desk") and hasText("Alpha")).assertIsDisplayed()
         composeRule.onNodeWithText("configured-model").assertIsDisplayed()
         composeRule.onNodeWithTag("composer-model-picker").assertDoesNotExist()
-        composeRule.onNode(hasText("안녕하세요! Alpha 프로젝트의") and hasText("AgentFlow PM이에요.")).assertExists()
+        composeRule.onNode(hasText("안녕하세요! Alpha 프로젝트의") and hasText("Nara PM이에요.")).assertExists()
         composeRule.onNodeWithText("읽기 전용").assertDoesNotExist()
         composeRule.onNodeWithContentDescription("읽기 전용")
             .assertHasClickAction().assertIsDisplayed()

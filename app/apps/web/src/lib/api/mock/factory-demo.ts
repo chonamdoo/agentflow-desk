@@ -1,5 +1,4 @@
 import {
-  FactoryLoop,
   type FactoryPrEntry,
   type FactoryStatus,
   type FactoryWorkItem,
@@ -177,21 +176,8 @@ export function startFactoryDemo(world: MockWorld): () => void {
       type: "factory.loop.updated",
       sessionId: null,
       payload: {
-        loop: FactoryLoop.parse({
-          projectId: PROJECT,
-          state: f?.loopState ?? "building",
-          pausedReason: null,
-          consecutiveFailures: 0,
-          day: at().slice(0, 10),
-          mergesToday: f?.mergesToday ?? 0,
-          discovery: [],
-          nextArea: 0,
-          lastDiscoveryAt: null,
-          lastDigestDay: null,
-          enabledAt: null,
-          lastTickAt: at(),
-          updatedAt: at(),
-        }),
+        projectId: PROJECT,
+        state: f?.loopState ?? "building",
       },
     });
   };

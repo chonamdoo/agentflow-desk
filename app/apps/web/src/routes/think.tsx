@@ -1,4 +1,9 @@
-import { type EverydayLens, isEverydaySession, type SessionMode } from "@codeden/contracts";
+import {
+  type EverydayLens,
+  isEverydaySession,
+  type Session,
+  type SessionMode,
+} from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Lightbulb, Sparkles } from "lucide-react";
@@ -15,22 +20,26 @@ import {
   isClientDisconnected,
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
-import { useSnapshot } from "@/lib/queries";
+import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+
+const EMPTY_SESSIONS: Session[] = [];
 
 export function ThinkPage() {
   const client = useClient();
   const navigate = useNavigate();
-  const { data } = useSnapshot();
+  const threads = useSnapshotData(
+    (s) =>
+      s.sessions
+        .filter((session) => isEverydaySession(session) && !session.archivedAt)
+        .toReversed(),
+    EMPTY_SESSIONS,
+  );
   const { lang, t } = useI18n();
   const [sessionMode, setSessionMode] = useState<Exclude<SessionMode, "code">>("ideation");
   const [lens, setLens] = useState<EverydayLens>("free_brainstorm");
   const [prompt, setPrompt] = useState("");
   const startInFlightRef = useRef(false);
-
-  const threads = (data?.sessions ?? [])
-    .filter((session) => isEverydaySession(session) && !session.archivedAt)
-    .toReversed();
 
   const start = useMutation({
     networkMode: "always",
@@ -103,7 +112,7 @@ export function ThinkPage() {
                 className={cn(
                   "h-[28px] rounded-full px-3 text-xs font-medium transition-colors",
                   sessionMode === option.id
-                    ? "bg-[var(--s2,var(--card))] text-[var(--fg,var(--foreground))] shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_1px_2px_oklch(0_0_0/24%)]"
+                    ? "bg-[var(--s2,var(--card))] text-[var(--fg,var(--foreground))] shadow-[var(--lift-1)]"
                     : "text-[var(--fg3,var(--muted-foreground))] hover:text-[var(--fg,var(--foreground))]",
                 )}
               >
@@ -127,7 +136,7 @@ export function ThinkPage() {
                   className={cn(
                     "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-colors",
                     lens === option.id
-                      ? "border-[var(--line-2,var(--border))] bg-[var(--s2,var(--accent))] font-medium text-[var(--fg,var(--foreground))] shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%))]"
+                      ? "border-[var(--line-2,var(--border))] bg-[var(--s2,var(--accent))] font-medium text-[var(--fg,var(--foreground))] shadow-[inset_0_1px_0_var(--hl-2)]"
                       : "border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] text-[var(--fg3,var(--muted-foreground))] hover:border-[var(--line-2,var(--border))] hover:text-[var(--fg,var(--foreground))]",
                   )}
                 >
@@ -153,7 +162,7 @@ export function ThinkPage() {
             )}
           </div>
 
-          <div className="rounded-[var(--r-xl,16px)] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 shadow-[var(--lift-2,inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_6px_18px_-6px_oklch(0_0_0/36%))]">
+          <div className="rounded-[var(--r-xl,16px)] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 shadow-[var(--lift-2)]">
             <textarea
               value={prompt}
               onChange={(event) => setPrompt(event.target.value)}
@@ -186,7 +195,7 @@ export function ThinkPage() {
               <h2 className="text-3xs font-medium tracking-[0.06em] text-[var(--fg3,var(--muted-foreground))] uppercase">
                 {t("think.recentTitle")}
               </h2>
-              <div className="lst divide-y divide-[var(--line,var(--border))] overflow-hidden rounded-[var(--r-xl,16px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+              <div className="lst divide-y divide-[var(--line,var(--border))] overflow-hidden rounded-[var(--r-xl,16px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-1)]">
                 {threads.slice(0, 12).map((session) => (
                   <Link
                     key={session.id}

@@ -10,14 +10,11 @@ use crate::write_bots::{
     insert_bot_approval_on_tx,
 };
 
-const ACTION_PREFIX: &str = "skill_script:";
+use af_desk_db_core::SKILL_SCRIPT_ACTION_PREFIX as ACTION_PREFIX;
+pub use af_desk_db_core::is_skill_script_action;
 const ACTION_CLASS: &str = "write_scoped";
 const TOOL_NAME: &str = "skill_script";
 const KEPT_UNTIL: &str = "content_or_policy_change";
-
-pub fn is_skill_script_action(action_id: &str) -> bool {
-    action_id.starts_with(ACTION_PREFIX)
-}
 
 pub(crate) struct SkillScripts<'a> {
     pub bot_id: &'a str,
@@ -82,6 +79,18 @@ impl SkillScripts<'_> {
                 },
             )
             .optional()?)
+    }
+
+    pub(crate) fn pending_approval_on_tx(
+        &self,
+        tx: &Connection,
+        now: i64,
+    ) -> Result<Option<Value>, DbError> {
+        let Some(mut approval) = self.pending_request_on_tx(tx, now)? else {
+            return Ok(None);
+        };
+        approval["skillScript"] = self.details_on_tx(tx)?;
+        Ok(Some(approval))
     }
 
     pub(crate) fn request_approval_on_tx(

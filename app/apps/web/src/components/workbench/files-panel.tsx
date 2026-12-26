@@ -16,6 +16,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
+import { ExecutableFileAlert } from "@/components/common/executable-file-alert";
 import { filesToAttachments } from "@/components/composer/attachments";
 import { CodeIntelPanel, type ContentState } from "@/components/lsp/code-intel-panel";
 import { Markdown } from "@/components/thread/markdown";
@@ -24,7 +25,9 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import type { FileNode } from "@/lib/api/types";
+import { isExecutableFile } from "@/lib/executable-file";
 import { buildFileTree } from "@/lib/file-tree";
+import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useProject, useProjectArchived, useSession } from "@/lib/queries";
 import { isNotGitRepo } from "@/lib/session-workspace";
 import { cn } from "@/lib/utils";
@@ -330,6 +333,8 @@ function matchingLines(content: string, query: string) {
 }
 
 export function FilesPanel({ sessionId }: { sessionId: string }) {
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
   const client = useClient();
   const theme = useResolvedTheme();
   const session = useSession(sessionId);
@@ -338,6 +343,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   const archived = useProjectArchived(session?.projectId);
   const canAttach = session?.role === "agent" && !archived;
   const [selected, setSelected] = useState<string | null>(null);
+  const [execGuardPath, setExecGuardPath] = useState<string | null>(null);
   const [revealedDir, setRevealedDir] = useState<{ path: string; seq: number } | null>(null);
   const revealDir = (path: string) => {
     setRevealedDir((prev) => ({ path, seq: (prev?.seq ?? 0) + 1 }));
@@ -368,11 +374,17 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   activeAttachTargetRef.current.sessionId = sessionId;
   activeAttachTargetRef.current.selected = selected;
 
+  const openFileRequest = useLayoutStore((s) =>
+    s.selectedFile?.sessionId === sessionId ? s.selectedFile : null,
+  );
+  const lastHandledFileSeqRef = useRef<number>(0);
+
   useEffect(() => {
     if (prevSessionRef.current !== sessionId) {
       prevSessionRef.current = sessionId;
       seenChangedRef.current = null;
       attachAttemptRef.current += 1;
+      lastHandledFileSeqRef.current = 0;
       setSelected(null);
       setRevealedDir(null);
       setSearchQuery("");
@@ -381,10 +393,16 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
       setMdMode("preview");
       setFocus(null);
     }
+    if (openFileRequest && openFileRequest.seq !== lastHandledFileSeqRef.current) {
+      lastHandledFileSeqRef.current = openFileRequest.seq;
+      setSelected(openFileRequest.path);
+      setMdMode("preview");
+      setFocus(null);
+    }
     return () => {
       attachAttemptRef.current += 1;
     };
-  }, [sessionId]);
+  }, [sessionId, openFileRequest]);
 
   const pathEncoding = git.data?.pathEncoding;
 
@@ -516,15 +534,33 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     }
   };
 
+  const serverExecByPath = useMemo(() => {
+    const map = new Map<string, boolean>();
+    for (const entry of list.data?.entries ?? []) {
+      if (typeof entry.isExecutable === "boolean") {
+        map.set(entry.path, entry.isExecutable);
+      }
+    }
+    return map;
+  }, [list.data]);
+
+  const openFilePreview = (path: string) => {
+    setSelected(path);
+    setMdMode("preview");
+    setFocus(null);
+  };
+
   const selectFile = (path: string) => {
     if (path.endsWith("/")) {
       const dirPath = path.replace(/\/+$/, "");
       if (dirPath) revealDir(dirPath);
       return;
     }
-    setSelected(path);
-    setMdMode("preview");
-    setFocus(null);
+    if (isExecutableFile(path, serverExecByPath.get(path))) {
+      setExecGuardPath(path);
+      return;
+    }
+    openFilePreview(path);
   };
 
   const navigateTo = (path: string, line: number) => {
@@ -549,14 +585,22 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     "저장소";
   const branchLabel = git.data?.branch ?? session?.branch ?? null;
   const worktreeSubtitle = session?.worktreePath
-    ? "worktree에서 작업 중"
-    : "worktree 없이 저장소에서 바로 작업 중";
+    ? isKo
+      ? "worktree에서 작업 중"
+      : "Working in a worktree"
+    : isKo
+      ? "worktree 없이 저장소에서 바로 작업 중"
+      : "Working directly in the repository";
   const topChanged = changedFiles.slice(0, 5);
   const extraChangedCount = Math.max(0, changedFiles.length - 5);
   const showMarkdownPreview = isMarkdownPath(selected) && mdMode === "preview";
 
   return (
-    <div className="flex h-full flex-col bg-[var(--s1,var(--panel))]">
+    <div
+      data-part="view"
+      data-view-kind="code"
+      className="flex h-full flex-col bg-[var(--s1,var(--panel))]"
+    >
       <div className="flex shrink-0 flex-col gap-1 border-b border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]/70 px-3 py-2">
         <div className="flex min-w-0 items-center gap-1.5">
           <FolderGit2 className="size-3.5 shrink-0 text-[var(--fg3,var(--muted-foreground))]" />
@@ -877,6 +921,14 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
           )}
         </div>
       </div>
+      <ExecutableFileAlert
+        open={execGuardPath !== null}
+        fileName={execGuardPath ? literalBasename(execGuardPath) : null}
+        onClose={() => setExecGuardPath(null)}
+        onViewContent={() => {
+          if (execGuardPath) openFilePreview(execGuardPath);
+        }}
+      />
     </div>
   );
 }

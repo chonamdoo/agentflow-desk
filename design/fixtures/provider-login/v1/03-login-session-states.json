@@ -1,0 +1,164 @@
+{
+  "schema": 1,
+  "defaultTtlSecs": 300,
+  "pollIntervalMs": {
+    "min": 1000,
+    "max": 2000
+  },
+  "states": [
+    {
+      "name": "starting",
+      "response": {
+        "attemptId": "att-login-001",
+        "accountId": "acc-01",
+        "state": "starting",
+        "interaction": "host_browser",
+        "expiresAt": "2026-12-26T10:05:00Z",
+        "verificationState": "unverified",
+        "requestId": "req-login-001",
+        "authGeneration": 2
+      }
+    },
+    {
+      "name": "awaiting_user_host_browser_minimal",
+      "response": {
+        "attemptId": "att-login-001",
+        "accountId": "acc-01",
+        "state": "awaiting_user",
+        "interaction": "host_browser",
+        "expiresAt": "2026-12-26T10:05:00Z",
+        "verificationState": "unverified"
+      }
+    },
+    {
+      "name": "awaiting_user_host_terminal_deduplicated",
+      "response": {
+        "attemptId": "att-login-002",
+        "accountId": "acc-02",
+        "state": "awaiting_user",
+        "interaction": "host_terminal",
+        "expiresAt": "2026-12-26T10:05:00Z",
+        "verificationState": "needs_login",
+        "requestId": "req-login-002",
+        "authGeneration": 1,
+        "deduplicated": true
+      }
+    },
+    {
+      "name": "awaiting_user_device_code",
+      "response": {
+        "attemptId": "att-login-003",
+        "accountId": "acc-03",
+        "state": "awaiting_user",
+        "interaction": "device_code",
+        "expiresAt": "2026-12-26T10:05:00Z",
+        "verificationState": "needs_login",
+        "requestId": "req-login-003",
+        "authGeneration": 1,
+        "deviceUserCode": "ABCD-1234"
+      }
+    },
+    {
+      "name": "verifying",
+      "response": {
+        "attemptId": "att-login-001",
+        "accountId": "acc-01",
+        "state": "verifying",
+        "interaction": "host_browser",
+        "expiresAt": "2026-12-26T10:05:00Z",
+        "verificationState": "unverified",
+        "authGeneration": 2
+      }
+    },
+    {
+      "name": "succeeded_verified",
+      "response": {
+        "attemptId": "att-login-001",
+        "accountId": "acc-01",
+        "state": "succeeded",
+        "interaction": "host_browser",
+        "expiresAt": "2026-12-26T10:05:00Z",
+        "verificationState": "verified",
+        "authGeneration": 2
+      }
+    },
+    {
+      "name": "failed",
+      "response": {
+        "attemptId": "att-login-004",
+        "accountId": "acc-02",
+        "state": "failed",
+        "interaction": "host_browser",
+        "expiresAt": "2026-12-26T10:05:00Z",
+        "verificationState": "needs_login",
+        "authGeneration": 3,
+        "reasonCode": "browser_auth_failed",
+        "message": "Official CLI login did not complete."
+      }
+    },
+    {
+      "name": "cancelled_requires_recheck",
+      "response": {
+        "attemptId": "att-login-005",
+        "accountId": "acc-02",
+        "state": "cancelled",
+        "interaction": "host_browser",
+        "expiresAt": "2026-12-26T10:05:00Z",
+        "verificationState": "unverified",
+        "authGeneration": 3,
+        "recheckRequired": true
+      }
+    },
+    {
+      "name": "expired_requires_recheck",
+      "response": {
+        "attemptId": "att-login-006",
+        "accountId": "acc-02",
+        "state": "expired",
+        "interaction": "host_terminal",
+        "expiresAt": "2026-12-26T10:05:00Z",
+        "verificationState": "unverified",
+        "authGeneration": 3,
+        "recheckRequired": true
+      }
+    }
+  ],
+  "transitions": {
+    "allowed": [
+      { "from": "starting", "to": "awaiting_user" },
+      { "from": "starting", "to": "verifying" },
+      { "from": "starting", "to": "failed" },
+      { "from": "starting", "to": "cancelled" },
+      { "from": "starting", "to": "expired" },
+      { "from": "awaiting_user", "to": "verifying" },
+      { "from": "awaiting_user", "to": "failed" },
+      { "from": "awaiting_user", "to": "cancelled" },
+      { "from": "awaiting_user", "to": "expired" },
+      { "from": "verifying", "to": "succeeded" },
+      { "from": "verifying", "to": "failed" },
+      { "from": "verifying", "to": "cancelled" },
+      { "from": "verifying", "to": "expired" }
+    ],
+    "rejected": [
+      { "from": "starting", "to": "succeeded" },
+      { "from": "awaiting_user", "to": "succeeded" },
+      { "from": "succeeded", "to": "failed" },
+      { "from": "failed", "to": "awaiting_user" },
+      { "from": "cancelled", "to": "verifying" },
+      { "from": "expired", "to": "succeeded" }
+    ]
+  },
+  "authGenerationFencing": {
+    "currentGeneration": 4,
+    "attemptResponse": {
+      "attemptId": "att-stale-001",
+      "accountId": "acc-01",
+      "state": "succeeded",
+      "interaction": "host_browser",
+      "expiresAt": "2026-12-26T10:05:00Z",
+      "verificationState": "verified",
+      "authGeneration": 3
+    },
+    "expectedDecision": "discard_stale_attempt"
+  }
+}

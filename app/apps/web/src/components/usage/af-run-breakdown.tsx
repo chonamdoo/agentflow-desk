@@ -173,6 +173,7 @@ export function AfRunBreakdownCard({
   isError?: boolean;
   errorMessage?: string;
 }) {
+  useI18n();
   const summary = breakdown?.afRunSummary;
   const runs = breakdown?.afRuns ?? [];
   const tasks = breakdown?.afTasks ?? [];

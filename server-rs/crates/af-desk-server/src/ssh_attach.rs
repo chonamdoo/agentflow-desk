@@ -71,7 +71,7 @@ pub struct SshAttachError {
 }
 
 impl SshAttachError {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
             code,
@@ -466,7 +466,7 @@ impl SshAttachManager {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .or(grant.default_label)
-            .unwrap_or_else(|| "AgentFlow Desktop".to_string());
+            .unwrap_or_else(|| "Nara Desktop".to_string());
 
         rt.sessions.retain(|_, s| s.expires_at > now);
         rt.sessions.insert(
@@ -525,7 +525,7 @@ impl SshAttachManager {
         matched
     }
 
-    pub(crate) fn session_subscription(
+    pub fn session_subscription(
         &self,
         session_id: &str,
     ) -> Option<crate::auth::SessionSubscription> {

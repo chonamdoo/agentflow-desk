@@ -46,6 +46,7 @@ export function TokenSaverSettingsSection() {
       {ROLES.map(({ role, labelKey }) => (
         <SettingRow key={role} label={t(labelKey)} stacked>
           <Segmented<TokenSaverLevel | typeof INHERIT>
+            wrap
             value={ts.roles[role] ?? INHERIT}
             onChange={(v) =>
               update({ tokenSaver: { roles: { [role]: v === INHERIT ? null : v } } })
@@ -78,6 +79,7 @@ export function ProjectTokenSaverRow({ project }: { project: Project }) {
       stacked
     >
       <Segmented<TokenSaverLevel | typeof INHERIT>
+        wrap
         value={level ?? INHERIT}
         onChange={set}
         options={[{ value: INHERIT, label: t("settings.tokenSaver.default") }, ...levelOptions]}

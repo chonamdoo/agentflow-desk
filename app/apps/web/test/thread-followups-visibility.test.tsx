@@ -1,16 +1,23 @@
 import type { Item, SessionSnapshot, Snapshot } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { HomeProjectRequestController } from "@/components/orchestration/home-project-request-controller";
+import { RoleChat } from "@/components/orchestration/role-chat";
 import { ThreadView } from "@/components/thread/thread-view";
+import type { SwarmBatchDetail } from "@/lib/api/feature-apis";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { snapshotKey, useProjectArchived, useSnapshotData } from "@/lib/queries";
+import { latestFollowups } from "@/lib/transcript/timeline";
 import { useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { renderWithClient } from "./utils";
 
 const LABEL = "Run checks";
 const PROMPT = "Run the regression checks";
+const LABEL_2 = "Add tests";
+const PROMPT_2 = "Add a regression test for this fix";
 const TS = "2026-11-27T06:00:00.000Z";
 
 function ThreadStateProbe({ projectId }: { projectId: string | null }) {
@@ -36,6 +43,7 @@ afterEach(() => {
     pinnedIds: {},
     evictedCount: 0,
   });
+  useConnectionStore.setState({ disconnected: false, viewOnly: false });
   useComposerStore.setState({
     drafts: {},
     options: {},
@@ -50,6 +58,7 @@ async function setupThread(opts: {
   running?: boolean;
   archived?: boolean;
   withSuggestions?: boolean;
+  extraItems?: Item[];
 }) {
   const baseClient = createMockClient();
   const baseSnap = await baseClient.getSnapshot();
@@ -84,9 +93,13 @@ async function setupThread(opts: {
             kind: "followups",
             status: "completed",
             source: "agent",
-            suggestions: [{ label: LABEL, prompt: PROMPT }],
+            suggestions: [
+              { label: LABEL, prompt: PROMPT },
+              { label: LABEL_2, prompt: PROMPT_2 },
+            ],
           }),
         ]),
+    ...(opts.extraItems ?? []).map((item, idx) => record(2 + idx, item)),
   ];
   const turns: SessionSnapshot["turns"] = [
     {
@@ -157,7 +170,7 @@ async function setupThread(opts: {
 }
 
 describe("ThreadView follow-up visibility", () => {
-  it("toggles past completed followups on, off, and back on for the same session with draft fill and single immediate send", async () => {
+  it("shows one inline suggestion inside an empty composer and supports Tab, arrows, Esc, IME guard, gating, and sendOnClick", async () => {
     const { queryClient, session, sendMessage } = await setupThread({ id: "s-followups-toggle" });
     const setFollowups = (followups: Snapshot["settings"]["followups"]) => {
       act(() => {
@@ -167,24 +180,56 @@ describe("ThreadView follow-up visibility", () => {
       });
     };
 
-    const chip = await screen.findByRole("button", { name: LABEL });
-    const composer = screen.getByLabelText("Message") as HTMLTextAreaElement;
-    fireEvent.click(chip);
-    expect(composer.value).toBe(PROMPT);
+    const composer = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
+    await screen.findByTestId("composer-followup-suggestion");
+    expect(composer.placeholder).toBe(PROMPT);
+
+    fireEvent.keyDown(composer, { key: "Enter" });
     expect(sendMessage).not.toHaveBeenCalled();
 
-    setFollowups({ enabled: false, sendOnClick: true });
-    await waitFor(() => expect(screen.queryByRole("button", { name: LABEL })).toBeNull());
+    fireEvent.keyDown(composer, { key: "Tab", isComposing: true });
+    expect(composer.value).toBe("");
+    fireEvent.keyDown(composer, { key: "Tab", keyCode: 229 });
+    expect(composer.value).toBe("");
 
-    setFollowups({ enabled: true, sendOnClick: false });
-    const restored = await screen.findByRole("button", { name: LABEL });
+    fireEvent.keyDown(composer, { key: "ArrowDown" });
+    expect(composer.placeholder).toBe(PROMPT_2);
+    expect(screen.getByTestId("composer-followup-cycle").textContent).toBe("2/2");
+
+    fireEvent.keyDown(composer, { key: "ArrowUp" });
+    expect(composer.placeholder).toBe(PROMPT);
+
+    fireEvent.click(screen.getByTestId("composer-followup-cycle"));
+    expect(composer.placeholder).toBe(PROMPT_2);
+
+    fireEvent.click(screen.getByTestId("composer-followup-apply"));
+    expect(composer.value).toBe(PROMPT_2);
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("composer-followup-suggestion")).toBeNull();
+
+    fireEvent.change(composer, { target: { value: "" } });
+    await screen.findByTestId("composer-followup-suggestion");
+    fireEvent.keyDown(composer, { key: "Escape" });
+    expect(screen.queryByTestId("composer-followup-suggestion")).toBeNull();
+    expect(composer.value).toBe("");
+
+    setFollowups({ enabled: false, sendOnClick: true });
     await waitFor(() => {
       const probe = screen.getByTestId("thread-state-probe");
-      expect(probe.getAttribute("data-followups-enabled")).toBe("true");
-      expect(probe.getAttribute("data-followups-send-on-click")).toBe("false");
+      expect(probe.getAttribute("data-followups-enabled")).toBe("false");
     });
-    fireEvent.change(composer, { target: { value: "" } });
-    fireEvent.click(restored);
+    expect(screen.queryByTestId("composer-followup-suggestion")).toBeNull();
+
+    setFollowups({ enabled: true, sendOnClick: false });
+    await screen.findByTestId("composer-followup-suggestion");
+    act(() => useConnectionStore.setState({ disconnected: true }));
+    await waitFor(() => expect(screen.queryByTestId("composer-followup-suggestion")).toBeNull());
+    act(() => useConnectionStore.setState({ disconnected: false, viewOnly: true }));
+    expect(screen.queryByTestId("composer-followup-suggestion")).toBeNull();
+    act(() => useConnectionStore.setState({ viewOnly: false }));
+
+    await screen.findByTestId("composer-followup-suggestion");
+    fireEvent.keyDown(composer, { key: "Tab" });
     expect(composer.value).toBe(PROMPT);
     expect(sendMessage).not.toHaveBeenCalled();
 
@@ -192,14 +237,301 @@ describe("ThreadView follow-up visibility", () => {
     setFollowups({ enabled: true, sendOnClick: true });
     await waitFor(() => {
       const probe = screen.getByTestId("thread-state-probe");
-      expect(probe.getAttribute("data-followups-enabled")).toBe("true");
       expect(probe.getAttribute("data-followups-send-on-click")).toBe("true");
     });
-    const immediate = screen.getByRole("button", { name: LABEL });
+
+    fireEvent.keyDown(composer, { key: "Tab" });
+    expect(composer.value).toBe(PROMPT);
+    expect(sendMessage).not.toHaveBeenCalled();
+
+    fireEvent.change(composer, { target: { value: "" } });
+    const immediate = await screen.findByTestId("composer-followup-apply");
     fireEvent.click(immediate);
     fireEvent.click(immediate);
     await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
-    expect(sendMessage).toHaveBeenCalledWith(session.id, { text: PROMPT }, "send");
+    expect(sendMessage).toHaveBeenCalledWith(session.id, { text: PROMPT }, "send", {
+      clientMessageId: expect.any(String),
+    });
     expect(composer.value).toBe("");
+  });
+
+  it("hides follow-up suggestion when transcript has an in-progress approval_request", async () => {
+    const { session } = await setupThread({
+      id: "s-followups-approval",
+      extraItems: [
+        {
+          id: "a-1",
+          kind: "approval_request",
+          status: "in_progress",
+          requestId: "req-1",
+          action: "command",
+          title: "Run rm",
+          options: ["allow_once", "allow_session", "deny"],
+        },
+      ],
+    });
+    await screen.findByLabelText("Message");
+    await screen.findByTestId("transcript-scroll");
+    await waitFor(() => {
+      const t = useTranscriptsStore.getState().byId[session.id];
+      expect(t && latestFollowups(t, `th-${session.id}`)?.length).toBeGreaterThan(0);
+    });
+    expect(screen.queryByTestId("composer-followup-suggestion")).toBeNull();
+  });
+
+  it("hides follow-up suggestion when RoleChat aboveComposer shows a proposed SwarmApproval batch", async () => {
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const projectId = baseSnap.projects[0]?.id ?? "p-storefront";
+    const threadId = "th-pm-swarm";
+    const session = makeSession({
+      id: "s-pm-swarm",
+      projectId,
+      role: "pm",
+      status: "idle",
+      provider: "claude",
+      purpose: "PM swarm test",
+      workKey: "pm:swarm",
+      rootThreadId: threadId,
+    });
+    const proposedBatch: SwarmBatchDetail = {
+      batchId: "batch-1",
+      planSha: "sha-v1",
+      state: "proposed",
+      baseOid: "abc1234",
+      boardAvailable: true,
+      slices: [
+        {
+          ref: "alpha",
+          sliceId: "slice-alpha",
+          attemptCount: 1,
+          state: "scoped",
+          status: "proposed",
+          task: "Update alpha",
+          ownedPaths: ["alpha.ts"],
+          acceptanceCommand: "pnpm test",
+          provider: "claude",
+          model: "claude-sonnet-4-5",
+          effort: null,
+          afRunId: null,
+          retryable: false,
+        },
+      ],
+    };
+    const client = {
+      ...baseClient,
+      orchestration: {
+        ...baseClient.orchestration,
+        listBatches: vi.fn(async () => ({ batches: [proposedBatch] })),
+      },
+      getSnapshot: async (): Promise<Snapshot> => ({
+        ...baseSnap,
+        sessions: [session, ...baseSnap.sessions],
+        roleSessions: { orchestrator: null, pms: { [projectId]: session.id } },
+        settings: { ...baseSnap.settings, followups: { enabled: true, sendOnClick: false } },
+      }),
+      getSessionSnapshot: async (): Promise<SessionSnapshot> => ({
+        session,
+        seq: 2,
+        threads: [
+          {
+            id: threadId,
+            sessionId: session.id,
+            parentThreadId: null,
+            parentItemId: null,
+            title: null,
+            agentType: null,
+            createdAt: TS,
+          },
+        ],
+        turns: [
+          {
+            id: "t-1",
+            threadId,
+            sessionId: session.id,
+            status: "completed",
+            kind: "work",
+            startedAt: TS,
+            completedAt: TS,
+            error: null,
+          },
+        ],
+        items: [
+          {
+            sessionId: session.id,
+            threadId,
+            turnId: "t-1",
+            position: 0,
+            createdAt: TS,
+            updatedAt: TS,
+            item: {
+              id: "m-pm",
+              kind: "assistant_message",
+              status: "completed",
+              text: "PM reply rendered",
+            },
+          },
+          {
+            sessionId: session.id,
+            threadId,
+            turnId: "t-1",
+            position: 1,
+            createdAt: TS,
+            updatedAt: TS,
+            item: {
+              id: "f-pm",
+              kind: "followups",
+              status: "completed",
+              source: "agent",
+              suggestions: [{ label: LABEL, prompt: PROMPT }],
+            },
+          },
+        ],
+        earlierTurns: 0,
+        hasMoreTurns: false,
+      }),
+    };
+    renderWithClient(<RoleChat kind="pm" projectId={projectId} empty={() => null} />, client, {
+      withRouter: true,
+    });
+    await screen.findByTestId("transcript-scroll");
+    await screen.findByTestId("swarm-batches-panel");
+    await waitFor(() => {
+      const t = useTranscriptsStore.getState().byId[session.id];
+      expect(t && latestFollowups(t, threadId)?.length).toBeGreaterThan(0);
+    });
+    expect(screen.queryByTestId("composer-followup-suggestion")).toBeNull();
+  });
+
+  it("hides follow-up suggestion when RoleChat aboveComposer shows an ambiguous HomeProjectRequestCard", async () => {
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const threadId = "th-home-ambig";
+    const session = makeSession({
+      id: "s-home-ambig",
+      projectId: null,
+      role: "orchestrator",
+      status: "idle",
+      provider: "claude",
+      purpose: "Home ambiguous test",
+      workKey: "home:ambig",
+      rootThreadId: threadId,
+    });
+    const client = {
+      ...baseClient,
+      getSnapshot: async (): Promise<Snapshot> => ({
+        ...baseSnap,
+        sessions: [session, ...baseSnap.sessions],
+        roleSessions: { orchestrator: session.id, pms: {} },
+        settings: { ...baseSnap.settings, followups: { enabled: true, sendOnClick: false } },
+      }),
+      getSessionSnapshot: async (): Promise<SessionSnapshot> => ({
+        session,
+        seq: 2,
+        threads: [
+          {
+            id: threadId,
+            sessionId: session.id,
+            parentThreadId: null,
+            parentItemId: null,
+            title: null,
+            agentType: null,
+            createdAt: TS,
+          },
+        ],
+        turns: [
+          {
+            id: "t-1",
+            threadId,
+            sessionId: session.id,
+            status: "completed",
+            kind: "work",
+            startedAt: TS,
+            completedAt: TS,
+            error: null,
+          },
+        ],
+        items: [
+          {
+            sessionId: session.id,
+            threadId,
+            turnId: "t-1",
+            position: 0,
+            createdAt: TS,
+            updatedAt: TS,
+            item: {
+              id: "m-home",
+              kind: "assistant_message",
+              status: "completed",
+              text: "Home reply rendered",
+            },
+          },
+          {
+            sessionId: session.id,
+            threadId,
+            turnId: "t-1",
+            position: 1,
+            createdAt: TS,
+            updatedAt: TS,
+            item: {
+              id: "f-home",
+              kind: "followups",
+              status: "completed",
+              source: "agent",
+              suggestions: [{ label: LABEL, prompt: PROMPT }],
+            },
+          },
+        ],
+        earlierTurns: 0,
+        hasMoreTurns: false,
+      }),
+    };
+    const homeController: HomeProjectRequestController = {
+      state: {
+        phase: "ambiguous",
+        bindingId: "hb-1",
+        reason: "multiple_matches",
+        content: "Fix flaky test",
+        candidates: [
+          { projectId: "p-a", projectName: "Alpha", targetEpoch: "ep-a" },
+          { projectId: "p-b", projectName: "Beta", targetEpoch: "ep-b" },
+        ],
+        error: null,
+      },
+      isLocked: false,
+      isBusy: false,
+      projects: [],
+      selectedProjectId: null,
+      selectedMaterial: null,
+      materialBlocked: null,
+      refreshingMaterial: false,
+      refreshMaterial: vi.fn(async () => undefined),
+      unlinkMaterial: vi.fn(),
+      showTargetPicker: false,
+      setSelectedProjectId: vi.fn(),
+      setSelectedMaterial: vi.fn(),
+      checkIntercept: vi.fn(() => ({ kind: "none" as const })),
+      reportBlocked: vi.fn(),
+      sendTargeted: vi.fn(async () => null),
+      confirmCandidate: vi.fn(async () => undefined),
+      dismiss: vi.fn(),
+    };
+    renderWithClient(
+      <RoleChat
+        kind="orchestrator"
+        projectId={null}
+        empty={() => null}
+        homeController={homeController}
+      />,
+      client,
+      { withRouter: true },
+    );
+    await screen.findByTestId("transcript-scroll");
+    await screen.findByTestId("home-project-candidate-p-a");
+    await waitFor(() => {
+      const t = useTranscriptsStore.getState().byId[session.id];
+      expect(t && latestFollowups(t, threadId)?.length).toBeGreaterThan(0);
+    });
+    expect(screen.queryByTestId("composer-followup-suggestion")).toBeNull();
   });
 });

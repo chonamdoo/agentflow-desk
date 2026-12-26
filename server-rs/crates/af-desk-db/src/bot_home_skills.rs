@@ -201,7 +201,7 @@ pub(crate) fn check_estop_on_conn(conn: &Connection) -> Result<(), DbError> {
     if matches!(val.as_deref(), Some("1") | Some("true") | Some("on")) {
         return Err(DbError::Forbidden {
             code: "estop_active",
-            message: "Desk emergency stop is active".to_string(),
+            message: "Nara emergency stop is active".to_string(),
         });
     }
     Ok(())
@@ -216,20 +216,20 @@ fn read_regular_file_strict(
     if lstat.file_type().is_symlink() {
         return Err(DbError::Forbidden {
             code: "symlink_rejected",
-            message: format!("Symlink is forbidden: {}", file_path.display()),
+            message: "Symlink is forbidden".to_string(),
         });
     }
     if !lstat.file_type().is_file() {
         return Err(DbError::InvalidInput {
             code: "non_regular_file",
-            message: format!("Non-regular file is forbidden: {}", file_path.display()),
+            message: "Non-regular file is forbidden".to_string(),
         });
     }
     let canonical_file = fs::canonicalize(file_path)?;
     if !canonical_file.starts_with(canonical_root) {
         return Err(DbError::Forbidden {
             code: "path_escape",
-            message: format!("File escapes root: {}", file_path.display()),
+            message: "File escapes root".to_string(),
         });
     }
     let mut file = File::open(&canonical_file)?;
@@ -237,13 +237,13 @@ fn read_regular_file_strict(
     if !meta.file_type().is_file() {
         return Err(DbError::InvalidInput {
             code: "non_regular_file",
-            message: format!("Opened path is not a regular file: {}", file_path.display()),
+            message: "Opened path is not a regular file".to_string(),
         });
     }
     if meta.len() > max_bytes {
         return Err(DbError::InvalidInput {
             code: "file_too_large",
-            message: format!("File exceeds {max_bytes} bytes: {}", file_path.display()),
+            message: format!("File exceeds {max_bytes} bytes"),
         });
     }
     let mut buf = Vec::with_capacity(meta.len() as usize);
@@ -251,7 +251,7 @@ fn read_regular_file_strict(
     if buf.len() as u64 > max_bytes {
         return Err(DbError::InvalidInput {
             code: "file_too_large",
-            message: format!("File exceeds {max_bytes} bytes: {}", file_path.display()),
+            message: format!("File exceeds {max_bytes} bytes"),
         });
     }
     Ok((buf, meta))
@@ -349,13 +349,13 @@ pub fn compute_skill_tree_sha256(
     if root_lstat.file_type().is_symlink() {
         return Err(DbError::Forbidden {
             code: "symlink_rejected",
-            message: format!("Skill root cannot be a symlink: {}", skill_dir.display()),
+            message: "Skill root cannot be a symlink".to_string(),
         });
     }
     if !root_lstat.file_type().is_dir() {
         return Err(DbError::InvalidInput {
             code: "skill_root_not_directory",
-            message: format!("Skill root is not a directory: {}", skill_dir.display()),
+            message: "Skill root is not a directory".to_string(),
         });
     }
     let canonical_root = fs::canonicalize(skill_dir)?;
@@ -1619,72 +1619,171 @@ impl DeskDb {
             })
         })
     }
+}
 
-    pub fn activate_bot_skill_for_run(
-        &self,
-        bot_id: &str,
-        input: &Value,
-    ) -> Result<SkillActivation, DbError> {
-        self.activate_bot_skill_for_session(bot_id, input, true)
+pub struct ActivateBotSkillForSessionInput<'a> {
+    pub data_dir: &'a Path,
+    pub bot_id: &'a str,
+    pub skill_id: &'a str,
+    pub run_id: Option<&'a str>,
+    pub script_approval_id: Option<&'a str>,
+    pub scripts_in_scope: bool,
+}
+
+fn check_dir_component_no_symlink(path: &Path) -> Result<(), DbError> {
+    let meta = fs::symlink_metadata(path).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => DbError::InvalidInput {
+            code: "invalid_skill_dir",
+            message: "Installed skill directory not found".to_string(),
+        },
+        _ => DbError::InvalidInput {
+            code: "invalid_skill_dir",
+            message: "Installed skill directory could not be read".to_string(),
+        },
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(DbError::Forbidden {
+            code: "symlink_rejected",
+            message: "Symlink is forbidden in skill path".to_string(),
+        });
     }
+    if !meta.file_type().is_dir() {
+        return Err(DbError::InvalidInput {
+            code: "invalid_skill_dir",
+            message: "Installed skill path is not a directory".to_string(),
+        });
+    }
+    Ok(())
+}
 
+fn resolve_installed_skill_dir_no_symlink(
+    data_dir: &Path,
+    bot_id: &str,
+    skill_id: &str,
+) -> Result<PathBuf, DbError> {
+    validate_safe_id(bot_id, "invalid_bot_id", "botId")?;
+    validate_safe_id(skill_id, "invalid_skill_id", "skillId")?;
+    let io_err = |err: std::io::Error| match err.kind() {
+        std::io::ErrorKind::NotFound => DbError::InvalidInput {
+            code: "invalid_skill_dir",
+            message: "Installed skill directory not found".to_string(),
+        },
+        _ => DbError::InvalidInput {
+            code: "invalid_skill_dir",
+            message: "Installed skill directory could not be read".to_string(),
+        },
+    };
+    let canon_root = fs::canonicalize(data_dir).map_err(io_err)?;
+    check_dir_component_no_symlink(&canon_root)?;
+    let bots_dir = canon_root.join("bots");
+    check_dir_component_no_symlink(&bots_dir)?;
+    let bot_dir = bots_dir.join(bot_id);
+    check_dir_component_no_symlink(&bot_dir)?;
+    let skills_dir = bot_dir.join("skills");
+    check_dir_component_no_symlink(&skills_dir)?;
+    let skill_dir = skills_dir.join(skill_id);
+    check_dir_component_no_symlink(&skill_dir)?;
+    let canon_skills = fs::canonicalize(&skills_dir).map_err(io_err)?;
+    let canon_skill = fs::canonicalize(&skill_dir).map_err(io_err)?;
+    if !canon_skills.starts_with(&canon_root)
+        || !canon_skill.starts_with(&canon_skills)
+        || canon_skill == canon_skills
+    {
+        return Err(DbError::Forbidden {
+            code: "path_escape",
+            message: "Skill path escapes allowed directory".to_string(),
+        });
+    }
+    Ok(canon_skill)
+}
+
+fn sanitize_skill_io_error(err: DbError) -> DbError {
+    match err {
+        DbError::Io(_) => DbError::InvalidInput {
+            code: "invalid_skill_dir",
+            message: "Installed skill directory could not be read".to_string(),
+        },
+        other => other,
+    }
+}
+
+fn insert_skill_activation_audit_run_on_tx(
+    tx: &Connection,
+    bot_id: &str,
+    policy_epoch: i64,
+    now: i64,
+) -> Result<String, DbError> {
+    let run_id = new_uuid();
+    let chain_id = format!("skill-activate:{run_id}");
+    tx.execute(
+        "INSERT INTO bot_runs \
+         (run_id, bot_id, domain, chain_id, routine_id, root_principal, taint, \
+          authority_ceiling, policy_epoch, state, token_budget, tokens_used, \
+          created_at, updated_at, finished_at) \
+         VALUES (?1, ?2, 'custom', ?3, NULL, 'owner', 0, 0, ?4, 'QUIET_SKIP', 1, 0, ?5, ?5, ?5)",
+        params![run_id, bot_id, chain_id, policy_epoch, now],
+    )?;
+    Ok(run_id)
+}
+
+impl DeskDb {
     pub fn activate_bot_skill_for_session(
         &self,
-        bot_id: &str,
-        input: &Value,
-        scripts_in_scope: bool,
+        input: &ActivateBotSkillForSessionInput<'_>,
     ) -> Result<SkillActivation, DbError> {
-        let run_id = json_str(input, "runId", "run_id")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| DbError::InvalidInput {
-                code: "invalid_run_id",
-                message: "runId is required".to_string(),
-            })?
-            .to_string();
-        inspect_text_clean(&run_id)?;
-
-        let raw_skill_id =
-            json_str(input, "skillId", "skill_id").ok_or_else(|| DbError::InvalidInput {
-                code: "invalid_skill_id",
-                message: "skillId is required".to_string(),
-            })?;
-        let skill_id = validate_safe_id(raw_skill_id, "invalid_skill_id", "skillId")?;
-
-        let skill_dir_str = json_str(input, "skillDir", "skill_dir")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| DbError::InvalidInput {
-                code: "invalid_skill_dir",
-                message: "skillDir is required".to_string(),
-            })?;
-        let skill_dir = Path::new(skill_dir_str);
-
-        let script_approval_id = json_str(input, "scriptApprovalId", "script_approval_id")
+        let skill_id = validate_safe_id(input.skill_id, "invalid_skill_id", "skillId")?;
+        let requested_run_id = match input.run_id {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_run_id",
+                        message: "runId must be a non-empty string".to_string(),
+                    });
+                }
+                inspect_text_clean(trimmed)?;
+                Some(trimmed.to_string())
+            }
+            None => None,
+        };
+        let script_approval_id = input
+            .script_approval_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         if let Some(ref said) = script_approval_id {
             inspect_text_clean(said)?;
         }
+        if !input.scripts_in_scope {
+            return Err(DbError::Forbidden {
+                code: "project_forbidden",
+                message: "This session is not permitted to access this bot's project.".to_string(),
+            });
+        }
 
-        let (actual_tree_sha256, files) = compute_skill_tree_sha256(skill_dir)?;
+        let bot = self.get_bot(input.bot_id)?;
+        let resolved_bot_id = validate_safe_id(
+            bot.get("botId")
+                .and_then(Value::as_str)
+                .unwrap_or(input.bot_id),
+            "invalid_bot_id",
+            "botId",
+        )?;
+        let skill_dir =
+            resolve_installed_skill_dir_no_symlink(input.data_dir, &resolved_bot_id, &skill_id)?;
+        let (actual_tree_sha256, files) =
+            compute_skill_tree_sha256(&skill_dir).map_err(sanitize_skill_io_error)?;
         if !files.iter().any(|f| f.rel_path == "SKILL.md") {
             return Err(DbError::InvalidInput {
                 code: "missing_skill_md",
                 message: "Skill directory must contain SKILL.md".to_string(),
             });
         }
-        let (instructions_bytes, _) = validate_skill_md_file(skill_dir)?;
+        let (instructions_bytes, _) =
+            validate_skill_md_file(&skill_dir).map_err(sanitize_skill_io_error)?;
 
         let script_files: Vec<&SkillTreeFile> = files.iter().filter(|f| f.executable).collect();
 
-        let bot = self.get_bot(bot_id)?;
-        let resolved_bot_id = bot
-            .get("botId")
-            .and_then(Value::as_str)
-            .unwrap_or(bot_id)
-            .to_string();
         let now = now_millis();
 
         self.with_conn(|conn| {
@@ -1708,28 +1807,31 @@ impl DeskDb {
                     });
                 }
 
-                let run_owner: Option<String> = tx
-                    .query_row(
-                        "SELECT bot_id FROM bot_runs WHERE run_id = ?1 LIMIT 1",
-                        [&run_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let Some(owner_bot) = run_owner else {
-                    return Err(DbError::NotFound {
-                        code: "run_not_found",
-                        message: format!("Bot run {run_id} not found"),
-                    });
-                };
-                if owner_bot != resolved_bot_id {
-                    return Err(DbError::Conflict {
-                        code: "run_bot_mismatch",
-                        message: "Run belongs to another bot".to_string(),
-                    });
+                if let Some(ref run_id) = requested_run_id {
+                    let run_owner: Option<String> = tx
+                        .query_row(
+                            "SELECT bot_id FROM bot_runs WHERE run_id = ?1 LIMIT 1",
+                            [run_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let Some(owner_bot) = run_owner else {
+                        return Err(DbError::NotFound {
+                            code: "run_not_found",
+                            message: format!("Bot run {run_id} not found"),
+                        });
+                    };
+                    if owner_bot != resolved_bot_id {
+                        return Err(DbError::Conflict {
+                            code: "run_bot_mismatch",
+                            message: "Run belongs to another bot".to_string(),
+                        });
+                    }
                 }
 
                 let (git_commit, pinned_tree_sha256) =
                     validate_catalog_pin_consistency(tx, &resolved_bot_id, &skill_id)?;
+
                 if actual_tree_sha256 != pinned_tree_sha256 {
                     return Err(DbError::Conflict {
                         code: "skill_tree_tampered",
@@ -1785,16 +1887,9 @@ impl DeskDb {
 
                 let mut kept_approval_id = None;
                 if !script_files.is_empty() {
-                    if !scripts_in_scope {
-                        return Err(DbError::Forbidden {
-                            code: "project_forbidden",
-                            message: "This session is not permitted to access this bot's project."
-                                .to_string(),
-                        });
-                    }
                     let scripts = SkillScripts {
                         bot_id: &resolved_bot_id,
-                        run_id: &run_id,
+                        run_id: requested_run_id.as_deref().unwrap_or(""),
                         skill_id: &skill_id,
                         tree_sha256: &pinned_tree_sha256,
                         policy_epoch: live_epoch,
@@ -1810,9 +1905,30 @@ impl DeskDb {
                                     "Script approval {said} is not approved for this skill content and policy"
                                 ),
                             }),
-                            None => Ok(SkillActivation::ApprovalRequired(
-                                scripts.request_approval_on_tx(tx, now)?,
-                            )),
+                            None => match requested_run_id.as_deref() {
+                                Some(_) => Ok(SkillActivation::ApprovalRequired(
+                                    scripts.request_approval_on_tx(tx, now)?,
+                                )),
+                                None => {
+                                    if let Some(pending) = scripts.pending_approval_on_tx(tx, now)?
+                                    {
+                                        return Ok(SkillActivation::ApprovalRequired(pending));
+                                    }
+                                    let audit_run_id = insert_skill_activation_audit_run_on_tx(
+                                        tx,
+                                        &resolved_bot_id,
+                                        live_epoch,
+                                        now,
+                                    )?;
+                                    let audit_scripts = SkillScripts {
+                                        run_id: &audit_run_id,
+                                        ..scripts
+                                    };
+                                    Ok(SkillActivation::ApprovalRequired(
+                                        audit_scripts.request_approval_on_tx(tx, now)?,
+                                    ))
+                                }
+                            },
                         };
                     };
                     if catalog_manifest.is_some() {
@@ -1840,6 +1956,16 @@ impl DeskDb {
                     }
                     kept_approval_id = Some(kept.approval_id);
                 }
+
+                let run_id = match requested_run_id {
+                    Some(rid) => rid,
+                    None => insert_skill_activation_audit_run_on_tx(
+                        tx,
+                        &resolved_bot_id,
+                        live_epoch,
+                        now,
+                    )?,
+                };
 
                 let existing_act: Option<(i64, String, i64, i64)> = tx
                     .query_row(

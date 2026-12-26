@@ -22,5 +22,6 @@ export const Artifact = z.object({
   threadId: Id.nullable(),
   itemId: Id.nullable(),
   createdAt: Timestamp,
+  isExecutable: z.boolean().optional(),
 });
 export type Artifact = z.infer<typeof Artifact>;

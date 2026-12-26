@@ -180,7 +180,8 @@ const FORBIDDEN_APPROVAL_WORDS: [&str; 12] = [
     "자동 설치",
 ];
 
-const FORBIDDEN_TITLE_PHRASES: [&str; 2] = ["agentflow 검증 요약", "actiondescriptor"];
+const FORBIDDEN_TITLE_PHRASES: [&str; 3] =
+    ["nara 검증 요약", "agentflow 검증 요약", "actiondescriptor"];
 
 const FORBIDDEN_TRUST_FIELD_KEYS: [&str; 12] = [
     "surfacetrust",
@@ -254,19 +255,17 @@ const SECRET_FIELD_KO_SPACED: [&str; 2] = ["인증 번호", "보안 코드"];
 const SECRET_FIELD_WHOLE_WORDS: [&str; 3] = ["otp", "pin", "ssn"];
 const UNSAFE_POINTER_SEGMENTS: [&str; 3] = ["__proto__", "constructor", "prototype"];
 
-const SCRIPT_INJECTION_PATTERNS: [&str; 11] = [
+const SCRIPT_INJECTION_PATTERNS: [&str; 6] = [
     "<script",
     "</script",
     "javascript:",
     "vbscript:",
     "data:text/html",
     "data:application/javascript",
-    "onerror=",
-    "onload=",
-    "onclick=",
-    "onfocus=",
-    "onmouseover=",
 ];
+
+const INLINE_EVENT_HANDLER_ATTRS: [&str; 5] =
+    ["onerror", "onload", "onclick", "onfocus", "onmouseover"];
 
 const RESERVED_KEYWORDS: [&str; 13] = [
     "true", "false", "null", "Event", "if", "for", "while", "def", "fn", "class", "import",
@@ -6275,6 +6274,26 @@ fn normalize_policy_text(text: &str) -> String {
         .join(" ")
 }
 
+pub(crate) fn find_inline_event_handler(lowered: &str) -> Option<&'static str> {
+    let bytes = lowered.as_bytes();
+    for attr in INLINE_EVENT_HANDLER_ATTRS {
+        let mut start = 0usize;
+        while let Some(rel) = lowered[start..].find(attr) {
+            let pos = start + rel;
+            let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+            let after = pos + attr.len();
+            if before_ok && after < bytes.len() {
+                let tail = lowered[after..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+                if tail.starts_with('=') {
+                    return Some(attr);
+                }
+            }
+            start = pos + attr.len();
+        }
+    }
+    None
+}
+
 fn validate_string_security(s: &str, max_string_len: usize) -> Result<(), A2UiExpressError> {
     if s.len() > max_string_len {
         return Err(A2UiExpressError::new(
@@ -6297,6 +6316,12 @@ fn validate_string_security(s: &str, max_string_len: usize) -> Result<(), A2UiEx
                 format!("string contains forbidden script or protocol payload '{pat}'"),
             ));
         }
+    }
+    if let Some(attr) = find_inline_event_handler(&lowered) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::ScriptInjectionRejected,
+            format!("string contains forbidden script or protocol payload '{attr}='"),
+        ));
     }
     Ok(())
 }

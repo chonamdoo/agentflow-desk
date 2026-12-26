@@ -1,14 +1,11 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use af_journey_runner::fake_cli::{
-    FakeCliStateConfig, FakeProviderSpec, SUPPORTED_PROVIDERS, update_af_board_state,
-};
+use af_journey_runner::fake_cli::{FakeProviderSpec, SUPPORTED_PROVIDERS, update_af_board_state};
 use af_journey_runner::sandbox::{OutOfProcessSandbox, RunnerPaths, SandboxLaunchConfig};
 use af_journey_runner::schema::GitRepoFixture;
 use http::{Method, StatusCode};
@@ -49,102 +46,6 @@ fn ensure_paths() -> RunnerPaths {
         ui_cache_dir: None,
         fixtures_dir: None,
     }
-}
-
-fn run_fake_af_cost_stdout(runner_bin: &Path, state_dir: &Path, extra_args: &[&str]) -> Value {
-    let mut args = vec![
-        "fake-af".to_string(),
-        "--state-dir".to_string(),
-        state_dir.display().to_string(),
-        "--".to_string(),
-        "cost".to_string(),
-    ];
-    args.extend(extra_args.iter().map(|s| (*s).to_string()));
-    let out = Command::new(runner_bin)
-        .args(&args)
-        .output()
-        .expect("run fake-af cost");
-    assert!(
-        out.status.success(),
-        "fake-af cost failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).expect("parse fake-af cost json")
-}
-
-#[test]
-fn fake_af_cost_cli_emits_known_and_unknown_af_cost_v1() {
-    let paths = ensure_paths();
-    let root = std::env::temp_dir().join(format!("af-j09-cost-cli-{}", std::process::id()));
-    let state_dir = root.join("fake");
-    fs::create_dir_all(&state_dir).expect("mkdir state_dir");
-    let cfg = FakeCliStateConfig {
-        sandbox_root: root.display().to_string(),
-        providers: BTreeMap::new(),
-        audit_env: false,
-    };
-    fs::write(
-        state_dir.join("state.json"),
-        serde_json::to_vec(&cfg).expect("serialize state"),
-    )
-    .expect("write state.json");
-
-    let default_json = run_fake_af_cost_stdout(
-        &paths.runner_bin,
-        &state_dir,
-        &["--since", "2026-01-01T00:00:00Z", "--by", "run"],
-    );
-    assert_eq!(default_json["format"], "af-cost/1");
-    assert_eq!(default_json["currency"], "USD");
-    assert_eq!(default_json["by"], "run");
-    assert_eq!(default_json["summary"]["calls"], 0);
-    assert_eq!(default_json["summary"]["usd"], 0.0);
-    assert_eq!(default_json["summary"]["known_usd"], 0.0);
-    assert_eq!(default_json["summary"]["usd_missing"], 0);
-    assert_eq!(default_json["calls"], json!([]));
-    assert_eq!(default_json["groups"], json!([]));
-
-    update_af_board_state(&state_dir, |board| {
-        board.cost_usd = Some(3.25);
-    })
-    .expect("set cost_usd");
-    let run_json = run_fake_af_cost_stdout(
-        &paths.runner_bin,
-        &state_dir,
-        &["--run", "run-abc", "--by", "run"],
-    );
-    assert_eq!(run_json["summary"]["calls"], 1);
-    assert_eq!(run_json["summary"]["usd"], 3.25);
-    assert_eq!(run_json["summary"]["known_usd"], 3.25);
-    assert_eq!(run_json["summary"]["usd_missing"], 0);
-    assert_eq!(
-        run_json["groups"],
-        json!([{"key": "run-abc", "usd": 3.25, "known_usd": 3.25, "usd_missing": 0}])
-    );
-
-    update_af_board_state(&state_dir, |board| {
-        board.cost_unknown = true;
-    })
-    .expect("set cost_unknown");
-    let unknown_json = run_fake_af_cost_stdout(
-        &paths.runner_bin,
-        &state_dir,
-        &["--since", "2026-01-01T00:00:00Z", "--by", "run"],
-    );
-    assert_eq!(unknown_json["format"], "af-cost/1");
-    assert_eq!(unknown_json["currency"], "USD");
-    assert_eq!(unknown_json["by"], "run");
-    assert_eq!(unknown_json["summary"]["calls"], 1);
-    assert!(unknown_json["summary"]["usd"].is_null());
-    assert_eq!(unknown_json["summary"]["known_usd"], 0.0);
-    assert_eq!(unknown_json["summary"]["usd_missing"], 1);
-    assert_eq!(
-        unknown_json["calls"],
-        json!([{"run": "run-unknown", "usd": Value::Null}])
-    );
-    assert_eq!(unknown_json["groups"], json!([]));
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]

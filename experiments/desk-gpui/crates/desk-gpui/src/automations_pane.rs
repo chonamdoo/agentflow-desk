@@ -1134,7 +1134,7 @@ impl AutomationsPane {
             return;
         }
         let Some(client) = self.client.clone() else {
-            self.editor_notice = Some("Desk 서버에 연결되지 않았습니다.".to_string());
+            self.editor_notice = Some("Nara 서버에 연결되지 않았습니다.".to_string());
             cx.notify();
             return;
         };
@@ -1548,7 +1548,7 @@ impl AutomationsPane {
             }
         };
         let Some(client) = self.client.clone() else {
-            self.error_message = Some("Desk 서버에 연결되지 않았습니다.".to_string());
+            self.error_message = Some("Nara 서버에 연결되지 않았습니다.".to_string());
             cx.notify();
             return;
         };

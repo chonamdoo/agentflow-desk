@@ -22,7 +22,7 @@
 | 로컬 `af` run 수 | 1건. 레코드 20개: `run.created` 1, `attempt.reserved` 2(`initial`, `takeover`), `cost.call` 3(`incomplete` 2, `unobserved` 1, 모두 `kind: host`), `run.blocked` 2(`leader_status_drift`, `claim_missing`), `run.aborted` 1(사람, `via: command`), `run.done` 0, `evidence.*` 0 | `jq`로 `.git/agent-flow/runs/*/ledger.jsonl`의 `type`·payload 키 집계 |
 | 제어 원장 | `start.requested` 7, `start.cancelled` 6 | `jq`로 `control.jsonl` 집계 |
 | Desk DB | `sessions` 2행 모두 `af_run`·`af_task`·`af_attempt`가 `NULL`. `af_delegations` 0, `turns` 2(`completed` 1, `failed` 1), `usage_ledger` 1, `items` 4 | `sqlite3 -readonly ~/.agentflow-desk/agentflow.db` 집계 |
-| `sessions.af_*` 열을 쓰는 코드 | 읽기(`af-desk-db/src/read.rs:31,86-88`)만 있고 운영 코드의 `INSERT`/`UPDATE`를 찾지 못했다. 워커를 `af scope exec`로 붙이는 호출은 첫 판 때 `af-desk-server/src`에 없었고 지금은 있다: 호출기 `af_cli/cli.rs:2017-2039,2068-2076`, 붙이기 루프 `af_cli/attach.rs:1643-1663`(커밋 `e2b221721`, `bd650630e`). 그 루프는 `sessions` 표를 읽거나 쓰지 않는다. 열을 채울 경로가 없다는 결론은 그대로다 | `rg 'af_run\b'`(`sessions`에 `af_run`을 넣는 문장은 시험 모듈 `af-desk-db/src/factory.rs:4096-4100`에만 있다), `rg 'sessions\|af_run\|afRun\|af_attempt' af_cli/attach.rs` 0건 |
+| `sessions.af_*` 열을 쓰는 코드 | 읽기(`af-desk-db/src/read.rs:31,86-88`)만 있고 운영 코드의 `INSERT`/`UPDATE`를 찾지 못했다. 워커를 `af scope exec`로 붙이는 호출은 첫 판 때 `af-desk-server/src`에 없었고 지금은 있다: 호출기 `af_cli/cli.rs:2017-2039,2068-2076`, 붙이기 루프 `af_cli/attach.rs:1643-1663`(커밋 `e2b221721`, `bd650630e`). 그 루프는 `sessions` 표를 읽거나 쓰지 않는다. 열을 채울 경로가 없다는 결론은 그대로다 | `rg 'af_run\b'`(`sessions`의 `af_run`을 갱신하는 문장은 시험 코드에만 있다(예: `af-desk-db/src/limit_resume.rs:869`, `af-desk-db/src/session_tool_approvals.rs:994`)), `rg 'sessions\|af_run\|afRun\|af_attempt' af_cli/attach.rs` 0건 |
 | 위임 완료 판정 | `status --board --run <id>`만 부른다(`--project` 없음). `desired == "done"`을 보고, 계약에 없는 필드 `run_done_event_sha256`을 board·summary 응답에서 찾는다. 없으면 `missing_run_done_event_sha256`으로 실패 처리한다. `--watch --events` 호출, `.summary.verify` 확인, 변조 판정, `bot_approvals` 소비는 이 파일에 없다 | `af_cli/delegation.rs:359,356-357,455-462,1331-1336,1416-1421,1480-1508`, `rg '"--watch"\|"--project"\|bot_approvals\|"verify"'` 0건 |
 | 위임 제출 인자 | `--origin` 값은 `bot:af_delegate_<uuid>` 하나이고 `step_id`는 `af_delegate_<uuid>`다. 룸·대화 id는 영수증 필드로만 간다. `af start`에 `--host <id>`가 붙고, 호스트 id를 얻지 못하면 `host_id_unavailable`로 실패 처리한다. `request_id`는 UUIDv4다. 첫 판이 적은 `room:<id>:card:<id>`, `bot:<id>:conv:<id>`, `af_delegate:<uuid>`는 옛 기준 커밋의 값이다 | `delegation.rs:166-174,176-200,690-692,710-717,852-868`, `af_cli/cli.rs:849-859`, `af-desk-db/src/write.rs:95-97` |
 | 봇 쓰기 범위 | 봇 턴이 저장소를 cwd로 받는 경우가 둘이다: 프로젝트에 바인딩된 1:1 봇, 그리고 쓰기 가능한 세션에서 `@봇`으로 넘겨받은 턴(미바인딩 봇 포함). `BotWorkspaceWrite`의 허용 규칙은 cwd 아래 전부이고 `.git`·`.agent-flow` 제외가 없다. Codex 매핑은 `sandbox_mode="workspace-write"` 등 세 설정만 넘기고 경로 규칙이 없다 | `bot_chat_runner.rs:4861-4885`, `session_runner.rs:5518-5525`, `providers/mod.rs:862-867,870-889`, `providers/claude.rs:1101-1109`, `providers/codex.rs:264-271`, `agy_acp.rs:959-969`, `rg '\.agent-flow\|\.git/'` 0건(`providers/`, `agy_acp.rs`) |
@@ -83,13 +83,13 @@
 | D2→P1 | 리뷰 독립성 관측과 강제(교차 프로바이더, 1라운드 격리) | `A-#20` 94%·10개 일치, 세부 행동 미확인 | B §2.1 | 보류(1라운드에서 강등) | 입력·수집기·보관이 없다. 재개 조건은 §4.4 |
 | D3→P12 | 평가 누출 카나리와 팔 격리 검사 | `A-#15` 일치(경로 일부 미확인), `A-#16` 단독 저자 | 정답 칸 없음(§1.1) | 보류(1라운드에서 강등) | 현재 평가 형식에 붙일 자리가 없다. 재개 조건은 §4.4 |
 | P13 | Desk 세션을 (run, attempt)에 결속 | 발표자 의견 | `sessions.af_*` 0/2 | 보류(D1에서 분리) | 워커를 붙이는 루프는 들어왔으나 `sessions.af_*`를 채우는 경로가 없다(§1.1). 재개 조건은 §4.4 |
-| P2 | 압축 개선(학습된 문맥 관리, 도구 응답 삭제 캐시 정책, 잦은 압축) | `A-#4`, `A-#5`, `A-#6` 일치 | C 행 8–12(모두 이미 수정 커밋이 있음) | 보류 | `A-#4`는 학습, `A-#5`는 서빙 엔진 제어, `A-#6`은 오픈 가중치 한정. ADR-0022 `R1-B`·`R1-C` 재개 조건 유지. 2026-12-08 개정에서 `R1-B`의 구체안인 재개 후보 하나를 §4.4에 적었다(호스트가 CLI 컴팩션을 거는 때를 정함). 구현 조각이 아니다 |
+| P2 | 압축 개선(학습된 문맥 관리, 도구 응답 삭제 캐시 정책, 잦은 압축) | `A-#4`, `A-#5`, `A-#6` 일치 | C 행 8–12(모두 이미 수정 커밋이 있음) | 보류 | `A-#4`는 학습, `A-#5`는 서빙 엔진 제어, `A-#6`은 오픈 가중치 한정. ADR-0022 `R1-B`·`R1-C` 재개 조건 유지. 2026-12-08 개정에서 `R1-B`의 구체안인 재개 후보 하나를 §4.4에 적었다(호스트가 CLI 컴팩션을 거는 때를 정함). 구현 조각이 아니다. 2026-12-23 소유자 승인으로 유휴 시점의 호스트 재시드만 예외로 진행한다(ADR-0022 §6). 이 행의 보류는 그대로다 |
 | P3 | 긴 입력에서의 감시 누락 대응 | `A-#1` 2–30배 일치. 과제는 위험 행동 분류기 | 직접 대응 없음. 대형 diff는 리뷰 게이트 노트 `B3`가 다룸 | 보류 | 90K 재시드는 agy 1:1 봇(ADR-0015 `C1`)과 PM·오케스트레이터 세션(`session_runner.rs:80,1373`)에만 걸린다. 쓰기 코딩 세션의 자동 재시드는 ADR-0022 `R1-C`로 보류 중이다(`:136`). 긴 코딩 세션은 지금 열려 있는 구간이고, 그 구간의 감시 누락을 잰 우리 자료가 없다 |
 | P4 | 코드를 도구 인터페이스로 | `A-#9` 11/14 일치(단일 벤치마크), `A-#10` 26→41.5 일치 | 대응 실패 0행 | 보류 | ADR-0016 실험 경계 유지 |
 | P5 | 오케스트레이터 + 새 워커 팬아웃 확대 | `A-#17` 일치. `A-#18`은 "100 서브에이전트" 못찾음. `A-#21`은 기업 보고 | 대응 실패 0행. 우리 측정값 없음 | 보류 | `FOLD`/`KEEP_SUBAGENT` 골든셋 결과와 작업 유형별 표본이 생기면 재개 |
 | P6 | 스킬 대량 주입 | `A-#11` 31.11→72.89 일치 | 대응 실패 0행 | 보류 | ADR-0023 §2.5는 선제 스킬 덤프를 줄이는 방향이다. 반대 방향의 근거가 우리 데이터에 없다 |
 | P7 | 조기 포기 대응 | `A-#2` 기업 보고, `A-#27` 제3자 리더보드 | 관측 0건(부재 증거 아님) | 보류 | 등급 미달. 워커 실행 흔적이 결과에 이어진 뒤(P13) 재판단 |
-| P8 | 원문 trace 보존 연장과 모델을 쓴 trace 분석 | 발표자 의견 | `events`는 7일·10,000행 밖을 지운다(`storage_maintenance.rs:11-12,384`) | 보류 | §2 예외 조건 (ii) 미충족. 유료 호출과 ADR-0015 §2.3.5(원문 미저장)에 걸린다 |
+| P8 | 원문 trace 보존 연장과 모델을 쓴 trace 분석 | 발표자 의견 | `events`는 7일·10,000행 밖을 지운다(`server-rs/crates/af-desk-db-base/src/storage_maintenance.rs:25-26,1850`) | 보류 | §2 예외 조건 (ii) 미충족. 유료 호출과 ADR-0015 §2.3.5(원문 미저장)에 걸린다 |
 | P9 | 운영 봇·워커의 웹 도구와 git 이력 **읽기** 차단 | `A-#15`, `A-#16`은 평가 점수 부풀림을 잰 것 | B §2.2. 운영 실패 행 없음 | 보류 | 웹 도구는 제품 기능이다(ADR-0024 §2.4). 워커 차단을 넓히려면 `CONTRACTS.md:484-492` 개정이 필요하다. **쓰기** 쪽은 D5·H4로 옮겼다 |
 | P10 | 실행 중 하네스 자기 수정 | `A-#3`은 인용 수치 없음, `A-#12` 못찾음 | 대응 실패 0행 | 보류 | `CONTRACTS.md:44`가 `staged` 이상 승격을 M7 러너 격리 전까지 닫는다. 현행 `proposed` 상한(ADR-0014 §3.4) 유지 |
 | P11 | 장시간 과제 완수율 | `A-#25` 일치(요약 방식 차이 1건) | — | 보류 | 패턴이 아니라 능력 관측이다. 설계 입력으로 쓸 것이 없다 |
@@ -142,7 +142,7 @@
 |---|---|
 | 턴당 입력 토큰 | `inputTokens + cacheReadTokens + cacheWriteTokens`의 중앙값과 90분위. 보간하지 않는 순위법으로 낸다. 값 n개를 오름차순으로 놓고 ⌈p×n⌉번째 값을 고른다(1부터 세고, p는 0.5와 0.9) |
 | 캐시 적중 비율 | `cacheReadTokens`의 합 ÷ 위 세 열의 합. 분모가 0이면 값 없음으로 낸다 |
-| 컴팩션 횟수 | `turnKind`가 `compaction`인 줄의 수. 기본값은 `normal`이다(`af-desk-db/src/write_usage.rs:484-485`). 지금은 0으로 나올 것이다(아래) |
+| 컴팩션 횟수 | `turnKind`가 `compaction`인 줄의 수. 기본값은 `normal`이다(`af-desk-db-usage/src/write_usage.rs:620-621`). 지금은 0으로 나올 것이다(아래) |
 | 문맥 급감 횟수 | `lastContextTokens`가 0인 줄은 미측정으로 보고 뺀다. 남은 줄에서 이웃한 두 값을 앞과 뒤라 할 때, 앞이 10,000 이상이고 뒤 × 100 ≤ 앞 × 65이면 급감 하나다. 문턱은 호스트가 CLI 자동 컴팩션을 알아챌 때 쓰는 함수와 같다(`af-desk-server/src/work_items.rs:37,39,356-361`, 시험 `:1640`, ADR-0022 `docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md:122`). 같은 것은 문턱뿐이고 호스트의 감지 전체와 같지는 않다(표 아래 문단). 남은 줄이 없는 스레드는 "문맥 미측정"으로 따로 세고 급감을 내지 않는다 |
 | 프리픽스 교체 횟수 | `prefixSha256`이 빈 줄을 뺀 뒤, 이웃한 두 줄에서 값이 바뀐 횟수 |
 | 문맥 정점 | `peakContextTokens`의 최댓값. 모든 줄이 비어 있으면 값 없음으로 낸다 |
@@ -152,7 +152,7 @@
 
 문맥 급감 횟수가 호스트의 컴팩션 감지와 같은 범위는 좁다. 호스트는 신호 셋을 차례로 본다: `compact_boundary`, 직전 턴 대비 급감, 한 턴 안의 정점 대비 급감이다(`af-desk-server/src/work_items.rs:579-591`). 이 지표는 둘째 하나만 센다. 그래서 여러 단계를 도는 긴 턴 안에서 일어난 컴팩션과 `compact_boundary`로만 드러난 컴팩션은 이 수에 들지 않는다. 0을 다루는 법도 다르다. 호스트의 함수는 넘겨받은 직전 값이 10,000보다 작으면(0 포함) 급감으로 보지 않는다(`:356-361`). 이 지표는 0인 줄을 건너뛰고 그 앞의 측정된 값과 견준다. `[후속]` 후보: 같은 줄의 `peakContextTokens`와 `lastContextTokens`를 같은 문턱으로 견준 "턴 안 급감 횟수"를 둘째 열로 더한다. 두 값이 줄마다 CSV에 있어 새 입력은 필요 없다. 첫 판에는 넣지 않는다. 승인된 집계기(구현 계획 WP-8)는 이웃 줄 급감만 센다.
 
-미측정이 0으로 적힌다. 값을 받지 못한 턴은 `lastContextTokens`가 0으로 저장되고(`af-desk-db/src/write_usage.rs:487`) CSV에도 0으로 나간다(`af-desk-db/src/read.rs:1901`). 이 값을 채우는 곳은 Claude와 Codex의 사용량 파서 둘뿐이라(`providers/claude.rs:1609`, `providers/codex.rs:1060`) AGY 줄은 늘 0이다. ADR-0022도 Codex 5행이 전부 0이었다고 적는다(`:169`). 0을 값으로 읽으면 0으로 내려간 줄이 전부 급감으로 세진다. 그래서 위 표가 0인 줄을 뺀다.
+미측정이 0으로 적힌다. 값을 받지 못한 턴은 `lastContextTokens`가 0으로 저장되고(`af-desk-db-usage/src/write_usage.rs:623`) CSV에도 0으로 나간다(`af-desk-db/src/read.rs:1901`). 이 값을 채우는 곳은 Claude와 Codex의 사용량 파서 둘뿐이라(`providers/claude.rs:1609`, `providers/codex.rs:1060`) AGY 줄은 늘 0이다. ADR-0022도 Codex 5행이 전부 0이었다고 적는다(`:169`). 0을 값으로 읽으면 0으로 내려간 줄이 전부 급감으로 세진다. 그래서 위 표가 0인 줄을 뺀다.
 
 `turnKind`에 `compaction`을 적는 운영 코드는 찾지 못했다. `af-desk-server/src`에서 이 칸을 채우는 곳은 한 군데이고 값이 `None`이라 `normal`로 적힌다(`session_runner.rs:5982`). `compaction`은 시험 자료에만 있다(`af-desk-db/tests/usage_cache_metrics.rs:181`). 호스트는 턴 안에서 컴팩션 경계를 직접 알아채지만(`providers/claude.rs:1716`, `providers/codex.rs:1116`) 그 값은 `turnKind`로 저장되지 않는다. 맞다면 지금 자료에서 컴팩션 횟수는 0으로 나오고, 컴팩션은 문맥 급감 횟수로만 보인다 `[추정]`.
 
@@ -312,7 +312,7 @@ H5가 (가), H4가 (나)로 정해져 2번과 3번은 "cwd가 저장소 트리�
 - 우리 쪽에 지금 있는 것은 CLI 컴팩션이 아니라 호스트 재시드다. 1:1 봇은 마지막 입력 토큰이 min(90,000, 모델 창의 50%) 이상이면 체크포인트로 다시 시드하고(`bot_chat_runner.rs:1396,1536-1545`), 요약은 호스트가 만든다(`:1549`). 이 개정의 첫 판이 그 상수를 "대응 자리"라고 적은 것은 틀렸다. 후보가 들어온다면 이 재시드가 견줄 기준선이다.
 - 재개 조건. 둘을 모두 채운다. 하나는 `R1-B`의 재개 조건 셋이다(`:135`). 그 첫째가 업스트림 CLI의 one-shot 압축 공식 지원 또는 상주 스트림·app-server RPC 전환 결정이다. 다른 하나는 D1의 문맥 효율 지표(문맥 급감 횟수, 유휴 뒤 캐시 재기록, §4.1)가 §6의 스레드 단위 표본 관문을 채운 뒤 낭비를 보이는 것이다. 컴팩션 횟수는 지금 0으로 나올 것이므로(§4.1, `[추정]`) 값이 채워지기 전에는 이 조건에 쓰지 않는다.
 - Class와 삭제 조건. `R1-B` 행의 분류(Class B, 어댑터)를 따른다. 들어온다면 `AFDESK_B_OFF=1`로 끈다. 프로바이더 CLI가 컴팩션 시점을 스스로 정해 같은 낭비가 지표에서 사라지면 지운다.
-- 구현 조각이 아니다. 코드는 들여오지 않는다.
+- 구현 조각이 아니다. 코드는 들여오지 않는다. **2026-12-23 소유자 승인으로 예외:** `쉬는 대화 미리 압축`은 이 후보와 목적이 같지만 방법이 다르다. 유휴 타이머도 CLI 컴팩션도 쓰지 않고, 다음 메시지가 올 때 호스트가 재시드한다. 위 재개 조건 둘은 채워지지 않은 채로 승인됐다. 절약 효과는 아직 재지 않았다. D1 지표의 표본 관문도 다시 재지 않았다. 범위, 남은 위험, 삭제 조건은 ADR-0022 §6에 있다.
 
 ### 4.5 R2 재평가 — 문맥 외부화 재귀 호출(거부 → 보류 P14)
 
@@ -394,12 +394,12 @@ H5가 (가), H4가 (나)로 정해져 2번과 3번은 "cwd가 저장소 트리�
 | 조건 1: `--project <repoId>`로 board와 summary를 불러 `project.id` 일치, `desired == "done"`, `.summary.sha`, `.summary.verify` 존재 확인(`:1364`) | `--project` 없이 부른다. `desired == "done"`만 본다. `.summary.verify`를 읽는 코드가 없다 | `delegation.rs:1331-1336,359,1416-1421` |
 | 조건 2: `--watch --events`로 `run.done` 줄 원문을 뽑아 해시(`:1365`) | 그 호출이 없다. board·summary 응답에서 계약에 없는 필드 `run_done_event_sha256`을 찾는다. ADR-0016의 관측 표는 board가 그 값을 주지 않는다고 적는다(`:25`) | `delegation.rs:356-357,455-462` |
 | 조건 3: 변조 판정 `passed === true`(`:1366`) | 없다. `tamper_verdict_sha256`은 모든 경로에서 `None` | `rg tamper`(`delegation.rs:838,956,1028,1192,1212,1371,1391,1644,1672`) |
-| 영수증 8필드와 `type = 'af_run'` 산출물 봉인(`:1367-1372`) | 영수증은 `afRunId`·`terminalStatus`·`runDoneVerified`·`summarySha` 등 다른 모양이다. `af_run` 산출물은 읽는 코드만 찾았다 | `delegation.rs:1459-1469`, `af-desk-db/src/project_brief_read.rs:413,503` |
+| 영수증 8필드와 `type = 'af_run'` 산출물 봉인(`:1367-1372`) | 영수증은 `afRunId`·`terminalStatus`·`runDoneVerified`·`summarySha` 등 다른 모양이다. `af_run` 산출물은 읽는 코드만 찾았다 | `delegation.rs:1459-1469`, `af-desk-db-base/src/project_brief_read.rs:550,640` |
 | `origin`은 `^[a-z]+:[A-Za-z0-9_-]{1,64}$`이고 봇 위임은 `bot:<stepId>`(`:73`, `:1362`) | **일치(2026-12-08 개정에서 확인).** `bot:af_delegate_<uuid>` 하나를 넘긴다. 룸·대화 id는 영수증 필드로만 간다. 첫 판이 적은 `room:<id>:card:<id>`, `bot:<id>:conv:<id>`는 옛 기준 커밋의 값이다 | `delegation.rs:166-174,176-200,692,713`, 시험 `:1739-1748` |
 | `--request-id`는 `botRunId + ":" + stepId`의 결정적 UUIDv5, `stepId`는 `^[A-Za-z0-9_-]{1,64}$`(`:1362`) | **`stepId`의 글자 형식만 일치한다.** `stepId`는 `af_delegate_<uuid>`로 콜론이 없다. request-id는 여전히 새로 뽑은 UUIDv4다. 남은 일은 UUIDv5 하나가 아니다. `stepId`가 request-id에서 만들어지고(`delegation.rs:690-691`), run 키(`run_id`)도 두 갈래에서 request-id를 품는다. 카드가 없는 룸 위임(`:701`)과 봇 출처(`:705-707`)다. 계약은 그 두 값에서 request-id를 만들라고 하므로 만드는 순서가 거꾸로다. 두 값을 request-id 없이 먼저 정하도록 바꿔야 한다. `uuid` 크레이트는 `v4` 기능만 켜져 있다 | `delegation.rs:166-170,690-691,701,705-707`, `af-desk-db/src/write.rs:95-97`, `af-desk-server/Cargo.toml:44` |
 | `bot_approvals`의 `af_delegate` 승인 소비 결속(`:1362`) | 이 파일에 `bot_approvals` 참조가 없다 | `rg bot_approvals` 0건 |
 
-  조건 2의 결과로, 계약대로 동작하는 `af`가 그 필드를 주지 않으면 끝난 run이 `missing_run_done_event_sha256` 실패로 기록된다(`delegation.rs:1480-1508`). 이 실패 경로를 고정하는 시험이 있다(`tests/af_delegation_and_room_reply_target_e2e.rs:1345-1442`). 실제 `af` 출력으로 재현하지는 않았다 `[추정]`. 맞다면 지금의 어긋남은 "검증 없이 통과"보다 "완료를 실패로 적음" 쪽이다. 변조 판정이 없다는 것은 어느 쪽이든 그대로다. 계약의 TS 파일 표기는 호출기 쪽이 Rust 경로로 바뀌었고(`CONTRACTS.md:1362-1363`, 커밋 `7b741403e`), `test-tamper-gate.ts`만 "Rust 판정기 [미확인]"이라는 말과 함께 남았다(`:1366,1369`). 계약이 옛 기준 커밋 뒤에 더한 `--host <호스트 id>`와 `host_id_unavailable` 실패(`:1362`)는 구현이 이미 채운다(`delegation.rs:852-868`). ADR-0025 §2.1도 완료 판정을 `desired == "done"`으로만 적는다(`:32`).
+  조건 2의 결과로, 계약대로 동작하는 `af`가 그 필드를 주지 않으면 끝난 run이 `missing_run_done_event_sha256` 실패로 기록된다(`delegation.rs:1480-1508`). 이 실패 경로를 고정하는 시험이 있다(`tests/s8_bundle_3/af_delegation_and_room_reply_target_e2e.rs:1345-1442`). 실제 `af` 출력으로 재현하지는 않았다 `[추정]`. 맞다면 지금의 어긋남은 "검증 없이 통과"보다 "완료를 실패로 적음" 쪽이다. 변조 판정이 없다는 것은 어느 쪽이든 그대로다. 계약의 TS 파일 표기는 호출기 쪽이 Rust 경로로 바뀌었고(`CONTRACTS.md:1362-1363`, 커밋 `7b741403e`), `test-tamper-gate.ts`만 "Rust 판정기 [미확인]"이라는 말과 함께 남았다(`:1366,1369`). 계약이 옛 기준 커밋 뒤에 더한 `--host <호스트 id>`와 `host_id_unavailable` 실패(`:1362`)는 구현이 이미 채운다(`delegation.rs:852-868`). ADR-0025 §2.1도 완료 판정을 `desired == "done"`으로만 적는다(`:32`).
 - **고를 수 있는 길.**
 
 | 길 | 영향 범위 | 장점 | 단점 |
@@ -562,7 +562,7 @@ H5가 (가), H4가 (나)로 정해져 2번과 3번은 "cwd가 저장소 트리�
 | D4 등록 | 등록 전: 새 checkout에서 게이트 명령의 콜드 실행 시간과 `<target_ref>`가 풀리는지를 사람이 run 하나로 확인. 등록 후: 끝난 run의 `af status --project <id> --run <run> --summary`에서 `observed[]` 집계. 게이트를 다시 돌린 값은 쓰지 않는다 | 해당 없음(설정 변경) |
 | D5 경로 규칙(AGY) | `agy_acp.rs`의 실제 판정 함수에 경로 5종 × 맥락 2를 넣는 단위 시험. cwd 안의 보통 파일과 격리 작업 공간 쓰기가 그대로 허용되는지 함께 확인 | 제외를 끄면 열 사례의 쓰기가 허용으로 바뀐다 |
 | D5 강등(H4 (나)의 단일 입구) | 저장소 트리 cwd와 격리 작업 공간 cwd 각각에서 권한 입구가 내는 유효 권한을 비교하고, Claude·Codex 어댑터가 그 권한으로 내는 인자를 함께 본다. 이 시험이 보는 장치는 Desk 안의 강등 분기다. CLI의 집행을 본다고 주장하지 않는다 | 강등을 끄면 저장소 트리 cwd에서 쓰기 권한과 쓰기 인자가 나온다 |
-| H4 후속(AGY 거절) | 저장소 트리 cwd의 AGY 봇 턴에서 셋을 본다: `capability_unavailable`로 거절되고 프로바이더 프로세스가 뜨지 않는가, 요청 시점에 HTTP 거절이 돌아오는가, failover 후보에서 AGY가 빠지는가. 읽기 전용 설정의 AGY 턴에 대해 첫째를 보는 시험이 이미 있다(`tests/agy_ro_failclosed_e2e.rs:210,616`). 표지 판정(§5.6 H4의 7번)은 표지 행의 상태를 `available`로 둔 구성에서 거절이 풀리는지를 본다 | 여섯 자리 가운데 하나에서 내린 권한을 넘기지 않으면 그 자리의 사례가 통과한다. 검사가 표지를 읽지 않으면 표지를 바꿔도 거절이 그대로다 |
+| H4 후속(AGY 거절) | 저장소 트리 cwd의 AGY 봇 턴에서 셋을 본다: `capability_unavailable`로 거절되고 프로바이더 프로세스가 뜨지 않는가, 요청 시점에 HTTP 거절이 돌아오는가, failover 후보에서 AGY가 빠지는가. 읽기 전용 설정의 AGY 턴에 대해 첫째를 보는 시험이 이미 있다(`tests/s8_bundle_1/agy_ro_failclosed_e2e.rs:210,616`). 표지 판정(§5.6 H4의 7번)은 표지 행의 상태를 `available`로 둔 구성에서 거절이 풀리는지를 본다 | 여섯 자리 가운데 하나에서 내린 권한을 넘기지 않으면 그 자리의 사례가 통과한다. 검사가 표지를 읽지 않으면 표지를 바꿔도 거절이 그대로다 |
 | 공통 | `sh tools/lint-diff.sh --staged` 위반 0, `sh tools/check-adr-ci.sh` 종료 코드 0 | — |
 
 **표본 관문.** D1과 D4에만 적용한다. 아래를 채우기 전에는 두 항목의 어떤 값도 차단·승격·자동 조치의 근거로 쓰지 않는다. D5와 H1은 근거가 계약이라 이 관문을 타지 않는다. 관문은 둘이고 단위가 다르다.

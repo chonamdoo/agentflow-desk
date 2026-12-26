@@ -610,7 +610,7 @@ mod tests {
     }
 
     impl TempHome {
-        fn new(tag: &str) -> Self {
+        pub fn new(tag: &str) -> Self {
             let seq = LOCK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)

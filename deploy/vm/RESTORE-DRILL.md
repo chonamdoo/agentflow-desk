@@ -5,7 +5,7 @@ Spec reference: `design/SPEC/notes/cloud-desk-final.md` (§5.5, §7.1–7.4, §1
 ## Security Boundary: Zero AWS Credentials on the VM
 
 - Snapshots are managed by AWS Data Lifecycle Manager (`aws/dlm-snapshot-policy.json`) with a dedicated DLM service role (`aws/dlm-iam-policy.json`).
-- The Desk EC2 VM MUST have **no IAM instance profile** (or zero EC2/EBS/DLM/KMS permissions) and **no `~/.aws` or `AWS_*` variables**.
+- The Nara EC2 VM MUST have **no IAM instance profile** (or zero EC2/EBS/DLM/KMS permissions) and **no `~/.aws` or `AWS_*` variables**.
 - Always run `backup-status.sh` and `restore-volume.sh` from the **operator workstation**, never from the VM.
 - Verify on the VM:
   ```bash
@@ -120,7 +120,7 @@ Take a point-in-time encrypted snapshot of the `/data` volume, record the snapsh
 ## 6. Evidence Capture Checklist (EV-3)
 
 Record in `docs/evidence/135/`, keeping **static contract checks** strictly separate from **live restore measurements**:
-- **Static / offline contract checks** (seconds, no cloud I/O): `bash deploy/vm/test-static.sh`, `bash deploy/vm/test-bk1.sh`, `python3 tools/dev-check.py --parallel server -p af-desk-server --test personal_host_recovery`.
+- **Static / offline contract checks** (seconds, no cloud I/O): `bash deploy/vm/test-static.sh`, `bash deploy/vm/test-bk1.sh`, `python3 tools/dev-check.py --parallel server -p af-desk-server --test s8_bundle_5 -- personal_host_recovery::`.
 - **Live restore drill elapsed timings** (wall-clock minutes on real VM/EBS): snapshot creation, volume creation, boot to `quarantine`, read-only `cmp`, `adopt --commit`, `host resume`, and `resume-after-restore`.
 - Output of `deploy/vm/backup-status.sh --json` (last successful snapshot timestamp).
 - Output of `sudo /opt/afdesk/backup-status.sh --check-vm-no-aws-creds --check-imds`.

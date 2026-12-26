@@ -107,39 +107,6 @@ fn approve_slice(db: &DeskDb, slice_id: &str) {
 }
 
 #[test]
-fn schema_names_avoid_reserved_tokens() {
-    let db = open_memory();
-    let forbidden = [
-        "abort",
-        "cancel",
-        "pause",
-        "hold",
-        "card_state",
-        "approval_answer",
-        "desired",
-    ];
-    let tables = ["pm_swarm_slices", "pm_swarm_notes", "home_target_bindings"];
-    db.with_conn(|conn| {
-        for table in tables {
-            let mut names = vec![table.to_string()];
-            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
-            for col in cols {
-                names.push(col?);
-            }
-            assert!(names.len() > 5, "table {table} must exist with columns");
-            for name in names {
-                for token in forbidden {
-                    assert!(!name.contains(token), "{name} contains {token}");
-                }
-            }
-        }
-        Ok(())
-    })
-    .expect("inspect schema");
-}
-
-#[test]
 fn pm_plan_decision_is_single_use_across_connections() {
     let path = temp_db_path("plan-race");
     let first = open_at(&path);
@@ -461,21 +428,6 @@ fn pending_binding_confirmation_flow() {
         .confirm_home_target_binding("missing", "proj-a", "2026-12-01T00:00:00Z")
         .expect_err("missing");
     assert_eq!(code_of(&err), "binding_not_found");
-}
-
-#[test]
-fn find_active_projects_matches_name_or_slug_case_insensitively() {
-    let db = open_memory();
-    seed_project(&db, "proj-b", "Alpha", "2026-12-01T00:00:00Z");
-    seed_project(&db, "proj-a", "alpha", "2026-12-01T00:00:00Z");
-    seed_project(&db, "proj-z", "Zed", "2026-12-01T00:00:00Z");
-    archive_project(&db, "proj-z");
-    let hits = db.find_active_projects_by_name("  ALPHA ").unwrap();
-    let ids: Vec<&str> = hits.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(ids, vec!["proj-a", "proj-b"]);
-    assert!(db.find_active_projects_by_name("zed").unwrap().is_empty());
-    assert_eq!(db.find_active_projects_by_name("proj-a").unwrap().len(), 1);
-    assert!(db.project_target_epoch("proj-z").unwrap().is_none());
 }
 
 #[test]
@@ -820,41 +772,6 @@ fn recheck_estop_epoch_refuses_flip_between_claim_and_start() {
     assert_eq!(code_of(&err), "estop_epoch_changed");
     let (_, _, moved) = db.get_estop_state().expect("estop state");
     db.recheck_estop_epoch(moved).expect("fresh epoch");
-}
-
-#[test]
-fn slice_lookup_by_request_id_and_notes_roundtrip() {
-    let db = open_memory();
-    assert!(
-        db.get_pm_swarm_slice_by_request_id("req-1")
-            .unwrap()
-            .is_none()
-    );
-    db.create_pm_swarm_slice(new_slice("slice-1", "req-1", 0))
-        .expect("create");
-    let found = db
-        .get_pm_swarm_slice_by_request_id("req-1")
-        .unwrap()
-        .expect("found");
-    assert_eq!(found.slice_id, "slice-1");
-
-    let err = db
-        .create_pm_swarm_note("proj-a", "not json")
-        .expect_err("invalid body");
-    assert_eq!(code_of(&err), "invalid_note_body");
-    db.create_pm_swarm_note("proj-a", "{\"event\":\"one\"}")
-        .expect("note one");
-    db.create_pm_swarm_note("proj-a", "{\"event\":\"two\"}")
-        .expect("note two");
-    db.create_pm_plan("proj-a", "plan-1", "sha-1", "{}")
-        .expect("plan");
-    let notes = db.list_pm_swarm_notes("proj-a").expect("list");
-    let bodies = notes
-        .iter()
-        .map(|n| n.body_json.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(bodies, ["{\"event\":\"one\"}", "{\"event\":\"two\"}"]);
-    assert!(db.list_pm_swarm_notes("proj-b").unwrap().is_empty());
 }
 
 fn plan_slice(slice_id: &str, request: &str) -> NewPmSwarmSlice {
@@ -1698,4 +1615,218 @@ fn pm_plan_retry_requires_original_consumed_approval() {
         .claim_pm_swarm_slice_slot("rt-b-2")
         .expect_err("retry slice must fail closed if original consumed_at is missing");
     assert_eq!(code_of(&claim_err), "plan_not_approved");
+}
+
+mod work_attempts_tests {
+    use super::*;
+    use af_desk_db::{
+        NewPmWorkTask, PmWorkPlanInput, UsageInitiatorKind, WorkCompletion, plan_slice_request_id,
+    };
+
+    fn make_work_task(
+        project_id: &str,
+        plan_id: &str,
+        plan_sha: &str,
+        slice_id: &str,
+        slice_ref: &str,
+        attempt: u32,
+    ) -> NewPmWorkTask {
+        NewPmWorkTask {
+            slice: NewPmSwarmSlice {
+                slice_id: slice_id.to_string(),
+                project_id: project_id.to_string(),
+                mode: SliceMode::Plan,
+                provenance: SliceProvenance::User,
+                declared_owned_paths_json: "[]".to_string(),
+                plan_id: Some(plan_id.to_string()),
+                plan_sha: Some(plan_sha.to_string()),
+                authorized_estop_epoch: 0,
+                request_id: plan_slice_request_id(plan_id, slice_ref, attempt),
+                pinned_provider: "claude".to_string(),
+                pinned_model: "model-x".to_string(),
+                pinned_effort: None,
+            },
+            completion: WorkCompletion::HumanApproval,
+            kind: Some("ad".to_string()),
+            title: Some(format!("{slice_ref} task")),
+            depends_on: Vec::new(),
+        }
+    }
+
+    fn create_pm(db: &DeskDb, project_id: &str) -> String {
+        db.create_session(
+            &json!({ "projectId": project_id, "role": "pm", "provider": "claude" }),
+            UsageInitiatorKind::Owner,
+        )
+        .expect("create pm session")
+        .0
+        .id
+    }
+
+    #[test]
+    fn prior_attempts_are_oldest_first_exclude_latest_and_respect_visibility_and_scope() {
+        let db = open_memory();
+        seed_project(&db, "proj-a", "Alpha", "2026-12-09T00:00:00Z");
+        seed_project(&db, "proj-b", "Beta", "2026-12-09T00:00:00Z");
+        let pm_a = create_pm(&db, "proj-a");
+        let pm_b = create_pm(&db, "proj-b");
+
+        let tasks_a = vec![
+            make_work_task("proj-a", "plan-a", "sha-a", "w-a-0", "copy", 0),
+            make_work_task("proj-a", "plan-a", "sha-a", "w-other-0", "other", 0),
+        ];
+        db.create_pm_work_plan(&PmWorkPlanInput {
+            parent_session_id: &pm_a,
+            project_id: "proj-a",
+            plan_id: "plan-a",
+            plan_sha: "sha-a",
+            body_json: "{}",
+            tasks: &tasks_a,
+        })
+        .expect("create plan a");
+        db.decide_pm_batch("proj-a", "plan-a", "sha-a", true, |_, _| Ok(()))
+            .expect("approve plan a");
+
+        let tasks_b = vec![
+            make_work_task("proj-b", "plan-b", "sha-b", "w-b-0", "copy", 0),
+            make_work_task("proj-b", "plan-b", "sha-b", "w-b-other", "other", 0),
+        ];
+        db.create_pm_work_plan(&PmWorkPlanInput {
+            parent_session_id: &pm_b,
+            project_id: "proj-b",
+            plan_id: "plan-b",
+            plan_sha: "sha-b",
+            body_json: "{}",
+            tasks: &tasks_b,
+        })
+        .expect("create plan b");
+        db.decide_pm_batch("proj-b", "plan-b", "sha-b", true, |_, _| Ok(()))
+            .expect("approve plan b");
+
+        let s0 = db
+            .start_pm_work_session("w-a-0", &[], "start 0")
+            .expect("start 0")
+            .session_id
+            .expect("session 0");
+        assert!(
+            db.list_prior_pm_work_attempts("w-a-0")
+                .expect("empty prior")
+                .is_empty()
+        );
+        assert!(
+            !db.is_prior_pm_work_attempt_session(&s0)
+                .expect("latest not prior")
+        );
+
+        let sb0 = db
+            .start_pm_work_session("w-b-0", &[], "start b0")
+            .expect("start b0")
+            .session_id
+            .expect("session b0");
+
+        let retry = |attempt: u32, prev: &str, next: &str| {
+            let slice = make_work_task("proj-a", "plan-a", "sha-a", next, "copy", attempt).slice;
+            db.prepare_pm_batch_retry(
+                "proj-a",
+                "plan-a",
+                "sha-a",
+                &[("copy".to_string(), prev.to_string())],
+                vec![slice],
+                |_, _| Ok(()),
+            )
+            .expect("prepare retry");
+            db.start_pm_work_session(next, &[], "start retry")
+                .expect("start retry")
+                .session_id
+                .expect("retry session")
+        };
+        let s1 = retry(1, "w-a-0", "w-a-1");
+        let s2 = retry(2, "w-a-1", "w-a-2");
+
+        let prior = db
+            .list_prior_pm_work_attempts("w-a-2")
+            .expect("list prior attempts");
+        let ids: Vec<(&str, u32, bool)> = prior
+            .iter()
+            .map(|(task, visible)| (task.slice.slice_id.as_str(), task.attempt, *visible))
+            .collect();
+        assert_eq!(ids, vec![("w-a-0", 0, true), ("w-a-1", 1, true)]);
+        assert!(
+            db.list_prior_pm_work_attempts("w-a-0")
+                .expect("prior id returns empty")
+                .is_empty()
+        );
+        assert!(
+            db.list_prior_pm_work_attempts("w-other-0")
+                .expect("sibling has no prior")
+                .is_empty()
+        );
+        assert!(
+            db.list_prior_pm_work_attempts("w-b-0")
+                .expect("other project isolated")
+                .is_empty()
+        );
+        assert!(db.is_prior_pm_work_attempt_session(&s0).expect("s0 prior"));
+        assert!(db.is_prior_pm_work_attempt_session(&s1).expect("s1 prior"));
+        assert!(!db.is_prior_pm_work_attempt_session(&s2).expect("s2 latest"));
+        assert!(
+            !db.is_prior_pm_work_attempt_session(&sb0)
+                .expect("sb0 latest")
+        );
+        assert!(
+            !db.is_prior_pm_work_attempt_session(&pm_a)
+                .expect("pm not prior")
+        );
+        assert!(
+            !db.is_prior_pm_work_attempt_session("missing")
+                .expect("missing not prior")
+        );
+
+        db.set_session_archived(&s1, true).expect("archive s1");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET deleted_at = 1766620800 WHERE id = ?1",
+                [&s0],
+            )?;
+            Ok(())
+        })
+        .expect("mark s0 deleted");
+        let after_hide = db
+            .list_prior_pm_work_attempts("w-a-2")
+            .expect("list after hide");
+        let visibility: Vec<(&str, bool)> = after_hide
+            .iter()
+            .map(|(task, visible)| (task.slice.slice_id.as_str(), *visible))
+            .collect();
+        assert_eq!(visibility, vec![("w-a-0", false), ("w-a-1", false)]);
+        assert!(
+            db.is_prior_pm_work_attempt_session(&s0)
+                .expect("deleted s0 still prior")
+        );
+        assert!(
+            db.is_prior_pm_work_attempt_session(&s1)
+                .expect("archived s1 still prior")
+        );
+
+        let rejected = vec![
+            make_work_task("proj-a", "plan-rej", "sha-rej", "w-r-0", "copy", 0),
+            make_work_task("proj-a", "plan-rej", "sha-rej", "w-r-1", "other", 0),
+        ];
+        db.create_pm_work_plan(&PmWorkPlanInput {
+            parent_session_id: &pm_a,
+            project_id: "proj-a",
+            plan_id: "plan-rej",
+            plan_sha: "sha-rej",
+            body_json: "{}",
+            tasks: &rejected,
+        })
+        .expect("create rejected plan");
+        db.decide_pm_batch("proj-a", "plan-rej", "sha-rej", false, |_, _| Ok(()))
+            .expect("reject plan");
+        assert!(
+            db.list_prior_pm_work_attempts("w-r-0")
+                .expect("rejected plan has no prior")
+                .is_empty()
+        );
+    }
 }

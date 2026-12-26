@@ -112,7 +112,8 @@ class WorkActionsSectionTest {
         reason = workActionsBlockedReason(MobileScope.MOBILE_STANDARD.wire, offline = true)
         compose.onNodeWithText("연결이 끊겨 지금은 실행할 수 없어요. 다시 연결되면 할 수 있어요.").assertIsDisplayed()
         reason = workActionsBlockedReason(MobileScope.MOBILE_READONLY.wire, offline = false, authExpired = true)
-        compose.onNodeWithText("기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.").assertIsDisplayed()
+        compose.onNodeWithText("승인").assertIsNotEnabled()
+        compose.onAllNodesWithText("기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.").assertCountEquals(0)
         reason = workActionsBlockedReason(MobileScope.MOBILE_STANDARD.wire, offline = false)
         compose.onNodeWithText("승인").assertIsEnabled()
     }

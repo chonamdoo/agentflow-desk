@@ -246,6 +246,7 @@ sealed interface BotDashboardSnapshot {
         val freshness: BotDashboardFreshness,
         val stale: Boolean,
         val completionTruth: String,
+        val decisionsVersion: String? = null,
     ) : BotDashboardSnapshot
 }
 

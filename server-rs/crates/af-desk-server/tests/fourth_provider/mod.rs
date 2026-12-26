@@ -18,6 +18,7 @@ mod bot_answer;
 mod bot_binding;
 mod chat_account;
 mod compaction;
+mod factory_worker;
 mod missing_features;
 mod unregistered;
 
@@ -88,8 +89,8 @@ impl Install {
         .expect("open db")
     }
 
-    pub async fn boot(&self) -> RunningServer {
-        let cfg = Config {
+    pub fn config(&self) -> Config {
+        Config {
             port: 0,
             host: "127.0.0.1".to_string(),
             token: TOKEN.to_string(),
@@ -106,9 +107,12 @@ impl Install {
             headless_host: true,
             host_mode: HostMode::Normal,
             resume_cmd: None,
-        };
+        }
+    }
+
+    pub async fn boot(&self) -> RunningServer {
         let srv = spawn_server_with_isolated_discovery(
-            cfg,
+            self.config(),
             self.root.join("home"),
             self.root.join("bin"),
             true,

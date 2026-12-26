@@ -522,7 +522,7 @@ fn approve_pm_plan(
         return Err(conflict("plan_sha_mismatch", "plan hash differs"));
     }
     if is_estop_on_conn(conn)? {
-        return Err(conflict("estop_active", "Desk emergency stop is active"));
+        return Err(conflict("estop_active", "Nara emergency stop is active"));
     }
     let epoch = estop_epoch_on_conn(conn)?;
     let now = now_iso();
@@ -563,7 +563,7 @@ fn consume_pm_plan_approval(
         return Err(conflict("plan_not_approved", "PM plan is not approved"));
     };
     if is_estop_on_conn(conn)? {
-        return Err(conflict("estop_active", "Desk emergency stop is active"));
+        return Err(conflict("estop_active", "Nara emergency stop is active"));
     }
     let now = now_iso();
     let current_epoch = estop_epoch_on_conn(conn)?;
@@ -660,7 +660,7 @@ fn claim_slot_on_conn(
             )));
         }
         if estop {
-            return Err(conflict("estop_active", "Desk emergency stop is active"));
+            return Err(conflict("estop_active", "Nara emergency stop is active"));
         }
         return Err(conflict("slice_not_approved", "slice is not approved"));
     }
@@ -802,7 +802,7 @@ fn revise_plan_on_conn(
     if is_estop_on_conn(conn)? {
         return Err(DbError::Forbidden {
             code: "estop_active",
-            message: "Desk emergency stop is active".to_string(),
+            message: "Nara emergency stop is active".to_string(),
         });
     }
     let epoch = estop_epoch_on_conn(conn)?;
@@ -917,7 +917,7 @@ fn check_bound_binding(
         ));
     }
     if is_estop_on_conn(conn)? {
-        return Err(conflict("estop_active", "Desk emergency stop is active"));
+        return Err(conflict("estop_active", "Nara emergency stop is active"));
     }
     let epoch_ok = match (&binding.target_project_id, &binding.target_epoch) {
         (Some(project_id), Some(epoch)) => epoch_is_current(conn, project_id, epoch)?,
@@ -975,7 +975,7 @@ pub(crate) fn guard_role_turn_on_conn(
         return Ok(());
     }
     if is_estop_on_conn(conn)? {
-        return Err(conflict("estop_active", "Desk emergency stop is active"));
+        return Err(conflict("estop_active", "Nara emergency stop is active"));
     }
     let Some(guard) = guard else {
         return Ok(());
@@ -1160,7 +1160,7 @@ impl DeskDb {
         self.with_write_tx(|conn| {
             let binding = require_binding(conn, binding_id)?;
             if is_estop_on_conn(conn)? {
-                return Err(conflict("estop_active", "Desk emergency stop is active"));
+                return Err(conflict("estop_active", "Nara emergency stop is active"));
             }
             if binding.status == BindingStatus::Bound
                 && binding.target_project_id.as_deref() == Some(project_id)
@@ -1423,7 +1423,7 @@ impl DeskDb {
             if approved {
                 let estop = is_estop_on_conn(conn)?;
                 if estop {
-                    return Err(conflict("estop_active", "Desk emergency stop is active"));
+                    return Err(conflict("estop_active", "Nara emergency stop is active"));
                 }
                 validate(&project, estop)?;
                 approve_pm_plan(conn, project_id, plan_id, plan_sha)?;
@@ -1586,7 +1586,7 @@ impl DeskDb {
             if estop {
                 return Err(DbError::Forbidden {
                     code: "estop_active",
-                    message: "Desk emergency stop is active".to_string(),
+                    message: "Nara emergency stop is active".to_string(),
                 });
             }
             let epoch = estop_epoch_on_conn(conn)?;
@@ -1715,7 +1715,7 @@ impl DeskDb {
             {
                 return Err(DbError::Forbidden {
                     code: reason.as_str(),
-                    message: "Desk emergency stop is active".to_string(),
+                    message: "Nara emergency stop is active".to_string(),
                 });
             }
             if estop_epoch_on_conn(conn)? != expected {

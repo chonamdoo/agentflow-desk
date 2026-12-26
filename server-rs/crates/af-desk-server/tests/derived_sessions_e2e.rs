@@ -467,6 +467,167 @@ async fn restoring_one_renamed_file_brings_back_the_old_name() {
     assert_eq!(diff["files"][0]["change"], "rename", "{diff}");
 }
 
+#[tokio::test]
+async fn korean_renamed_file_diff_and_restore_work_across_same_and_different_folders() {
+    let harness = DerivedHarness::start("korean-rename").await;
+    harness.install_provider(SupportedProvider::Codex);
+    let repo = &harness.repo_dir;
+    init_git_repo(repo);
+    fs::create_dir_all(repo.join("문서")).expect("create doc dir");
+    fs::create_dir_all(repo.join("원본폴더")).expect("create src dir");
+    fs::create_dir_all(repo.join("회의 폴더")).expect("create meeting dir");
+    fs::write(repo.join("문서/옛.md"), "같은 폴더 원문\n").expect("write same-folder file");
+    fs::write(repo.join("원본폴더/자료.md"), "다른 폴더 원문\n").expect("write diff-folder file");
+    fs::write(repo.join("회의 기록.md"), "회의 원문\n").expect("write spaced file");
+    fs::write(repo.join("회의 폴더/표.md"), "표 원문\n").expect("write nested spaced file");
+    fs::write(repo.join("sp ace.md"), "ascii spaced\n").expect("write ascii spaced file");
+    fs::write(repo.join("지운 메모.md"), "지울 내용\n").expect("write deleted spaced file");
+    run_git_sync(repo, &["add", "-A"]);
+    run_git_sync(repo, &["commit", "-m", "add korean rename targets"]);
+    let (st, proj) = harness
+        .call(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "demo", "path": repo })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let (st, created) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": proj["project"]["id"],
+                "role": "agent",
+                "provider": "codex",
+                "purpose": "Rename Korean files",
+                "cwd": repo,
+                "input": { "text": "Step 1" },
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    wait_for_session_idle(&harness, &sid).await;
+    wait_for_checkpoint_count(&harness, &sid, 2).await;
+
+    fs::create_dir_all(repo.join("이동폴더")).expect("create dest dir");
+    run_git_sync(repo, &["mv", "문서/옛.md", "문서/새.md"]);
+    fs::write(repo.join("문서/새.md"), "같은 폴더 원문\n새 줄\n").expect("edit same-folder file");
+    run_git_sync(repo, &["mv", "원본폴더/자료.md", "이동폴더/자료.md"]);
+    fs::write(repo.join("이동폴더/자료.md"), "다른 폴더 원문\n이동 줄\n")
+        .expect("edit diff-folder file");
+    fs::write(repo.join("회의 기록.md"), "회의 원문\n회의 추가 줄\n").expect("edit spaced file");
+    fs::write(repo.join("회의 폴더/표.md"), "표 원문\n표 추가 줄\n")
+        .expect("edit nested spaced file");
+    fs::write(repo.join("sp ace.md"), "ascii spaced\nadded line\n")
+        .expect("edit ascii spaced file");
+    fs::remove_file(repo.join("지운 메모.md")).expect("delete spaced file");
+
+    run_git_sync(repo, &["config", "core.quotepath", "true"]);
+    run_git_sync(repo, &["config", "diff.noprefix", "true"]);
+    run_git_sync(repo, &["config", "diff.mnemonicPrefix", "true"]);
+    let (st, quoted) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/diff"),
+            Some(json!({ "kind": "uncommitted" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{quoted}");
+    let files = quoted["files"].as_array().expect("diff files");
+    let same = files
+        .iter()
+        .find(|f| f["path"] == "문서/새.md")
+        .unwrap_or_else(|| panic!("missing same-folder rename entry: {quoted}"));
+    assert_eq!(same["change"], "rename", "{same}");
+    assert_eq!(same["previousPath"], "문서/옛.md", "{same}");
+    let same_patch = same["patch"].as_str().unwrap_or_default();
+    assert!(
+        same_patch.contains("rename from 문서/옛.md"),
+        "{same_patch}"
+    );
+    assert!(same_patch.contains("+새 줄"), "{same_patch}");
+
+    let moved = files
+        .iter()
+        .find(|f| f["path"] == "이동폴더/자료.md")
+        .unwrap_or_else(|| panic!("missing diff-folder rename entry: {quoted}"));
+    assert_eq!(moved["change"], "rename", "{moved}");
+    assert_eq!(moved["previousPath"], "원본폴더/자료.md", "{moved}");
+    let moved_patch = moved["patch"].as_str().unwrap_or_default();
+    assert!(
+        moved_patch.contains("rename from 원본폴더/자료.md"),
+        "{moved_patch}"
+    );
+    assert!(moved_patch.contains("+이동 줄"), "{moved_patch}");
+
+    for (expected_path, expected_change, needle) in [
+        ("회의 기록.md", "modify", "+회의 추가 줄"),
+        ("회의 폴더/표.md", "modify", "+표 추가 줄"),
+        ("sp ace.md", "modify", "+added line"),
+        ("지운 메모.md", "delete", "-지울 내용"),
+    ] {
+        let entry = files
+            .iter()
+            .find(|f| f["path"] == expected_path)
+            .unwrap_or_else(|| panic!("missing {expected_path}: {quoted}"));
+        assert_eq!(entry["change"], expected_change, "{entry}");
+        let patch = entry["patch"].as_str().unwrap_or_default();
+        assert!(patch.contains(needle), "{expected_path}: {patch}");
+    }
+
+    run_git_sync(repo, &["config", "core.quotepath", "false"]);
+    run_git_sync(repo, &["config", "diff.noprefix", "false"]);
+    run_git_sync(repo, &["config", "diff.mnemonicPrefix", "false"]);
+    let (st, unquoted) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/diff"),
+            Some(json!({ "kind": "uncommitted" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{unquoted}");
+    assert_eq!(quoted["files"], unquoted["files"], "{quoted} vs {unquoted}");
+    assert_eq!(quoted["diff"], unquoted["diff"], "{quoted} vs {unquoted}");
+
+    let (st, restored_same) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({ "index": 0, "paths": ["문서/새.md"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{restored_same}");
+    assert_eq!(
+        fs::read_to_string(repo.join("문서/옛.md")).ok().as_deref(),
+        Some("같은 폴더 원문\n"),
+        "{restored_same}"
+    );
+    assert!(!repo.join("문서/새.md").exists(), "{restored_same}");
+    assert!(repo.join("이동폴더/자료.md").exists(), "{restored_same}");
+
+    let (st, restored_moved) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            Some(json!({ "index": 0, "paths": ["이동폴더/자료.md"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{restored_moved}");
+    assert_eq!(
+        fs::read_to_string(repo.join("원본폴더/자료.md"))
+            .ok()
+            .as_deref(),
+        Some("다른 폴더 원문\n"),
+        "{restored_moved}"
+    );
+    assert!(!repo.join("이동폴더/자료.md").exists(), "{restored_moved}");
+}
+
 type Files<'a> = &'a [(&'a str, Option<&'a str>)];
 
 #[tokio::test]
@@ -3643,14 +3804,7 @@ async fn followups_run_the_utility_cli_and_leave_the_turn_alone_when_off_failed_
             "jobs": { "followups": followups }
         })
     };
-    patch_settings_ok(
-        &harness,
-        json!({
-            "providers": claude_only(),
-            "utilityModel": utility(false)
-        }),
-    )
-    .await;
+    patch_settings_ok(&harness, json!({ "providers": claude_only() })).await;
     let (st, proj) = harness
         .call(
             Method::POST,
@@ -3680,13 +3834,25 @@ async fn followups_run_the_utility_cli_and_leave_the_turn_alone_when_off_failed_
         completed_turns(detail) == 1 && detail["session"]["status"] == "idle"
     })
     .await;
+    settle_post_turn_jobs().await;
+    let (st, auto_detail) = harness
+        .call(Method::GET, &format!("/api/sessions/{sid}/snapshot"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{auto_detail}");
+    assert!(followup_items(&auto_detail).is_empty(), "{auto_detail}");
+    assert_eq!(utility_calls(&harness, "followups"), 0);
+
+    patch_settings_ok(&harness, json!({ "utilityModel": utility(false) })).await;
+    send_and_wait(&harness, &sid, 2).await;
+    settle_post_turn_jobs().await;
+    assert_eq!(utility_calls(&harness, "followups"), 0);
 
     patch_settings_ok(
         &harness,
         json!({ "utilityModel": utility(true), "followups": { "enabled": false } }),
     )
     .await;
-    send_and_wait(&harness, &sid, 2).await;
+    send_and_wait(&harness, &sid, 3).await;
     settle_post_turn_jobs().await;
 
     patch_settings_ok(&harness, json!({ "followups": { "enabled": true } })).await;
@@ -3700,7 +3866,7 @@ async fn followups_run_the_utility_cli_and_leave_the_turn_alone_when_off_failed_
     assert_eq!(st, StatusCode::BAD_REQUEST, "{refused}");
     assert_eq!(refused["error"]["code"], "unknown_provider");
     save_unknown_utility_provider(&harness.data_dir);
-    send_and_wait(&harness, &sid, 3).await;
+    send_and_wait(&harness, &sid, 4).await;
     settle_post_turn_jobs().await;
     assert_eq!(utility_calls(&harness, "followups"), 0);
 
@@ -3710,14 +3876,14 @@ async fn followups_run_the_utility_cli_and_leave_the_turn_alone_when_off_failed_
     )
     .await;
     fs::write(harness.root.join("utility-fails"), "").expect("make the utility cli fail");
-    send_and_wait(&harness, &sid, 4).await;
+    send_and_wait(&harness, &sid, 5).await;
     wait_for_session_detail(&harness, &sid, "the failed utility call", |_| {
         utility_calls(&harness, "followups") == 1
     })
     .await;
 
     fs::remove_file(harness.root.join("utility-fails")).expect("let the utility cli work");
-    let last_turn = send_and_wait(&harness, &sid, 5).await;
+    let last_turn = send_and_wait(&harness, &sid, 6).await;
     let detail = wait_for_session_detail(&harness, &sid, "the follow-ups", |detail| {
         !followup_items(detail).is_empty()
     })
@@ -3731,7 +3897,7 @@ async fn followups_run_the_utility_cli_and_leave_the_turn_alone_when_off_failed_
         json!([{ "prompt": "Add one more test" }, { "prompt": "Update the guide" }])
     );
     assert_eq!(utility_calls(&harness, "followups"), 2);
-    assert_eq!(completed_turns(&detail), 5);
+    assert_eq!(completed_turns(&detail), 6);
 
     harness.shutdown().await;
 }

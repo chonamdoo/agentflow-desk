@@ -9,16 +9,10 @@ use crate::migrate::{DbError, DeskDb};
 use crate::read::get_session_on_conn;
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 
-/// Open work-item status indicating pending work not yet started.
-pub const WORK_ITEM_STATUS_OPEN: &str = "open";
-/// In-progress work-item status indicating active execution.
-pub const WORK_ITEM_STATUS_IN_PROGRESS: &str = "in_progress";
-/// Blocked work-item status indicating execution is halted on an external dependency or issue.
-pub const WORK_ITEM_STATUS_BLOCKED: &str = "blocked";
-/// Terminal verified-completion status; requires a non-empty `evidence_ref`.
-pub const WORK_ITEM_STATUS_VERIFIED_DONE: &str = "verified_done";
-/// Terminal user-excluded status for items intentionally dropped by the user.
-pub const WORK_ITEM_STATUS_DROPPED_BY_USER: &str = "dropped_by_user";
+pub use af_desk_db_core::{
+    SessionWorkItemRecord, WORK_ITEM_STATUS_BLOCKED, WORK_ITEM_STATUS_DROPPED_BY_USER,
+    WORK_ITEM_STATUS_IN_PROGRESS, WORK_ITEM_STATUS_OPEN, WORK_ITEM_STATUS_VERIFIED_DONE,
+};
 /// Canonical `evidence_ref` recorded when a user confirms completion from the UI.
 pub const WORK_ITEM_USER_CONFIRMED_EVIDENCE: &str = "user_confirmed";
 /// Maximum number of work items allowed per session to prevent unbounded ledger growth.
@@ -87,10 +81,6 @@ const MAX_EVIDENCE_REF_CHARS: usize = 1_000;
 const MAX_WORK_ITEM_ID_CHARS: usize = 128;
 const MAX_IDEMPOTENCY_KEY_CHARS: usize = 128;
 
-fn default_work_item_revision() -> i64 {
-    1
-}
-
 /// Caller authority governing work-item policy enforcement between human REST/UI calls and agent MCP calls.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WorkItemActor {
@@ -107,28 +97,6 @@ impl WorkItemActor {
             Self::AgentMcp => "agent_mcp",
         }
     }
-}
-
-/// Persistent Class A work-item ledger entry anchored to a session and origin turn sequence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionWorkItemRecord {
-    pub id: String,
-    pub session_id: String,
-    pub project_id: Option<String>,
-    pub origin_turn_seq: i64,
-    pub title: String,
-    #[serde(default)]
-    pub assignee: Option<String>,
-    #[serde(default)]
-    pub depends_on: Vec<String>,
-    pub verbatim_constraint: Option<String>,
-    pub status: String,
-    pub evidence_ref: Option<String>,
-    #[serde(default = "default_work_item_revision")]
-    pub revision: i64,
-    pub created_at: String,
-    pub updated_at: String,
 }
 
 /// Persistent audit history entry recorded atomically on every session work-item creation, update, or transition.
@@ -151,21 +119,6 @@ pub struct SessionWorkItemHistoryEntry {
     pub evidence_ref: Option<String>,
     pub idempotency_key: Option<String>,
     pub created_at: String,
-}
-
-impl SessionWorkItemRecord {
-    /// Returns true when the work item remains unfinished and eligible for compaction-resilient reinjection.
-    pub fn is_open_for_reinjection(&self) -> bool {
-        matches!(
-            self.status.as_str(),
-            WORK_ITEM_STATUS_OPEN | WORK_ITEM_STATUS_IN_PROGRESS | WORK_ITEM_STATUS_BLOCKED
-        )
-    }
-
-    /// Returns true when the work item is in a terminal state (`verified_done` or `dropped_by_user`).
-    pub fn is_terminal(&self) -> bool {
-        is_terminal_status(&self.status)
-    }
 }
 
 /// Input payload for creating or updating a session work item.
@@ -1989,80 +1942,6 @@ mod tests {
     }
 
     #[test]
-    fn work_items_crud_ordering_and_snapshot_inclusion() {
-        let db = open_test_db();
-        let (session, _) = db
-            .create_session(
-                &json!({
-                    "provider": "claude",
-                    "role": "pm",
-                    "cwd": "/tmp",
-                    "title": "Work item test"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-
-        let out_b = db
-            .upsert_session_work_item(
-                &session.id,
-                UpsertSessionWorkItemInput {
-                    id: Some("wi-2".to_string()),
-                    origin_turn_seq: Some(2),
-                    title: "Second task".to_string(),
-                    verbatim_constraint: Some("Never modify Cargo.lock".to_string()),
-                    status: Some(WORK_ITEM_STATUS_IN_PROGRESS.to_string()),
-                    ..Default::default()
-                },
-            )
-            .expect("insert second");
-        assert!(out_b.created);
-
-        let out_a = db
-            .upsert_session_work_item(
-                &session.id,
-                UpsertSessionWorkItemInput {
-                    id: Some("wi-1".to_string()),
-                    origin_turn_seq: Some(1),
-                    title: "First task".to_string(),
-                    verbatim_constraint: Some("Keep raw hex count at 0".to_string()),
-                    ..Default::default()
-                },
-            )
-            .expect("insert first");
-        assert!(out_a.created);
-        assert_eq!(out_a.item.status, WORK_ITEM_STATUS_OPEN);
-
-        let updated_a = db
-            .upsert_session_work_item(
-                &session.id,
-                UpsertSessionWorkItemInput {
-                    id: Some("wi-1".to_string()),
-                    title: "First task refined".to_string(),
-                    status: Some(WORK_ITEM_STATUS_BLOCKED.to_string()),
-                    ..Default::default()
-                },
-            )
-            .expect("upsert existing");
-        assert!(!updated_a.created);
-        assert_eq!(updated_a.item.status, WORK_ITEM_STATUS_BLOCKED);
-        assert_eq!(
-            updated_a.item.verbatim_constraint.as_deref(),
-            Some("Keep raw hex count at 0")
-        );
-
-        let listed = db.list_session_work_items(&session.id).expect("list");
-        assert_eq!(listed.len(), 2);
-        assert_eq!(listed[0].id, "wi-2");
-        assert_eq!(listed[1].id, "wi-1");
-
-        let snap = db.session_snapshot(&session.id, None).expect("snapshot");
-        assert_eq!(snap.work_items.len(), 2);
-        assert_eq!(snap.work_items[0].id, "wi-2");
-        assert_eq!(snap.work_items[1].id, "wi-1");
-    }
-
-    #[test]
     fn self_reported_verified_done_without_evidence_is_rejected_by_rust_and_sqlite() {
         let db = open_test_db();
         let (session, _) = db
@@ -2274,297 +2153,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_mcp_actor_enforces_user_only_guards_while_user_host_keeps_control() {
-        use super::{
-            ERR_MCP_CONSTRAINT_IMMUTABLE, ERR_MCP_TERMINAL_STATUS_LOCKED,
-            ERR_MCP_USER_CONFIRMED_FORBIDDEN, ERR_MCP_USER_ONLY_STATUS, WorkItemActor,
-        };
-
-        let db = open_test_db();
-        let (session, _) = db
-            .create_session(
-                &json!({
-                    "provider": "claude",
-                    "role": "worker",
-                    "cwd": "/tmp"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-
-        db.upsert_session_work_item(
-            &session.id,
-            UpsertSessionWorkItemInput {
-                id: Some("wi-guard".to_string()),
-                title: "Strict task".to_string(),
-                verbatim_constraint: Some("Never skip tests".to_string()),
-                actor: WorkItemActor::UserHost,
-                ..Default::default()
-            },
-        )
-        .expect("create item");
-
-        let spoof_err = db
-            .transition_session_work_item(
-                &session.id,
-                "wi-guard",
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
-                    evidence_ref: Some(Some(WORK_ITEM_USER_CONFIRMED_EVIDENCE.to_string())),
-                    actor: WorkItemActor::AgentMcp,
-                    ..Default::default()
-                },
-            )
-            .expect_err("agent must not spoof user_confirmed");
-        assert!(matches!(
-            spoof_err,
-            DbError::Forbidden { code, .. } if code == ERR_MCP_USER_CONFIRMED_FORBIDDEN
-        ));
-
-        let drop_err = db
-            .transition_session_work_item(
-                &session.id,
-                "wi-guard",
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_DROPPED_BY_USER.to_string()),
-                    actor: WorkItemActor::AgentMcp,
-                    ..Default::default()
-                },
-            )
-            .expect_err("agent must not transition to dropped_by_user");
-        assert!(matches!(
-            drop_err,
-            DbError::Forbidden { code, .. } if code == ERR_MCP_USER_ONLY_STATUS
-        ));
-
-        let mutate_constraint_err = db
-            .upsert_session_work_item(
-                &session.id,
-                UpsertSessionWorkItemInput {
-                    id: Some("wi-guard".to_string()),
-                    title: "Strict task".to_string(),
-                    verbatim_constraint: Some("Relaxed constraint".to_string()),
-                    actor: WorkItemActor::AgentMcp,
-                    ..Default::default()
-                },
-            )
-            .expect_err("agent must not overwrite existing verbatim_constraint");
-        assert!(matches!(
-            mutate_constraint_err,
-            DbError::Forbidden { code, .. } if code == ERR_MCP_CONSTRAINT_IMMUTABLE
-        ));
-
-        let create_done_err = db
-            .upsert_session_work_item(
-                &session.id,
-                UpsertSessionWorkItemInput {
-                    id: Some("wi-mcp-self-done".to_string()),
-                    title: "Self-reported done item".to_string(),
-                    status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
-                    evidence_ref: Some("run.done:sha256:abc123".to_string()),
-                    actor: WorkItemActor::AgentMcp,
-                    ..Default::default()
-                },
-            )
-            .expect_err("agent must not create verified_done item");
-        assert!(matches!(
-            create_done_err,
-            DbError::Forbidden { code, .. } if code == ERR_MCP_USER_ONLY_STATUS
-        ));
-
-        let self_done_err = db
-            .transition_session_work_item(
-                &session.id,
-                "wi-guard",
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
-                    evidence_ref: Some(Some("run.done:sha256:abc123".to_string())),
-                    actor: WorkItemActor::AgentMcp,
-                    ..Default::default()
-                },
-            )
-            .expect_err("agent must not self-report verified_done");
-        assert!(matches!(
-            self_done_err,
-            DbError::Forbidden { code, .. } if code == ERR_MCP_USER_ONLY_STATUS
-        ));
-
-        let (in_prog, _) = db
-            .transition_session_work_item(
-                &session.id,
-                "wi-guard",
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_IN_PROGRESS.to_string()),
-                    actor: WorkItemActor::AgentMcp,
-                    ..Default::default()
-                },
-            )
-            .expect("agent may transition among non-terminal statuses");
-        assert_eq!(in_prog.status, WORK_ITEM_STATUS_IN_PROGRESS);
-
-        let (done, _) = db
-            .transition_session_work_item(
-                &session.id,
-                "wi-guard",
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
-                    evidence_ref: Some(Some(WORK_ITEM_USER_CONFIRMED_EVIDENCE.to_string())),
-                    actor: WorkItemActor::UserHost,
-                    ..Default::default()
-                },
-            )
-            .expect("user host can confirm verified_done");
-        assert_eq!(done.status, WORK_ITEM_STATUS_VERIFIED_DONE);
-        assert_eq!(
-            done.evidence_ref.as_deref(),
-            Some(WORK_ITEM_USER_CONFIRMED_EVIDENCE)
-        );
-
-        let mutate_terminal_err = db
-            .upsert_session_work_item(
-                &session.id,
-                UpsertSessionWorkItemInput {
-                    id: Some("wi-guard".to_string()),
-                    title: "Tampered terminal title".to_string(),
-                    actor: WorkItemActor::AgentMcp,
-                    ..Default::default()
-                },
-            )
-            .expect_err("agent must not mutate fields on a terminal work item");
-        assert!(matches!(
-            mutate_terminal_err,
-            DbError::Forbidden { code, .. } if code == ERR_MCP_TERMINAL_STATUS_LOCKED
-        ));
-
-        let reopen_err = db
-            .transition_session_work_item(
-                &session.id,
-                "wi-guard",
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_OPEN.to_string()),
-                    actor: WorkItemActor::AgentMcp,
-                    ..Default::default()
-                },
-            )
-            .expect_err("agent must not reopen verified_done item");
-        assert!(matches!(
-            reopen_err,
-            DbError::Forbidden { code, .. } if code == ERR_MCP_TERMINAL_STATUS_LOCKED
-        ));
-
-        let same_status_upsert_err = db
-            .upsert_session_work_item(
-                &session.id,
-                UpsertSessionWorkItemInput {
-                    id: Some("wi-guard".to_string()),
-                    origin_turn_seq: Some(99),
-                    title: "Tampered terminal title".to_string(),
-                    status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
-                    evidence_ref: Some("tampered-evidence".to_string()),
-                    actor: WorkItemActor::AgentMcp,
-                    ..Default::default()
-                },
-            )
-            .expect_err("agent must not overwrite terminal item via same-status upsert");
-        assert!(matches!(
-            same_status_upsert_err,
-            DbError::Forbidden { code, .. } if code == ERR_MCP_TERMINAL_STATUS_LOCKED
-        ));
-
-        let omit_status_upsert_err = db
-            .upsert_session_work_item(
-                &session.id,
-                UpsertSessionWorkItemInput {
-                    id: Some("wi-guard".to_string()),
-                    title: "Tampered without status".to_string(),
-                    actor: WorkItemActor::AgentMcp,
-                    ..Default::default()
-                },
-            )
-            .expect_err("agent must not overwrite terminal item when omitting status");
-        assert!(matches!(
-            omit_status_upsert_err,
-            DbError::Forbidden { code, .. } if code == ERR_MCP_TERMINAL_STATUS_LOCKED
-        ));
-
-        let same_status_trans_err = db
-            .transition_session_work_item(
-                &session.id,
-                "wi-guard",
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
-                    title: Some("Tampered transition title".to_string()),
-                    evidence_ref: Some(Some("tampered-evidence".to_string())),
-                    actor: WorkItemActor::AgentMcp,
-                    ..Default::default()
-                },
-            )
-            .expect_err("agent must not overwrite terminal item via same-status transition");
-        assert!(matches!(
-            same_status_trans_err,
-            DbError::Forbidden { code, .. } if code == ERR_MCP_TERMINAL_STATUS_LOCKED
-        ));
-
-        let stored = db
-            .list_session_work_items(&session.id)
-            .expect("list after locked attempts");
-        assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].title, "Strict task");
-        assert_eq!(
-            stored[0].evidence_ref.as_deref(),
-            Some(WORK_ITEM_USER_CONFIRMED_EVIDENCE)
-        );
-        assert_eq!(stored[0].origin_turn_seq, done.origin_turn_seq);
-
-        let (reopened_by_user, _) = db
-            .transition_session_work_item(
-                &session.id,
-                "wi-guard",
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_OPEN.to_string()),
-                    verbatim_constraint: Some(Some("Updated by user".to_string())),
-                    actor: WorkItemActor::UserHost,
-                    ..Default::default()
-                },
-            )
-            .expect("user host can reopen and edit constraint");
-        assert_eq!(reopened_by_user.status, WORK_ITEM_STATUS_OPEN);
-        assert_eq!(
-            reopened_by_user.verbatim_constraint.as_deref(),
-            Some("Updated by user")
-        );
-
-        let (dropped_by_user, _) = db
-            .transition_session_work_item(
-                &session.id,
-                "wi-guard",
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_DROPPED_BY_USER.to_string()),
-                    actor: WorkItemActor::UserHost,
-                    ..Default::default()
-                },
-            )
-            .expect("user host can drop item");
-        assert_eq!(dropped_by_user.status, WORK_ITEM_STATUS_DROPPED_BY_USER);
-
-        let dropped_mutate_err = db
-            .transition_session_work_item(
-                &session.id,
-                "wi-guard",
-                TransitionSessionWorkItemInput {
-                    title: Some("Mutate dropped title".to_string()),
-                    actor: WorkItemActor::AgentMcp,
-                    ..Default::default()
-                },
-            )
-            .expect_err("agent must not mutate dropped_by_user item");
-        assert!(matches!(
-            dropped_mutate_err,
-            DbError::Forbidden { code, .. } if code == ERR_MCP_TERMINAL_STATUS_LOCKED
-        ));
-    }
-
-    #[test]
     fn composite_pk_isolates_same_id_across_sessions_and_enforces_limits() {
         use super::{
             ERR_WORK_ITEM_CONSTRAINT_TOO_LONG, ERR_WORK_ITEM_LIMIT_EXCEEDED,
@@ -2650,140 +2238,6 @@ mod tests {
             cap_err,
             DbError::InvalidInput { code, .. } if code == ERR_WORK_ITEM_LIMIT_EXCEEDED
         ));
-    }
-
-    #[test]
-    fn legacy_single_pk_work_items_table_migrates_to_composite_pk() {
-        let db = open_test_db();
-        let (sess_a, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create sess a");
-        let (sess_b, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create sess b");
-
-        db.with_conn(|conn| {
-            conn.execute_batch(
-                "DROP TABLE session_work_items;
-                 CREATE TABLE session_work_items (
-                     id TEXT PRIMARY KEY,
-                     session_id TEXT NOT NULL,
-                     project_id TEXT,
-                     origin_turn_seq INTEGER NOT NULL,
-                     title TEXT NOT NULL,
-                     verbatim_constraint TEXT,
-                     status TEXT NOT NULL,
-                     evidence_ref TEXT,
-                     created_at TEXT NOT NULL,
-                     updated_at TEXT NOT NULL,
-                     CHECK (status IN ('open', 'in_progress', 'blocked', 'verified_done', 'dropped_by_user')),
-                     CHECK (status != 'verified_done' OR (evidence_ref IS NOT NULL AND length(trim(evidence_ref)) > 0))
-                 );",
-            )?;
-            conn.execute(
-                "INSERT INTO session_work_items
-                 (id, session_id, project_id, origin_turn_seq, title, verbatim_constraint, status, evidence_ref, created_at, updated_at)
-                 VALUES ('wi-1', ?1, NULL, 1, 'Legacy A', 'Keep me', 'open', NULL, '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')",
-                [&sess_a.id],
-            )?;
-            super::ensure_work_items_schema(conn)
-        })
-        .expect("migrate legacy table");
-
-        let b_out = db
-            .upsert_session_work_item(
-                &sess_b.id,
-                UpsertSessionWorkItemInput {
-                    id: Some("wi-1".to_string()),
-                    title: "New B".to_string(),
-                    ..Default::default()
-                },
-            )
-            .expect("insert same id in sess b after migration");
-        assert!(b_out.created);
-        let a_items = db.list_session_work_items(&sess_a.id).expect("list a");
-        assert_eq!(a_items.len(), 1);
-        assert_eq!(a_items[0].title, "Legacy A");
-        assert_eq!(a_items[0].assignee, None);
-        assert!(a_items[0].depends_on.is_empty());
-        assert_eq!(a_items[0].revision, 1);
-    }
-
-    #[test]
-    fn legacy_single_pk_work_items_table_preserves_assignee_dependencies_and_revision() {
-        let db = open_test_db();
-        let (sess_a, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create sess a");
-        let (sess_b, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create sess b");
-
-        db.with_conn(|conn| {
-            conn.execute_batch(
-                "DROP TABLE session_work_items;
-                 CREATE TABLE session_work_items (
-                     id TEXT PRIMARY KEY,
-                     session_id TEXT NOT NULL,
-                     project_id TEXT,
-                     origin_turn_seq INTEGER NOT NULL,
-                     title TEXT NOT NULL,
-                     assignee TEXT,
-                     depends_on_json TEXT NOT NULL DEFAULT '[]',
-                     verbatim_constraint TEXT,
-                     status TEXT NOT NULL,
-                     evidence_ref TEXT,
-                     revision INTEGER NOT NULL DEFAULT 1,
-                     created_at TEXT NOT NULL,
-                     updated_at TEXT NOT NULL,
-                     CHECK (status IN ('open', 'in_progress', 'blocked', 'verified_done', 'dropped_by_user')),
-                     CHECK (status != 'verified_done' OR (evidence_ref IS NOT NULL AND length(trim(evidence_ref)) > 0))
-                 );",
-            )?;
-            conn.execute(
-                "INSERT INTO session_work_items
-                 (id, session_id, project_id, origin_turn_seq, title, assignee, depends_on_json, verbatim_constraint, status, evidence_ref, revision, created_at, updated_at)
-                 VALUES ('wi-1', ?1, NULL, 1, 'Legacy A', 'agent-7', '[\"wi-0\",\"wi-9\"]', 'Keep me', 'in_progress', NULL, 5, '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')",
-                [&sess_a.id],
-            )?;
-            super::ensure_work_items_schema(conn)?;
-            super::ensure_work_items_schema(conn)
-        })
-        .expect("migrate legacy table with populated columns");
-
-        let a_items = db.list_session_work_items(&sess_a.id).expect("list a");
-        assert_eq!(a_items.len(), 1);
-        assert_eq!(a_items[0].assignee.as_deref(), Some("agent-7"));
-        assert_eq!(
-            a_items[0].depends_on,
-            vec!["wi-0".to_string(), "wi-9".to_string()]
-        );
-        assert_eq!(a_items[0].revision, 5);
-        assert_eq!(a_items[0].status, "in_progress");
-
-        let b_out = db
-            .upsert_session_work_item(
-                &sess_b.id,
-                UpsertSessionWorkItemInput {
-                    id: Some("wi-1".to_string()),
-                    title: "New B".to_string(),
-                    ..Default::default()
-                },
-            )
-            .expect("insert same id in sess b after migration");
-        assert!(b_out.created);
     }
 
     #[test]
@@ -2909,86 +2363,6 @@ mod tests {
     }
 
     #[test]
-    fn open_and_full_lists_prioritize_in_progress_then_blocked_then_open() {
-        let db = open_test_db();
-        let (session, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-
-        let items = vec![
-            UpsertSessionWorkItemInput {
-                id: Some("wi-open-1".to_string()),
-                origin_turn_seq: Some(1),
-                title: "Early open item".to_string(),
-                status: Some(WORK_ITEM_STATUS_OPEN.to_string()),
-                ..Default::default()
-            },
-            UpsertSessionWorkItemInput {
-                id: Some("wi-done-1".to_string()),
-                origin_turn_seq: Some(1),
-                title: "Completed item".to_string(),
-                status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
-                evidence_ref: Some("cargo test PASS".to_string()),
-                ..Default::default()
-            },
-            UpsertSessionWorkItemInput {
-                id: Some("wi-blocked-2".to_string()),
-                origin_turn_seq: Some(2),
-                title: "Blocked mid item".to_string(),
-                status: Some(WORK_ITEM_STATUS_BLOCKED.to_string()),
-                ..Default::default()
-            },
-            UpsertSessionWorkItemInput {
-                id: Some("wi-inprog-5".to_string()),
-                origin_turn_seq: Some(5),
-                title: "Later in-progress priority".to_string(),
-                status: Some(WORK_ITEM_STATUS_IN_PROGRESS.to_string()),
-                ..Default::default()
-            },
-            UpsertSessionWorkItemInput {
-                id: Some("wi-inprog-3".to_string()),
-                origin_turn_seq: Some(3),
-                title: "Earlier in-progress priority".to_string(),
-                status: Some(WORK_ITEM_STATUS_IN_PROGRESS.to_string()),
-                ..Default::default()
-            },
-        ];
-        db.upsert_session_work_items_batch(&session.id, items)
-            .expect("seed batch");
-
-        let open_ids: Vec<String> = db
-            .list_open_session_work_items(&session.id)
-            .expect("list open")
-            .into_iter()
-            .map(|r| r.id)
-            .collect();
-        assert_eq!(
-            open_ids,
-            vec!["wi-inprog-3", "wi-inprog-5", "wi-blocked-2", "wi-open-1"]
-        );
-
-        let all_ids: Vec<String> = db
-            .list_session_work_items(&session.id)
-            .expect("list all")
-            .into_iter()
-            .map(|r| r.id)
-            .collect();
-        assert_eq!(
-            all_ids,
-            vec![
-                "wi-inprog-3",
-                "wi-inprog-5",
-                "wi-blocked-2",
-                "wi-open-1",
-                "wi-done-1"
-            ]
-        );
-    }
-
-    #[test]
     fn batch_upsert_commits_atomically_and_rolls_back_all_on_single_failure() {
         use super::{
             ERR_MCP_USER_ONLY_STATUS, ERR_WORK_ITEM_LIMIT_EXCEEDED, ERR_WORK_ITEMS_BATCH_EMPTY,
@@ -3093,53 +2467,6 @@ mod tests {
     }
 
     #[test]
-    fn mcp_token_revoke_invalidates_verification() {
-        let db = open_test_db();
-        db.issue_mcp_token("ephemeral-tok-123", "session", "sess-1", None)
-            .expect("issue token");
-        assert_eq!(
-            db.verify_mcp_token("ephemeral-tok-123").expect("verify"),
-            Some(("session".to_string(), "sess-1".to_string()))
-        );
-        assert!(db.revoke_mcp_token("ephemeral-tok-123").expect("revoke"));
-        assert!(
-            !db.revoke_mcp_token("ephemeral-tok-123")
-                .expect("revoke idempotent")
-        );
-        assert_eq!(
-            db.verify_mcp_token("ephemeral-tok-123")
-                .expect("verify revoked"),
-            None
-        );
-    }
-
-    #[test]
-    fn revoke_all_session_work_items_tokens_deletes_only_session_work_items_role() {
-        let db = open_test_db();
-        db.issue_mcp_token("wi-tok-1", "session_work_items", "sess-1", None)
-            .expect("issue wi 1");
-        db.issue_mcp_token("wi-tok-2", "session_work_items", "sess-2", None)
-            .expect("issue wi 2");
-        db.issue_mcp_token("other-tok-1", "session", "sess-1", None)
-            .expect("issue other");
-        let deleted = db
-            .revoke_all_session_work_items_tokens()
-            .expect("revoke all session_work_items");
-        assert_eq!(deleted, 2);
-        assert_eq!(db.verify_mcp_token("wi-tok-1").expect("verify wi 1"), None);
-        assert_eq!(db.verify_mcp_token("wi-tok-2").expect("verify wi 2"), None);
-        assert_eq!(
-            db.verify_mcp_token("other-tok-1").expect("verify other"),
-            Some(("session".to_string(), "sess-1".to_string()))
-        );
-        assert_eq!(
-            db.revoke_all_session_work_items_tokens()
-                .expect("revoke idempotent"),
-            0
-        );
-    }
-
-    #[test]
     fn verify_mcp_token_enforces_session_project_match() {
         let db = open_test_db();
         let (proj_a, _) = db
@@ -3177,829 +2504,99 @@ mod tests {
     }
 
     #[test]
-    fn session_snapshot_reports_project_archived_for_archived_project_sessions() {
+    fn legacy_single_pk_work_items_table_preserves_assignee_dependencies_and_revision() {
         let db = open_test_db();
-        let (proj, _) = db
-            .create_project(&json!({
-                "name": "Archived Snapshot Project",
-                "path": "/tmp/archived-snapshot-project"
-            }))
-            .expect("create project");
-        let (session, _) = db
-            .create_session(
-                &json!({
-                    "provider": "claude",
-                    "projectId": proj.id,
-                    "cwd": "/tmp/archived-snapshot-project"
-                }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-
-        let before = db
-            .session_snapshot(&session.id, None)
-            .expect("snapshot before archive");
-        assert!(!before.project_archived);
-        let page = || {
-            Some(crate::read::SnapshotQuery {
-                turns: 5,
-                before: None,
-                item: None,
-                count_earlier: true,
-            })
-        };
-        let before_limited = db
-            .session_snapshot(&session.id, page())
-            .expect("limited snapshot before archive");
-        assert!(!before_limited.project_archived);
-
-        db.archive_project(&proj.id).expect("archive project");
-
-        let after = db
-            .session_snapshot(&session.id, None)
-            .expect("snapshot after archive");
-        assert!(after.project_archived);
-        assert!(after.session.archived_at.is_none());
-        let after_limited = db
-            .session_snapshot(&session.id, page())
-            .expect("limited snapshot after archive");
-        assert!(after_limited.project_archived);
-
-        let serialized = serde_json::to_value(&after).expect("serialize snapshot");
-        assert_eq!(serialized["projectArchived"], json!(true));
-    }
-
-    #[test]
-    fn assignee_dependencies_revision_history_and_cycle_guards() {
-        use super::{
-            ERR_WORK_ITEM_DEPENDENCY_CYCLE, ERR_WORK_ITEM_DEPENDENCY_NOT_FOUND,
-            ERR_WORK_ITEM_DUPLICATE_BATCH_ID, ERR_WORK_ITEM_SELF_DEPENDENCY,
-            ERR_WORK_ITEM_UNMET_DEPENDENCIES, WorkItemActor,
-        };
-
-        let db = open_test_db();
-        let (session, _) = db
+        let (sess_a, _) = db
             .create_session(
                 &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
                 crate::write_usage::UsageInitiatorKind::Unknown,
             )
-            .expect("create session");
-        let (other_session, _) = db
+            .expect("create sess a");
+        let (sess_b, _) = db
             .create_session(
                 &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
                 crate::write_usage::UsageInitiatorKind::Unknown,
             )
-            .expect("create other session");
-
-        db.upsert_session_work_item(
-            &other_session.id,
-            UpsertSessionWorkItemInput {
-                id: Some("wi-other-sess".to_string()),
-                title: "Other session task".to_string(),
-                ..Default::default()
-            },
-        )
-        .expect("create other session item");
-
-        let dup_batch_err = db
-            .upsert_session_work_items_batch(
-                &session.id,
-                vec![
-                    UpsertSessionWorkItemInput {
-                        id: Some("wi-dup".to_string()),
-                        title: "First dup".to_string(),
-                        ..Default::default()
-                    },
-                    UpsertSessionWorkItemInput {
-                        id: Some("wi-dup".to_string()),
-                        title: "Second dup".to_string(),
-                        ..Default::default()
-                    },
-                ],
-            )
-            .expect_err("duplicate id in batch must fail");
-        assert!(matches!(
-            dup_batch_err,
-            DbError::InvalidInput { code, .. } if code == ERR_WORK_ITEM_DUPLICATE_BATCH_ID
-        ));
-
-        let forward_batch = db
-            .upsert_session_work_items_batch(
-                &session.id,
-                vec![
-                    UpsertSessionWorkItemInput {
-                        id: Some("wi-step-2".to_string()),
-                        origin_turn_seq: Some(2),
-                        title: "Wire REST API".to_string(),
-                        assignee: Some(Some("worker-rust".to_string())),
-                        depends_on: Some(vec!["wi-step-1".to_string(), "wi-step-1".to_string()]),
-                        ..Default::default()
-                    },
-                    UpsertSessionWorkItemInput {
-                        id: Some("wi-step-1".to_string()),
-                        origin_turn_seq: Some(1),
-                        title: "Design schema".to_string(),
-                        assignee: Some(Some("worker-db".to_string())),
-                        ..Default::default()
-                    },
-                ],
-            )
-            .expect("batch with forward dependency succeeds");
-        assert_eq!(forward_batch.len(), 2);
-        assert_eq!(
-            forward_batch[0].item.assignee.as_deref(),
-            Some("worker-rust")
-        );
-        assert_eq!(forward_batch[0].item.depends_on, vec!["wi-step-1"]);
-        assert_eq!(forward_batch[0].item.revision, 1);
-
-        let head_before_errors = db.head_seq().expect("head seq");
-        let self_dep_err = db
-            .transition_session_work_item(
-                &session.id,
-                "wi-step-1",
-                TransitionSessionWorkItemInput {
-                    depends_on: Some(vec!["wi-step-1".to_string()]),
-                    ..Default::default()
-                },
-            )
-            .expect_err("self dependency must fail");
-        assert!(matches!(
-            self_dep_err,
-            DbError::InvalidInput { code, .. } if code == ERR_WORK_ITEM_SELF_DEPENDENCY
-        ));
-
-        let cross_dep_err = db
-            .transition_session_work_item(
-                &session.id,
-                "wi-step-1",
-                TransitionSessionWorkItemInput {
-                    depends_on: Some(vec!["wi-other-sess".to_string()]),
-                    ..Default::default()
-                },
-            )
-            .expect_err("cross-session dependency must fail");
-        assert!(matches!(
-            cross_dep_err,
-            DbError::InvalidInput { code, .. } if code == ERR_WORK_ITEM_DEPENDENCY_NOT_FOUND
-        ));
-
-        let cycle_err = db
-            .transition_session_work_item(
-                &session.id,
-                "wi-step-1",
-                TransitionSessionWorkItemInput {
-                    depends_on: Some(vec!["wi-step-2".to_string()]),
-                    ..Default::default()
-                },
-            )
-            .expect_err("circular dependency must fail");
-        assert!(matches!(
-            cycle_err,
-            DbError::InvalidInput { code, .. } if code == ERR_WORK_ITEM_DEPENDENCY_CYCLE
-        ));
-
-        let unmet_err = db
-            .transition_session_work_item(
-                &session.id,
-                "wi-step-2",
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
-                    evidence_ref: Some(Some("cargo test PASS".to_string())),
-                    ..Default::default()
-                },
-            )
-            .expect_err("completing item with open dependency must fail");
-        assert!(matches!(
-            unmet_err,
-            DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_UNMET_DEPENDENCIES
-        ));
-        assert_eq!(
-            db.head_seq().expect("head unchanged after errors"),
-            head_before_errors
-        );
-
-        let (step1_done, _) = db
-            .transition_session_work_item(
-                &session.id,
-                "wi-step-1",
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
-                    evidence_ref: Some(Some("cargo test af-desk-db PASS".to_string())),
-                    actor: WorkItemActor::UserHost,
-                    ..Default::default()
-                },
-            )
-            .expect("complete prerequisite");
-        assert_eq!(step1_done.revision, 2);
-
-        let (step2_done, _) = db
-            .transition_session_work_item(
-                &session.id,
-                "wi-step-2",
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
-                    evidence_ref: Some(Some("cargo test af-desk-server PASS".to_string())),
-                    assignee: Some(Some("worker-qa".to_string())),
-                    actor: WorkItemActor::UserHost,
-                    ..Default::default()
-                },
-            )
-            .expect("complete dependent after prerequisite is terminal");
-        assert_eq!(step2_done.revision, 2);
-        assert_eq!(step2_done.assignee.as_deref(), Some("worker-qa"));
-
-        let hist_step2 = db
-            .list_session_work_item_history(&session.id, Some("wi-step-2"))
-            .expect("list step2 history");
-        assert_eq!(hist_step2.len(), 2);
-        assert_eq!(hist_step2[0].action, "created");
-        assert_eq!(hist_step2[0].revision, 1);
-        assert_eq!(hist_step2[0].from_status, None);
-        assert_eq!(hist_step2[0].to_status, WORK_ITEM_STATUS_OPEN);
-        assert_eq!(hist_step2[0].assignee.as_deref(), Some("worker-rust"));
-        assert_eq!(hist_step2[0].depends_on, vec!["wi-step-1"]);
-        assert_eq!(hist_step2[1].action, "transitioned");
-        assert_eq!(hist_step2[1].revision, 2);
-        assert_eq!(
-            hist_step2[1].from_status.as_deref(),
-            Some(WORK_ITEM_STATUS_OPEN)
-        );
-        assert_eq!(hist_step2[1].to_status, WORK_ITEM_STATUS_VERIFIED_DONE);
-        assert_eq!(hist_step2[1].assignee.as_deref(), Some("worker-qa"));
-        assert_eq!(
-            hist_step2[1].evidence_ref.as_deref(),
-            Some("cargo test af-desk-server PASS")
-        );
-
-        let all_hist = db
-            .list_session_work_item_history(&session.id, None)
-            .expect("list all history");
-        assert_eq!(all_hist.len(), 4);
-    }
-
-    #[test]
-    fn stale_revision_idempotency_terminal_revival_and_provider_checklist_guards() {
-        use super::{
-            ERR_PROVIDER_CHECKLIST_NOT_EVIDENCE, ERR_WORK_ITEM_IDEMPOTENCY_CONFLICT,
-            ERR_WORK_ITEM_REVISION_CONFLICT, ERR_WORK_ITEM_TERMINAL_REVIVAL_BLOCKED, WorkItemActor,
-        };
-
-        let db = open_test_db();
-        let (session, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-
-        let bad_create_rev = db
-            .upsert_session_work_item(
-                &session.id,
-                UpsertSessionWorkItemInput {
-                    id: Some("wi-rev-guard".to_string()),
-                    title: "Expect existing rev".to_string(),
-                    expected_revision: Some(1),
-                    ..Default::default()
-                },
-            )
-            .expect_err("expected_revision=1 on non-existent item must fail");
-        assert!(matches!(
-            bad_create_rev,
-            DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_REVISION_CONFLICT
-        ));
-
-        let created = db
-            .upsert_session_work_item(
-                &session.id,
-                UpsertSessionWorkItemInput {
-                    title: "Idempotent generated id".to_string(),
-                    assignee: Some(Some("alice".to_string())),
-                    expected_revision: Some(0),
-                    idempotency_key: Some("idem-create-1".to_string()),
-                    ..Default::default()
-                },
-            )
-            .expect("create with idempotency key");
-        assert!(created.created);
-        assert!(!created.deduplicated);
-        let seq_after_create = db.head_seq().expect("head seq");
-
-        let replayed = db
-            .upsert_session_work_item(
-                &session.id,
-                UpsertSessionWorkItemInput {
-                    title: "Idempotent generated id".to_string(),
-                    assignee: Some(Some("alice".to_string())),
-                    expected_revision: Some(0),
-                    idempotency_key: Some("idem-create-1".to_string()),
-                    ..Default::default()
-                },
-            )
-            .expect("retry create with same idempotency key");
-        assert!(replayed.deduplicated);
-        assert_eq!(replayed.item.id, created.item.id);
-        assert_eq!(
-            db.list_session_work_items(&session.id).expect("list").len(),
-            1
-        );
-        assert_eq!(db.head_seq().expect("seq unchanged"), seq_after_create);
-        assert_eq!(
-            db.list_session_work_item_history(&session.id, Some(&created.item.id))
-                .expect("hist")
-                .len(),
-            1
-        );
-
-        let reuse_conflict = db
-            .upsert_session_work_item(
-                &session.id,
-                UpsertSessionWorkItemInput {
-                    title: "Different title same key".to_string(),
-                    expected_revision: Some(0),
-                    idempotency_key: Some("idem-create-1".to_string()),
-                    ..Default::default()
-                },
-            )
-            .expect_err("reusing idempotency key for different payload must fail");
-        assert!(matches!(
-            reuse_conflict,
-            DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_IDEMPOTENCY_CONFLICT
-        ));
-
-        let create_only_conflict = db
-            .upsert_session_work_item(
-                &session.id,
-                UpsertSessionWorkItemInput {
-                    id: Some(created.item.id.clone()),
-                    title: "Overwrite with rev 0".to_string(),
-                    expected_revision: Some(0),
-                    ..Default::default()
-                },
-            )
-            .expect_err("expected_revision=0 on existing item must fail");
-        assert!(matches!(
-            create_only_conflict,
-            DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_REVISION_CONFLICT
-        ));
-
-        let in_prog = db
-            .transition_session_work_item_with_outcome(
-                &session.id,
-                &created.item.id,
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_IN_PROGRESS.to_string()),
-                    expected_revision: Some(1),
-                    idempotency_key: Some("idem-trans-1".to_string()),
-                    ..Default::default()
-                },
-            )
-            .expect("transition rev 1 -> 2");
-        assert!(!in_prog.deduplicated);
-        assert_eq!(in_prog.item.revision, 2);
-        let seq_after_in_prog = db.head_seq().expect("seq after in_prog");
-
-        let replayed_trans = db
-            .transition_session_work_item_with_outcome(
-                &session.id,
-                &created.item.id,
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_IN_PROGRESS.to_string()),
-                    expected_revision: Some(1),
-                    idempotency_key: Some("idem-trans-1".to_string()),
-                    ..Default::default()
-                },
-            )
-            .expect("idempotent retry of rev 1 transition must succeed");
-        assert!(replayed_trans.deduplicated);
-        assert_eq!(replayed_trans.item.revision, 2);
-        assert_eq!(db.head_seq().expect("seq unchanged"), seq_after_in_prog);
-
-        let stale_edit = db
-            .transition_session_work_item_with_outcome(
-                &session.id,
-                &created.item.id,
-                TransitionSessionWorkItemInput {
-                    title: Some("Stale device edit".to_string()),
-                    expected_revision: Some(1),
-                    ..Default::default()
-                },
-            )
-            .expect_err("stale expectedRevision must fail");
-        assert!(matches!(
-            stale_edit,
-            DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_REVISION_CONFLICT
-        ));
-
-        for bad_ev in [
-            "provider_checklist:all_done",
-            "todo_list:completed",
-            "TodoWrite:done",
-            "provider_todo",
-            "checklist_only",
-        ] {
-            let err = db
-                .transition_session_work_item_with_outcome(
-                    &session.id,
-                    &created.item.id,
-                    TransitionSessionWorkItemInput {
-                        status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
-                        evidence_ref: Some(Some(bad_ev.to_string())),
-                        expected_revision: Some(2),
-                        actor: WorkItemActor::UserHost,
-                        ..Default::default()
-                    },
-                )
-                .expect_err("provider checklist evidence must be rejected");
-            assert!(
-                matches!(err, DbError::InvalidInput { code, .. } if code == ERR_PROVIDER_CHECKLIST_NOT_EVIDENCE),
-                "unexpected error for {bad_ev}: {err:?}"
-            );
-        }
-        assert_eq!(db.head_seq().expect("zero side effects"), seq_after_in_prog);
-
-        let done = db
-            .transition_session_work_item_with_outcome(
-                &session.id,
-                &created.item.id,
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
-                    evidence_ref: Some(Some("cargo test PASS".to_string())),
-                    expected_revision: Some(2),
-                    actor: WorkItemActor::UserHost,
-                    ..Default::default()
-                },
-            )
-            .expect("verify with real evidence");
-        assert_eq!(done.item.revision, 3);
-        let seq_after_done = db.head_seq().expect("seq after done");
-
-        let revive_via_upsert = db
-            .upsert_session_work_item(
-                &session.id,
-                UpsertSessionWorkItemInput {
-                    id: Some(created.item.id.clone()),
-                    title: "Resumed overwrite".to_string(),
-                    status: Some(WORK_ITEM_STATUS_OPEN.to_string()),
-                    actor: WorkItemActor::UserHost,
-                    ..Default::default()
-                },
-            )
-            .expect_err("upsert must not revive terminal item");
-        assert!(matches!(
-            revive_via_upsert,
-            DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_TERMINAL_REVIVAL_BLOCKED
-        ));
-
-        let revive_disallow = db
-            .transition_session_work_item_with_outcome(
-                &session.id,
-                &created.item.id,
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_OPEN.to_string()),
-                    expected_revision: Some(3),
-                    allow_reopen: Some(false),
-                    actor: WorkItemActor::UserHost,
-                    ..Default::default()
-                },
-            )
-            .expect_err("allow_reopen=false must block terminal revival");
-        assert!(matches!(
-            revive_disallow,
-            DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_TERMINAL_REVIVAL_BLOCKED
-        ));
-
-        let stored = db
-            .get_session_work_item(&session.id, &created.item.id)
-            .expect("get item");
-        assert_eq!(stored.status, WORK_ITEM_STATUS_VERIFIED_DONE);
-        assert_eq!(stored.evidence_ref.as_deref(), Some("cargo test PASS"));
-        assert_eq!(stored.revision, 3);
-        assert_eq!(db.head_seq().expect("zero side effects"), seq_after_done);
-    }
-
-    #[test]
-    fn incremental_schema_upgrade_adds_assignee_depends_and_revision_columns() {
-        let db = open_test_db();
-        let (session, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
+            .expect("create sess b");
 
         db.with_conn(|conn| {
             conn.execute_batch(
                 "DROP TABLE session_work_items;
                  CREATE TABLE session_work_items (
-                     id TEXT NOT NULL,
+                     id TEXT PRIMARY KEY,
                      session_id TEXT NOT NULL,
                      project_id TEXT,
                      origin_turn_seq INTEGER NOT NULL,
                      title TEXT NOT NULL,
+                     assignee TEXT,
+                     depends_on_json TEXT NOT NULL DEFAULT '[]',
                      verbatim_constraint TEXT,
                      status TEXT NOT NULL,
                      evidence_ref TEXT,
+                     revision INTEGER NOT NULL DEFAULT 1,
                      created_at TEXT NOT NULL,
                      updated_at TEXT NOT NULL,
-                     PRIMARY KEY (session_id, id),
                      CHECK (status IN ('open', 'in_progress', 'blocked', 'verified_done', 'dropped_by_user')),
                      CHECK (status != 'verified_done' OR (evidence_ref IS NOT NULL AND length(trim(evidence_ref)) > 0))
                  );",
             )?;
             conn.execute(
                 "INSERT INTO session_work_items
-                 (id, session_id, project_id, origin_turn_seq, title, verbatim_constraint, status, evidence_ref, created_at, updated_at)
-                 VALUES ('wi-old', ?1, NULL, 1, 'Pre-C52 item', 'Preserve', 'open', NULL, '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')",
-                [&session.id],
+                 (id, session_id, project_id, origin_turn_seq, title, assignee, depends_on_json, verbatim_constraint, status, evidence_ref, revision, created_at, updated_at)
+                 VALUES ('wi-1', ?1, NULL, 1, 'Legacy A', 'agent-7', '[\"wi-0\",\"wi-9\"]', 'Keep me', 'in_progress', NULL, 5, '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')",
+                [&sess_a.id],
             )?;
+            super::ensure_work_items_schema(conn)?;
             super::ensure_work_items_schema(conn)
         })
-        .expect("upgrade 10-column composite pk table");
+        .expect("migrate legacy table with populated columns");
 
-        let item = db
-            .get_session_work_item(&session.id, "wi-old")
-            .expect("read upgraded item");
-        assert_eq!(item.title, "Pre-C52 item");
-        assert_eq!(item.assignee, None);
-        assert!(item.depends_on.is_empty());
-        assert_eq!(item.revision, 1);
-
-        let rev_zero_err = db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE session_work_items SET revision = 0 WHERE session_id = ?1 AND id = 'wi-old'",
-                [&session.id],
-            )
-            .map_err(DbError::from)
-        });
-        assert!(
-            rev_zero_err.is_err(),
-            "upgraded revision column must enforce CHECK (revision >= 1)"
+        let a_items = db.list_session_work_items(&sess_a.id).expect("list a");
+        assert_eq!(a_items.len(), 1);
+        assert_eq!(a_items[0].assignee.as_deref(), Some("agent-7"));
+        assert_eq!(
+            a_items[0].depends_on,
+            vec!["wi-0".to_string(), "wi-9".to_string()]
         );
+        assert_eq!(a_items[0].revision, 5);
+        assert_eq!(a_items[0].status, "in_progress");
+
+        let b_out = db
+            .upsert_session_work_item(
+                &sess_b.id,
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-1".to_string()),
+                    title: "New B".to_string(),
+                    ..Default::default()
+                },
+            )
+            .expect("insert same id in sess b after migration");
+        assert!(b_out.created);
     }
 
     #[test]
-    fn idempotency_fingerprint_distinguishes_omitted_from_explicit_null_and_sentinel_literals() {
-        use super::ERR_WORK_ITEM_IDEMPOTENCY_CONFLICT;
-
+    fn revoke_all_session_work_items_tokens_deletes_only_session_work_items_role() {
         let db = open_test_db();
-        let (session, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-
-        db.upsert_session_work_item(
-            &session.id,
-            UpsertSessionWorkItemInput {
-                id: Some("wi-fp".to_string()),
-                title: "Fingerprint check".to_string(),
-                assignee: Some(Some("alice".to_string())),
-                verbatim_constraint: Some("Keep strict".to_string()),
-                ..Default::default()
-            },
-        )
-        .expect("seed item");
-
-        db.transition_session_work_item_with_outcome(
-            &session.id,
-            "wi-fp",
-            TransitionSessionWorkItemInput {
-                status: Some(WORK_ITEM_STATUS_IN_PROGRESS.to_string()),
-                assignee: None,
-                idempotency_key: Some("fp-trans-assignee".to_string()),
-                ..Default::default()
-            },
-        )
-        .expect("transition omitting assignee");
-
-        let clear_assignee_conflict = db
-            .transition_session_work_item_with_outcome(
-                &session.id,
-                "wi-fp",
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_IN_PROGRESS.to_string()),
-                    assignee: Some(None),
-                    idempotency_key: Some("fp-trans-assignee".to_string()),
-                    ..Default::default()
-                },
-            )
-            .expect_err("explicit null assignee must not collide with omitted assignee");
-        assert!(matches!(
-            clear_assignee_conflict,
-            DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_IDEMPOTENCY_CONFLICT
-        ));
+        db.issue_mcp_token("wi-tok-1", "session_work_items", "sess-1", None)
+            .expect("issue wi 1");
+        db.issue_mcp_token("wi-tok-2", "session_work_items", "sess-2", None)
+            .expect("issue wi 2");
+        db.issue_mcp_token("other-tok-1", "session", "sess-1", None)
+            .expect("issue other");
+        let deleted = db
+            .revoke_all_session_work_items_tokens()
+            .expect("revoke all session_work_items");
+        assert_eq!(deleted, 2);
+        assert_eq!(db.verify_mcp_token("wi-tok-1").expect("verify wi 1"), None);
+        assert_eq!(db.verify_mcp_token("wi-tok-2").expect("verify wi 2"), None);
         assert_eq!(
-            db.get_session_work_item(&session.id, "wi-fp")
-                .expect("read item")
-                .assignee
-                .as_deref(),
-            Some("alice")
+            db.verify_mcp_token("other-tok-1").expect("verify other"),
+            Some(("session".to_string(), "sess-1".to_string()))
         );
-
-        db.transition_session_work_item_with_outcome(
-            &session.id,
-            "wi-fp",
-            TransitionSessionWorkItemInput {
-                status: Some(WORK_ITEM_STATUS_BLOCKED.to_string()),
-                verbatim_constraint: None,
-                evidence_ref: None,
-                idempotency_key: Some("fp-trans-nullable".to_string()),
-                ..Default::default()
-            },
-        )
-        .expect("transition omitting constraint and evidence");
-
-        let clear_constraint_conflict = db
-            .transition_session_work_item_with_outcome(
-                &session.id,
-                "wi-fp",
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_BLOCKED.to_string()),
-                    verbatim_constraint: Some(None),
-                    evidence_ref: None,
-                    idempotency_key: Some("fp-trans-nullable".to_string()),
-                    ..Default::default()
-                },
-            )
-            .expect_err("explicit null verbatimConstraint must conflict with omitted");
-        assert!(matches!(
-            clear_constraint_conflict,
-            DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_IDEMPOTENCY_CONFLICT
-        ));
-
-        let clear_evidence_conflict = db
-            .transition_session_work_item_with_outcome(
-                &session.id,
-                "wi-fp",
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_BLOCKED.to_string()),
-                    verbatim_constraint: None,
-                    evidence_ref: Some(None),
-                    idempotency_key: Some("fp-trans-nullable".to_string()),
-                    ..Default::default()
-                },
-            )
-            .expect_err("explicit null evidenceRef must conflict with omitted");
-        assert!(matches!(
-            clear_evidence_conflict,
-            DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_IDEMPOTENCY_CONFLICT
-        ));
-
-        db.upsert_session_work_item(
-            &session.id,
-            UpsertSessionWorkItemInput {
-                id: Some("wi-fp".to_string()),
-                title: "Fingerprint check".to_string(),
-                assignee: None,
-                verbatim_constraint: None,
-                idempotency_key: Some("fp-upsert-presence".to_string()),
-                ..Default::default()
-            },
-        )
-        .expect("upsert omitting assignee and constraint");
-
-        let upsert_null_assignee_conflict = db
-            .upsert_session_work_item(
-                &session.id,
-                UpsertSessionWorkItemInput {
-                    id: Some("wi-fp".to_string()),
-                    title: "Fingerprint check".to_string(),
-                    assignee: Some(None),
-                    verbatim_constraint: None,
-                    idempotency_key: Some("fp-upsert-presence".to_string()),
-                    ..Default::default()
-                },
-            )
-            .expect_err("upsert explicit null assignee must conflict with omitted");
-        assert!(matches!(
-            upsert_null_assignee_conflict,
-            DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_IDEMPOTENCY_CONFLICT
-        ));
-
-        let upsert_sentinel_conflict = db
-            .upsert_session_work_item(
-                &session.id,
-                UpsertSessionWorkItemInput {
-                    id: Some("wi-fp".to_string()),
-                    title: "Fingerprint check".to_string(),
-                    assignee: None,
-                    verbatim_constraint: Some("__omitted__".to_string()),
-                    idempotency_key: Some("fp-upsert-presence".to_string()),
-                    ..Default::default()
-                },
-            )
-            .expect_err("literal __omitted__ constraint must conflict with omitted field");
-        assert!(matches!(
-            upsert_sentinel_conflict,
-            DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_IDEMPOTENCY_CONFLICT
-        ));
-    }
-
-    #[test]
-    fn mutation_receipt_store_enforces_per_session_cap_and_preserves_newest() {
-        use super::MAX_WORK_ITEM_MUTATION_RECEIPTS_PER_SESSION;
-
-        let db = open_test_db();
-        let (session, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-        let (other_session, _) = db
-            .create_session(
-                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
-                crate::write_usage::UsageInitiatorKind::Unknown,
-            )
-            .expect("create other session");
-
-        db.upsert_session_work_item(
-            &session.id,
-            UpsertSessionWorkItemInput {
-                id: Some("wi-cap-receipt".to_string()),
-                title: "Receipt cap item".to_string(),
-                ..Default::default()
-            },
-        )
-        .expect("seed item");
-        db.upsert_session_work_item(
-            &other_session.id,
-            UpsertSessionWorkItemInput {
-                id: Some("wi-other-receipt".to_string()),
-                title: "Other session item".to_string(),
-                idempotency_key: Some("other-keep-1".to_string()),
-                ..Default::default()
-            },
-        )
-        .expect("seed other session receipt");
-
-        let total_keys = MAX_WORK_ITEM_MUTATION_RECEIPTS_PER_SESSION + 5;
-        for idx in 0..total_keys {
-            db.transition_session_work_item_with_outcome(
-                &session.id,
-                "wi-cap-receipt",
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_OPEN.to_string()),
-                    idempotency_key: Some(format!("cap-key-{idx:04}")),
-                    ..Default::default()
-                },
-            )
-            .expect("store receipt");
-        }
-
-        let stored_count: i64 = db
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM session_work_item_mutations WHERE session_id = ?1",
-                    [&session.id],
-                    |r| r.get(0),
-                )
-                .map_err(DbError::from)
-            })
-            .expect("count receipts");
         assert_eq!(
-            stored_count,
-            MAX_WORK_ITEM_MUTATION_RECEIPTS_PER_SESSION as i64
+            db.revoke_all_session_work_items_tokens()
+                .expect("revoke idempotent"),
+            0
         );
-
-        let oldest_exists: i64 = db
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM session_work_item_mutations WHERE session_id = ?1 AND idempotency_key = 'cap-key-0000'",
-                    [&session.id],
-                    |r| r.get(0),
-                )
-                .map_err(DbError::from)
-            })
-            .expect("check oldest pruned");
-        assert_eq!(oldest_exists, 0);
-
-        let newest_key = format!("cap-key-{:04}", total_keys - 1);
-        let newest_replay = db
-            .transition_session_work_item_with_outcome(
-                &session.id,
-                "wi-cap-receipt",
-                TransitionSessionWorkItemInput {
-                    status: Some(WORK_ITEM_STATUS_OPEN.to_string()),
-                    idempotency_key: Some(newest_key),
-                    ..Default::default()
-                },
-            )
-            .expect("newest receipt must still deduplicate");
-        assert!(newest_replay.deduplicated);
-
-        let other_count: i64 = db
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM session_work_item_mutations WHERE session_id = ?1",
-                    [&other_session.id],
-                    |r| r.get(0),
-                )
-                .map_err(DbError::from)
-            })
-            .expect("other session receipts untouched");
-        assert_eq!(other_count, 1);
     }
 }

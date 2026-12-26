@@ -81,6 +81,35 @@ fn started_turn_key(session_id: &str) -> String {
     format!("session_material_started:{session_id}")
 }
 
+fn recovery_source_key(session_id: &str, turn_id: &str) -> String {
+    format!("recovery_source_turn:{session_id}:{turn_id}")
+}
+
+pub(crate) fn save_recovery_source_tx(
+    tx: &Connection,
+    session_id: &str,
+    turn_id: &str,
+    source_turn_id: Option<&str>,
+) -> Result<(), DbError> {
+    let key = recovery_source_key(session_id, turn_id);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    set_policy_flag_on_tx(tx, &key, source_turn_id.unwrap_or(""), now_ms)
+}
+
+fn load_recovery_source(
+    conn: &Connection,
+    session_id: &str,
+    turn_id: &str,
+) -> Result<Option<String>, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+            params![recovery_source_key(session_id, turn_id)],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 fn room_material_key(owner_id: &str) -> String {
     format!("material:{owner_id}")
 }
@@ -164,19 +193,24 @@ fn request_message(
     session_id: &str,
     turn_id: &str,
 ) -> Result<Option<(String, String)>, DbError> {
-    let read = |sql: &str| {
-        conn.query_row(sql, params![session_id, turn_id], |r| {
+    let read = |sql: &str, target_turn_id: &str| {
+        conn.query_row(sql, params![session_id, target_turn_id], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })
         .optional()
     };
-    let own = read(
-        "SELECT turn_id, data FROM items \
+    let own_sql = "SELECT turn_id, data FROM items \
          WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message' \
-         ORDER BY position ASC LIMIT 1",
-    )?;
+         ORDER BY position ASC LIMIT 1";
+    let own = read(own_sql, turn_id)?;
     if own.is_some() {
         return Ok(own);
+    }
+    if let Some(source_turn) = load_recovery_source(conn, session_id, turn_id)? {
+        if source_turn.is_empty() {
+            return Ok(None);
+        }
+        return Ok(read(own_sql, &source_turn)?);
     }
     Ok(read(
         "SELECT COALESCE(i.turn_id, ''), i.data FROM items i \
@@ -189,6 +223,7 @@ fn request_message(
              OR json_array_length(i.data, '$.input.attachments') > 0 \
              OR json_array_length(i.data, '$.attachments') > 0) \
          ORDER BY i.position DESC LIMIT 1",
+        turn_id,
     )?)
 }
 

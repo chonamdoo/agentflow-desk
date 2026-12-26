@@ -3,6 +3,7 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::SessionRecord;
@@ -12,8 +13,9 @@ use crate::read::{get_session_on_conn, parse_forked_from};
 use crate::storage_maintenance::MAINTENANCE_BATCH_ROWS;
 use crate::write::{append_event_on_conn, now_millis, with_write_tx};
 
-const SESSION_OWNED_TABLES: [&str; 12] = [
+const SESSION_OWNED_TABLES: [&str; 13] = [
     "session_limit_resumes",
+    "session_cli_processes",
     "events",
     "queued_messages",
     "notices",
@@ -45,12 +47,13 @@ const SESSION_FLAG_NAMES: [&str; 7] = [
     "work_items_compact_pending",
 ];
 
-const SESSION_SCOPED_FLAG_NAMES: [&str; 5] = [
+const SESSION_SCOPED_FLAG_NAMES: [&str; 6] = [
     "session_login",
     "bot_turn_login",
     "home_bound_turn",
     "queued_turn_prov",
     "turn_sender",
+    "recovery_source_turn",
 ];
 
 const PERMISSION_START_META_KEYS: [&str; 7] = [
@@ -69,7 +72,59 @@ const PERMISSION_ORIGIN_KEYS: [&str; 2] = ["sessionId", "kind"];
 pub struct DeletedSession {
     pub id: String,
     pub project_id: Option<String>,
+    pub cwd: String,
     pub worktree_path: Option<String>,
+    pub project_path: Option<String>,
+    pub checkpoint_refs: Vec<String>,
+    pub has_shared_ref_component: bool,
+}
+
+pub fn legacy_ref_component(session_id: &str) -> String {
+    let cleaned: String = session_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "_".to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub fn checkpoint_ref_component(session_id: &str) -> String {
+    if !session_id.is_empty()
+        && session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && !session_id.contains("--x")
+    {
+        return session_id.to_string();
+    }
+    let sanitized = legacy_ref_component(session_id);
+    let digest = Sha256::digest(session_id.as_bytes());
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("{sanitized}--x{hex}")
+}
+
+fn has_shared_checkpoint_component(conn: &Connection, session_id: &str) -> Result<bool, DbError> {
+    let target_current = checkpoint_ref_component(session_id);
+    let mut stmt = conn.prepare("SELECT id FROM sessions WHERE id <> ?1 AND deleted_at IS NULL")?;
+    let rows = stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        let other = row?;
+        if checkpoint_ref_component(&other) == target_current
+            || legacy_ref_component(&other) == target_current
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl DeskDb {
@@ -90,7 +145,15 @@ impl DeskDb {
                 if let Some((code, message)) = unfinished_session_reason(tx, session_id)? {
                     return Err(refused(code, message));
                 }
-                match run_gate(tx, data_dir, &session)? {
+                let project_path = match session.project_id.as_deref() {
+                    Some(id) => tx
+                        .query_row("SELECT path FROM projects WHERE id = ?1", [id], |row| {
+                            row.get::<_, String>(0)
+                        })
+                        .optional()?,
+                    None => None,
+                };
+                match run_gate(data_dir, &session, project_path.as_deref()) {
                     RunGate::Over => {}
                     RunGate::Running => {
                         return Err(refused(
@@ -105,6 +168,14 @@ impl DeskDb {
                         ));
                     }
                 }
+                let checkpoint_refs = {
+                    let mut cp_stmt = tx.prepare(
+                        "SELECT ref FROM checkpoints WHERE session_id = ?1 ORDER BY idx ASC",
+                    )?;
+                    let rows = cp_stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                let has_shared_ref_component = has_shared_checkpoint_component(tx, session_id)?;
                 tx.execute(
                     "INSERT INTO history_purge (kind, owner_id, cursor_seq, requested_ms, done, finished_ms)
                      VALUES ('session', ?1, -1, ?2, 0, NULL)
@@ -121,7 +192,11 @@ impl DeskDb {
                 Ok(DeletedSession {
                     id: session_id.to_string(),
                     project_id: session.project_id,
+                    cwd: session.cwd,
                     worktree_path: session.worktree_path,
+                    project_path,
+                    checkpoint_refs,
+                    has_shared_ref_component,
                 })
             })
         })
@@ -181,12 +256,12 @@ enum RunGate {
 }
 
 fn run_gate(
-    conn: &Connection,
     data_dir: Option<&Path>,
     session: &SessionRecord,
-) -> Result<RunGate, DbError> {
+    project_path: Option<&str>,
+) -> RunGate {
     if !session.is_af_bound() {
-        return Ok(RunGate::Over);
+        return RunGate::Over;
     }
     let run = session
         .af_run
@@ -194,27 +269,19 @@ fn run_gate(
         .map(str::trim)
         .filter(|run| !run.is_empty());
     let Some(run) = run else {
-        return Ok(RunGate::Unverified);
-    };
-    let project_path = match session.project_id.as_deref() {
-        Some(id) => conn
-            .query_row("SELECT path FROM projects WHERE id = ?1", [id], |row| {
-                row.get::<_, String>(0)
-            })
-            .optional()?,
-        None => None,
+        return RunGate::Unverified;
     };
     let runs = data_dir
         .map(|dir| ProjectionReader::for_data_dir(dir).read_run_completion_map())
         .unwrap_or_default();
     let state = runs
-        .lookup(session.project_id.as_deref(), project_path.as_deref(), run)
+        .lookup(session.project_id.as_deref(), project_path, run)
         .and_then(|run| run.state.as_deref());
-    Ok(match state {
+    match state {
         Some("done" | "aborted") => RunGate::Over,
         Some(_) => RunGate::Running,
         None => RunGate::Unverified,
-    })
+    }
 }
 
 fn unfinished_session_reason(
@@ -399,11 +466,24 @@ pub(crate) fn purge_session_batch_on_conn(
     if indexed > 0 {
         return Ok((indexed, false));
     }
-    let deleted = conn.execute(
+    let mut stmt = conn.prepare(
         "DELETE FROM items
-         WHERE rowid IN (SELECT rowid FROM items WHERE session_id = ?1 LIMIT ?2)",
-        params![session_id, cap as i64],
+         WHERE rowid IN (SELECT rowid FROM items WHERE session_id = ?1 LIMIT ?2)
+         RETURNING id",
     )?;
+    let deleted_ids = stmt
+        .query_map(params![session_id, cap as i64], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let deleted = deleted_ids.len();
+    for item_id in &deleted_ids {
+        conn.execute(
+            "DELETE FROM tool_output_blobs
+             WHERE owner_kind = 'item' AND owner_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM items WHERE id = ?1)",
+            [item_id],
+        )?;
+    }
     let remaining: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM items WHERE session_id = ?1)",
         [session_id],
@@ -858,5 +938,77 @@ mod tests {
 
         let totals = db.usage_session("s-gone").expect("usage").totals;
         assert_eq!((totals.input_tokens, totals.output_tokens), (200, 60));
+    }
+
+    #[test]
+    fn purging_session_deletes_owned_item_tool_output_blobs_and_preserves_shared_or_other_owners() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open desk db");
+        let (gone_blob_id, shared_blob_id, keep_blob_id) = db
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO sessions
+                         (id, role, started_by, purpose, work_key, scope, provider, autonomy, status,
+                          cwd, created_at, updated_at)
+                     VALUES
+                         ('s-blob-gone', 'worker', 'user', 'purpose', 'key-1', 'write',
+                          'never-seen-provider', 'standard', 'idle', '/tmp',
+                          '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                         ('s-blob-keep', 'worker', 'user', 'purpose', 'key-2', 'write',
+                          'never-seen-provider', 'standard', 'idle', '/tmp',
+                          '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                     INSERT INTO threads (session_id, id, created_at)
+                     VALUES
+                         ('s-blob-gone', 'main', '2026-01-01T00:00:00Z'),
+                         ('s-blob-keep', 'main', '2026-01-01T00:00:00Z');
+                     INSERT INTO turns (session_id, id, thread_id, status, started_at)
+                     VALUES
+                         ('s-blob-gone', 'turn-1', 'main', 'completed', '2026-01-01T00:00:00Z'),
+                         ('s-blob-keep', 'turn-1', 'main', 'completed', '2026-01-01T00:00:00Z');
+                     INSERT INTO items
+                         (session_id, id, thread_id, turn_id, position, kind, status, data,
+                          created_at, updated_at)
+                     VALUES
+                         ('s-blob-gone', 'item-only', 'main', 'turn-1', 1, 'tool_call', 'completed',
+                          '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                         ('s-blob-gone', 'item-shared', 'main', 'turn-1', 2, 'tool_call', 'completed',
+                          '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                         ('s-blob-keep', 'item-shared', 'main', 'turn-1', 1, 'tool_call', 'completed',
+                          '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                         ('s-blob-keep', 'item-keep', 'main', 'turn-1', 2, 'tool_call', 'completed',
+                          '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+                )?;
+                let gone = crate::history_paging::store_tool_output_blob_on_conn(
+                    conn,
+                    "item",
+                    "item-only",
+                    "only output",
+                )?;
+                let shared = crate::history_paging::store_tool_output_blob_on_conn(
+                    conn,
+                    "item",
+                    "item-shared",
+                    "shared output",
+                )?;
+                let keep = crate::history_paging::store_tool_output_blob_on_conn(
+                    conn,
+                    "item",
+                    "item-keep",
+                    "keep output",
+                )?;
+                Ok((gone.blob_id, shared.blob_id, keep.blob_id))
+            })
+            .expect("seed item blobs");
+
+        db.delete_session("s-blob-gone", |_| None)
+            .expect("delete session");
+        let (_, finished) = db
+            .try_run_session_purge_batch("s-blob-gone", 50)
+            .expect("purge batch")
+            .expect("database free");
+        assert!(finished);
+
+        assert!(db.get_tool_output_blob(&gone_blob_id).is_err());
+        assert!(db.get_tool_output_blob(&shared_blob_id).is_ok());
+        assert!(db.get_tool_output_blob(&keep_blob_id).is_ok());
     }
 }

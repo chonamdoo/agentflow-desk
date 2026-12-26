@@ -5,19 +5,18 @@ import {
   type BotExecHost,
   type BringItOverSource,
 } from "@codeden/contracts";
+import type { ScenarioPackV1 } from "@codeden/contracts/bots";
 import { type FormEvent, useEffect, useState } from "react";
+import { Button } from "@/components/ui/design-system";
+import { useI18n } from "@/lib/i18n";
 import { BotAvatarPicker } from "./bot-avatar-picker";
 import { BotCharacter } from "./bot-character";
 import { BotCreateSelectors } from "./bot-create-selectors";
 import { generateSlugSalt, resolveAutoSlug } from "./bot-create-slug";
-import {
-  AF_BTN_ACTION,
-  AF_BTN_SECONDARY,
-  AF_INPUT_CLASS,
-  ToneBadge,
-  toneSurfaceStyle,
-} from "./bot-design-tokens";
+import { AF_INPUT_CLASS, ToneBadge, toneSurfaceStyle } from "./bot-design-tokens";
 import { BotImportBanner } from "./bot-import-banner";
+import { resolveLocalizedPackCopy } from "./bot-pack-copy";
+import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
 import {
   type BringItOverPreviewResponse,
   draftBotFromSentence,
@@ -57,6 +56,9 @@ export interface BotCreateModalProps {
     readonly instructionsMd?: string;
     readonly originTemplateId?: string;
   } | null;
+  readonly packs?: readonly ScenarioPackV1[];
+  readonly installingPackId?: string | null;
+  readonly onPreviewPack?: (pack: ScenarioPackV1) => void;
   readonly onOpenTemplates?: () => void;
   readonly onSubmit: (values: CreateBotFormValues) => void;
   readonly onCancel: () => void;
@@ -124,10 +126,14 @@ export function BotCreateModal({
   initialAgents,
   initialImportCandidates,
   initialDraft = null,
+  packs = [],
+  installingPackId = null,
+  onPreviewPack,
   onOpenTemplates,
   onSubmit,
   onCancel,
 }: BotCreateModalProps) {
+  const { lang } = useI18n();
   const [slugSalt] = useState(generateSlugSalt);
   const [displayName, setDisplayName] = useState(initialDraft?.displayName ?? "");
   const [slugTouched, setSlugTouched] = useState(false);
@@ -304,24 +310,21 @@ export function BotCreateModal({
     ? "read_only"
     : writeMode;
 
+  const featuredPacks = packs.slice(0, 3);
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-[var(--s4u)] backdrop-blur-xs">
       <div
         role="dialog"
         aria-modal="true"
         aria-label="Create Bot"
         data-testid="bot-create-modal"
-        className="flex max-h-[90dvh] w-full max-w-[640px] flex-col gap-[var(--s3_5u)] overflow-y-auto rounded-[var(--r-xl)] border border-[var(--line-2)] bg-[var(--s1)] p-[var(--s5u)] pb-[var(--s7u)] text-foreground shadow-[var(--lift-3)] scroll-pb-[var(--s7u)] scroll-thin"
+        className="flex max-h-[90dvh] w-full max-w-[var(--sz-composer-max-width)] flex-col gap-[var(--s4u)] overflow-y-auto rounded-[var(--r-xl)] border border-line-2 bg-s1 p-[var(--s5u)] pb-[var(--s7u)] text-fg shadow-[var(--lift-3)] scroll-pb-[var(--s7u)] scroll-thin"
       >
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <BotCharacter
-              seed={avatarSeed}
-              state="IDLE"
-              size={40}
-              ground="var(--s1, var(--card))"
-            />
-            <h2 className="text-[15.5px] font-semibold tracking-tight">새 봇</h2>
+        <div className="flex items-center justify-between gap-[var(--s2u)]">
+          <div className="flex items-center gap-[var(--s2_5u)]">
+            <BotCharacter seed={avatarSeed} state="IDLE" size={36} ground="var(--s1)" />
+            <h2 className="text-[length:var(--t-title)] font-semibold tracking-tight">봇 만들기</h2>
           </div>
           <ToneBadge tone="idle" glyph="shield">
             {autonomyLevel === 0 ? "물어보는 상태로" : CREATE_AUTONOMY_BADGES[autonomyLevel]}
@@ -335,36 +338,39 @@ export function BotCreateModal({
             role="alert"
             data-testid="bot-create-error"
             style={toneSurfaceStyle("failed")}
-            className="rounded-[12px] px-3 py-2 text-xs text-[var(--failed,var(--status-failed))]"
+            className="rounded-[var(--r-md)] px-[var(--s3u)] py-[var(--s2u)] text-[length:var(--t-2xs)] text-failed"
           >
             {error}
           </div>
         ) : null}
 
-        <div className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3 text-xs">
-          <span className="font-semibold text-muted-foreground">한 문장으로 초안 채우기</span>
-          <div className="flex gap-1.5">
+        <div className="flex flex-col gap-[var(--s2u)] border-t border-line pt-[var(--s3u)] text-[length:var(--t-2xs)]">
+          <span className="font-semibold text-fg3">무엇을 맡길까요?</span>
+          <div className="flex gap-[var(--s1_5u)]">
             <input
               type="text"
               aria-label="한 문장 설명"
               value={nlSentence}
               onChange={(e) => setNlSentence(e.target.value)}
-              placeholder="예: 매일 아침 열린 PR과 놓친 알림을 정리해줘"
+              placeholder="예: 매일 아침 열린 PR과 놓친 알림을 정리해 줘"
               className={`${AF_INPUT_CLASS} min-w-0 flex-1`}
             />
-            <button
+            <Button
               type="button"
+              variant="outline"
+              size="sm"
               data-testid="bot-nl-draft-btn"
               disabled={nlBusy || !nlSentence.trim()}
+              pending={nlBusy}
               onClick={() => {
                 void handleApplyNlDraft();
               }}
-              className={`${AF_BTN_SECONDARY} shrink-0 px-3`}
+              className="shrink-0 max-md:min-h-[var(--sz-control-lg)]"
             >
               {nlBusy ? "채우는 중..." : "초안 채우기"}
-            </button>
+            </Button>
           </div>
-          <div className="flex flex-wrap gap-1.5">
+          <div className="flex flex-wrap gap-[var(--s1_5u)]">
             {QUICK_NL_CHIPS.map((chip) => (
               <button
                 key={chip.label}
@@ -379,15 +385,15 @@ export function BotCreateModal({
                     `추천 시작: ${chip.suggestedTrigger} · 권한(${CREATE_AUTONOMY_BADGES[autonomyLevel]})은 자동으로 올라가지 않습니다.`,
                   );
                 }}
-                className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 text-[length:var(--t-2xs)] text-muted-foreground hover:border-[var(--brand-accent)] hover:text-foreground"
+                className="min-h-[var(--sz-control-sm)] rounded-[var(--r-pill)] border border-line bg-s2 px-[var(--s2_5u)] py-[var(--s1u)] text-[length:var(--t-2xs)] text-fg3 hover:border-line-2 hover:text-fg max-md:min-h-[var(--sz-control-lg)]"
               >
                 {chip.label}
               </button>
             ))}
           </div>
           {nlHint ? (
-            <div className="flex flex-wrap items-center gap-2">
-              <p data-testid="bot-nl-hint" className="text-[11px] text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-[var(--s2u)]">
+              <p data-testid="bot-nl-hint" className="text-[length:var(--t-2xs)] text-fg3">
                 {nlHint}
               </p>
               {!originTemplateId &&
@@ -397,7 +403,7 @@ export function BotCreateModal({
                   type="button"
                   data-testid="bot-nl-permission-chip"
                   onClick={() => setAutonomyLevel(nlSuggestedPermission)}
-                  className="rounded-full border border-[var(--brand-accent)] bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 text-[length:var(--t-2xs)] font-medium text-foreground hover:opacity-90"
+                  className="rounded-[var(--r-pill)] border border-action bg-s2 px-[var(--s2_5u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] font-medium text-fg hover:opacity-90"
                 >
                   제안 권한 적용: {CREATE_AUTONOMY_BADGES[nlSuggestedPermission]}
                 </button>
@@ -405,7 +411,7 @@ export function BotCreateModal({
               {nlSuggestedTools.map((tool) => (
                 <span
                   key={tool}
-                  className="rounded-full border border-[var(--line,var(--border))] px-2 py-0.5 font-mono text-[10px] text-muted-foreground"
+                  className="rounded-[var(--r-pill)] border border-line px-[var(--s2u)] py-[var(--s0_5u)] font-mono text-[length:var(--t-3xs)] text-fg3"
                 >
                   {tool}
                 </span>
@@ -413,6 +419,69 @@ export function BotCreateModal({
             </div>
           ) : null}
         </div>
+
+        {onOpenTemplates || featuredPacks.length > 0 ? (
+          <div
+            data-testid="create-bot-templates-section"
+            className="flex flex-col gap-[var(--s2u)] border-t border-line pt-[var(--s3u)] text-[length:var(--t-2xs)]"
+          >
+            <div className="flex items-center justify-between gap-[var(--s2u)]">
+              <span className="font-semibold text-fg3">비슷한 봇에서 시작</span>
+              {onOpenTemplates ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="create-bot-from-templates-btn"
+                  onClick={onOpenTemplates}
+                  className="max-md:min-h-[var(--sz-control-lg)]"
+                >
+                  봇 템플릿 모두 보기
+                </Button>
+              ) : null}
+            </div>
+            {featuredPacks.length > 0 && onPreviewPack ? (
+              <ul className="flex flex-col divide-y divide-line">
+                {featuredPacks.map((pack) => {
+                  const localized = resolveLocalizedPackCopy(pack, lang);
+                  const isLoading = installingPackId === pack.packId;
+                  return (
+                    <li
+                      key={pack.packId}
+                      className="flex min-h-[var(--sz-control-lg)] items-center gap-[var(--s2_5u)] py-[var(--s1_5u)]"
+                    >
+                      <BotCharacter
+                        seed={`${pack.packId}:${pack.title}`}
+                        state="PAUSED"
+                        size={24}
+                        ground="var(--s1)"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[length:var(--t-ui)] font-medium text-fg">
+                          {localized.title}
+                        </div>
+                        <div className="truncate text-[length:var(--t-2xs)] text-fg3">
+                          {sanitizeBotSummaryDisplay(localized.summary)}
+                        </div>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={installingPackId !== null}
+                        pending={isLoading}
+                        onClick={() => onPreviewPack(pack)}
+                        className="shrink-0 max-md:min-h-[var(--sz-control-lg)]"
+                      >
+                        {isLoading ? "준비 중…" : "살펴보기"}
+                      </Button>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : null}
+          </div>
+        ) : null}
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-3 text-xs">
           <label className="flex flex-col gap-1">
@@ -646,34 +715,31 @@ export function BotCreateModal({
             </div>
           </details>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <div className="flex items-center gap-2">
-              {onOpenTemplates ? (
-                <button
-                  type="button"
-                  data-testid="create-bot-from-templates-btn"
-                  onClick={onOpenTemplates}
-                  className={AF_BTN_SECONDARY}
-                >
-                  템플릿에서
-                </button>
-              ) : null}
-              <span className="text-[10.5px] text-muted-foreground">
-                바깥에 남기는 동작마다 물어보는 상태로 만들어집니다
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <button type="button" onClick={onCancel} className={AF_BTN_SECONDARY}>
+          <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)] border-t border-line pt-[var(--s3u)]">
+            <span className="text-[length:var(--t-2xs)] text-fg3">
+              바깥에 남기는 동작마다 물어보는 상태로 만들어져요
+            </span>
+            <div className="flex items-center gap-[var(--s2u)]">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onCancel}
+                className="max-md:min-h-[var(--sz-control-lg)]"
+              >
                 취소
-              </button>
-              <button
+              </Button>
+              <Button
                 type="submit"
+                variant="default"
+                size="sm"
                 aria-label="Create Bot"
                 disabled={!canSubmit}
-                className={AF_BTN_ACTION}
+                pending={busy}
+                className="max-md:min-h-[var(--sz-control-lg)]"
               >
                 {busy ? "만드는 중..." : "만들기"}
-              </button>
+              </Button>
             </div>
           </div>
         </form>

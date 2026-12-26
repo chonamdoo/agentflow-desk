@@ -469,6 +469,10 @@ object DeskMappers {
     ): List<BoardCard> {
         val cards = mutableListOf<BoardCard>()
         approvals.forEach { item ->
+            if (item.stoppedRun) {
+                cards += stoppedRunBoardCard(item, nowMs)
+                return@forEach
+            }
             val remainingMin = ((item.expiresAtEpochMs - nowMs) / 60_000L).coerceAtLeast(0)
             val biometric = if (item.descriptor.actionClass.requiresBiometric) " · 지문 인증 필수" else ""
             val waited = if (item.createdAtEpochMs > 0) {
@@ -933,6 +937,7 @@ object DeskMappers {
             isError = dto.notify == "failure" || dto.kind in errorKinds,
             cardState = state,
             sessionId = dto.sessionId,
+            rawKind = dto.kind,
         )
     }
 
@@ -1100,11 +1105,29 @@ object DeskMappers {
                 ?.takeIf { entry.sessionId.isBlank() || entry.sessionId == session.sessionId }
                 ?.let(ReportedTodoJsonParser::parse)
         }
+        val queuedMessages = dto.queuedMessages
+            .filter { it.id.isNotBlank() }
+            .map { q ->
+                val text = when (val input = q.input) {
+                    is JsonObject -> input["text"].primitiveContentOrNull()?.trim().orEmpty()
+                    is JsonPrimitive -> input.contentOrNull?.trim().orEmpty()
+                    else -> ""
+                }
+                com.agentflow.mobile.core.model.QueuedSessionMessage(
+                    messageId = q.id,
+                    text = text,
+                    sender = q.sender,
+                    createdAt = q.createdAt,
+                    editable = q.editable == true,
+                )
+            }
+            .toImmutableList()
         return ProjectSessionDetail(
             session = session,
             messages = messages,
             subagents = validatedSubagents,
             reportedTodo = reportedTodo,
+            queuedMessages = queuedMessages,
         )
     }
 
@@ -1200,7 +1223,7 @@ object DeskMappers {
                     content = content,
                     createdAtEpochMs = createdAtEpochMs,
                     genuiBlocks = coreBlocks.map { it.result }.toImmutableList(),
-                    renderedFenceIndices = coreBlocks.map { it.fenceIndex }.toImmutableList(),
+                    renderedFenceIndices = coreBlocks.filter { it.stripFence }.map { it.fenceIndex }.toImmutableList(),
                 )
             }
             "error" -> {
@@ -1278,7 +1301,16 @@ object DeskMappers {
         )
     }
 
-    fun mapAfExit(approvalId: String, code: Int, timedOut: Boolean): ApprovalOutcome {
+    fun mapAfExit(approvalId: String, code: Int?, timedOut: Boolean): ApprovalOutcome {
+        if (code == null) {
+            return ApprovalOutcome(
+                approvalId,
+                false,
+                AfExitCode.IO_OR_CORRUPT,
+                awaitingSnapshot = true,
+                detail = "결과를 확인하지 못했어요. 접수됐을 수 있으니 새 상태를 확인해 주세요.",
+            )
+        }
         val exit = if (timedOut) AfExitCode.BUSY else AfExitCode.fromCode(code)
         val accepted = exit == AfExitCode.OK || exit == AfExitCode.ACCEPTED_CLEANUP_PENDING
         val detail = when (exit) {

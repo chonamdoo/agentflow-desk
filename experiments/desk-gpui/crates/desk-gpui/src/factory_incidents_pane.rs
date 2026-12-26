@@ -2153,7 +2153,7 @@ impl FactoryIncidentsPane {
             self.error_message = Some(FactoryBannerError {
                 kind: FactoryErrorKind::General,
                 conflict: None,
-                message: "Desk 서버에 연결되지 않았습니다.".to_string(),
+                message: "Nara 서버에 연결되지 않았습니다.".to_string(),
             });
             cx.notify();
             return;
@@ -3242,7 +3242,7 @@ impl FactoryIncidentsPane {
             return;
         }
         let Some(client) = self.client.clone() else {
-            self.record_error("Desk 서버에 연결되지 않았습니다.", cx);
+            self.record_error("Nara 서버에 연결되지 않았습니다.", cx);
             return;
         };
         let summary = self.incident_summary.text().trim().to_string();
@@ -4538,6 +4538,11 @@ impl FactoryIncidentsPane {
                     let detail = throttle.detail.as_deref().unwrap_or_default();
                     let label = format!("비용을 확인하지 못해 새 실행 시작을 멈춤 ({reason}) {detail}");
                     d.child(self.cost_readout("fi-start-throttle", label).w_full()
+                        .text_size(px(type_scale::XS2)).text_color(rgb(palette.needs)))
+                })
+                .when_some(self.factory_state().and_then(|s| s.worker_refusal.as_ref()), |d, refusal| {
+                    let label = format!("새 작업을 시작하지 않아요. {}", refusal.message);
+                    d.child(self.cost_readout("fi-worker-refusal", label).w_full()
                         .text_size(px(type_scale::XS2)).text_color(rgb(palette.needs)))
                 })
                 .when_some(self.render_factory_worker_status(palette), |d, line| {

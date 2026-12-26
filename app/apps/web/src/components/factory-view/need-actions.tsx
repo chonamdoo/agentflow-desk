@@ -1,3 +1,4 @@
+import { stoppedRetry } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ExternalLink, FileCheck, MessageCircleQuestion, RotateCcw, X } from "lucide-react";
@@ -6,6 +7,7 @@ import { useRetryItem } from "@/components/factory/use-retry-item";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { factoryKeys } from "@/lib/factory";
+import { useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 import { cardNumber, type ViewCard } from "./stages";
@@ -27,6 +29,7 @@ export function NeedActions({
 }) {
   const client = useClient();
   const queryClient = useQueryClient();
+  const { t } = useI18n();
   const need = card.need;
   const name = cardNumber(card.item);
   const refresh = () => void queryClient.invalidateQueries({ queryKey: factoryKeys.all });
@@ -42,6 +45,10 @@ export function NeedActions({
   if (!need) return null;
   const busy = retry.isPending || dismiss.isPending;
   const prUrl = card.pr?.pr.url ?? card.item.ownedPr?.url ?? card.item.pr?.url ?? null;
+  const canRetry =
+    need.kind === "retry" ||
+    need.kind === "retry_or_dismiss" ||
+    (need.kind === "merge" && stoppedRetry(card.item) !== null);
   return (
     <div
       className={cn("flex flex-wrap items-center gap-1", className)}
@@ -56,15 +63,15 @@ export function NeedActions({
           <ExternalLink /> Open PR
         </Button>
       )}
-      {(need.kind === "retry" || need.kind === "retry_or_dismiss") && (
+      {canRetry && (
         <Button
           size="xs"
-          variant="action"
+          variant={need.kind === "merge" && prUrl ? "ghost" : "action"}
           onClick={() => retry.mutate()}
           disabled={busy}
-          aria-label={`Retry ${name}`}
+          aria-label={`${t("update.retry")} ${name}`}
         >
-          <RotateCcw /> Retry
+          <RotateCcw /> {t("update.retry")}
         </Button>
       )}
       {need.kind === "retry_or_dismiss" && (
@@ -73,9 +80,9 @@ export function NeedActions({
           variant="ghost"
           onClick={() => dismiss.mutate()}
           disabled={busy}
-          aria-label={`Dismiss ${name}`}
+          aria-label={`${t("update.dismiss")} ${name}`}
         >
-          <X /> Dismiss
+          <X /> {t("update.dismiss")}
         </Button>
       )}
       {need.kind === "answer" && card.sessionId && (

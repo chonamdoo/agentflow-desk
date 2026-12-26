@@ -10,7 +10,7 @@ use crate::diff::DiffSource;
 use crate::lexer::{Language, lex_source};
 
 pub const BASELINE_PATH: &str = "experiments/desk-gpui/design-token-baseline.json";
-const SCAN_ROOT: &str = "experiments/desk-gpui/crates/desk-gpui/src";
+const SCAN_ROOT: &str = "experiments/desk-gpui/crates";
 const FILES_KEY: &str = "files";
 
 pub type TokenCounts = BTreeMap<String, PatternCounts>;

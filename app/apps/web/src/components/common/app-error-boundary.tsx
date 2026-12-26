@@ -7,7 +7,7 @@ export function AppErrorBoundary({ children }: { children: ReactNode }) {
     <ErrorBoundary
       fallback={
         <main role="alert" className="grid min-h-dvh place-content-center gap-4 p-6 text-center">
-          <h1 className="text-xl font-semibold">AgentFlow could not load</h1>
+          <h1 className="text-xl font-semibold">Nara could not load</h1>
           <Button variant="outline" onClick={() => window.location.reload()}>
             Reload
           </Button>

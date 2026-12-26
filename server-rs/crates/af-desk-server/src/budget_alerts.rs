@@ -8,13 +8,13 @@ use af_desk_db::{DbError, DeskDb};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use crate::blocking_db::run_db;
 use crate::features::read_api::registry::Registry;
+use crate::http_primitives::run_db;
 use crate::timezone::budget_periods;
 
 static ONE_CHECK_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-pub(crate) async fn check(db: &Arc<DeskDb>) {
+pub async fn check(db: &Arc<DeskDb>) {
     if let Err(err) = run_db(db, check_now).await {
         eprintln!("Failed to file budget alerts: {err}");
     }
@@ -31,7 +31,7 @@ fn check_now(db: &DeskDb) -> Result<usize, DbError> {
     db.raise_budget_alerts(&dir, &periods, &budget_storage_ids(db, &dir)?)
 }
 
-pub(crate) fn budget_storage_ids(
+pub fn budget_storage_ids(
     db: &DeskDb,
     data_dir: &Path,
 ) -> Result<HashMap<String, String>, DbError> {
@@ -49,10 +49,7 @@ pub(crate) fn budget_storage_ids(
     Ok(Registry::aliases(db)?.storage_ids().clone())
 }
 
-pub(crate) fn budget_periods_in(
-    data_dir: &Path,
-    now: DateTime<Utc>,
-) -> Result<BudgetPeriods, DbError> {
+pub fn budget_periods_in(data_dir: &Path, now: DateTime<Utc>) -> Result<BudgetPeriods, DbError> {
     let settings = read_usage_settings_json(data_dir);
     budget_periods(settings.get("timezone").and_then(Value::as_str), now)
 }

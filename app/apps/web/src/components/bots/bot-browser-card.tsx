@@ -525,6 +525,7 @@ export function BotBrowserCard({
           aria-label="브라우저 화면 크게 보기"
           data-testid="bot-browser-screenshot-lightbox"
           onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
             if (event.key === "Escape") {
               setLightboxOpen(false);
             }

@@ -1,4 +1,5 @@
 import type { GithubCheck, GithubChecksSummary } from "@codeden/contracts";
+import type { QueryClient } from "@tanstack/react-query";
 import { type MessageKey, t } from "@/lib/i18n";
 
 /**
@@ -122,4 +123,15 @@ export function summaryLabel(summary: GithubChecksSummary): string {
   if (b.running) parts.push(t("status.checks.running", { count: b.running }));
   if (b.queued) parts.push(t("status.checks.queued", { count: b.queued }));
   return parts.join(", ");
+}
+
+export async function invalidateGithubQueries(queryClient: QueryClient): Promise<void> {
+  await Promise.all([
+    queryClient.cancelQueries({ queryKey: ["github"] }),
+    queryClient.cancelQueries({ queryKey: ["starter-issues"] }),
+  ]);
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: ["github"] }),
+    queryClient.invalidateQueries({ queryKey: ["starter-issues"] }),
+  ]);
 }

@@ -28,7 +28,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
 import com.agentflow.mobile.core.designsystem.components.AuthoritySummaryCard
 import com.agentflow.mobile.core.designsystem.components.BackHeader
@@ -40,6 +39,8 @@ import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
+import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PhasedActionButton
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
@@ -81,6 +82,10 @@ fun ApprovalPanel(
     estopActive: Boolean = false,
     hostMode: HostMode = HostMode.NORMAL,
 ) {
+    if (item.stoppedRun) {
+        StoppedRunPanel(item = item, inbox = inbox, dispatch = dispatch, scope = scope, modifier = modifier)
+        return
+    }
     val tokens = AgentFlowTokens.colors
     val descriptor = item.descriptor
     val phase = when {
@@ -106,7 +111,7 @@ fun ApprovalPanel(
     DsCard(
         modifier = modifier,
         contentPadding = 16,
-        borderColorOverride = tokens.needs.copy(alpha = 0.42f),
+        borderColorOverride = tokens.line,
     ) {
         AuthoritySummaryCard(
             entries = buildList {
@@ -252,7 +257,7 @@ fun OutboundSendPreviewCard(
     val wellShape = RoundedCornerShape(AgentFlowRadius.md)
     AuthoritySummaryCard(
         modifier = modifier,
-        headerTitle = "AgentFlow 검증 요약 · 외부 전송 미리보기",
+        headerTitle = "Nara 검증 요약 · 외부 전송 미리보기",
         labelWidth = 78,
         entries = buildList {
             add(AuthorityEntry("채널", preview.kind.labelKo))
@@ -388,6 +393,7 @@ fun ApprovalScreen(
     hostMode: HostMode = HostMode.NORMAL,
     readStateOverride: ApprovalScreenReadState? = null,
     onRetry: (() -> Unit)? = null,
+    onReconnect: (() -> Unit)? = null,
     toolApprovalsSlot: (@Composable () -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -397,28 +403,27 @@ fun ApprovalScreen(
         when (effectiveReadState) {
             ApprovalScreenReadState.Disconnected -> {
                 item {
-                    NoticeBox(
+                    NaraNote(
                         title = "승인 요청",
-                        body = "승인 요청을 보려면 호스트에 연결하세요.",
+                        reason = "승인 요청을 보려면 호스트에 연결하세요.",
                     )
                 }
                 return@ScreenList
             }
             ApprovalScreenReadState.AuthExpired -> {
                 item {
-                    NoticeBox(
-                        title = "승인 요청",
-                        body = "인증이 만료되었습니다. 호스트에 다시 연결하세요.",
-                        tone = NoticeTone.WARN,
+                    NaraReconnectionNote(
+                        draftCleared = false,
+                        onReconnect = onReconnect ?: onRetry ?: {},
                     )
                 }
                 return@ScreenList
             }
             ApprovalScreenReadState.Loading -> {
                 item {
-                    NoticeBox(
+                    NaraNote(
                         title = "승인 요청",
-                        body = "승인 요청을 불러오는 중입니다.",
+                        reason = "승인 요청을 불러오는 중입니다.",
                     )
                 }
                 return@ScreenList
@@ -426,20 +431,13 @@ fun ApprovalScreen(
             is ApprovalScreenReadState.Error -> {
                 val localizedError = formatApprovalReadErrorBody(effectiveReadState)
                 item {
-                    if (onRetry != null) {
-                        EmptyStateCard(
-                            title = effectiveReadState.kind.titleKo(),
-                            body = localizedError,
-                            actionLabel = "다시 시도",
-                            onAction = onRetry,
-                        )
-                    } else {
-                        NoticeBox(
-                            title = effectiveReadState.kind.titleKo(),
-                            body = localizedError,
-                            tone = if (effectiveReadState.kind == ApprovalReadFailureKind.FORBIDDEN) NoticeTone.DANGER else NoticeTone.WARN,
-                        )
-                    }
+                    NaraNote(
+                        title = effectiveReadState.kind.titleKo(),
+                        reason = localizedError,
+                        actionLabel = if (onRetry != null) "다시 시도" else null,
+                        onAction = onRetry,
+                        isError = effectiveReadState.kind == ApprovalReadFailureKind.FORBIDDEN,
+                    )
                 }
                 return@ScreenList
             }
@@ -447,22 +445,25 @@ fun ApprovalScreen(
         }
         if (item == null) {
             item {
-                NoticeBox(
+                NaraNote(
                     title = "이 확인 요청은 더 이상 대기 중이 아닙니다",
-                    body = "다른 곳에서 처리됐거나 만료됐습니다. 곧 최신 상태로 갱신됩니다.",
+                    reason = "다른 곳에서 처리됐거나 만료됐습니다. 곧 최신 상태로 갱신됩니다.",
                 )
             }
             return@ScreenList
         }
         item {
-            val isLocalWrite = item.descriptor.actionClass == ActionClass.WRITE_LOCAL && item.sendPreview == null
+            val isLocalWrite = item.descriptor.actionClass == ActionClass.WRITE_LOCAL && item.sendPreview == null &&
+                !item.stoppedRun
             Column(
                 modifier = Modifier.testTag("approval-detail:${item.approvalId}"),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 ScreenTitle(
                     text = if (isLocalWrite) "로컬 쓰기 승인 대기" else "확인 요청",
-                    subtitle = if (isLocalWrite) {
+                    subtitle = if (item.stoppedRun) {
+                        "${item.botDisplayName} 봇"
+                    } else if (isLocalWrite) {
                         "${item.botDisplayName} · ${item.descriptor.target}"
                     } else {
                         "${item.botDisplayName} 봇 · ${item.descriptor.actionClass.kindLabelKo}"
@@ -500,7 +501,7 @@ fun ApprovalScreen(
                                     code.code.toString(),
                                     style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                                     color = tokens.accessibleToneTextColor(code.tone),
-                                    modifier = Modifier.width(28.dp),
+                                    modifier = Modifier.width(AgentFlowSpacing.s7u),
                                 )
                                 Text(code.labelKo, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
                             }

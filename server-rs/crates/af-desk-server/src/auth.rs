@@ -33,6 +33,10 @@ const PWA_FILES: &[&str] = &[
     "/manifest.webmanifest",
     "/favicon.svg",
     "/apple-touch-icon.png",
+    "/favicon-16x16.png",
+    "/favicon-32x32.png",
+    "/favicon-48x48.png",
+    "/favicon-180x180.png",
     "/icons/icon-192.png",
     "/icons/icon-512.png",
     "/icons/maskable-192.png",
@@ -45,7 +49,7 @@ const AUTH_PATHS: &[&str] = &[
     "/api/auth/pair/exchange",
 ];
 
-const UNAUTHORIZED_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>AgentFlow</title>\n<style>body{font-family:system-ui,sans-serif;background:#0b0d10;color:#e6e8eb;display:grid;place-items:center;height:100vh;margin:0}\nmain{max-width:28rem;text-align:center}code{background:#1b1f24;padding:.15rem .4rem;border-radius:.3rem}</style></head>\n<body><main><h1>AgentFlow is locked</h1><p>Open AgentFlow from the desktop app or run <code>npx agentflow</code> to get an authenticated link.</p></main></body></html>";
+const UNAUTHORIZED_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Nara</title>\n<style>body{font-family:system-ui,sans-serif;background:#0b0d10;color:#e6e8eb;display:grid;place-items:center;height:100vh;margin:0}\nmain{max-width:28rem;text-align:center}code{background:#1b1f24;padding:.15rem .4rem;border-radius:.3rem}</style></head>\n<body><main><h1>Nara is locked</h1><p>Open Nara from the desktop app or run <code>npx agentflow</code> to get an authenticated link.</p></main></body></html>";
 
 #[derive(Debug, Clone)]
 pub struct AuthConfig {
@@ -116,7 +120,8 @@ impl AuthConfig {
         format!("http://{}:{}", self.ui_host, self.port)
     }
 
-    pub(crate) fn ui_launch_url(&self) -> String {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ui_launch_url(&self) -> String {
         format!(
             "{}/?token={}",
             self.ui_base_url(),
@@ -142,21 +147,21 @@ pub struct VerifiedAttachSession {
     pub expires_at: Instant,
 }
 
-pub(crate) struct SessionSubscription {
+pub struct SessionSubscription {
     active: watch::Receiver<bool>,
     expires_at: Instant,
 }
 
 impl SessionSubscription {
-    pub(crate) fn new(active: watch::Receiver<bool>, expires_at: Instant) -> Self {
+    pub fn new(active: watch::Receiver<bool>, expires_at: Instant) -> Self {
         Self { active, expires_at }
     }
 
-    pub(crate) fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         *self.active.borrow() && self.expires_at > Instant::now()
     }
 
-    pub(crate) fn guard<S: Stream + Unpin>(self, mut stream: S) -> impl Stream<Item = S::Item> {
+    pub fn guard<S: Stream + Unpin>(self, mut stream: S) -> impl Stream<Item = S::Item> {
         let mut revoked = self.active.clone();
         let deadline = tokio::time::Instant::from_std(self.expires_at);
         futures_util::stream::poll_fn(move |cx| {
@@ -176,7 +181,7 @@ impl SessionSubscription {
 }
 
 #[derive(Clone)]
-pub(crate) struct ReadonlyMobileDenial;
+pub struct ReadonlyMobileDenial;
 
 pub enum AuthDecision {
     Allow {
@@ -1286,7 +1291,7 @@ pub(crate) fn trim_http_header_bytes(bytes: &[u8]) -> &[u8] {
     &bytes[start..end]
 }
 
-pub(crate) fn presented_bearer(parts: &Parts) -> Option<String> {
+pub fn presented_bearer(parts: &Parts) -> Option<String> {
     match extract_bearer_header(parts, false) {
         BearerHeader::Present(bearer) => bearer,
         BearerHeader::Absent => None,
@@ -1609,7 +1614,10 @@ pub fn percent_decode(input: &str) -> String {
     decode_percent_bytes(input, true)
 }
 
-pub(crate) fn decode_uri_component_strict(bytes: &[u8]) -> Result<String, ()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidUriEncoding;
+
+pub fn decode_uri_component_strict(bytes: &[u8]) -> Result<String, InvalidUriEncoding> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0;
     while idx < bytes.len() {
@@ -1621,12 +1629,12 @@ pub(crate) fn decode_uri_component_strict(bytes: &[u8]) -> Result<String, ()> {
                 idx += 3;
                 continue;
             }
-            return Err(());
+            return Err(InvalidUriEncoding);
         }
         out.push(bytes[idx]);
         idx += 1;
     }
-    String::from_utf8(out).map_err(|_| ())
+    String::from_utf8(out).map_err(|_| InvalidUriEncoding)
 }
 
 pub fn try_decode_uri_component(input: &str) -> String {
@@ -1655,7 +1663,7 @@ pub fn try_decode_uri_component(input: &str) -> String {
             }
             match decode_uri_component_strict(&bytes[run_start..idx]) {
                 Ok(decoded) => out.push_str(&decoded),
-                Err(()) => out.push_str(&input[run_start..idx]),
+                Err(_) => out.push_str(&input[run_start..idx]),
             }
             continue;
         }

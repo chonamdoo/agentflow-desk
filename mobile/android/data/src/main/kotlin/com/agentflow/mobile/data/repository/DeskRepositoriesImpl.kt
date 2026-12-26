@@ -29,6 +29,7 @@ import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.data.mapper.approvalsWithStoppedRuns
 import com.agentflow.mobile.data.mapper.ParallelReviewMapper
 import com.agentflow.mobile.data.mapper.mapProviderDirectory
 import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
@@ -42,6 +43,7 @@ import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.EstopRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import com.agentflow.mobile.domain.repository.InboxDismissResult
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.usecase.GenUiThread
@@ -75,6 +77,29 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
         approvalFeedStore = ApprovalFeedStateStore(),
         dispatchLedger = ApprovalDispatchLedger(),
     )
+
+    override suspend fun dismissInboxItems(ids: List<String>): Result<InboxDismissResult> = runSuspendCatching {
+        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (!MobileScope.isMobileOwner(active.scope)) {
+            throw IllegalStateException("보기만 권한에서는 알림을 정리할 수 없어요.")
+        }
+        val cleanIds = ids.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanIds.isEmpty()) return@runSuspendCatching InboxDismissResult(updated = 0)
+        val response = apiService.dismissInboxItems(
+            com.agentflow.mobile.core.network.dto.DismissInboxRequestDto(ids = cleanIds),
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            val fallback = when (response.code()) {
+                403 -> "이 알림을 정리할 권한이 없어요."
+                else -> "알림을 정리하지 못했어요 (HTTP ${response.code()})"
+            }
+            throw IllegalStateException(err?.message?.takeIf { it.isNotBlank() } ?: fallback)
+        }
+        InboxDismissResult(updated = body.updated, skippedAfIds = body.skippedAfIds)
+    }
 
     override suspend fun fetchSnapshot(): Result<DeskSnapshot> {
         val requestHost = hostRepository.activeProfile.value
@@ -311,9 +336,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                 httpStatus = httpCode,
             ) to null
         }
-        val cardsById = body.cards.associateBy { it.approvalId }
-        val items = body.approvals.map { dto -> DeskMappers.mapApproval(dto, cardsById[dto.approvalId]) }
-        return ApprovalFeedState.Loaded(items) to body
+        return ApprovalFeedState.Loaded(approvalsWithStoppedRuns(body)) to body
     }
 }
 
@@ -351,7 +374,7 @@ class ApprovalRepositoryImpl @Inject constructor(
             return Result.success(
                 refused(
                     decision.approvalId,
-                    "거부 — 연결된 Desk 호스트가 없어 승인 동사를 전송하지 않았습니다",
+                    "거부 — 연결된 Nara 호스트가 없어 승인 동사를 전송하지 않았습니다",
                 ),
             )
         }
@@ -371,6 +394,7 @@ class ApprovalRepositoryImpl @Inject constructor(
                 ),
             )
         }
+        decision.stoppedRun?.let { return cancelStoppedRun(apiService, dispatchLedger, decision, it) }
         val normalizedDigest = decision.payloadSha256.trim().lowercase()
         if (!SHA256_HEX_REGEX.matches(normalizedDigest) || decision.policyEpoch < 1) {
             dispatchLedger.recordBlockedBeforeDispatch(
@@ -762,7 +786,7 @@ class BotStreamRepositoryImpl @Inject constructor(
                     val (key, profile) = pair ?: run {
                         emit(
                             AgUiStreamSignal.StreamError(
-                                message = "연결된 Desk 호스트가 없습니다. 연결 탭에서 Tailscale 호스트를 연결하세요.",
+                                message = "연결된 Nara 호스트가 없습니다. 연결 탭에서 Tailscale 호스트를 연결하세요.",
                                 willRetry = false,
                             ),
                         )
@@ -881,7 +905,7 @@ class EstopRepositoryImpl @Inject constructor(
 
     private fun requireHostSession(): Pair<HostProfile, com.agentflow.mobile.core.network.interceptor.ActiveHostEndpoint?> {
         val active = hostRepository.activeProfile.value
-            ?: throw IllegalStateException("연결된 Desk 호스트가 없어 전체 봇 멈춤 상태를 변경할 수 없습니다")
+            ?: throw IllegalStateException("연결된 Nara 호스트가 없어 전체 봇 멈춤 상태를 변경할 수 없습니다")
         if (sessionExpiry.isExpired(active)) throw UnauthorizedSessionException()
         val endpoint = registry.snapshot()?.takeIf { it.baseUrl == active.baseUrl }
         return active to endpoint

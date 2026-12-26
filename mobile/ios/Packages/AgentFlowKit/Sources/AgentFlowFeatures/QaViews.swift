@@ -66,11 +66,13 @@ public struct QaVerdictBadge: View {
 /// Mobile QA request list screen (`m-qa`).
 public struct QaRequestListView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     private let qa: QaStore
     private let connection: ConnectionStore
     private let onOpenRequest: (QaRequest) -> Void
     private let onPair: () -> Void
     @State private var approvalSheetRequest: QaRequest?
+    @State private var lastApprovalSheetId: String?
 
     public init(
         qa: QaStore,
@@ -114,38 +116,47 @@ public struct QaRequestListView: View {
                 }
 
                 if let error = state.errorMessage {
-                    RefusalNoticeBanner(title: "QA 요청 처리 실패", detail: error) {
-                        qa.send(.clearError)
-                    }
+                    NaraNote(
+                        message: "QA 요청 처리 실패",
+                        reason: error,
+                        tone: .failed,
+                        actionTitle: NaraCopy.closeAction,
+                        onAction: { qa.send(.clearError) }
+                    )
                 }
 
                 if connection.state.activeProfile == nil {
-                    EmptyStateCard(
-                        title: "연결된 Desk가 없습니다",
-                        detail: "기기를 연결하면 모바일 QA 요청과 실행 결과를 확인할 수 있습니다.",
+                    NaraNote(
+                        message: "연결된 Nara가 없습니다",
+                        reason: "기기를 연결하면 모바일 QA 요청과 실행 결과를 확인할 수 있습니다.",
+                        tone: .neutral,
                         actionTitle: "기기 연결",
-                        action: onPair
+                        onAction: onPair
                     )
                 } else if state.isLoading && requests.isEmpty {
                     ProgressView().frame(maxWidth: .infinity)
                 } else if showingResults && requests.isEmpty {
                     if state.errorMessage == nil {
-                        EmptyStateCard(
-                            title: "실행 결과가 없습니다",
-                            detail: "테스트를 실행하면 기기별 결과를 표시합니다."
+                        NaraNote(
+                            message: "실행 결과가 없습니다",
+                            reason: "테스트를 실행하면 기기별 결과를 표시합니다.",
+                            tone: .neutral
                         )
                     }
                 } else if requests.isEmpty {
-                    EmptyStateCard(
-                        title: "표시할 QA 요청이 없습니다",
-                        detail: "데스크톱에서 커밋과 suite를 고르면 여기에 표시됩니다."
+                    NaraNote(
+                        message: "표시할 QA 요청이 없습니다",
+                        reason: "데스크톱에서 커밋과 suite를 고르면 여기에 표시됩니다.",
+                        tone: .neutral
                     )
                 } else {
                     ForEach(requests) { request in
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                             Button {
                                 if request.state == .draft && !request.isDiscarded {
-                                    approvalSheetRequest = request
+                                    if NaraSheetSlotHelper.acquire(id: "qa-approval-\(request.requestId)", coordinator: sheetCoordinator) {
+                                        approvalSheetRequest = request
+                                    }
                                 } else {
                                     onOpenRequest(request)
                                 }
@@ -228,17 +239,36 @@ public struct QaRequestListView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.large)
         #endif
-        .sheet(item: $approvalSheetRequest) { request in
+        .sheet(
+            item: $approvalSheetRequest,
+            onDismiss: {
+                if let sheetId = lastApprovalSheetId {
+                    NaraSheetSlotHelper.release(id: sheetId, coordinator: sheetCoordinator)
+                }
+                lastApprovalSheetId = nil
+            }
+        ) { request in
             QaApprovalSheetView(
                 request: request,
                 qa: qa,
                 onApprovedOpenDetail: { approved in
+                    NaraSheetSlotHelper.release(id: "qa-approval-\(request.requestId)", coordinator: sheetCoordinator)
                     approvalSheetRequest = nil
                     onOpenRequest(approved)
                 },
-                onClose: { approvalSheetRequest = nil }
+                onClose: {
+                    NaraSheetSlotHelper.release(id: "qa-approval-\(request.requestId)", coordinator: sheetCoordinator)
+                    approvalSheetRequest = nil
+                }
             )
             .presentationCornerRadius(AgentFlowRadius.xl2)
+            .onAppear { lastApprovalSheetId = "qa-approval-\(request.requestId)" }
+        }
+        .onDisappear {
+            if let sheetId = lastApprovalSheetId {
+                NaraSheetSlotHelper.release(id: sheetId, coordinator: sheetCoordinator)
+                lastApprovalSheetId = nil
+            }
         }
         .onAppear {
             qa.send(.load(projectId: nil, afRun: nil))
@@ -272,94 +302,82 @@ public struct QaApprovalSheetView: View {
         let state = qa.state
         let latest = state.requests.first { $0.requestId == request.requestId } ?? request
 
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                    if let error = state.errorMessage {
-                        RefusalNoticeBanner(title: "승인이 거절되었습니다", detail: error) {
-                            qa.send(.clearError)
-                        }
-                    }
-
-                    AuthoritySummaryCard(
-                        summary: AuthoritySummary(
-                            title: "모바일 QA 승인",
-                            runId: latest.afRun,
-                            sha256: latest.shortPayloadSha,
-                            facts: latest.approvalFacts().map { AuthorityFact(label: $0.label, value: $0.value) }
-                        )
+        NaraSheet(title: "모바일 QA 승인", onClose: onClose) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                if let error = state.errorMessage {
+                    NaraNote(
+                        message: "승인이 거절되었습니다",
+                        reason: error,
+                        tone: .failed,
+                        actionTitle: NaraCopy.closeAction,
+                        onAction: { qa.send(.clearError) }
                     )
+                }
 
-                    if let botNote = latest.botNote, !botNote.isEmpty {
-                        BotProseCard(
-                            agentName: latest.requestedByBotId ?? "봇",
-                            text: botNote
-                        )
-                    }
+                AuthoritySummaryCard(
+                    summary: AuthoritySummary(
+                        title: "모바일 QA 승인",
+                        runId: latest.afRun,
+                        sha256: latest.shortPayloadSha,
+                        facts: latest.approvalFacts().map { AuthorityFact(label: $0.label, value: $0.value) }
+                    )
+                )
 
-                    if state.canApprove(latest) {
-                        VStack(spacing: AgentFlowSpace.u2) {
-                            Button(state.isSubmitting ? "승인 요청 중…" : "승인하고 실행") {
-                                qa.send(.approve(latest))
-                            }
-                            .buttonStyle(AchromaticPrimaryButtonStyle())
-                            .disabled(state.isSubmitting)
-                            .accessibilityIdentifier("qa-approve-button")
+                if let botNote = latest.botNote, !botNote.isEmpty {
+                    BotProseCard(
+                        agentName: latest.requestedByBotId ?? "봇",
+                        text: botNote
+                    )
+                }
 
-                            if state.canDiscard(latest) {
-                                Button("초안 버리기") {
-                                    qa.send(.discard(latest))
-                                }
-                                .buttonStyle(SurfaceSecondaryButtonStyle())
-                                .disabled(state.isSubmitting)
-                                .accessibilityIdentifier("qa-sheet-discard-button")
-                            }
-
-                            Button("닫기", action: onClose)
-                                .buttonStyle(SurfaceSecondaryButtonStyle())
-                        }
-                        Text("생체 인증은 붙지 않습니다. 가상 기기에서 테스트를 돌리는 일이라 결제·삭제·자격 증명이 걸리지 않습니다.")
-                            .font(AgentFlowFont.xxs)
-                            .foregroundStyle(palette.fg3)
-                    } else if !state.canMutate {
-                        QaDenyNotice(
-                            icon: "eye",
-                            title: "보기 전용 프로필에서는 승인할 수 없습니다",
-                            detail: "읽기 전용 프로필(mobile:readonly)에서는 승인·버리기·취소·다시 실행 버튼이 표시되지 않으며 서버도 403으로 거절합니다."
-                        )
-                    } else if latest.isDiscarded {
-                        InlineNotice(
-                            tone: .idle,
-                            icon: "trash",
-                            title: "버려진 초안입니다",
-                            detail: "이 초안은 닫혀서 더 이상 승인하거나 실행할 수 없습니다."
-                        )
-                    } else if latest.state != .draft {
-                        Button("결과 보기") {
-                            onApprovedOpenDetail(latest)
+                if state.canApprove(latest) {
+                    VStack(spacing: AgentFlowSpace.u2) {
+                        Button(state.isSubmitting ? "승인 요청 중…" : "승인하고 실행") {
+                            qa.send(.approve(latest))
                         }
                         .buttonStyle(AchromaticPrimaryButtonStyle())
-                    }
+                        .disabled(state.isSubmitting)
+                        .accessibilityIdentifier("qa-approve-button")
 
+                        if state.canDiscard(latest) {
+                            Button("초안 버리기") {
+                                qa.send(.discard(latest))
+                            }
+                            .buttonStyle(SurfaceSecondaryButtonStyle())
+                            .disabled(state.isSubmitting)
+                            .accessibilityIdentifier("qa-sheet-discard-button")
+                        }
+
+                        Button("닫기", action: onClose)
+                            .buttonStyle(SurfaceSecondaryButtonStyle())
+                    }
+                    Text("생체 인증은 붙지 않습니다. 가상 기기에서 테스트를 돌리는 일이라 결제·삭제·자격 증명이 걸리지 않습니다.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                } else if !state.canMutate {
                     QaDenyNotice(
-                        icon: "shield.lefthalf.filled",
-                        title: "통과해도 머지·완료는 승인되지 않습니다",
-                        detail: "모바일 QA 결과는 참고 검증이며 실제 작업 완료나 머지를 자동 승인하지 않습니다."
+                        icon: "eye",
+                        title: "보기 전용 프로필에서는 승인할 수 없습니다",
+                        detail: "보기 전용으로 연결한 기기에서는 승인·버리기·취소·다시 실행 버튼이 보이지 않으며 서버도 요청을 거절합니다."
                     )
+                } else if latest.isDiscarded {
+                    NaraNote(
+                        message: "버려진 초안입니다",
+                        reason: "이 초안은 닫혀서 더 이상 승인하거나 실행할 수 없습니다.",
+                        tone: .neutral
+                    )
+                } else if latest.state != .draft {
+                    Button("결과 보기") {
+                        onApprovedOpenDetail(latest)
+                    }
+                    .buttonStyle(AchromaticPrimaryButtonStyle())
                 }
-                .padding(.horizontal, AgentFlowSpace.u4)
-                .padding(.top, AgentFlowSpace.u4)
-                .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
-            }
-            .screenBackground(palette)
-            .navigationTitle("모바일 QA 승인")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("닫기", action: onClose)
-                }
+
+                QaDenyNotice(
+                    icon: "shield.lefthalf.filled",
+                    title: "통과해도 머지·완료는 승인되지 않습니다",
+                    detail: "모바일 QA 결과는 참고 검증이며 실제 작업 완료나 머지를 자동 승인하지 않습니다."
+                )
             }
             .onChange(of: latest.state) { _, newState in
                 if newState == .approved {
@@ -381,6 +399,14 @@ public struct QaResultDetailView: View {
     private let initialAttempt: Int?
     private let qa: QaStore
     private let loadArtifact: (String, QaPlatform, Int, QaArtifact) async throws -> Data
+    @State private var zoomedArtifact: ZoomedArtifact?
+
+    private struct ZoomedArtifact: Identifiable {
+        let id: String
+        let title: String
+        let image: Image
+        let caption: String
+    }
 
     public init(
         afRun: String,
@@ -463,6 +489,16 @@ public struct QaResultDetailView: View {
         }
         .screenBackground(palette)
         .navigationTitle("QA 결과")
+        .overlay {
+            if let zoomedArtifact {
+                NaraFullScreenImageOverlay(
+                    title: zoomedArtifact.title,
+                    image: zoomedArtifact.image,
+                    caption: zoomedArtifact.caption,
+                    onDismiss: { self.zoomedArtifact = nil }
+                )
+            }
+        }
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -592,7 +628,15 @@ public struct QaResultDetailView: View {
                                             attempt: displayed.attempt,
                                             artifact: artifact,
                                             isFailureFrame: displayed.effectiveStatus == .fail,
-                                            loadArtifact: loadArtifact
+                                            loadArtifact: loadArtifact,
+                                            onTapImage: { image in
+                                                zoomedArtifact = ZoomedArtifact(
+                                                    id: "\(platform.rawValue)-\(displayed.attempt)-\(artifact.artifactId)",
+                                                    title: artifact.artifactId,
+                                                    image: image,
+                                                    caption: "\(platform.displayName) · attempt \(displayed.attempt) · \(artifact.shaPrefix)"
+                                                )
+                                            }
                                         )
                                     }
                                 }
@@ -747,7 +791,7 @@ public struct QaBindingChainRowView: View {
                 || links.contains { $0.status == .mismatched && $0.index <= 4 })
         let headerTitle = chain.matched
             ? "결속 사슬 여섯 고리 · 모두 일치"
-            : (isBindingMismatch ? "결속 사슬 여섯 고리 · 불일치 (binding_mismatch)" : "결속 사슬 여섯 고리 · 대조 안 됨")
+            : (isBindingMismatch ? "결속 사슬 여섯 고리 · 불일치" : "결속 사슬 여섯 고리 · 대조 안 됨")
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(spacing: AgentFlowSpace.u1_5) {
                 Image(systemName: chain.matched ? "link.badge.plus" : "exclamationmark.triangle")
@@ -758,44 +802,28 @@ public struct QaBindingChainRowView: View {
                     .foregroundStyle(chain.matched ? palette.fg2 : palette.failed)
                 Spacer(minLength: 0)
             }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: AgentFlowSpace.u1_5) {
-                    ForEach(Array(links.enumerated()), id: \.element.id) { index, link in
-                        let tint = linkColor(for: link.status, palette: palette)
-                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                            Text("\(link.index) \(link.titleKo)")
-                                .font(AgentFlowFont.xxxs.weight(.bold))
-                                .foregroundStyle(tint)
-                            Text(link.displayValue)
-                                .font(AgentFlowFont.monoXxs)
-                                .foregroundStyle(link.status == .missing ? palette.fg4 : palette.fg2)
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, AgentFlowSpace.u2)
-                        .padding(.vertical, AgentFlowSpace.u1_5)
-                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(tint.opacity(0.11)))
-                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: AgentFlowBorder.hairline))
-
-                        if index < links.count - 1 {
-                            Image(systemName: "arrow.right")
-                                .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .semibold))
-                                .foregroundStyle(palette.fg4)
-                        }
-                    }
+            NaraFlow(
+                steps: links.map { link in
+                    NaraFlowStep(
+                        id: String(link.index),
+                        title: "\(link.index) \(link.titleKo)",
+                        owner: link.displayValue,
+                        state: flowStepState(for: link.status)
+                    )
                 }
-            }
+            )
         }
-        .padding(AgentFlowLegacySpace.v11)
+        .padding(AgentFlowSpace.u3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(shape.fill(palette.s2))
         .overlay(shape.strokeBorder(chain.matched ? palette.line2 : palette.failed.opacity(0.38), lineWidth: AgentFlowBorder.hairline))
     }
 
-    private func linkColor(for status: QaBindingChain.LinkStatus, palette: AgentFlowPalette) -> Color {
+    private func flowStepState(for status: QaBindingChain.LinkStatus) -> NaraFlowStepState {
         switch status {
-        case .matched: return palette.done
-        case .mismatched: return palette.failed
-        case .missing: return palette.idle
+        case .matched: return .done
+        case .mismatched: return .failed
+        case .missing: return .pending
         }
     }
 }
@@ -841,6 +869,7 @@ private struct QaArtifactCardView: View {
     let artifact: QaArtifact
     let isFailureFrame: Bool
     let loadArtifact: (String, QaPlatform, Int, QaArtifact) async throws -> Data
+    let onTapImage: (Image) -> Void
     @State private var phase: Phase = .loading
 
     private enum Phase {
@@ -854,24 +883,31 @@ private struct QaArtifactCardView: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let frameShape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
         let frameStroke = isFailureFrame ? palette.failed.opacity(0.52) : palette.line2
+        let thumbWidth = AgentFlowComponentSize.controlLg * 2
+        let thumbHeight = AgentFlowComponentSize.controlLg * 3.5
         VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
             Group {
                 switch phase {
                 case .loading:
-                    ProgressView().frame(width: 92, height: 164)
+                    ProgressView().frame(width: thumbWidth, height: thumbHeight)
                 case .image(let image):
-                    image
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 92, height: 164)
-                        .clipped()
+                    Button {
+                        onTapImage(image)
+                    } label: {
+                        image
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: thumbWidth, height: thumbHeight)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(artifact.artifactId) 크게 보기")
                 case .textPreview(let summary):
                     Text(summary)
                         .font(AgentFlowFont.monoXxs)
                         .foregroundStyle(palette.fg2)
                         .lineLimit(7)
                         .padding(AgentFlowSpace.u1_5)
-                        .frame(width: 92, height: 164, alignment: .topLeading)
+                        .frame(width: thumbWidth, height: thumbHeight, alignment: .topLeading)
                 case .failed(let message):
                     VStack(spacing: AgentFlowSpace.u1) {
                         Image(systemName: "exclamationmark.triangle").foregroundStyle(palette.failed)
@@ -881,7 +917,7 @@ private struct QaArtifactCardView: View {
                             .multilineTextAlignment(.center)
                     }
                     .padding(AgentFlowSpace.u1_5)
-                    .frame(width: 92, height: 164)
+                    .frame(width: thumbWidth, height: thumbHeight)
                 }
             }
             .background(frameShape.fill(palette.sunk))
@@ -892,7 +928,7 @@ private struct QaArtifactCardView: View {
                 .font(AgentFlowFont.monoXxs)
                 .foregroundStyle(palette.fg3)
                 .lineLimit(1)
-                .frame(maxWidth: 92, alignment: .leading)
+                .frame(maxWidth: thumbWidth, alignment: .leading)
             Text(artifact.shaPrefix)
                 .font(AgentFlowFont.monoXxs)
                 .foregroundStyle(palette.fg4)
@@ -907,7 +943,7 @@ private struct QaArtifactCardView: View {
                     phase = .textPreview(preview)
                 }
             } catch {
-                phase = .failed(error.localizedDescription)
+                phase = .failed(UserFacingCopy.errorMessageKo(error))
             }
         }
     }

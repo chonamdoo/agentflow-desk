@@ -14,6 +14,7 @@ import {
   canStop,
   forkBlocked,
   forkSupported,
+  isDeletingSessionLocally,
   NOT_A_REPO_ACTION_REASON,
   type SessionActions,
   sessionLink,
@@ -62,7 +63,7 @@ function ForkProbe({
 /** Render `useSessionActions` for a session and hand back the latest actions. */
 async function actionsFor(target: Session, client = createMockClient()) {
   let latest: SessionActions | undefined;
-  renderWithClient(
+  const view = renderWithClient(
     <Probe
       target={target}
       onActions={(a) => {
@@ -74,7 +75,7 @@ async function actionsFor(target: Session, client = createMockClient()) {
   );
   await screen.findByText("ready");
   if (!latest) throw new Error("not rendered");
-  return { actions: latest, client };
+  return { actions: latest, client, unmount: view.unmount };
 }
 
 const labels = (entries: RowMenuEntry[]) => entries.map((e) => (e === "separator" ? "—" : e.label));
@@ -433,11 +434,12 @@ describe("useSessionActions", () => {
 
     expect(compactBlocked(idle)).toBeNull();
     expect(compactBlocked({ ...idle, status: "stopped" })).toBeNull();
-    expect(compactBlocked({ ...idle, status: "running" })).toMatch(/running turn/);
+    expect(compactBlocked({ ...idle, status: "running" })).toBeNull();
+    expect(compactBlocked({ ...idle, status: "queued" })).toBeNull();
     expect(compactBlocked({ ...idle, status: "waiting" })).toMatch(/waiting on/);
-    expect(compactBlocked({ ...idle, status: "queued" })).toMatch(/hasn't started/);
+    expect(compactBlocked({ ...idle, status: "created" })).toMatch(/hasn't started/);
+    expect(compactBlocked({ ...idle, status: "starting" })).toMatch(/hasn't started/);
     expect(compactBlocked({ ...idle, resumeToken: null })).toMatch(/No conversation/);
-    // The project's checks running after the last turn (#412).
     expect(compactBlocked(idle, true)).toMatch(/checks to finish/);
   });
 
@@ -537,6 +539,10 @@ describe("session row menu", () => {
     archived: false,
     archive: vi.fn(),
     unarchive: vi.fn(),
+    canDelete: false,
+    deleteBlocked: null,
+    deleting: false,
+    deleteSession: vi.fn(async () => null),
     reviewWorktreeRemoval: vi.fn(),
     canFork: false,
     forkBlocked: null,
@@ -604,6 +610,62 @@ describe("session row menu", () => {
     action(entries, "Rename")?.onSelect();
     expect(rename).toHaveBeenCalled();
   });
+
+  it("adds Delete permanently only when supported and shows block reason when disabled", () => {
+    const onDelete = vi.fn();
+    const enabled = sessionMenuEntries(fake({ canDelete: true }), vi.fn(), onDelete);
+    const deleteAction = action(enabled, "Delete permanently");
+    expect(deleteAction?.disabled).toBe(false);
+    deleteAction?.onSelect();
+    expect(onDelete).toHaveBeenCalledTimes(1);
+
+    const blocked = sessionMenuEntries(
+      fake({ canDelete: true, deleteBlocked: "보기만 권한에서는 변경할 수 없습니다." }),
+      vi.fn(),
+      onDelete,
+    );
+    const blockedAction = action(blocked, "Delete permanently");
+    expect(blockedAction?.disabled).toBe(true);
+    expect(blockedAction?.hint).toBe("보기만 권한에서는 변경할 수 없습니다.");
+  });
+
+  it("shares the in-flight delete promise across rapid double clicks and clears local mark on failure", async () => {
+    const client = createMockClient();
+    let rejectDelete!: (err: Error) => void;
+    const deleteSpy = vi.spyOn(client, "deleteSession").mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectDelete = reject;
+        }),
+    );
+    const { actions } = await actionsFor({ ...session("s-search"), status: "idle" }, client);
+    const first = actions.deleteSession();
+    const second = actions.deleteSession();
+    expect(second).toBe(first);
+    await waitFor(() => expect(deleteSpy).toHaveBeenCalledTimes(1));
+    expect(isDeletingSessionLocally("s-search")).toBe(true);
+
+    rejectDelete(new Error("delete refused"));
+    const results = await Promise.all([first, second]);
+    expect(results).toEqual(["delete refused", "delete refused"]);
+    expect(isDeletingSessionLocally("s-search")).toBe(false);
+  });
+
+  it("pre-blocks delete for queued, starting, running, and waiting sessions with a busy reason", async () => {
+    for (const status of ["queued", "starting", "running", "waiting"] as const) {
+      const client = createMockClient();
+      const deleteSpy = vi.spyOn(client, "deleteSession");
+      const { actions, unmount } = await actionsFor({ ...session("s-search"), status }, client);
+      expect(actions.deleteBlocked).toBe(
+        "This conversation is still busy. Stop it first before deleting.",
+      );
+      expect(await actions.deleteSession()).toBe(actions.deleteBlocked);
+      expect(deleteSpy).not.toHaveBeenCalled();
+      unmount();
+    }
+    const { actions: idleActions } = await actionsFor({ ...session("s-search"), status: "idle" });
+    expect(idleActions.deleteBlocked).toBeNull();
+  });
 });
 
 describe("archived sessions", () => {
@@ -666,5 +728,43 @@ describe("archived sessions", () => {
     fireEvent.click(reviewBtn);
     expect(useUiStore.getState().worktreeRemovalSessionId).toBe("s-deps");
     useUiStore.getState().setWorktreeRemovalSessionId(null);
+  });
+
+  it("localizes archived list copy and keeps unarchive hidden on PM and orchestrator rows", async () => {
+    useLocaleStore.getState().setLanguage("ko");
+    try {
+      const client = createMockClient();
+      const base = archived[0];
+      if (!base) throw new Error("archived fixture expected");
+      const agentRow: Session = {
+        ...base,
+        id: "s-agent-arch",
+        role: "agent",
+        title: "일반 지난 작업",
+      };
+      const pmRow: Session = { ...base, id: "s-pm-arch", role: "pm", title: "PM 지난 대화" };
+      const orchRow: Session = {
+        ...base,
+        id: "s-orch-arch",
+        role: "orchestrator",
+        title: "메인 지난 대화",
+      };
+      vi.spyOn(client, "listArchivedSessions").mockResolvedValue({
+        sessions: [agentRow, pmRow, orchRow],
+        nextCursor: null,
+      });
+      renderWithClient(<ArchivedSessionsList projectId="p-storefront" />, client, {
+        withRouter: true,
+      });
+      expect(await screen.findByRole("link", { name: "열기 일반 지난 작업" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "보관 해제 일반 지난 작업" })).toBeTruthy();
+      expect(screen.getByRole("link", { name: "열기 PM 지난 대화" })).toBeTruthy();
+      expect(screen.getByRole("link", { name: "열기 메인 지난 대화" })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "보관 해제 PM 지난 대화" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "보관 해제 메인 지난 대화" })).toBeNull();
+      expect(screen.getAllByText("읽기 전용")).toHaveLength(2);
+    } finally {
+      useLocaleStore.getState().setLanguage("en");
+    }
   });
 });

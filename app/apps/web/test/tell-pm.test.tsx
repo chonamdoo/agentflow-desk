@@ -158,6 +158,19 @@ describe("handing an answer to the PM", () => {
     );
   });
 
+  it("asks for the same work once when the answer was lost and the menu is opened again", async () => {
+    const { client, session, send } = await setup();
+    send.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await showMenu(client, session);
+    fireEvent.click(screen.getByRole("menuitem", { name: "새 작업으로 맡기기" }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    fireEvent.keyDown(screen.getByRole("button", { name: "답변 더 보기" }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "새 작업으로 맡기기" }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(send.mock.calls[1]?.[4]?.clientMessageId).toBe(send.mock.calls[0]?.[4]?.clientMessageId);
+    expect(send.mock.calls[0]?.[4]?.clientMessageId).toBeTruthy();
+  });
+
   it.each(["sent", "failed"] as const)(
     "says nothing to someone who signed in after a request that %s",
     async (end) => {
@@ -211,7 +224,7 @@ describe("telling the PM what a side chat found", () => {
       client,
       { withRouter: true },
     );
-    const button = await screen.findByRole("button", { name: "PM 대화에 알려 주기" });
+    const button = await screen.findByRole("button", { name: "PM에게 전하기" });
     act(() => {
       button.click();
       button.click();
@@ -230,7 +243,7 @@ describe("telling the PM what a side chat found", () => {
       client,
       { withRouter: true },
     );
-    fireEvent.click(await screen.findByRole("button", { name: "PM 대화에 알려 주기" }));
+    fireEvent.click(await screen.findByRole("button", { name: "PM에게 전하기" }));
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
     fireEvent.click(screen.getByRole("button", { name: "switch tab" }));
     await act(async () => sent.resolve({ sessionId: "s-pm", status: "sent" }));
@@ -239,7 +252,7 @@ describe("telling the PM what a side chat found", () => {
     expect(toast.success.mock.calls[0]?.[1].action.label).toBe("PM 대화 열기");
     fireEvent.click(screen.getByRole("button", { name: "switch tab" }));
     expect(await screen.findByRole("button", { name: /PM에게 알려 줬어요/ })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "PM 대화에 알려 주기" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "PM에게 전하기" })).toBeNull();
   });
 
   it("names the chat it was asked from and does not offer the same answer twice", async () => {
@@ -250,9 +263,9 @@ describe("telling the PM what a side chat found", () => {
       client,
       { withRouter: true },
     );
-    fireEvent.click(await screen.findByRole("button", { name: "PM 대화에 알려 주기" }));
+    fireEvent.click(await screen.findByRole("button", { name: "PM에게 전하기" }));
     expect(await screen.findByRole("button", { name: /PM에게 알려 줬어요/ })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "PM 대화에 알려 주기" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "PM에게 전하기" })).toBeNull();
     expect(send).toHaveBeenCalledTimes(1);
     expect(send.mock.calls[0]?.[2].text).toContain(session.id);
     expect(send.mock.calls[0]?.[2].text).toContain("> 하나");

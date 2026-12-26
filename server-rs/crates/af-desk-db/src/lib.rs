@@ -20,7 +20,7 @@ pub mod bot_templates;
 pub mod bot_turn_context;
 pub mod bot_workflows;
 pub mod budget_alerts;
-pub mod budget_periods;
+pub use af_desk_db_usage::budget_periods;
 pub mod channel_pairings;
 pub mod channel_tickets;
 pub mod completion_checks;
@@ -35,6 +35,7 @@ pub mod doctor_probe;
 pub mod factory;
 pub mod factory_duration;
 pub mod history_paging;
+pub mod idle_compaction;
 pub mod limit_resume;
 pub mod lsp_install_intents;
 pub mod material_refs;
@@ -42,7 +43,7 @@ pub mod memory_restore_review;
 pub mod memory_scope;
 pub mod migrate;
 pub mod mobile_push;
-pub mod models;
+pub use af_desk_db_core::models;
 pub mod multi_account;
 pub mod outbound_send_outcomes;
 mod personal_access;
@@ -56,7 +57,7 @@ pub mod personal_web_sessions;
 pub mod pm_swarm;
 pub mod post_merge_watch;
 pub mod project_brief_read;
-pub mod project_config;
+pub use af_desk_db_base::project_config;
 pub mod projection;
 pub mod projection_writer;
 pub mod qa_nodes_leases;
@@ -64,16 +65,19 @@ pub mod qa_oncall_repro;
 pub mod qa_summary_read;
 pub mod read;
 pub mod read_bots;
+mod restart_cut;
 mod role_sessions;
 pub mod room_summary;
 pub mod rooms;
 mod routine_failure_notice;
 pub mod self_improvement;
+pub mod session_cli_processes;
 pub mod session_lifecycle;
 pub mod session_purge;
 pub mod session_tool_approvals;
+#[path = "settings_facade.rs"]
 pub mod settings;
-pub(crate) mod settings_contract;
+pub(crate) use af_desk_db_base::settings_contract;
 pub(crate) mod settings_names;
 pub mod skill_release;
 pub mod skill_script_approvals;
@@ -85,8 +89,28 @@ pub mod telegram_receive;
 pub mod test_support;
 mod tool_call_items;
 pub mod tool_schema;
-pub mod types;
-pub mod validation;
+pub use af_desk_db_core::types;
+pub use af_desk_db_core::validation;
+#[cfg(test)]
+mod budget_alerts_tests;
+#[cfg(test)]
+mod factory_tests;
+#[cfg(test)]
+mod personal_assist_tests;
+#[cfg(test)]
+mod personal_connections_actions_tests;
+#[cfg(test)]
+mod personal_drafts_tests;
+#[cfg(test)]
+mod personal_safety_tests;
+#[cfg(test)]
+mod self_improvement_tests;
+#[cfg(test)]
+mod settings_tests;
+#[cfg(test)]
+mod starter_issues_tests;
+#[cfg(test)]
+mod storage_maintenance_tests;
 pub mod work_items;
 pub mod workflow_routine_webhook;
 pub mod worktree_claims;
@@ -95,6 +119,8 @@ pub mod write_bots;
 pub mod write_realtime;
 pub mod write_sessions;
 pub mod write_usage;
+#[cfg(test)]
+mod write_usage_tests;
 
 pub use af_delegations::{
     AF_DELEGATION_STATUS_CANCELLED, AF_DELEGATION_STATUS_DONE_VERIFIED,
@@ -104,6 +130,8 @@ pub use af_delegations::{
     CreateAfDelegationInput, UpdateAfDelegationStatusInput, WorkflowAfCompletionEvidence,
     af_delegate_payload_sha256, is_terminal_af_delegation_status, is_valid_af_delegation_status,
 };
+pub use af_desk_db_core::DbError;
+pub use af_desk_db_core::DbHandle;
 pub use automation_guards_pr_feedback::{
     AUTOMATION_ADMISSION_RELEASED, AUTOMATION_ADMISSION_RESERVED, AUTOMATION_ADMISSION_WAITING,
     AdvanceAutomationCursorRequest, AdvanceAutomationCursorResult, AutomationAdmissionAudit,
@@ -191,7 +219,7 @@ pub use factory::{
 pub use lsp_install_intents::{
     ConsumeLspInstallCasInput, LspInstallCasOutcome, StoredLspInstallIntent,
 };
-pub use migrate::{DbError, DeskDb, ProtectedLoginDirs};
+pub use migrate::{DeskDb, ProtectedLoginDirs};
 pub use models::*;
 pub use multi_account::{
     AccountAuditInput, AccountAuditRecord, AccountImpactAutomation, AccountImpactBlockingWork,
@@ -298,3 +326,24 @@ pub use write_usage::{
     RateLimitWriteScope, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionUsageAttribution,
     UsageInitiatorKind,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::DeskDb;
+
+    #[test]
+    fn sqlite_compiles_without_default_memstatus() {
+        let db = DeskDb::open_in_memory(None).expect("open db");
+        let options: Vec<String> = db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare("PRAGMA compile_options")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+            .expect("query compile_options");
+        assert!(
+            options.iter().any(|opt| opt == "DEFAULT_MEMSTATUS=0"),
+            "expected DEFAULT_MEMSTATUS=0 in PRAGMA compile_options, got: {options:?}"
+        );
+    }
+}

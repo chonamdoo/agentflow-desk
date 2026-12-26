@@ -250,7 +250,7 @@ async fn undo_key_change(
     }
 }
 
-pub(super) async fn create(
+pub async fn create(
     ctx: &Batch2Context<'_>,
     mut body: Value,
     raw_kind: &str,
