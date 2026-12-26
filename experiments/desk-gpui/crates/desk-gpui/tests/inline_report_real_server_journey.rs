@@ -287,12 +287,20 @@ fn measure_render(
     let palette = ThemePalette::for_mode(mode);
     let captured = Rc::new(RefCell::new(None::<Bounds<Pixels>>));
     let capture_clone = Rc::clone(&captured);
+    let child_bounds = Rc::new(RefCell::new(Vec::<Bounds<Pixels>>::new()));
+    let child_clone = Rc::clone(&child_bounds);
     let mut root: AnyElement = div()
         .w(px(width))
         .on_children_prepainted(move |kids, _, _| {
             *capture_clone.borrow_mut() = kids.first().copied();
         })
-        .child(render_inline_report_group(0, entries, palette, true, None))
+        .child(
+            render_inline_report_group(0, entries, palette, true, None).on_children_prepainted(
+                move |kids, _, _| {
+                    *child_clone.borrow_mut() = kids;
+                },
+            ),
+        )
         .into_any_element();
     let avail = size(
         AvailableSpace::Definite(px(width)),
@@ -307,6 +315,14 @@ fn measure_render(
         bw <= width + 0.5,
         "report overflows {width}px viewport: {bw}px"
     );
+    for (idx, child) in child_bounds.borrow().iter().enumerate() {
+        let cw = f32::from(child.size.width);
+        let ch = f32::from(child.size.height);
+        assert!(
+            !(cw < 28.0 && ch > 44.0),
+            "vertical crush on child[{idx}] at {width}px: {cw:.1}x{ch:.1}"
+        );
+    }
 }
 
 pub fn run() {

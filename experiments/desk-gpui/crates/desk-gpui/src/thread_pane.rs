@@ -3191,6 +3191,7 @@ impl ThreadPane {
         self.send_ready = false;
         self.displayed_session_id = None;
         self.items.clear();
+        self.collapsed_inline_reports.clear();
         self.list_state.reset(0);
         self.reset_working_tracking();
     }
@@ -4100,6 +4101,7 @@ impl ThreadPane {
         self.session_archived = false;
         self.displayed_session_id = None;
         self.items.clear();
+        self.collapsed_inline_reports.clear();
         self.pending_approvals.clear();
         self.folded_approvals.clear();
         if let Ok(mut cache) = self.streaming_md_cache.lock() {
@@ -4911,6 +4913,43 @@ impl ThreadPane {
         }
         if self.is_search_filtering() {
             // The full transcript shares expansion state, not the search viewport's indices.
+            let ix = visible_thread_item_count(&self.items[..orig_ix]);
+            let anchor = self.list_state.logical_scroll_top();
+            self.list_state.splice(ix..ix + 1, 1);
+            if anchor.item_ix == ix {
+                self.list_state.scroll_to(anchor);
+            }
+        }
+        let state = self.active_list_state();
+        let scroll_top = state.logical_scroll_top();
+        state.splice(visible_ix..visible_ix + 1, 1);
+        if scroll_top.item_ix == visible_ix {
+            state.scroll_to(scroll_top);
+        } else if scroll_top.item_ix > visible_ix {
+            state.scroll_to(gpui::ListOffset {
+                item_ix: visible_ix,
+                offset_in_item: px(0.0),
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_inline_report(
+        &mut self,
+        visible_ix: usize,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((orig_ix, _)) = self
+            .visible_item_at(visible_ix)
+            .filter(|(_, item)| item.id == id && item.genui_blocks.is_some())
+        else {
+            return;
+        };
+        if !self.collapsed_inline_reports.remove(id) {
+            self.collapsed_inline_reports.insert(id.to_owned());
+        }
+        if self.is_search_filtering() {
             let ix = visible_thread_item_count(&self.items[..orig_ix]);
             let anchor = self.list_state.logical_scroll_top();
             self.list_state.splice(ix..ix + 1, 1);
@@ -7940,17 +7979,7 @@ impl Render for ThreadPane {
                                         expanded,
                                         Some(Box::new(move |_window, cx| {
                                             target.update(cx, |pane, cx| {
-                                                if !pane.collapsed_inline_reports.remove(&id) {
-                                                    pane.collapsed_inline_reports
-                                                        .insert(id.clone());
-                                                }
-                                                let state = pane.active_list_state();
-                                                let scroll_top = state.logical_scroll_top();
-                                                state.splice(visible_ix..visible_ix + 1, 1);
-                                                if scroll_top.item_ix == visible_ix {
-                                                    state.scroll_to(scroll_top);
-                                                }
-                                                cx.notify();
+                                                pane.toggle_inline_report(visible_ix, &id, cx);
                                             });
                                         })),
                                     )

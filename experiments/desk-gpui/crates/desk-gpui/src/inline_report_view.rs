@@ -1,3 +1,4 @@
+use chrono::DateTime;
 use desk_protocol::{
     InlineGenUiBlock, ParsedInlineReportBlock, ParsedInlineReportEntry, ParsedReportComparisonItem,
     ParsedReportData, ParsedReportFallbackTable, ParsedReportKpiItem, ParsedReportProgressItem,
@@ -34,6 +35,79 @@ pub const REPORT_EMPTY_VALUE_KO: &str = "—";
 
 pub type ReportToggleHandler = Box<dyn Fn(&mut Window, &mut App) + 'static>;
 
+fn entry_title(entry: &ParsedInlineReportEntry) -> &str {
+    match entry {
+        ParsedInlineReportEntry::Report(block) => block.title.as_str(),
+        ParsedInlineReportEntry::FallbackTable(table) => table.title.as_str(),
+    }
+}
+
+fn split_common_title_prefix(entries: &[ParsedInlineReportEntry]) -> (String, Option<String>) {
+    let first_raw = entries
+        .first()
+        .map(entry_title)
+        .map(str::trim)
+        .unwrap_or("");
+    if entries.len() <= 1 {
+        let header = if first_raw.is_empty() {
+            REPORT_BADGE_KO
+        } else {
+            first_raw
+        };
+        return (header.to_string(), None);
+    }
+    let prefixes: Vec<&str> = entries
+        .iter()
+        .filter_map(|entry| entry_title(entry).split_once(" — ").map(|(p, _)| p.trim()))
+        .collect();
+    if prefixes.len() >= 2
+        && let Some(&candidate) = prefixes.first()
+        && !candidate.is_empty()
+        && prefixes.iter().all(|p| *p == candidate)
+    {
+        return (candidate.to_string(), Some(format!("{candidate} — ")));
+    }
+    let header = if first_raw.is_empty() {
+        REPORT_BADGE_KO
+    } else {
+        first_raw
+    };
+    (header.to_string(), None)
+}
+
+fn section_heading_for(
+    raw_title: &str,
+    header_title: &str,
+    common_prefix: Option<&str>,
+    section_count: usize,
+) -> Option<String> {
+    let trimmed = raw_title.trim();
+    if trimmed.is_empty() || section_count <= 1 {
+        return None;
+    }
+    if let Some(prefix) = common_prefix
+        && let Some(stripped) = trimmed.strip_prefix(prefix)
+    {
+        let sub = stripped.trim();
+        return (!sub.is_empty()).then(|| sub.to_string());
+    }
+    if trimmed == header_title {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+pub fn format_as_of_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(trimmed) {
+        let formatted = parsed.format("%Y-%m-%d %H:%M").to_string();
+        if formatted != trimmed {
+            return format!("{formatted} ({trimmed})");
+        }
+    }
+    trimmed.to_string()
+}
+
 pub fn render_inline_report_group(
     item_ix: usize,
     entries: &[ParsedInlineReportEntry],
@@ -42,47 +116,42 @@ pub fn render_inline_report_group(
     on_toggle: Option<ReportToggleHandler>,
 ) -> Div {
     let section_count = entries.len();
-    let header_title = entries
-        .first()
-        .map(|entry| match entry {
-            ParsedInlineReportEntry::Report(block) => block.title.as_str(),
-            ParsedInlineReportEntry::FallbackTable(table) => table.title.as_str(),
-        })
-        .filter(|title| !title.trim().is_empty())
-        .unwrap_or(REPORT_BADGE_KO);
+    let (header_title, common_prefix) = split_common_title_prefix(entries);
 
     let mut header_left = div()
         .flex()
         .flex_wrap()
         .items_center()
         .gap(px(space::S2U))
-        .min_w(px(nara_layout::ZERO_PX))
         .flex_1()
+        .min_w(px(space::S9U))
         .child(render_neutral_badge(REPORT_BADGE_KO, palette))
         .child(
             div()
-                .min_w(px(nara_layout::ZERO_PX))
+                .flex_1()
+                .min_w(px(space::S9U))
                 .text_size(px(type_scale::UI))
                 .line_height(px(type_scale::LH_UI))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
-                .child(header_title.to_string()),
+                .child(header_title.clone()),
         );
 
     if section_count > 1 {
         header_left = header_left.child(
             div()
+                .flex_shrink_0()
                 .font_family(MONO_FONT_FAMILY)
                 .text_size(px(type_scale::XS2))
                 .line_height(px(type_scale::LH_XS2))
                 .text_color(rgb(palette.fg3))
+                .whitespace_nowrap()
                 .child(format!("{section_count}개 섹션")),
         );
     }
 
     let mut header = div()
         .w_full()
-        .min_w(px(nara_layout::ZERO_PX))
         .flex()
         .items_center()
         .justify_between()
@@ -110,6 +179,7 @@ pub fn render_inline_report_group(
                 .line_height(px(type_scale::LH_XS2))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg2))
+                .whitespace_nowrap()
                 .on_click(move |_ev, window, cx| toggle(window, cx))
                 .child(toggle_label),
         );
@@ -120,6 +190,7 @@ pub fn render_inline_report_group(
                 .text_size(px(type_scale::XS2))
                 .line_height(px(type_scale::LH_XS2))
                 .text_color(rgb(palette.fg4))
+                .whitespace_nowrap()
                 .child(if expanded {
                     REPORT_TOGGLE_COLLAPSE_KO
                 } else {
@@ -130,7 +201,6 @@ pub fn render_inline_report_group(
 
     let mut card = div()
         .w_full()
-        .min_w(px(nara_layout::ZERO_PX))
         .max_w_full()
         .flex()
         .flex_col()
@@ -146,21 +216,21 @@ pub fn render_inline_report_group(
         return card;
     }
 
-    let mut sections = div()
-        .w_full()
-        .min_w(px(nara_layout::ZERO_PX))
-        .flex()
-        .flex_col()
-        .gap(px(space::S3U));
+    let mut sections = div().w_full().flex().flex_col().gap(px(space::S3U));
 
     for (entry_ix, entry) in entries.iter().enumerate() {
-        let show_title = section_count > 1 || entry_ix > 0;
+        let heading = section_heading_for(
+            entry_title(entry),
+            &header_title,
+            common_prefix.as_deref(),
+            section_count,
+        );
         let section_el = match entry {
             ParsedInlineReportEntry::Report(block) => {
-                render_report_section(item_ix * 16 + entry_ix, block, show_title, palette)
+                render_report_section(item_ix * 16 + entry_ix, block, heading.as_deref(), palette)
             }
             ParsedInlineReportEntry::FallbackTable(table) => {
-                render_fallback_section(item_ix * 16 + entry_ix, table, show_title, palette)
+                render_fallback_section(item_ix * 16 + entry_ix, table, heading.as_deref(), palette)
             }
         };
         sections = sections.child(section_el);
@@ -170,13 +240,15 @@ pub fn render_inline_report_group(
 
     if let Some((source, as_of)) = first_report_meta(entries) {
         let footer_text = match as_of {
-            Some(ts) => format!("{REPORT_SOURCE_PREFIX_KO}: {source} · {ts}"),
+            Some(ts) => format!(
+                "{REPORT_SOURCE_PREFIX_KO}: {source} · {}",
+                format_as_of_display(ts)
+            ),
             None => format!("{REPORT_SOURCE_PREFIX_KO}: {source}"),
         };
         card = card.child(
             div()
                 .w_full()
-                .min_w(px(nara_layout::ZERO_PX))
                 .pt(px(space::S2U))
                 .border_t_1()
                 .border_color(rgba(palette.line))
@@ -218,8 +290,8 @@ fn render_neutral_badge(label: &str, palette: &ThemePalette) -> Div {
 
 fn render_section_heading(title: &str, palette: &ThemePalette) -> Div {
     div()
-        .w_full()
-        .min_w(px(nara_layout::ZERO_PX))
+        .flex_1()
+        .min_w(px(space::S9U))
         .text_size(px(type_scale::XS2))
         .line_height(px(type_scale::LH_XS2))
         .font_weight(FontWeight::SEMIBOLD)
@@ -230,12 +302,11 @@ fn render_section_heading(title: &str, palette: &ThemePalette) -> Div {
 fn render_report_section(
     section_id: usize,
     block: &ParsedInlineReportBlock,
-    show_title: bool,
+    heading: Option<&str>,
     palette: &ThemePalette,
 ) -> Div {
     let mut section = div()
         .w_full()
-        .min_w(px(nara_layout::ZERO_PX))
         .flex()
         .flex_col()
         .gap(px(space::S2U))
@@ -245,8 +316,13 @@ fn render_report_section(
         .border_1()
         .border_color(rgba(palette.line));
 
-    if show_title && !block.title.trim().is_empty() {
-        section = section.child(render_section_heading(&block.title, palette));
+    if let Some(title) = heading {
+        section = section.child(
+            div()
+                .w_full()
+                .flex()
+                .child(render_section_heading(title, palette)),
+        );
     }
 
     let body: AnyElement = match &block.data {
@@ -273,7 +349,7 @@ fn render_report_section(
 fn render_fallback_section(
     section_id: usize,
     table: &ParsedReportFallbackTable,
-    show_title: bool,
+    heading: Option<&str>,
     palette: &ThemePalette,
 ) -> Div {
     let reason_label = match table.reason {
@@ -287,7 +363,6 @@ fn render_fallback_section(
 
     let mut section = div()
         .w_full()
-        .min_w(px(nara_layout::ZERO_PX))
         .flex()
         .flex_col()
         .gap(px(space::S2U))
@@ -299,14 +374,13 @@ fn render_fallback_section(
 
     let mut head = div()
         .w_full()
-        .min_w(px(nara_layout::ZERO_PX))
         .flex()
         .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(space::S2U));
-    if show_title && !table.title.trim().is_empty() {
-        head = head.child(render_section_heading(&table.title, palette));
+    if let Some(title) = heading {
+        head = head.child(render_section_heading(title, palette));
     }
     head = head.child(render_neutral_badge(&reason_label, palette));
     section = section.child(head);
@@ -320,12 +394,7 @@ fn render_fallback_section(
 }
 
 fn render_kpi_grid(items: &[ParsedReportKpiItem], palette: &ThemePalette) -> Div {
-    let mut grid = div()
-        .w_full()
-        .min_w(px(nara_layout::ZERO_PX))
-        .flex()
-        .flex_wrap()
-        .gap(px(space::S2_5U));
+    let mut grid = div().w_full().flex().flex_wrap().gap(px(space::S2_5U));
 
     for item in items {
         let value_text = format_report_value_unit(item.value, &item.unit);
@@ -390,26 +459,19 @@ fn render_comparison_bars(
     items: &[ParsedReportComparisonItem],
     palette: &ThemePalette,
 ) -> Div {
-    let mut list = div()
-        .w_full()
-        .min_w(px(nara_layout::ZERO_PX))
-        .flex()
-        .flex_col()
-        .gap(px(space::S2_5U));
+    let mut list = div().w_full().flex().flex_col().gap(px(space::S2_5U));
 
     for item in items {
         let ratio = bar_bps_fraction(item.bar_bps);
         let value_text = format_report_value_unit(item.value, unit);
         let row = div()
             .w_full()
-            .min_w(px(nara_layout::ZERO_PX))
             .flex()
             .flex_col()
             .gap(px(space::S1U))
             .child(
                 div()
                     .w_full()
-                    .min_w(px(nara_layout::ZERO_PX))
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -417,7 +479,8 @@ fn render_comparison_bars(
                     .gap(px(space::S2U))
                     .child(
                         div()
-                            .min_w(px(nara_layout::ZERO_PX))
+                            .flex_1()
+                            .min_w(px(space::S9U))
                             .text_size(px(type_scale::UI))
                             .line_height(px(type_scale::LH_UI))
                             .text_color(rgb(palette.fg))
@@ -431,6 +494,7 @@ fn render_comparison_bars(
                             .line_height(px(type_scale::LH_XS2))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.fg2))
+                            .whitespace_nowrap()
                             .child(value_text),
                     ),
             )
@@ -456,25 +520,18 @@ fn render_comparison_bars(
 }
 
 fn render_progress_bars(items: &[ParsedReportProgressItem], palette: &ThemePalette) -> Div {
-    let mut list = div()
-        .w_full()
-        .min_w(px(nara_layout::ZERO_PX))
-        .flex()
-        .flex_col()
-        .gap(px(space::S2_5U));
+    let mut list = div().w_full().flex().flex_col().gap(px(space::S2_5U));
 
     for item in items {
         let ratio = bar_bps_fraction(item.bar_bps);
         let row = div()
             .w_full()
-            .min_w(px(nara_layout::ZERO_PX))
             .flex()
             .flex_col()
             .gap(px(space::S1U))
             .child(
                 div()
                     .w_full()
-                    .min_w(px(nara_layout::ZERO_PX))
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -482,7 +539,8 @@ fn render_progress_bars(items: &[ParsedReportProgressItem], palette: &ThemePalet
                     .gap(px(space::S2U))
                     .child(
                         div()
-                            .min_w(px(nara_layout::ZERO_PX))
+                            .flex_1()
+                            .min_w(px(space::S9U))
                             .text_size(px(type_scale::UI))
                             .line_height(px(type_scale::LH_UI))
                             .text_color(rgb(palette.fg))
@@ -496,6 +554,7 @@ fn render_progress_bars(items: &[ParsedReportProgressItem], palette: &ThemePalet
                             .line_height(px(type_scale::LH_XS2))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.fg2))
+                            .whitespace_nowrap()
                             .child(item.display.clone()),
                     ),
             )
@@ -525,6 +584,7 @@ fn render_table_view(
     table: &ParsedReportTable,
     palette: &ThemePalette,
 ) -> Stateful<Div> {
+    let min_table_w = table.columns.len() as f32 * space::S9U;
     let mut header_row = div()
         .w_full()
         .flex()
@@ -550,7 +610,7 @@ fn render_table_view(
 
     let mut inner = div()
         .w_full()
-        .min_w(px(nara_layout::ZERO_PX))
+        .min_w(px(min_table_w))
         .flex()
         .flex_col()
         .child(header_row);
@@ -579,7 +639,6 @@ fn render_table_view(
     div()
         .id(("inline-report-table-scroll", section_id))
         .w_full()
-        .min_w(px(nara_layout::ZERO_PX))
         .overflow_x_scroll()
         .rounded(px(radius::SM))
         .border_1()
@@ -681,5 +740,28 @@ mod tests {
             },
         )];
         assert!(extract_inline_report_entries_from_core(&core).is_empty());
+    }
+
+    #[test]
+    fn multi_section_prefix_dedup_and_as_of_format_preserve_raw() {
+        let core = fixture_blocks("01-complete-report.json");
+        let entries = extract_inline_report_entries_from_core(&core);
+        let (header, prefix) = split_common_title_prefix(&entries);
+        assert_eq!(header, "성능 개선 중간보고");
+        assert_eq!(prefix.as_deref(), Some("성능 개선 중간보고 — "));
+        assert_eq!(
+            section_heading_for(
+                "성능 개선 중간보고 — 핵심 수치",
+                &header,
+                prefix.as_deref(),
+                entries.len()
+            ),
+            Some("핵심 수치".to_string())
+        );
+        assert_eq!(
+            format_as_of_display("2026-12-26T10:00:00+09:00"),
+            "2026-12-26 10:00 (2026-12-26T10:00:00+09:00)"
+        );
+        assert_eq!(format_as_of_display("not-a-timestamp"), "not-a-timestamp");
     }
 }

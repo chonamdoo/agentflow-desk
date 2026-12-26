@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use af_protocol::a2ui_express::{is_forbidden_title, is_forbidden_trust_field_key};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -49,21 +50,59 @@ const FORBIDDEN_TRUST_KEYS: [&str; 22] = [
     "readytomerge",
     "ready_to_merge",
 ];
-const FORBIDDEN_URI_PATTERNS: [&str; 11] = [
-    "javascript:",
-    "vbscript:",
-    "data:text/html",
-    "data:application/javascript",
-    "data:image/",
-    "http://",
-    "https://",
-    "file://",
-    "ftp://",
-    "ws://",
-    "wss://",
+const FORBIDDEN_URI_SCHEMES: [&str; 6] = [
+    "http://", "https://", "file://", "ftp://", "ws://", "wss://",
 ];
-const FORBIDDEN_MARKUP_PATTERNS: [&str; 6] =
-    ["<script", "</script", "<svg", "<iframe", "<img", "<object"];
+const FORBIDDEN_SCRIPT_PATTERNS: [&str; 4] = ["<script", "</script", "javascript:", "vbscript:"];
+const FORBIDDEN_DATA_URI_TYPES: [&str; 3] = ["text/html", "application/javascript", "image/"];
+const KNOWN_HTML_TAGS: [&str; 25] = [
+    "a", "audio", "base", "body", "button", "details", "div", "embed", "form", "iframe", "img",
+    "input", "link", "marquee", "math", "meta", "object", "script", "select", "span", "style",
+    "svg", "template", "textarea", "video",
+];
+const FORBIDDEN_TITLE_AUTHORITY_PHRASES: [&str; 33] = [
+    "병합 승인",
+    "승인 완료",
+    "권한 부여",
+    "권한 허용",
+    "설치 승인",
+    "자동 설치",
+    "병합 가능",
+    "ready_to_merge",
+    "ready to merge",
+    "server verified",
+    "서버 검증 완료",
+    "서버 검증 배지",
+    "공식 승인",
+    "공식 검증",
+    "공식 비용",
+    "공식비용",
+    "공식 토큰",
+    "공식토큰",
+    "공식 계량",
+    "공식계량",
+    "공식 청구",
+    "공식청구",
+    "official billing",
+    "official cost",
+    "official token",
+    "official metering",
+    "approve.merge",
+    "host_trusted",
+    "approval_granted",
+    "pre_approved",
+    "preapproved",
+    "install now",
+    "grant permission",
+];
+const FORBIDDEN_CELL_TOKEN_PHRASES: [&str; 5] = [
+    "ready_to_merge",
+    "host_trusted",
+    "approval_granted",
+    "pre_approved",
+    "approve.merge",
+];
+const OFFICIAL_KO_METERING_TERMS: [&str; 4] = ["비용", "토큰", "계량", "청구"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -294,16 +333,14 @@ pub fn extract_inline_report_entries(entries: &[InlineGenUiBlock]) -> Vec<Parsed
     if entries.is_empty() || message_has_decision_inline_block(entries) {
         return Vec::new();
     }
-    let total_bytes: usize = entries
-        .iter()
-        .filter_map(|entry| serde_json::to_vec(entry).ok())
-        .map(|bytes| bytes.len())
-        .sum();
+    let Some(total_bytes) = serde_json::to_vec(entries).ok().map(|bytes| bytes.len()) else {
+        return Vec::new();
+    };
     if entries.len() > MAX_GENUI_BLOCKS_PER_MESSAGE || total_bytes > MAX_GENUI_BLOCKS_TOTAL_BYTES {
         return Vec::new();
     }
     let mut seen_keys = HashSet::new();
-    let mut out = Vec::new();
+    let mut report_entries = Vec::new();
     for entry in entries {
         if !is_inline_report_entry(entry) {
             continue;
@@ -312,11 +349,24 @@ pub fn extract_inline_report_entries(entries: &[InlineGenUiBlock]) -> Vec<Parsed
         if !seen_keys.insert(dedup_key) {
             continue;
         }
-        if let Some(parsed) = parse_inline_report_entry(entry) {
-            out.push(parsed);
-        }
+        report_entries.push(entry);
     }
-    out
+    if report_entries.is_empty() {
+        return Vec::new();
+    }
+    let Some(compiled_report_bytes) = serde_json::to_vec(&report_entries)
+        .ok()
+        .map(|bytes| bytes.len())
+    else {
+        return Vec::new();
+    };
+    if compiled_report_bytes > INLINE_REPORT_MAX_COMPILED_BYTES {
+        return Vec::new();
+    }
+    report_entries
+        .into_iter()
+        .filter_map(parse_inline_report_entry)
+        .collect()
 }
 
 pub fn parse_inline_report_entry(entry: &InlineGenUiBlock) -> Option<ParsedInlineReportEntry> {
@@ -331,6 +381,11 @@ pub fn parse_inline_report_entry(entry: &InlineGenUiBlock) -> Option<ParsedInlin
     if has_forbidden_trust_keys(&entry.block) {
         return None;
     }
+    if let Some(a2ui) = entry.a2ui.as_ref()
+        && has_forbidden_trust_keys(a2ui)
+    {
+        return None;
+    }
     if !is_inline_report_presentation(presentation) {
         return parse_fallback_table(
             entry,
@@ -338,25 +393,19 @@ pub fn parse_inline_report_entry(entry: &InlineGenUiBlock) -> Option<ParsedInlin
             ReportFallbackReason::UnknownPresentation,
         );
     }
-    let Some(a2ui) = entry.a2ui.as_ref() else {
-        return parse_fallback_table(entry, presentation, ReportFallbackReason::InvalidReport);
-    };
+    let a2ui = entry.a2ui.as_ref()?;
     if !validate_report_a2ui_envelope(a2ui) {
         return None;
     }
-    let Some(report_obj) = a2ui.pointer("/dataModel/report").and_then(Value::as_object) else {
-        return parse_fallback_table(entry, presentation, ReportFallbackReason::InvalidReport);
-    };
-    if has_forbidden_trust_keys_in_object(report_obj) {
-        return None;
-    }
-    let Some(role_raw) = report_obj.get("role").and_then(Value::as_str) else {
-        return parse_fallback_table(entry, presentation, ReportFallbackReason::InvalidReport);
-    };
+    let report_obj = a2ui.pointer("/dataModel/report")?.as_object()?;
+    let role_raw = report_obj.get("role")?.as_str()?;
     let Some(role) = InlineReportRole::from_role_str(role_raw) else {
         return parse_fallback_table(entry, presentation, ReportFallbackReason::UnknownRole);
     };
     let strict_table = parse_strict_table(&entry.block);
+    if role == InlineReportRole::Table && strict_table.is_none() {
+        return None;
+    }
     let title = entry
         .block
         .get("title")
@@ -365,15 +414,11 @@ pub fn parse_inline_report_entry(entry: &InlineGenUiBlock) -> Option<ParsedInlin
         .unwrap_or("")
         .trim()
         .to_string();
-    if !is_safe_plain_text(&title) {
+    if !is_safe_plain_text(&title) || has_title_authority_mimicry(&title) {
         return None;
     }
-    let Some((source, as_of)) = parse_report_meta(report_obj) else {
-        return parse_fallback_table(entry, presentation, ReportFallbackReason::InvalidReport);
-    };
-    let Some(data) = parse_report_role_data(role, report_obj) else {
-        return parse_fallback_table(entry, presentation, ReportFallbackReason::InvalidReport);
-    };
+    let (source, as_of) = parse_report_meta(report_obj)?;
+    let data = parse_report_role_data(role, report_obj)?;
     Some(ParsedInlineReportEntry::Report(ParsedInlineReportBlock {
         block_id: entry.block_id.clone(),
         fence_index: entry.fence_index,
@@ -435,6 +480,7 @@ fn parse_report_meta(
     if source.is_empty()
         || source.chars().count() > INLINE_REPORT_MAX_SOURCE_CHARS
         || !is_safe_plain_text(source)
+        || has_source_authority_mimicry(source)
     {
         return None;
     }
@@ -503,6 +549,8 @@ fn parse_report_role_data(
                     || unit.chars().count() > INLINE_REPORT_MAX_UNIT_CHARS
                     || !is_safe_plain_text(label)
                     || !is_safe_plain_text(unit)
+                    || has_data_text_authority_mimicry(label)
+                    || has_data_text_authority_mimicry(unit)
                 {
                     return None;
                 }
@@ -553,6 +601,7 @@ fn parse_report_role_data(
             if unit.is_empty()
                 || unit.chars().count() > INLINE_REPORT_MAX_UNIT_CHARS
                 || !is_safe_plain_text(unit)
+                || has_data_text_authority_mimicry(unit)
             {
                 return None;
             }
@@ -576,6 +625,7 @@ fn parse_report_role_data(
                 if label.is_empty()
                     || label.chars().count() > INLINE_REPORT_MAX_LABEL_CHARS
                     || !is_safe_plain_text(label)
+                    || has_data_text_authority_mimicry(label)
                     || !seen_labels.insert(label.to_string())
                 {
                     return None;
@@ -645,6 +695,8 @@ fn parse_report_role_data(
                     || display.chars().count() > 80
                     || !is_safe_plain_text(label)
                     || !is_safe_plain_text(display)
+                    || has_data_text_authority_mimicry(label)
+                    || has_data_text_authority_mimicry(display)
                 {
                     return None;
                 }
@@ -699,7 +751,10 @@ fn parse_strict_table(block: &Value) -> Option<ParsedReportTable> {
         .unwrap_or("")
         .trim()
         .to_string();
-    if title.chars().count() > 120 || !is_safe_plain_text(&title) {
+    if title.chars().count() > 120
+        || !is_safe_plain_text(&title)
+        || has_title_authority_mimicry(&title)
+    {
         return None;
     }
     let raw_cols = obj.get("columns")?.as_array()?;
@@ -713,6 +768,7 @@ fn parse_strict_table(block: &Value) -> Option<ParsedReportTable> {
         if col.is_empty()
             || col.chars().count() > INLINE_REPORT_MAX_COLUMN_CHARS
             || !is_safe_plain_text(col)
+            || has_data_text_authority_mimicry(col)
             || !seen.insert(col.to_string())
         {
             return None;
@@ -732,7 +788,10 @@ fn parse_strict_table(block: &Value) -> Option<ParsedReportTable> {
         let mut row = Vec::with_capacity(cells.len());
         for raw_cell in cells {
             let cell = raw_cell.as_str()?;
-            if cell.chars().count() > INLINE_REPORT_MAX_CELL_CHARS || !is_safe_plain_text(cell) {
+            if cell.chars().count() > INLINE_REPORT_MAX_CELL_CHARS
+                || !is_safe_plain_text(cell)
+                || has_data_text_authority_mimicry(cell)
+            {
                 return None;
             }
             row.push(cell.to_string());
@@ -764,7 +823,7 @@ fn parse_fallback_table(
         .unwrap_or("")
         .trim()
         .to_string();
-    if !is_safe_plain_text(&title) {
+    if !is_safe_plain_text(&title) || has_title_authority_mimicry(&title) {
         return None;
     }
     let raw_cols = obj.get("columns")?.as_array()?;
@@ -776,7 +835,7 @@ fn parse_fallback_table(
     let mut columns = Vec::with_capacity(col_count);
     for raw in raw_cols.iter().take(col_count) {
         let col = raw.as_str()?;
-        if !is_safe_plain_text(col) {
+        if !is_safe_plain_text(col) || has_data_text_authority_mimicry(col) {
             return None;
         }
         columns.push(col.to_string());
@@ -787,7 +846,7 @@ fn parse_fallback_table(
         let mut row = Vec::with_capacity(col_count);
         for idx in 0..col_count {
             let cell = cells.get(idx).and_then(Value::as_str).unwrap_or("");
-            if !is_safe_plain_text(cell) {
+            if !is_safe_plain_text(cell) || has_data_text_authority_mimicry(cell) {
                 return None;
             }
             row.push(cell.to_string());
@@ -809,26 +868,296 @@ fn parse_fallback_table(
 
 fn has_forbidden_trust_keys(value: &Value) -> bool {
     match value {
-        Value::Object(map) => has_forbidden_trust_keys_in_object(map),
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, child)| is_forbidden_trust_key(key) || has_forbidden_trust_keys(child)),
         Value::Array(items) => items.iter().any(has_forbidden_trust_keys),
         _ => false,
     }
 }
 
 fn has_forbidden_trust_keys_in_object(map: &serde_json::Map<String, Value>) -> bool {
-    map.keys()
-        .any(|key| FORBIDDEN_TRUST_KEYS.contains(&key.trim().to_ascii_lowercase().as_str()))
+    map.iter()
+        .any(|(key, child)| is_forbidden_trust_key(key) || has_forbidden_trust_keys(child))
+}
+
+fn is_forbidden_trust_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    is_forbidden_trust_field_key(trimmed)
+        || FORBIDDEN_TRUST_KEYS.contains(&trimmed.to_ascii_lowercase().as_str())
+}
+
+fn has_unsafe_control_or_bidi(text: &str) -> bool {
+    text.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            || matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{FEFF}'
+                    | '\u{E0000}'..='\u{E007F}'
+            )
+    })
+}
+
+fn has_inline_event_attr(lowered: &str) -> bool {
+    let bytes = lowered.as_bytes();
+    let len = bytes.len();
+    let mut idx = 0usize;
+    while idx + 4 < len {
+        let is_boundary = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        if is_boundary && bytes[idx] == b'o' && bytes[idx + 1] == b'n' {
+            let mut cur = idx + 2;
+            while cur < len && bytes[cur].is_ascii_alphabetic() {
+                cur += 1;
+            }
+            if cur >= idx + 4 {
+                while cur < len && bytes[cur].is_ascii_whitespace() {
+                    cur += 1;
+                }
+                if bytes.get(cur) == Some(&b'=') {
+                    return true;
+                }
+            }
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn has_forbidden_data_uri(lowered: &str) -> bool {
+    let orig_bytes = lowered.as_bytes();
+    let mut normalized = Vec::with_capacity(orig_bytes.len());
+    let mut orig_offsets = Vec::with_capacity(orig_bytes.len());
+    for (idx, &b) in orig_bytes.iter().enumerate() {
+        if !matches!(b, b'\t' | b'\n' | b'\r') {
+            normalized.push(b);
+            orig_offsets.push(idx);
+        }
+    }
+    let needle = b"data";
+    let mut start = 0usize;
+    while start + needle.len() <= normalized.len() {
+        let Some(rel) = normalized[start..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+        else {
+            break;
+        };
+        let pos = start + rel;
+        let orig_pos = orig_offsets[pos];
+        let before_ok = orig_pos == 0 || !orig_bytes[orig_pos - 1].is_ascii_alphanumeric();
+        let after = pos + needle.len();
+        if before_ok && after < normalized.len() {
+            let mut cur = after;
+            while cur < normalized.len() && normalized[cur].is_ascii_whitespace() {
+                cur += 1;
+            }
+            if normalized.get(cur) == Some(&b':') {
+                cur += 1;
+                while cur < normalized.len() && normalized[cur].is_ascii_whitespace() {
+                    cur += 1;
+                }
+                let mime = &normalized[cur..];
+                if FORBIDDEN_DATA_URI_TYPES
+                    .iter()
+                    .any(|ty| mime.starts_with(ty.as_bytes()))
+                {
+                    return true;
+                }
+            }
+        }
+        start = pos + needle.len();
+    }
+    false
+}
+
+fn slice_has_html_attr_assignment(slice: &[u8]) -> bool {
+    let mut cur = 0usize;
+    let len = slice.len();
+    while cur < len {
+        while cur < len && slice[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if cur >= len {
+            break;
+        }
+        let attr_start = cur;
+        while cur < len
+            && (slice[cur].is_ascii_alphanumeric() || matches!(slice[cur], b'-' | b'_' | b':'))
+        {
+            cur += 1;
+        }
+        if cur > attr_start {
+            let mut look = cur;
+            while look < len && slice[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            if slice.get(look) == Some(&b'=') {
+                return true;
+            }
+            continue;
+        }
+        cur += 1;
+    }
+    false
+}
+
+fn has_html_tag_like(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut idx = 0usize;
+    while idx < len {
+        if bytes[idx] != b'<' {
+            idx += 1;
+            continue;
+        }
+        let Some(&next) = bytes.get(idx + 1) else {
+            break;
+        };
+        if next == b'!' || next == b'?' {
+            if bytes.get(idx + 2) == Some(&b'-') && bytes.get(idx + 3) == Some(&b'-') {
+                return true;
+            }
+            if bytes.get(idx + 2) == Some(&b'[') {
+                return true;
+            }
+            if bytes.get(idx + 2).is_some_and(u8::is_ascii_alphabetic) {
+                return true;
+            }
+            idx += 1;
+            continue;
+        }
+        let (is_closing, name_start) = if next == b'/' {
+            (true, idx + 2)
+        } else {
+            (false, idx + 1)
+        };
+        if !bytes.get(name_start).is_some_and(u8::is_ascii_alphabetic) {
+            idx += 1;
+            continue;
+        }
+        let mut cur = name_start + 1;
+        while cur < len && (bytes[cur].is_ascii_alphanumeric() || matches!(bytes[cur], b'-' | b':'))
+        {
+            cur += 1;
+        }
+        let tag_name = &text[name_start..cur];
+        if is_closing {
+            while cur < len && bytes[cur].is_ascii_whitespace() {
+                cur += 1;
+            }
+            if bytes.get(cur) == Some(&b'>') {
+                return true;
+            }
+            idx += 1;
+            continue;
+        }
+        let Some(&after_name) = bytes.get(cur) else {
+            break;
+        };
+        if after_name == b'>' || after_name == b'/' {
+            return true;
+        }
+        if after_name.is_ascii_whitespace() {
+            while cur < len && bytes[cur].is_ascii_whitespace() {
+                cur += 1;
+            }
+            if matches!(bytes.get(cur), Some(b'>' | b'/')) {
+                return true;
+            }
+            let close_idx = bytes[cur..]
+                .iter()
+                .position(|&b| b == b'>')
+                .map(|off| cur + off);
+            if let Some(end_gt) = close_idx {
+                let tag_lower = tag_name.to_ascii_lowercase();
+                if KNOWN_HTML_TAGS.contains(&tag_lower.as_str())
+                    || slice_has_html_attr_assignment(&bytes[cur..end_gt])
+                {
+                    return true;
+                }
+            }
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn normalize_match_text(text: &str) -> String {
+    text.trim()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn has_official_ko_metering_span(normalized: &str) -> bool {
+    let chars: Vec<char> = normalized.chars().collect();
+    let needle: Vec<char> = "공식".chars().collect();
+    for start in 0..chars.len() {
+        if chars[start..].starts_with(&needle) {
+            let tail: String = chars[start + needle.len()..].iter().take(12).collect();
+            if OFFICIAL_KO_METERING_TERMS
+                .iter()
+                .any(|term| tail.contains(term))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_title_authority_mimicry(title: &str) -> bool {
+    if is_forbidden_title(title) {
+        return true;
+    }
+    let normalized = normalize_match_text(title);
+    FORBIDDEN_TITLE_AUTHORITY_PHRASES
+        .iter()
+        .any(|phrase| normalized.contains(phrase))
+        || has_official_ko_metering_span(&normalized)
+}
+
+fn has_source_authority_mimicry(source: &str) -> bool {
+    has_title_authority_mimicry(source)
+}
+
+fn has_data_text_authority_mimicry(text: &str) -> bool {
+    if is_forbidden_title(text) {
+        return true;
+    }
+    let normalized = normalize_match_text(text);
+    FORBIDDEN_CELL_TOKEN_PHRASES
+        .iter()
+        .any(|phrase| normalized.contains(phrase))
 }
 
 fn is_safe_plain_text(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    if FORBIDDEN_MARKUP_PATTERNS
+    if has_unsafe_control_or_bidi(text) {
+        return false;
+    }
+    let lowered = text.to_ascii_lowercase();
+    let compact: String = lowered.chars().filter(|c| !c.is_whitespace()).collect();
+    if FORBIDDEN_SCRIPT_PATTERNS
         .iter()
-        .any(|pat| lower.contains(pat))
+        .any(|pat| lowered.contains(pat) || compact.contains(pat))
     {
         return false;
     }
-    if FORBIDDEN_URI_PATTERNS.iter().any(|pat| lower.contains(pat)) {
+    if has_forbidden_data_uri(&lowered) || has_inline_event_attr(&lowered) {
+        return false;
+    }
+    if FORBIDDEN_URI_SCHEMES
+        .iter()
+        .any(|scheme| lowered.contains(scheme) || compact.contains(scheme))
+    {
+        return false;
+    }
+    if has_html_tag_like(text) {
         return false;
     }
     !has_inline_report_secret(text)
@@ -1180,5 +1509,120 @@ mod tests {
             a2ui: None,
         }];
         assert!(extract_inline_report_entries(&oversized).is_empty());
+    }
+
+    #[test]
+    fn aggregate_report_bytes_cap_rejects_120kib_across_four_blocks() {
+        let padding = "a".repeat(30 * 1024);
+        let blocks: Vec<InlineGenUiBlock> = (0..4)
+            .map(|idx| InlineGenUiBlock {
+                block_id: format!("agg:{idx}"),
+                fence_index: idx,
+                presentation: Some("report.v2".to_string()),
+                block: json!({
+                    "kind": "table",
+                    "title": format!("블록 {idx}"),
+                    "columns": ["k", "v"],
+                    "rows": [["pad", padding]]
+                }),
+                a2ui: None,
+            })
+            .collect();
+        let total = serde_json::to_vec(&blocks).expect("serialize").len();
+        assert!(total > INLINE_REPORT_MAX_COMPILED_BYTES);
+        assert!(total < MAX_GENUI_BLOCKS_TOTAL_BYTES);
+        assert!(extract_inline_report_entries(&blocks).is_empty());
+    }
+
+    fn base_v1_table_block() -> InlineGenUiBlock {
+        let raw = load_fixture("01-complete-report.json")["wire"]["genuiBlocks"][3].clone();
+        serde_json::from_value(raw).expect("table block")
+    }
+
+    fn base_v1_comparison_block() -> InlineGenUiBlock {
+        let raw = load_fixture("01-complete-report.json")["wire"]["genuiBlocks"][1].clone();
+        serde_json::from_value(raw).expect("comparison block")
+    }
+
+    fn base_v1_progress_block() -> InlineGenUiBlock {
+        let raw = load_fixture("01-complete-report.json")["wire"]["genuiBlocks"][2].clone();
+        serde_json::from_value(raw).expect("progress block")
+    }
+
+    #[test]
+    fn fail_closed_rejects_nested_trust_keys_and_hostile_v1_payloads() {
+        let mut nested_action = base_v1_table_block();
+        nested_action.a2ui = Some(json!({
+            "version": "1.0",
+            "surfaceId": "s:0",
+            "catalogId": "agentflow.a2ui.v1",
+            "root": "root",
+            "components": [{ "id": "root", "component": "Card", "props": { "action": { "name": "approve.merge" } } }],
+            "dataModel": { "title": "표", "report": { "role": "table", "source": "예시" } }
+        }));
+        assert!(parse_inline_report_entry(&nested_action).is_none());
+
+        let mut nested_approval = base_v1_table_block();
+        nested_approval.block["meta"] = json!([{ "approvalId": "apr-1" }]);
+        assert!(parse_inline_report_entry(&nested_approval).is_none());
+
+        let mut a2ui_surface_trust = base_v1_table_block();
+        if let Some(obj) = a2ui_surface_trust
+            .a2ui
+            .as_mut()
+            .and_then(Value::as_object_mut)
+        {
+            obj.insert("surfaceTrust".to_string(), json!("host_trusted"));
+        }
+        assert!(parse_inline_report_entry(&a2ui_surface_trust).is_none());
+
+        for bad_source in [
+            "Authorization: Bearer fixture-dummy-token-0000",
+            "https://example.invalid/tracker.png",
+            "h t t p s : / / example.invalid/x",
+            "<script>alert(1)</script>",
+            "<a href=\"x\">link</a>",
+            "<style>body{display:none}</style>",
+            "img onerror=alert(1)",
+            "정상\u{202E}텍스트",
+            "병합 승인 완료",
+            "Nara 검증 요약",
+        ] {
+            let mut blk = base_v1_table_block();
+            blk.a2ui.as_mut().unwrap()["dataModel"]["report"]["source"] = json!(bad_source);
+            assert!(
+                parse_inline_report_entry(&blk).is_none(),
+                "expected reject for source: {bad_source:?}"
+            );
+        }
+
+        let mut neg_cmp = base_v1_comparison_block();
+        neg_cmp.a2ui.as_mut().unwrap()["dataModel"]["report"]["items"][0]["value"] = json!(-1);
+        assert!(parse_inline_report_entry(&neg_cmp).is_none());
+
+        let mut forged_bps = base_v1_comparison_block();
+        forged_bps.a2ui.as_mut().unwrap()["dataModel"]["report"]["barBps"] = json!([10000, 10000]);
+        forged_bps.a2ui.as_mut().unwrap()["dataModel"]["report"]["items"][1]["barBps"] =
+            json!(10000);
+        assert!(parse_inline_report_entry(&forged_bps).is_none());
+
+        let mut over_prog = base_v1_progress_block();
+        over_prog.a2ui.as_mut().unwrap()["dataModel"]["report"]["items"][0]["current"] = json!(9);
+        assert!(parse_inline_report_entry(&over_prog).is_none());
+
+        let mut bad_cell = base_v1_table_block();
+        bad_cell.block["rows"] = json!([["항목", "ready_to_merge", "80 ms"]]);
+        assert!(parse_inline_report_entry(&bad_cell).is_none());
+
+        let mut missing_table = base_v1_table_block();
+        missing_table.block = json!({ "kind": "not_a_table", "title": "누락" });
+        assert!(parse_inline_report_entry(&missing_table).is_none());
+
+        let mut benign = base_v1_table_block();
+        benign.block["rows"] = json!([["문서 오탈자", "확인", "없음"]]);
+        assert!(matches!(
+            parse_inline_report_entry(&benign),
+            Some(ParsedInlineReportEntry::Report(_))
+        ));
     }
 }
