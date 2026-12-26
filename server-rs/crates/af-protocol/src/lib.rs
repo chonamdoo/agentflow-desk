@@ -85,7 +85,7 @@ pub use inline_report::{
     InlineReportTableInput, compile_inline_report_json,
     compile_inline_report_json_with_secret_check, compile_inline_report_value,
     compile_inline_report_value_with_secret_check, has_inline_report_secret,
-    is_inline_report_family, is_inline_report_presentation,
+    inline_report_compact_json_bytes, is_inline_report_family, is_inline_report_presentation,
 };
 pub use policy::{
     AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,

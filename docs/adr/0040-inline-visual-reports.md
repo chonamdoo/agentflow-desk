@@ -68,7 +68,7 @@
 
 S0(이 ADR·계약·`PARTS.md`·공용 fixture) 확정 후 아래 순서로 파일 중복 없이 진행한다.
 
-- **서버·Mac 트랙**: S1(`af-protocol` 스키마·컴파일) → S2(`report_mcp.rs`·어댑터) · S4(`capabilities`·생성 타입) → S3(`session_runner`·저장 통합), 병행 M1 → M2(Mac GPUI).
+- **서버·Mac 트랙**: S1(`af-protocol` 스키마·컴파일) → S2(`inline_report_mcp.rs`·어댑터) · S4(`capabilities`·생성 타입) → S3(`session_runner`·저장 통합), 병행 M1 → M2(Mac GPUI).
 - **Web·모바일 트랙**: W1 → W2 → W3(Web), A1 → A2(Android), I1 → I2(iOS).
 - **게이트**: 4개 앱을 같은 실제 서버에 연결해 통합 검증을 통과한 뒤에만 `sessions.inline_reports`를 연다.
 
