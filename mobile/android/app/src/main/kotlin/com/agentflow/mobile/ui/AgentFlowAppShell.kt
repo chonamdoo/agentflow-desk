@@ -262,6 +262,7 @@ fun AgentFlowAppShell(
             inboxViewModel.setApprovals(snapshot.approvals)
             haltViewModel.syncFromSnapshot(snapshot.estop)
             evidenceViewModel.onSnapshot(snapshot.evidence)
+            notificationsViewModel.onSnapshotRefreshed()
         }
     }
 

@@ -72,16 +72,38 @@ class NaraChatInboxServerTest : WiringServerCase() {
         val missingError = missingResult.exceptionOrNull() as? SessionDetailFetchException
         assertEquals(404, missingError?.httpStatus)
 
+        val normalInboxId = "nara-run-failed-1"
+        val afInboxId = "af:nara-chat-live:card-1:attach_failed"
+        sqlite(
+            "INSERT INTO inbox_items(id,kind,status,title,created_at,updated_at,notify) VALUES " +
+                "('$normalInboxId','run_failed','open','실행 실패 알림','2026-12-23T01:00:00Z','2026-12-23T01:00:00Z','failure')," +
+                "('$afInboxId','attach_failed','open','자동 항목','2026-12-23T00:00:00Z','2026-12-23T00:00:00Z','failure');",
+        )
+
         val snapshot = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
         val owningProject = snapshot.projects.first { it.projectId == projectId }
         val liveSession = owningProject.sessions.first { it.sessionId == sessionId }
+        assertTrue("expected non-empty notifications from real server", snapshot.notifications.isNotEmpty())
+        val normalEntry = snapshot.notifications.first { it.id == normalInboxId }
+        val afEntry = snapshot.notifications.first { it.id == afInboxId }
+        assertEquals("run_failed", normalEntry.rawKind)
+        assertEquals("attach_failed", afEntry.rawKind)
         snapshot.notifications.forEach { entry ->
             assertTrue("expected non-blank server rawKind for ${entry.id}", entry.rawKind.isNotBlank())
             assertTrue("rawKind must be server wire token, not Korean label: ${entry.rawKind}", entry.rawKind.all { it.code < 128 })
         }
-        val dismissResult = runBlocking { device.snapshots.dismissInboxItems(listOf("nonexistent-inbox-id")) }
-        assertTrue("expected POST /api/inbox/dismiss 2xx for mobile:standard, got: ${dismissResult.exceptionOrNull()}", dismissResult.isSuccess)
-        assertEquals(0, dismissResult.getOrNull())
+
+        val afDismiss = runBlocking { device.snapshots.dismissInboxItems(listOf(afInboxId)) }.getOrThrow()
+        assertEquals(0, afDismiss.updated)
+        assertEquals(listOf(afInboxId), afDismiss.skippedAfIds)
+
+        val normalDismiss = runBlocking { device.snapshots.dismissInboxItems(listOf(normalInboxId)) }.getOrThrow()
+        assertEquals(1, normalDismiss.updated)
+        assertTrue(normalDismiss.skippedAfIds.isEmpty())
+        assertEquals("dismissed", sqlite("SELECT status FROM inbox_items WHERE id = '$normalInboxId';"))
+        val snapshotAfterDismiss = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
+        assertTrue(snapshotAfterDismiss.notifications.none { it.id == normalInboxId })
+        assertTrue(snapshotAfterDismiss.notifications.any { it.id == afInboxId })
 
         var wentBack = 0
         var retries = 0

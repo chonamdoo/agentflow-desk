@@ -31,6 +31,9 @@ import com.agentflow.mobile.core.model.SubagentStatus
 import com.agentflow.mobile.core.model.ToolApprovalRiskLevel
 import com.agentflow.mobile.core.network.dto.InboxItemDto
 import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
+import com.agentflow.mobile.domain.repository.InboxDismissResult
+import com.agentflow.mobile.domain.repository.NotificationReadStore
 import com.agentflow.mobile.domain.subagent.SubagentUiState
 import com.agentflow.mobile.ui.screens.NaraConversationCardDeck
 import com.agentflow.mobile.ui.screens.NaraDeckEntry
@@ -43,12 +46,21 @@ import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.SessionTodoSheet
 import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
 import com.agentflow.mobile.ui.screens.isInaccessibleSessionError
+import com.agentflow.mobile.viewmodel.NotificationsViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.SessionParityUiState
 import com.agentflow.mobile.viewmodel.SessionWorkItemsActions
 import com.agentflow.mobile.viewmodel.SessionWorkItemsUiState
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentSetOf
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -470,5 +482,54 @@ class NaraChatInboxTest {
         compose.onAllNodesWithTag("session_todo_sheet").assertCountEquals(0)
         assertTrue(dismissed)
         assertEquals("existing-sheet", controller.activeSheetId)
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun dismissNotificationRespectsSkippedAfIdsUpdatedZeroAndClearsOnSnapshot() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val readStore = object : NotificationReadStore {
+                override val lastReadEpochMs: StateFlow<Long> = MutableStateFlow(0L)
+                override fun markAllRead(nowEpochMs: Long) = Unit
+            }
+            val responses = mutableMapOf(
+                "af:p:c:attach_failed" to Result.success(InboxDismissResult(updated = 0, skippedAfIds = listOf("af:p:c:attach_failed"))),
+                "n-zero" to Result.success(InboxDismissResult(updated = 0)),
+                "n-ok" to Result.success(InboxDismissResult(updated = 1)),
+            )
+            val repo = object : DeskSnapshotRepository {
+                override suspend fun fetchSnapshot() = error("unused")
+                override suspend fun dismissInboxItems(ids: List<String>): Result<InboxDismissResult> =
+                    responses.getValue(ids.single())
+            }
+            val vm = NotificationsViewModel(readStore = readStore, snapshotRepository = repo)
+            var refreshes = 0
+
+            vm.dismissNotification("af:p:c:attach_failed") { refreshes += 1 }
+            advanceUntilIdle()
+            assertTrue(vm.state.value.dismissedIds.isEmpty())
+            assertEquals("치울 수 없는 항목이에요.", vm.state.value.dismissNotice)
+            assertEquals(0, refreshes)
+
+            vm.dismissNotification("n-zero") { refreshes += 1 }
+            advanceUntilIdle()
+            assertTrue(vm.state.value.dismissedIds.isEmpty())
+            assertEquals("이미 처리됐거나 치울 수 없는 항목이에요.", vm.state.value.dismissNotice)
+            assertEquals(0, refreshes)
+
+            vm.dismissNotification("n-ok") { refreshes += 1 }
+            advanceUntilIdle()
+            assertEquals(setOf("n-ok"), vm.state.value.dismissedIds)
+            assertEquals("알림을 정리했어요.", vm.state.value.dismissNotice)
+            assertEquals(1, refreshes)
+
+            vm.onSnapshotRefreshed()
+            assertTrue(vm.state.value.dismissedIds.isEmpty())
+            assertEquals("알림을 정리했어요.", vm.state.value.dismissNotice)
+        } finally {
+            Dispatchers.resetMain()
+        }
     }
 }
