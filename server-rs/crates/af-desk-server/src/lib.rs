@@ -58,6 +58,7 @@ pub mod host_cli;
 pub(crate) use af_desk_routes::http_primitives;
 pub use af_desk_routes::http1;
 pub(crate) use af_desk_routes::incident_store;
+pub use af_desk_routes::inline_report_mcp;
 pub use af_desk_routes::limit_resume;
 pub use af_desk_routes::lock;
 pub use af_desk_routes::lsp_manager;
