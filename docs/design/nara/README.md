@@ -161,7 +161,7 @@ servers: [{ port, host, url, label, source: "agent" | "project" | "host", projec
 
 `.sh`, `.app`, `.command`처럼 실행할 수 있는 파일은 눌러도 바로 열거나 실행하지 않습니다. 알럿으로 이유를 적고, 컴퓨터에는 `Finder에서 보기`, 휴대폰에는 `내용 보기`를 둡니다.
 
-실행 파일인지는 1차로 확장자와 번들 이름을 보고 막고, 서버가 `GET /api/artifacts`, `GET /api/artifacts/:id/meta`, `GET /api/files`, `GET /api/sessions/:id/files/content` 응답에 `isExecutable` 메타를 함께 보냅니다([CONTRACTS.md §58](../../../design/SPEC/CONTRACTS.md)).
+실행 파일인지는 1차로 확장자와 번들 이름을 보고 막고, 서버가 `GET /api/artifacts`, `GET /api/artifacts/:id/meta`, `GET /api/files`, `GET /api/sessions/:id/files`, `GET /api/projects/:id/files`, `GET /api/sessions/:id/files/content` 응답에 `isExecutable` 메타를 함께 보냅니다([CONTRACTS.md §58](../../../design/SPEC/CONTRACTS.md)).
 
 ### 끝 흐림과 가로로 든 휴대폰
 

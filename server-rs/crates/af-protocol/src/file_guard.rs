@@ -2,8 +2,8 @@ use std::path::Path;
 
 pub const EXECUTABLE_EXTENSIONS: &[&str] = &[
     "sh", "command", "app", "bash", "zsh", "csh", "ksh", "fish", "tool", "pkg", "dmg", "mpkg",
-    "action", "workflow", "exe", "bat", "cmd", "com", "msi", "ps1", "vbs", "scr", "appimage",
-    "run", "bin", "deb", "rpm",
+    "action", "workflow", "terminal", "scpt", "jar", "exe", "bat", "cmd", "com", "msi", "ps1",
+    "vbs", "scr", "appimage", "run", "bin", "deb", "rpm",
 ];
 
 fn has_app_bundle_component(name_or_path: &str) -> bool {
@@ -90,6 +90,9 @@ mod tests {
         assert!(is_executable_name_and_mode("setup.sh", None, false));
         assert!(is_executable_name_and_mode("Install.APP", None, false));
         assert!(is_executable_name_and_mode("run.command", None, false));
+        assert!(is_executable_name_and_mode("open.terminal", None, false));
+        assert!(is_executable_name_and_mode("auto.scpt", None, false));
+        assert!(is_executable_name_and_mode("app.jar", None, false));
         assert!(is_executable_name_and_mode("tool.exe", None, false));
         assert!(is_executable_name_and_mode(
             "C:\\tools\\script.bat",

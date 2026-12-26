@@ -108,11 +108,15 @@ fn safe_artifact_disk_path(rel_or_abs: &str, data_dir: &Path) -> Option<PathBuf>
     let normalized_artifact_rel = rel_or_abs
         .trim_start_matches(['/', '\\'])
         .replace('\\', "/");
-    if is_forbidden_config_relative_path(Path::new(&normalized_artifact_rel)) {
+    if normalized_artifact_rel.is_empty()
+        || is_forbidden_config_relative_path(Path::new(&normalized_artifact_rel))
+    {
         return None;
     }
     let resolved = resolve_contained_path(data_dir, rel_or_abs).ok()?;
-    if is_forbidden_artifact_target(&resolved, data_dir) {
+    let resolved_for_guard = resolve_path_for_guard(&resolved)?;
+    let canon_data_dir = resolve_path_for_guard(data_dir)?;
+    if resolved_for_guard == canon_data_dir || is_forbidden_artifact_target(&resolved, data_dir) {
         return None;
     }
     Some(resolved)
@@ -208,31 +212,33 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         let q = parse_query_map(ctx.raw_query);
         let session_id = q.get("sessionId").cloned();
         let project_id = q.get("projectId").cloned();
+        let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            if !scope.is_restricted() {
-                return db.list_artifacts(session_id.as_deref(), project_id.as_deref());
-            }
-            let aliases = Registry::aliases(db)?;
-            let mut list = db.list_artifacts(session_id.as_deref(), None)?;
-            list.retain(|art| {
-                let art_pid = art.project_id.as_deref();
-                let allowed = artifact_in_scope(db, &aliases, &scope, art).unwrap_or(false);
-                let matches_requested = project_id.as_deref().is_none_or(|req_pid| {
-                    art_pid.is_some_and(|pid| {
-                        RecallProjectScope::same_project_id(req_pid, pid, &aliases)
-                    })
+            let mut list = if !scope.is_restricted() {
+                db.list_artifacts(session_id.as_deref(), project_id.as_deref())?
+            } else {
+                let aliases = Registry::aliases(db)?;
+                let mut filtered = db.list_artifacts(session_id.as_deref(), None)?;
+                filtered.retain(|art| {
+                    let art_pid = art.project_id.as_deref();
+                    let allowed = artifact_in_scope(db, &aliases, &scope, art).unwrap_or(false);
+                    let matches_requested = project_id.as_deref().is_none_or(|req_pid| {
+                        art_pid.is_some_and(|pid| {
+                            RecallProjectScope::same_project_id(req_pid, pid, &aliases)
+                        })
+                    });
+                    allowed && matches_requested
                 });
-                allowed && matches_requested
-            });
-            Ok(list)
+                filtered
+            };
+            Ok(list
+                .drain(..)
+                .map(|art| artifact_response(art, &data_dir))
+                .collect::<Vec<_>>())
         })
         .await;
         return Some(match res {
-            Ok(list) => {
-                let enriched: Vec<ArtifactResponse> = list
-                    .into_iter()
-                    .map(|art| artifact_response(art, ctx.data_dir))
-                    .collect();
+            Ok(enriched) => {
                 json_response_opts(StatusCode::OK, &enriched, ctx.csp_host, ctx.skip_csp)
             }
             Err(err) => db_error_response(err, ctx),
@@ -246,6 +252,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 return None;
             }
             let aid = id.to_string();
+            let data_dir = ctx.data_dir.to_path_buf();
             let res = run_db(ctx.db, move |db| {
                 let art = db.get_artifact(&aid)?;
                 if !artifact_in_scope(db, &Registry::aliases(db)?, &scope, &art)? {
@@ -254,12 +261,11 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         message: format!("No artifact {aid}"),
                     });
                 }
-                Ok(art)
+                Ok(artifact_response(art, &data_dir))
             })
             .await;
             return Some(match res {
-                Ok(art) => {
-                    let enriched = artifact_response(art, ctx.data_dir);
+                Ok(enriched) => {
                     json_response_opts(StatusCode::OK, &enriched, ctx.csp_host, ctx.skip_csp)
                 }
                 Err(err) => db_error_response(err, ctx),
@@ -1429,7 +1435,10 @@ mod is_executable_tests {
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            fs::set_permissions(&outside_file, fs::Permissions::from_mode(0o755))
+                .expect("chmod outside");
+            symlink(&outside_file, art_dir.join("outside-link")).expect("symlink outside");
             fs::set_permissions(&art_sh, fs::Permissions::from_mode(0o644)).expect("chmod art_sh");
             fs::set_permissions(&art_cmd, fs::Permissions::from_mode(0o644))
                 .expect("chmod art_cmd");
@@ -1467,6 +1476,9 @@ mod is_executable_tests {
                 ("a-txt", "data.txt", "artifacts/data.txt"),
                 ("a-path-sh", "report.txt", "artifacts/run.sh"),
                 ("a-esc", "escape.txt", "../outside.txt"),
+                ("a-sym-esc", "outside-link", "artifacts/outside-link"),
+                ("a-dot", "dot", "."),
+                ("a-empty", "empty", ""),
             ] {
                 conn.execute(
                     "INSERT INTO artifacts (id, kind, name, media_type, path, size_bytes, project_id, created_at)
@@ -1490,9 +1502,12 @@ mod is_executable_tests {
             ("a-txt", false),
             ("a-path-sh", true),
             ("a-esc", false),
+            ("a-dot", false),
+            ("a-empty", false),
         ];
         if cfg!(unix) {
             expected.push(("a-bin", true));
+            expected.push(("a-sym-esc", false));
         }
 
         for (id, want_exec) in expected {

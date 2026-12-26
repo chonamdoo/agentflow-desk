@@ -11,6 +11,7 @@ export const SessionFileEntry = z.object({
   path: z.string().min(1),
   kind: z.enum(["file", "dir"]),
   sizeBytes: z.int().nonnegative().optional(),
+  isExecutable: z.boolean().optional(),
 });
 export type SessionFileEntry = z.infer<typeof SessionFileEntry>;
 
