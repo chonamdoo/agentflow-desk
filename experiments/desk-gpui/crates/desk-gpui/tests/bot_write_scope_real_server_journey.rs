@@ -6,7 +6,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use desk_protocol::{CreateBotRequest, DeskClient, DeskConfig, HostMode};
+use desk_protocol::{
+    BotSummary, ConnectionState, CreateBotRequest, DeskClient, DeskConfig, DiffScope,
+    EffectiveWriteScopeView, HostMode, InboxItem, InboxItemStatus, Snapshot,
+};
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, Bounds, Context, Entity, IntoElement,
     ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions, div, point, px,
@@ -238,6 +241,85 @@ fn test_callbacks() -> BotsPaneCallbacks {
     }
 }
 
+fn verify_pane_crate_snapshots_from_server(
+    snapshot: &Snapshot,
+    bots: &[BotSummary],
+    inbox: &[InboxItem],
+    active_bot: &BotSummary,
+) {
+    let chat = desk_pane_chat::ChatSnapshot {
+        connection: ConnectionState::Open,
+        active_session_id: snapshot.sessions.first().map(|s| s.id.clone()),
+        message_count: snapshot.sessions.len(),
+        streaming: false,
+        can_interrupt: false,
+    };
+    assert_eq!(
+        desk_pane_chat::chat_status_tone(&chat),
+        desk_ui_kit::theme::StatusTone::Idle
+    );
+    assert!(desk_pane_chat::chat_surface_metrics().max_reading_width > px(0.0));
+    assert_eq!(
+        desk_pane_chat::chat_palette(ThemeMode::Dark).mode,
+        ThemeMode::Dark
+    );
+
+    let write_scope = active_bot
+        .effective_write_scope
+        .as_ref()
+        .and_then(|view| match view {
+            EffectiveWriteScopeView::Known(scope) => Some(scope.direct.clone()),
+            EffectiveWriteScopeView::Unrecognized(_) => None,
+        });
+    let bot_snap = desk_pane_bots::BotsSnapshot {
+        active_bot_id: bots
+            .iter()
+            .find(|b| b.bot_id == active_bot.bot_id)
+            .map(|b| b.bot_id.clone()),
+        bot_count: bots.len(),
+        running_count: 0,
+        pending_approval_count: 0,
+        write_scope,
+    };
+    assert_eq!(
+        bot_snap.active_bot_id.as_deref(),
+        Some(active_bot.bot_id.as_str())
+    );
+    assert!(bot_snap.bot_count >= 4);
+    assert_eq!(
+        desk_pane_bots::bots_status_tone(&bot_snap),
+        desk_ui_kit::theme::StatusTone::Idle
+    );
+    let bots_metrics = desk_pane_bots::bots_surface_metrics();
+    assert!(bots_metrics.avatar_md >= bots_metrics.avatar_sm);
+    assert_eq!(
+        desk_pane_bots::bots_palette(ThemeMode::Light).mode,
+        ThemeMode::Light
+    );
+
+    let open_inbox_count = inbox
+        .iter()
+        .filter(|item| item.status == InboxItemStatus::Open)
+        .count();
+    let ops = desk_pane_ops::OpsSnapshot {
+        active_diff_scope: DiffScope::Uncommitted,
+        open_inbox_count,
+        incident_count: 0,
+        healthy: true,
+    };
+    let expected_ops_tone = if open_inbox_count > 0 {
+        desk_ui_kit::theme::StatusTone::Needs
+    } else {
+        desk_ui_kit::theme::StatusTone::Done
+    };
+    assert_eq!(desk_pane_ops::ops_status_tone(&ops), expected_ops_tone);
+    assert!(desk_pane_ops::ops_surface_metrics().hairline > px(0.0));
+    assert_eq!(
+        desk_pane_ops::ops_palette(ThemeMode::Dark).mode,
+        ThemeMode::Dark
+    );
+}
+
 pub fn run() {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -295,6 +377,8 @@ pub fn run() {
             .await
             .expect("create agy bot");
         let listed = client.list_bots().await.expect("list_bots");
+        let snapshot = client.get_snapshot().await.expect("get_snapshot");
+        let inbox = client.list_inbox().await.expect("list_inbox");
         let pick = |id: &str| {
             listed
                 .iter()
@@ -302,8 +386,10 @@ pub fn run() {
                 .cloned()
                 .unwrap_or_else(|| panic!("{id} missing from list"))
         };
+        let claude_ro = pick(&claude.bot_id);
+        verify_pane_crate_snapshots_from_server(&snapshot, &listed, &inbox, &claude_ro);
         (
-            pick(&claude.bot_id),
+            claude_ro,
             pick(&agy.bot_id),
             pick("scope-claude-repo"),
             pick("scope-agy-repo"),
