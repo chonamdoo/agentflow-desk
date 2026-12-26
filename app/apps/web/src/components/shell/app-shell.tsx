@@ -34,7 +34,7 @@ import {
   useLayoutStore,
 } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
-import { AmbientStatusFooter, AmbientTopBar } from "./ambient-bar";
+import { AmbientStatusFooter, AmbientTopBar, UnifiedHeaderProvider } from "./ambient-bar";
 import { CommandPalette } from "./command-palette";
 import { HostDisconnectBanner, HostModeBanner } from "./host-mode-banner";
 import { LiveEffects } from "./live-effects";
@@ -188,8 +188,13 @@ function Workspace() {
   const sideChatFallback =
     panel && hasSideChat && (!hasWorkbench || layout.rightTab === "side-chat") ? panel : undefined;
 
+  const [unifiedHeaderCount, setUnifiedHeaderCount] = useState(0);
+  const handleUnifiedHeaderCount = useCallback((delta: 1 | -1) => {
+    setUnifiedHeaderCount((prev) => Math.max(0, prev + delta));
+  }, []);
   const effectiveBottomChrome =
     isSettingsRoute && !shellChrome.isPhone ? "route-footer" : shellChrome.bottomChrome;
+  const hasUnifiedThreadHeader = unifiedHeaderCount > 0;
 
   return (
     <div
@@ -225,7 +230,7 @@ function Workspace() {
       <div className="flex min-h-0 min-w-0 flex-1">
         <main
           key="shell-main"
-          className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+          className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--paper)]"
         >
           <div className="flex min-h-0 flex-1 flex-col">
             {pmProject ? (
@@ -249,7 +254,7 @@ function Workspace() {
                   </Link>
                 </Button>
               </div>
-            ) : shellChrome.isPhone || isSettingsRoute ? null : (
+            ) : shellChrome.isPhone || isSettingsRoute || hasUnifiedThreadHeader ? null : (
               <AmbientTopBar key="shell-top-bar" />
             )}
             <HostDisconnectBanner />
@@ -258,7 +263,9 @@ function Workspace() {
             <AfHoldBanner globalOnly />
             <AfUnregisteredScopesBanner />
             <div key="shell-outlet" className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              <Outlet />
+              <UnifiedHeaderProvider onCountChange={handleUnifiedHeaderCount}>
+                <Outlet />
+              </UnifiedHeaderProvider>
             </div>
             {effectiveBottomChrome === "desktop-footer" ? (
               pmProject ? null : (

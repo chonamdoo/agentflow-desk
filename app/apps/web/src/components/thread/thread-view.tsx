@@ -254,11 +254,12 @@ export function ThreadView({
   };
 
   if (!session) {
-    // Just started from the draft and not in the snapshot yet: its realtime event is on the way.
     if (firstMessage) {
       return (
         <div className="flex min-h-0 flex-1 flex-col">
-          <div className="h-12 shrink-0 border-b border-border" />
+          <div className="flex h-[calc(var(--sz-control-lg)+var(--s2u))] shrink-0 items-center border-b border-[var(--line)] bg-[var(--paper)] px-[var(--s4u)] max-md:h-[calc(var(--sz-control-lg)+var(--s3u))]">
+            <Skeleton className="h-[var(--s4u)] w-40" />
+          </div>
           <FirstMessage input={firstMessage} status="starting" />
         </div>
       );
@@ -266,7 +267,9 @@ export function ThreadView({
     if (loading) {
       return (
         <div className="flex min-h-0 flex-1 flex-col">
-          <div className="h-12 shrink-0 border-b border-border" />
+          <div className="flex h-[calc(var(--sz-control-lg)+var(--s2u))] shrink-0 items-center border-b border-[var(--line)] bg-[var(--paper)] px-[var(--s4u)] max-md:h-[calc(var(--sz-control-lg)+var(--s3u))]">
+            <Skeleton className="h-[var(--s4u)] w-40" />
+          </div>
           <TranscriptSkeleton />
         </div>
       );

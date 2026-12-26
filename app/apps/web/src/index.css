@@ -176,6 +176,7 @@
   --e-spring: cubic-bezier(0.22, 1, 0.36, 1);
 
   --radius: 0.75rem;
+  --paper: var(--s1);
   --background: var(--bg);
   --foreground: var(--fg);
   --card: var(--s1);
@@ -220,6 +221,10 @@
   --glow: color-mix(in oklch, var(--ember) 16%, transparent);
   --message: var(--s2);
   --surface: var(--s1);
+  --hov: rgba(0, 0, 0, 0.045);
+  --sel: rgba(0, 0, 0, 0.08);
+  --tint: var(--sel);
+  --edge: rgba(0, 0, 0, 0.18);
   --sheet-scrim: rgba(0, 0, 0, 0.32);
   --modal-scrim: rgba(0, 0, 0, 0.32);
 }
@@ -233,9 +238,14 @@
   --lift-3: inset 0 1px 0 var(--hl-2), 0 22px 54px -16px oklch(0 0 0 / 68%);
 
   --popover: var(--s3);
+  --paper: var(--bg);
   --muted: var(--s2);
   --accent: var(--s3);
   --glow: color-mix(in oklch, var(--ember) 12%, transparent);
+  --hov: rgba(255, 255, 255, 0.06);
+  --sel: rgba(255, 255, 255, 0.1);
+  --tint: var(--sel);
+  --edge: rgba(255, 255, 255, 0.2);
   --sheet-scrim: rgba(0, 0, 0, 0.6);
   --modal-scrim: rgba(0, 0, 0, 0.6);
 }
@@ -3399,9 +3409,9 @@
   --set-compact-row-inset: calc(var(--s3u) + var(--shell-stroke));
   --shell-nav-height: calc(var(--sz-control-md) + var(--s1u));
   --shell-child-gap: calc(var(--s2u) + var(--shell-stroke));
-  --rail: var(--sunk);
+  --rail: var(--bg);
   --e810-accent: var(--ember);
-  --wash: color-mix(in oklch, var(--ember) 14%, transparent);
+  --wash: var(--s2);
   --on-wash: var(--fg);
   --warn: var(--needs);
   --warn-bg: color-mix(in oklch, var(--needs) 12%, transparent);
@@ -3439,12 +3449,77 @@
     color: var(--sidebar-foreground);
   }
 
+  [data-e810-shell="true"]
+    :is([data-testid="app-sidebar"], [data-testid="mobile-nav"])
+    [data-sidebar-row] {
+    color: var(--fg3);
+    transition:
+      background-color var(--dur-1),
+      color var(--dur-1);
+  }
+
+  [data-e810-shell="true"]
+    :is([data-testid="app-sidebar"], [data-testid="mobile-nav"])
+    [data-sidebar-row]:has(
+      [data-testid="sidebar-inbox-total-badge"],
+      [data-testid="sidebar-project-inbox-badge"]
+    ) {
+    color: var(--fg2);
+  }
+
+  [data-e810-shell="true"]
+    :is([data-testid="app-sidebar"], [data-testid="mobile-nav"])
+    [data-sidebar-row]:hover {
+    background: var(--hov);
+    color: var(--fg);
+  }
+
+  [data-e810-shell="true"]
+    :is([data-testid="app-sidebar"], [data-testid="mobile-nav"])
+    [data-sidebar-row]:is([data-active="true"], [aria-current="page"]) {
+    background: var(--sel);
+    color: var(--fg);
+  }
+
+  [data-e810-shell="true"]
+    :is([data-testid="app-sidebar"], [data-testid="mobile-nav"])
+    [data-sidebar-row]:is([data-active="true"], [aria-current="page"]):hover {
+    background: color-mix(in srgb, var(--sel), var(--fg) 4%);
+    color: var(--fg);
+  }
+
+  [data-e810-shell="true"]
+    :is([data-testid="app-sidebar"], [data-testid="mobile-nav"])
+    [data-sidebar-row]:is(:focus-visible, :has(> a:focus-visible)) {
+    background: var(--hov);
+    color: var(--fg);
+    outline: var(--border-focus) solid var(--fg3);
+    outline-offset: calc(-1 * var(--border-focus));
+    border-radius: var(--r-md);
+  }
+
+  [data-e810-shell="true"]
+    :is([data-testid="app-sidebar"], [data-testid="mobile-nav"])
+    [data-sidebar-row]:is([data-active="true"], [aria-current="page"]):is(
+      :focus-visible,
+      :has(> a:focus-visible)
+    ) {
+    background: var(--sel);
+  }
+
+  [data-e810-shell="true"]
+    :is([data-testid="app-sidebar"], [data-testid="mobile-nav"])
+    [data-sidebar-row]
+    > a:focus-visible {
+    outline: none;
+  }
+
   [data-e810-shell="true"] [data-testid="ambient-footer"].statusbar {
     --statusbar-height: calc(var(--sz-control-sm) + var(--s0_5u));
     height: var(--statusbar-height);
     min-height: var(--statusbar-height);
     padding: 0 var(--s4u);
-    background: var(--bg);
+    background: var(--paper);
     border-top: var(--shell-stroke) solid var(--line);
     box-shadow: none;
     color: var(--fg3);
@@ -3461,7 +3536,7 @@
   [data-e810-shell="true"] .mobile-bottom-nav {
     --nav-gutter: var(--s3_5u);
     padding: 0 var(--nav-gutter) max(var(--nav-gutter), env(safe-area-inset-bottom));
-    background: var(--bg);
+    background: var(--paper);
   }
 
   [data-e810-shell="true"] [data-testid="mobile-bottom-nav-pill"] {
@@ -4202,6 +4277,80 @@
     }
     .set-list .model-field {
       min-height: var(--sz-control-lg);
+    }
+  }
+
+  @media (max-width: 700px) {
+    .chat-head-main {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: auto auto;
+      align-content: center;
+      min-height: var(--sz-control-lg);
+      gap: 0;
+      position: relative;
+    }
+
+    .chat-head-main .chat-head-title-wrap {
+      grid-column: 1;
+      grid-row: 1;
+      display: flex;
+      align-items: center;
+      min-width: 0;
+      padding-top: var(--s1u);
+      padding-inline: var(--s2u);
+      pointer-events: none;
+      position: relative;
+      z-index: 1;
+    }
+
+    .chat-head-main .chat-head-title {
+      font-size: var(--t-body);
+      line-height: 1.3;
+    }
+
+    .chat-head-main:has(.chat-head-project) .chat-head-status {
+      display: none;
+    }
+
+    .chat-head-main:not(:has(.chat-head-project)) .chat-head-title-wrap {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 0;
+      padding-top: 0;
+      pointer-events: auto;
+    }
+
+    .chat-head-main:not(:has(.chat-head-project)) .chat-head-status {
+      position: static;
+      width: auto;
+      height: auto;
+      margin: 0;
+      overflow: visible;
+      clip: auto;
+      clip-path: none;
+      font-size: var(--t-2xs);
+      line-height: 1.25;
+    }
+
+    .chat-head-main .chat-head-project {
+      grid-column: 1;
+      grid-row: 1 / 3;
+      width: 100%;
+      max-width: 100%;
+      min-height: var(--sz-control-lg);
+      height: var(--sz-control-lg);
+      align-items: flex-end;
+      justify-content: flex-start;
+      padding: 0 var(--s2u) var(--s1u);
+      font-size: var(--t-2xs);
+      line-height: 1.25;
+      font-weight: 500;
+      color: var(--fg3);
+    }
+
+    .chat-head-main .chat-head-project-status {
+      display: inline;
     }
   }
 }
