@@ -425,6 +425,12 @@ data class ProjectAddRequestDto(
 )
 
 @Serializable
+data class EmptyProjectRequestDto(
+    val name: String,
+    val parentDir: String? = null,
+)
+
+@Serializable
 data class ProjectAddReceiptDto(
     val code: Int? = null,
     val stdout: String? = null,

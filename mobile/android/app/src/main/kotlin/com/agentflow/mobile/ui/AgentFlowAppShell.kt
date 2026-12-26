@@ -963,6 +963,7 @@ fun AgentFlowAppShell(
                                 emptyMap()
                             },
                             onAddProjectAf = afParityViewModel::addProjectAwait,
+                            onCreateEmptyProject = afParityViewModel::createEmptyProjectAwait,
                             lastReadEpochMs = lastRead,
                         )
                     }

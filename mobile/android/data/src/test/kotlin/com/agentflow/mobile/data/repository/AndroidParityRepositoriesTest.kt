@@ -4,6 +4,7 @@ import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
 import com.agentflow.mobile.core.model.BotDashboardEvidence
 import com.agentflow.mobile.core.model.BotDashboardMilestoneDraft
 import com.agentflow.mobile.core.model.BotMemoryDraft
+import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ReviewFloorOutcome
@@ -529,6 +530,131 @@ class AndroidParityRepositoriesTest {
                 "project_not_verified_in_snapshot",
                 (unverified.exceptionOrNull() as ParityFailureException).code,
             )
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun emptyProjectHandlesSuccessNonZeroCodeErrorsAndExistsRefresh() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val readonly = Harness(server, scope = MobileScope.MOBILE_READONLY.wire)
+            val denied = readonly.afRepo.createEmptyProject(readonly.host, "demo").exceptionOrNull() as ParityFailureException
+            assertEquals("readonly_forbidden", denied.code)
+            assertEquals(0, server.requestCount)
+
+            val h = Harness(server)
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"code":0,"stdout":"{}","stderr":"","timedOut":false,
+                        "registration":{"project":{"id":"p-empty","path":"/Users/dev/AgentFlow/demo","name":"demo"}}}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"projects":[{"id":"p-empty","path":"/Users/dev/AgentFlow/demo","name":"demo"}]}""",
+                ),
+            )
+            val created = h.afRepo.createEmptyProject(h.host, "demo").getOrThrow() as EmptyProjectOutcome.Created
+            assertEquals("/Users/dev/AgentFlow/demo", created.receipt.projectPath)
+            assertTrue(created.receipt.verifiedInSnapshot)
+            val createReq = server.takeRequest()
+            assertEquals("POST /api/projects/empty", "${createReq.method} ${createReq.path}")
+            assertEquals("""{"name":"demo"}""", createReq.body.readUtf8())
+            assertEquals("/api/snapshot", server.takeRequest().path)
+
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"code":2,"stdout":"","stderr":"af rejected","timedOut":false}""",
+                ),
+            )
+            val nonZero = h.afRepo.createEmptyProject(h.host, "demo").exceptionOrNull() as ParityFailureException
+            assertEquals("project_add_failed", nonZero.code)
+            assertTrue(nonZero.message.orEmpty().contains("af rejected"))
+            server.takeRequest()
+
+            val expectedErrors = listOf(
+                400 to "invalid_project_name",
+                400 to "project_folder_unavailable",
+                503 to "git_not_found",
+                403 to "project_add_restricted",
+                403 to "forbidden",
+            )
+            val seenMessages = mutableSetOf<String>()
+            expectedErrors.forEach { (status, code) ->
+                server.enqueue(
+                    MockResponse().setResponseCode(status).setBody("""{"error":{"code":"$code","message":""}}"""),
+                )
+                val err = h.afRepo.createEmptyProject(h.host, "demo").exceptionOrNull() as ParityFailureException
+                assertEquals(code, err.code)
+                val msg = err.message.orEmpty()
+                assertTrue(msg.isNotBlank())
+                assertTrue("Duplicate message for $code", seenMessages.add(msg))
+                server.takeRequest()
+            }
+
+            server.enqueue(
+                MockResponse().setResponseCode(500).setBody("""{"error":{"code":"unknown_empty_err","message":"boom"}}"""),
+            )
+            val unknownErr = h.afRepo.createEmptyProject(h.host, "demo").exceptionOrNull() as ParityFailureException
+            assertEquals("처리하지 못했습니다 (unknown_empty_err)", unknownErr.message)
+            server.takeRequest()
+
+            server.enqueue(
+                MockResponse().setResponseCode(409).setBody(
+                    """{"error":{"code":"project_folder_exists","message":"같은 이름의 폴더가 이미 있어요. 다른 이름을 써 주세요: /Users/dev/AgentFlow/dup"}}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"projects":[{"id":"p-dup","path":"/Users/dev/AgentFlow/dup","name":"dup"}]}""",
+                ),
+            )
+            val exists = h.afRepo.createEmptyProject(h.host, "dup").getOrThrow() as EmptyProjectOutcome.AlreadyExists
+            assertTrue(exists.snapshotChecked)
+            assertEquals("p-dup", exists.existingProjectId)
+            assertEquals("/Users/dev/AgentFlow/dup", exists.existingProjectPath)
+            assertTrue(exists.message.contains("/Users/dev/AgentFlow/dup"))
+            assertEquals("POST /api/projects/empty", server.takeRequest().let { "${it.method} ${it.path}" })
+            assertEquals("/api/snapshot", server.takeRequest().path)
+
+            server.enqueue(
+                MockResponse().setResponseCode(409).setBody("""{"error":{"code":"project_folder_exists","message":"already exists"}}"""),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"projects":[{"id":"p-dup","path":"/Users/dev/AgentFlow/dup","name":"dup"}]}""",
+                ),
+            )
+            val noPath = h.afRepo.createEmptyProject(h.host, "dup").getOrThrow() as EmptyProjectOutcome.AlreadyExists
+            assertTrue(noPath.snapshotChecked)
+            assertNull(noPath.existingProjectId)
+            assertNull(noPath.existingProjectPath)
+            server.takeRequest()
+            server.takeRequest()
+
+            server.enqueue(
+                MockResponse().setResponseCode(409).setBody(
+                    """{"error":{"code":"project_folder_exists","message":"같은 이름의 폴더가 이미 있어요. 다른 이름을 써 주세요: /Users/dev/AgentFlow/dup"}}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"projects":[
+                        {"id":"p-other-home","path":"/Users/other/AgentFlow/dup","name":"dup"},
+                        {"id":"p-other-dir","path":"/tmp/work/dup","name":"dup"}
+                    ]}""",
+                ),
+            )
+            val unmatched = h.afRepo.createEmptyProject(h.host, "dup").getOrThrow() as EmptyProjectOutcome.AlreadyExists
+            assertTrue(unmatched.snapshotChecked)
+            assertNull(unmatched.existingProjectId)
+            assertNull(unmatched.existingProjectPath)
+            assertTrue(unmatched.message.contains("등록된 프로젝트 목록에는 아직 없어요"))
+            server.takeRequest()
+            server.takeRequest()
         } finally {
             server.shutdown()
         }

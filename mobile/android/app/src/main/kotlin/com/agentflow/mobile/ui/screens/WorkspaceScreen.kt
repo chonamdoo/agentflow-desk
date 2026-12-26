@@ -50,6 +50,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionSummary
@@ -99,6 +100,7 @@ internal fun WorkspaceScreen(
     onAllWork: () -> Unit,
     selectedNewChatAccounts: Map<ProviderId, String> = emptyMap(),
     onAddProjectAf: (suspend (String) -> Result<String>)? = null,
+    onCreateEmptyProject: (suspend (String, String?) -> Result<EmptyProjectOutcome>)? = null,
     lastReadEpochMs: Long,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -115,12 +117,16 @@ internal fun WorkspaceScreen(
     var form by remember { mutableStateOf<ProjectForm?>(null) }
     var target by remember { mutableStateOf<ProjectSessionSummary?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var busyEmptyProject by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var emptyConflict by remember { mutableStateOf<EmptyProjectOutcome.AlreadyExists?>(null) }
+    var createdProject by remember(host.id) { mutableStateOf<Pair<String, String>?>(null) }
     var revision by remember { mutableStateOf(0) }
     var kept by remember(host.id, selected) { mutableStateOf<String?>(null) }
     val coroutine = rememberCoroutineScope()
     val project = snapshot.projects.find { it.projectId == selected }
     fun open(id: String?) {
+        if (createdProject?.first != id) createdProject = null
         onSelectProject(id)
         tab = ProjectTab.OVERVIEW
         managing = false
@@ -130,11 +136,56 @@ internal fun WorkspaceScreen(
         target = session
         form = next
         error = null
+        emptyConflict = null
+    }
+    fun createEmptyProject(name: String) {
+        val create = onCreateEmptyProject ?: return
+        if (busy || !writable) return
+        busy = true
+        busyEmptyProject = true
+        error = null
+        emptyConflict = null
+        kept = null
+        coroutine.launch {
+            try {
+                create(name, null).onSuccess { outcome ->
+                    when (outcome) {
+                        is EmptyProjectOutcome.Created -> {
+                            val receipt = outcome.receipt
+                            createdProject = receipt.projectId to receipt.projectPath
+                            show(null)
+                            revision++
+                            onRefresh()
+                            query = ""
+                            filter = ProjectListFilter.ALL
+                            conversationFilter = ConversationFilter.ALL
+                            open(receipt.projectId)
+                        }
+                        is EmptyProjectOutcome.AlreadyExists -> {
+                            emptyConflict = outcome
+                            if (outcome.snapshotChecked) onRefresh()
+                        }
+                    }
+                }.onFailure { error = it.message }
+            } finally {
+                busy = false
+                busyEmptyProject = false
+            }
+        }
+    }
+    fun openExistingProject(id: String) {
+        show(null)
+        query = ""
+        filter = ProjectListFilter.ALL
+        conversationFilter = ConversationFilter.ALL
+        open(id)
     }
     fun apply(change: WorkspaceEdit) {
         if (busy || !writable) return
         busy = true
+        busyEmptyProject = false
         error = null
+        emptyConflict = null
         kept = null
         coroutine.launch {
             try {
@@ -149,6 +200,7 @@ internal fun WorkspaceScreen(
                     onRefresh()
                     when (change) {
                         is WorkspaceEdit.Add -> {
+                            createdProject = null
                             query = ""
                             filter = ProjectListFilter.ALL
                             conversationFilter = ConversationFilter.ALL
@@ -383,6 +435,16 @@ internal fun WorkspaceScreen(
                                 onAllWork = onAllWork,
                             )
                         }
+                        val createdPath = createdProject?.takeIf { it.first == selected }?.second
+                        if (createdPath != null) {
+                            item {
+                                NaraNote(
+                                    title = "빈 프로젝트를 만들었어요",
+                                    reason = createdPath,
+                                    modifier = Modifier.testTag("project-created-path-notice"),
+                                )
+                            }
+                        }
                         if (project == null) {
                             item {
                                 NaraRow(
@@ -586,6 +648,14 @@ internal fun WorkspaceScreen(
                 onClose = { show(null) },
                 submit = ::apply,
                 selectedNewChatAccounts = if (writable) selectedNewChatAccounts else emptyMap(),
+                onCreateEmptyProject = if (onCreateEmptyProject != null) ::createEmptyProject else null,
+                emptyProjectConflict = emptyConflict,
+                onOpenExistingProject = ::openExistingProject,
+                onEmptyNameChange = {
+                    emptyConflict = null
+                    error = null
+                },
+                busyEmptyProject = busyEmptyProject,
             )
         }
     }

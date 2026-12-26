@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -16,12 +18,18 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
+import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.ProviderId
@@ -43,6 +51,11 @@ internal fun ProjectEditor(
     onClose: () -> Unit,
     submit: (WorkspaceEdit) -> Unit,
     selectedNewChatAccounts: Map<ProviderId, String> = emptyMap(),
+    onCreateEmptyProject: ((name: String) -> Unit)? = null,
+    emptyProjectConflict: EmptyProjectOutcome.AlreadyExists? = null,
+    onOpenExistingProject: ((String) -> Unit)? = null,
+    onEmptyNameChange: (() -> Unit)? = null,
+    busyEmptyProject: Boolean = false,
 ) {
     val providers = LocalProviderDirectory.current
     val id = project?.projectId.orEmpty()
@@ -69,7 +82,7 @@ internal fun ProjectEditor(
         }
     }
     val valid = when (form) {
-        ProjectForm.ADD -> input.isNotBlank() && path.trim().startsWith('/')
+        ProjectForm.ADD -> path.trim().startsWith('/')
         ProjectForm.NAME, ProjectForm.RENAME, ProjectForm.START -> input.isNotBlank()
         ProjectForm.VISION -> loaded && input.isNotBlank()
         ProjectForm.ENV -> changed || input.trim() != project?.defaultBranch.orEmpty()
@@ -144,9 +157,9 @@ internal fun ProjectEditor(
         title = form.label,
         sheetId = "project-editor:${form.name}",
         onDismiss = { if (!busy) onClose() },
-        primaryLabel = if (writable) confirmLabel else null,
+        primaryLabel = if (writable && form != ProjectForm.ADD) confirmLabel else null,
         primaryEnabled = valid && !busy,
-        onPrimary = if (writable) confirmAction else null,
+        onPrimary = if (writable && form != ProjectForm.ADD) confirmAction else null,
         modifier = Modifier.imePadding(),
     ) {
         Column(
@@ -188,6 +201,24 @@ internal fun ProjectEditor(
                         Text("첫 대화를 만든 뒤 모델을 선택할 수 있습니다.")
                     }
                 }
+                ProjectForm.ADD -> ProjectAddFormContent(
+                    input = input,
+                    onInputChange = {
+                        input = it
+                        onEmptyNameChange?.invoke()
+                    },
+                    path = path,
+                    onPathChange = { path = it },
+                    writable = writable,
+                    busy = busy,
+                    busyEmptyProject = busyEmptyProject,
+                    validLocalPath = valid,
+                    error = error,
+                    emptyProjectConflict = emptyProjectConflict,
+                    onCreateEmptyProject = onCreateEmptyProject,
+                    onOpenExistingProject = onOpenExistingProject,
+                    onAddLocalProject = { submit(WorkspaceEdit.Add(input, path)) },
+                )
                 else -> {
                     OutlinedTextField(
                         input,
@@ -195,22 +226,11 @@ internal fun ProjectEditor(
                         Modifier.fillMaxWidth(),
                         enabled = !busy,
                         singleLine = true,
-                        label = { Text(if (form == ProjectForm.ADD || form == ProjectForm.NAME) "프로젝트 이름" else "대화 제목") },
+                        label = { Text(if (form == ProjectForm.NAME) "프로젝트 이름" else "대화 제목") },
                     )
-                    if (form == ProjectForm.ADD) {
-                        OutlinedTextField(
-                            path,
-                            { path = it },
-                            Modifier.fillMaxWidth(),
-                            enabled = !busy,
-                            singleLine = true,
-                            label = { Text("연결된 컴퓨터의 폴더 절대 경로") },
-                        )
-                        Text("기존 폴더를 등록합니다. 새 폴더를 만들거나 파일을 복사하지 않습니다.")
-                    }
                 }
             }
-            if (!error.isNullOrBlank()) {
+            if (form != ProjectForm.ADD && !error.isNullOrBlank()) {
                 NaraNote(title = "요청 실패", reason = error, isError = true)
             }
             TextButton(onClose, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
@@ -218,6 +238,96 @@ internal fun ProjectEditor(
             }
         }
     }
+}
+
+@Composable
+internal fun ProjectAddFormContent(
+    input: String,
+    onInputChange: (String) -> Unit,
+    path: String,
+    onPathChange: (String) -> Unit,
+    writable: Boolean,
+    busy: Boolean,
+    busyEmptyProject: Boolean,
+    validLocalPath: Boolean,
+    error: String?,
+    emptyProjectConflict: EmptyProjectOutcome.AlreadyExists?,
+    onCreateEmptyProject: ((name: String) -> Unit)?,
+    onOpenExistingProject: ((String) -> Unit)?,
+    onAddLocalProject: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    OutlinedTextField(
+        value = input,
+        onValueChange = onInputChange,
+        modifier = Modifier.fillMaxWidth().testTag("empty-project-name-input"),
+        enabled = !busy,
+        singleLine = true,
+        label = { Text("이름") },
+        placeholder = { Text("예: 우리 동네 지도") },
+    )
+    if (!writable) {
+        NaraNote(
+            title = "지금은 만들 수 없어요",
+            reason = "연결이 끊겼거나 읽기 전용이라 프로젝트를 추가할 수 없어요.",
+        )
+    }
+    if (emptyProjectConflict != null) {
+        NaraNote(
+            title = if (emptyProjectConflict.existingProjectId != null) {
+                "이미 있는 프로젝트예요"
+            } else {
+                "같은 이름의 폴더가 있어요"
+            },
+            reason = emptyProjectConflict.message,
+        )
+        val existingId = emptyProjectConflict.existingProjectId
+        if (existingId != null && onOpenExistingProject != null) {
+            SecondaryActionButton(
+                label = "이미 있는 프로젝트 열기",
+                onClick = { onOpenExistingProject(existingId) },
+                modifier = Modifier.fillMaxWidth().testTag("empty-project-open-existing"),
+                enabled = !busy,
+            )
+        }
+    } else if (error != null) {
+        NaraNote(
+            title = "프로젝트를 추가하지 못했어요",
+            reason = error,
+            isError = true,
+        )
+    }
+    if (onCreateEmptyProject != null) {
+        PrimaryActionButton(
+            label = if (busy && busyEmptyProject) "만드는 중" else "빈 프로젝트 만들기",
+            onClick = { onCreateEmptyProject(input) },
+            modifier = Modifier.fillMaxWidth().testTag("empty-project-submit"),
+            enabled = writable && input.isNotBlank() && !busy,
+        )
+    }
+    HorizontalDivider(color = tokens.line)
+    SectionLabel("가진 것에서 시작")
+    Text("이 컴퓨터의 폴더", style = MaterialTheme.typography.titleSmall, color = tokens.fg)
+    OutlinedTextField(
+        value = path,
+        onValueChange = onPathChange,
+        modifier = Modifier.fillMaxWidth().testTag("local-project-path-input"),
+        enabled = !busy,
+        singleLine = true,
+        label = { Text("연결된 컴퓨터의 폴더 절대 경로") },
+        placeholder = { Text("예: /Users/name/Developer/map") },
+    )
+    Text(
+        "기존 폴더를 등록합니다. 새 폴더를 만들거나 파일을 복사하지 않습니다.",
+        style = MaterialTheme.typography.bodySmall,
+        color = tokens.fg3,
+    )
+    SecondaryActionButton(
+        label = if (busy && !busyEmptyProject) "추가하는 중" else "이 컴퓨터의 폴더 추가",
+        onClick = onAddLocalProject,
+        modifier = Modifier.fillMaxWidth().testTag("local-project-submit"),
+        enabled = writable && validLocalPath && !busy,
+    )
 }
 
 internal fun newChatAccount(
