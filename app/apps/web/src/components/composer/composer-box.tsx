@@ -93,6 +93,7 @@ export function ComposerBox({
   combobox,
   menu,
   pinnedBanner,
+  suggestionBar,
   hasOverflow = false,
   contextSession,
   toolItems,
@@ -118,6 +119,7 @@ export function ComposerBox({
   combobox?: { listId: string; open: boolean; activeId?: string };
   menu?: ReactNode;
   pinnedBanner?: ReactNode;
+  suggestionBar?: ReactNode;
   hasOverflow?: boolean;
   contextSession?: Session;
   toolItems?: ReactNode;
@@ -433,6 +435,7 @@ export function ComposerBox({
               : {})}
             className="message-body keep"
           />
+          {!activeVoice && suggestionBar}
           <DictationToolbar
             dictation={dictation}
             busy={voiceBusy}
