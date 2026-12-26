@@ -3,14 +3,20 @@ package com.agentflow.mobile.ui.screens
 import android.app.TimePickerDialog
 import android.text.format.DateFormat
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
@@ -26,8 +32,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
 import androidx.compose.material3.MaterialTheme
@@ -42,6 +52,9 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraPick
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPickItem
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.components.nara.naraFocusBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProviderEntry
@@ -154,28 +167,45 @@ internal fun SettingsIndex(
                 item(key = page.name) {
                     val tokens = AgentFlowTokens.colors
                     if (page == SettingsPage.MODELS) {
-                        Column(Modifier.fillMaxWidth()) {
-                            NaraRow(
-                                title = page.title,
-                                leading = {
-                                    Icon(
-                                        imageVector = page.icon,
-                                        contentDescription = null,
-                                        tint = tokens.fg3,
-                                    )
-                                },
-                                onClick = { open(page) },
+                        val shape = RoundedCornerShape(AgentFlowRadius.md)
+                        val interactionSource = remember { MutableInteractionSource() }
+                        val focused by interactionSource.collectIsFocusedAsState()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = NaraTouchMetrics.rowWithSubtitleMinHeight)
+                                .clip(shape)
+                                .naraFocusBorder(focused, shape)
+                                .clickable(
+                                    interactionSource = interactionSource,
+                                    indication = null,
+                                    role = Role.Button,
+                                    onClick = { open(page) },
+                                )
+                                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                        ) {
+                            Icon(
+                                imageVector = page.icon,
+                                contentDescription = null,
+                                tint = tokens.fg3,
                             )
-                            Text(
-                                text = page.detail,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = tokens.fg3,
-                                modifier = Modifier.padding(
-                                    start = AgentFlowSpacing.s9u,
-                                    end = AgentFlowSpacing.s2u,
-                                    bottom = AgentFlowSpacing.s1_5u,
-                                ),
-                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+                            ) {
+                                Text(
+                                    text = page.title,
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                    color = tokens.fg2,
+                                )
+                                Text(
+                                    text = page.detail,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = tokens.fg3,
+                                )
+                            }
                         }
                     } else {
                         NaraRow(

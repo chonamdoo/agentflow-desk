@@ -10,6 +10,7 @@ import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.prefs.DevicePrefs
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.sync.Mutex
 
 @HiltViewModel
@@ -18,6 +19,9 @@ class WorkspaceViewModel @Inject constructor(
     private val prefs: DevicePrefs,
 ) : ViewModel() {
     private val mutation = Mutex()
+
+    internal val mutationScope: CoroutineScope
+        get() = viewModelScope
 
     private val editors = mutableMapOf<Pair<HostProfile, String>, ProjectNoteEditor>()
 

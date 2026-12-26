@@ -156,7 +156,7 @@ fun SettingsScreen(
 ) {
     val tokens = AgentFlowTokens.colors
     val sheetController = LocalNaraSheetController.current
-    val settingsScope = rememberCoroutineScope()
+    val settingsScope = workspace.mutationScope
     val context = LocalContext.current
     val resolvedUpdates = if (updatesState == null) {
         rememberHiltUpdatesBinding(host)
@@ -999,7 +999,12 @@ internal fun GeneralServerSettingsSection(
     reachable: Boolean,
 ) {
     val tokens = AgentFlowTokens.colors
-    val sectionScope = rememberCoroutineScope()
+    val sectionScope = workspace.mutationScope
+    var sectionActive by remember(host.id) { mutableStateOf(true) }
+    DisposableEffect(host.id) {
+        sectionActive = true
+        onDispose { sectionActive = false }
+    }
     var retry by remember(host.id) { mutableStateOf(0) }
     var loaded by remember(host.id) { mutableStateOf<Loadable<DeskGeneralSettings>>(Loadable.Loading) }
     var saveNotice by remember(host.id) { mutableStateOf<String?>(null) }
@@ -1072,16 +1077,22 @@ internal fun GeneralServerSettingsSection(
                     initialPreset = preset,
                     initialCustomText = current.responseStyleCustomText,
                     onDismiss = { editingStyle = false },
-                    onSaveFailure = { saveError = it },
+                    onSaveFailure = { if (sectionActive) saveError = it },
                     saveScope = sectionScope,
                     onSave = { nextPreset, nextCustom ->
                         workspace.apply(host, WorkspaceEdit.ResponseStyle(nextPreset.wire, nextCustom))
                             .onSuccess {
-                                saveError = null
-                                saveNotice = "답변 말투를 저장했습니다."
-                                retry++
+                                if (sectionActive) {
+                                    saveError = null
+                                    saveNotice = "답변 말투를 저장했습니다."
+                                    retry++
+                                }
                             }
-                            .onFailure { saveError = it.message ?: "답변 말투를 저장하지 못했습니다." }
+                            .onFailure {
+                                if (sectionActive) {
+                                    saveError = it.message ?: "답변 말투를 저장하지 못했습니다."
+                                }
+                            }
                     },
                 )
             }
@@ -1090,16 +1101,22 @@ internal fun GeneralServerSettingsSection(
                 AutoCompactSheet(
                     initialPercent = current.autoCompactThresholdPercent,
                     onDismiss = { editingCompact = false },
-                    onSaveFailure = { saveError = it },
+                    onSaveFailure = { if (sectionActive) saveError = it },
                     saveScope = sectionScope,
                     onSave = { nextPct ->
                         workspace.apply(host, WorkspaceEdit.AutoCompact(nextPct))
                             .onSuccess {
-                                saveError = null
-                                saveNotice = "대화 압축 설정을 저장했습니다."
-                                retry++
+                                if (sectionActive) {
+                                    saveError = null
+                                    saveNotice = "대화 압축 설정을 저장했습니다."
+                                    retry++
+                                }
                             }
-                            .onFailure { saveError = it.message ?: "대화 압축 설정을 저장하지 못했습니다." }
+                            .onFailure {
+                                if (sectionActive) {
+                                    saveError = it.message ?: "대화 압축 설정을 저장하지 못했습니다."
+                                }
+                            }
                     },
                 )
             }

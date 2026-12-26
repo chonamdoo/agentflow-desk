@@ -293,14 +293,23 @@ fun LimitNoticeDialog(
     val currentOnOpenSettings by rememberUpdatedState(onOpenSettings)
     val currentOnDismiss by rememberUpdatedState(onDismiss)
     val providerDisplay = providers.nameOf(notice.provider)
-    val spec = remember(notice, providerDisplay) {
+    val releaseGuard = remember(sheetController, notice, providerDisplay) { booleanArrayOf(false) }
+    val spec = remember(sheetController, notice, providerDisplay) {
         NaraAlertSpec(
             title = "$providerDisplay 구독 한도에 도달했습니다",
             body = FailoverNoticeCopy.limitReachedBody(providerDisplay, notice.resetsAt),
             confirmLabel = FailoverNoticeCopy.OPEN_SETTINGS_LABEL,
             cancelLabel = FailoverNoticeCopy.DISMISS_LABEL,
-            onConfirm = { currentOnOpenSettings() },
-            onDismiss = { currentOnDismiss() },
+            onConfirm = {
+                if (!releaseGuard[0]) {
+                    currentOnOpenSettings()
+                }
+            },
+            onDismiss = {
+                if (!releaseGuard[0]) {
+                    currentOnDismiss()
+                }
+            },
         )
     }
     if (sheetController != null) {
@@ -312,8 +321,10 @@ fun LimitNoticeDialog(
             }
         }
         DisposableEffect(sheetController, spec) {
+            releaseGuard[0] = false
             onDispose {
                 if (sheetController.activeAlert === spec) {
+                    releaseGuard[0] = true
                     sheetController.dismissAlert()
                 }
             }
