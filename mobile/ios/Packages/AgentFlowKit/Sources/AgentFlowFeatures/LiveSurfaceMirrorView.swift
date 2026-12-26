@@ -816,21 +816,15 @@ public struct LiveSurfaceMirrorView: View {
                 )
                 .padding(AgentFlowSpace.u4)
                 .accessibilityIdentifier("live-surface-sensitive-note")
-            } else if isDisconnected || isReconnecting {
-                NaraNote(
-                    message: isDisconnected ? "연결이 끊겼어요" : "다시 연결하는 중",
-                    reason: LiveSurfaceMirrorCopy.controlStatusDetail(surface: surface, isReadonly: isReadonly),
-                    tone: isDisconnected ? .failed : .neutral,
-                    actionTitle: "다시 연결",
-                    actionIdentifier: "live-surface-reconnect-button",
-                    onAction: {
-                        if let client {
-                            viewModel.connect(surface: surface, client: client)
-                        }
-                    }
-                )
-                .padding(AgentFlowSpace.u4)
-                .accessibilityIdentifier("live-surface-disconnected-note")
+            } else if viewModel.latestFrameData == nil && (isDisconnected || isReconnecting) {
+                VStack(spacing: AgentFlowSpace.u2) {
+                    Image(systemName: isDisconnected ? "wifi.slash" : "arrow.triangle.2.circlepath")
+                        .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
+                        .foregroundStyle(palette.fg3)
+                    Text(isDisconnected ? "연결이 끊겼어요" : "다시 연결하는 중")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                }
             } else if viewModel.latestFrameData == nil {
                 VStack(spacing: AgentFlowSpace.u2) {
                     ProgressView()
@@ -891,14 +885,14 @@ public struct LiveSurfaceMirrorView: View {
             reason: detail,
             tone: isDisconnected ? .failed : .neutral,
             actionTitle: needsReconnect ? "다시 연결" : (showControlAction ? (surface.controlOwner == .user ? "돌려주기" : "넘겨받기") : nil),
-            actionIdentifier: needsReconnect ? "live-surface-footer-reconnect" : "live-surface-control-toggle",
+            actionIdentifier: needsReconnect ? "live-surface-reconnect-button" : "live-surface-control-toggle",
             onAction: needsReconnect ? {
                 if let client {
                     viewModel.connect(surface: surface, client: client)
                 }
             } : (showControlAction ? { viewModel.toggleControl() } : nil)
         )
-        .accessibilityIdentifier("live-surface-control-footer")
+        .accessibilityIdentifier(needsReconnect ? "live-surface-disconnected-note" : "live-surface-control-footer")
     }
 
     private func platformImage(from data: Data) -> Image? {
