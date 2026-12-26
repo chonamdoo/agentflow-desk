@@ -40,6 +40,8 @@ use crate::session_state::SessionRuntimeState;
 const AUTOMATION_SCHEDULER_TICK_SECS: u64 = 15;
 const RUN_WATCHER_TIMEOUT_SECS: u64 = 600;
 const RUN_WATCHER_POLL_INTERVAL_MS: u64 = 250;
+const RUN_WATCHER_FINAL_SETTLE_ATTEMPTS: usize = 5;
+const RUN_WATCHER_FINAL_SETTLE_RETRY_MS: u64 = 50;
 const LIST_UPCOMING_HORIZON_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 const MAX_IMPORT_ITEMS: usize = 200;
 const MAX_IMPORT_FILES: usize = 50;
@@ -1702,8 +1704,15 @@ fn terminal_status_for_event(
                     .or_else(|| payload.get("turn").and_then(|t| jstr(t, "stopReason")));
                 let err_val = payload
                     .get("error")
+                    .filter(|v| !v.is_null())
                     .cloned()
-                    .or_else(|| payload.get("turn").and_then(|t| t.get("error").cloned()))
+                    .or_else(|| {
+                        payload
+                            .get("turn")
+                            .and_then(|t| t.get("error"))
+                            .filter(|v| !v.is_null())
+                            .cloned()
+                    })
                     .or_else(|| stop_reason.map(|code| json!({ "code": code })));
                 Some(("cancelled", err_val))
             } else {
@@ -1869,6 +1878,97 @@ struct WatchRunParams {
     poll_every: Duration,
 }
 
+async fn settle_watched_run_with_retry(
+    watch_db: &Arc<DeskDb>,
+    watch_rt: &Arc<Batch4State>,
+    watch_runtime: &AutomationRuntime,
+    watch_rid: &str,
+    watch_sid: &str,
+    final_status: &str,
+    err_val: Option<Value>,
+) -> bool {
+    for attempt in 0..RUN_WATCHER_FINAL_SETTLE_ATTEMPTS {
+        if settle_watched_run(
+            watch_db,
+            watch_rt,
+            watch_runtime,
+            watch_rid,
+            watch_sid,
+            final_status,
+            err_val.clone(),
+        )
+        .await
+        {
+            return true;
+        }
+        if attempt + 1 < RUN_WATCHER_FINAL_SETTLE_ATTEMPTS {
+            tokio::time::sleep(Duration::from_millis(RUN_WATCHER_FINAL_SETTLE_RETRY_MS)).await;
+        }
+    }
+    eprintln!(
+        "giving up settling automation run {watch_rid} after {RUN_WATCHER_FINAL_SETTLE_ATTEMPTS} attempts"
+    );
+    false
+}
+
+async fn settle_final_on_exit(
+    watch_db: &Arc<DeskDb>,
+    watch_rt: &Arc<Batch4State>,
+    watch_runtime: &AutomationRuntime,
+    watch_rid: &str,
+    watch_sid: &str,
+    watch_turn_id: &str,
+    pending_event_settle: Option<(&'static str, Option<Value>)>,
+) {
+    if let Some((final_status, err_val)) = pending_event_settle {
+        let _ = settle_watched_run_with_retry(
+            watch_db,
+            watch_rt,
+            watch_runtime,
+            watch_rid,
+            watch_sid,
+            final_status,
+            err_val,
+        )
+        .await;
+        return;
+    }
+    for attempt in 0..RUN_WATCHER_FINAL_SETTLE_ATTEMPTS {
+        let sid_c = watch_sid.to_string();
+        let tid_c = watch_turn_id.to_string();
+        match run_db_err(watch_db, move |db| {
+            terminal_status_for_turn(db, &sid_c, &tid_c)
+        })
+        .await
+        {
+            Ok(Some((final_status, err_val))) => {
+                let _ = settle_watched_run_with_retry(
+                    watch_db,
+                    watch_rt,
+                    watch_runtime,
+                    watch_rid,
+                    watch_sid,
+                    final_status,
+                    err_val,
+                )
+                .await;
+                return;
+            }
+            Ok(None) => return,
+            Err(err) => {
+                eprintln!("failed to read turn state for automation run {watch_rid}: {err}");
+                if attempt + 1 < RUN_WATCHER_FINAL_SETTLE_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(RUN_WATCHER_FINAL_SETTLE_RETRY_MS))
+                        .await;
+                }
+            }
+        }
+    }
+    eprintln!(
+        "giving up reading terminal turn state for automation run {watch_rid} after {RUN_WATCHER_FINAL_SETTLE_ATTEMPTS} attempts"
+    );
+}
+
 async fn run_automation_run_watcher(params: WatchRunParams) {
     let WatchRunParams {
         db: watch_db,
@@ -1892,28 +1992,16 @@ async fn run_automation_run_watcher(params: WatchRunParams) {
         tokio::select! {
             biased;
             _ = &mut deadline_sleep => {
-                if let Some((final_status, err_val)) = pending_event_settle.clone() {
-                    let _ = settle_watched_run(
-                        &watch_db,
-                        &watch_rt,
-                        &watch_runtime,
-                        &watch_rid,
-                        &watch_sid,
-                        final_status,
-                        err_val,
-                    )
-                    .await;
-                } else {
-                    let _ = try_settle_from_turn_db(
-                        &watch_db,
-                        &watch_rt,
-                        &watch_runtime,
-                        &watch_rid,
-                        &watch_sid,
-                        &watch_turn_id,
-                    )
-                    .await;
-                }
+                settle_final_on_exit(
+                    &watch_db,
+                    &watch_rt,
+                    &watch_runtime,
+                    &watch_rid,
+                    &watch_sid,
+                    &watch_turn_id,
+                    pending_event_settle,
+                )
+                .await;
                 break;
             }
             _ = poll_interval.tick() => {
@@ -2004,28 +2092,16 @@ async fn run_automation_run_watcher(params: WatchRunParams) {
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => {
-                        if let Some((final_status, err_val)) = pending_event_settle.clone() {
-                            let _ = settle_watched_run(
-                                &watch_db,
-                                &watch_rt,
-                                &watch_runtime,
-                                &watch_rid,
-                                &watch_sid,
-                                final_status,
-                                err_val,
-                            )
-                            .await;
-                        } else {
-                            let _ = try_settle_from_turn_db(
-                                &watch_db,
-                                &watch_rt,
-                                &watch_runtime,
-                                &watch_rid,
-                                &watch_sid,
-                                &watch_turn_id,
-                            )
-                            .await;
-                        }
+                        settle_final_on_exit(
+                            &watch_db,
+                            &watch_rt,
+                            &watch_runtime,
+                            &watch_rid,
+                            &watch_sid,
+                            &watch_turn_id,
+                            pending_event_settle,
+                        )
+                        .await;
                         break;
                     }
                 }
@@ -8174,6 +8250,20 @@ mod tests {
             Some(("cancelled", Some(json!({ "code": "explicit_err" }))))
         );
         assert_eq!(
+            terminal_status_for_event(
+                "agent.turn.completed",
+                &json!({ "interrupted": true, "error": null, "stopReason": "user_stop" })
+            ),
+            Some(("cancelled", Some(json!({ "code": "user_stop" }))))
+        );
+        assert_eq!(
+            terminal_status_for_event(
+                "agent.turn.completed",
+                &json!({ "interrupted": true, "error": null, "turn": { "error": null, "stopReason": "system_interrupted" } })
+            ),
+            Some(("cancelled", Some(json!({ "code": "system_interrupted" }))))
+        );
+        assert_eq!(
             terminal_status_for_event("agent.turn.completed", &json!({ "interrupted": true })),
             Some(("cancelled", None))
         );
@@ -8226,6 +8316,100 @@ mod tests {
                 .and_then(Value::as_str),
             Some("user_stop")
         );
+        let adm: String = runtime
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT admission_state FROM automation_runs WHERE id = ?1",
+                    [run_id.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("read admission state");
+        assert_eq!(adm, af_desk_db::AUTOMATION_ADMISSION_RELEASED);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn deadline_final_settle_retries_transient_db_errors_and_releases_slot() {
+        let (root, runtime, pid) = test_db_runtime("watcher-deadline-final-retry");
+        let (run_id, session_id, turn_id) =
+            setup_running_watched_run(&runtime, &pid, "Deadline Retry Test");
+
+        runtime
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE turns SET status = 'completed', completed_at = COALESCE(completed_at, started_at) WHERE id = ?1",
+                    [turn_id.as_str()],
+                )?;
+                Ok(())
+            })
+            .expect("complete watched turn in db");
+
+        let remaining_denies = Arc::new(std::sync::atomic::AtomicUsize::new(2));
+        let denies_flag = Arc::clone(&remaining_denies);
+        runtime
+            .db
+            .with_conn(|conn| {
+                use af_desk_db::rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+                conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                    if let AuthAction::Update { table_name, .. } = ctx.action
+                        && table_name == "automation_runs"
+                        && denies_flag
+                            .fetch_update(
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::SeqCst,
+                                |n| n.checked_sub(1),
+                            )
+                            .is_ok()
+                    {
+                        return Authorization::Deny;
+                    }
+                    Authorization::Allow
+                }))?;
+                Ok(())
+            })
+            .expect("install two-shot update deny");
+
+        let rx = runtime.realtime.subscribe();
+        let watcher = tokio::spawn(run_automation_run_watcher(WatchRunParams {
+            db: Arc::clone(&runtime.db),
+            rt: Arc::clone(&runtime.realtime),
+            runtime: runtime.clone(),
+            run_id: run_id.clone(),
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            rx,
+            timeout: Duration::from_millis(100),
+            poll_every: Duration::from_secs(5),
+        }));
+
+        tokio::time::timeout(Duration::from_secs(3), watcher)
+            .await
+            .expect("deadline retry watcher timeout")
+            .expect("deadline retry watcher join");
+
+        runtime
+            .db
+            .with_conn(|conn| {
+                use af_desk_db::rusqlite::hooks::{AuthContext, Authorization};
+                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+                Ok(())
+            })
+            .expect("clear authorizer");
+
+        assert_eq!(
+            remaining_denies.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let settled = runtime
+            .db
+            .get_automation_run(&run_id)
+            .expect("read settled run");
+        assert_eq!(settled.status, "completed");
+        assert!(settled.finished_at.is_some());
         let adm: String = runtime
             .db
             .with_conn(|conn| {
