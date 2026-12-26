@@ -263,7 +263,11 @@ async fn refresh_session_effective_autonomy(ctx: &Batch3Context<'_>, session: &m
     {
         session.effective_autonomy = eff;
     } else {
-        session.effective_autonomy = None;
+        session.effective_autonomy = Some(
+            af_protocol::policy::AutonomyLevel::ReadOnly
+                .as_str()
+                .to_string(),
+        );
     }
 }
 

@@ -870,10 +870,13 @@ fn resolve_parent_cap_by_id_with(
         let Some(parent) = lookup.get_session_for_permission_cap(&pid) else {
             return AutonomyLevel::ReadOnly;
         };
-        let parent_project = parent
-            .project_id
-            .as_deref()
-            .and_then(|project_id| lookup.get_project(project_id));
+        let parent_project = match parent.project_id.as_deref() {
+            Some(project_id) => match lookup.get_project(project_id) {
+                Ok(project) => project,
+                Err(()) => return AutonomyLevel::ReadOnly,
+            },
+            None => None,
+        };
         let parent_req = crate::session_runner::resolve_raw_session_autonomy_with(
             parent_project.as_ref(),
             settings,
@@ -1083,10 +1086,20 @@ enum AutonomyLookup<'a> {
 }
 
 impl AutonomyLookup<'_> {
-    fn get_project(&self, id: &str) -> Option<af_desk_db::ProjectRecord> {
+    fn get_project(&self, id: &str) -> Result<Option<af_desk_db::ProjectRecord>, ()> {
         match self {
-            Self::Db(db) => db.get_project(id).ok(),
-            Self::Cache(cache) => cache.projects.get(id).cloned(),
+            Self::Db(db) => match db.get_project(id) {
+                Ok(project) => Ok(Some(project)),
+                Err(DbError::NotFound { .. }) => Ok(None),
+                Err(_) => Err(()),
+            },
+            Self::Cache(cache) => {
+                if cache.projects_load_failed {
+                    Err(())
+                } else {
+                    Ok(cache.projects.get(id).cloned())
+                }
+            }
         }
     }
 
@@ -1177,6 +1190,7 @@ struct SessionAutonomyCache {
     cap_sessions: std::collections::HashMap<String, SessionRecord>,
     running_auto_origins: std::collections::HashMap<String, String>,
     running_turn_ids: std::collections::HashMap<String, String>,
+    projects_load_failed: bool,
     automation_lookup_failed: bool,
     policy_flag_lookup_failed: bool,
     auto_origin_lookup_failed: bool,
@@ -1189,9 +1203,14 @@ impl SessionAutonomyCache {
         if sessions.is_empty() {
             return cache;
         }
-        if let Ok(projects) = db.list_projects(true) {
-            for project in projects {
-                cache.projects.insert(project.id.clone(), project);
+        match db.list_projects(true) {
+            Ok(projects) => {
+                for project in projects {
+                    cache.projects.insert(project.id.clone(), project);
+                }
+            }
+            Err(_) => {
+                cache.projects_load_failed = true;
             }
         }
         let mut root_ids: Vec<String> = Vec::with_capacity(sessions.len());
@@ -1434,10 +1453,13 @@ fn evaluate_session_autonomy_with(
     effective_model: Option<&str>,
     turn_provenance: Option<TurnProvenance>,
 ) -> (AutonomyLevel, ApprovalAskPolicy) {
-    let project = session
-        .project_id
-        .as_deref()
-        .and_then(|pid| lookup.get_project(pid));
+    let project = match session.project_id.as_deref() {
+        Some(pid) => match lookup.get_project(pid) {
+            Ok(project) => project,
+            Err(()) => return (AutonomyLevel::ReadOnly, ApprovalAskPolicy::Reject),
+        },
+        None => None,
+    };
     let raw = crate::session_runner::resolve_raw_session_autonomy_with(
         project.as_ref(),
         settings,
@@ -1468,19 +1490,26 @@ fn resolve_running_turn_provenance_with(
         Err(()) => return Some(TurnProvenance::narrowest()),
     };
     let sender_key = format!("{TURN_SENDER_PREFIX}{session_id}:{turn_id}");
-    match lookup.get_policy_flag(&sender_key) {
-        Ok(Some(raw)) => {
-            return Some(TurnProvenance::decode(&raw).unwrap_or_else(TurnProvenance::narrowest));
-        }
-        Ok(None) => {}
-        Err(()) => return Some(TurnProvenance::narrowest()),
-    }
-    let last_key = format!("{LAST_TURN_PROVENANCE_PREFIX}{session_id}");
-    match lookup.get_policy_flag(&last_key) {
+    let sender = match lookup.get_policy_flag(&sender_key) {
         Ok(Some(raw)) => {
             Some(TurnProvenance::decode(&raw).unwrap_or_else(TurnProvenance::narrowest))
         }
-        Ok(None) | Err(()) => Some(TurnProvenance::narrowest()),
+        Ok(None) => None,
+        Err(()) => return Some(TurnProvenance::narrowest()),
+    };
+    let last_key = format!("{LAST_TURN_PROVENANCE_PREFIX}{session_id}");
+    let last = match lookup.get_policy_flag(&last_key) {
+        Ok(Some(raw)) => {
+            Some(TurnProvenance::decode(&raw).unwrap_or_else(TurnProvenance::narrowest))
+        }
+        Ok(None) => None,
+        Err(()) => return Some(TurnProvenance::narrowest()),
+    };
+    match (sender, last) {
+        (Some(s), Some(l)) => Some(narrow_turn_provenance(s, l)),
+        (Some(s), None) => Some(s),
+        (None, Some(l)) => Some(l),
+        (None, None) => Some(TurnProvenance::narrowest()),
     }
 }
 
@@ -4663,6 +4692,175 @@ mod tests {
         assert_eq!(
             missing_batch[0].effective_autonomy.as_deref(),
             Some("supervised")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queued_owner_turn_mobile_send_now_narrows_effective_autonomy_single_and_batch() {
+        let dir =
+            std::env::temp_dir().join(format!("af-eff-send-now-{}", af_desk_db::write::new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = json!({ "autonomy": { "ownerCap": "full" } });
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+        let (_db_dir, db) = temp_db();
+        let sess = create_stored_session(
+            &db,
+            &json!({
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "cwd": "/tmp"
+            }),
+        );
+        let turn_id = "turn-queued-owner-1";
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, ?2, ?3, 'running', '2026-12-25T00:00:00Z')",
+                af_desk_db::rusqlite::params![sess.id, turn_id, sess.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        remember_turn_sender_db(
+            &db,
+            &sess.id,
+            turn_id,
+            TurnProvenance {
+                grant: ElevationGrant::Owner,
+                attended: true,
+            },
+        );
+        record_last_turn_provenance_db(
+            &db,
+            &sess.id,
+            TurnProvenance {
+                grant: ElevationGrant::MobileStandard,
+                attended: true,
+            },
+        )
+        .unwrap();
+        let mut single = sess.clone();
+        populate_session_effective_autonomy_on_db(&db, &dir, &mut single);
+        assert_eq!(single.effective_autonomy.as_deref(), Some("supervised"));
+        let mut batch = vec![sess.clone()];
+        populate_sessions_effective_autonomy_on_db(&db, &dir, &mut batch);
+        assert_eq!(batch[0].effective_autonomy.as_deref(), Some("supervised"));
+
+        let turn_reverse = "turn-mobile-sender-2";
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE turns SET status = 'completed' WHERE session_id = ?1 AND id = ?2",
+                af_desk_db::rusqlite::params![sess.id, turn_id],
+            )?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, ?2, ?3, 'running', '2026-12-25T00:01:00Z')",
+                af_desk_db::rusqlite::params![sess.id, turn_reverse, sess.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        remember_turn_sender_db(
+            &db,
+            &sess.id,
+            turn_reverse,
+            TurnProvenance {
+                grant: ElevationGrant::MobileStandard,
+                attended: true,
+            },
+        );
+        record_last_turn_provenance_db(
+            &db,
+            &sess.id,
+            TurnProvenance {
+                grant: ElevationGrant::Owner,
+                attended: true,
+            },
+        )
+        .unwrap();
+        let mut rev_single = sess.clone();
+        populate_session_effective_autonomy_on_db(&db, &dir, &mut rev_single);
+        assert_eq!(rev_single.effective_autonomy.as_deref(), Some("supervised"));
+        let mut rev_batch = vec![sess];
+        populate_sessions_effective_autonomy_on_db(&db, &dir, &mut rev_batch);
+        assert_eq!(
+            rev_batch[0].effective_autonomy.as_deref(),
+            Some("supervised")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_list_load_failure_fails_closed_to_read_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-eff-proj-fail-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = json!({
+            "autonomy": { "default": "full", "ownerCap": "full" }
+        });
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+        let (_db_dir, db) = temp_db();
+        let (project, _) = db
+            .create_project(&json!({
+                "name": "ReadOnly Project",
+                "path": dir.display().to_string(),
+                "autonomy": "read_only"
+            }))
+            .unwrap();
+        let sess = create_stored_session(
+            &db,
+            &json!({
+                "projectId": project.id,
+                "provider": "claude",
+                "role": "agent",
+                "cwd": dir.display().to_string()
+            }),
+        );
+        let mut ok_batch = vec![sess.clone()];
+        populate_sessions_effective_autonomy_on_db(&db, &dir, &mut ok_batch);
+        assert_eq!(ok_batch[0].effective_autonomy.as_deref(), Some("read_only"));
+
+        let failed_cache = SessionAutonomyCache {
+            projects_load_failed: true,
+            ..Default::default()
+        };
+        let (eff_failed, _) = evaluate_session_autonomy_with(
+            AutonomyLookup::Cache(&failed_cache),
+            &settings,
+            &sess,
+            None,
+            None,
+        );
+        assert_eq!(eff_failed, AutonomyLevel::ReadOnly);
+
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "PRAGMA legacy_alter_table = ON; ALTER TABLE projects RENAME TO projects_hidden;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let mut db_err_single = sess.clone();
+        populate_session_effective_autonomy_on_db(&db, &dir, &mut db_err_single);
+        assert_eq!(
+            db_err_single.effective_autonomy.as_deref(),
+            Some("read_only")
+        );
+        let mut db_err_batch = vec![sess];
+        populate_sessions_effective_autonomy_on_db(&db, &dir, &mut db_err_batch);
+        assert_eq!(
+            db_err_batch[0].effective_autonomy.as_deref(),
+            Some("read_only")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
