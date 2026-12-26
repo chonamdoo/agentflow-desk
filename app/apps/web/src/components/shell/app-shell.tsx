@@ -3,6 +3,7 @@ import { PanelRight } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { AfHoldBanner, AfUnregisteredScopesBanner } from "@/components/af/af-hold-banner";
 import { useNow } from "@/components/factory-view/hooks";
+import { NaraSheetGuardProvider } from "@/components/nara";
 import { usePmWorkspace, useRoleSession } from "@/components/orchestration/role-chat";
 import { WorktreeRemovalDialog } from "@/components/session/worktree-removal-dialog";
 import { AddProjectDialog } from "@/components/setup/add-project-dialog";
@@ -13,7 +14,12 @@ import { BrandLogo } from "@/components/ui/brand-logo";
 import { Button } from "@/components/ui/button";
 import { DecisionMetricsProvider } from "@/components/ui/decision-metrics-summary";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
-import { RightPanel, useRightPanelAutoOpen } from "@/components/workbench/right-panel";
+import {
+  RightPanel,
+  SessionPipStrip,
+  SessionRightStack,
+  useRightPanelAutoOpen,
+} from "@/components/workbench/right-panel";
 import { useI18n } from "@/lib/i18n";
 import { visitedConversation } from "@/lib/last-conversation";
 import { useClientDisconnected } from "@/lib/offline-guard";
@@ -97,7 +103,9 @@ export function AppShell() {
         <InitialConnection />
       ) : (
         <DecisionMetricsProvider>
-          <Workspace />
+          <NaraSheetGuardProvider>
+            <Workspace />
+          </NaraSheetGuardProvider>
         </DecisionMetricsProvider>
       )}
     </>
@@ -195,6 +203,16 @@ function Workspace() {
   const effectiveBottomChrome =
     isSettingsRoute && !shellChrome.isPhone ? "route-footer" : shellChrome.bottomChrome;
   const hasUnifiedThreadHeader = unifiedHeaderCount > 0;
+  const inlineDockOpen = Boolean(panel && rightPanelLayout.mode === "inline" && layout.rightOpen);
+  const dockWide =
+    inlineDockOpen && rightPanelLayout.mode === "inline" && rightPanelLayout.width >= 520;
+  const handleToggleDockWide =
+    rightPanelLayout.mode === "inline"
+      ? () => {
+          const next = dockWide ? 400 : 560;
+          layout.setRightWidth(Math.min(next, rightPanelLayout.maxWidth));
+        }
+      : undefined;
 
   return (
     <div
@@ -262,11 +280,26 @@ function Workspace() {
             <UpdateBanner />
             <AfHoldBanner globalOnly />
             <AfUnregisteredScopesBanner />
-            <div key="shell-outlet" className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              <UnifiedHeaderProvider onCountChange={handleUnifiedHeaderCount}>
-                <Outlet />
-              </UnifiedHeaderProvider>
+            <div
+              key="shell-outlet"
+              data-nara-stack-host={
+                panel && !inlineDockOpen && !viewport.phone ? "true" : undefined
+              }
+              className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
+            >
+              <div
+                data-nara-content-slot="true"
+                className="flex min-h-0 flex-1 flex-col overflow-hidden"
+              >
+                <UnifiedHeaderProvider onCountChange={handleUnifiedHeaderCount}>
+                  <Outlet />
+                </UnifiedHeaderProvider>
+              </div>
+              {panel && !inlineDockOpen && !viewport.phone ? (
+                <SessionRightStack sessionId={panel} showOverview={viewportWidth >= 1181} />
+              ) : null}
             </div>
+            {panel && !inlineDockOpen ? <SessionPipStrip sessionId={panel} /> : null}
             {effectiveBottomChrome === "desktop-footer" ? (
               pmProject ? null : (
                 <AmbientStatusFooter
@@ -298,7 +331,7 @@ function Workspace() {
               <SheetTitle className="sr-only">Session panel</SheetTitle>
               <SheetDescription className="sr-only">Diff, files, browser and more</SheetDescription>
               <div className="flex min-h-0 flex-1 flex-col">
-                <RightPanel sessionId={panel} width="100%" />
+                <RightPanel sessionId={panel} width="100%" fill />
               </div>
             </SheetContent>
           </Sheet>
@@ -325,7 +358,15 @@ function Workspace() {
                   : { width: rightPanelLayout.width }
               }
             >
-              <RightPanel sessionId={panel} width={rightPanelLayout.width} />
+              <RightPanel
+                sessionId={panel}
+                width={rightPanelLayout.width}
+                wide={dockWide}
+                fill
+                overlay={viewportWidth <= 1180}
+                canPinPip
+                onToggleWide={handleToggleDockWide}
+              />
             </div>
           </>
         )}

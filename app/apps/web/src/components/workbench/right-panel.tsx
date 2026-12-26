@@ -10,11 +10,19 @@ import {
   ListChecks,
   type LucideIcon,
   MessageSquareText,
-  X,
+  PictureInPicture2,
 } from "lucide-react";
 import { useEffect, useMemo } from "react";
+import {
+  NaraDock,
+  NaraOverviewCard,
+  type NaraOverviewSection,
+  NaraPip,
+  NaraPipStrip,
+  NaraRightStack,
+  useNaraPipStore,
+} from "@/components/nara";
 import { DiffPanel, FilesPanel } from "@/components/on-demand";
-import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useSession, useSessionLookup } from "@/lib/queries";
@@ -77,7 +85,161 @@ export function useRightPanelAutoOpen(
   return modifiedCount;
 }
 
-export function RightPanel({ sessionId, width }: { sessionId: string; width: number | string }) {
+const GIT_STATUS_LABELS: Record<string, string> = {
+  "??": "새 파일",
+  M: "수정",
+  A: "추가",
+  D: "삭제",
+  R: "이름 바뀜",
+};
+
+function formatOverviewGitStatus(status: string): string {
+  return GIT_STATUS_LABELS[status.trim()] ?? status;
+}
+
+function splitFileLabel(path: string): { label: string; meta?: string } {
+  const parts = path.split(/[\\/]/);
+  const label = parts.at(-1) ?? path;
+  const dir = parts.length > 1 ? parts.slice(0, -1).join("/") : "";
+  return dir ? { label, meta: dir } : { label };
+}
+
+export function SessionRightStack({
+  sessionId,
+  showOverview = true,
+  className,
+}: {
+  sessionId: string;
+  showOverview?: boolean;
+  className?: string;
+}) {
+  const client = useClient();
+  const session = useSession(sessionId);
+  const hasWorkbench = hasRightPanel(session);
+  const openRightTab = useLayoutStore((s) => s.openRightTab);
+  const pip = useNaraPipStore((s) => s.item);
+  const pipCollapsed = useNaraPipStore((s) => s.collapsed);
+  const pipWide = useNaraPipStore((s) => s.wide);
+  const togglePipCollapsed = useNaraPipStore((s) => s.toggleCollapsed);
+  const togglePipWide = useNaraPipStore((s) => s.toggleWide);
+  const clearPip = useNaraPipStore((s) => s.clearPip);
+
+  const enabled = Boolean(showOverview && sessionId && hasWorkbench);
+  const git = useQuery({
+    queryKey: ["git-status", sessionId],
+    queryFn: () => client.gitStatus(sessionId),
+    enabled,
+    staleTime: 10_000,
+    retry: false,
+  });
+  const workItemsQuery = useQuery({
+    queryKey: sessionWorkItemsKey(sessionId),
+    queryFn: () => listSessionWorkItems(sessionId),
+    enabled: Boolean(enabled && client.kind === "http"),
+    staleTime: 10_000,
+    retry: false,
+  });
+
+  const sections = useMemo<NaraOverviewSection[]>(() => {
+    const out: NaraOverviewSection[] = [];
+    const files = git.data?.files ?? [];
+    if (files.length > 0) {
+      out.push({
+        id: "changes",
+        title: "바뀐 파일",
+        initialCount: 3,
+        items: files.map((file) => {
+          const { label, meta } = splitFileLabel(file.path);
+          return {
+            id: file.path,
+            label,
+            meta,
+            statusLabel: formatOverviewGitStatus(file.status),
+            statusTone: "go",
+            onSelect: () => openRightTab("diff"),
+          };
+        }),
+      });
+    }
+    const openWorkItems = (workItemsQuery.data?.workItems ?? []).filter(
+      (item) => item.status !== "verified_done" && item.status !== "dropped_by_user",
+    );
+    if (openWorkItems.length > 0) {
+      out.push({
+        id: "work-items",
+        title: "할 일",
+        initialCount: 3,
+        items: openWorkItems.map((item) => ({
+          id: item.id,
+          label: item.title,
+          statusLabel: item.status,
+          statusTone: item.status === "blocked" ? "warn" : "default",
+          onSelect: () => openRightTab("work-items"),
+        })),
+      });
+    }
+    return out;
+  }, [git.data?.files, workItemsQuery.data?.workItems, openRightTab]);
+
+  const activePip = pip && pip.sessionId === sessionId ? pip : null;
+  if ((!showOverview || sections.length === 0) && !activePip) return null;
+
+  return (
+    <NaraRightStack className={className}>
+      {showOverview && <NaraOverviewCard sections={sections} />}
+      {activePip && (
+        <NaraPip
+          item={activePip}
+          collapsed={pipCollapsed}
+          wide={pipWide}
+          onToggleCollapse={togglePipCollapsed}
+          onToggleWide={togglePipWide}
+          onExpand={() => {
+            clearPip();
+            openRightTab("browser");
+          }}
+          onClose={clearPip}
+        />
+      )}
+    </NaraRightStack>
+  );
+}
+
+export function SessionPipStrip({ sessionId }: { sessionId: string }) {
+  const pip = useNaraPipStore((s) => s.item);
+  const clearPip = useNaraPipStore((s) => s.clearPip);
+  const openRightTab = useLayoutStore((s) => s.openRightTab);
+  if (!pip || pip.sessionId !== sessionId) return null;
+  return (
+    <div className="px-3 pb-2">
+      <NaraPipStrip
+        item={pip}
+        onOpen={() => {
+          clearPip();
+          openRightTab("browser");
+        }}
+      />
+    </div>
+  );
+}
+
+export function RightPanel({
+  sessionId,
+  width,
+  wide,
+  fill = false,
+  overlay = false,
+  canPinPip = false,
+  onToggleWide,
+}: {
+  sessionId: string;
+  width: number | string;
+  wide?: boolean;
+  fill?: boolean;
+  overlay?: boolean;
+  canPinPip?: boolean;
+  onToggleWide?: () => void;
+}) {
   const { t, lang } = useI18n();
   const tab = useLayoutStore((s) => s.rightTab);
   const openTab = useLayoutStore((s) => s.openRightTab);
@@ -87,6 +249,7 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
   const closeSideChat = useLayoutStore((s) => s.closeSideChat);
   const noteClosed = useSideChatClosedNote();
   const togglePanel = useToggleRightPanel();
+  const setPip = useNaraPipStore((s) => s.setPip);
   const { session: openedSideChat } = useSessionLookup(sideChat?.sessionId);
   const session = useSession(sessionId);
   const hasWorkbench = hasRightPanel(session);
@@ -138,9 +301,26 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
           ? "thread"
           : validTab;
 
+  const pinBrowserToPip = () => {
+    setPip({
+      id: `browser:${sessionId}`,
+      sessionId,
+      name: lang === "ko" ? "브라우저" : "Browser",
+      kind: "browser",
+    });
+    togglePanel(false, sessionId);
+  };
+
   return (
-    <aside className="ds-drawer-enter flex h-full w-full shrink-0 flex-col border-l border-[var(--line,var(--border))] bg-[var(--s1,var(--panel))] shadow-[var(--lift-2)]">
-      <div className="flex h-12 shrink-0 items-center gap-0.5 border-b border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]/60 px-2">
+    <NaraDock
+      wide={wide}
+      fill={fill}
+      overlay={overlay}
+      onToggleWide={onToggleWide}
+      onClose={() => togglePanel(false, sessionId)}
+      closeLabel="Close panel"
+      className="border-l border-[var(--line)] bg-[var(--s1)]"
+      headerContent={
         <div
           className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto scroll-thin"
           role="tablist"
@@ -151,7 +331,6 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
               onClick={() => openTab("side-chat")}
               icon={MessageSquareText}
               label={t("sideChat.title")}
-              accent
             />
           )}
           {showChild && (
@@ -160,7 +339,6 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
               onClick={() => openTab("thread")}
               icon={Bot}
               label={lang === "ko" ? "서브에이전트" : "Subagent"}
-              accent
             />
           )}
           {hasWorkbench &&
@@ -176,46 +354,49 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
               />
             ))}
         </div>
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          className="shrink-0 text-muted-foreground"
-          onClick={() => togglePanel(false, sessionId)}
-          aria-label="Close panel"
-        >
-          <X />
-        </Button>
-      </div>
-      <div className="relative min-h-0 flex-1">
-        {active === "diff" && hasWorkbench && <DiffPanel sessionId={sessionId} />}
-        {active === "files" && hasWorkbench && <FilesPanel sessionId={sessionId} />}
-        {active === "work-items" && hasWorkbench && (
-          <WorkItemsPanel key={sessionId} sessionId={sessionId} />
-        )}
-        {active === "browser" && hasWorkbench && <BrowserPanel sessionId={sessionId} />}
-        {active === "github" && hasWorkbench && <GitHubPanel sessionId={sessionId} />}
-        {active === "details" && session && <DetailsPanel session={session} />}
-        {active === "thread" && showChild && child && (
-          <ChildThreadPanel
-            key={`${child.threadId}:${child.focusItemId ?? ""}`}
-            sessionId={sessionId}
-            threadId={child.threadId}
-            focusItemId={child.focusItemId}
-          />
-        )}
-        {active === "side-chat" && showSideChat && sideChat && (
-          <SideChatPanel
-            key={sideChat.sessionId}
-            sessionId={sideChat.sessionId}
-            onClose={() => {
-              closeSideChat();
-              if (!hasWorkbench) toggleRight(false, sessionId);
-              noteClosed(sessionId, openedSideChat);
-            }}
-          />
-        )}
-      </div>
-    </aside>
+      }
+      headerActions={
+        active === "browser" && hasWorkbench && canPinPip ? (
+          <button
+            type="button"
+            onClick={pinBrowserToPip}
+            aria-label={lang === "ko" ? "작은 화면으로 보기" : "Pin to mini view"}
+            data-testid="nara-pin-pip"
+            className="nara-focus-inset grid size-8 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+          >
+            <PictureInPicture2 className="size-3.5" aria-hidden="true" />
+          </button>
+        ) : undefined
+      }
+    >
+      {active === "diff" && hasWorkbench && <DiffPanel sessionId={sessionId} />}
+      {active === "files" && hasWorkbench && <FilesPanel sessionId={sessionId} />}
+      {active === "work-items" && hasWorkbench && (
+        <WorkItemsPanel key={sessionId} sessionId={sessionId} />
+      )}
+      {active === "browser" && hasWorkbench && <BrowserPanel sessionId={sessionId} />}
+      {active === "github" && hasWorkbench && <GitHubPanel sessionId={sessionId} />}
+      {active === "details" && session && <DetailsPanel session={session} />}
+      {active === "thread" && showChild && child && (
+        <ChildThreadPanel
+          key={`${child.threadId}:${child.focusItemId ?? ""}`}
+          sessionId={sessionId}
+          threadId={child.threadId}
+          focusItemId={child.focusItemId}
+        />
+      )}
+      {active === "side-chat" && showSideChat && sideChat && (
+        <SideChatPanel
+          key={sideChat.sessionId}
+          sessionId={sideChat.sessionId}
+          onClose={() => {
+            closeSideChat();
+            if (!hasWorkbench) toggleRight(false, sessionId);
+            noteClosed(sessionId, openedSideChat);
+          }}
+        />
+      )}
+    </NaraDock>
   );
 }
 
@@ -242,7 +423,6 @@ function TabButton({
   label,
   count,
   compact,
-  accent,
 }: {
   active: boolean;
   onClick: () => void;
@@ -250,7 +430,6 @@ function TabButton({
   label: string;
   count?: string;
   compact?: boolean;
-  accent?: boolean;
 }) {
   return (
     <button
@@ -262,10 +441,8 @@ function TabButton({
       title={label}
       onClick={onClick}
       className={cn(
-        "ds-press flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-[var(--fg3,var(--muted-foreground))] hover:bg-[var(--s2,var(--accent))]/70 hover:text-[var(--fg,var(--foreground))] pointer-coarse:min-h-11",
-        active &&
-          "bg-[var(--s2,var(--accent))] text-[var(--fg,var(--foreground))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border)),var(--lift-1)]",
-        accent && "text-[var(--sealed,oklch(0.720_0.170_278))]",
+        "nara-focus-inset flex h-7 shrink-0 items-center gap-1 rounded-[var(--r-md)] px-1.5 text-[length:var(--t-2xs)] font-medium text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] pointer-coarse:min-h-11",
+        active && "bg-[var(--sel)] text-[var(--fg)]",
       )}
     >
       <Icon className="size-3.5" />
@@ -273,7 +450,7 @@ function TabButton({
       {count && (
         <span
           aria-hidden="true"
-          className="rounded-full bg-[var(--s3,var(--muted))] px-1.5 py-px font-mono text-[10px] leading-none text-[var(--fg2,var(--foreground))] tabular-nums"
+          className="rounded-[var(--r-pill)] bg-[var(--s3)] px-1.5 font-mono text-[length:var(--t-2xs)] leading-4 text-[var(--fg2)] tabular-nums"
         >
           {count}
         </span>
