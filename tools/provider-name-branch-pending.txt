@@ -11,7 +11,6 @@ app/apps/web/src/components/bots/bot-routing-panel.tsx 3
 app/apps/web/src/components/channels/connector-catalog.tsx 3
 app/apps/web/src/components/common/provider-logos.tsx 12
 app/apps/web/src/components/composer/use-suggestions.ts 1
-app/apps/web/src/components/mcp-marketplace/mcp-install-state.ts 3
 app/apps/web/src/components/settings/add-account-dialog.tsx 4
 app/apps/web/src/components/settings/provider-diagnostics.tsx 4
 app/apps/web/src/components/settings/skill-evaluation.tsx 3

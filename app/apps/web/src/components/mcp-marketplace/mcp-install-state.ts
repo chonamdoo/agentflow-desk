@@ -30,11 +30,7 @@ export interface UsableMcpToolMatch {
   readonly tool: McpTestTool;
 }
 
-export const MCP_PROVIDER_LABELS: Readonly<Record<string, string>> = {
-  claude: "Claude Code",
-  codex: "Codex",
-  agy: "Antigravity",
-};
+export const MCP_PROVIDER_LABELS: Readonly<Record<string, string>> = {};
 
 export function evaluateMcpInstallState(install: McpMarketplaceInstallView): McpInstallEvaluation {
   const toolCount =
