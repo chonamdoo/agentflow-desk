@@ -24,7 +24,7 @@ public struct ProjectSessionView: View {
     private let connectionStore: ConnectionStore?
     private let recallClient: (any ConversationRecallClientProtocol)?
     private let hostResourcesStore: HostResourcesStore?
-    private let followupsSettings: FollowupsSettings
+    private let followupsSettings: FollowupsSettings?
     private let hasPendingApproval: Bool
     @FocusState private var composerFocused: Bool
 
@@ -47,7 +47,7 @@ public struct ProjectSessionView: View {
         connectionStore: ConnectionStore? = nil,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
         hostResourcesStore: HostResourcesStore? = nil,
-        followupsSettings: FollowupsSettings = FollowupsSettings(),
+        followupsSettings: FollowupsSettings? = nil,
         hasPendingApproval: Bool = false
     ) {
         self.sessionId = sessionId
@@ -78,6 +78,7 @@ public struct ProjectSessionView: View {
     @State private var showRecallSearch = false
     @State private var isVerifyingQuotes = false
     @State private var choosingMaterial = false
+    @State private var loadedFollowupsSettings: FollowupsSettings?
 
     private var sessionProjectId: String? {
         projectId ?? (store.state.session ?? cachedSession)?.projectId
@@ -292,6 +293,13 @@ public struct ProjectSessionView: View {
         .onAppear {
             store.send(.open(sessionId: sessionId, projectName: projectName, cachedSession: cachedSession))
         }
+        .task(id: "\(hostId ?? "")|\(sessionId)") {
+            guard followupsSettings == nil,
+                  let workspace = connectionStore?.state.workspace else { return }
+            let fetched = try? await workspace.fetchFollowupsSettings()
+            guard !Task.isCancelled else { return }
+            loadedFollowupsSettings = fetched
+        }
         .onChange(of: state.confirmedChoiceCount) { _, _ in
             if let pending = pendingChoiceBlockId { submittedChoiceBlockIds.insert(pending) }
             pendingChoiceBlockId = nil
@@ -304,6 +312,7 @@ public struct ProjectSessionView: View {
         .onChange(of: hostId) { _, _ in
             showRecallSearch = false
             isVerifyingQuotes = false
+            loadedFollowupsSettings = nil
             store.send(.clearSubagentControls)
         }
         .sheet(isPresented: $showRecallSearch) {
@@ -593,8 +602,9 @@ public struct ProjectSessionView: View {
                         !core.block.isSubmitted && (core.isSelectable || core.canSubmitForm)
                     }
                 }
+                let effectiveFollowupsSettings = followupsSettings ?? loadedFollowupsSettings ?? FollowupsSettings()
                 let followupConfig: ComposerFollowupSuggestionConfig? = state.visibleFollowupSuggestion(
-                    settings: followupsSettings,
+                    settings: effectiveFollowupsSettings,
                     canCompose: canCompose,
                     hasPendingApproval: hasPendingApproval,
                     hasPendingDecisionCard: hasPendingDecisionCard
@@ -603,12 +613,12 @@ public struct ProjectSessionView: View {
                         suggestion: visible.suggestion,
                         index: visible.index,
                         total: visible.total,
-                        sendOnClick: followupsSettings.sendOnClick,
+                        sendOnClick: effectiveFollowupsSettings.sendOnClick,
                         busy: state.isSending || isVerifyingQuotes,
                         onCycle: { delta in store.send(.cycleFollowupSuggestion(delta: delta)) },
                         onApply: { forceInsertOnly in
                             store.send(.updateComposer(visible.suggestion.prompt))
-                            if forceInsertOnly || !followupsSettings.sendOnClick {
+                            if forceInsertOnly || !effectiveFollowupsSettings.sendOnClick {
                                 composerFocused = true
                             } else {
                                 store.send(.sendMessage)

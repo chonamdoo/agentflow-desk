@@ -241,6 +241,24 @@ final class ComposerFollowupSuggestionTests: XCTestCase {
 
     @MainActor
     func testFollowupSuggestionBarRendersAt320And375InLightAndDark() throws {
+        struct ComposerHost: View {
+            @FocusState private var focused: Bool
+            @State private var text = ""
+            let config: ComposerFollowupSuggestionConfig
+
+            var body: some View {
+                UnifiedChatComposer(
+                    text: $text,
+                    placeholder: "프로젝트 대화에 메시지 보내기",
+                    compactPlaceholder: "메시지 입력",
+                    isSending: false,
+                    canSend: false,
+                    isFocused: $focused,
+                    followupSuggestion: config,
+                    onSubmit: {}
+                )
+            }
+        }
         let outDir = ProcessInfo.processInfo.environment["AF_CAPTURE_FOLLOWUP_DIR"]
         if let outDir {
             try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
@@ -258,21 +276,11 @@ final class ComposerFollowupSuggestionTests: XCTestCase {
         for scheme in [ColorScheme.light, ColorScheme.dark] {
             let palette = AgentFlowPalette.resolved(for: scheme)
             for width in [320, 375] {
-                let cardShape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
-                let view = VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                    Text(config.suggestion.prompt)
-                        .font(AgentFlowFont.body)
-                        .foregroundStyle(palette.fg3)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    ComposerFollowupSuggestionBar(config: config)
-                }
-                .padding(AgentFlowSpace.u3)
-                .background(cardShape.fill(palette.s1))
-                .overlay(cardShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-                .padding(AgentFlowSpace.u3)
-                .frame(width: CGFloat(width), alignment: .leading)
-                .background(palette.bg)
-                .environment(\.colorScheme, scheme)
+                let view = ComposerHost(config: config)
+                    .padding(AgentFlowSpace.u3)
+                    .frame(width: CGFloat(width), alignment: .leading)
+                    .background(palette.bg)
+                    .environment(\.colorScheme, scheme)
 
                 let renderer = ImageRenderer(content: view)
                 renderer.scale = 2.0

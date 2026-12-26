@@ -784,6 +784,18 @@ final class PhoneActionsRealServerTests: XCTestCase {
             XCTAssertEqual(firstDetail.followups?.suggestions.map(\.prompt), ["첫 추천", "둘째 추천", "셋째 추천", "넷째 추천"])
             XCTAssertEqual(firstDetail.followups?.suggestions.first?.label, "1번")
 
+            let workspace = WorkspaceClient(api: phone.api, profiles: phone.profiles, host: phone.profile)
+            let defaultSettings = try await workspace.fetchFollowupsSettings()
+            XCTAssertEqual(defaultSettings, FollowupsSettings(enabled: true, sendOnClick: false))
+
+            _ = try await desk.call("PATCH", "/api/settings", ["followups": ["enabled": false, "sendOnClick": true]])
+            let updatedSettings = try await workspace.fetchFollowupsSettings()
+            XCTAssertEqual(updatedSettings, FollowupsSettings(enabled: false, sendOnClick: true))
+            var sessionState = ProjectSessionState(sessionId: sessionId)
+            sessionState.session = firstDetail.session
+            sessionState.followups = firstDetail.followups
+            XCTAssertNil(sessionState.visibleFollowupSuggestion(settings: updatedSettings, canCompose: true))
+
             let userJson = #"{"id":"msg-after-fu","kind":"user_message","text":"직접 입력한 질문"}"#
             try desk.sql("""
             INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
