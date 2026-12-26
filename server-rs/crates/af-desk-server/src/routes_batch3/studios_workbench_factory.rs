@@ -2053,6 +2053,13 @@ async fn run_git_status_porcelain_z(workdir: &Path) -> Result<(Vec<u8>, bool), S
     Ok((buf, false))
 }
 
+fn strip_diff_header_path(raw: &str) -> String {
+    raw.strip_suffix('\t')
+        .unwrap_or(raw)
+        .trim_matches('"')
+        .to_string()
+}
+
 fn split_unified_diff_by_file(raw: &str) -> Vec<(String, String, &str)> {
     let mut chunks = Vec::new();
     let mut starts = Vec::new();
@@ -2074,13 +2081,13 @@ fn split_unified_diff_by_file(raw: &str) -> Vec<(String, String, &str)> {
             .unwrap_or_default();
         for line in section.lines().skip(1).take(6) {
             if let Some(p) = line.strip_prefix("+++ b/") {
-                path = p.trim_matches('"').to_string();
+                path = strip_diff_header_path(p);
                 break;
             }
             if let Some(p) = line.strip_prefix("--- a/")
                 && path.is_empty()
             {
-                path = p.trim_matches('"').to_string();
+                path = strip_diff_header_path(p);
             }
             if let Some(p) = line.strip_prefix("rename to ") {
                 path = p.trim_matches('"').to_string();
@@ -2817,8 +2824,41 @@ async fn handle_workbench(
             let include_untracked = from_ref.is_none();
             let target_ref = from_ref.or_else(|| has_head.then(|| "HEAD".to_string()));
             let diff_out = match target_ref.as_deref() {
-                Some(r) => run_git_readonly(&workdir, &["diff", "--patch", "--no-color", r]).await,
-                None => run_git_readonly(&workdir, &["diff", "--patch", "--no-color"]).await,
+                Some(r) => {
+                    run_git_readonly(
+                        &workdir,
+                        &[
+                            "-c",
+                            "core.quotepath=false",
+                            "-c",
+                            "diff.noprefix=false",
+                            "-c",
+                            "diff.mnemonicPrefix=false",
+                            "diff",
+                            "--patch",
+                            "--no-color",
+                            r,
+                        ],
+                    )
+                    .await
+                }
+                None => {
+                    run_git_readonly(
+                        &workdir,
+                        &[
+                            "-c",
+                            "core.quotepath=false",
+                            "-c",
+                            "diff.noprefix=false",
+                            "-c",
+                            "diff.mnemonicPrefix=false",
+                            "diff",
+                            "--patch",
+                            "--no-color",
+                        ],
+                    )
+                    .await
+                }
             };
             let mut diff_text = match diff_out {
                 Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -2838,8 +2878,20 @@ async fn handle_workbench(
                 }
             };
             let stat_out = match target_ref.as_deref() {
-                Some(r) => run_git_readonly(&workdir, &["diff", "--numstat", r]).await,
-                None => run_git_readonly(&workdir, &["diff", "--numstat"]).await,
+                Some(r) => {
+                    run_git_readonly(
+                        &workdir,
+                        &["-c", "core.quotepath=false", "diff", "--numstat", r],
+                    )
+                    .await
+                }
+                None => {
+                    run_git_readonly(
+                        &workdir,
+                        &["-c", "core.quotepath=false", "diff", "--numstat"],
+                    )
+                    .await
+                }
             };
             let mut files = stat_out
                 .ok()
@@ -4362,8 +4414,8 @@ mod workbench_conflict_commit_tests {
 
     use super::{
         CONFLICT_BINARY_PROBE_BYTES, ConflictStreamScanner, find_unmerged_paths_with_unsafe_attrs,
-        git_subcommand_label, parse_unsafe_attrs_z, run_git_with_timeout,
-        scan_worktree_regular_file,
+        git_subcommand_label, parse_numstat_files, parse_unsafe_attrs_z, run_git_with_timeout,
+        scan_worktree_regular_file, split_unified_diff_by_file,
     };
 
     fn bytes_have_conflict_markers(bytes: &[u8]) -> bool {
@@ -5130,5 +5182,82 @@ mod workbench_conflict_commit_tests {
 
         assert!(err.contains("git commit timed out"), "{err}");
         assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn split_and_numstat_strip_only_trailing_tab_on_spaced_diff_headers() {
+        let diff_text = concat!(
+            "diff --git a/회의 기록.md b/회의 기록.md\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/회의 기록.md\t\n",
+            "+++ b/회의 기록.md\t\n",
+            "@@ -1 +1,2 @@\n",
+            " 기존\n",
+            "+회의 추가\n",
+            "diff --git a/회의 폴더/표.md b/회의 폴더/표.md\n",
+            "index 1111111..3333333 100644\n",
+            "--- a/회의 폴더/표.md\t\n",
+            "+++ b/회의 폴더/표.md\t\n",
+            "@@ -1 +1,2 @@\n",
+            " 표\n",
+            "+항목 추가\n",
+            "diff --git a/sp ace.md b/sp ace.md\n",
+            "index 1111111..4444444 100644\n",
+            "--- a/sp ace.md\t\n",
+            "+++ b/sp ace.md\t\n",
+            "@@ -1 +1,2 @@\n",
+            " a\n",
+            "+b\n",
+            "diff --git a/trailing  b/trailing \n",
+            "index 1111111..5555555 100644\n",
+            "--- a/trailing \t\n",
+            "+++ b/trailing \t\n",
+            "@@ -1 +1,2 @@\n",
+            " t\n",
+            "+u\n",
+            "diff --git header-without-b-prefix\n",
+            "deleted file mode 100644\n",
+            "index 1111111..0000000\n",
+            "--- a/del me.md\t\n",
+            "+++ /dev/null\n",
+            "@@ -1 +0,0 @@\n",
+            "-gone\n",
+        );
+        let chunks = split_unified_diff_by_file(diff_text);
+        let paths: Vec<&str> = chunks.iter().map(|(p, _, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "회의 기록.md",
+                "회의 폴더/표.md",
+                "sp ace.md",
+                "trailing ",
+                "del me.md",
+            ]
+        );
+        let numstat = concat!(
+            "1\t0\t회의 기록.md\n",
+            "1\t0\t회의 폴더/표.md\n",
+            "1\t0\tsp ace.md\n",
+            "1\t0\ttrailing \n",
+            "0\t1\tdel me.md\n",
+        );
+        let files = parse_numstat_files(numstat, diff_text);
+        assert_eq!(files.len(), 5, "{files:?}");
+        for (expected_path, expected_change, needle) in [
+            ("회의 기록.md", "modify", "+회의 추가"),
+            ("회의 폴더/표.md", "modify", "+항목 추가"),
+            ("sp ace.md", "modify", "+b"),
+            ("trailing ", "modify", "+u"),
+            ("del me.md", "delete", "-gone"),
+        ] {
+            let entry = files
+                .iter()
+                .find(|f| f["path"] == expected_path)
+                .unwrap_or_else(|| panic!("missing {expected_path}: {files:?}"));
+            assert_eq!(entry["change"], expected_change, "{entry}");
+            let patch = entry["patch"].as_str().unwrap_or_default();
+            assert!(patch.contains(needle), "{expected_path}: {patch}");
+        }
     }
 }
