@@ -1922,6 +1922,7 @@ pub struct ThreadPane {
     item_thread_ids: HashMap<String, String>,
     pending_jump_anchor: Option<SearchJumpAnchor>,
     expanded_file_records: HashSet<String>,
+    collapsed_inline_reports: HashSet<String>,
     pub composer: ComposerBuffer,
     dictation: Option<dictation::Session>,
     pub(crate) dictation_owner: Option<gpui::WeakEntity<crate::DeskApp>>,
@@ -2124,6 +2125,7 @@ impl ThreadPane {
             item_thread_ids: HashMap::new(),
             pending_jump_anchor: None,
             expanded_file_records: HashSet::new(),
+            collapsed_inline_reports: HashSet::new(),
             composer: ComposerBuffer::new(),
             dictation: None,
             dictation_owner: None,
@@ -4550,6 +4552,7 @@ impl ThreadPane {
             self.pending_approvals.clear();
             self.folded_approvals.clear();
             self.expanded_file_records.clear();
+            self.collapsed_inline_reports.clear();
             self.work_items.clear();
             self.work_items_session_id = None;
             self.session_context_usage = None;
@@ -4732,6 +4735,7 @@ impl ThreadPane {
         let items_changed = self.items != items;
         if !was_same_session {
             self.expanded_file_records.clear();
+            self.collapsed_inline_reports.clear();
             self.unread_message_id = None;
             self.reset_transcript_search();
         } else {
@@ -4740,6 +4744,11 @@ impl ThreadPane {
                     items
                         .iter()
                         .any(|item| &item.id == id && item.file_evidence.is_some())
+                });
+                self.collapsed_inline_reports.retain(|id| {
+                    items
+                        .iter()
+                        .any(|item| &item.id == id && item.genui_blocks.is_some())
                 });
             }
             if items_changed && let Some(state) = &self.search_list_state {
@@ -7910,6 +7919,42 @@ impl Render for ThreadPane {
                                     },
                                 )
                             });
+                            let report_group = (item.role_kind == ThreadRoleKind::Assistant)
+                                .then_some(item.genui_blocks.as_deref())
+                                .flatten()
+                                .map(|blocks| {
+                                    crate::inline_report_view::extract_inline_report_entries_from_core(
+                                        blocks,
+                                    )
+                                })
+                                .filter(|entries| !entries.is_empty())
+                                .map(|entries| {
+                                    let pane = pane_entity.read(cx);
+                                    let id = item.id.clone();
+                                    let expanded = !pane.collapsed_inline_reports.contains(&id);
+                                    let target = pane_entity.clone();
+                                    crate::inline_report_view::render_inline_report_group(
+                                        orig_ix,
+                                        &entries,
+                                        row_palette,
+                                        expanded,
+                                        Some(Box::new(move |_window, cx| {
+                                            target.update(cx, |pane, cx| {
+                                                if !pane.collapsed_inline_reports.remove(&id) {
+                                                    pane.collapsed_inline_reports
+                                                        .insert(id.clone());
+                                                }
+                                                let state = pane.active_list_state();
+                                                let scroll_top = state.logical_scroll_top();
+                                                state.splice(visible_ix..visible_ix + 1, 1);
+                                                if scroll_top.item_ix == visible_ix {
+                                                    state.scroll_to(scroll_top);
+                                                }
+                                                cx.notify();
+                                            });
+                                        })),
+                                    )
+                                });
                             let row_el = render_thread_item(
                                 orig_ix,
                                 &item,
@@ -7923,6 +7968,7 @@ impl Render for ThreadPane {
                                 &media_callbacks,
                                 &streaming_md_cache,
                                 evidence_row,
+                                report_group,
                             );
                             if show_unread {
                                 div()
@@ -9129,6 +9175,7 @@ fn render_thread_item(
     media_callbacks: &ThreadMediaCallbacks,
     streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
     evidence_row: Option<Div>,
+    report_group: Option<Div>,
 ) -> AnyElement {
     match item.role_kind {
         ThreadRoleKind::User => render_user_message(
@@ -9152,6 +9199,7 @@ fn render_thread_item(
             media_callbacks,
             streaming_md_cache,
             evidence_row,
+            report_group,
         ),
         ThreadRoleKind::HookSummary => div().into_any_element(),
         ThreadRoleKind::Tool => render_tool_row(
@@ -9382,6 +9430,7 @@ fn render_assistant_message(
     media_callbacks: &ThreadMediaCallbacks,
     streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
     evidence_row: Option<Div>,
+    report_group: Option<Div>,
 ) -> AnyElement {
     let is_streaming_item = item.meta.as_deref() == Some("작성 중…");
     let blocks: Arc<Vec<MessageBlock>> = if is_streaming_item {
@@ -9430,6 +9479,9 @@ fn render_assistant_message(
         .as_deref()
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    if let Some(report) = report_group {
+        content = content.child(report);
+    }
     let legacy_fence_count = count_legacy_a2ui_fences(&blocks);
     let mut a2ui_fence_seen = 0usize;
     let mut a2ui_sentinel_seen = 0usize;
