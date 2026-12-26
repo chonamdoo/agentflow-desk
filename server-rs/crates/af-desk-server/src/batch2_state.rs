@@ -63,6 +63,7 @@ struct MobileSessionRecord {
     bound_host: String,
     node_id: Option<String>,
     allowed_project_ids: Vec<String>,
+    project_scope_restricted: bool,
     allowed_platforms: Vec<String>,
     expires_at: Instant,
 }
@@ -492,6 +493,8 @@ impl Batch2State {
             let Some(record) = sessions.get_mut(session_id) else {
                 return false;
             };
+            record.project_scope_restricted =
+                record.project_scope_restricted || !project_ids.is_empty();
             record.allowed_project_ids = project_ids;
             record.scope_version.send_modify(|v| *v = v.wrapping_add(1));
             true
@@ -809,6 +812,7 @@ impl Batch2State {
                     bound_host: bound_host.clone(),
                     node_id: bound_node_id.clone(),
                     allowed_project_ids: allowed_project_ids.clone(),
+                    project_scope_restricted: !allowed_project_ids.is_empty(),
                     allowed_platforms: allowed_platforms.clone(),
                     expires_at: expires_instant,
                 },
@@ -848,6 +852,7 @@ impl Batch2State {
                     bound_host: record.bound_host.clone(),
                     node_id: record.node_id.clone(),
                     allowed_project_ids: record.allowed_project_ids.clone(),
+                    project_scope_restricted: record.project_scope_restricted,
                     allowed_platforms: record.allowed_platforms.clone(),
                 })
             } else {
@@ -869,6 +874,7 @@ impl Batch2State {
                 bound_host: record.bound_host.clone(),
                 node_id: record.node_id.clone(),
                 allowed_project_ids: record.allowed_project_ids.clone(),
+                project_scope_restricted: record.project_scope_restricted,
                 allowed_platforms: record.allowed_platforms.clone(),
             })
     }
@@ -1149,6 +1155,7 @@ impl Batch2State {
                     scope,
                     bound_host,
                     node_id,
+                    project_scope_restricted: !allowed_project_ids.is_empty(),
                     allowed_project_ids,
                     allowed_platforms,
                     expires_at: now_inst + rem,

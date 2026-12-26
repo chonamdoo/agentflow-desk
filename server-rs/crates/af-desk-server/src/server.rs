@@ -4426,9 +4426,7 @@ async fn handle_http_request(
                         is_head,
                     ));
                 };
-                crate::approved_recall::RecallProjectScope::from_allowed(Some(
-                    verified.allowed_project_ids,
-                ))
+                verified.project_scope()
             } else {
                 crate::approved_recall::RecallProjectScope::Unrestricted
             }
@@ -4440,9 +4438,7 @@ async fn handle_http_request(
                     is_head,
                 ));
             };
-            crate::approved_recall::RecallProjectScope::from_allowed(Some(
-                verified.allowed_project_ids,
-            ))
+            verified.project_scope()
         } else {
             match crate::mobile_project_guard::mobile_session_scope(
                 &auth_parts.actor,
@@ -4515,7 +4511,7 @@ async fn handle_http_request(
                     let b2 = Arc::clone(&state.batch2_state);
                     Arc::new(move |mobile_sid: &str| {
                         b2.verified_mobile_session_by_id(mobile_sid)
-                            .map(|verified| verified.allowed_project_ids)
+                            .map(|verified| verified.project_scope())
                     })
                         as crate::routes_batch4::live_surface_ws::AllowedProjectsResolver
                 }),

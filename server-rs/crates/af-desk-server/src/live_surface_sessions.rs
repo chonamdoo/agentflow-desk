@@ -1456,6 +1456,11 @@ impl LiveSurfaceSessionManager {
                 self.arm_idle_stop_if_zero(&slot);
             }
         }
+        let mut leases = mutex_lock(&self.mobile_active_leases);
+        match mobile_session_id {
+            Some(sid) => leases.retain(|key, _| key != sid),
+            None => leases.clear(),
+        }
     }
 
     pub fn register_viewer(

@@ -2228,14 +2228,48 @@ async fn d21_s2_mobile_auth_scope_oracle_revocation_and_one_device_open_e2e() {
     assert!(ids_a.contains(&s2_id.as_str()));
     assert!(!ids_a.contains(&foreign_id.as_str()));
 
+    let missing_sid = "sess-missing-oracle";
+    let (fs_get_status, fs_get_body) = http_json(
+        ts_port,
+        Method::GET,
+        &format!("/api/sessions/{}/live-surfaces", h.foreign_session_id),
+        Some(&std_auth),
+        Some(tailnet_host),
+        None,
+        None,
+    )
+    .await;
+    let (ms_get_status, ms_get_body) = http_json(
+        ts_port,
+        Method::GET,
+        &format!("/api/sessions/{missing_sid}/live-surfaces"),
+        Some(&std_auth),
+        Some(tailnet_host),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(fs_get_status, StatusCode::NOT_FOUND);
+    assert_eq!(ms_get_status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        fs_get_body["error"]["code"].as_str(),
+        Some("session_not_found")
+    );
+    assert_eq!(
+        ms_get_body["error"]["code"].as_str(),
+        Some("session_not_found")
+    );
+    assert_eq!(
+        fs_get_body["error"]["message"].as_str(),
+        Some(format!("No such session {}", h.foreign_session_id).as_str())
+    );
+    assert_eq!(
+        ms_get_body["error"]["message"].as_str(),
+        Some(format!("No such session {missing_sid}").as_str())
+    );
+
     let missing_surface_id = "surf-missing-zero-oracle";
     for (method, foreign_path, missing_path, body) in [
-        (
-            Method::GET,
-            format!("/api/sessions/{}/live-surfaces", h.foreign_session_id),
-            format!("/api/sessions/{}/live-surfaces", h.foreign_session_id),
-            None,
-        ),
         (
             Method::GET,
             format!("/api/live-surfaces/{foreign_id}"),
@@ -2280,7 +2314,6 @@ async fn d21_s2_mobile_auth_scope_oracle_revocation_and_one_device_open_e2e() {
         assert_eq!(fs_body, ms_body, "existence oracle on {foreign_path}");
     }
 
-    let missing_sid = "sess-missing-oracle";
     let (fs_post_status, fs_post_body) = http_json(
         ts_port,
         Method::POST,
@@ -2558,6 +2591,119 @@ async fn d21_s2_mobile_auth_scope_oracle_revocation_and_one_device_open_e2e() {
     .await
     .expect_err("ticket issued before scope shrink must stay purged even after re-grant");
     assert_eq!(purged_status, StatusCode::UNAUTHORIZED);
+
+    let (empty_scope_token, empty_scope_sid) = h.issue_mobile_token(
+        "Narrowed To Empty",
+        "mobile:standard",
+        tailnet_host,
+        vec![h.allowed_project_id.clone()],
+    );
+    let empty_scope_auth = format!("Bearer {empty_scope_token}");
+    let (_, empty_ws_t_val) = http_json(
+        ts_port,
+        Method::POST,
+        &format!("/api/live-surfaces/{s2_id}/ticket"),
+        Some(&empty_scope_auth),
+        Some(tailnet_host),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    let (_, empty_unused_t_val) = http_json(
+        ts_port,
+        Method::POST,
+        &format!("/api/live-surfaces/{s2_id}/ticket"),
+        Some(&empty_scope_auth),
+        Some(tailnet_host),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    let empty_unused_ticket = empty_unused_t_val["ticket"]
+        .as_str()
+        .expect("empty unused ticket")
+        .to_string();
+    let mut empty_ws = ws_connect(
+        ts_port,
+        &format!(
+            "/ws/live-surface?surfaceId={s2_id}&ticket={}",
+            empty_ws_t_val["ticket"].as_str().expect("empty ws ticket")
+        ),
+        Some(tailnet_host),
+        None,
+        None,
+    )
+    .await
+    .expect("empty scope ws connects while allowed");
+    let empty_ready = recv_text_json(&mut empty_ws).await;
+    let empty_epoch = empty_ready["controlEpoch"].as_u64().expect("empty epoch");
+    empty_ws
+        .send(Message::Text(
+            json!({ "type": "control.claim", "requestId": "empty-c1", "expectedEpoch": empty_epoch })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("empty scope claims control");
+    let _ = recv_control_changed_owner(&mut empty_ws, "user").await;
+    let _ = recv_control_changed_owner(&mut owner_ws2, "user").await;
+
+    assert!(
+        h.server
+            .state()
+            .batch2_state
+            .set_mobile_session_allowed_projects(&empty_scope_sid, Vec::new())
+    );
+    let empty_shrink_err = recv_error_code(&mut empty_ws, LIVE_SURFACE_ERROR_FORBIDDEN).await;
+    assert_eq!(
+        empty_shrink_err["code"].as_str(),
+        Some(LIVE_SURFACE_ERROR_FORBIDDEN)
+    );
+    assert_ws_closed(&mut empty_ws).await;
+    let released_on_empty_shrink = recv_control_changed_owner(&mut owner_ws2, "none").await;
+    assert_eq!(
+        released_on_empty_shrink["reasonCode"].as_str(),
+        Some(LIVE_SURFACE_ERROR_FORBIDDEN)
+    );
+    let (empty_ticket_status, _) = ws_connect(
+        ts_port,
+        &format!("/ws/live-surface?surfaceId={s2_id}&ticket={empty_unused_ticket}"),
+        Some(tailnet_host),
+        None,
+        None,
+    )
+    .await
+    .expect_err("unused ticket must be purged when restricted scope shrinks to empty");
+    assert_eq!(empty_ticket_status, StatusCode::UNAUTHORIZED);
+    for (method, path, body) in [
+        (
+            Method::GET,
+            format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+            None,
+        ),
+        (Method::GET, format!("/api/live-surfaces/{s2_id}"), None),
+        (
+            Method::POST,
+            format!("/api/live-surfaces/{s2_id}/ticket"),
+            Some(json!({})),
+        ),
+    ] {
+        let (st, _) = http_json(
+            ts_port,
+            method,
+            &path,
+            Some(&empty_scope_auth),
+            Some(tailnet_host),
+            None,
+            body,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::NOT_FOUND,
+            "empty narrowed scope must deny {path}"
+        );
+    }
 
     let (_, revoke_ws_ticket_val) = http_json(
         ts_port,
