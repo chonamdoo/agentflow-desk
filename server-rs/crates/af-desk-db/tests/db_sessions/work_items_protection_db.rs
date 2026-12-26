@@ -226,24 +226,26 @@ fn work_items_protection_migration_backfills_three_branches_idempotently() {
 }
 
 #[test]
-fn expected_revision_none_is_compat_while_some_enforces_cas() {
+fn expected_revision_required_on_existing_and_caller_chosen_creates() {
     let db = open_test_db();
     let sid = seed_session(&db);
 
-    let caller_id_none = db
+    let missing_caller_create = db
         .upsert_session_work_item(
             &sid,
             UpsertSessionWorkItemInput {
                 id: Some("wi-req-rev".to_string()),
-                title: "Caller chosen compat create".to_string(),
+                title: "Missing revision on caller create".to_string(),
                 expected_revision: None,
                 actor: WorkItemActor::UserHost,
                 ..Default::default()
             },
         )
-        .expect("S1B-1 keeps caller-chosen ID create with expectedRevision None compatible");
-    assert!(caller_id_none.created);
-    assert_eq!(caller_id_none.item.revision, 1);
+        .expect_err("caller-chosen ID create without expectedRevision must fail");
+    assert!(matches!(
+        missing_caller_create,
+        DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_REVISION_CONFLICT
+    ));
 
     let auto_id_ok = db
         .upsert_session_work_item(
@@ -258,22 +260,26 @@ fn expected_revision_none_is_compat_while_some_enforces_cas() {
         )
         .expect("server-assigned ID create allows expectedRevision None");
     assert!(auto_id_ok.created);
+    assert_eq!(auto_id_ok.item.revision, 1);
 
-    let update_compat = db
+    let missing_upsert_update = db
         .upsert_session_work_item(
             &sid,
             UpsertSessionWorkItemInput {
                 id: Some(auto_id_ok.item.id.clone()),
-                title: "Compat rev upsert update".to_string(),
+                title: "Missing rev upsert update".to_string(),
                 expected_revision: None,
                 actor: WorkItemActor::UserHost,
                 ..Default::default()
             },
         )
-        .expect("S1B-1 keeps existing row upsert with expectedRevision None compatible");
-    assert_eq!(update_compat.item.revision, 2);
+        .expect_err("existing row upsert without expectedRevision must fail");
+    assert!(matches!(
+        missing_upsert_update,
+        DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_REVISION_CONFLICT
+    ));
 
-    let trans_compat = db
+    let missing_transition = db
         .transition_session_work_item(
             &sid,
             &auto_id_ok.item.id,
@@ -284,8 +290,40 @@ fn expected_revision_none_is_compat_while_some_enforces_cas() {
                 ..Default::default()
             },
         )
-        .expect("S1B-1 keeps transition with expectedRevision None compatible");
-    assert_eq!(trans_compat.0.revision, 3);
+        .expect_err("transition without expectedRevision must fail");
+    assert!(matches!(
+        missing_transition,
+        DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_REVISION_CONFLICT
+    ));
+
+    let agent_row = db
+        .upsert_session_work_item(
+            &sid,
+            UpsertSessionWorkItemInput {
+                id: Some("wi-agent-missing-rev".to_string()),
+                title: "Agent owned row".to_string(),
+                expected_revision: Some(0),
+                actor: WorkItemActor::AgentMcp,
+                ..Default::default()
+            },
+        )
+        .expect("agent creates item with expectedRevision 0");
+    let agent_missing_upsert = db
+        .upsert_session_work_item(
+            &sid,
+            UpsertSessionWorkItemInput {
+                id: Some(agent_row.item.id.clone()),
+                title: "Agent missing rev upsert".to_string(),
+                expected_revision: None,
+                actor: WorkItemActor::AgentMcp,
+                ..Default::default()
+            },
+        )
+        .expect_err("agent upsert without expectedRevision must fail with revision conflict");
+    assert!(matches!(
+        agent_missing_upsert,
+        DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_REVISION_CONFLICT
+    ));
 
     let zero_on_existing = db
         .upsert_session_work_item(
@@ -310,7 +348,7 @@ fn expected_revision_none_is_compat_while_some_enforces_cas() {
             UpsertSessionWorkItemInput {
                 id: Some(auto_id_ok.item.id.clone()),
                 title: "Reject stale rev".to_string(),
-                expected_revision: Some(1),
+                expected_revision: Some(2),
                 actor: WorkItemActor::UserHost,
                 ..Default::default()
             },
@@ -352,6 +390,23 @@ fn expected_revision_none_is_compat_while_some_enforces_cas() {
         .expect_err("non-zero Some(rev) must reject missing row");
     assert!(matches!(
         nonzero_missing,
+        DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_REVISION_CONFLICT
+    ));
+
+    let auto_id_nonzero = db
+        .upsert_session_work_item(
+            &sid,
+            UpsertSessionWorkItemInput {
+                id: None,
+                title: "Reject nonzero auto id".to_string(),
+                expected_revision: Some(1),
+                actor: WorkItemActor::UserHost,
+                ..Default::default()
+            },
+        )
+        .expect_err("non-zero expectedRevision on server auto-ID create must fail");
+    assert!(matches!(
+        auto_id_nonzero,
         DbError::Conflict { code, .. } if code == ERR_WORK_ITEM_REVISION_CONFLICT
     ));
 }

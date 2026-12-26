@@ -1601,7 +1601,7 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
                     "expectedRevision": { "type": "integer", "minimum": 1 },
                     "idempotencyKey": { "type": "string" }
                 },
-                "required": ["itemId", "status"],
+                "required": ["itemId", "status", "expectedRevision"],
                 "additionalProperties": false
             },
             "outputSchema": {
@@ -2945,7 +2945,8 @@ mod tests {
                     "id": "wi-closed",
                     "title": "Overwrite closed in batch",
                     "status": "open",
-                    "evidenceRef": "tampered"
+                    "evidenceRef": "tampered",
+                    "expectedRevision": 1
                 }]
             }),
             &caller,

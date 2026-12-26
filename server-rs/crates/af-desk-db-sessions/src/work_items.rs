@@ -986,9 +986,7 @@ fn enforce_agent_protection_policy(
         .map(str::trim)
         .is_some_and(|ev| ev.eq_ignore_ascii_case(WORK_ITEM_USER_CONFIRMED_EVIDENCE));
     let policy = protection.to_policy(existing.revision, existing.is_terminal());
-    let actual_expected = expected_revision
-        .or(Some(existing.revision))
-        .and_then(|r| u64::try_from(r).ok());
+    let actual_expected = expected_revision.and_then(|r| u64::try_from(r).ok());
     match policy.check_mutation(
         ProtocolWorkItemActor::Agent,
         actual_expected,
@@ -1683,7 +1681,15 @@ fn upsert_session_work_item_on_tx(
                     ),
                 });
             }
-            None => {}
+            None => {
+                return Err(DbError::Conflict {
+                    code: ERR_WORK_ITEM_REVISION_CONFLICT,
+                    message: format!(
+                        "Missing expectedRevision for existing work item '{item_id}': current revision is {}",
+                        existing.revision
+                    ),
+                });
+            }
         }
         if existing.is_terminal() {
             return Err(DbError::Conflict {
@@ -1854,7 +1860,22 @@ fn upsert_session_work_item_on_tx(
         });
     }
 
-    if let Some(expected_rev) = validated.expected_revision
+    if validated.requested_id.is_some() {
+        if validated.expected_revision != Some(0) {
+            return Err(DbError::Conflict {
+                code: ERR_WORK_ITEM_REVISION_CONFLICT,
+                message: match validated.expected_revision {
+                    Some(expected_rev) => format!(
+                        "Stale work item edit: expected revision {expected_rev}, current revision is 0 (work item does not exist)"
+                    ),
+                    None => {
+                        "Missing expectedRevision for caller-chosen work item create: expected 0"
+                            .to_string()
+                    }
+                },
+            });
+        }
+    } else if let Some(expected_rev) = validated.expected_revision
         && expected_rev != 0
     {
         return Err(DbError::Conflict {
@@ -2325,7 +2346,15 @@ fn transition_with_receipt_on_tx(
                 ),
             });
         }
-        None => {}
+        None => {
+            return Err(DbError::Conflict {
+                code: ERR_WORK_ITEM_REVISION_CONFLICT,
+                message: format!(
+                    "Missing expectedRevision for work item transition '{item_id}': current revision is {}",
+                    existing.revision
+                ),
+            });
+        }
     }
     if existing.is_terminal()
         && !is_terminal_status(next_status)

@@ -603,7 +603,8 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
                 "arguments": {
                     "sessionId": sid,
                     "itemId": "wi-1",
-                    "status": "open"
+                    "status": "open",
+                    "expectedRevision": 2
                 }
             }
         })),
@@ -633,7 +634,8 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
                     "id": "wi-1",
                     "title": "Overwritten terminal title",
                     "status": "verified_done",
-                    "evidenceRef": "tampered"
+                    "evidenceRef": "tampered",
+                    "expectedRevision": 2
                 }
             }
         })),
@@ -3665,28 +3667,38 @@ async fn d23_s1b_work_items_human_protection_pinning_cas_and_idempotency_e2e() {
     .expect("missing expectedRevision on caller-chosen create");
     assert_eq!(
         st_missing_create,
-        StatusCode::CREATED,
+        StatusCode::CONFLICT,
         "resp={missing_create}"
     );
-    assert_eq!(missing_create["workItem"]["revision"], json!(1));
+    assert_eq!(
+        missing_create["error"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
 
     let (st_missing_patch, missing_patch) = http_req(
         srv.port,
         Method::PATCH,
-        &format!("/api/sessions/{sid}/work-items/wi-missing-rev"),
+        &format!("/api/sessions/{sid}/work-items/wi-protected"),
         Some(json!({ "title": "Missing revision on patch" })),
     )
     .await
     .expect("missing expectedRevision on patch");
-    assert_eq!(st_missing_patch, StatusCode::OK, "resp={missing_patch}");
-    assert_eq!(missing_patch["workItem"]["revision"], json!(2));
+    assert_eq!(
+        st_missing_patch,
+        StatusCode::CONFLICT,
+        "resp={missing_patch}"
+    );
+    assert_eq!(
+        missing_patch["error"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
 
     let (st_zero_existing, zero_existing) = http_req(
         srv.port,
         Method::POST,
         &format!("/api/sessions/{sid}/work-items"),
         Some(json!({
-            "id": "wi-missing-rev",
+            "id": "wi-protected",
             "title": "Zero rev on existing",
             "expectedRevision": 0
         })),
