@@ -227,6 +227,11 @@ interface UsageRepository {
         target: ComposerDirectoryTarget,
         skills: Boolean,
     ): Result<List<String>>
+    fun cachedComposerDirectory(
+        host: HostProfile,
+        target: ComposerDirectoryTarget,
+        skills: Boolean,
+    ): List<String>? = null
     suspend fun load(): Result<UsageSnapshot>
 }
 
@@ -315,6 +320,7 @@ interface QuickInstructionRepository {
 
 interface ProjectSessionRepository {
     suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail>
+    suspend fun loadSessionAround(sessionId: String, itemId: String): Result<ProjectSessionDetail> = loadSession(sessionId)
     suspend fun loadModels(sessionId: String): Result<List<ChatModelOption>> = Result.success(emptyList())
     suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption? = null): Result<String>
     suspend fun sendMessage(
@@ -332,6 +338,20 @@ interface ProjectSessionRepository {
         excludeMemoryIds: List<String>,
         clientMessageId: String?,
     ): Result<String>
+    suspend fun deliverMessage(
+        sessionId: String,
+        text: String,
+        selection: ChatModelOption?,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+        quoteRefs: List<com.agentflow.mobile.core.model.QuoteRef>,
+        excludeMemoryIds: List<String>,
+        clientMessageId: String?,
+    ): Result<SentMessage> =
+        if (quoteRefs.isEmpty() && excludeMemoryIds.isEmpty() && clientMessageId == null) {
+            sendMessage(sessionId, text, selection, attachments)
+        } else {
+            sendMessage(sessionId, text, selection, attachments, quoteRefs, excludeMemoryIds, clientMessageId)
+        }.map { SentMessage(it, null) }
     suspend fun interruptSession(sessionId: String): Result<String>
     suspend fun sendQueuedMessageNow(sessionId: String, messageId: String): Result<Unit> =
         Result.failure(UnsupportedOperationException("대기 말 즉시 전송이 지원되지 않습니다"))
@@ -342,6 +362,11 @@ interface ProjectSessionRepository {
         itemId: String,
         controlId: String,
     ): Result<SubagentStopResult>
+    suspend fun createSideChat(
+        parentSessionId: String,
+        question: String,
+    ): Result<ProjectSessionSummary> =
+        Result.failure(UnsupportedOperationException("잠깐 물어보기가 지원되지 않습니다"))
 }
 
 interface NotificationReadStore {

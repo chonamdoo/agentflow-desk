@@ -18,6 +18,7 @@ import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableSet
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
@@ -86,6 +87,7 @@ class SchedulesViewModel @Inject constructor(
             if (generation != refreshGeneration) return@launch
             result
                 .onSuccess { snapshot ->
+                    if (generation != refreshGeneration) return@onSuccess
                     mutableState.value = mutableState.value.copy(
                         isLoading = false,
                         errorMessage = null,
@@ -95,6 +97,8 @@ class SchedulesViewModel @Inject constructor(
                     )
                 }
                 .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    if (generation != refreshGeneration) return@onFailure
                     mutableState.value = mutableState.value.copy(
                         isLoading = false,
                         errorMessage = err.message ?: "스케줄을 불러오지 못했습니다",

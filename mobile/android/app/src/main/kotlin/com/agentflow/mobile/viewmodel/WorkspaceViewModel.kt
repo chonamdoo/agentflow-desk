@@ -3,24 +3,60 @@ package com.agentflow.mobile.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.StarterIssueRevalidationResult
+import com.agentflow.mobile.core.model.StarterIssueRevalidationStatus
+import com.agentflow.mobile.core.model.StarterIssuesListResult
+import com.agentflow.mobile.core.model.StarterIssuesStatus
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.SessionArchive
 import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
+import com.agentflow.mobile.domain.starter.StarterIssuesRepository
 import com.agentflow.mobile.prefs.DevicePrefs
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.sync.Mutex
+
+private object UnavailableStarterIssuesRepository : StarterIssuesRepository {
+    override suspend fun listStarterIssues(projectId: String, limit: Int): StarterIssuesListResult =
+        StarterIssuesListResult(
+            status = StarterIssuesStatus.UNSUPPORTED,
+            items = emptyList(),
+            errorCode = "starter_issues_unavailable",
+        )
+
+    override suspend fun revalidateStarterIssue(
+        projectId: String,
+        number: Long,
+        expectedRepo: String?,
+        forSend: Boolean,
+    ): StarterIssueRevalidationResult =
+        StarterIssueRevalidationResult(
+            valid = false,
+            status = StarterIssueRevalidationStatus.UNSUPPORTED,
+            number = number,
+            errorCode = "starter_issues_unavailable",
+        )
+}
 
 @HiltViewModel
 class WorkspaceViewModel @Inject constructor(
     private val repository: Workspace,
     private val prefs: DevicePrefs,
+    private val starterIssuesRepository: StarterIssuesRepository,
 ) : ViewModel() {
+    constructor(
+        repository: Workspace,
+        prefs: DevicePrefs,
+    ) : this(repository, prefs, UnavailableStarterIssuesRepository)
+
     private val mutation = Mutex()
     private val messageChannel = Channel<String>(Channel.BUFFERED)
     val messages: Flow<String> = messageChannel.receiveAsFlow()
@@ -78,6 +114,34 @@ class WorkspaceViewModel @Inject constructor(
     suspend fun flows(host: HostProfile, bot: String) = repository.flows(host, bot)
 
     suspend fun imageEngines(host: HostProfile) = repository.imageEngines(host)
+
+    suspend fun starterIssues(projectId: String): StarterIssuesListResult =
+        starterIssuesRepository.listStarterIssues(projectId = projectId)
+
+    suspend fun revalidateStarterIssue(
+        projectId: String,
+        number: Long,
+        repo: String,
+    ): StarterIssueRevalidationResult =
+        starterIssuesRepository.revalidateStarterIssue(
+            projectId = projectId,
+            number = number,
+            expectedRepo = repo,
+            forSend = true,
+        )
+
+    suspend fun refreshProviderModels(
+        host: HostProfile,
+        providerIds: List<String>,
+        providerNames: Map<String, String>,
+    ): List<Pair<String, String?>> = coroutineScope {
+        providerIds.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct().map { id ->
+            async {
+                val result = repository.refreshProviderModels(host, id)
+                result.exceptionOrNull()?.let { (providerNames[id] ?: id) to it.message?.trim()?.ifEmpty { null } }
+            }
+        }.awaitAll().filterNotNull()
+    }
 
     suspend fun generalSettings(host: HostProfile) = repository.generalSettings(host)
 

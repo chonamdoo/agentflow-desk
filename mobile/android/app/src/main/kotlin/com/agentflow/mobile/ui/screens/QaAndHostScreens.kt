@@ -39,6 +39,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -1044,6 +1045,9 @@ fun QaDetailScreen(
                                 QaArtifactCard(
                                     artifact = artifact,
                                     imageState = state.artifactImages[key],
+                                    onRetry = {
+                                        onLoadArtifact(req.requestId, platform, effectiveAttempt, artifact)
+                                    },
                                 )
                             }
                         }
@@ -1308,6 +1312,7 @@ private fun QaBindingChainCard(chain: QaBindingChain) {
 private fun QaArtifactCard(
     artifact: QaArtifact,
     imageState: EvidenceViewModel.ImageState?,
+    onRetry: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
     DsCard {
@@ -1323,6 +1328,13 @@ private fun QaArtifactCard(
             }
             is EvidenceViewModel.ImageState.Failed -> {
                 NoticeBox("캡처를 표시하지 못했습니다", imageState.message, tone = NoticeTone.DANGER)
+                SecondaryActionButton(
+                    label = "다시 불러오기",
+                    onClick = onRetry,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("qa-artifact-retry-${artifact.artifactId}"),
+                )
             }
             else -> {
                 Text("인증 세션으로 캡처를 불러오는 중입니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)

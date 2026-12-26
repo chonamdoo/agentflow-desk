@@ -597,6 +597,37 @@ class AndroidWiringServerTest : WiringServerCase() {
             conversation.closeSession(sessionId)
         }
     }
+
+    @Test
+    fun sideChatCreatesReadOnlyChildWithoutParentTurnAndBlocksNested() {
+        val workDir = File(root, "side-chat-work").apply { mkdirs() }
+        val projectId = call(
+            "POST",
+            "/api/projects",
+            """{"name":"side-chat-proj","source":{"type":"local","path":"${workDir.absolutePath}"}}""",
+        ).getValue("project").jsonObject.text("id")
+        val parentId = call(
+            "POST",
+            "/api/sessions",
+            """{"provider":"claude","role":"worker","autonomy":"supervised","cwd":"${workDir.absolutePath}","projectId":"$projectId","title":"Parent Session"}""",
+        ).text("sessionId")
+        val device = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val child = runBlocking {
+            device.sessions.createSideChat(parentId, "잠깐 질문").getOrThrow()
+        }
+        assertEquals(parentId, child.parentSessionId)
+        assertEquals("side_chat", child.forkKind)
+        assertTrue(child.isSideChat)
+        assertEquals("0", sqlite("SELECT COUNT(*) FROM turns WHERE session_id='$parentId';"))
+        assertEquals("1", sqlite("SELECT COUNT(*) FROM turns WHERE session_id='${child.sessionId}';"))
+
+        val nested = runBlocking { device.sessions.createSideChat(child.sessionId, "중첩 질문") }
+        assertTrue(nested.isFailure)
+        assertEquals(
+            "따로 물어본 대화 안에서는 다시 따로 물어볼 수 없어요.",
+            nested.exceptionOrNull()?.message,
+        )
+    }
 }
 
 private object NoCalendar : DeviceCalendarBusyProvider {

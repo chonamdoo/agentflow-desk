@@ -921,7 +921,7 @@ pub enum UpsertWorkItemsPayload {
     Batch(Vec<UpsertSessionWorkItemInput>),
 }
 
-const BATCH_CONFLICTING_SINGLE_ITEM_KEYS: [&str; 18] = [
+const BATCH_CONFLICTING_SINGLE_ITEM_KEYS: [&str; 23] = [
     "title",
     "id",
     "itemId",
@@ -940,6 +940,11 @@ const BATCH_CONFLICTING_SINGLE_ITEM_KEYS: [&str; 18] = [
     "evidence_ref",
     "expectedRevision",
     "expected_revision",
+    "pinned",
+    "humanProtected",
+    "human_protected",
+    "aiEditAllowed",
+    "ai_edit_allowed",
 ];
 
 fn parse_batch_idempotency_key(body: &Value) -> Result<Option<String>, DbError> {
@@ -1069,6 +1074,19 @@ pub fn parse_upsert_work_item_input(body: &Value) -> Result<UpsertSessionWorkIte
             "invalid_idempotency_key",
             "idempotencyKey",
         )?,
+        pinned: parse_optional_bool_field(body, &["pinned"], "invalid_pinned", "pinned")?,
+        human_protected: parse_optional_bool_field(
+            body,
+            &["humanProtected", "human_protected"],
+            "invalid_human_protected",
+            "humanProtected",
+        )?,
+        ai_edit_allowed: parse_optional_bool_field(
+            body,
+            &["aiEditAllowed", "ai_edit_allowed"],
+            "invalid_ai_edit_allowed",
+            "aiEditAllowed",
+        )?,
         actor: WorkItemActor::UserHost,
     })
 }
@@ -1128,6 +1146,19 @@ pub fn parse_transition_work_item_input(
             "invalid_allow_reopen",
             "allowReopen",
         )?,
+        pinned: parse_optional_bool_field(body, &["pinned"], "invalid_pinned", "pinned")?,
+        human_protected: parse_optional_bool_field(
+            body,
+            &["humanProtected", "human_protected"],
+            "invalid_human_protected",
+            "humanProtected",
+        )?,
+        ai_edit_allowed: parse_optional_bool_field(
+            body,
+            &["aiEditAllowed", "ai_edit_allowed"],
+            "invalid_ai_edit_allowed",
+            "aiEditAllowed",
+        )?,
         actor: WorkItemActor::UserHost,
     })
 }
@@ -1142,13 +1173,17 @@ pub async fn handle_session_work_items_route(
     if action == "work-items" {
         if *method == Method::GET {
             let sid_read = sid.clone();
-            let res = run_db(ctx.db, move |db| db.list_session_work_items(&sid_read)).await;
+            let res = run_db(ctx.db, move |db| {
+                db.list_session_work_items_with_protections(&sid_read)
+            })
+            .await;
             return Some(match res {
-                Ok(items) => json_response_opts(
+                Ok((items, protections)) => json_response_opts(
                     StatusCode::OK,
                     &json!({
                         "sessionId": sid,
                         "workItems": items,
+                        "protections": protections,
                         "completionAuthority": WORK_ITEM_COMPLETION_AUTHORITY,
                         "isRunDoneTruth": false,
                     }),
@@ -1175,18 +1210,16 @@ pub async fn handle_session_work_items_route(
                 UpsertWorkItemsPayload::Single(input) => {
                     let sid_write = sid.clone();
                     let res = run_db(ctx.db, move |db| {
-                        let outcome = db.upsert_session_work_item(&sid_write, *input)?;
-                        let work_items = db.list_session_work_items(&sid_write)?;
-                        Ok((outcome, work_items))
+                        db.upsert_session_work_item_with_list(&sid_write, *input)
                     })
                     .await;
-                    if let Ok((ref outcome, _)) = res
+                    if let Ok((ref outcome, _, _)) = res
                         && !outcome.deduplicated
                     {
                         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     }
                     return Some(match res {
-                        Ok((outcome, work_items)) => {
+                        Ok((outcome, work_items, protections)) => {
                             let status = if outcome.created && !outcome.deduplicated {
                                 StatusCode::CREATED
                             } else {
@@ -1197,7 +1230,9 @@ pub async fn handle_session_work_items_route(
                                 &json!({
                                     "sessionId": sid,
                                     "workItem": outcome.item,
+                                    "protection": outcome.protection,
                                     "workItems": work_items,
+                                    "protections": protections,
                                     "seq": outcome.seq,
                                     "deduplicated": outcome.deduplicated,
                                     "completionAuthority": WORK_ITEM_COMPLETION_AUTHORITY,
@@ -1213,22 +1248,21 @@ pub async fn handle_session_work_items_route(
                 UpsertWorkItemsPayload::Batch(inputs) => {
                     let sid_write = sid.clone();
                     let res = run_db(ctx.db, move |db| {
-                        let batch = db.upsert_session_work_items_batch_with_idempotency(
+                        db.upsert_session_work_items_batch_with_list(
                             &sid_write,
                             inputs,
                             batch_idempotency_key.as_deref(),
-                        )?;
-                        let work_items = db.list_session_work_items(&sid_write)?;
-                        Ok((batch, work_items))
+                        )
                     })
                     .await;
-                    if let Ok((ref batch, _)) = res
+                    if let Ok((ref batch, _, _)) = res
                         && !batch.deduplicated
                     {
                         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     }
                     return Some(match res {
-                        Ok((batch, work_items)) => {
+                        Ok((batch, work_items, protections)) => {
+                            let item_protections = batch.protections;
                             let outcomes = batch.outcomes;
                             let created_count = outcomes.iter().filter(|o| o.created).count();
                             let updated_count = outcomes.len().saturating_sub(created_count);
@@ -1247,7 +1281,9 @@ pub async fn handle_session_work_items_route(
                                     "createdCount": created_count,
                                     "updatedCount": updated_count,
                                     "items": items,
+                                    "itemProtections": item_protections,
                                     "workItems": work_items,
+                                    "protections": protections,
                                     "seq": last_seq,
                                     "deduplicated": batch.deduplicated,
                                     "completionAuthority": WORK_ITEM_COMPLETION_AUTHORITY,
@@ -1297,18 +1333,17 @@ pub async fn handle_session_work_items_route(
         let sid_read = sid.clone();
         let iid = decoded_item_id.clone();
         let res = run_db(ctx.db, move |db| {
-            let item = db.get_session_work_item(&sid_read, &iid)?;
-            let history = db.list_session_work_item_history(&sid_read, Some(&iid))?;
-            Ok((item, history))
+            db.get_session_work_item_detail_with_history(&sid_read, &iid)
         })
         .await;
         return Some(match res {
-            Ok((item, history)) => json_response_opts(
+            Ok((item, protection, history)) => json_response_opts(
                 StatusCode::OK,
                 &json!({
                     "sessionId": sid,
                     "workItemId": decoded_item_id,
                     "workItem": item,
+                    "protection": protection,
                     "history": history,
                     "completionAuthority": WORK_ITEM_COMPLETION_AUTHORITY,
                     "isRunDoneTruth": false,
@@ -1336,23 +1371,23 @@ pub async fn handle_session_work_items_route(
         let sid_write = sid.clone();
         let iid = crate::auth::try_decode_uri_component(raw_item_id);
         let res = run_db(ctx.db, move |db| {
-            let outcome = db.transition_session_work_item_with_outcome(&sid_write, &iid, input)?;
-            let work_items = db.list_session_work_items(&sid_write)?;
-            Ok((outcome, work_items))
+            db.transition_session_work_item_with_list(&sid_write, &iid, input)
         })
         .await;
-        if let Ok((ref outcome, _)) = res
+        if let Ok((ref outcome, _, _)) = res
             && !outcome.deduplicated
         {
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
         }
         return Some(match res {
-            Ok((outcome, work_items)) => json_response_opts(
+            Ok((outcome, work_items, protections)) => json_response_opts(
                 StatusCode::OK,
                 &json!({
                     "sessionId": sid,
                     "workItem": outcome.item,
+                    "protection": outcome.protection,
                     "workItems": work_items,
+                    "protections": protections,
                     "seq": outcome.seq,
                     "deduplicated": outcome.deduplicated,
                     "completionAuthority": WORK_ITEM_COMPLETION_AUTHORITY,
@@ -1444,7 +1479,11 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
                 "type": "string",
                 "enum": ["open", "in_progress", "blocked"]
             },
-            "expectedRevision": { "type": "integer", "minimum": 0 }
+            "expectedRevision": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Required as 0 when creating with a caller-chosen id, and as the current revision when updating an existing item. Optional (or 0) when the server assigns the id."
+            }
         },
         "required": ["title"],
         "additionalProperties": false
@@ -1500,7 +1539,11 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
                         "type": "string",
                         "enum": ["open", "in_progress", "blocked"]
                     },
-                    "expectedRevision": { "type": "integer", "minimum": 0 },
+                    "expectedRevision": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Required as 0 when creating with a caller-chosen id, and as the current revision when updating an existing item. Optional (or 0) when the server assigns the id."
+                    },
                     "idempotencyKey": { "type": "string" },
                     "items": {
                         "type": "array",
@@ -1566,7 +1609,7 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
                     "expectedRevision": { "type": "integer", "minimum": 1 },
                     "idempotencyKey": { "type": "string" }
                 },
-                "required": ["itemId", "status"],
+                "required": ["itemId", "status", "expectedRevision"],
                 "additionalProperties": false
             },
             "outputSchema": {
@@ -2381,6 +2424,11 @@ mod tests {
             .expect("transition status enum");
         assert!(!trans_enum.iter().any(|v| v == "verified_done"));
         assert!(!trans_enum.iter().any(|v| v == "dropped_by_user"));
+        let trans_required = transition
+            .pointer("/inputSchema/required")
+            .and_then(serde_json::Value::as_array)
+            .expect("transition required fields");
+        assert!(trans_required.iter().any(|v| v == "expectedRevision"));
 
         for desc in &descriptors {
             let name = desc["name"].as_str().unwrap_or("unknown");
@@ -2871,6 +2919,7 @@ mod tests {
                 title: "Already closed".to_string(),
                 status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
                 evidence_ref: Some("cargo test PASS".to_string()),
+                expected_revision: Some(0),
                 ..Default::default()
             },
         )
@@ -2909,7 +2958,8 @@ mod tests {
                     "id": "wi-closed",
                     "title": "Overwrite closed in batch",
                     "status": "open",
-                    "evidenceRef": "tampered"
+                    "evidenceRef": "tampered",
+                    "expectedRevision": 1
                 }]
             }),
             &caller,

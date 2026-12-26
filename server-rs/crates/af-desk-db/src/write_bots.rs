@@ -97,6 +97,11 @@ impl DeskDb {
         self.bots().set_estop(enabled)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_estop_at_for_test(&self, enabled: bool, now_ms: i64) -> Result<Value, DbError> {
+        self.bots().set_estop_at_for_test(enabled, now_ms)
+    }
+
     pub fn create_bot(&self, input: &Value) -> Result<Value, DbError> {
         self.bots().create_bot(input)
     }

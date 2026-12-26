@@ -1319,4 +1319,73 @@ class ProjectSessionViewModelTest {
         vm.closeSession("sess-1")
         runCurrent()
     }
+
+    @Test
+    fun reopeningActiveSessionAsArchivedKeepsLockAndBlocksSendWhenReloadFailsWith500() = runTest(testDispatcher) {
+        var failWith500 = false
+        var sendCalls = 0
+        val repo = object : TestProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
+                if (failWith500) {
+                    Result.failure(
+                        com.agentflow.mobile.core.model.SessionDetailFetchException(
+                            httpStatus = 500,
+                            errorCode = "internal_error",
+                            message = "서버 오류",
+                        ),
+                    )
+                } else {
+                    Result.success(
+                        ProjectSessionDetail(
+                            session = ProjectSessionSummary(
+                                sessionId = sessionId,
+                                projectId = "proj-desk",
+                                title = "보관 예정 대화",
+                                status = "idle",
+                            ),
+                            messages = listOf(ProjectSessionMessage("m1", BotChatRole.ASSISTANT, "기존 답변")).toImmutableList(),
+                        ),
+                    )
+                }
+
+            override suspend fun sendMessage(
+                sessionId: String,
+                text: String,
+                selection: ChatModelOption?,
+            ): Result<String> {
+                sendCalls += 1
+                return Result.success("running")
+            }
+        }
+
+        val vm = ProjectSessionViewModel(repo)
+        vm.openSession("s-arch", projectName = "proj")
+        runCurrent()
+        assertFalse(vm.state.value.session?.isArchived == true)
+
+        vm.closeSession("s-arch")
+        runCurrent()
+
+        failWith500 = true
+        vm.openSession(
+            sessionId = "s-arch",
+            projectName = "proj",
+            cachedSession = ProjectSessionSummary(
+                sessionId = "s-arch",
+                projectId = "proj-desk",
+                title = "보관 예정 대화",
+                status = "archived",
+            ),
+        )
+        runCurrent()
+        assertTrue(vm.state.value.session?.isArchived == true)
+
+        vm.editInput("보내면 안 되는 말")
+        vm.sendMessage()
+        runCurrent()
+        assertEquals(0, sendCalls)
+
+        vm.closeSession("s-arch")
+        runCurrent()
+    }
 }
