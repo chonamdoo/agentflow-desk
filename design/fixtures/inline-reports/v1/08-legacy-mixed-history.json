@@ -1,11 +1,12 @@
 {
   "fixtureId": "inline-report-08-legacy-mixed-history",
-  "description": "이전 턴의 결정 카드와 다음 턴의 report.v1 보고서가 공존하는 대화 이력(MVP 단일 턴 내 미혼합)",
+  "description": "이전 턴의 결정 카드(본문 펜스 보존)와 다음 턴의 report.v1 보고서가 공존하는 대화 이력(MVP 단일 턴 내 미혼합)",
   "items": [
     {
       "id": "item-hist-001",
       "kind": "assistant_message",
-      "text": "두 안 중 하나를 골라 주세요.",
+      "status": "completed",
+      "text": "두 안 중 하나를 골라 주세요.\n```a2ui\n{\"kind\":\"choice_list\",\"title\":\"캐시 전략\",\"content\":{\"options\":[{\"id\":\"a\",\"title\":\"메모리 캐시\"},{\"id\":\"b\",\"title\":\"디스크 캐시\"}]}}\n```",
       "genuiBlocks": [
         {
           "blockId": "item-hist-001:0",
@@ -32,6 +33,7 @@
     {
       "id": "item-hist-002",
       "kind": "assistant_message",
+      "status": "completed",
       "text": "현재 회귀 확인은 4개 중 3개를 마쳤습니다.",
       "genuiBlocks": [
         {
@@ -125,6 +127,8 @@
               "title": "검증 진행률",
               "report": {
                 "role": "progress",
+                "source": "검증 기록(설계 예시)",
+                "asOf": "2026-12-26T10:20:00+09:00",
                 "barBps": [
                   7500
                 ],
@@ -137,9 +141,7 @@
                     "display": "3/4 · 75%",
                     "isComplete": false
                   }
-                ],
-                "source": "검증 기록(설계 예시)",
-                "asOf": "2026-12-26T10:20:00+09:00"
+                ]
               }
             }
           }
@@ -149,6 +151,7 @@
   ],
   "expected": {
     "turn1Kind": "legacy_decision_card",
+    "turn1HasInlineFence": true,
     "turn2Kind": "report.v1",
     "mixedWithinSingleTurn": false,
     "turn1PreservedWithoutMigration": true,

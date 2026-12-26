@@ -1,9 +1,10 @@
 {
   "fixtureId": "inline-report-07-replay",
-  "description": "저장된 assistant_message와 중복 agent.item.completed 이벤트 재생 시 단일 렌더링과 도구 재호출 0건 보장",
+  "description": "저장된 AssistantMessageItem과 중복 EventEnvelope(agent.item.completed) 재생 시 단일 렌더링과 도구 재호출 0건 보장",
   "persistedMessage": {
     "id": "item-rep-007",
     "kind": "assistant_message",
+    "status": "completed",
     "text": "빌드 시간이 42초에서 28초로 단축됐습니다.",
     "genuiBlocks": [
       {
@@ -120,13 +121,25 @@
             "title": "빌드 시간 비교",
             "report": {
               "role": "comparison",
+              "source": "로컬 빌드 기록(설계 예시)",
+              "asOf": "2026-12-26T10:15:00+09:00",
               "unit": "초",
               "barBps": [
                 10000,
                 6667
               ],
-              "source": "로컬 빌드 기록(설계 예시)",
-              "asOf": "2026-12-26T10:15:00+09:00"
+              "items": [
+                {
+                  "label": "변경 전",
+                  "value": 42,
+                  "barBps": 10000
+                },
+                {
+                  "label": "변경 후",
+                  "value": 28,
+                  "barBps": 6667
+                }
+              ]
             }
           }
         }
@@ -135,275 +148,317 @@
   },
   "events": [
     {
-      "type": "agent.item.completed",
       "seq": 42,
-      "item": {
-        "id": "item-rep-007",
-        "kind": "assistant_message",
-        "text": "빌드 시간이 42초에서 28초로 단축됐습니다.",
-        "genuiBlocks": [
-          {
-            "blockId": "item-rep-007:0",
-            "fenceIndex": 0,
-            "presentation": "report.v1",
-            "block": {
-              "kind": "table",
-              "title": "빌드 시간 비교",
-              "columns": [
-                "항목",
-                "값"
-              ],
-              "rows": [
-                [
-                  "변경 전",
-                  "42 초"
-                ],
-                [
-                  "변경 후",
-                  "28 초"
-                ]
-              ]
-            },
-            "a2ui": {
-              "version": "1.0",
-              "surfaceId": "item-rep-007:0",
-              "catalogId": "agentflow.a2ui.v1",
-              "root": "root",
-              "components": [
-                {
-                  "id": "root",
-                  "component": "Card",
-                  "child": "af_table_col"
-                },
-                {
-                  "id": "af_table_col",
-                  "component": "Column",
-                  "children": [
-                    "af_table_title",
-                    "af_header_row",
-                    "af_table_sep",
-                    "af_data_row_0",
-                    "af_data_row_1"
-                  ]
-                },
-                {
-                  "id": "af_table_title",
-                  "component": "Text",
-                  "text": {
-                    "@path": "/title"
-                  }
-                },
-                {
-                  "id": "af_hdr_0",
-                  "component": "Text",
-                  "text": "항목"
-                },
-                {
-                  "id": "af_hdr_1",
-                  "component": "Text",
-                  "text": "값"
-                },
-                {
-                  "id": "af_header_row",
-                  "component": "Row",
-                  "children": [
-                    "af_hdr_0",
-                    "af_hdr_1"
-                  ]
-                },
-                {
-                  "id": "af_table_sep",
-                  "component": "Divider"
-                },
-                {
-                  "id": "af_cell_0_0",
-                  "component": "Text",
-                  "text": "변경 전"
-                },
-                {
-                  "id": "af_cell_0_1",
-                  "component": "Text",
-                  "text": "42 초"
-                },
-                {
-                  "id": "af_data_row_0",
-                  "component": "Row",
-                  "children": [
-                    "af_cell_0_0",
-                    "af_cell_0_1"
-                  ]
-                },
-                {
-                  "id": "af_cell_1_0",
-                  "component": "Text",
-                  "text": "변경 후"
-                },
-                {
-                  "id": "af_cell_1_1",
-                  "component": "Text",
-                  "text": "28 초"
-                },
-                {
-                  "id": "af_data_row_1",
-                  "component": "Row",
-                  "children": [
-                    "af_cell_1_0",
-                    "af_cell_1_1"
-                  ]
-                }
-              ],
-              "dataModel": {
+      "sessionId": "session-rep-007",
+      "ts": "2026-12-26T10:15:00+09:00",
+      "type": "agent.item.completed",
+      "payload": {
+        "type": "item.completed",
+        "sessionId": "session-rep-007",
+        "threadId": "thread-rep-007",
+        "turnId": "turn-rep-007",
+        "item": {
+          "id": "item-rep-007",
+          "kind": "assistant_message",
+          "status": "completed",
+          "text": "빌드 시간이 42초에서 28초로 단축됐습니다.",
+          "genuiBlocks": [
+            {
+              "blockId": "item-rep-007:0",
+              "fenceIndex": 0,
+              "presentation": "report.v1",
+              "block": {
+                "kind": "table",
                 "title": "빌드 시간 비교",
-                "report": {
-                  "role": "comparison",
-                  "unit": "초",
-                  "barBps": [
-                    10000,
-                    6667
+                "columns": [
+                  "항목",
+                  "값"
+                ],
+                "rows": [
+                  [
+                    "변경 전",
+                    "42 초"
                   ],
-                  "source": "로컬 빌드 기록(설계 예시)",
-                  "asOf": "2026-12-26T10:15:00+09:00"
+                  [
+                    "변경 후",
+                    "28 초"
+                  ]
+                ]
+              },
+              "a2ui": {
+                "version": "1.0",
+                "surfaceId": "item-rep-007:0",
+                "catalogId": "agentflow.a2ui.v1",
+                "root": "root",
+                "components": [
+                  {
+                    "id": "root",
+                    "component": "Card",
+                    "child": "af_table_col"
+                  },
+                  {
+                    "id": "af_table_col",
+                    "component": "Column",
+                    "children": [
+                      "af_table_title",
+                      "af_header_row",
+                      "af_table_sep",
+                      "af_data_row_0",
+                      "af_data_row_1"
+                    ]
+                  },
+                  {
+                    "id": "af_table_title",
+                    "component": "Text",
+                    "text": {
+                      "@path": "/title"
+                    }
+                  },
+                  {
+                    "id": "af_hdr_0",
+                    "component": "Text",
+                    "text": "항목"
+                  },
+                  {
+                    "id": "af_hdr_1",
+                    "component": "Text",
+                    "text": "값"
+                  },
+                  {
+                    "id": "af_header_row",
+                    "component": "Row",
+                    "children": [
+                      "af_hdr_0",
+                      "af_hdr_1"
+                    ]
+                  },
+                  {
+                    "id": "af_table_sep",
+                    "component": "Divider"
+                  },
+                  {
+                    "id": "af_cell_0_0",
+                    "component": "Text",
+                    "text": "변경 전"
+                  },
+                  {
+                    "id": "af_cell_0_1",
+                    "component": "Text",
+                    "text": "42 초"
+                  },
+                  {
+                    "id": "af_data_row_0",
+                    "component": "Row",
+                    "children": [
+                      "af_cell_0_0",
+                      "af_cell_0_1"
+                    ]
+                  },
+                  {
+                    "id": "af_cell_1_0",
+                    "component": "Text",
+                    "text": "변경 후"
+                  },
+                  {
+                    "id": "af_cell_1_1",
+                    "component": "Text",
+                    "text": "28 초"
+                  },
+                  {
+                    "id": "af_data_row_1",
+                    "component": "Row",
+                    "children": [
+                      "af_cell_1_0",
+                      "af_cell_1_1"
+                    ]
+                  }
+                ],
+                "dataModel": {
+                  "title": "빌드 시간 비교",
+                  "report": {
+                    "role": "comparison",
+                    "source": "로컬 빌드 기록(설계 예시)",
+                    "asOf": "2026-12-26T10:15:00+09:00",
+                    "unit": "초",
+                    "barBps": [
+                      10000,
+                      6667
+                    ],
+                    "items": [
+                      {
+                        "label": "변경 전",
+                        "value": 42,
+                        "barBps": 10000
+                      },
+                      {
+                        "label": "변경 후",
+                        "value": 28,
+                        "barBps": 6667
+                      }
+                    ]
+                  }
                 }
               }
             }
-          }
-        ]
+          ]
+        }
       }
     },
     {
-      "type": "agent.item.completed",
       "seq": 42,
-      "item": {
-        "id": "item-rep-007",
-        "kind": "assistant_message",
-        "text": "빌드 시간이 42초에서 28초로 단축됐습니다.",
-        "genuiBlocks": [
-          {
-            "blockId": "item-rep-007:0",
-            "fenceIndex": 0,
-            "presentation": "report.v1",
-            "block": {
-              "kind": "table",
-              "title": "빌드 시간 비교",
-              "columns": [
-                "항목",
-                "값"
-              ],
-              "rows": [
-                [
-                  "변경 전",
-                  "42 초"
-                ],
-                [
-                  "변경 후",
-                  "28 초"
-                ]
-              ]
-            },
-            "a2ui": {
-              "version": "1.0",
-              "surfaceId": "item-rep-007:0",
-              "catalogId": "agentflow.a2ui.v1",
-              "root": "root",
-              "components": [
-                {
-                  "id": "root",
-                  "component": "Card",
-                  "child": "af_table_col"
-                },
-                {
-                  "id": "af_table_col",
-                  "component": "Column",
-                  "children": [
-                    "af_table_title",
-                    "af_header_row",
-                    "af_table_sep",
-                    "af_data_row_0",
-                    "af_data_row_1"
-                  ]
-                },
-                {
-                  "id": "af_table_title",
-                  "component": "Text",
-                  "text": {
-                    "@path": "/title"
-                  }
-                },
-                {
-                  "id": "af_hdr_0",
-                  "component": "Text",
-                  "text": "항목"
-                },
-                {
-                  "id": "af_hdr_1",
-                  "component": "Text",
-                  "text": "값"
-                },
-                {
-                  "id": "af_header_row",
-                  "component": "Row",
-                  "children": [
-                    "af_hdr_0",
-                    "af_hdr_1"
-                  ]
-                },
-                {
-                  "id": "af_table_sep",
-                  "component": "Divider"
-                },
-                {
-                  "id": "af_cell_0_0",
-                  "component": "Text",
-                  "text": "변경 전"
-                },
-                {
-                  "id": "af_cell_0_1",
-                  "component": "Text",
-                  "text": "42 초"
-                },
-                {
-                  "id": "af_data_row_0",
-                  "component": "Row",
-                  "children": [
-                    "af_cell_0_0",
-                    "af_cell_0_1"
-                  ]
-                },
-                {
-                  "id": "af_cell_1_0",
-                  "component": "Text",
-                  "text": "변경 후"
-                },
-                {
-                  "id": "af_cell_1_1",
-                  "component": "Text",
-                  "text": "28 초"
-                },
-                {
-                  "id": "af_data_row_1",
-                  "component": "Row",
-                  "children": [
-                    "af_cell_1_0",
-                    "af_cell_1_1"
-                  ]
-                }
-              ],
-              "dataModel": {
+      "sessionId": "session-rep-007",
+      "ts": "2026-12-26T10:15:00+09:00",
+      "type": "agent.item.completed",
+      "payload": {
+        "type": "item.completed",
+        "sessionId": "session-rep-007",
+        "threadId": "thread-rep-007",
+        "turnId": "turn-rep-007",
+        "item": {
+          "id": "item-rep-007",
+          "kind": "assistant_message",
+          "status": "completed",
+          "text": "빌드 시간이 42초에서 28초로 단축됐습니다.",
+          "genuiBlocks": [
+            {
+              "blockId": "item-rep-007:0",
+              "fenceIndex": 0,
+              "presentation": "report.v1",
+              "block": {
+                "kind": "table",
                 "title": "빌드 시간 비교",
-                "report": {
-                  "role": "comparison",
-                  "unit": "초",
-                  "barBps": [
-                    10000,
-                    6667
+                "columns": [
+                  "항목",
+                  "값"
+                ],
+                "rows": [
+                  [
+                    "변경 전",
+                    "42 초"
                   ],
-                  "source": "로컬 빌드 기록(설계 예시)",
-                  "asOf": "2026-12-26T10:15:00+09:00"
+                  [
+                    "변경 후",
+                    "28 초"
+                  ]
+                ]
+              },
+              "a2ui": {
+                "version": "1.0",
+                "surfaceId": "item-rep-007:0",
+                "catalogId": "agentflow.a2ui.v1",
+                "root": "root",
+                "components": [
+                  {
+                    "id": "root",
+                    "component": "Card",
+                    "child": "af_table_col"
+                  },
+                  {
+                    "id": "af_table_col",
+                    "component": "Column",
+                    "children": [
+                      "af_table_title",
+                      "af_header_row",
+                      "af_table_sep",
+                      "af_data_row_0",
+                      "af_data_row_1"
+                    ]
+                  },
+                  {
+                    "id": "af_table_title",
+                    "component": "Text",
+                    "text": {
+                      "@path": "/title"
+                    }
+                  },
+                  {
+                    "id": "af_hdr_0",
+                    "component": "Text",
+                    "text": "항목"
+                  },
+                  {
+                    "id": "af_hdr_1",
+                    "component": "Text",
+                    "text": "값"
+                  },
+                  {
+                    "id": "af_header_row",
+                    "component": "Row",
+                    "children": [
+                      "af_hdr_0",
+                      "af_hdr_1"
+                    ]
+                  },
+                  {
+                    "id": "af_table_sep",
+                    "component": "Divider"
+                  },
+                  {
+                    "id": "af_cell_0_0",
+                    "component": "Text",
+                    "text": "변경 전"
+                  },
+                  {
+                    "id": "af_cell_0_1",
+                    "component": "Text",
+                    "text": "42 초"
+                  },
+                  {
+                    "id": "af_data_row_0",
+                    "component": "Row",
+                    "children": [
+                      "af_cell_0_0",
+                      "af_cell_0_1"
+                    ]
+                  },
+                  {
+                    "id": "af_cell_1_0",
+                    "component": "Text",
+                    "text": "변경 후"
+                  },
+                  {
+                    "id": "af_cell_1_1",
+                    "component": "Text",
+                    "text": "28 초"
+                  },
+                  {
+                    "id": "af_data_row_1",
+                    "component": "Row",
+                    "children": [
+                      "af_cell_1_0",
+                      "af_cell_1_1"
+                    ]
+                  }
+                ],
+                "dataModel": {
+                  "title": "빌드 시간 비교",
+                  "report": {
+                    "role": "comparison",
+                    "source": "로컬 빌드 기록(설계 예시)",
+                    "asOf": "2026-12-26T10:15:00+09:00",
+                    "unit": "초",
+                    "barBps": [
+                      10000,
+                      6667
+                    ],
+                    "items": [
+                      {
+                        "label": "변경 전",
+                        "value": 42,
+                        "barBps": 10000
+                      },
+                      {
+                        "label": "변경 후",
+                        "value": 28,
+                        "barBps": 6667
+                      }
+                    ]
+                  }
                 }
               }
             }
-          }
-        ]
+          ]
+        }
       }
     }
   ],

@@ -2,7 +2,7 @@
 
 - **상태**: 채택 (Accepted). D17 S0 계약·ADR·공용 fixture 확정.
 - **날짜**: 2026-12-26
-- **기준 커밋**: `9be2fc813e`
+- **기준 커밋**: `dfe76c5ad3` (`origin/main` 대조)
 - **적용 범위**: `design/SPEC/CONTRACTS.md`(§7.4·§7.6·§26.1·§26.8·§28·§37 제5~6항), `docs/design/nara/PARTS.md`, `design/fixtures/inline-reports/v1/`, 후속 병렬 구현(서버 S1–S4, Mac M1–M2, Web W1–W3, Android A1–A2, iOS I1–I2)
 - **관련 ADR**: [`ADR-0001`](0001-coding-and-design-principles.md), [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md), [`ADR-0008`](0008-design-system-ssot-and-shared-components.md), [`ADR-0013`](0013-provider-adapter-interface-and-registry.md), [`ADR-0027`](0027-desk-capability-flags-and-fail-closed-gate.md), [`ADR-0029`](0029-end-to-end-wiring-gates.md)
 
@@ -16,21 +16,21 @@
 
 | 확인한 사실 | 근거 |
 |---|---|
-| `CONTRACTS.md` §37은 모델 출력과 서버 고정 템플릿 모두 공식 A2UI Express 원본을 쓰도록 규정한다 | `design/SPEC/CONTRACTS.md:2863` |
-| 코어 카탈로그는 공통 컴포넌트 17종, 기본 종류 6종, `catalogId: "agentflow.a2ui.v1"`, `version: "1.0"`이다 | `server-rs/crates/af-protocol/src/a2ui_express.rs:7-59` |
+| `CONTRACTS.md` §37은 모델 출력과 서버 고정 템플릿 모두 공식 A2UI Express 원본을 쓰도록 규정한다 | `design/SPEC/CONTRACTS.md` §37 |
+| 코어 카탈로그는 공통 컴포넌트 17종, 기본 종류 6종, `catalogId: "agentflow.a2ui.v1"`, `version: "1.0"`이다 | `server-rs/crates/af-protocol/src/a2ui_express.rs:7-63` |
 | 권한 화면·상태 배지·비용 계량·게이트 결과를 흉내 내는 컴포넌트와 금지 문구 목록이 이미 있다 | `server-rs/crates/af-protocol/src/a2ui_express.rs:141-199` |
 | 금지 승인 문구 검사기는 평범한 `"확인"` 단어도 포함한다 | `server-rs/crates/af-protocol/src/a2ui_express.rs:168-181` |
 | 고정 표 템플릿(`compile_table_a2ui_express`)과 진행률 템플릿(`compile_progress_group_a2ui_express`)이 이미 존재한다 | `server-rs/crates/af-protocol/src/a2ui_templates.rs:814`, `server-rs/crates/af-protocol/src/a2ui_templates.rs:1034` |
-| 세션 인라인 블록 빌더(`build_session_genui_blocks`)와 Express 컴파일러(`compile_express_source_surface`)가 존재한다 | `server-rs/crates/af-desk-server/src/session_genui.rs:602`, `server-rs/crates/af-desk-server/src/session_genui.rs:817` |
+| Express 컴파일러(`compile_express_source_surface`)와 세션 인라인 블록 빌더(`build_session_genui_blocks`)가 존재한다 | `server-rs/crates/af-desk-server/src/session_genui.rs:602`, `server-rs/crates/af-desk-server/src/session_genui.rs:817` |
 | DB 저장 시 `stamp_genui_block_ids`가 `{item_id}:{fence_index}`로 `blockId`·`surfaceId`를 찍고 `agent.item.completed` 이벤트를 발행한다 | `server-rs/crates/af-desk-db/src/write_sessions.rs:460`, `server-rs/crates/af-desk-db/src/write_sessions.rs:4492`, `server-rs/crates/af-desk-db/src/write_sessions.rs:4531` |
 | 메시지당 GenUI 블록 상한은 8개·총 256 KiB다 | `server-rs/crates/af-desk-server/src/decision_grounding_scalars.rs:9-10` |
 | 봇 GenUI 제출 경로는 `bot_approvals`에 승인 요청을 기록하고 `approvalId`를 돌려주므로 읽기 전용 보고서에 재사용할 수 없다 | `server-rs/crates/af-desk-server/src/routes_batch3/bot_genui_skills.rs:507`, `server-rs/crates/af-desk-db/src/bot_genui.rs:405` |
 | 로컬 MCP HTTP 처리기(`handle_mcp_request`)가 단일 루프백 `Host`, `Origin` 거절, bearer 토큰 인증을 강제한다 | `server-rs/crates/af-desk-server/src/mcp_http.rs:200`, `server-rs/crates/af-desk-server/src/mcp_http.rs:248` |
-| 공통 MCP 응답 봉투(`envelope_output_schema`, `ok_envelope`, `err_envelope`)가 이미 존재한다 | `server-rs/crates/af-desk-server/src/mcp_contract.rs:109-140` |
-| 일반 세션의 `TurnRequest`는 `routing: None`이며 `TurnRequest`에는 아직 보고서 MCP 첨부 필드가 없다 | `server-rs/crates/af-desk-server/src/session_runner.rs:9265`, `server-rs/crates/af-desk-server/src/providers/mod.rs:2643-2662` |
+| 공통 MCP 응답 봉투(`envelope_output_schema`, `ok_envelope`, `err_envelope`)가 이미 존재한다 | `server-rs/crates/af-desk-server/src/mcp_contract.rs:109-145` |
+| 일반 세션의 `TurnRequest`는 `routing: None`이며 `TurnRequest`에는 아직 보고서 MCP 첨부 필드가 없다 | `server-rs/crates/af-desk-server/src/session_runner.rs:9269`, `server-rs/crates/af-desk-server/src/providers/mod.rs:2643-2662` |
 | 일상 대화는 기본적으로 자동 스킬 선택이 비활성화되어 있다 | `server-rs/crates/af-desk-server/src/session_runner.rs:3323-3335` |
 | 승인·머지·보내기 확인은 앱만 그리며 AI가 조합할 수 없다 | `docs/design/nara/PARTS.md:168` |
-| 코딩 실행 완료의 유일한 진실은 `run.done`이다 | `design/SPEC/CONTRACTS.md:1650` |
+| 코딩 실행 완료의 유일한 진실은 `run.done`이다 | `design/SPEC/CONTRACTS.md` §26.1 |
 
 ## 2. 대안 비교
 
@@ -51,7 +51,7 @@
 6. **기능 표지.** `sessions.inline_reports`를 등록하되(`capabilities.schema == 1`), 같은 실제 서버로 4앱 통합 검증을 통과하기 전까지 기본값은 `disabled`로 둔다.
 7. **검사 구분.** `authority_mimicry`는 제목·권한 표시·동작 모방과 일반 데이터 셀 문구를 구분해 `"확인"` 같은 평범한 데이터 단어로 정상 보고서를 막지 않는다.
 
-상세 스키마·상한·오류 코드 11종·보안 불변식은 [`design/SPEC/CONTRACTS.md`](../../design/SPEC/CONTRACTS.md) §37 제5~6항이 정본이다. 화면 규칙은 [`docs/design/nara/PARTS.md`](../design/nara/PARTS.md), 공용 검증 데이터는 [`design/fixtures/inline-reports/v1/README.md`](../../design/fixtures/inline-reports/v1/README.md)에 둔다.
+상세 스키마·상한·오류 코드 12종·검증 우선순위·보안 불변식은 [`design/SPEC/CONTRACTS.md`](../../design/SPEC/CONTRACTS.md) §37 제5~6항이 정본이다. 화면 규칙은 [`docs/design/nara/PARTS.md`](../design/nara/PARTS.md), 공용 검증 데이터는 [`design/fixtures/inline-reports/v1/README.md`](../../design/fixtures/inline-reports/v1/README.md)에 둔다.
 
 ## 4. Class A / Class B 경계와 Unship 조건
 

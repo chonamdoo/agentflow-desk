@@ -1,6 +1,6 @@
 {
   "fixtureId": "inline-report-04-table-limits",
-  "description": "최대 6열×12행, 96자 한글 셀 상한을 만족하며 A2UI 컴포넌트 예산(128)과 입력·컴파일 바이트 상한 안에 들어오는 표",
+  "description": "최대 6열×12행, 96자 한글 셀 상한을 만족하며 A2UI 컴포넌트 예산(128)과 compact UTF-8 입력·컴파일 바이트 상한 안에 들어오는 표",
   "input": {
     "version": 1,
     "title": "최대 크기 표 경계 검증",
@@ -125,8 +125,9 @@
     }
   },
   "wire": {
+    "id": "item-rep-004",
     "kind": "assistant_message",
-    "itemId": "item-rep-004",
+    "status": "completed",
     "text": "최대 6열 12행 표와 96자 한글 셀이 본문 가로 넘침 없이 표시되는지 검증합니다.",
     "genuiBlocks": [
       {
@@ -850,8 +851,9 @@
     "rowCount": 12,
     "maxCellChars": 96,
     "componentCount": 95,
-    "inputBytes": 2566,
-    "compiledBytes": 11694,
+    "inputBytes": 2478,
+    "compiledBlockBytes": 10936,
+    "compiledBlocksBytes": 10938,
     "narrowViewportScrollOrReflow": true,
     "bodyHorizontalOverflow": false
   }

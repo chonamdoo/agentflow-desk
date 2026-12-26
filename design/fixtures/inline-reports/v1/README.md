@@ -14,12 +14,16 @@
 | `06-invalid-numbers.json` | `current > total`, `total == 0`, 음수 비교값, 중복 라벨·열 이름, 비정상 숫자, 열 개수 불일치, 빈 섹션, 미등록 키, 16 KiB 초과 거절 |
 | `07-replay.json` | 저장된 `assistant_message`와 중복 `agent.item.completed` 재생 시 단일 렌더링 및 도구 재호출 0건 |
 | `08-legacy-mixed-history.json` | 이전 결정 카드 턴과 별도 `report.v1` 턴이 함께 있는 대화 이력(MVP 단일 턴 미혼합 규칙) |
-| `09-unknown-version.json` | 미래 `presentation: "report.v2"` 및 알 수 없는 `role`의 안전한 `block.kind: "table"` 대체 표시 |
+| `09-unknown-version.json` | 미지 `presentation: "report.v2"`(유효 `role`)와 `report.v1` + 미지 `role` 2개 케이스의 안전한 `block.kind: "table"` 대체 표시 |
 
 ## 공통 규칙
 
-- 모든 정상 `report.v1` 블록은 `catalogId: "agentflow.a2ui.v1"`, `version: "1.0"`, `block.kind: "table"`을 유지한다.
-- 모든 `a2ui.components`는 `Card`, `Column`, `Row`, `Text`, `Divider`만 사용한다.
-- `report.v1` 블록은 답변 본문(`text`) **위**에 표시하며, 한 호출의 1~4개 블록을 한 보고서로 묶는다.
-- 앱은 `a2ui.dataModel.report.barBps`(0~10000 정수)를 그대로 쓰며 표 문자열을 숫자로 다시 추측하지 않는다.
+- 모든 메시지 객체(`wire`, `persistedMessage`, `items[]`)는 `AssistantMessageItem` 실제 형태(`id`, `kind: "assistant_message"`, `status: "completed"`, `text`, `genuiBlocks`)를 따른다.
+- `07-replay.json`의 `events[]`는 실제 `EventEnvelope` 형태(`seq`, `sessionId`, `ts`, `type: "agent.item.completed"`, `payload: { type: "item.completed", sessionId, threadId, turnId, item }`)를 따른다.
+- 바이트 수 필드(`inputBytes`, `compiledBlockBytes`, `compiledBlocksBytes`, `rawInputBytes`)는 모두 `serde_json::to_vec` / `JSON.stringify`와 동일한 compact UTF-8 JSON(`separators=(",", ":")`) 기준이다.
+  - `compiledBlockBytes`: 단일 블록 `genuiBlocks[0]`의 compact UTF-8 바이트 수
+  - `compiledBlocksBytes`: `genuiBlocks` 배열 전체의 compact UTF-8 바이트 수(상한 98,304)
+- 모든 정상 `report.v1` 블록은 `catalogId: "agentflow.a2ui.v1"`, `version: "1.0"`, `block.kind: "table"`을 유지하며 `a2ui.components`는 `Card`, `Column`, `Row`, `Text`, `Divider`만 사용한다.
+- `report.v1` 블록과 `presentation: "report.*"` 대체 표는 답변 본문(`text`) **위**에 표시하며, 한 호출의 1~4개 블록을 한 보고서로 묶는다.
+- 앱은 `a2ui.dataModel.report.items[]`와 `barBps[]`(0~10000 정수)만 쓰며 `block.rows` 문자열에서 숫자를 다시 추측하지 않는다.
 - 과거 대화 재생 시 도구 재호출·`bot_approvals` 생성·`af` 상태 변경은 0건이어야 한다.

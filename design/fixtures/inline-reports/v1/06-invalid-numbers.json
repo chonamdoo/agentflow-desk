@@ -193,7 +193,7 @@
     },
     {
       "caseId": "input_exceeds_16kib",
-      "rawInputBytes": 18117,
+      "rawInputBytes": 18107,
       "input": {
         "version": 1,
         "title": "크기 초과",

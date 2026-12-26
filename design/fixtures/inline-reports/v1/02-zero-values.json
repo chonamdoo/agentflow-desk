@@ -43,8 +43,9 @@
     }
   },
   "wire": {
+    "id": "item-rep-002",
     "kind": "assistant_message",
-    "itemId": "item-rep-002",
+    "status": "completed",
     "text": "모든 비교 값이 실제 0이며 기준값이 0이거나 없는 항목의 증감률은 계산하지 않았습니다.",
     "genuiBlocks": [
       {
@@ -58,18 +59,21 @@
             "지표",
             "값",
             "기준값",
-            "차이"
+            "차이",
+            "증감률"
           ],
           "rows": [
             [
               "오류 건수",
               "0 건",
               "0 건",
-              "0 건"
+              "0 건",
+              "—"
             ],
             [
               "신규 대기",
               "0 건",
+              "—",
               "—",
               "—"
             ]
@@ -125,13 +129,19 @@
               "text": "차이"
             },
             {
+              "id": "af_hdr_4",
+              "component": "Text",
+              "text": "증감률"
+            },
+            {
               "id": "af_header_row",
               "component": "Row",
               "children": [
                 "af_hdr_0",
                 "af_hdr_1",
                 "af_hdr_2",
-                "af_hdr_3"
+                "af_hdr_3",
+                "af_hdr_4"
               ]
             },
             {
@@ -159,13 +169,19 @@
               "text": "0 건"
             },
             {
+              "id": "af_cell_0_4",
+              "component": "Text",
+              "text": "—"
+            },
+            {
               "id": "af_data_row_0",
               "component": "Row",
               "children": [
                 "af_cell_0_0",
                 "af_cell_0_1",
                 "af_cell_0_2",
-                "af_cell_0_3"
+                "af_cell_0_3",
+                "af_cell_0_4"
               ]
             },
             {
@@ -189,13 +205,19 @@
               "text": "—"
             },
             {
+              "id": "af_cell_1_4",
+              "component": "Text",
+              "text": "—"
+            },
+            {
               "id": "af_data_row_1",
               "component": "Row",
               "children": [
                 "af_cell_1_0",
                 "af_cell_1_1",
                 "af_cell_1_2",
-                "af_cell_1_3"
+                "af_cell_1_3",
+                "af_cell_1_4"
               ]
             }
           ],
@@ -336,12 +358,24 @@
             "title": "재시도 횟수 비교",
             "report": {
               "role": "comparison",
+              "source": "빈 대기열 기준 측정(설계 예시)",
               "unit": "회",
               "barBps": [
                 0,
                 0
               ],
-              "source": "빈 대기열 기준 측정(설계 예시)"
+              "items": [
+                {
+                  "label": "오전",
+                  "value": 0,
+                  "barBps": 0
+                },
+                {
+                  "label": "오후",
+                  "value": 0,
+                  "barBps": 0
+                }
+              ]
             }
           }
         }

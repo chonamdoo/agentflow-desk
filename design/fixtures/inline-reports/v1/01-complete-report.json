@@ -71,8 +71,9 @@
     }
   },
   "wire": {
+    "id": "item-rep-001",
     "kind": "assistant_message",
-    "itemId": "item-rep-001",
+    "status": "completed",
     "text": "응답 시간이 120 ms에서 80 ms로 줄었고, 검증 항목은 8개 중 6개를 마쳤습니다.",
     "genuiBlocks": [
       {
@@ -390,13 +391,25 @@
             "title": "응답 시간 비교",
             "report": {
               "role": "comparison",
+              "source": "동일 조건의 회귀 시험(설계 예시)",
+              "asOf": "2026-12-26T10:00:00+09:00",
               "unit": "ms",
               "barBps": [
                 10000,
                 6667
               ],
-              "source": "동일 조건의 회귀 시험(설계 예시)",
-              "asOf": "2026-12-26T10:00:00+09:00"
+              "items": [
+                {
+                  "label": "변경 전",
+                  "value": 120,
+                  "barBps": 10000
+                },
+                {
+                  "label": "변경 후",
+                  "value": 80,
+                  "barBps": 6667
+                }
+              ]
             }
           }
         }
@@ -407,7 +420,7 @@
         "presentation": "report.v1",
         "block": {
           "kind": "table",
-          "title": "검증 진행률",
+          "title": "성능 개선 중간보고 — 진행률",
           "columns": [
             "항목",
             "진행"
@@ -489,9 +502,11 @@
             }
           ],
           "dataModel": {
-            "title": "검증 진행률",
+            "title": "성능 개선 중간보고 — 진행률",
             "report": {
               "role": "progress",
+              "source": "동일 조건의 회귀 시험(설계 예시)",
+              "asOf": "2026-12-26T10:00:00+09:00",
               "barBps": [
                 7500
               ],
@@ -504,9 +519,7 @@
                   "display": "6/8 · 75%",
                   "isComplete": false
                 }
-              ],
-              "source": "동일 조건의 회귀 시험(설계 예시)",
-              "asOf": "2026-12-26T10:00:00+09:00"
+              ]
             }
           }
         }
@@ -517,7 +530,7 @@
         "presentation": "report.v1",
         "block": {
           "kind": "table",
-          "title": "세부 비교표",
+          "title": "성능 개선 중간보고 — 세부 표",
           "columns": [
             "항목",
             "변경 전",
@@ -643,7 +656,7 @@
             }
           ],
           "dataModel": {
-            "title": "세부 비교표",
+            "title": "성능 개선 중간보고 — 세부 표",
             "report": {
               "role": "table",
               "source": "동일 조건의 회귀 시험(설계 예시)",
