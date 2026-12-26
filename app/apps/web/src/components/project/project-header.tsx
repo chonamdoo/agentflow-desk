@@ -41,7 +41,6 @@ export function ProjectShellFallbackHeader({
   loading = false,
   title,
 }: {
-  readonly isPhone: boolean;
   readonly loading?: boolean;
   readonly title?: string;
 }) {

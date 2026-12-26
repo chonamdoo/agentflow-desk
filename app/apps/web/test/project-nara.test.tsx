@@ -453,16 +453,6 @@ describe("Project page Nara layout (#3330)", () => {
         githubLoading={false}
         githubError={false}
         automations={[]}
-        scheduled={[
-          {
-            automationId: "auto-1",
-            name: "일간 점검",
-            projectId: PROJ_ID,
-            at: "2026-12-26T00:00:00.000Z",
-            workKey: "auto:1",
-            skipped: false,
-          },
-        ]}
         onOpenGithub={() => undefined}
       />,
       createMockClient(),

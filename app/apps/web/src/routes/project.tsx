@@ -589,7 +589,7 @@ export function ProjectPage({
   if (!data && (isError || errorUpdateCount > 0)) {
     return (
       <div className="flex min-h-0 flex-1 flex-col" data-testid="project-load-error-view">
-        <ProjectShellFallbackHeader isPhone={phone} title={t("project.loadErrorTitle")} />
+        <ProjectShellFallbackHeader title={t("project.loadErrorTitle")} />
         <div className="mx-auto flex w-full max-w-6xl flex-1 flex-col justify-center gap-[var(--s4u)] px-[var(--s4u)] py-[var(--s6u)] md:px-[var(--s6u)]">
           <QueryErrorAlert
             testId="project-load-error"
@@ -622,7 +622,7 @@ export function ProjectPage({
         aria-busy="true"
         aria-label={t("project.loading")}
       >
-        <ProjectShellFallbackHeader isPhone={phone} loading />
+        <ProjectShellFallbackHeader loading />
         <div className="mx-auto w-full max-w-6xl flex-1 space-y-[var(--s4u)] px-[var(--s4u)] py-[var(--s6u)] md:px-[var(--s6u)]">
           <RowSkeleton count={4} />
         </div>
@@ -632,7 +632,7 @@ export function ProjectPage({
   if (!project) {
     return (
       <div className="flex min-h-0 flex-1 flex-col" data-testid="project-not-found">
-        <ProjectShellFallbackHeader isPhone={phone} title={t("nav.projects")} />
+        <ProjectShellFallbackHeader title={t("nav.projects")} />
         <EmptyState
           icon={<FolderX />}
           title={t("newSession.notFoundTitle")}
@@ -694,7 +694,6 @@ export function ProjectPage({
   const projectAutomations = data.automations.filter(
     (item) => item.target.type === "project" && item.target.projectId === projectId,
   );
-  const projectScheduled = data.scheduled.filter((item) => item.projectId === projectId);
 
   const handleSelectRun = (runId: string | null, trigger?: TaskDetailTrigger) => {
     if (!runId) {
@@ -753,7 +752,11 @@ export function ProjectPage({
         needsDiagnostics={needsDiagnostics}
         diagnostics={diagnostics}
         stateRootMismatch={stateRootMismatch}
-        onOpenWork={() => go({ tab: "settings" })}
+        onOpenWork={() => {
+          setProjectWorkSection(projectId, "issues");
+          setWorkSection("issues");
+          go({ tab: "work" });
+        }}
         onToggleSettings={() => go(isSettingsView ? {} : { tab: "settings" })}
         onOpenMore={() => setMoreOpen(true)}
         onOpenScopeDetails={() => setMoreOpen(true)}
@@ -1095,7 +1098,6 @@ export function ProjectPage({
                         }
                         githubError={openIssuesCountQuery.isError || openPrsCountQuery.isError}
                         automations={projectAutomations}
-                        scheduled={projectScheduled}
                         onOpenGithub={() => handleWorkSectionChange("issues")}
                       />
                       <NowNext work={work} projectId={projectId} titleOf={titleOf} />
@@ -1117,7 +1119,7 @@ export function ProjectPage({
                     <ProjectAssetsSection
                       project={project}
                       onOpenSettings={() => go({ tab: "settings" })}
-                      onOpenWork={() => go({ tab: "settings" })}
+                      onOpenIssues={() => handleWorkSectionChange("issues")}
                     />
 
                     <ProjectMoreSection

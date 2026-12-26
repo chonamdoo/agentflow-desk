@@ -1,12 +1,5 @@
-import {
-  type AfCard,
-  type Automation,
-  type InboxItem,
-  isKnownInboxItemKind,
-  type Project,
-  type ScheduledRun,
-  type Session,
-} from "@codeden/contracts";
+import type { AfCard, Automation, InboxItem, Project, Session } from "@codeden/contracts";
+import { isKnownInboxItemKind } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import {
   AlertOctagon,
@@ -337,7 +330,6 @@ export function ProjectWorkSummaryRows({
   readonly githubLoading: boolean;
   readonly githubError: boolean;
   readonly automations: readonly Automation[];
-  readonly scheduled?: readonly ScheduledRun[];
   readonly onOpenGithub: () => void;
 }) {
   const { t } = useI18n();
@@ -428,10 +420,11 @@ export function ProjectWorkSummaryRows({
 export function ProjectAssetsSection({
   project,
   onOpenSettings,
+  onOpenIssues,
 }: {
   readonly project: Project;
   readonly onOpenSettings: () => void;
-  readonly onOpenWork?: () => void;
+  readonly onOpenIssues: () => void;
 }) {
   const { t } = useI18n();
 
@@ -467,7 +460,7 @@ export function ProjectAssetsSection({
                 {project.remoteWarning && (
                   <button
                     type="button"
-                    onClick={onOpenSettings}
+                    onClick={onOpenIssues}
                     title={t("project.remoteMissingTitle")}
                     aria-label={t("project.remoteMissingAria")}
                     className="inline-flex items-center text-[var(--needs)] hover:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)]"
@@ -535,7 +528,7 @@ function buildScopeKeyValues(
   return items;
 }
 
-export function ProjectScopeDetailBlock({
+function ProjectScopeDetailBlock({
   info,
   status,
   stateRootMismatch,
