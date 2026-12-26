@@ -789,7 +789,12 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
             profileStore: profileStore
         )
 
+        XCTAssertFalse(viewModel.hasAttemptedConnect)
+        XCTAssertEqual(BotLiveRunView.connection(viewModel.sessionState.connectionStatus, hasAttemptedConnect: viewModel.hasAttemptedConnect), .connecting)
+
         viewModel.connect(botId: "b1", runId: nil)
+        XCTAssertTrue(viewModel.hasAttemptedConnect)
+        XCTAssertEqual(viewModel.sessionState.connectionStatus, .connecting)
         try await waitUntil { sseClient.isSubscribed && wsClient.isSubscribed }
 
         sseClient.emit(.status(.connected))

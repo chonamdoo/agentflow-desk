@@ -23,6 +23,7 @@ public struct InboxState: Sendable, Equatable {
     public fileprivate(set) var resolvedDecisions: [String: ApprovalResolution] = [:]
     public fileprivate(set) var resolvedSources: [String: ApprovalSource] = [:]
     public fileprivate(set) var resolvedOrder: [String] = []
+    public fileprivate(set) var refusalOrder: [String] = []
     public fileprivate(set) var submissionKeys: [String: ApprovalDraftKey] = [:]
     public fileprivate(set) var submissionSources: [String: ApprovalSource] = [:]
     public fileprivate(set) var submissionAttempts: [String: Int] = [:]
@@ -44,6 +45,7 @@ public struct InboxState: Sendable, Equatable {
 
     public static let resolvedMessageLimit = 20
     public static let denialDraftLimit = 20
+    public static let settledRefusalLimit = 20
 
     public init(
         approvals: [ApprovalRequest] = [],
@@ -118,11 +120,31 @@ public struct InboxState: Sendable, Equatable {
         denialDrafts = denialDrafts.filter { kept.contains($0.key) }
     }
 
+    internal mutating func setRefusal(_ refusal: ApprovalRefusal?, for approvalId: String) {
+        refusalOrder.removeAll { $0 == approvalId }
+        refusals[approvalId] = refusal
+        if refusal != nil { refusalOrder.append(approvalId) }
+    }
+
+    fileprivate mutating func retainRefusals(liveIds: Set<String>, settledCodes: Set<String>) {
+        let surviving = refusals.filter {
+            liveIds.contains($0.key) || settledCodes.contains($0.value.code)
+        }
+        var order = refusalOrder.filter { surviving[$0] != nil }
+        for id in surviving.keys.sorted() where !order.contains(id) {
+            order.append(id)
+        }
+        let dropped = Set(order.filter { !liveIds.contains($0) }.dropLast(Self.settledRefusalLimit))
+        refusalOrder = order.filter { !dropped.contains($0) }
+        let kept = Set(refusalOrder)
+        refusals = surviving.filter { kept.contains($0.key) }
+    }
+
     fileprivate mutating func forgetOutcome(_ approvalId: String) {
         acceptedMessages[approvalId] = nil
         acceptedDecisions[approvalId] = nil
         acceptedSources[approvalId] = nil
-        refusals[approvalId] = nil
+        setRefusal(nil, for: approvalId)
         decisionErrors[approvalId] = nil
         outcomeKeys[approvalId] = nil
         resolvedMessages[approvalId] = nil
@@ -260,7 +282,7 @@ public struct InboxReducer: MviReducer {
             next.outcomeKeys[approvalId] = key
             next.decisionErrors.removeValue(forKey: approvalId)
             next.refusalBanner = nil
-            next.refusals[approvalId] = nil
+            next.setRefusal(nil, for: approvalId)
             next.errorMessage = nil
             return ReduceResult(
                 state: next,
@@ -282,14 +304,14 @@ public struct InboxReducer: MviReducer {
             if let send = OutboundSendReducer.decided(&next, outcome: outcome) { return send }
             if let refusalCode = outcome.refusalCode {
                 next.refusalBanner = "[\(refusalCode)] \(outcome.message)"
-                next.refusals[key.requestId] = ApprovalRefusal(code: refusalCode, message: outcome.message)
+                next.setRefusal(ApprovalRefusal(code: refusalCode, message: outcome.message), for: key.requestId)
                 if Self.settledElsewhereCodes.contains(refusalCode) {
                     let fetch = next.fetchApprovals()
                     return ReduceResult(state: next, effects: [fetch])
                 }
                 return ReduceResult(state: next)
             }
-            next.refusals[key.requestId] = nil
+            next.setRefusal(nil, for: key.requestId)
             next.acceptedMessages[key.requestId] = outcome.message
             next.acceptedDecisions[key.requestId] = outcome.decision
             next.acceptedSources[key.requestId] = submittedSource
@@ -369,9 +391,7 @@ public struct InboxReducer: MviReducer {
         next.settleResolved(liveIds: liveIds)
         let confirmed = OutboundSendReducer.loaded(&next)
         next.retainDenialDrafts(liveKeys: liveDraftKeys, liveIds: liveIds)
-        next.refusals = next.refusals.filter {
-            liveIds.contains($0.key) || Self.settledElsewhereCodes.contains($0.value.code)
-        }
+        next.retainRefusals(liveIds: liveIds, settledCodes: Self.settledElsewhereCodes)
         next.pruneOutcomeKeys()
         if let selected = next.selectedApprovalId,
            !next.approvals.contains(where: { $0.id == selected }) {
@@ -4549,12 +4569,14 @@ public struct ProjectSessionReducer: MviReducer {
             next.liveProgressLabel = nil
             next.turnStartedAt = nil
             next.hasPendingResync = false
+            next.followups = nil
+            next.followupIndex = 0
             next.errorMessage = "다른 기기에서 이 대화가 삭제되었습니다."
             Self.stripAndExpireSubagentControls(in: &next)
             return ReduceResult(state: next)
 
         case .realtimeFollowupsUpdated(let eventSessionId, let followups):
-            guard !next.sessionId.isEmpty, next.sessionId == eventSessionId else {
+            guard !next.sessionId.isEmpty, next.sessionId == eventSessionId, !next.isDeleted else {
                 return ReduceResult(state: next)
             }
             next.isRealtimeConnected = true

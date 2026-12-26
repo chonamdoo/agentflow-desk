@@ -938,7 +938,7 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertTrue(standardScreen.isEnabled("session-archive-need-1"))
         XCTAssertNotNil(standardScreen.element("session-rename-run-1"))
         XCTAssertNotNil(standardScreen.element("session-archive-run-1"))
-        XCTAssertFalse(standardScreen.isEnabled("session-archive-run-1"))
+        XCTAssertTrue(standardScreen.isEnabled("session-archive-run-1"))
         XCTAssertNotNil(standardScreen.element("session-rename-idle-1"))
         XCTAssertNotNil(standardScreen.element("session-archive-idle-1"))
         XCTAssertTrue(standardScreen.isEnabled("session-archive-idle-1"))

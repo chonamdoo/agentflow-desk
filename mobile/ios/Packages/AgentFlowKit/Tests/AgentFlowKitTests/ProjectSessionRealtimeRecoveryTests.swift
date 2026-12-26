@@ -1144,11 +1144,53 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
             intent: .open(sessionId: sessionId, projectName: "P1", cachedSession: nil)
         ).state
         deletedState = reducer.reduce(state: deletedState, intent: .updateComposer("삭제 전 초안")).state
+        deletedState = reducer.reduce(
+            state: deletedState,
+            intent: .realtimeFollowupsUpdated(
+                sessionId: sessionId,
+                followups: SessionFollowups(
+                    itemId: "f-1",
+                    suggestions: [FollowupSuggestion(prompt: "이어서 점검해 줘")]
+                )
+            )
+        ).state
+        XCTAssertNotNil(deletedState.followups)
         deletedState = reducer.reduce(state: deletedState, intent: .realtimeDeleted(sessionId: sessionId)).state
         XCTAssertTrue(deletedState.isDeleted)
+        XCTAssertNil(deletedState.followups)
+        XCTAssertEqual(deletedState.followupIndex, 0)
+        deletedState = reducer.reduce(
+            state: deletedState,
+            intent: .realtimeFollowupsUpdated(
+                sessionId: sessionId,
+                followups: SessionFollowups(
+                    itemId: "f-2",
+                    suggestions: [FollowupSuggestion(prompt: "늦게 온 추천")]
+                )
+            )
+        ).state
+        XCTAssertNil(deletedState.followups)
         let blockedDeleted = reducer.reduce(state: deletedState, intent: .sendMessage)
         XCTAssertTrue(blockedDeleted.effects.isEmpty)
         XCTAssertEqual(blockedDeleted.state.composerText, "삭제 전 초안")
         XCTAssertNotNil(blockedDeleted.state.errorMessage)
+    }
+
+    func testSideChatBannerPrioritizesUnavailableMessageOverStaleError() {
+        let prioritized = ProjectSessionView.sideChatBanner(
+            unavailableMessage: "지금 연결 상태나 권한에서는 곁가지 질문을 시작할 수 없어요.",
+            sideChatError: "이전 전송 오류"
+        )
+        XCTAssertEqual(prioritized?.title, "곁가지 질문을 시작할 수 없어요")
+        XCTAssertEqual(prioritized?.detail, "지금 연결 상태나 권한에서는 곁가지 질문을 시작할 수 없어요.")
+        XCTAssertEqual(prioritized?.identifier, "session-side-chat-unavailable")
+
+        let errorOnly = ProjectSessionView.sideChatBanner(
+            unavailableMessage: nil,
+            sideChatError: "이전 전송 오류"
+        )
+        XCTAssertEqual(errorOnly?.title, "곁가지 질문을 보내지 못했어요")
+        XCTAssertEqual(errorOnly?.detail, "이전 전송 오류")
+        XCTAssertNil(errorOnly?.identifier)
     }
 }

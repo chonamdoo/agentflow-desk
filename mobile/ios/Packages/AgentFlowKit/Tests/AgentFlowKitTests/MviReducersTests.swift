@@ -1273,6 +1273,87 @@ final class MviReducersTests: XCTestCase {
         }
     }
 
+    func testInboxReducerCapsSettledElsewhereRefusalsAtTwentyWhileKeepingLiveRefusals() {
+        let reducer = InboxReducer()
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        func makeApproval(_ id: String) -> ApprovalRequest {
+            ApprovalRequest(
+                id: id,
+                cardId: "card:\(id)",
+                source: .botApproval,
+                botId: "bot-1",
+                botName: "Helper",
+                runId: "run-\(id)",
+                actionId: "act-\(id)",
+                actionClass: .writeExternal,
+                title: "Approve \(id)",
+                authorityTool: "send",
+                authorityTarget: "target",
+                payloadSha256: String(repeating: "a", count: 64),
+                botExplanation: "Check",
+                reversible: false,
+                tainted: false,
+                policyEpoch: 1,
+                createdAt: baseDate,
+                expiresAt: baseDate.addingTimeInterval(600)
+            )
+        }
+
+        var state = InboxState()
+        for index in 1...25 {
+            let approval = makeApproval("settled-\(index)")
+            state = reducer.reduce(state: state, intent: .loaded([approval], generation: state.loadGeneration)).state
+            let decide = reducer.reduce(state: state, intent: .decide(approvalId: approval.id, decision: .approve))
+            state = decide.state
+            state = reducer.reduce(
+                state: state,
+                intent: .decisionSubmitted(
+                    ApprovalOutcome(
+                        approvalId: approval.id,
+                        decision: .approve,
+                        acceptedByServer: false,
+                        refusalCode: "approval_already_consumed",
+                        message: "already consumed"
+                    ),
+                    key: ApprovalDraftKey(approval: approval),
+                    connection: 0,
+                    attempt: index
+                )
+            ).state
+            state = reducer.reduce(state: state, intent: .loaded([], generation: state.loadGeneration)).state
+        }
+
+        XCTAssertEqual(state.refusals.count, InboxState.settledRefusalLimit)
+        for index in 1...5 {
+            XCTAssertNil(state.refusals["settled-\(index)"])
+        }
+        for index in 6...25 {
+            XCTAssertEqual(state.refusals["settled-\(index)"]?.code, "approval_already_consumed")
+        }
+
+        let liveApproval = makeApproval("live-1")
+        state = reducer.reduce(state: state, intent: .loaded([liveApproval], generation: state.loadGeneration)).state
+        state = reducer.reduce(state: state, intent: .decide(approvalId: liveApproval.id, decision: .approve)).state
+        state = reducer.reduce(
+            state: state,
+            intent: .decisionSubmitted(
+                ApprovalOutcome(
+                    approvalId: liveApproval.id,
+                    decision: .approve,
+                    acceptedByServer: false,
+                    refusalCode: "busy",
+                    message: "busy"
+                ),
+                key: ApprovalDraftKey(approval: liveApproval),
+                connection: 0,
+                attempt: 26
+            )
+        ).state
+        state = reducer.reduce(state: state, intent: .loaded([liveApproval], generation: state.loadGeneration)).state
+        XCTAssertEqual(state.refusals[liveApproval.id]?.code, "busy")
+        XCTAssertEqual(state.refusals.count, InboxState.settledRefusalLimit + 1)
+    }
+
     @MainActor
     func testCaptureSkillScriptApprovalDetailAtNarrowWidths() throws {
         #if canImport(AppKit)

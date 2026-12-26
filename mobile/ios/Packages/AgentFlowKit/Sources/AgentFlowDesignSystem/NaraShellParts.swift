@@ -687,6 +687,7 @@ public struct NaraNote: View {
     private let actionTitle: String?
     private let actionIdentifier: String?
     private let onAction: (() -> Void)?
+    private let customAction: AnyView?
     private let onDismiss: (() -> Void)?
 
     public init(
@@ -706,6 +707,26 @@ public struct NaraNote: View {
         self.actionTitle = actionTitle
         self.actionIdentifier = actionIdentifier
         self.onAction = onAction
+        self.customAction = nil
+        self.onDismiss = onDismiss
+    }
+
+    public init<Action: View>(
+        message: String,
+        reason: String? = nil,
+        tone: NaraNoteTone = .neutral,
+        systemImage: String? = nil,
+        onDismiss: (() -> Void)? = nil,
+        @ViewBuilder action: () -> Action
+    ) {
+        self.message = message
+        self.reason = reason
+        self.tone = tone
+        self.systemImage = systemImage
+        self.actionTitle = nil
+        self.actionIdentifier = nil
+        self.onAction = nil
+        self.customAction = AnyView(action())
         self.onDismiss = onDismiss
     }
 
@@ -749,7 +770,9 @@ public struct NaraNote: View {
                 }
                 Spacer(minLength: 0)
             }
-            if let actionTitle, let onAction {
+            if let customAction {
+                customAction
+            } else if let actionTitle, let onAction {
                 actionButton(actionTitle, palette: palette, action: onAction)
             }
             if let onDismiss {
