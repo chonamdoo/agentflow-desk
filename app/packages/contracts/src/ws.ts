@@ -282,6 +282,7 @@ export const SnapshotProviderCapabilities = z.looseObject({
   afCodingDelegation: z.boolean().optional(),
   af_coding_delegation: z.boolean().optional(),
   readOnly: z.boolean().optional(),
+  mcpSse: z.boolean().optional(),
 });
 export type SnapshotProviderCapabilities = z.infer<typeof SnapshotProviderCapabilities>;
 
@@ -290,6 +291,7 @@ export type SubagentFormat = z.infer<typeof SubagentFormat>;
 
 export const SnapshotProviderDescriptor = z.looseObject({
   id: z.string().min(1),
+  botBindingHarness: z.string().optional(),
   displayName: z.string().optional(),
   loginDeferredToSession: z.boolean().optional(),
   aliases: z.array(z.string()).optional(),

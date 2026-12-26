@@ -5,6 +5,8 @@ import { HooksList } from "@/components/agents/hooks-list";
 import { McpServerDialog } from "@/components/agents/mcp-server-dialog";
 import { McpServers } from "@/components/agents/mcp-servers";
 import { NewConfigFileDialog } from "@/components/agents/new-config-file-dialog";
+import { bindingHarnessChoices } from "@/components/bots/bot-binding-harness";
+import { ConnectorCatalog } from "@/components/channels/connector-catalog";
 import { McpInstallDrawer } from "@/components/mcp-marketplace/McpInstallDrawer";
 import { SetupChecklist } from "@/components/setup/checklist";
 import { createHttpClient } from "@/lib/api/http-client";
@@ -306,6 +308,119 @@ describe("screens follow the server's provider list", () => {
         ?.state,
     ).toBe("ok");
     expect(getSetupStatus).toHaveBeenCalledTimes(3);
+  });
+
+  it("drives botBindingHarness, mcpSse, and sdkRequired from server descriptors for aurora", async () => {
+    const auroraDescriptor: SnapshotProviderDescriptor = {
+      id: "aurora",
+      botBindingHarness: "aurora-agent",
+      displayName: "Aurora",
+      loginCommand: "aurora login",
+      capabilities: { readOnly: true, mcpSse: true },
+    };
+    const choices = bindingHarnessChoices(["ollama", "http-media"], [auroraDescriptor]);
+    expect(choices.find((entry) => entry.harness === "aurora-agent")).toMatchObject({
+      harness: "aurora-agent",
+      label: "Aurora",
+      authMode: "host_cli_login",
+    });
+
+    const base = await registryClient();
+    const snapshot = await base.getSnapshot();
+    const auroraStatus = parseSetupStatus({
+      checkedAt: "2026-12-23T00:00:00.000Z",
+      setupCompleted: false,
+      ready: true,
+      warnings: [],
+      checks: [
+        {
+          id: "aurora",
+          label: "Aurora",
+          state: "ok",
+          installed: true,
+          sdkRequired: true,
+          message: "ready",
+        },
+        {
+          id: "claude",
+          label: "Claude",
+          state: "ok",
+          installed: true,
+          sdkRequired: false,
+          message: "ready",
+        },
+      ],
+    });
+    const auroraClient = {
+      ...base,
+      getSetupStatus: async () => auroraStatus,
+      getSnapshot: async () => ({ ...snapshot, providers: [auroraDescriptor] }),
+    };
+
+    renderWithClient(
+      <>
+        <McpServerDialog
+          open
+          onOpenChange={() => {}}
+          projectId={null}
+          editing={null}
+          onSaved={() => {}}
+        />
+        <ConnectorCatalog />
+        <SetupChecklist />
+      </>,
+      auroraClient,
+    );
+    expect(await screen.findByRole("button", { name: "SSE" })).toBeTruthy();
+    const checklist = await screen.findByTestId("setup-checklist");
+    const auroraRow = checklist.querySelector('[data-check="aurora"]');
+    const claudeRow = checklist.querySelector('[data-check="claude"]');
+    expect(auroraRow).not.toBeNull();
+    expect(claudeRow).not.toBeNull();
+    await waitFor(() => {
+      expect(checklist.querySelectorAll('[data-check="claude-sdk"]')).toHaveLength(1);
+    });
+    expect(auroraRow?.nextElementSibling?.getAttribute("data-check")).toBe("claude-sdk");
+    expect(claudeRow?.nextElementSibling?.getAttribute("data-check")).not.toBe("claude-sdk");
+    fireEvent.click(await screen.findByTestId("catalog-mcp-preset-btn-remote-sse"));
+    const sseSelect = (await screen.findByTestId(
+      "catalog-mcp-provider-select",
+    )) as HTMLSelectElement;
+    expect(Array.from(sseSelect.options).map((opt) => opt.value)).toEqual(["aurora"]);
+  });
+
+  it("disables SSE save and explains why when no provider supports mcpSse", async () => {
+    const base = await registryClient();
+    const snapshot = await base.getSnapshot();
+    const upsertMcp = vi.spyOn(base.agentConfig, "upsertMcp");
+    const client = {
+      ...base,
+      getSnapshot: async () => ({
+        ...snapshot,
+        providers: [
+          {
+            id: "aurora",
+            displayName: "Aurora",
+            loginCommand: "aurora login",
+            capabilities: { readOnly: true, mcpSse: false },
+          },
+        ],
+      }),
+    };
+
+    renderWithClient(<ConnectorCatalog />, client);
+    fireEvent.click(await screen.findByTestId("catalog-mcp-preset-btn-remote-sse"));
+    const notice = await screen.findByTestId("catalog-mcp-sse-unsupported");
+    expect(notice.textContent).toMatch(/SSE/);
+    const sseSelect = (await screen.findByTestId(
+      "catalog-mcp-provider-select",
+    )) as HTMLSelectElement;
+    expect(sseSelect.disabled).toBe(true);
+    expect(Array.from(sseSelect.options)).toHaveLength(0);
+    const saveBtn = (await screen.findByTestId("catalog-mcp-save-btn")) as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(true);
+    fireEvent.click(saveBtn);
+    expect(upsertMcp).not.toHaveBeenCalled();
   });
 
   it("renders server provider display names dynamically in agent config screens", async () => {
