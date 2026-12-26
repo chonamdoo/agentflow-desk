@@ -80,7 +80,7 @@ test.describe("project-add tools.lock.json remediation", () => {
 
       const origin = new URL(server.launchUrl).origin;
       const dialog = await openAddProjectDialog(page, server);
-      const folderInput = dialog.getByLabel("Folder path");
+      const folderInput = dialog.getByLabel(/^(Folder path|폴더 경로)$/);
       await folderInput.fill(server.repo);
       await folderInput.press("Enter");
       await dialog.getByTestId("add-project-submit").click();
@@ -110,7 +110,7 @@ test.describe("project-add tools.lock.json remediation", () => {
       installProjectionWritingAfStub(server);
       const origin = new URL(server.launchUrl).origin;
       const dialog = await openAddProjectDialog(page, server);
-      const folderInput = dialog.getByLabel("Folder path");
+      const folderInput = dialog.getByLabel(/^(Folder path|폴더 경로)$/);
       await folderInput.fill(server.repo);
       await folderInput.press("Enter");
       await dialog.getByTestId("add-project-submit").click();

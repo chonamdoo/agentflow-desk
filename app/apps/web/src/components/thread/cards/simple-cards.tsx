@@ -450,6 +450,7 @@ function PlainErrorCard({
   pending: boolean;
   onRetry: () => void;
 }) {
+  const { t } = useI18n();
   return (
     <div className="rounded-xl border border-status-failed/30 bg-status-failed/[0.06] px-3.5 py-3">
       <div className="flex items-start gap-2.5">
@@ -466,7 +467,7 @@ function PlainErrorCard({
         </div>
         {item.error.retryable && (
           <Button size="xs" variant="outline" onClick={onRetry} disabled={pending}>
-            <RotateCcw /> Retry
+            <RotateCcw /> {t("update.retry")}
           </Button>
         )}
       </div>
