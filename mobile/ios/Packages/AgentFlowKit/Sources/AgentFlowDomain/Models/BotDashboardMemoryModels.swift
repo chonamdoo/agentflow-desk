@@ -1899,7 +1899,7 @@ public enum BotDashboardMemoryPolicy {
         isConnected: Bool
     ) -> String? {
         if !isConnected {
-            return "Desk에 연결되어 있지 않아 조회만 가능합니다."
+            return "Nara에 연결되어 있지 않아 조회만 가능합니다."
         }
         if estopActive {
             return "전체 정지 상태에서는 변경할 수 없습니다."

@@ -218,7 +218,7 @@ public struct EvidenceListView: View {
                 LazyVStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     if connection.state.activeProfile == nil {
                         EmptyStateCard(
-                            title: "연결된 Desk가 없습니다",
+                            title: "연결된 Nara가 없습니다",
                             detail: "기기를 연결하면 등록된 프로젝트와 작업 · PR 변경 내용을 볼 수 있습니다.",
                             actionTitle: "기기 연결",
                             action: onPair
@@ -282,7 +282,7 @@ public struct EvidenceListView: View {
                         if (activeSelection == nil ? projectItems.isEmpty && trimmedQuery.isEmpty : selectedProject == nil) && visibleRuns.isEmpty {
                             EmptyStateCard(
                                 title: "등록된 프로젝트나 진행 중인 작업이 없습니다",
-                                detail: "프로젝트 선택에서 추가를 누르면 연결된 Desk의 저장소를 등록할 수 있습니다."
+                                detail: "프로젝트 선택에서 추가를 누르면 연결된 Nara의 저장소를 등록할 수 있습니다."
                             )
                         }
 

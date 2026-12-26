@@ -69,9 +69,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleDisplayName</key>
-  <string>AgentFlow</string>
+  <string>Nara</string>
   <key>CFBundleName</key>
-  <string>AgentFlow</string>
+  <string>Nara</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -189,9 +189,9 @@ if [ -f "$COMPUTER_USE_PKG_DIR/Package.swift" ] && command -v swift >/dev/null 2
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleDisplayName</key>
-  <string>AgentFlow Computer Use</string>
+  <string>Nara Computer Use</string>
   <key>CFBundleName</key>
-  <string>AgentFlowComputerUse</string>
+  <string>Nara Computer Use</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>

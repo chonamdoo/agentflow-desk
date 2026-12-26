@@ -692,7 +692,7 @@ async fn handle_channels(
             if let Err((st, code, msg)) = require_local_pairing_ingress(
                 ctx.ingress_mode,
                 ctx.actor,
-                "Channel pairing request must be initiated via a local Desk owner session",
+                "Channel pairing request must be initiated via a local Nara owner session",
             ) {
                 return Some(ctx.err(st, code, &msg));
             }
@@ -775,7 +775,7 @@ async fn handle_channels(
             if let Err((st, code, msg)) = require_local_pairing_ingress(
                 ctx.ingress_mode,
                 ctx.actor,
-                "Channel pairing must be confirmed interactively via a local Desk session",
+                "Channel pairing must be confirmed interactively via a local Nara session",
             ) {
                 return Some(ctx.err(st, code, &msg));
             }
@@ -905,7 +905,7 @@ async fn handle_channels(
         if let Err((st, code, msg)) = require_local_pairing_ingress(
             ctx.ingress_mode,
             ctx.actor,
-            "Channel pairing revocation requires a local Desk session",
+            "Channel pairing revocation requires a local Nara session",
         ) {
             return Some(ctx.err(st, code, &msg));
         }
@@ -946,7 +946,7 @@ async fn handle_channels(
             if let Err((st, code, msg)) = require_local_pairing_ingress(
                 ctx.ingress_mode,
                 ctx.actor,
-                "Channel connector configuration requires a local Desk owner session",
+                "Channel connector configuration requires a local Nara owner session",
             ) {
                 return Some(ctx.err(st, code, &msg));
             }
@@ -1026,7 +1026,7 @@ async fn handle_channels(
             if let Err((st, code, msg)) = require_local_pairing_ingress(
                 ctx.ingress_mode,
                 ctx.actor,
-                "Channel connector removal requires a local Desk owner session",
+                "Channel connector removal requires a local Nara owner session",
             ) {
                 return Some(ctx.err(st, code, &msg));
             }
@@ -1557,7 +1557,7 @@ async fn handle_connectors(
             if let Err((st, code, msg)) = require_local_pairing_ingress(
                 ctx.ingress_mode,
                 ctx.actor,
-                "Connector deletion requires a local Desk owner session",
+                "Connector deletion requires a local Nara owner session",
             ) {
                 return Some(ctx.err(st, code, &msg));
             }

@@ -935,7 +935,7 @@ pub(crate) fn apply_work_answer_on_conn(
         }
         (WorkRequestType::Send, WorkAnswer::Allow) => {
             if is_estop_on_conn(conn)? {
-                return Err(conflict("estop_active", "Desk emergency stop is active"));
+                return Err(conflict("estop_active", "Nara emergency stop is active"));
             }
             let approved = WorkRequest {
                 phase: WorkRequestPhase::Approved,
@@ -1022,7 +1022,7 @@ fn require_resumable(conn: &Connection, task_id: &str) -> Result<PmWorkTask, DbE
     let task = require_work_task(conn, task_id)?;
     ensure_unfinished(&task)?;
     if is_estop_on_conn(conn)? {
-        return Err(conflict("estop_active", "Desk emergency stop is active"));
+        return Err(conflict("estop_active", "Nara emergency stop is active"));
     }
     check_place_on_conn(conn, &task)?;
     Ok(task)

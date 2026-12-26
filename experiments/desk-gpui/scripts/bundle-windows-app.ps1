@@ -237,13 +237,13 @@ if (-not $SkipInstaller) {
         $WixArch = if ($ArchTag -eq "arm64") { "arm64" } else { "x64" }
         $WxsContent = @"
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="AgentFlow Desk GPUI" Manufacturer="AgentFlow" Version="$Version.0" UpgradeCode="6F1E5A9B-5F2C-4D87-A4A2-7D8B6C9E4F21" Scope="perUser">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of AgentFlow Desk GPUI is already installed." />
+  <Package Name="Nara" Manufacturer="AgentFlow" Version="$Version.0" UpgradeCode="6F1E5A9B-5F2C-4D87-A4A2-7D8B6C9E4F21" Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Nara is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="INSTALLFOLDER" Name="AgentFlow Desk GPUI" />
     </StandardDirectory>
-    <Feature Id="MainFeature" Title="AgentFlow Desk GPUI" Level="1">
+    <Feature Id="MainFeature" Title="Nara" Level="1">
       <Files Directory="INSTALLFOLDER" Include="$StageDir\**" />
     </Feature>
   </Package>
@@ -257,10 +257,10 @@ if (-not $SkipInstaller) {
         $SetupBase = "$BundleName-$Version-setup"
         $IssContent = @"
 [Setup]
-AppName=AgentFlow Desk GPUI
+AppName=Nara
 AppVersion=$Version
 DefaultDirName={localappdata}\AgentFlow Desk GPUI
-DefaultGroupName=AgentFlow Desk GPUI
+DefaultGroupName=Nara
 OutputDir=$DistRoot
 OutputBaseFilename=$SetupBase
 Compression=lzma2
@@ -271,8 +271,8 @@ PrivilegesRequired=lowest
 Source: "$StageDir\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\AgentFlow Desk GPUI"; Filename: "{app}\desk-gpui.exe"
-Name: "{autodesktop}\AgentFlow Desk GPUI"; Filename: "{app}\desk-gpui.exe"; Tasks: desktopicon
+Name: "{group}\Nara"; Filename: "{app}\desk-gpui.exe"
+Name: "{autodesktop}\Nara"; Filename: "{app}\desk-gpui.exe"; Tasks: desktopicon
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked

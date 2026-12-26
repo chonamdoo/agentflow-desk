@@ -147,7 +147,7 @@ function About() {
           <Logo className="size-10 @[30rem]:size-12" />
           <div className="min-w-0">
             <div className="text-[length:var(--t-title)] font-semibold">
-              AgentFlow{" "}
+              Nara{" "}
               <span className="font-mono text-[length:var(--t-ui)] font-normal text-muted-foreground">
                 v{version}
               </span>

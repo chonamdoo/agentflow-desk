@@ -79,7 +79,7 @@ fn require_local_owner(ctx: &Batch3Context<'_>) -> Option<Response<Full<Bytes>>>
     Some(ctx.err(
         StatusCode::FORBIDDEN,
         "local_confirmation_required",
-        "Local Desk owner session required for backup restore",
+        "Local Nara owner session required for backup restore",
     ))
 }
 
@@ -361,7 +361,7 @@ pub(crate) async fn handle_restore_bot_backup(
         StatusCode::CONFLICT,
         "offline_restore_required",
         &format!(
-            "Online backup restore is disabled per §26.4; stop the Desk server and run offline restore under desk.server.lock: af-desk-host host restore --backup {file_name}"
+            "Online backup restore is disabled per §26.4; stop the Nara server and run offline restore under desk.server.lock: af-desk-host host restore --backup {file_name}"
         ),
     )
 }
@@ -664,7 +664,7 @@ fn parse_mcp_connector_input(
     if connector_id == "desk" {
         return Err(err_bad(
             "reserved_connector_id",
-            "Connector id 'desk' is reserved for the local Desk MCP server",
+            "Connector id 'desk' is reserved for the local Nara MCP server",
         ));
     }
     let url = trimmed_str(body, "url")

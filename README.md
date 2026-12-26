@@ -1,6 +1,6 @@
 <div align="center">
-  <img src="./design/ui/agentflow/assets/agentflow.svg" width="88" height="88" alt="AgentFlow Desk 앱 아이콘" />
-  <h1>AgentFlow Desk</h1>
+  <img src="./design/ui/agentflow/assets/agentflow.svg" width="88" height="88" alt="Nara 앱 아이콘" />
+  <h1>Nara</h1>
   <p>코딩 에이전트 세션, 1:1·멀티 봇 협업, 작업 흐름(DAG), 코드 변경(diff) 검토, 모바일 연결을 한 창에서 다루는 macOS 네이티브 앱</p>
   <p>
     <a href="https://github.com/chonamdoo/agentflow/releases/download/v0.7.14/AgentFlow-0.7.14-apple-silicon.dmg">
@@ -8,7 +8,7 @@
     </a>
   </p>
   <p>
-    <b><a href="https://github.com/chonamdoo/agentflow/releases/download/v0.7.14/AgentFlow-0.7.14-apple-silicon.dmg">AgentFlow 다운로드 (v0.7.14)</a></b> ·
+    <b><a href="https://github.com/chonamdoo/agentflow/releases/download/v0.7.14/AgentFlow-0.7.14-apple-silicon.dmg">Nara 다운로드 (v0.7.14)</a></b> ·
     <b><a href="https://github.com/chonamdoo/agentflow/releases/tag/v0.7.14">릴리스 노트 →</a></b>
     <br />
     <sub>Apple Developer ID 공증·이중 스테이플링 완료 · macOS 14+ Apple Silicon · 모바일 동반 앱: <a href="#화면-미리보기">iOS · Android</a></sub>
@@ -32,7 +32,7 @@
 
 ---
 
-**AgentFlow Desk**는 프로젝트 코딩 세션, 1:1 봇과 그룹 대화방, 작업 흐름(DAG) 편집기, 변경(diff) 검토, 승인 대기열을 한 화면에 모은 macOS 데스크톱 앱입니다.
+**Nara**는 프로젝트 코딩 세션, 1:1 봇과 그룹 대화방, 작업 흐름(DAG) 편집기, 변경(diff) 검토, 승인 대기열을 한 화면에 모은 macOS 데스크톱 앱입니다.
 
 Metal과 CoreText 기반 Rust GPUI 클라이언트에 단독 Rust 서버(`af-desk-server`)를 함께 묶어 배포합니다. Node.js나 별도 런타임을 설치하지 않아도 앱을 열면 로컬 SQLite 상태와 실행 서버가 바로 시작됩니다. 코딩 실행 상태는 `af` CLI 동사만 변경하고 완료는 `run.done`으로 판정하며, 파일 수정과 외부 발송처럼 부작용이 있는 작업은 `확인` 화면에서 사용자가 승인한 뒤에만 실행합니다.
 
@@ -266,7 +266,7 @@ python3 tools/reclaim-merged.py --pr 1716 --apply
 
 ### 이 컴퓨터에서 음성을 글로 바꾸기
 
-음성 입력의 `로컬 (Whisper)` 엔진은 `whisper-cli`를 직접 설치하고 위치와 SHA-256을 알려 줘야 켜집니다. AgentFlow는 `whisper-cli`를 내려받거나 설치하지 않습니다. 준비하지 않아도 브라우저 엔진과 클라우드 엔진은 쓸 수 있습니다.
+음성 입력의 `로컬 (Whisper)` 엔진은 `whisper-cli`를 직접 설치하고 위치와 SHA-256을 알려 줘야 켜집니다. Nara는 `whisper-cli`를 내려받거나 설치하지 않습니다. 준비하지 않아도 브라우저 엔진과 클라우드 엔진은 쓸 수 있습니다.
 
 1. `whisper-cli`를 준비합니다. Homebrew에서는 `brew install whisper-cpp`로 설치합니다. 직접 빌드하려면 다음 명령을 씁니다.
 
@@ -283,7 +283,7 @@ python3 tools/reclaim-merged.py --pr 1716 --apply
    export AFDESK_WHISPER_CLI_SHA256="$(shasum -a 256 "$AFDESK_WHISPER_CLI_BIN" | cut -d ' ' -f 1)"
    ```
 
-3. 실행 중인 AgentFlow를 완전히 끄고 **같은 터미널에서** 다시 켭니다. 응용 프로그램 폴더에서 열면 이 값이 전달되지 않습니다.
+3. 실행 중인 Nara를 완전히 끄고 **같은 터미널에서** 다시 켭니다. 응용 프로그램 폴더에서 열면 이 값이 전달되지 않습니다.
 
    ```sh
    /Applications/AgentFlow.app/Contents/MacOS/desk-gpui
@@ -303,7 +303,7 @@ python3 tools/reclaim-merged.py --pr 1716 --apply
 | **미지원 모델 자동 폴백 · `@봇`/`다시 하기` 맥락 보존** | 구버전·미지원 모델(예: Codex 미지원 모델)을 사전 검증해 자동 폴백하고 `unsupported_model` 응답 시 1회 무부작용 복구를 실행합니다. `@봇 멘션`·`다시 하기` 실행 시 입력창 선택 모델과 PNG/파일 첨부 원형을 그대로 보존하며, 실패·`@봇` 턴 이후 모델을 전환해도 직전 대화·첨부 맥락을 이어받습니다. |
 | **즉시 세션 삭제 · 전 화면 실시간 UI 동기화** | 프로젝트 하위 대화 삭제 시 0ms 낙관적 즉시 닫기와 worktree 정리 전 WS 즉시 푸시를 적용했습니다. 봇 승인 배지·그룹방 카드·자동화/예약·운영 점검·MCP 마켓플레이스·설정 롤백·WS 재연결 및 웹 SPA 딥링크/아카이브 세션 계약을 정렬하고, 프로젝트 상단 탭 바 `프로젝트 제거` 버튼 잘림 수정과 [`docs/qa/regression-scenarios.md`](./docs/qa/regression-scenarios.md) 회귀 체크리스트를 추가했습니다. |
 | **`응답 말투` 5종 선택기와 빈 `INSTRUCTIONS.md`** | `쉬운 설명·간결체`(기본값, 숨김 ELI5 + ASD-STE100), `실용·핵심형`, `친근·협업형`, `직접 입력`, `사용 안 함` 5종 응답 말투를 `설정 → 일반`, `에이전트 구성`, 웹 UI에서 동일하게 관리합니다. 기본 `INSTRUCTIONS.md`는 빈 스타터로 시작하며, 추가 지침은 선택한 숨김 말투와 함께 Claude·Codex·Antigravity에 공통 적용되고 CLI 수동 동기화 정리도 지원합니다. |
-| **프로젝트 규칙과 번들 스킬** | 프로젝트의 `.agent-flow/INSTRUCTIONS.md`에 실패 조건과 기대 동작을 짧게 적습니다. 예를 들어 “전송 함수가 실패를 반환하거나 예외를 던지면 완료 기록을 남기지 않는다”라고 적습니다. Desk 세션에서 일반 원칙 8개와 점검 10개가 필요하면 메시지 맨 앞에 `/skill:coding-and-review-principles`를 쓰거나 `startMeta.pinnedSkills`에 `coding-and-review-principles`를 지정합니다. 작업 폴더와 요청에 따라 `database-design` 등 관련 스킬은 계속 자동으로 선택합니다. |
+| **프로젝트 규칙과 번들 스킬** | 프로젝트의 `.agent-flow/INSTRUCTIONS.md`에 실패 조건과 기대 동작을 짧게 적습니다. 예를 들어 “전송 함수가 실패를 반환하거나 예외를 던지면 완료 기록을 남기지 않는다”라고 적습니다. Nara 세션에서 일반 원칙 8개와 점검 10개가 필요하면 메시지 맨 앞에 `/skill:coding-and-review-principles`를 쓰거나 `startMeta.pinnedSkills`에 `coding-and-review-principles`를 지정합니다. 작업 폴더와 요청에 따라 `database-design` 등 관련 스킬은 계속 자동으로 선택합니다. |
 | **`운영 점검` (봇·스킬 관리)** | `봇·스킬 상태`, `문제 재현`, `스킬 자동 개선` 3개 탭으로 봇 실행 상태, 장애 재현 절차, 스킬 개선 이력을 한 화면에서 점검합니다. macOS GPUI, Android, iOS에 동일한 한국어 용어를 적용했습니다. |
 | **오토 컴팩션 내성 `할 일` 원장과 3프로바이더 Todo MCP** | SQLite 기반 세션별 `할 일` 원장(`session_work_items`)과 GPUI 체크리스트 바를 제공합니다. 수동 `/compact`나 CLI 오토 컴팩션 뒤에도 미완료 작업과 원문 제약을 복원하며, Claude·Codex·Antigravity 세션에 세션 범위 MCP(`afdesk_work_items`)를 자동 연결합니다. 완료 확정(`verified_done`)은 검증 근거(`evidence_ref`)와 사용자 경로에서만 허용합니다. |
 | **프로젝트 작업 공간과 보조 패널** | `대화`, `작업 · PR`, `QA`, `팩토리 · 장애` 탭으로 프로젝트 작업을 관리합니다. 오른쪽 보조 패널에서 파일 트리(`폴더`), 세션·커밋 전 코드 변경(`변경`), 로컬 웹 미리보기(`브라우저`), `Git · 터미널`을 대화와 나란히 확인합니다. |

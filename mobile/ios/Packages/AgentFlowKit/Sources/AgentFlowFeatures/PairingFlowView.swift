@@ -395,7 +395,7 @@ public struct PairingFlowView: View {
         permissionCard(
             title: "알림",
             badge: "권장",
-            detail: "\"봇이름: 종류 승인 필요\" 형식으로만 보냅니다. 허용하면 이 기기의 푸시 주소를 연결한 Desk에 등록합니다.",
+            detail: "\"봇이름: 종류 승인 필요\" 형식으로만 보냅니다. 허용하면 이 기기의 푸시 주소를 연결한 Nara에 등록합니다.",
             done: state.notificationsAllowed != nil,
             actionTitle: "알림 허용",
             action: onRequestNotifications,
@@ -475,7 +475,7 @@ public struct PairingFlowView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     ForEach(Array([
-                        "데스크톱의 AgentFlow에서 설정의 기기 연결 화면을 엽니다.",
+                        "데스크톱의 Nara에서 설정의 기기 연결 화면을 엽니다.",
                         "기존 QR의 유효 시간이 지났거나 이미 사용했다면 QR을 새로 띄웁니다.",
                         "이 기기에서 새 QR을 읽거나 연결 주소를 붙여 넣고, 데스크톱에 뜬 코드와 화면의 코드를 대조합니다."
                     ].enumerated()), id: \.offset) { index, text in
@@ -574,11 +574,11 @@ public struct DeviceListSlice: Sendable, Equatable {
 
     static func pushLine(serverPush: ServerPushStatus?, registration: PushRegistrationStatus) -> String? {
         guard let push = serverPush else { return nil }
-        if !push.apns { return "이 Desk는 푸시를 보내도록 설정되어 있지 않아 알림은 앱을 열었을 때만 옵니다." }
+        if !push.apns { return "이 Nara는 푸시를 보내도록 설정되어 있지 않아 알림은 앱을 열었을 때만 옵니다." }
         switch registration {
-        case .registered: return "푸시 주소를 Desk에 등록했습니다."
+        case .registered: return "푸시 주소를 Nara에 등록했습니다."
         case .failed(let message): return "푸시 주소를 등록하지 못했습니다: \(message)"
-        case .notRegistered: return "이 기기의 푸시 주소는 아직 Desk에 등록되지 않았습니다."
+        case .notRegistered: return "이 기기의 푸시 주소는 아직 Nara에 등록되지 않았습니다."
         }
     }
 }

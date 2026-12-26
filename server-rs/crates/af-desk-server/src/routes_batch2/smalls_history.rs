@@ -111,7 +111,7 @@ async fn handle_provider_history_preview(
             ctx,
             StatusCode::CONFLICT,
             "unsupported",
-            &format!("{provider_id} has no history of its own that AgentFlow can hide"),
+            &format!("{provider_id} has no history of its own that Nara can hide"),
         );
     };
 
@@ -200,7 +200,7 @@ async fn handle_provider_history_hide(
             ctx,
             StatusCode::CONFLICT,
             "unsupported",
-            &format!("{provider_id} has no history of its own that AgentFlow can hide"),
+            &format!("{provider_id} has no history of its own that Nara can hide"),
         );
     };
 

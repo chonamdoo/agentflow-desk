@@ -436,7 +436,7 @@ public final class BotLiveStreamViewModel {
             guard let self else { return }
             guard let profile = await self.profileStore.activeProfile(),
                   let url = profile.agUiStreamURL(botId: botId, runId: runId) else {
-                self.sessionState.connectionStatus = .failed("연결된 Desk 호스트가 없습니다.")
+                self.sessionState.connectionStatus = .failed("연결된 Nara 호스트가 없습니다.")
                 return
             }
             let thread = GenUiThread(hostId: profile.id, botId: botId)

@@ -9,7 +9,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const NOTICES_TITLE: &str = "AgentFlow Third-Party Notices";
+const NOTICES_TITLE: &str = "Nara Third-Party Notices";
 const NOTICES_TITLE_RULE: &str = "==================================";
 const NOTICES_INTRO_LINE_1: &str =
     "This distribution incorporates CodeDen (MIT), agentFlow (MIT), and open-source";
@@ -682,7 +682,7 @@ mod tests {
             cargo_metadata_json: &cargo,
         });
         let expected = concat!(
-            "AgentFlow Third-Party Notices\n==================================\n\n",
+            "Nara Third-Party Notices\n==================================\n\n",
             "This distribution incorporates CodeDen (MIT), agentFlow (MIT), and open-source\n",
             "JavaScript/Node and Rust packages listed below.\n\n",
             "CodeDen Upstream Notice\n-----------------------\n",
@@ -736,7 +736,7 @@ mod tests {
             cargo_metadata_json: &cargo,
         });
         let expected = concat!(
-            "AgentFlow Third-Party Notices\n==================================\n\n",
+            "Nara Third-Party Notices\n==================================\n\n",
             "This distribution incorporates CodeDen (MIT), agentFlow (MIT), and open-source\n",
             "JavaScript/Node and Rust packages listed below.\n\n",
             "CodeDen Upstream Notice\n-----------------------\n",

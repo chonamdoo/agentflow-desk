@@ -7,6 +7,7 @@ const LEGACY_AF_RUN_RE = /\baf_run\b/gi;
 const LEGACY_RUN_DONE_RE = /\brun\.done\b/gi;
 const LEGACY_STANDALONE_AF_RE = /(?<![A-Za-z0-9_/-])af(?![A-Za-z0-9_/-])/gi;
 const LEGACY_BRAND_RE = /(?<![A-Za-z0-9_/@-])codeden(?![A-Za-z0-9_/-])/gi;
+const LEGACY_PRODUCT_NAME_RE = /(?<![A-Za-z0-9_/@.-])Agent ?Flow(?: Desk)?(?![A-Za-z0-9_/-])(?! Core)/g;
 const LEGACY_JARGON_HINT_RE =
   /owner confirmation required|\[project:|(?<![A-Za-z0-9_/-])L[0-3](?![A-Za-z0-9_-])|af에 위임|af_delegate|af_run|run\.done|(?<![A-Za-z0-9_/-])af(?![A-Za-z0-9_/-])|(?<![A-Za-z0-9_/@-])codeden(?![A-Za-z0-9_/-])/i;
 
@@ -22,7 +23,7 @@ function cleanLegacyJargon(text: string): string {
     .replace(LEGACY_AF_DELEGATE_RE, "작업 맡기기")
     .replace(LEGACY_AF_RUN_RE, "프로젝트 작업")
     .replace(LEGACY_RUN_DONE_RE, "완료 검증")
-    .replace(LEGACY_BRAND_RE, "AgentFlow")
+    .replace(LEGACY_BRAND_RE, "Nara")
     .replace(LEGACY_PAREN_TIER_RE, "")
     .replace(LEGACY_STANDALONE_TIER_RE, "")
     .replace(LEGACY_STANDALONE_AF_RE, "")
@@ -44,8 +45,9 @@ function sanitizeLine(line: string): string {
 }
 
 export function sanitizeBotSummaryDisplay(raw: string): string {
-  if (!LEGACY_JARGON_HINT_RE.test(raw)) {
-    return raw;
+  const named = raw.replace(LEGACY_PRODUCT_NAME_RE, "Nara");
+  if (!LEGACY_JARGON_HINT_RE.test(named)) {
+    return named;
   }
-  return raw.split("\n").map(sanitizeLine).join("\n");
+  return named.split("\n").map(sanitizeLine).join("\n");
 }

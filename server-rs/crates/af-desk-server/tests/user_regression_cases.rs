@@ -1934,12 +1934,12 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
         .iter()
         .position(|a| a == "--append-system-prompt")
         .expect("claude PM --append-system-prompt");
-    assert!(pm_claude_args[sys_idx + 1].contains("AgentFlow Project Manager (PM)"));
+    assert!(pm_claude_args[sys_idx + 1].contains("Nara Project Manager (PM)"));
     assert!(pm_claude_args[sys_idx + 1].contains("Alpha Service"));
 
     let pm_codex_first = turns[1].1.join("\n");
     assert!(pm_codex_first.contains("[Role & Workspace Context]"));
-    assert!(pm_codex_first.contains("AgentFlow Project Manager (PM)"));
+    assert!(pm_codex_first.contains("Nara Project Manager (PM)"));
     assert!(pm_codex_first.contains("Alpha Service"));
 
     let pm_codex_resumed = turns[2].1.join("\n");
@@ -1950,7 +1950,7 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
         .iter()
         .position(|a| a == "--append-system-prompt")
         .expect("claude orchestrator --append-system-prompt");
-    assert!(orch_claude_args[osys_idx + 1].contains("AgentFlow Home Orchestrator"));
+    assert!(orch_claude_args[osys_idx + 1].contains("Nara Home Orchestrator"));
     let oprompt_idx = orch_claude_args
         .iter()
         .position(|a| a == "-p")
@@ -1962,7 +1962,7 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
 
     let orch_codex = turns[4].1.join("\n");
     assert!(orch_codex.contains("[Role & Workspace Context]"));
-    assert!(orch_codex.contains("AgentFlow Home Orchestrator"));
+    assert!(orch_codex.contains("Nara Home Orchestrator"));
     assert!(orch_codex.contains("Alpha Service"));
     assert!(orch_codex.contains("Beta Mobile"));
 
@@ -2016,8 +2016,8 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
     assert!(staged_principles_body.contains("10 Core Checks"));
     assert!(worker_prompt.ends_with("\n\n[User Message]\nplain worker task"));
     let worker_joined = worker_args.join("\n");
-    assert!(!worker_joined.contains("AgentFlow Project Manager"));
-    assert!(!worker_joined.contains("AgentFlow Home Orchestrator"));
+    assert!(!worker_joined.contains("Nara Project Manager"));
+    assert!(!worker_joined.contains("Nara Home Orchestrator"));
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

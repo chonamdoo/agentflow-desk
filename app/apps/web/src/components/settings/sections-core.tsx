@@ -243,8 +243,8 @@ export function GeneralSettings() {
         </SettingRow>
       </SettingsSection>
       <SettingsSection
-        title="AgentFlow 상태 뿌리"
-        description="AgentFlow 작업 기록 및 상태가 저장되는 루트 디렉터리입니다."
+        title="Nara 데이터 폴더"
+        description="작업 기록과 앱 상태가 저장되는 기본 폴더입니다."
       >
         {afState?.state_root_mismatch && (
           <div
@@ -253,13 +253,13 @@ export function GeneralSettings() {
           >
             <AlertTriangle className="size-4 shrink-0" />
             <span>
-              {afState.state_root_warning || "호스트 상태 뿌리와 af 상태 뿌리가 일치하지 않습니다."}
+              {afState.state_root_warning || "앱과 CLI가 서로 다른 데이터 폴더를 보고 있습니다."}
             </span>
           </div>
         )}
         <SettingRow
-          label="상태 뿌리 경로"
-          help="호스트 및 CLI가 참조하는 상태 저장소 디렉터리입니다 (읽기 전용)."
+          label="데이터 폴더 경로"
+          help="앱과 CLI가 함께 쓰는 폴더입니다 (읽기 전용)."
         >
           <Input
             readOnly

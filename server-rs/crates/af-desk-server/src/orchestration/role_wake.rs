@@ -325,7 +325,7 @@ async fn deliver_granted_role<P: RoleWakePort + Sync>(
             .map(std::path::Path::to_path_buf)
             .ok_or_else(|| af_desk_db::DbError::Conflict {
                 code: "data_dir_unavailable",
-                message: "Desk data directory unavailable".to_string(),
+                message: "Nara data directory unavailable".to_string(),
             })?;
         let session = db.get_session(&gate_sid)?;
         let wake_settings = af_desk_db::read_settings_json(&data_dir);

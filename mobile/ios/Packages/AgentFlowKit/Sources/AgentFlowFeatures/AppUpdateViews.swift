@@ -158,7 +158,7 @@ public struct AppUpdateCardView: View {
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
             HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
-                Text("AgentFlow · iOS")
+                Text("Nara · iOS")
                     .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
                     .foregroundStyle(palette.fg)
                 Spacer(minLength: AgentFlowSpace.u2)
@@ -667,7 +667,7 @@ public struct DeviceUpdateMenuSheet: View {
     }
 
     static func connectionDetail(isConnected: Bool, needsAttention: Bool) -> String {
-        guard isConnected else { return "오프라인 · QR 또는 연결 주소로 Desk를 연결하세요." }
+        guard isConnected else { return "오프라인 · QR 또는 연결 주소로 Nara를 연결하세요." }
         return needsAttention
             ? "연결 확인 필요 · 기기 설정에서 상태를 확인하거나 다시 연결하세요."
             : "연결됨 · 기기 설정이나 다시 연결을 열 수 있어요."
@@ -751,7 +751,7 @@ public struct DeviceUpdateMenuSheet: View {
             .accessibilityIdentifier("device-menu-app-updates")
 
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                Text(activeHostLabel ?? "연결된 Desk 없음")
+                Text(activeHostLabel ?? "연결된 Nara 없음")
                     .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
                     .foregroundStyle(palette.fg2)
                 Text(Self.connectionDetail(isConnected: isConnected, needsAttention: needsAttention))

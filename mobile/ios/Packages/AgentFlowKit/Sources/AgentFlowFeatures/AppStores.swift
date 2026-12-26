@@ -1548,9 +1548,9 @@ public final class AppStores {
 
     private static var deviceLabel: String {
         #if canImport(UIKit)
-        return "iPhone · AgentFlow"
+        return "iPhone · Nara"
         #else
-        return "AgentFlow"
+        return "Nara"
         #endif
     }
 

@@ -194,7 +194,7 @@ impl ManagedDeskServer {
         };
         let status = child
             .try_wait()
-            .context("failed to inspect local Desk server child status")?;
+            .context("failed to inspect local Nara server child status")?;
         if status.is_some() {
             self.child = None;
             if let Some(home) = &self.home_dir {
@@ -542,8 +542,8 @@ pub async fn ensure_local_desk_running(
         Err(_) => {}
     }
 
-    let home_dir = resolve_desk_home(opts.home.as_deref())
-        .context("failed to resolve AgentFlow Desk home directory")?;
+    let home_dir =
+        resolve_desk_home(opts.home.as_deref()).context("failed to resolve Nara home directory")?;
     match recover_orphaned_backend(&home_dir, RecoveryOptions::default()).await {
         RecoveryOutcome::Healthy { .. } => {
             if let Ok(discovered) = discover_local_desk(Some(&home_dir)).await {
@@ -552,7 +552,7 @@ pub async fn ensure_local_desk_running(
         }
         RecoveryOutcome::StillAlive { pid } => {
             bail!(
-                "orphaned Desk server pid {pid} in {} refused to exit during recovery",
+                "orphaned Nara server pid {pid} in {} refused to exit during recovery",
                 home_dir.display()
             );
         }
@@ -646,13 +646,13 @@ impl<'a> ServerBackend<'a> {
     fn spawn_context(&self) -> String {
         match self {
             Self::Rust { bin, .. } => {
-                format!("failed to spawn local Desk server ({})", bin.display())
+                format!("failed to spawn local Nara server ({})", bin.display())
             }
             Self::LegacyNode {
                 node_bin,
                 server_entry,
             } => format!(
-                "failed to spawn local Desk server ({} {})",
+                "failed to spawn local Nara server ({} {})",
                 node_bin.display(),
                 server_entry.display()
             ),
@@ -686,7 +686,7 @@ async fn spawn_and_wait_for_server_with_ports(
 ) -> Result<(DiscoveredDesk, Option<ManagedDeskServer>)> {
     fs::create_dir_all(home_dir).with_context(|| {
         format!(
-            "failed to create Desk home directory {}",
+            "failed to create Nara home directory {}",
             home_dir.display()
         )
     })?;
@@ -789,7 +789,7 @@ async fn spawn_and_wait_for_server_with_ports(
                     break;
                 }
                 let detail = format!(
-                    "local Desk server exited early ({status}) before becoming ready (log: {}){}",
+                    "local Nara server exited early ({status}) before becoming ready (log: {}){}",
                     log_path.display(),
                     format_log_tail_suffix(&tail)
                 );
@@ -828,7 +828,7 @@ async fn spawn_and_wait_for_server_with_ports(
             LOG_TAIL_MAX_BYTES,
         );
         bail!(
-            "timed out after {}s waiting for local Desk server in {} (log: {}){}",
+            "timed out after {}s waiting for local Nara server in {} (log: {}){}",
             timeout.as_secs(),
             home_dir.display(),
             log_path.display(),
@@ -837,7 +837,7 @@ async fn spawn_and_wait_for_server_with_ports(
     }
 
     bail!(
-        "failed to start local Desk server in {} on any candidate port",
+        "failed to start local Nara server in {} on any candidate port",
         home_dir.display()
     )
 }
@@ -986,7 +986,7 @@ fn resolve_server_entry_with(
     }
 
     bail!(
-        "could not locate Desk server entry (checked ../Resources/desk-server/cli.js and app/apps/cli/dist/cli.js); build with `pnpm --dir app build`, pass --server-entry <PATH>, or set AFDESK_SERVER_ENTRY"
+        "could not locate Nara server entry (checked ../Resources/desk-server/cli.js and app/apps/cli/dist/cli.js); build with `pnpm --dir app build`, pass --server-entry <PATH>, or set AFDESK_SERVER_ENTRY"
     )
 }
 
@@ -2776,7 +2776,7 @@ mod tests {
         let err = ensure_local_desk_running(&opts)
             .await
             .expect_err("autostart=false must fail when server.json is absent");
-        assert!(err.to_string().contains("no running Desk server found"));
+        assert!(err.to_string().contains("no running Nara server found"));
         assert!(!home.join(LOG_FILENAME).exists());
 
         let _ = fs::remove_dir_all(&home);

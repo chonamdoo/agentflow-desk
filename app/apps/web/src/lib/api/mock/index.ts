@@ -445,7 +445,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       });
       world.emitDomain({ type: "session.created", sessionId: null, payload: { session } });
       const brief = [
-        `You are taking over a coding task from another AgentFlow session, "${source.title ?? source.purpose}". You don't have its conversation: this brief is what it did.`,
+        `You are taking over a coding task from another Nara session, "${source.title ?? source.purpose}". You don't have its conversation: this brief is what it did.`,
         `## The task\n\n${source.purpose}`,
         "## Where it got to\n\nThe server writes this from the session's transcript.",
         req.note
@@ -497,7 +497,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       });
       world.emitDomain({ type: "session.created", sessionId: null, payload: { session } });
       const brief = [
-        `You are an independent reviewer. Review the changes another AgentFlow session made, "${source.title ?? source.purpose}". This session is read-only.`,
+        `You are an independent reviewer. Review the changes another Nara session made, "${source.title ?? source.purpose}". This session is read-only.`,
         `## The task\n\n${source.purpose}`,
         req.focus ? `## What to focus on (from the user)\n\n${req.focus}` : "",
         "## Your review\n\nThe verdict (**Approve** or **Request changes**), then the findings, most severe first.",

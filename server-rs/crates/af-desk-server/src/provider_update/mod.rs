@@ -199,7 +199,7 @@ pub fn decision_rejection_response(
         ProviderUpdateDecision::SkipEstopActive => Some(json_error_opts(
             StatusCode::FORBIDDEN,
             "estop_active",
-            "Desk emergency stop is active.",
+            "Nara emergency stop is active.",
             csp_host,
             skip_csp,
         )),

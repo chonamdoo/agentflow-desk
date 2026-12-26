@@ -219,7 +219,7 @@ async fn receive(
         }
         let service = hyper::service::service_fn(|req| {
             let result = parse_return(&req, &host, &state);
-            let mut response = Response::new(Full::new(Bytes::from_static(b"Return to Desk.")));
+            let mut response = Response::new(Full::new(Bytes::from_static(b"Return to Nara.")));
             if let Some(value) = result {
                 if let Some(tx) = sender.lock().unwrap().take() {
                     cancelled.store(value.is_none(), Ordering::Release);

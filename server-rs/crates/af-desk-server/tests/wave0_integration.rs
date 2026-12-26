@@ -2070,7 +2070,7 @@ async fn auth_csp_redirect_and_security_match_ts() {
             .and_then(|v| v.to_str().ok()),
         Some("text/html; charset=UTF-8")
     );
-    assert!(String::from_utf8_lossy(&cds_html_unauth.body).contains("AgentFlow is locked"));
+    assert!(String::from_utf8_lossy(&cds_html_unauth.body).contains("Nara is locked"));
 
     let encoded_cookie = format!("codeden_token_{port}=\"%30{}\"", &TEST_TOKEN[1..]);
     let quoted_cookie_auth = send_http(
@@ -2102,7 +2102,7 @@ async fn auth_csp_redirect_and_security_match_ts() {
             .and_then(|v| v.to_str().ok()),
         Some("text/html; charset=UTF-8")
     );
-    assert!(String::from_utf8_lossy(&html_unauth.body).contains("AgentFlow is locked"));
+    assert!(String::from_utf8_lossy(&html_unauth.body).contains("Nara is locked"));
 
     let xff_forbidden = send_http(
         port,
@@ -5081,7 +5081,7 @@ async fn duplicate_authorization_headers_rejected_like_hono() {
             .contains("content-type: text/html"),
         "expected HTML lock page content-type in: {acc_head}"
     );
-    assert!(acc_body.contains("AgentFlow is locked"));
+    assert!(acc_body.contains("Nara is locked"));
 
     let mut non_ascii_req =
         format!("GET /api/host/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n").into_bytes();
@@ -5109,7 +5109,7 @@ async fn duplicate_authorization_headers_rejected_like_hono() {
             .contains("content-type: text/html"),
         "expected HTML lock page on non-ascii Accept in: {na_head}"
     );
-    assert!(na_body.contains("AgentFlow is locked"));
+    assert!(na_body.contains("Nara is locked"));
 
     server.shutdown().await;
 }

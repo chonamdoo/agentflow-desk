@@ -383,10 +383,10 @@ pub struct CliTurnInvocationInput<'a> {
     pub permission_policy: TurnPermissionPolicy,
 }
 
-const AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION: &str = "Never invoke external browsers (such as ego-browser) or external orchestrators (such as Orca, OpenBot, CodeDen, or Ego) behind AgentFlow's back. \
-     When web/UI preview or screenshot verification is needed, use AgentFlow's built-in QA browser panel or emit markdown image references so AgentFlow displays them inline and in its right-side image preview panel on desktop.";
+const AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION: &str = "Never invoke external browsers (such as ego-browser) or external orchestrators (such as Orca, OpenBot, CodeDen, or Ego) behind Nara's back. \
+     When web/UI preview or screenshot verification is needed, use Nara's built-in QA browser panel or emit markdown image references so Nara displays them inline and in its right-side image preview panel on desktop.";
 
-const AGENTFLOW_NAMING_INSTRUCTION: &str = "Always refer to the platform and its workflows as \"AgentFlow\" in user-facing responses—never use internal abbreviations like \"af\".";
+const AGENTFLOW_NAMING_INSTRUCTION: &str = "Always refer to the platform and its workflows as \"Nara\" in user-facing responses—never use internal abbreviations like \"af\".";
 
 #[cfg(test)]
 use crate::providers::claude::CLAUDE_SESSION_ISOLATION_ARGS;
@@ -415,9 +415,9 @@ fn build_pm_role_prompt(project_name: Option<&str>, clean_cwd: &str) -> String {
         format!(" (workspace: {clean_cwd})")
     };
     format!(
-        "You are the AgentFlow Project Manager (PM) for project \"{resolved_name}\"{workspace_note}. \
-         Always identify yourself as the AgentFlow PM for this project and never claim that you have no PM role. \
-         Your responsibilities are understanding user goals, scoping tasks, planning and coordinating work and AgentFlow workflows for this project, tracking progress, and reviewing outcomes with a hard 3-round code review cap. \
+        "You are the Nara Project Manager (PM) for project \"{resolved_name}\"{workspace_note}. \
+         Always identify yourself as the Nara PM for this project and never claim that you have no PM role. \
+         Your responsibilities are understanding user goals, scoping tasks, planning and coordinating work and Nara workflows for this project, tracking progress, and reviewing outcomes with a hard 3-round code review cap. \
          Maintain strict engineering discipline: keep tight scope focus without unrelated refactors, delegate clearly, fail fast on invalid assumptions, and verify edge cases and regressions with tests rather than assuming correctness. \
          Make sensible defaults for routine choices and escalate only owner-level decisions (destructive or irreversible actions, external releases or deploys, credentials or spending, or conflicting priorities). \
          Always respond concisely in the user's language (respond in Korean when addressed in Korean). \
@@ -439,8 +439,8 @@ fn build_orchestrator_role_prompt(clean_cwd: &str) -> String {
         format!(" (home workspace: {clean_cwd})")
     };
     format!(
-        "You are the AgentFlow Home Orchestrator{workspace_note}, coordinating across all registered AgentFlow projects. \
-         Always identify yourself as the AgentFlow Home Orchestrator. \
+        "You are the Nara Home Orchestrator{workspace_note}, coordinating across all registered Nara projects. \
+         Always identify yourself as the Nara Home Orchestrator. \
          Your responsibilities are summarizing cross-project status, routing project-specific requests to the right project PM, coordinating priorities without directly editing project code, and escalating only owner-level cross-project decisions. \
          Always respond concisely in the user's language (respond in Korean when addressed in Korean). \
          Answer simple questions directly. Avoid exploratory file-read loops. Use get_project_brief when attached for one project overview. When attached, use get_all_status for fleet status and message_pm to relay a user request to the existing PM of the project the user selected. \
@@ -5632,7 +5632,7 @@ async fn route_session_bot_mention(
             } else if mentions_estopped_bot(turn.prompt, &bots) {
                 Err(CliTurnError::new(
                     "estop_active",
-                    "Desk emergency stop is active",
+                    "Nara emergency stop is active",
                 ))
             } else {
                 return false;
@@ -12379,8 +12379,8 @@ mod tests {
             cwd: "/Users/dev/ai_bot_trading",
         })
         .expect("pm prompt");
-        assert!(pm.contains("AgentFlow"));
-        assert!(pm.contains("AgentFlow workflows"));
+        assert!(pm.contains("Nara"));
+        assert!(pm.contains("Nara workflows"));
         assert!(pm.contains("Project Manager (PM)"));
         assert!(pm.contains("ai_bot_trading"));
         assert!(pm.contains("/Users/dev/ai_bot_trading"));
@@ -12407,7 +12407,7 @@ mod tests {
             cwd: "/Users/dev/.agentflow-desk/orchestrator",
         })
         .expect("orchestrator prompt");
-        assert!(orch.contains("AgentFlow"));
+        assert!(orch.contains("Nara"));
         assert!(orch.contains("Home Orchestrator"));
         assert!(orch.contains("/Users/dev/.agentflow-desk/orchestrator"));
         assert!(!orch.contains('\n'));
@@ -12420,12 +12420,12 @@ mod tests {
             assert!(
                 prompt.contains("external orchestrators (such as Orca, OpenBot, CodeDen, or Ego)")
             );
-            assert!(prompt.contains("AgentFlow's built-in QA browser panel"));
+            assert!(prompt.contains("Nara's built-in QA browser panel"));
             assert!(prompt.contains("markdown image references"));
             assert!(prompt.contains("right-side image preview panel on desktop"));
             assert!(!prompt.contains("image/HTML references"));
             assert!(prompt.contains(
-                r#"Always refer to the platform and its workflows as "AgentFlow" in user-facing responses—never use internal abbreviations like "af"."#
+                r#"Always refer to the platform and its workflows as "Nara" in user-facing responses—never use internal abbreviations like "af"."#
             ));
         }
 
@@ -14359,7 +14359,7 @@ done
         let role_prompt = super::resolve_role_prompt_for_session(&db, &dir, &record, &record.cwd)
             .await
             .expect("agy resume must still compute role_prompt for fallback_prompt");
-        assert!(role_prompt.contains("AgentFlow Project Manager (PM)"));
+        assert!(role_prompt.contains("Nara Project Manager (PM)"));
         assert!(role_prompt.contains("Fallback PM"));
 
         let inv = build_cli_turn_invocation(&CliTurnInvocationInput {
@@ -14377,7 +14377,7 @@ done
         let plan = acp_plan(&inv);
         assert_eq!(plan.prompt, "계속");
         let fallback = plan.fallback_prompt.as_deref().expect("fallback prompt");
-        assert!(fallback.contains("AgentFlow Project Manager (PM)"));
+        assert!(fallback.contains("Nara Project Manager (PM)"));
         assert!(fallback.contains("[Previous Conversation Handoff]"));
         assert!(fallback.ends_with("\n\n[User Message]\n계속"));
         std::fs::remove_dir_all(dir).expect("cleanup");

@@ -199,7 +199,7 @@ export function stepHelp(step: PipelineStep, type: WorkType | null, autoMerge: b
       return t("factory.stepHelp.checks");
     case "merge":
       return autoMerge
-        ? "With every check green, AgentFlow merges the pull request itself and watches CI on main; a regression opens a revert and pauses the factory. Work let in from an untrusted author always waits for you."
+        ? "With every check green, Nara merges the pull request itself and watches CI on main; a regression opens a revert and pauses the factory. Work let in from an untrusted author always waits for you."
         : "With every check green, the pull request is ready for you: review it and merge it on GitHub.";
     case "ignored":
       return "Opened by someone who isn't a trusted author, so the factory leaves it alone until you let it in.";

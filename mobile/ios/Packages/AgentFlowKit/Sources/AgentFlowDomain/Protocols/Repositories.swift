@@ -42,7 +42,7 @@ public enum DomainError: Error, LocalizedError, Sendable, Equatable {
     public var userFacingMessageKo: String {
         switch self {
         case .noActiveProfile:
-            return "연결된 Desk 호스트가 없습니다."
+            return "연결된 Nara 호스트가 없습니다."
         case .keychainLocked:
             return "기기 잠금 해제가 필요합니다. 잠금을 해제한 뒤 다시 시도하세요."
         case .biometricRequired:

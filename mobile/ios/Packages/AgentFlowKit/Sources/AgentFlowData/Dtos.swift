@@ -789,7 +789,7 @@ enum DtoMapper {
             cardId: nil,
             source: .decisionInbox,
             botId: dto.projectId ?? "desk",
-            botName: "Desk Inbox",
+            botName: "Nara Inbox",
             runId: dto.sessionId ?? dto.id,
             actionId: dto.requestId ?? dto.id,
             actionClass: .writeLocal,

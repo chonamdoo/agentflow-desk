@@ -120,7 +120,7 @@ public struct CreateRoomSheetView: View {
                             tone: .needs,
                             icon: "person.2",
                             title: "봇이 2명 이상 필요합니다",
-                            detail: "현재 등록된 봇이 \(bots.count)명입니다. Desk에서 봇을 추가한 뒤 그룹 대화를 만들 수 있습니다."
+                            detail: "현재 등록된 봇이 \(bots.count)명입니다. Nara에서 봇을 추가한 뒤 그룹 대화를 만들 수 있습니다."
                         )
                     } else {
                         VStack(spacing: AgentFlowSpace.u2) {
@@ -1434,7 +1434,7 @@ public struct RoomDetailView: View {
             guard !canCompose else { return Self.stoppedRoomNotice(for: room) }
             if estopActive { return "전체 정지 상태에서는 메시지를 보낼 수 없습니다." }
             if sessionScope == .readonly { return "보기 전용으로 연결된 기기에서는 메시지를 보낼 수 없습니다." }
-            if sessionScope == nil { return "Desk 연결을 확인한 뒤 메시지를 보낼 수 있습니다." }
+            if sessionScope == nil { return "Nara 연결을 확인한 뒤 메시지를 보낼 수 있습니다." }
             if room?.isArchived == true { return "보관된 그룹 대화에는 메시지를 보낼 수 없습니다." }
             return nil
         }()

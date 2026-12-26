@@ -282,7 +282,7 @@ fn deny_when_estopped(estop: bool) -> Result<(), DbError> {
     }) {
         return Err(DbError::Forbidden {
             code: reason.as_str(),
-            message: "Desk emergency stop is active".to_string(),
+            message: "Nara emergency stop is active".to_string(),
         });
     }
     Ok(())
@@ -3232,7 +3232,7 @@ impl DeskDb {
                 if state == "active" && is_estop_on_conn(tx)? {
                     return Err(DbError::Forbidden {
                         code: "estop_active",
-                        message: "Desk emergency stop is active.".to_string(),
+                        message: "Nara emergency stop is active.".to_string(),
                     });
                 }
                 if exec_host_patch.is_some()
@@ -7236,7 +7236,7 @@ impl DeskDb {
         if cid == "desk" {
             return Err(DbError::InvalidInput {
                 code: "reserved_connector_id",
-                message: "Connector id 'desk' is reserved for the local Desk MCP server"
+                message: "Connector id 'desk' is reserved for the local Nara MCP server"
                     .to_string(),
             });
         }

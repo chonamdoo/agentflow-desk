@@ -279,7 +279,7 @@ describe("ProjectSourcePicker", () => {
       error: new ApiRequestError(
         409,
         "state_root_mismatch",
-        "Repository is registered under a different AgentFlow state root",
+        "Repository is registered under a different Nara state root",
       ),
       expectedCode: "state_root_mismatch",
       expectedCommand: "af project add --rebind",
@@ -703,7 +703,7 @@ describe("ProjectSourcePicker", () => {
     );
     expect(toast.error).toHaveBeenCalledTimes(1);
     const description = vi.mocked(toast.error).mock.calls[0]?.[1]?.description;
-    expect(description).toContain("AgentFlow 실행 설정(tools.lock.json)이 없습니다");
+    expect(description).toContain("Nara 실행 설정(tools.lock.json)이 없습니다");
     expect(description).toContain(
       "터미널에서 아래 명령으로 tools.lock.json을 생성하거나 AF_BIN 환경 변수를 설정한 뒤 다시 시도해 주세요.",
     );

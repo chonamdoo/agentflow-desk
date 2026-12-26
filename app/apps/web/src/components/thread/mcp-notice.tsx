@@ -80,7 +80,7 @@ export function McpNotice({ session }: { session: Session }) {
           {ownTools && (
             <>
               {" "}
-              Without AgentFlow's own MCP server the agent can't ask you questions or report back
+              Without Nara's own MCP server the agent can't ask you questions or report back
               here; fork the session to carry on with a fresh agent.
             </>
           )}

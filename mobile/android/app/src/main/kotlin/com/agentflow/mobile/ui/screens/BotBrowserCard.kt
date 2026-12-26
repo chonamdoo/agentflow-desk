@@ -161,7 +161,7 @@ fun BotBrowserActivityCard(
                 ) {
                     Icon(DsIcons.Shield, contentDescription = null, tint = tokens.fg2, modifier = Modifier.size(16.dp))
                     Text(
-                        text = "AGENTFLOW 검증 요약 · 내장 브라우저",
+                        text = "NARA 검증 요약 · 내장 브라우저",
                         style = MaterialTheme.typography.labelLarge.copy(letterSpacing = 0.8.sp),
                         color = tokens.fg2,
                     )
