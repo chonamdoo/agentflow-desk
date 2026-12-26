@@ -851,3 +851,14 @@
 | 공식 CLI 로그인 세션 취소 (`provider-login-dialog.tsx`) | `testid:login-session-cancel-btn` | 로컬 소유자 화면(`hostKind !== "cloud_vm" && !viewOnly`)에서 로그인 세션이 진행 중(`starting`/`awaiting_user`/`verifying`)이다. | `{ action: "cancel", attemptId }`를 호출해 진행 중 시도를 취소하고 `recheckRequired` 안내를 표시한다. |
 | 공식 CLI 명령 복사 폴백 (`provider-login-dialog.tsx`) | `testid:login-session-copy-fallback-btn` | 로컬 소유자 화면에서 로그인 세션이 표시 중이고 아직 명령 복사 영역이 열리지 않았다. | `{}` 레거시 복사 명령(`login-command-text`, `envRemove` 포함)을 조회해 표시한다. |
 | 공식 CLI 로그인 상태 재확인 (`provider-login-dialog.tsx`) | `testid:login-session-recheck-btn` | 로그인 다이얼로그가 열려 있다. | 다이얼로그를 닫고 `probe(id, { refresh: "manual" })`를 호출해 실제 계정 신원을 다시 확인한다. |
+
+### 13.19 열린 작업 확인 뒤 대화 보관·프로젝트 제거 (`CONTRACTS.md §54.7`)
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 대화 머리글 · 보관 메뉴 (`thread-header.tsx`) | `testid:thread-archive-session` | 에이전트 대화 상단 `...` 메뉴가 열렸고 보관되지 않은 대화다. | 누르면 열린 작업을 먼저 조회하는 `ArchiveSessionDialog`를 연다. |
+| 대화 보관 · 작업 멈추고 보관 (`archive-open-work-list.tsx`) | `testid:archive-stop-work-tasks-btn` | `sessions.pm_work_tasks`가 `available`이고 열린 작업이 있는 대화의 보관 확인 창이 열렸다. | 누르면 `POST /api/sessions/:id/archive`에 `{"workTasks":"stop"}`을 보낸다. `409 work_tasks_not_stopped`가 오면 목록을 다시 조회하고 이미 `paused`인 항목을 제외한 채 `다시 시도`·`취소`만 남긴다. |
+| 대화 보관 · 작업 두고 보관 (`archive-open-work-list.tsx`) | `testid:archive-keep-work-tasks-btn` | `sessions.pm_work_tasks`가 `available`이고 열린 작업이 있는 대화의 보관 확인 창이 열렸다. | 누르면 `workTasks` 없이 `POST /api/sessions/:id/archive`를 보내 작업을 둔 채 대화만 보관한다. |
+| 대화 보관 · 멈춤 재시도 (`archive-open-work-list.tsx`) | `testid:archive-retry-stop-btn` | 대화 보관 요청이 `409 work_tasks_not_stopped`로 멈추지 못한 작업이 남았다. | 누르면 `{"workTasks":"stop"}`으로 다시 시도한다. |
+| 프로젝트 제거 · 모두 멈추고 제거 (`archive-project-dialog.tsx`) | `testid:archive-project-stop-work-tasks-btn` | `sessions.pm_work_tasks`가 `available`이고 프로젝트 PM 대화(보관된 대화 포함)에 열린 작업이 있다. | 누르면 `{"workTasks":"stop"}`과 함께 `DELETE /api/projects/:id`(또는 `POST /api/af/project-remove`)를 호출한다. |
+| 프로젝트 제거 · 멈춤 재시도 (`archive-project-dialog.tsx`) | `testid:archive-project-retry-stop-btn` | 프로젝트 제거 요청이 `409 work_tasks_not_stopped`로 멈추지 못한 작업이 남았다. | 누르면 `{"workTasks":"stop"}`으로 다시 시도한다. |
