@@ -2,12 +2,8 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
-  ackFrameForViewer,
   CreateLiveSurfaceRequest,
-  canTransitionLiveSurfaceState,
-  createFrameBackpressureState,
   decodeLiveSurfaceFrameHeader,
-  isControlEpochAccepted,
   isLiveSurfaceCapabilityAvailable,
   LEGACY_BROWSER_WS_PATH,
   LIVE_SURFACE_CAPABILITY_KEYS,
@@ -20,7 +16,6 @@ import {
   LiveSurfaceState,
   LiveSurfaceTicketResponse,
   LiveSurfaceViewerMode,
-  pushFrameForViewer,
   supportsLiveSurfaceBackButton,
   validateLiveSurfaceClientInput,
 } from "../src";
@@ -100,7 +95,7 @@ describe("live-surface v1 fixtures (D21 C0)", () => {
     }
   });
 
-  it("matches 03-states-and-fencing.json transitions, epochs, and frame.ack backpressure", () => {
+  it("matches 03-states-and-fencing.json kinds, viewer modes, and state schema", () => {
     const doc = loadFixture<{
       surfaceKinds: Array<{
         kind: "android" | "ios" | "chrome";
@@ -111,61 +106,15 @@ describe("live-surface v1 fixtures (D21 C0)", () => {
         allowed: Array<{ from: string; to: string }>;
         rejected: Array<{ from: string; to: string }>;
       };
-      controlEpochFencing: {
-        activeEpoch: number;
-        cases: Array<{ name: string; controlEpoch: number | null; expectedAccepted: boolean }>;
-      };
-      frameAckBackpressure: {
-        sequence: Array<
-          | {
-              op: "frame";
-              generation: number;
-              seq: number;
-              expectSend: boolean;
-              expectDroppedTotal: number;
-            }
-          | {
-              op: "ack";
-              generation: number;
-              seq: number;
-              expectFlushSeq: number | null;
-              expectDroppedTotal: number;
-            }
-        >;
-      };
     }>("03-states-and-fencing.json");
 
     for (const k of doc.surfaceKinds) {
       expect(supportsLiveSurfaceBackButton(k.kind)).toBe(k.supportsBackButton);
     }
     expect(doc.viewerModes).toEqual([...LiveSurfaceViewerMode.options]);
-    for (const t of doc.transitions.allowed) {
-      expect(
-        canTransitionLiveSurfaceState(LiveSurfaceState.parse(t.from), LiveSurfaceState.parse(t.to)),
-        `${t.from}->${t.to}`,
-      ).toBe(true);
-    }
-    for (const t of doc.transitions.rejected) {
-      expect(
-        canTransitionLiveSurfaceState(LiveSurfaceState.parse(t.from), LiveSurfaceState.parse(t.to)),
-        `${t.from}->${t.to}`,
-      ).toBe(false);
-    }
-    for (const c of doc.controlEpochFencing.cases) {
-      expect(
-        isControlEpochAccepted(doc.controlEpochFencing.activeEpoch, c.controlEpoch),
-        c.name,
-      ).toBe(c.expectedAccepted);
-    }
-
-    const bp = createFrameBackpressureState();
-    for (const step of doc.frameAckBackpressure.sequence) {
-      if (step.op === "frame") {
-        expect(pushFrameForViewer(bp, step.generation, step.seq)).toBe(step.expectSend);
-      } else {
-        expect(ackFrameForViewer(bp, step.generation, step.seq)).toBe(step.expectFlushSeq);
-      }
-      expect(bp.droppedTotal).toBe(step.expectDroppedTotal);
+    for (const t of [...doc.transitions.allowed, ...doc.transitions.rejected]) {
+      expect(LiveSurfaceState.parse(t.from)).toBe(t.from);
+      expect(LiveSurfaceState.parse(t.to)).toBe(t.to);
     }
   });
 

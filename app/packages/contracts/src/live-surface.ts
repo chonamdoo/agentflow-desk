@@ -357,37 +357,6 @@ export function supportsLiveSurfaceBackButton(kind: LiveSurfaceKind): boolean {
   return kind === "android" || kind === "chrome";
 }
 
-export function canTransitionLiveSurfaceState(
-  from: LiveSurfaceState,
-  to: LiveSurfaceState,
-): boolean {
-  switch (from) {
-    case "starting":
-      return to === "live" || to === "paused" || to === "ended" || to === "error";
-    case "live":
-      return to === "paused" || to === "reconnecting" || to === "ended" || to === "error";
-    case "paused":
-      return to === "live" || to === "reconnecting" || to === "ended" || to === "error";
-    case "reconnecting":
-      return to === "live" || to === "paused" || to === "ended" || to === "error";
-    case "ended":
-    case "error":
-    case "unknown":
-      return false;
-  }
-}
-
-export function isControlEpochAccepted(
-  activeEpoch: number,
-  suppliedEpoch: number | null | undefined,
-): boolean {
-  return (
-    typeof suppliedEpoch === "number" &&
-    Number.isInteger(suppliedEpoch) &&
-    suppliedEpoch === activeEpoch
-  );
-}
-
 const utf8Encoder = new TextEncoder();
 
 export function validateLiveSurfaceClientInput(
@@ -406,58 +375,6 @@ export function validateLiveSurfaceClientInput(
     }
   }
   return { ok: true, data: msg };
-}
-
-export interface FrameBackpressureState {
-  generation: number;
-  inFlightSeq: number | null;
-  pendingSeq: number | null;
-  droppedTotal: number;
-}
-
-export function createFrameBackpressureState(): FrameBackpressureState {
-  return { generation: 0, inFlightSeq: null, pendingSeq: null, droppedTotal: 0 };
-}
-
-export function pushFrameForViewer(
-  state: FrameBackpressureState,
-  generation: number,
-  seq: number,
-): boolean {
-  if (generation > state.generation) {
-    state.generation = generation;
-    state.inFlightSeq = seq;
-    state.pendingSeq = null;
-    return true;
-  }
-  if (generation < state.generation) return false;
-  if (state.inFlightSeq === null) {
-    state.inFlightSeq = seq;
-    return true;
-  }
-  if (state.pendingSeq !== null) {
-    state.droppedTotal += 1;
-  }
-  state.pendingSeq = seq;
-  return false;
-}
-
-export function ackFrameForViewer(
-  state: FrameBackpressureState,
-  generation: number,
-  seq: number,
-): number | null {
-  if (generation !== state.generation || state.inFlightSeq !== seq) {
-    return null;
-  }
-  if (state.pendingSeq !== null) {
-    const next = state.pendingSeq;
-    state.inFlightSeq = next;
-    state.pendingSeq = null;
-    return next;
-  }
-  state.inFlightSeq = null;
-  return null;
 }
 
 export function isLiveSurfaceCapabilityAvailable(

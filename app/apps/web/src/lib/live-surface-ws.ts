@@ -84,7 +84,13 @@ export interface LiveSurfaceConnectionDeps {
   readonly createObjectUrl?: (blob: Blob) => string;
   readonly revokeObjectUrl?: (url: string) => void;
   readonly wsOrigin?: string;
+  readonly reconnectDelayMs?: number;
+  readonly maxReconnectAttempts?: number;
 }
+
+const DEFAULT_RECONNECT_DELAY_MS = 1000;
+const MAX_RECONNECT_DELAY_MS = 10_000;
+const DEFAULT_MAX_RECONNECT_ATTEMPTS = 5;
 
 const utf8Encoder = new TextEncoder();
 
@@ -105,17 +111,30 @@ function clampNormalizedPoint(point: NormalizedPoint): NormalizedPoint {
 export class LiveSurfaceConnection {
   private snapshot: LiveSurfaceSnapshot = INITIAL_LIVE_SURFACE_SNAPSHOT;
   private socket: LiveSurfaceSocketLike | null = null;
-  private inFlightAckKey: string | null = null;
+  private inFlightFrame: { readonly generation: number; readonly frameSeq: number } | null = null;
+  private pendingFrame: { readonly header: LiveSurfaceFrameHeader; readonly blob: Blob } | null =
+    null;
   private droppedSinceLast = 0;
   private disposed = false;
   private connectSeq = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
+  private activeOpenArgs: {
+    readonly surfaceId: string;
+    readonly viewerMode: LiveSurfaceViewerMode;
+    readonly maxFps: number;
+  } | null = null;
   private readonly listeners = new Set<() => void>();
   private readonly deps: Required<
     Pick<
       LiveSurfaceConnectionDeps,
       "issueTicket" | "createSocket" | "createObjectUrl" | "revokeObjectUrl"
     >
-  > & { readonly wsOrigin?: string };
+  > & {
+    readonly wsOrigin?: string;
+    readonly reconnectDelayMs: number;
+    readonly maxReconnectAttempts: number;
+  };
 
   constructor(deps: LiveSurfaceConnectionDeps = {}) {
     this.deps = {
@@ -124,6 +143,8 @@ export class LiveSurfaceConnection {
       createObjectUrl: deps.createObjectUrl ?? ((blob) => URL.createObjectURL(blob)),
       revokeObjectUrl: deps.revokeObjectUrl ?? ((url) => URL.revokeObjectURL(url)),
       wsOrigin: deps.wsOrigin,
+      reconnectDelayMs: deps.reconnectDelayMs ?? DEFAULT_RECONNECT_DELAY_MS,
+      maxReconnectAttempts: deps.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS,
     };
   }
 
@@ -133,6 +154,9 @@ export class LiveSurfaceConnection {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
+      if (this.listeners.size === 0) {
+        this.close();
+      }
     };
   };
 
@@ -149,22 +173,70 @@ export class LiveSurfaceConnection {
     }
   }
 
+  private clearReconnectTimer() {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private scheduleReconnect() {
+    this.clearReconnectTimer();
+    if (this.disposed || !this.activeOpenArgs) return;
+    if (this.reconnectAttempts >= this.deps.maxReconnectAttempts) {
+      this.emit({
+        connected: false,
+        state: "error",
+        lastErrorCode: "reconnect_exhausted",
+        lastErrorMessage: "다시 연결 시도가 만료되었습니다",
+      });
+      return;
+    }
+    const delay = Math.min(
+      MAX_RECONNECT_DELAY_MS,
+      this.deps.reconnectDelayMs * 2 ** this.reconnectAttempts,
+    );
+    this.reconnectAttempts += 1;
+    const args = this.activeOpenArgs;
+    this.emit({ connected: false, state: "reconnecting" });
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.disposed) return;
+      void this.openAttempt(args.surfaceId, args.viewerMode, args.maxFps, true);
+    }, delay);
+  }
+
   async open(
     surfaceId: string,
     viewerMode: LiveSurfaceViewerMode = "expanded",
     maxFps = 15,
   ): Promise<void> {
     this.disposed = false;
+    this.reconnectAttempts = 0;
+    this.clearReconnectTimer();
+    this.activeOpenArgs = { surfaceId, viewerMode, maxFps };
+    await this.openAttempt(surfaceId, viewerMode, maxFps, false);
+  }
+
+  private async openAttempt(
+    surfaceId: string,
+    viewerMode: LiveSurfaceViewerMode,
+    maxFps: number,
+    isReconnect: boolean,
+  ): Promise<void> {
     this.closeSocketOnly();
     const seq = ++this.connectSeq;
-    this.inFlightAckKey = null;
+    this.inFlightFrame = null;
+    this.pendingFrame = null;
     this.droppedSinceLast = 0;
-    this.clearFrameUrl();
-    this.emit({
-      ...INITIAL_LIVE_SURFACE_SNAPSHOT,
-      surfaceId,
-      state: "starting",
-    });
+    if (!isReconnect) {
+      this.clearFrameUrl();
+      this.emit({
+        ...INITIAL_LIVE_SURFACE_SNAPSHOT,
+        surfaceId,
+        state: "starting",
+      });
+    }
 
     let ticketRes: Awaited<ReturnType<typeof issueLiveSurfaceTicket>>;
     try {
@@ -173,6 +245,7 @@ export class LiveSurfaceConnection {
       if (this.disposed || seq !== this.connectSeq) return;
       this.emit({
         state: "error",
+        connected: false,
         lastErrorCode: "ticket_error",
         lastErrorMessage: err instanceof Error ? err.message : String(err),
       });
@@ -187,6 +260,8 @@ export class LiveSurfaceConnection {
 
     socket.onopen = () => {
       if (this.socket !== socket || seq !== this.connectSeq) return;
+      this.reconnectAttempts = 0;
+      this.clearReconnectTimer();
       this.emit({ connected: true, lastErrorCode: null, lastErrorMessage: null });
       this.sendMessage({ type: "hello", surfaceId, viewerMode, maxFps });
       this.sendMessage({ type: "watch", surfaceId });
@@ -200,7 +275,6 @@ export class LiveSurfaceConnection {
     socket.onerror = () => {
       if (this.socket !== socket || seq !== this.connectSeq) return;
       this.emit({
-        state: "reconnecting",
         connected: false,
         lastErrorCode: "socket_error",
       });
@@ -209,13 +283,11 @@ export class LiveSurfaceConnection {
     socket.onclose = () => {
       if (this.socket !== socket || seq !== this.connectSeq) return;
       this.socket = null;
-      this.emit({
-        connected: false,
-        state:
-          this.snapshot.state === "ended" || this.snapshot.state === "error"
-            ? this.snapshot.state
-            : "reconnecting",
-      });
+      if (this.disposed || this.snapshot.state === "ended" || this.snapshot.state === "error") {
+        this.emit({ connected: false });
+        return;
+      }
+      this.scheduleReconnect();
     };
   }
 
@@ -304,30 +376,10 @@ export class LiveSurfaceConnection {
     }
   }
 
-  private handleBinaryFrame(bytes: Uint8Array) {
-    const decoded = decodeLiveSurfaceFrameHeader(bytes);
-    if (!decoded.ok) {
-      this.droppedSinceLast += 1;
-      return;
-    }
-    const { header, payload } = decoded;
-    if (header.generation < this.snapshot.generation) {
-      this.droppedSinceLast += 1;
-      return;
-    }
-    const ackKey = `${header.generation}:${header.frameSeq}`;
-    if (this.inFlightAckKey === ackKey) {
-      this.droppedSinceLast += 1;
-      return;
-    }
-    const mime = header.codec === "png" ? "image/png" : "image/jpeg";
-    const copy = new Uint8Array(payload.byteLength);
-    copy.set(payload);
-    const nextUrl = this.deps.createObjectUrl(new Blob([copy], { type: mime }));
+  private displayFrame(header: LiveSurfaceFrameHeader, blob: Blob) {
+    const nextUrl = this.deps.createObjectUrl(blob);
     this.clearFrameUrl();
-    this.inFlightAckKey = ackKey;
-    const dropped = this.droppedSinceLast;
-    this.droppedSinceLast = 0;
+    this.inFlightFrame = { generation: header.generation, frameSeq: header.frameSeq };
     this.emit({
       generation: header.generation,
       frameUrl: nextUrl,
@@ -339,13 +391,58 @@ export class LiveSurfaceConnection {
         rotationDeg: header.rotationDeg,
       },
     });
+  }
+
+  private handleBinaryFrame(bytes: Uint8Array) {
+    const decoded = decodeLiveSurfaceFrameHeader(bytes);
+    if (!decoded.ok) {
+      this.droppedSinceLast += 1;
+      return;
+    }
+    const { header, payload } = decoded;
+    if (header.generation < this.snapshot.generation) {
+      this.droppedSinceLast += 1;
+      return;
+    }
+    const mime = header.codec === "png" ? "image/png" : "image/jpeg";
+    const copy = new Uint8Array(payload.byteLength);
+    copy.set(payload);
+    const blob = new Blob([copy], { type: mime });
+    if (header.generation > this.snapshot.generation) {
+      this.pendingFrame = null;
+      this.displayFrame(header, blob);
+      return;
+    }
+    if (this.inFlightFrame !== null) {
+      if (this.pendingFrame !== null) {
+        this.droppedSinceLast += 1;
+      }
+      this.pendingFrame = { header, blob };
+      return;
+    }
+    this.displayFrame(header, blob);
+  }
+
+  ackFrame(generation?: number, frameSeq?: number): boolean {
+    const current = this.inFlightFrame;
+    if (!current) return false;
+    if (generation !== undefined && current.generation !== generation) return false;
+    if (frameSeq !== undefined && current.frameSeq !== frameSeq) return false;
+    const dropped = this.droppedSinceLast;
+    this.droppedSinceLast = 0;
+    this.inFlightFrame = null;
     this.sendMessage({
       type: "frame.ack",
-      generation: header.generation,
-      frameSeq: header.frameSeq,
+      generation: current.generation,
+      frameSeq: current.frameSeq,
       ...(dropped > 0 ? { droppedSinceLast: dropped } : {}),
     });
-    this.inFlightAckKey = null;
+    const pending = this.pendingFrame;
+    if (pending !== null) {
+      this.pendingFrame = null;
+      this.displayFrame(pending.header, pending.blob);
+    }
+    return true;
   }
 
   private sendMessage(message: LiveSurfaceClientMessage): boolean {
@@ -477,6 +574,12 @@ export class LiveSurfaceConnection {
   close() {
     this.disposed = true;
     this.connectSeq += 1;
+    this.clearReconnectTimer();
+    this.activeOpenArgs = null;
+    this.reconnectAttempts = 0;
+    this.inFlightFrame = null;
+    this.pendingFrame = null;
+    this.droppedSinceLast = 0;
     this.closeSocketOnly();
     this.clearFrameUrl();
     this.emit({

@@ -89,6 +89,7 @@ export function LiveSurfaceMirrorDialog({
   onSendText,
   onReconnect,
   onCapture,
+  onFrameRendered,
 }: {
   readonly open: boolean;
   readonly surfaces: readonly LiveSurfaceSummary[];
@@ -106,6 +107,7 @@ export function LiveSurfaceMirrorDialog({
   readonly onSendText: (text: string, isComposing: boolean) => void;
   readonly onReconnect: () => void;
   readonly onCapture?: (frameUrl: string) => void;
+  readonly onFrameRendered?: (generation: number, frameSeq: number) => void;
 }) {
   const [menuMode, setMenuMode] = useState<"none" | "switch" | "more">("none");
   const [textBarOpen, setTextBarOpen] = useState(false);
@@ -124,8 +126,9 @@ export function LiveSurfaceMirrorDialog({
   const disconnected =
     effectiveState === "reconnecting" || effectiveState === "ended" || effectiveState === "error";
   const backSupported = supportsLiveSurfaceBackButton(effectiveKind);
-  const canOperateKeys = effectiveCanControl && !disconnected && !sensitiveRedacted;
+  const canClaimOrOperate = effectiveCanControl && !disconnected && !sensitiveRedacted;
   const isUserControlling = effectiveCanControl && effectiveOwner === "user";
+  const canOperateKeys = isUserControlling && !disconnected && !sensitiveRedacted;
   const geometry = snapshot.geometry ??
     activeSurface.geometry ?? { width: 1080, height: 2400, rotationDeg: 0 };
 
@@ -200,6 +203,7 @@ export function LiveSurfaceMirrorDialog({
                 size="icon"
                 data-testid="live-surface-key-home"
                 aria-label="홈"
+                title={isUserControlling ? "홈" : "넘겨받은 뒤 조작할 수 있어요"}
                 disabled={!canOperateKeys}
                 onClick={() => onKey("home")}
               >
@@ -212,6 +216,7 @@ export function LiveSurfaceMirrorDialog({
                   size="icon"
                   data-testid="live-surface-key-back"
                   aria-label="뒤로"
+                  title={isUserControlling ? "뒤로" : "넘겨받은 뒤 조작할 수 있어요"}
                   disabled={!canOperateKeys}
                   onClick={() => onKey("back")}
                 >
@@ -251,7 +256,7 @@ export function LiveSurfaceMirrorDialog({
                     <Camera className="size-4" />
                     <span>화면 캡처</span>
                   </button>
-                  {canOperateKeys && (
+                  {canClaimOrOperate && (
                     <button
                       type="button"
                       data-testid="live-surface-text-toggle"
@@ -353,6 +358,16 @@ export function LiveSurfaceMirrorDialog({
                 src={snapshot.frameUrl}
                 alt={`${activeSurface.displayName} live frame`}
                 draggable={false}
+                onLoad={() => {
+                  if (snapshot.frameHeader && onFrameRendered) {
+                    onFrameRendered(snapshot.frameHeader.generation, snapshot.frameHeader.frameSeq);
+                  }
+                }}
+                onError={() => {
+                  if (snapshot.frameHeader && onFrameRendered) {
+                    onFrameRendered(snapshot.frameHeader.generation, snapshot.frameHeader.frameSeq);
+                  }
+                }}
                 className="h-full w-full object-contain select-none"
               />
             ) : (
@@ -363,13 +378,13 @@ export function LiveSurfaceMirrorDialog({
           </div>
         </div>
 
-        {textBarOpen && canOperateKeys && (
+        {textBarOpen && canClaimOrOperate && (
           <form
             data-testid="live-surface-text-bar"
             className="flex items-center gap-2 border-t border-[var(--line)] bg-[var(--card)] px-3 py-2"
             onSubmit={(e) => {
               e.preventDefault();
-              if (composing || !textValue.trim()) return;
+              if (!isUserControlling || composing || !textValue.trim()) return;
               onSendText(textValue, false);
               setTextValue("");
             }}
@@ -387,7 +402,7 @@ export function LiveSurfaceMirrorDialog({
               type="submit"
               size="sm"
               data-testid="live-surface-text-send"
-              disabled={composing || !textValue.trim()}
+              disabled={!isUserControlling || composing || !textValue.trim()}
             >
               넣기
             </Button>
@@ -457,10 +472,13 @@ export function LiveSurfaceMirrorDialog({
   );
 }
 
-export function LiveSurfaceSessionEntry({ sessionId }: { readonly sessionId: string }) {
-  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
-  const enabled = isLiveSurfaceCapabilityAvailable(capabilities, "live.surface");
-  const viewOnly = useConnectionStore((s) => s.viewOnly);
+function LiveSurfaceSessionBody({
+  surfaces,
+  viewOnly,
+}: {
+  readonly surfaces: readonly LiveSurfaceSummary[];
+  readonly viewOnly: boolean;
+}) {
   const connectionRef = useRef<LiveSurfaceConnection | null>(null);
   if (connectionRef.current === null) {
     connectionRef.current = new LiveSurfaceConnection();
@@ -474,17 +492,6 @@ export function LiveSurfaceSessionEntry({ sessionId }: { readonly sessionId: str
   const [open, setOpen] = useState(false);
   const [selectedSurfaceId, setSelectedSurfaceId] = useState<string | null>(null);
 
-  const listQuery = useQuery({
-    queryKey: liveSurfacesQueryKey(sessionId),
-    queryFn: () => listLiveSurfaces(sessionId),
-    enabled: enabled && sessionId.length > 0,
-    retry: false,
-  });
-
-  if (!enabled) return null;
-  const surfaces = listQuery.data?.surfaces ?? [];
-  if (surfaces.length === 0) return null;
-
   const activeSurface =
     surfaces.find((s) => s.surfaceId === selectedSurfaceId) ?? surfaces[0] ?? null;
   if (!activeSurface) return null;
@@ -493,6 +500,18 @@ export function LiveSurfaceSessionEntry({ sessionId }: { readonly sessionId: str
     setSelectedSurfaceId(surfaceId);
     setOpen(true);
     void connection.open(surfaceId, "expanded");
+  };
+
+  const captureFrame = (frameUrl: string) => {
+    const ext = snapshot.frameHeader?.codec === "png" ? "png" : "jpg";
+    const safeName =
+      activeSurface.displayName.replace(/[^a-zA-Z0-9_-]+/g, "-").slice(0, 40) || "surface";
+    const link = document.createElement("a");
+    link.href = frameUrl;
+    link.download = `${safeName}-${Date.now()}.${ext}`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
   };
 
   return (
@@ -537,7 +556,30 @@ export function LiveSurfaceSessionEntry({ sessionId }: { readonly sessionId: str
         onReconnect={() => {
           void connection.open(activeSurface.surfaceId, "expanded");
         }}
+        onCapture={captureFrame}
+        onFrameRendered={(generation, frameSeq) => {
+          connection.ackFrame(generation, frameSeq);
+        }}
       />
     </>
   );
+}
+
+export function LiveSurfaceSessionEntry({ sessionId }: { readonly sessionId: string }) {
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const enabled = isLiveSurfaceCapabilityAvailable(capabilities, "live.surface");
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+
+  const listQuery = useQuery({
+    queryKey: liveSurfacesQueryKey(sessionId),
+    queryFn: () => listLiveSurfaces(sessionId),
+    enabled: enabled && sessionId.length > 0,
+    retry: false,
+  });
+
+  if (!enabled) return null;
+  const surfaces = listQuery.data?.surfaces ?? [];
+  if (surfaces.length === 0) return null;
+
+  return <LiveSurfaceSessionBody key={sessionId} surfaces={surfaces} viewOnly={viewOnly} />;
 }
