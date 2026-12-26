@@ -1102,6 +1102,25 @@ fn queued_msg_artifacts_flag_key(sid: &str, message_id: &str) -> String {
     format!("{QUEUED_MSG_ARTIFACTS_FLAG_PREFIX}{sid}:{message_id}")
 }
 
+pub fn attachment_artifact_id(item: &Value) -> Option<&str> {
+    match item.get("source") {
+        Some(source) => (source.get("type").and_then(Value::as_str) == Some("artifact"))
+            .then(|| {
+                source
+                    .get("artifactId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .flatten(),
+        None => item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    }
+}
+
 fn collect_input_artifact_ids(input: &Value) -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
     let list = input
@@ -1110,12 +1129,7 @@ fn collect_input_artifact_ids(input: &Value) -> std::collections::BTreeSet<Strin
         .and_then(Value::as_array);
     if let Some(items) = list {
         for item in items {
-            if let Some(aid) = item
-                .pointer("/source/artifactId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(aid) = attachment_artifact_id(item) {
                 out.insert(aid.to_string());
             }
         }
@@ -5384,12 +5398,19 @@ impl DeskDb {
         session_id: &str,
         input: &Value,
         sender: Option<&str>,
+        new_artifact_ids: &[String],
         publish: Option<&mut dyn FnMut() -> std::io::Result<()>>,
     ) -> Result<(QueuedMessageRecord, Vec<QueuedMessageRecord>), DbError> {
         let sid = session_id.to_string();
         let client_message_id = extract_client_message_id(input)?;
         let input_json = serde_json::to_string(input)?;
         let sender_owned = sender.map(ToString::to_string);
+        let tracked_ids: std::collections::BTreeSet<String> = new_artifact_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
         let qid = new_uuid();
         let now = now_iso();
         self.with_conn(|conn| {
@@ -5425,6 +5446,9 @@ impl DeskDb {
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![qid, sid, input_json, sender_owned, now],
                 )?;
+                if !tracked_ids.is_empty() {
+                    store_queued_msg_artifact_ids_on_tx(tx, &sid, &qid, &tracked_ids)?;
+                }
                 append_event_on_conn(
                     tx,
                     Some(&sid),
@@ -5453,11 +5477,18 @@ impl DeskDb {
         session_id: &str,
         message_id: &str,
         input: &Value,
+        new_artifact_ids: &[String],
     ) -> Result<Vec<QueuedMessageRecord>, DbError> {
         let _ = extract_client_message_id(input)?;
         let sid = session_id.to_string();
         let mid = message_id.to_string();
         let patch_input = input.clone();
+        let added_ids: Vec<String> = new_artifact_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let existing_raw: Option<String> = tx
@@ -5491,6 +5522,20 @@ impl DeskDb {
                     "UPDATE queued_messages SET input = ?3 WHERE id = ?1 AND session_id = ?2",
                     params![mid, sid, input_json],
                 )?;
+                let mut ids = std::collections::BTreeSet::new();
+                let existing_ids = load_queued_msg_artifact_ids_on_conn(tx, &sid, &mid)?;
+                if !existing_ids.is_empty() {
+                    let present = collect_input_artifact_ids(&merged);
+                    for id in existing_ids {
+                        if present.contains(&id) {
+                            ids.insert(id);
+                        }
+                    }
+                }
+                for id in added_ids {
+                    ids.insert(id);
+                }
+                store_queued_msg_artifact_ids_on_tx(tx, &sid, &mid, &ids)?;
                 append_event_on_conn(
                     tx,
                     Some(&sid),
@@ -5557,52 +5602,6 @@ impl DeskDb {
         })
     }
 
-    pub fn record_queued_message_new_artifacts(
-        &self,
-        session_id: &str,
-        message_id: &str,
-        new_artifact_ids: &[String],
-        keep_existing_in_message: bool,
-    ) -> Result<(), DbError> {
-        let sid = session_id.to_string();
-        let mid = message_id.to_string();
-        let added_ids: Vec<String> = new_artifact_ids
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect();
-        self.with_write_tx(|tx| {
-            let mut ids = std::collections::BTreeSet::new();
-            if keep_existing_in_message {
-                let existing_ids = load_queued_msg_artifact_ids_on_conn(tx, &sid, &mid)?;
-                if !existing_ids.is_empty() {
-                    let raw_input: Option<String> = tx
-                        .query_row(
-                            "SELECT input FROM queued_messages WHERE id = ?1 AND session_id = ?2 LIMIT 1",
-                            params![mid, sid],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    let present = raw_input
-                        .as_deref()
-                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                        .map(|val| collect_input_artifact_ids(&val))
-                        .unwrap_or_default();
-                    for id in existing_ids {
-                        if present.contains(&id) {
-                            ids.insert(id);
-                        }
-                    }
-                }
-            }
-            for id in added_ids {
-                ids.insert(id);
-            }
-            store_queued_msg_artifact_ids_on_tx(tx, &sid, &mid, &ids)
-        })
-    }
-
     pub fn finish_send_now_queued_message(
         &self,
         session_id: &str,
@@ -5629,32 +5628,45 @@ impl DeskDb {
                 if let Some((thread_id, item_id)) = &target
                     && !tracked_ids.is_empty()
                 {
-                    let project_id: Option<String> = tx
+                    let item_raw: Option<String> = tx
                         .query_row(
-                            "SELECT project_id FROM sessions WHERE id = ?1 LIMIT 1",
-                            [&sid],
+                            "SELECT data FROM items
+                             WHERE session_id = ?1
+                               AND thread_id = ?2
+                               AND id = ?3
+                               AND kind = 'user_message'
+                             LIMIT 1",
+                            params![sid, thread_id, item_id],
                             |r| r.get(0),
                         )
-                        .optional()?
-                        .flatten();
-                    for artifact_id in tracked_ids {
-                        tx.execute(
-                            "UPDATE artifacts
-                             SET thread_id = ?1, item_id = ?2
-                             WHERE id = ?3
-                               AND session_id = ?4
-                               AND project_id IS ?5
-                               AND thread_id IS NULL
-                               AND item_id IS NULL
-                               AND EXISTS (
-                                   SELECT 1 FROM items
-                                   WHERE session_id = ?4
-                                     AND thread_id = ?1
-                                     AND id = ?2
-                                     AND kind = 'user_message'
-                               )",
-                            params![thread_id, item_id, artifact_id, sid, project_id],
-                        )?;
+                        .optional()?;
+                    if let Some(raw) = item_raw
+                        && let Ok(item_val) = serde_json::from_str::<Value>(&raw)
+                    {
+                        let item_artifact_ids = collect_input_artifact_ids(&item_val);
+                        let project_id: Option<String> = tx
+                            .query_row(
+                                "SELECT project_id FROM sessions WHERE id = ?1 LIMIT 1",
+                                [&sid],
+                                |r| r.get(0),
+                            )
+                            .optional()?
+                            .flatten();
+                        for artifact_id in tracked_ids {
+                            if !item_artifact_ids.contains(&artifact_id) {
+                                continue;
+                            }
+                            tx.execute(
+                                "UPDATE artifacts
+                                 SET thread_id = ?1, item_id = ?2
+                                 WHERE id = ?3
+                                   AND session_id = ?4
+                                   AND project_id IS ?5
+                                   AND thread_id IS NULL
+                                   AND item_id IS NULL",
+                                params![thread_id, item_id, artifact_id, sid, project_id],
+                            )?;
+                        }
                     }
                 }
                 Ok(result)
@@ -6532,7 +6544,7 @@ mod tests {
                 }
             ));
             let queue_err = db
-                .enqueue_session_message(target_id, &json!({ "text": "hello" }), None, None)
+                .enqueue_session_message(target_id, &json!({ "text": "hello" }), None, &[], None)
                 .unwrap_err();
             assert!(matches!(
                 queue_err,
@@ -6742,7 +6754,13 @@ mod tests {
             }
 
             let queue_err = db
-                .enqueue_session_message(&sess.id, &json!({ "text": "blocked queue" }), None, None)
+                .enqueue_session_message(
+                    &sess.id,
+                    &json!({ "text": "blocked queue" }),
+                    None,
+                    &[],
+                    None,
+                )
                 .expect_err("archived non-role session must reject queue enqueue");
             assert!(matches!(
                 queue_err,

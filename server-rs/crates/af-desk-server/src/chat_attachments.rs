@@ -1778,6 +1778,10 @@ impl PendingUploads {
         !self.files.is_empty()
     }
 
+    pub fn artifact_ids(&self) -> Vec<String> {
+        self.files.iter().map(|att| att.id.clone()).collect()
+    }
+
     pub fn publish(&mut self) -> std::io::Result<()> {
         if !self.has_uploads() {
             return Ok(());
@@ -2067,19 +2071,7 @@ pub fn rehydrate_saved_attachments(
             .filter(|s| !s.is_empty())
             .and_then(|raw| resolve_contained_attachment_file(data_dir, Path::new(raw)));
 
-        let artifact_id = item
-            .get("source")
-            .filter(|s| s.get("type").and_then(Value::as_str) == Some("artifact"))
-            .and_then(|s| s.get("artifactId"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                item.get("id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            });
+        let artifact_id = af_desk_db::write_sessions::attachment_artifact_id(item);
 
         let mut artifact_meta = None;
         if resolved_path.is_none()

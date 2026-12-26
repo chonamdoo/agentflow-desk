@@ -5237,11 +5237,13 @@ async fn handle_queue(
         let _guard = lock.lock().await;
         let res = run_db(ctx.db, move |db| {
             let mut pending = saved_attachments;
+            let new_ids = pending.artifact_ids();
             let mut added = false;
             let result = db.enqueue_session_message(
                 &sid,
                 &input,
                 sender.as_deref(),
+                &new_ids,
                 Some(&mut || {
                     added = true;
                     pending.publish()
@@ -5262,9 +5264,6 @@ async fn handle_queue(
                     None,
                     &saved_attachments,
                 );
-                let new_ids: Vec<String> =
-                    saved_attachments.iter().map(|att| att.id.clone()).collect();
-                db.record_queued_message_new_artifacts(&sid, &result.0.id, &new_ids, false)?;
             }
             Ok(result)
         })
@@ -5405,9 +5404,7 @@ async fn handle_queue(
             Ok(val) => val,
             Err(err) => return Some(session_turn_error_response(ctx, err, &b1)),
         };
-        let is_duplicate = dispatched.get("duplicate").and_then(Value::as_bool) == Some(true);
         let bind_target = match (
-            !is_duplicate,
             dispatched
                 .get("threadId")
                 .and_then(Value::as_str)
@@ -5419,7 +5416,7 @@ async fn handle_queue(
                 .map(str::trim)
                 .filter(|s| !s.is_empty()),
         ) {
-            (true, Some(tid), Some(iid)) => Some((tid.to_string(), iid.to_string())),
+            (Some(tid), Some(iid)) => Some((tid.to_string(), iid.to_string())),
             _ => None,
         };
         let mid_del = mid.to_string();
@@ -5493,7 +5490,9 @@ async fn handle_queue(
             let data_dir_for_db = ctx.data_dir.to_path_buf();
             let edited_id = mid_owned.clone();
             let res = run_db(ctx.db, move |db| {
-                let result = db.update_queued_message(&sid, &mid_owned, &input)?;
+                let new_ids: Vec<String> =
+                    saved_attachments.iter().map(|att| att.id.clone()).collect();
+                let result = db.update_queued_message(&sid, &mid_owned, &input, &new_ids)?;
                 if !saved_attachments.is_empty() {
                     let project_id = db.get_session(&sid).ok().and_then(|s| s.project_id);
                     register_saved_attachments_as_artifacts_on_db(
@@ -5506,9 +5505,6 @@ async fn handle_queue(
                         &saved_attachments,
                     );
                 }
-                let new_ids: Vec<String> =
-                    saved_attachments.iter().map(|att| att.id.clone()).collect();
-                db.record_queued_message_new_artifacts(&sid, &mid_owned, &new_ids, true)?;
                 Ok(result)
             })
             .await;

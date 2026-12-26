@@ -1849,6 +1849,12 @@ async fn session_artifacts_bind_thread_and_item_without_rewriting_legacy_rows() 
                                 "source": { "type": "base64", "data": png_b64 }
                             },
                             {
+                                "type": "image",
+                                "mediaType": "image/png",
+                                "name": "removed.png",
+                                "source": { "type": "base64", "data": png_b64 }
+                            },
+                            {
                                 "type": "file",
                                 "mediaType": "text/plain",
                                 "name": "legacy.txt",
@@ -1876,6 +1882,10 @@ async fn session_artifacts_bind_thread_and_item_without_rewriting_legacy_rows() 
         let queued_art_id = queued_att_meta["source"]["artifactId"]
             .as_str()
             .expect("queued artifactId")
+            .to_string();
+        let removed_art_id = queued["message"]["input"]["attachments"][1]["source"]["artifactId"]
+            .as_str()
+            .expect("removed artifactId")
             .to_string();
 
         let (status_pre, list_pre) = send_req(
@@ -2031,6 +2041,17 @@ async fn session_artifacts_bind_thread_and_item_without_rewriting_legacy_rows() 
             })
             .expect("promoted queued user item");
         let promoted_item_id = promoted_item.item["id"].as_str().expect("promoted item id");
+        let sent_flag_count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM desk_flags WHERE key = ?1",
+                    [format!("queued_msg_artifacts:{sid}:{queue_msg_id}")],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("sent flag count");
+        assert_eq!(sent_flag_count, 0, "{provider_id}");
 
         let (status_drop_q, dropped_q) = send_req(
             port,
@@ -2159,6 +2180,10 @@ async fn session_artifacts_bind_thread_and_item_without_rewriting_legacy_rows() 
             Some(promoted_item_id),
             "{provider_id}"
         );
+
+        let removed_art = find_art(&removed_art_id);
+        assert!(removed_art["threadId"].is_null(), "{provider_id}");
+        assert!(removed_art["itemId"].is_null(), "{provider_id}");
 
         let dropped_art = find_art(&drop_art_id);
         assert!(dropped_art["threadId"].is_null(), "{provider_id}");
