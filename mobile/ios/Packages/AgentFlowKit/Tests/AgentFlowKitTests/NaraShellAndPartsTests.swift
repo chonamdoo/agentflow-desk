@@ -155,4 +155,58 @@ final class NaraShellAndPartsTests: XCTestCase {
         XCTAssertEqual(NaraNum.displayText(value: nil, failed: true), NaraCopy.loadFailed)
         XCTAssertEqual(NaraNum.displayText(value: "42", failed: false), "42")
     }
+
+    @MainActor
+    func testDrawerSheetUnmountOnDeepLinkDoesNotPermanentlyLockPairingSheet() {
+        let router = AppRouter()
+        XCTAssertTrue(router.sheetCoordinator.presentSheet(id: "drawer-search"))
+        router.openQaAnchor(QaResumeAnchor(afRun: "run-1", requestId: "req-1", platform: .ios, attempt: 1))
+        XCTAssertNil(router.sheetCoordinator.activeSheetId)
+        router.isPairingPresented = true
+        XCTAssertTrue(router.isPairingPresented)
+        XCTAssertEqual(router.sheetCoordinator.activeSheetId, "pairing")
+    }
+
+    @MainActor
+    func testColdStartDeepLinkBackEmptyHostAndManualAttachNeverHijackHome() {
+        let suiteName = "nara.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let session = ProjectSessionSummary(
+            id: "s-deep", projectId: "p1", title: "딥링크 대화", status: "idle",
+            updatedAt: Date(timeIntervalSince1970: 1_700_020_000)
+        )
+        let project = ProjectSummary(
+            id: "p1", name: "Alpha", path: "/a", activeSessions: 1, needsYouCount: 0,
+            cardState: .idle, sessions: [session]
+        )
+        let profile = RemoteHostProfile(
+            id: "host-cold", label: "Desk", baseURL: URL(string: "http://127.0.0.1:4317")!
+        )
+        var connection = ConnectionState(profiles: [profile], activeProfileId: profile.id)
+        connection.hasLoadedProfiles = true
+
+        let deepRouter = AppRouter(lastSessionDefaults: defaults)
+        deepRouter.handleDeepLink(URL(string: "agentflow://session?sessionId=s-deep&projectName=Alpha")!)
+        deepRouter.openPendingAppLink(connection: connection, bots: [], projects: [project])
+        XCTAssertEqual(deepRouter.lastProjectSession(hostId: "host-cold")?.projectId, "p1")
+        XCTAssertEqual(deepRouter.lastProjectSession(hostId: "host-cold")?.sessionId, "s-deep")
+        deepRouter.pop()
+        XCTAssertTrue(deepRouter.homePath.isEmpty)
+        XCTAssertFalse(deepRouter.openLastProjectSessionIfNeeded(hostId: "host-cold", projects: [project]))
+        XCTAssertTrue(deepRouter.homePath.isEmpty)
+
+        let emptyRouter = AppRouter(lastSessionDefaults: defaults)
+        emptyRouter.activeHostId = "host-empty"
+        XCTAssertFalse(emptyRouter.openLastProjectSessionIfNeeded(hostId: "host-empty", projects: [], didFinishInitialLoad: true))
+        XCTAssertFalse(emptyRouter.openLastProjectSessionIfNeeded(hostId: "host-empty", projects: [project], didFinishInitialLoad: true))
+        XCTAssertTrue(emptyRouter.homePath.isEmpty)
+
+        let manualRouter = AppRouter(lastSessionDefaults: defaults)
+        manualRouter.activeHostId = "host-manual"
+        manualRouter.markStartupRestoreHandled(for: "host-manual")
+        XCTAssertFalse(manualRouter.openLastProjectSessionIfNeeded(hostId: "host-manual", projects: [project]))
+        XCTAssertTrue(manualRouter.homePath.isEmpty)
+    }
 }

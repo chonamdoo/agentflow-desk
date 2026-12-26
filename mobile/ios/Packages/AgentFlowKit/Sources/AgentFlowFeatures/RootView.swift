@@ -66,6 +66,7 @@ public struct RootView: View {
     @State private var projectDrawerPresented = false
     @State private var projectDrawerSearch = false
     @State private var keyboardVisible = false
+    @State private var sawProjectsLoading = false
     @AppStorage("desk.appearance") private var appearance = "system"
     private let stores: AppStores
 
@@ -187,6 +188,7 @@ public struct RootView: View {
             },
             onAttachMaterialToHome: stores.halt.state.estop.active ? nil : { project, draft in
                 guard !stores.halt.state.estop.active, stores.connection.state.canEditWorkspace else { return }
+                router.markStartupRestoreHandled(for: stores.connection.state.activeProfile?.id)
                 stores.orchestrator.send(.selectProjectTarget(id: project.id, name: project.name))
                 stores.orchestrator.send(.attachMaterial(draft))
                 selection.wrappedValue = nil
@@ -337,14 +339,27 @@ public struct RootView: View {
             router.reconcileProjects(Set(projects.map(\.id)))
             router.openLastProjectSessionIfNeeded(
                 hostId: stores.connection.state.activeProfile?.id,
-                projects: projects
+                projects: projects,
+                didFinishInitialLoad: sawProjectsLoading && !stores.projects.state.isLoading && stores.projects.state.errorMessage == nil
             )
+        }
+        .onChange(of: stores.projects.state.isLoading) { wasLoading, isLoading in
+            if isLoading {
+                sawProjectsLoading = true
+            } else if wasLoading, sawProjectsLoading, stores.projects.state.errorMessage == nil {
+                router.openLastProjectSessionIfNeeded(
+                    hostId: stores.connection.state.activeProfile?.id,
+                    projects: stores.projects.state.projects,
+                    didFinishInitialLoad: true
+                )
+            }
         }
         .onChange(of: router.selectedTab) { _, tab in
             if tab == .home {
                 router.openLastProjectSessionIfNeeded(
                     hostId: stores.connection.state.activeProfile?.id,
-                    projects: stores.projects.state.projects
+                    projects: stores.projects.state.projects,
+                    didFinishInitialLoad: sawProjectsLoading && !stores.projects.state.isLoading && stores.projects.state.errorMessage == nil
                 )
             }
         }
@@ -415,8 +430,14 @@ public struct RootView: View {
             }
             #endif
         }
-        .onChange(of: stores.connection.state.hasCheckedDevices) { _, _ in openPendingAppLink() }
-        .onChange(of: stores.connection.state.hasLoadedProfiles) { _, _ in openPendingAppLink() }
+        .onChange(of: stores.connection.state.hasCheckedDevices) { _, _ in
+            router.activeHostId = stores.connection.state.activeProfile?.id
+            openPendingAppLink()
+        }
+        .onChange(of: stores.connection.state.hasLoadedProfiles) { _, _ in
+            router.activeHostId = stores.connection.state.activeProfile?.id
+            openPendingAppLink()
+        }
         .alert(
             "링크를 열 수 없습니다",
             isPresented: Binding(get: { router.linkNotice != nil }, set: { if !$0 { router.linkNotice = nil } })
@@ -448,6 +469,9 @@ public struct RootView: View {
         }
         .onChange(of: stores.connection.state.activeProfile?.id, initial: true) { previousProfileId, nextProfileId in
             router.activeHostId = nextProfileId
+            if previousProfileId != nextProfileId {
+                sawProjectsLoading = false
+            }
             if previousProfileId != nil, previousProfileId != nextProfileId {
                 router.leavePreviousComputer()
                 router.resetStartupRestore(for: nextProfileId)

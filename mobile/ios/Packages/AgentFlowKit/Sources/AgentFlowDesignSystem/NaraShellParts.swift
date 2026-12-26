@@ -669,11 +669,10 @@ public struct NaraRow<Leading: View>: View {
 
     private func titleColor(_ palette: AgentFlowPalette) -> Color {
         switch state {
-        case .selected, .focused, .selectedFocused: return palette.fg
-        case .waiting: return palette.fg2
-        case .done: return palette.fg3
+        case .selected, .focused, .selectedFocused, .waiting: return palette.fg
+        case .done: return palette.fg4
         case .failed: return palette.failed
-        case .normal: return palette.fg3
+        case .normal: return palette.fg2
         }
     }
 }

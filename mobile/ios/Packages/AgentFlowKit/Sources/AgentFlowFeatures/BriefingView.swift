@@ -44,6 +44,7 @@ public struct BriefingView: View {
         case openConnections
     }
 
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     @FocusState private var composerFocused: Bool
     @AccessibilityFocusState private var targetButtonFocused: Bool
     @State private var quickAccessPresented = false
@@ -234,7 +235,11 @@ public struct BriefingView: View {
                 }
 
                 if isConnected, let projects {
-                    Button("전체 검색") { searching = true }
+                    Button("전체 검색") {
+                        if sheetCoordinator?.presentSheet(id: "drawer-search") ?? true {
+                            searching = true
+                        }
+                    }
                     .keyboardShortcut("k")
                     .frame(width: .zero, height: .zero)
                     .clipped()
@@ -399,6 +404,9 @@ public struct BriefingView: View {
             browsingMaterials = false
             focusComposerAfterTargetDismiss = false
             focusComposerAfterDraftSheetDismiss = false
+            if searching {
+                sheetCoordinator?.dismissSheet(id: "drawer-search")
+            }
             searching = false
         }
         .onChange(of: scenePhase) { _, phase in

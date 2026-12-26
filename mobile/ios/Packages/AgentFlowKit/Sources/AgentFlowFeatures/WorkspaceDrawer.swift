@@ -93,11 +93,20 @@ struct WorkspaceDrawer: ViewModifier {
                             choosingFor = nil
                         }
                     }
-                )
+                ),
+                onDismiss: {
+                    if let current = choosingFor {
+                        sheetCoordinator?.dismissSheet(id: "drawer-project-\(current)")
+                    }
+                    choosingFor = nil
+                }
             ) { action in
                 if let projects {
                     ProjectChooser(store: projects, connection: connection, selected: nil, home: false, allowsAll: false) { project in
                         if let project { open(action, for: project) }
+                    }
+                    .onDisappear {
+                        sheetCoordinator?.dismissSheet(id: "drawer-project-\(action)")
                     }
                 }
             }
@@ -113,7 +122,11 @@ struct WorkspaceDrawer: ViewModifier {
                             showingRecent = false
                         }
                     }
-                )
+                ),
+                onDismiss: {
+                    sheetCoordinator?.dismissSheet(id: "drawer-recent")
+                    showingRecent = false
+                }
             ) {
                 if let projects {
                     NavigationStack {
@@ -134,6 +147,9 @@ struct WorkspaceDrawer: ViewModifier {
                         }
                         .navigationTitle("최근 대화")
                     }
+                    .onDisappear {
+                        sheetCoordinator?.dismissSheet(id: "drawer-recent")
+                    }
                 }
             }
             .sheet(
@@ -148,7 +164,11 @@ struct WorkspaceDrawer: ViewModifier {
                             searching = false
                         }
                     }
-                )
+                ),
+                onDismiss: {
+                    sheetCoordinator?.dismissSheet(id: "drawer-search")
+                    searching = false
+                }
             ) {
                 if let projects {
                     TranscriptSearch(store: projects, connection: connection) { session, project in
@@ -156,25 +176,33 @@ struct WorkspaceDrawer: ViewModifier {
                         searching = false
                         onOpenProjectSession(project.id, project.name, session.id)
                     }
+                    .onDisappear {
+                        sheetCoordinator?.dismissSheet(id: "drawer-search")
+                    }
                 }
             }
             .onChange(of: DirectoryScope(connection.state)) { _, _ in
-                if let current = choosingFor {
-                    sheetCoordinator?.dismissSheet(id: "drawer-project-\(current)")
-                }
-                if showingRecent {
-                    sheetCoordinator?.dismissSheet(id: "drawer-recent")
-                }
-                if searching {
-                    sheetCoordinator?.dismissSheet(id: "drawer-search")
-                }
-                quickAccessPresented = false
-                pendingQuickAccessAction = nil
-                pendingOpenUpdatesAfterQuickAccess = false
-                choosingFor = nil
-                showingRecent = false
-                searching = false
+                releaseDrawerSheets()
             }
+            .onDisappear {
+                releaseDrawerSheets()
+            }
+    }
+
+    private func releaseDrawerSheets() {
+        if let current = choosingFor {
+            sheetCoordinator?.dismissSheet(id: "drawer-project-\(current)")
+        }
+        sheetCoordinator?.dismissSheet(id: "drawer-project-work")
+        sheetCoordinator?.dismissSheet(id: "drawer-project-newSession")
+        sheetCoordinator?.dismissSheet(id: "drawer-recent")
+        sheetCoordinator?.dismissSheet(id: "drawer-search")
+        quickAccessPresented = false
+        pendingQuickAccessAction = nil
+        pendingOpenUpdatesAfterQuickAccess = false
+        choosingFor = nil
+        showingRecent = false
+        searching = false
     }
 
     private func open(_ action: ProjectAction, for project: ProjectSummary) {

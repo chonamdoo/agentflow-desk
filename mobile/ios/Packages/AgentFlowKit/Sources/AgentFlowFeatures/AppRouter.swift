@@ -165,21 +165,36 @@ public final class AppRouter {
     }
 
     @discardableResult
-    public func openLastProjectSessionIfNeeded(hostId: String?, projects: [ProjectSummary]) -> Bool {
+    public func openLastProjectSessionIfNeeded(
+        hostId: String?,
+        projects: [ProjectSummary],
+        didFinishInitialLoad: Bool = false
+    ) -> Bool {
         guard let hostId, !hostId.isEmpty,
-              !startupRestoredHostIds.contains(hostId),
-              selectedTab == .home,
+              !startupRestoredHostIds.contains(hostId) else {
+            return false
+        }
+        guard selectedTab == .home,
               homePath.isEmpty,
               pendingAppLink == nil,
               !isPairingPresented else {
+            startupRestoredHostIds.insert(hostId)
             return false
         }
         guard let route = resolveStartupSession(hostId: hostId, projects: projects) else {
+            if didFinishInitialLoad {
+                startupRestoredHostIds.insert(hostId)
+            }
             return false
         }
         startupRestoredHostIds.insert(hostId)
         homePath.append(route)
         return true
+    }
+
+    public func markStartupRestoreHandled(for hostId: String?) {
+        guard let hostId, !hostId.isEmpty else { return }
+        startupRestoredHostIds.insert(hostId)
     }
 
     public func resetStartupRestore(for hostId: String?) {
@@ -267,6 +282,9 @@ public final class AppRouter {
     }
 
     public func push(_ route: AppRoute) {
+        if selectedTab == .home, !isPairingPresented {
+            markStartupRestoreHandled(for: activeHostId)
+        }
         if case .projectSession(let projectId, let sessionId, _, _) = route {
             recordLastProjectSession(hostId: activeHostId, projectId: projectId, sessionId: sessionId)
         }
@@ -307,6 +325,8 @@ public final class AppRouter {
 
     public func openQaAnchor(_ anchor: QaResumeAnchor) {
         isPairingPresented = false
+        sheetCoordinator.reset()
+        markStartupRestoreHandled(for: activeHostId)
         linkNavigationEpoch &+= 1
         selectedTab = .projects
         let target = AppRoute.qaDetail(
@@ -373,6 +393,9 @@ public final class AppRouter {
             return
         }
         isPairingPresented = false
+        sheetCoordinator.reset()
+        activeHostId = profile.id
+        markStartupRestoreHandled(for: profile.id)
         linkNavigationEpoch &+= 1
         switch link.target {
         case .approval(let id):
