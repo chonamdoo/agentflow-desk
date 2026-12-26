@@ -2709,22 +2709,11 @@ impl WorkerAutonomyPreset {
     }
 
     pub const fn exec_args(self, provider: SupportedProvider) -> &'static [&'static str] {
-        match (self, provider) {
-            (Self::Interactive, _) => &[],
-            (Self::WorkspaceAuto, SupportedProvider::Claude) => &["--permission-mode", "auto"],
-            (Self::WorkspaceAuto, SupportedProvider::Codex) => &[
-                "-c",
-                "sandbox_mode=\"workspace-write\"",
-                "-c",
-                "approval_policy=\"never\"",
-            ],
-            (Self::FullBypass, SupportedProvider::Claude) => &["--dangerously-skip-permissions"],
-            (Self::FullBypass, SupportedProvider::Codex) => {
-                &["--dangerously-bypass-approvals-and-sandbox"]
-            }
-            (_, SupportedProvider::Agy) => &[],
-            #[cfg(feature = "synthetic-provider")]
-            _ => &[],
+        let args = provider.descriptor().af_worker.exec_args;
+        match self {
+            Self::Interactive => &[],
+            Self::WorkspaceAuto => args.workspace_auto,
+            Self::FullBypass => args.full_bypass,
         }
     }
 }
