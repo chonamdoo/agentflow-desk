@@ -106,12 +106,25 @@ public enum NotificationFilter: Sendable, Equatable, Hashable {
     }
 }
 
+public struct InboxDismissResult: Sendable, Equatable {
+    public let updated: Int
+    public let skippedAfIds: [String]
+
+    public init(updated: Int, skippedAfIds: [String] = []) {
+        self.updated = updated
+        self.skippedAfIds = skippedAfIds
+    }
+}
+
 public struct NotificationsState: Sendable, Equatable {
     public var items: [NotificationItem]
     public var readIds: Set<String>
     public var filter: NotificationFilter
     public var isLoading: Bool
     public var errorMessage: String?
+    public var dismissingIds: Set<String> = []
+    public var dismissNotice: String?
+    public fileprivate(set) var snapshotRevision: Int = 0
     public fileprivate(set) var loadGeneration = 0
 
     public init(
@@ -163,12 +176,17 @@ public enum NotificationsIntent: Sendable, Equatable {
     case select(NotificationFilter)
     case markRead(String)
     case markAllRead
+    case dismiss(String)
+    case dismissed(id: String, result: InboxDismissResult)
+    case dismissFailed(id: String, message: String)
+    case clearDismissNotice
 }
 
 public enum NotificationsEffect: Sendable, Equatable {
     case restoreReadIds
     case fetchNotifications(generation: Int)
     case persistReadIds(Set<String>)
+    case dismissNotification(id: String)
 }
 
 public struct NotificationsReducer: MviReducer {
@@ -199,6 +217,8 @@ public struct NotificationsReducer: MviReducer {
                 }
             }
             next.readIds = next.readIds.intersection(Set(items.map(\.id)))
+            next.dismissingIds = next.dismissingIds.intersection(Set(items.map(\.id)))
+            next.snapshotRevision += 1
             if !next.visibleFilters.contains(next.filter) { next.filter = .all }
             return ReduceResult(state: next, effects: [.persistReadIds(next.readIds)])
         case .loadFailed(let message):
@@ -227,6 +247,36 @@ public struct NotificationsReducer: MviReducer {
             next.readIds = Set(next.items.map(\.id))
             if !next.visibleFilters.contains(next.filter) { next.filter = .all }
             return ReduceResult(state: next, effects: [.persistReadIds(next.readIds)])
+        case .dismiss(let id):
+            guard next.items.contains(where: { $0.id == id }),
+                  !next.dismissingIds.contains(id) else {
+                return ReduceResult(state: next)
+            }
+            next.dismissingIds.insert(id)
+            next.dismissNotice = nil
+            return ReduceResult(state: next, effects: [.dismissNotification(id: id)])
+        case .dismissed(let id, let result):
+            next.dismissingIds.remove(id)
+            if result.skippedAfIds.contains(id) {
+                next.dismissNotice = "치울 수 없는 항목이에요."
+                return ReduceResult(state: next)
+            }
+            guard result.updated > 0 else {
+                next.dismissNotice = "이미 처리됐거나 치울 수 없는 항목이에요."
+                return ReduceResult(state: next)
+            }
+            next.items.removeAll { $0.id == id }
+            next.readIds.remove(id)
+            next.dismissNotice = nil
+            if !next.visibleFilters.contains(next.filter) { next.filter = .all }
+            return ReduceResult(state: next, effects: [.persistReadIds(next.readIds)])
+        case .dismissFailed(let id, let message):
+            next.dismissingIds.remove(id)
+            next.dismissNotice = message
+            return ReduceResult(state: next)
+        case .clearDismissNotice:
+            next.dismissNotice = nil
+            return ReduceResult(state: next)
         }
     }
 }

@@ -5,12 +5,21 @@ import SwiftUI
 public struct NotificationsView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let store: NotificationsStore
+    private let canDismiss: Bool
+    private let isOffline: Bool
     private let onOpen: (NotificationItem) -> Void
     @State private var siftMode = true
     @State private var heldIds: Set<String> = []
 
-    public init(store: NotificationsStore, onOpen: @escaping (NotificationItem) -> Void) {
+    public init(
+        store: NotificationsStore,
+        canDismiss: Bool = true,
+        isOffline: Bool = false,
+        onOpen: @escaping (NotificationItem) -> Void
+    ) {
         self.store = store
+        self.canDismiss = canDismiss
+        self.isOffline = isOffline
         self.onOpen = onOpen
     }
 
@@ -20,8 +29,9 @@ public struct NotificationsView: View {
         let visible = state.visibleItems
         let protectedItems = visible.filter(\.isProtectedForSift)
         let siftableItems = visible.filter { !$0.isProtectedForSift }
-        let remainingSift = siftableItems.filter { !state.readIds.contains($0.id) && !heldIds.contains($0.id) }
-        let activeSift = remainingSift.first ?? siftableItems.first { !state.readIds.contains($0.id) }
+        let allowSift = canDismiss && !isOffline
+        let remainingSift = siftableItems.filter { !heldIds.contains($0.id) }
+        let activeSift = remainingSift.first
 
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
@@ -34,7 +44,7 @@ public struct NotificationsView: View {
                         }
                     }
                 }
-                if !siftableItems.isEmpty {
+                if allowSift && !siftableItems.isEmpty {
                     HStack(spacing: AgentFlowSpace.u2) {
                         Button(siftMode ? "목록 보기" : "한 장씩 정리") {
                             siftMode.toggle()
@@ -55,6 +65,15 @@ public struct NotificationsView: View {
                             .buttonStyle(.plain)
                         }
                     }
+                }
+                if let dismissNotice = state.dismissNotice, !dismissNotice.isEmpty {
+                    NaraNote(
+                        message: dismissNotice,
+                        tone: .neutral,
+                        actionTitle: NaraCopy.closeAction,
+                        onAction: { store.send(.clearDismissNotice) }
+                    )
+                    .accessibilityIdentifier("notifications-dismiss-notice")
                 }
                 if let error = state.errorMessage {
                     NaraNote(
@@ -77,9 +96,9 @@ public struct NotificationsView: View {
 
                 if !siftableItems.isEmpty {
                     SectionHeading(text: "알림 정리 \(siftableItems.count)")
-                    if siftMode, let current = activeSift {
+                    if allowSift, siftMode, let current = activeSift {
                         NaraSift(
-                            remainingCount: remainingSift.isEmpty ? siftableItems.filter { !state.readIds.contains($0.id) }.count : remainingSift.count,
+                            remainingCount: remainingSift.count,
                             aiGuessReason: UserFacingCopy.boardKindLabelKo(current.rawKind) ?? current.rawKind,
                             onAccept: {
                                 store.send(.markRead(current.id))
@@ -87,8 +106,9 @@ public struct NotificationsView: View {
                                 onOpen(current)
                             },
                             onReject: {
-                                store.send(.markRead(current.id))
+                                guard !state.dismissingIds.contains(current.id) else { return }
                                 heldIds.remove(current.id)
+                                store.send(.dismiss(current.id))
                             },
                             onHold: {
                                 heldIds.insert(current.id)
@@ -116,6 +136,7 @@ public struct NotificationsView: View {
                                 }
                             }
                         }
+                        .disabled(state.dismissingIds.contains(current.id))
                         .accessibilityIdentifier("notifications-sift-card")
                     } else {
                         ForEach(siftableItems) { item in
@@ -133,6 +154,9 @@ public struct NotificationsView: View {
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u4)
             .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
+        }
+        .onChange(of: state.snapshotRevision) { _, _ in
+            heldIds.removeAll()
         }
         .refreshable { store.send(.load) }
         .screenBackground(palette)

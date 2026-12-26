@@ -934,6 +934,16 @@ public protocol BoardRepository: Sendable {
 
 public protocol NotificationRepository: Sendable {
     func fetchNotifications() async throws -> [NotificationItem]
+    func dismissNotifications(ids: [String]) async throws -> InboxDismissResult
+}
+
+public extension NotificationRepository {
+    func dismissNotifications(ids: [String]) async throws -> InboxDismissResult {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: "이 저장소에서는 알림을 치울 수 없습니다."
+        )
+    }
 }
 
 public protocol UsageRepository: Sendable {

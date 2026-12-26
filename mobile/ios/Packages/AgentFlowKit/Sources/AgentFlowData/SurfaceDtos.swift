@@ -1002,6 +1002,16 @@ public struct HomeProjectRequestResponseDTO: Decodable, Sendable {
 
 // MARK: - Mapping
 
+struct DismissInboxRequestDTO: Encodable, Sendable {
+    let ids: [String]
+}
+
+struct DismissInboxResponseDTO: Decodable, Sendable {
+    let ok: Bool?
+    let updated: Int?
+    let skippedAfIds: [String]?
+}
+
 enum SurfaceMapper {
     private static func date(millis: Double?) -> Date? {
         millis.map { Date(timeIntervalSince1970: $0 / 1000) }

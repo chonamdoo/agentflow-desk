@@ -338,4 +338,50 @@ final class NaraShellAndPartsTests: XCTestCase {
         XCTAssertEqual(UserFacingCopy.sessionAutonomyLabelKo("auto"), "자동")
         XCTAssertEqual(UserFacingCopy.sessionAutonomyLabelKo("full"), "전체 허용")
     }
+
+    func testNotificationsReducerDismissRespectsSkippedAfIdsAndZeroUpdated() {
+        let reducer = NotificationsReducer()
+        let infoItem = NotificationItem(id: "inb-info-1", title: "안내", kind: .info, isError: false, createdAt: nil, rawKind: "info")
+        let afItem = NotificationItem(id: "af:p1:card-1:attach_stalled", title: "워커 멈춤", kind: .needsYou, isError: false, createdAt: nil, rawKind: "attach_stalled")
+        var state = reducer.reduce(state: NotificationsState(), intent: .loaded([infoItem, afItem])).state
+        let initialRev = state.snapshotRevision
+        XCTAssertGreaterThan(initialRev, 0)
+
+        let skipStart = reducer.reduce(state: state, intent: .dismiss(afItem.id))
+        XCTAssertEqual(skipStart.effects, [.dismissNotification(id: afItem.id)])
+        let skipped = reducer.reduce(
+            state: skipStart.state,
+            intent: .dismissed(id: afItem.id, result: InboxDismissResult(updated: 0, skippedAfIds: [afItem.id]))
+        )
+        XCTAssertTrue(skipped.state.items.contains(afItem))
+        XCTAssertEqual(skipped.state.dismissNotice, "치울 수 없는 항목이에요.")
+        XCTAssertTrue(skipped.state.dismissingIds.isEmpty)
+
+        let zeroStart = reducer.reduce(state: skipped.state, intent: .dismiss(infoItem.id))
+        let zeroResult = reducer.reduce(
+            state: zeroStart.state,
+            intent: .dismissed(id: infoItem.id, result: InboxDismissResult(updated: 0, skippedAfIds: []))
+        )
+        XCTAssertTrue(zeroResult.state.items.contains(infoItem))
+        XCTAssertEqual(zeroResult.state.dismissNotice, "이미 처리됐거나 치울 수 없는 항목이에요.")
+
+        let okStart = reducer.reduce(state: zeroResult.state, intent: .dismiss(infoItem.id))
+        let okResult = reducer.reduce(
+            state: okStart.state,
+            intent: .dismissed(id: infoItem.id, result: InboxDismissResult(updated: 1, skippedAfIds: []))
+        )
+        XCTAssertFalse(okResult.state.items.contains(infoItem))
+        XCTAssertNil(okResult.state.dismissNotice)
+
+        let failedStart = reducer.reduce(state: okResult.state, intent: .dismiss(afItem.id))
+        let failedResult = reducer.reduce(
+            state: failedStart.state,
+            intent: .dismissFailed(id: afItem.id, message: "치우기 실패")
+        )
+        XCTAssertTrue(failedResult.state.items.contains(afItem))
+        XCTAssertEqual(failedResult.state.dismissNotice, "치우기 실패")
+
+        state = reducer.reduce(state: failedResult.state, intent: .loaded([afItem])).state
+        XCTAssertGreaterThan(state.snapshotRevision, initialRev)
+    }
 }

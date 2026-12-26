@@ -1322,6 +1322,21 @@ public final class AppStores {
                     }
                 case .persistReadIds(let ids):
                     readStore.save(ids)
+                case .dismissNotification(let id):
+                    guard access.isCurrent(token) else { return }
+                    do {
+                        let result = try await notificationRepo.dismissNotifications(ids: [id])
+                        guard access.isCurrent(token) else { return }
+                        dispatch(.dismissed(id: id, result: result))
+                    } catch let error as DomainError where error.revokesApprovalAccess {
+                        guard access.isCurrent(token) else { return }
+                        access.revoke(token, error)
+                        dispatch(.dismissFailed(id: id, message: Self.errorMessage(error)))
+                    } catch {
+                        guard access.isCurrent(token) else { return }
+                        notifyIfUnauthorized(error)
+                        dispatch(.dismissFailed(id: id, message: Self.errorMessage(error)))
+                    }
                 }
             }
         }

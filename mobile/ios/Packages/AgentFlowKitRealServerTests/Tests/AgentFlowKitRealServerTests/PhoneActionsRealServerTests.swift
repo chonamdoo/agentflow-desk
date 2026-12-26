@@ -811,9 +811,7 @@ final class PhoneActionsRealServerTests: XCTestCase {
                 let remaining = try await phone.repository.sendQueuedMessageNow(sessionId: sessionId, messageId: msg2)
                 XCTAssertEqual(remaining?.isEmpty ?? true, true)
             }
-            if let sendNowError {
-                XCTAssertTrue(["owner_required", "forbidden", "already_sent"].contains(sendNowError), sendNowError)
-            }
+            XCTAssertNil(sendNowError)
 
             let viewer = try await pair(server, scope: .readonly)
             let readonlyCode = try await refusalCode {
@@ -833,6 +831,54 @@ final class PhoneActionsRealServerTests: XCTestCase {
                 )
             }
         }
+    }
+
+    func testInboxDismissRemovesStandardItemSkipsAfIdAndBlocksReadonly() async throws {
+        let serverHandle = try startServer()
+        let desk = Desk(serverHandle)
+        do {
+            _ = try await owner(desk, "POST", "/api/setup/complete", [:])
+            let ordinaryId = "inb-dismiss-ordinary-1"
+            let afId = "af:p1:card-1:attach_stalled"
+            let liveDesk = LiveDesk(baseURL: serverHandle.baseURL, token: serverHandle.token, homeDir: serverHandle.homeDir)
+            _ = try liveDesk.sql(
+                "INSERT INTO inbox_items (id, kind, status, priority, notify, title, project_id, attempts, created_at, updated_at) "
+                    + "VALUES ('\(ordinaryId)', 'info', 'open', 'normal', 'badge', '치울 안내', NULL, 0, '2026-12-26T00:00:00Z', '2026-12-26T00:00:00Z')"
+            )
+
+            let phone = try await pair(desk, scope: .standard)
+            let viewer = try await pair(desk, scope: .readonly)
+            let surfaces = LiveSurfaceRepository(apiClient: phone.api, profileStore: phone.profiles, approvals: phone.repository)
+            let viewerSurfaces = LiveSurfaceRepository(apiClient: viewer.api, profileStore: viewer.profiles, approvals: viewer.repository)
+
+            let before = try await surfaces.fetchNotifications()
+            XCTAssertTrue(before.contains { $0.id == ordinaryId })
+
+            let afResult = try await surfaces.dismissNotifications(ids: [afId])
+            XCTAssertEqual(afResult.updated, 0)
+            XCTAssertEqual(afResult.skippedAfIds, [afId])
+
+            let dismissed = try await surfaces.dismissNotifications(ids: [ordinaryId])
+            XCTAssertEqual(dismissed.updated, 1)
+            XCTAssertTrue(dismissed.skippedAfIds.isEmpty)
+
+            let after = try await surfaces.fetchNotifications()
+            XCTAssertFalse(after.contains { $0.id == ordinaryId })
+
+            let readonlyError = try await refusalCode {
+                _ = try await viewerSurfaces.dismissNotifications(ids: [ordinaryId])
+            }
+            XCTAssertEqual(readonlyError, "mobile_readonly")
+
+            let rawReadonlyStatus = try await status(
+                desk, "POST", "/api/inbox/dismiss", token: viewer.token, ["ids": [ordinaryId]]
+            )
+            XCTAssertEqual(rawReadonlyStatus, 403)
+        } catch {
+            await serverHandle.stop()
+            throw error
+        }
+        await serverHandle.stop()
     }
 }
 #endif

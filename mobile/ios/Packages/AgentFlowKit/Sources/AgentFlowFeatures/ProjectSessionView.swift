@@ -694,7 +694,7 @@ public struct ProjectSessionView: View {
                             .font(AgentFlowFont.xxxs.weight(.semibold))
                             .foregroundStyle(palette.fg3)
                             .padding(.horizontal, AgentFlowSpace.u2_5)
-                            .frame(minHeight: AgentFlowComponentSize.controlSm)
+                            .frame(minHeight: AgentFlowComponentSize.controlMd)
                             .background(Capsule(style: .continuous).fill(palette.hov))
                     }
                     .buttonStyle(.plain)
@@ -727,7 +727,7 @@ public struct ProjectSessionView: View {
                         }
                         .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.fg)
-                        .frame(minHeight: AgentFlowComponentSize.controlSm)
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
                         .buttonStyle(.plain)
                         .disabled(!canAct)
                         .accessibilityIdentifier("session-queue-send-now")
@@ -736,7 +736,7 @@ public struct ProjectSessionView: View {
                         }
                         .font(AgentFlowFont.xxs.weight(isHeld ? .semibold : .regular))
                         .foregroundStyle(isHeld ? palette.fg : palette.fg2)
-                        .frame(minHeight: AgentFlowComponentSize.controlSm)
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
                         .buttonStyle(.plain)
                         .disabled(!canAct)
                         .accessibilityIdentifier("session-queue-hold")
@@ -745,7 +745,7 @@ public struct ProjectSessionView: View {
                         }
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg2)
-                        .frame(minHeight: AgentFlowComponentSize.controlSm)
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
                         .buttonStyle(.plain)
                         .disabled(!canAct)
                         .accessibilityIdentifier("session-queue-cancel")
