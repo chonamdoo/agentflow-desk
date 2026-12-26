@@ -183,6 +183,10 @@ impl AccountFailureClass {
         }
     }
 
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|item| item.as_str() == raw)
+    }
+
     pub const fn requires_relogin(self) -> bool {
         matches!(self, Self::CliAuthExpired)
     }

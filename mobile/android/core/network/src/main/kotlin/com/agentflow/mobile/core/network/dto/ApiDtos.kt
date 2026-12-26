@@ -123,6 +123,22 @@ data class ApprovalSummaryDto(
 )
 
 @Serializable
+data class SkillScriptFileDto(
+    val relPath: String = "",
+    val sha256: String = "",
+    val bytes: Long = 0L,
+)
+
+@Serializable
+data class SkillScriptApprovalDto(
+    val skillId: String = "",
+    val skillName: String = "",
+    val treeSha256: String = "",
+    val files: List<SkillScriptFileDto> = emptyList(),
+    val keptUntil: String = "",
+)
+
+@Serializable
 data class BotApprovalDto(
     val approvalId: String,
     val cardId: String = "",
@@ -143,6 +159,7 @@ data class BotApprovalDto(
     val summary: ApprovalSummaryDto? = null,
     @Serializable(with = OutboundSendPreviewWireSerializer::class)
     val sendPreview: OutboundSendPreviewDto? = null,
+    val skillScript: SkillScriptApprovalDto? = null,
     val botExplanation: String = "",
 )
 
@@ -166,6 +183,7 @@ data class NeedsYouCardDto(
     val summary: ApprovalSummaryDto? = null,
     @Serializable(with = OutboundSendPreviewWireSerializer::class)
     val sendPreview: OutboundSendPreviewDto? = null,
+    val skillScript: SkillScriptApprovalDto? = null,
     val botExplanation: String = "",
     val source: String = "",
     val status: String = "",
@@ -352,11 +370,20 @@ data class QueuedMessageDto(
 )
 
 @Serializable
+data class SessionTurnDto(
+    val id: String = "",
+    val status: String = "",
+    val stopReason: String? = null,
+)
+
+@Serializable
 data class SessionDetailResponseDto(
     val session: SessionDto? = null,
     val items: List<SessionItemDto> = emptyList(),
     val threads: List<SessionThreadDto> = emptyList(),
+    val turns: List<SessionTurnDto> = emptyList(),
     val queuedMessages: List<QueuedMessageDto> = emptyList(),
+    val activeTodoPlan: JsonElement? = null,
 )
 
 @Serializable
@@ -543,12 +570,19 @@ data class CompactionSettingsDto(
 )
 
 @Serializable
+data class FollowupsSettingsDto(
+    val enabled: Boolean = true,
+    val sendOnClick: Boolean = false,
+)
+
+@Serializable
 data class DeskSettingsDto(
     val providers: ProvidersSettingsDto = ProvidersSettingsDto(),
     val mobile: MobileSettingsDto = MobileSettingsDto(),
     val responseStyle: ResponseStyleSettingsDto? = null,
     val compaction: CompactionSettingsDto? = null,
     val autoCompactThresholdPercent: Int? = null,
+    val followups: FollowupsSettingsDto = FollowupsSettingsDto(),
 )
 
 @Serializable

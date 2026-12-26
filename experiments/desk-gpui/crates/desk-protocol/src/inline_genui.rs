@@ -23,6 +23,8 @@ pub struct InlineGenUiBlock {
     #[serde(default)]
     pub block_id: String,
     pub fence_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<String>,
     pub block: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub a2ui: Option<Value>,

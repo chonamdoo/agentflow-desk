@@ -215,6 +215,7 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
     private val terminalConflictMarkers = listOf(
         "approval_not_pending",
         "approval_already_consumed",
+        "approval_epoch_mismatch",
         "ticket_already_consumed",
         "approval_expired",
         "approval_not_found",

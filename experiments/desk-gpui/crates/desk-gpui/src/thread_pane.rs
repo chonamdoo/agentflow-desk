@@ -17,7 +17,9 @@ use crate::ui_components::{
 };
 use chat_send::{Chat, Origin, SendContent, SendFailure, SendIntent, SendOutbox};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -1920,6 +1922,7 @@ pub struct ThreadPane {
     item_thread_ids: HashMap<String, String>,
     pending_jump_anchor: Option<SearchJumpAnchor>,
     expanded_file_records: HashSet<String>,
+    collapsed_inline_reports: HashSet<String>,
     pub composer: ComposerBuffer,
     dictation: Option<dictation::Session>,
     pub(crate) dictation_owner: Option<gpui::WeakEntity<crate::DeskApp>>,
@@ -2054,7 +2057,7 @@ impl ThreadPane {
         let md_entries = self
             .streaming_md_cache
             .lock()
-            .map(|c| c.entries.len())
+            .map(|c| c.streaming_entry_count())
             .unwrap_or(0);
         (
             self.work_items_order.len(),
@@ -2122,6 +2125,7 @@ impl ThreadPane {
             item_thread_ids: HashMap::new(),
             pending_jump_anchor: None,
             expanded_file_records: HashSet::new(),
+            collapsed_inline_reports: HashSet::new(),
             composer: ComposerBuffer::new(),
             dictation: None,
             dictation_owner: None,
@@ -3187,6 +3191,7 @@ impl ThreadPane {
         self.send_ready = false;
         self.displayed_session_id = None;
         self.items.clear();
+        self.collapsed_inline_reports.clear();
         self.list_state.reset(0);
         self.reset_working_tracking();
     }
@@ -4096,6 +4101,7 @@ impl ThreadPane {
         self.session_archived = false;
         self.displayed_session_id = None;
         self.items.clear();
+        self.collapsed_inline_reports.clear();
         self.pending_approvals.clear();
         self.folded_approvals.clear();
         if let Ok(mut cache) = self.streaming_md_cache.lock() {
@@ -4548,6 +4554,7 @@ impl ThreadPane {
             self.pending_approvals.clear();
             self.folded_approvals.clear();
             self.expanded_file_records.clear();
+            self.collapsed_inline_reports.clear();
             self.work_items.clear();
             self.work_items_session_id = None;
             self.session_context_usage = None;
@@ -4555,7 +4562,7 @@ impl ThreadPane {
             self.compaction_policy_pending = false;
             self.compaction_threshold_draft_percent = None;
             if let Ok(mut cache) = self.streaming_md_cache.lock() {
-                cache.entries.clear();
+                cache.clear_streaming();
             }
             self.reset_transcript_search();
             self.list_state.reset(0);
@@ -4730,6 +4737,7 @@ impl ThreadPane {
         let items_changed = self.items != items;
         if !was_same_session {
             self.expanded_file_records.clear();
+            self.collapsed_inline_reports.clear();
             self.unread_message_id = None;
             self.reset_transcript_search();
         } else {
@@ -4738,6 +4746,11 @@ impl ThreadPane {
                     items
                         .iter()
                         .any(|item| &item.id == id && item.file_evidence.is_some())
+                });
+                self.collapsed_inline_reports.retain(|id| {
+                    items
+                        .iter()
+                        .any(|item| &item.id == id && item.genui_blocks.is_some())
                 });
             }
             if items_changed && let Some(state) = &self.search_list_state {
@@ -4900,6 +4913,43 @@ impl ThreadPane {
         }
         if self.is_search_filtering() {
             // The full transcript shares expansion state, not the search viewport's indices.
+            let ix = visible_thread_item_count(&self.items[..orig_ix]);
+            let anchor = self.list_state.logical_scroll_top();
+            self.list_state.splice(ix..ix + 1, 1);
+            if anchor.item_ix == ix {
+                self.list_state.scroll_to(anchor);
+            }
+        }
+        let state = self.active_list_state();
+        let scroll_top = state.logical_scroll_top();
+        state.splice(visible_ix..visible_ix + 1, 1);
+        if scroll_top.item_ix == visible_ix {
+            state.scroll_to(scroll_top);
+        } else if scroll_top.item_ix > visible_ix {
+            state.scroll_to(gpui::ListOffset {
+                item_ix: visible_ix,
+                offset_in_item: px(0.0),
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_inline_report(
+        &mut self,
+        visible_ix: usize,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((orig_ix, _)) = self
+            .visible_item_at(visible_ix)
+            .filter(|(_, item)| item.id == id && item.genui_blocks.is_some())
+        else {
+            return;
+        };
+        if !self.collapsed_inline_reports.remove(id) {
+            self.collapsed_inline_reports.insert(id.to_owned());
+        }
+        if self.is_search_filtering() {
             let ix = visible_thread_item_count(&self.items[..orig_ix]);
             let anchor = self.list_state.logical_scroll_top();
             self.list_state.splice(ix..ix + 1, 1);
@@ -7106,59 +7156,155 @@ pub(crate) fn stabilize_streaming_markdown_tail(tail: &str) -> (String, bool) {
     (out, false)
 }
 
-#[derive(Debug, Clone)]
-struct CachedStreamingHead {
-    head: String,
-    blocks: Vec<MessageBlock>,
-}
+mod streaming_md_cache_mod {
+    use super::{
+        Arc, DefaultHasher, Hash, HashMap, Hasher, MessageBlock, VecDeque, parse_message_blocks,
+        parse_streaming_tail_blocks, split_streaming_markdown_head_tail,
+    };
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct StreamingMarkdownCache {
-    entries: HashMap<String, CachedStreamingHead>,
-    pub(crate) head_reparse_count: usize,
-    pub(crate) head_cache_hits: usize,
-}
+    #[derive(Debug, Clone)]
+    struct CachedStreamingHead {
+        head: String,
+        blocks: Vec<MessageBlock>,
+    }
 
-impl StreamingMarkdownCache {
-    pub(crate) fn parse_streaming_blocks(
-        &mut self,
-        msg_key: &str,
-        text: &str,
-    ) -> Vec<MessageBlock> {
-        let (head, tail) = split_streaming_markdown_head_tail(text);
-        let mut blocks = if head.is_empty() {
-            Vec::new()
-        } else if let Some(entry) = self.entries.get(msg_key)
-            && entry.head == head
-        {
-            self.head_cache_hits += 1;
-            entry.blocks.clone()
-        } else {
-            let parsed = parse_message_blocks(head);
-            self.head_reparse_count += 1;
-            if self.entries.len() >= 64 && !self.entries.contains_key(msg_key) {
-                self.entries.clear();
+    #[derive(Debug, Clone)]
+    struct CachedParsedBlocks {
+        body_len: usize,
+        blocks: Arc<Vec<MessageBlock>>,
+    }
+
+    pub(crate) const STREAMING_MD_CACHE_CAP: usize = 64;
+    const PARSED_MD_CACHE_CAP: usize = 128;
+
+    fn hash_markdown_body(text: &str) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub(crate) struct StreamingMarkdownCache {
+        entries: HashMap<String, CachedStreamingHead>,
+        lru_order: VecDeque<String>,
+        parsed_entries: HashMap<(String, u64), CachedParsedBlocks>,
+        parsed_lru: VecDeque<(String, u64)>,
+        pub(crate) head_reparse_count: usize,
+        pub(crate) head_cache_hits: usize,
+    }
+
+    impl StreamingMarkdownCache {
+        pub(crate) fn parse_streaming_blocks(
+            &mut self,
+            msg_key: &str,
+            text: &str,
+        ) -> Vec<MessageBlock> {
+            let (head, tail) = split_streaming_markdown_head_tail(text);
+            let mut blocks = if head.is_empty() {
+                Vec::new()
+            } else if let Some(entry) = self.entries.get(msg_key)
+                && entry.head == head
+            {
+                self.head_cache_hits += 1;
+                self.lru_order.retain(|k| k != msg_key);
+                self.lru_order.push_back(msg_key.to_string());
+                entry.blocks.clone()
+            } else {
+                let parsed = parse_message_blocks(head);
+                self.head_reparse_count += 1;
+                if self.entries.contains_key(msg_key) {
+                    self.lru_order.retain(|k| k != msg_key);
+                } else if self.entries.len() >= STREAMING_MD_CACHE_CAP {
+                    while self.entries.len() >= STREAMING_MD_CACHE_CAP {
+                        if let Some(oldest) = self.lru_order.pop_front() {
+                            self.entries.remove(&oldest);
+                        } else {
+                            self.entries.clear();
+                            self.lru_order.clear();
+                            break;
+                        }
+                    }
+                }
+                self.lru_order.push_back(msg_key.to_string());
+                self.entries.insert(
+                    msg_key.to_string(),
+                    CachedStreamingHead {
+                        head: head.to_string(),
+                        blocks: parsed.clone(),
+                    },
+                );
+                parsed
+            };
+
+            if !tail.is_empty() {
+                blocks.extend(parse_streaming_tail_blocks(tail));
             }
-            self.entries.insert(
-                msg_key.to_string(),
-                CachedStreamingHead {
-                    head: head.to_string(),
-                    blocks: parsed.clone(),
+            blocks
+        }
+
+        pub(crate) fn parse_cached_blocks(
+            &mut self,
+            msg_key: &str,
+            text: &str,
+        ) -> Arc<Vec<MessageBlock>> {
+            let body_hash = hash_markdown_body(text);
+            let key = (msg_key.to_string(), body_hash);
+            if let Some(entry) = self.parsed_entries.get(&key)
+                && entry.body_len == text.len()
+            {
+                self.parsed_lru.retain(|k| k != &key);
+                self.parsed_lru.push_back(key);
+                return Arc::clone(&entry.blocks);
+            }
+            let parsed = Arc::new(parse_message_blocks(text));
+            if self.parsed_entries.contains_key(&key) {
+                self.parsed_lru.retain(|k| k != &key);
+            } else if self.parsed_entries.len() >= PARSED_MD_CACHE_CAP {
+                while self.parsed_entries.len() >= PARSED_MD_CACHE_CAP {
+                    if let Some(oldest) = self.parsed_lru.pop_front() {
+                        self.parsed_entries.remove(&oldest);
+                    } else {
+                        self.parsed_entries.clear();
+                        self.parsed_lru.clear();
+                        break;
+                    }
+                }
+            }
+            self.parsed_lru.push_back(key.clone());
+            self.parsed_entries.insert(
+                key,
+                CachedParsedBlocks {
+                    body_len: text.len(),
+                    blocks: Arc::clone(&parsed),
                 },
             );
             parsed
-        };
-
-        if !tail.is_empty() {
-            blocks.extend(parse_streaming_tail_blocks(tail));
         }
-        blocks
-    }
 
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
+        pub(crate) fn clear_streaming(&mut self) {
+            self.entries.clear();
+            self.lru_order.clear();
+        }
+
+        pub(crate) fn clear(&mut self) {
+            self.clear_streaming();
+            self.parsed_entries.clear();
+            self.parsed_lru.clear();
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        pub(crate) fn streaming_entry_count(&self) -> usize {
+            self.entries.len()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn streaming_lru_len(&self) -> usize {
+            self.lru_order.len()
+        }
     }
 }
+
+pub(crate) use streaming_md_cache_mod::StreamingMarkdownCache;
 
 pub(crate) fn parse_streaming_message_blocks(text: &str) -> Vec<MessageBlock> {
     let mut cache = StreamingMarkdownCache::default();
@@ -7812,6 +7958,32 @@ impl Render for ThreadPane {
                                     },
                                 )
                             });
+                            let report_group = (item.role_kind == ThreadRoleKind::Assistant)
+                                .then_some(item.genui_blocks.as_deref())
+                                .flatten()
+                                .map(|blocks| {
+                                    crate::inline_report_view::extract_inline_report_entries_from_core(
+                                        blocks,
+                                    )
+                                })
+                                .filter(|entries| !entries.is_empty())
+                                .map(|entries| {
+                                    let pane = pane_entity.read(cx);
+                                    let id = item.id.clone();
+                                    let expanded = !pane.collapsed_inline_reports.contains(&id);
+                                    let target = pane_entity.clone();
+                                    crate::inline_report_view::render_inline_report_group(
+                                        orig_ix,
+                                        &entries,
+                                        row_palette,
+                                        expanded,
+                                        Some(Box::new(move |_window, cx| {
+                                            target.update(cx, |pane, cx| {
+                                                pane.toggle_inline_report(visible_ix, &id, cx);
+                                            });
+                                        })),
+                                    )
+                                });
                             let row_el = render_thread_item(
                                 orig_ix,
                                 &item,
@@ -7825,6 +7997,7 @@ impl Render for ThreadPane {
                                 &media_callbacks,
                                 &streaming_md_cache,
                                 evidence_row,
+                                report_group,
                             );
                             if show_unread {
                                 div()
@@ -9031,6 +9204,7 @@ fn render_thread_item(
     media_callbacks: &ThreadMediaCallbacks,
     streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
     evidence_row: Option<Div>,
+    report_group: Option<Div>,
 ) -> AnyElement {
     match item.role_kind {
         ThreadRoleKind::User => render_user_message(
@@ -9054,6 +9228,7 @@ fn render_thread_item(
             media_callbacks,
             streaming_md_cache,
             evidence_row,
+            report_group,
         ),
         ThreadRoleKind::HookSummary => div().into_any_element(),
         ThreadRoleKind::Tool => render_tool_row(
@@ -9284,15 +9459,21 @@ fn render_assistant_message(
     media_callbacks: &ThreadMediaCallbacks,
     streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
     evidence_row: Option<Div>,
+    report_group: Option<Div>,
 ) -> AnyElement {
     let is_streaming_item = item.meta.as_deref() == Some("작성 중…");
-    let blocks = if is_streaming_item {
+    let blocks: Arc<Vec<MessageBlock>> = if is_streaming_item {
+        Arc::new(
+            streaming_md_cache
+                .lock()
+                .map(|mut cache| cache.parse_streaming_blocks(&item.id, &item.body))
+                .unwrap_or_else(|_| parse_streaming_message_blocks(&item.body)),
+        )
+    } else {
         streaming_md_cache
             .lock()
-            .map(|mut cache| cache.parse_streaming_blocks(&item.id, &item.body))
-            .unwrap_or_else(|_| parse_streaming_message_blocks(&item.body))
-    } else {
-        parse_message_blocks(&item.body)
+            .map(|mut cache| cache.parse_cached_blocks(&item.id, &item.body))
+            .unwrap_or_else(|_| Arc::new(parse_message_blocks(&item.body)))
     };
     let mut content = div()
         .w_full()
@@ -9327,14 +9508,17 @@ fn render_assistant_message(
         .as_deref()
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    if let Some(report) = report_group {
+        content = content.child(report);
+    }
     let legacy_fence_count = count_legacy_a2ui_fences(&blocks);
     let mut a2ui_fence_seen = 0usize;
     let mut a2ui_sentinel_seen = 0usize;
-    for (b_ix, block) in blocks.into_iter().enumerate() {
+    for (b_ix, block) in blocks.iter().enumerate() {
         match block {
             MessageBlock::Prose(prose) => {
                 let (styled, links) = render_inline_markdown_with_links(
-                    &prose,
+                    prose,
                     palette,
                     rgb(palette.fg),
                     md_style.code_bg,
@@ -9361,23 +9545,23 @@ fn render_assistant_message(
             }
             MessageBlock::Heading { level, text } => {
                 content = content.child(render_markdown_heading_block(
-                    level,
-                    &text,
+                    *level,
+                    text,
                     md_style,
                     Some(&md_ctx),
                 ));
             }
             MessageBlock::BulletList { ordered, items } => {
                 content = content.child(render_markdown_list_block(
-                    ordered,
-                    &items,
+                    *ordered,
+                    items,
                     md_style,
                     Some(&md_ctx),
                 ));
             }
             MessageBlock::Blockquote(quote) => {
                 content = content.child(render_markdown_blockquote_block(
-                    &quote,
+                    quote,
                     md_style,
                     Some(&md_ctx),
                 ));
@@ -9385,8 +9569,8 @@ fn render_assistant_message(
             MessageBlock::Table { headers, rows } => {
                 content = content.child(render_markdown_table_block(
                     ("thread-md-table", ix * 1000 + b_ix),
-                    &headers,
-                    &rows,
+                    headers,
+                    rows,
                     md_style,
                     Some(&md_ctx),
                 ));
@@ -9401,7 +9585,7 @@ fn render_assistant_message(
                     let fence_index = a2ui_fence_seen;
                     a2ui_fence_seen += 1;
                     let block_id = inline_a2ui_block_id(&item.id, fence_index);
-                    if is_streaming_item && !closed {
+                    if is_streaming_item && !*closed {
                         let card_state = resolve_inline_card_fallback_state(
                             true, false, false, false, false, false,
                         );
@@ -9475,7 +9659,7 @@ fn render_assistant_message(
                         continue;
                     }
                     if let Some(resolved) =
-                        resolve_inline_a2ui_block(&block_id, &code, core_genui_blocks, fence_index)
+                        resolve_inline_a2ui_block(&block_id, code, core_genui_blocks, fence_index)
                     {
                         let ResolvedInlineA2UiBlock {
                             block: a2ui_block,
@@ -9570,7 +9754,7 @@ fn render_assistant_message(
                     }
                     if is_streaming_item {
                         let card_state = resolve_inline_card_fallback_state(
-                            true, closed, false, false, false, false,
+                            true, *closed, false, false, false, false,
                         );
                         content =
                             content.child(render_note_panel(palette).child(card_state.label_ko()));
@@ -9599,14 +9783,14 @@ fn render_assistant_message(
                             .font_family(crate::theme::MONO_FONT_FAMILY)
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg4))
-                            .child(language),
+                            .child(language.clone()),
                     );
                 }
 
                 let display_code = if code.is_empty() {
                     " ".to_string()
                 } else {
-                    code
+                    code.clone()
                 };
                 let block_id = md_ctx.next_block_id();
                 let code_lines = div()
@@ -9634,7 +9818,7 @@ fn render_assistant_message(
                 let fence_index = legacy_fence_count + a2ui_sentinel_seen;
                 a2ui_sentinel_seen += 1;
                 let block_id = inline_a2ui_block_id(&item.id, fence_index);
-                if is_streaming_item && !closed {
+                if is_streaming_item && !*closed {
                     let card_state =
                         resolve_inline_card_fallback_state(true, false, false, false, false, false);
                     content =
@@ -9642,7 +9826,7 @@ fn render_assistant_message(
                     continue;
                 }
                 if let Some((resolved, mode)) = resolve_session_sentinel_card(
-                    closed,
+                    *closed,
                     core_genui_blocks,
                     fence_index,
                     a2ui_ctx.can_answer(),
@@ -9786,14 +9970,14 @@ fn render_assistant_message(
                 }
                 if is_streaming_item {
                     let card_state = resolve_inline_card_fallback_state(
-                        true, closed, false, false, false, false,
+                        true, *closed, false, false, false, false,
                     );
                     content =
                         content.child(render_note_panel(palette).child(card_state.label_ko()));
                     continue;
                 }
                 let (styled, links) = render_inline_markdown_with_links(
-                    &raw,
+                    raw,
                     palette,
                     rgb(palette.fg),
                     md_style.code_bg,
@@ -14552,15 +14736,40 @@ mod tests {
                 &format!("{sid}-msg"),
                 &format!("Paragraph for {idx}\n\n```rust\nfn soak_{idx}() {{}}\n```\n\ntail"),
             );
-            assert!(md_cache.entries.len() <= 64);
+            assert!(md_cache.streaming_entry_count() <= 64);
+            assert_eq!(
+                md_cache.streaming_lru_len(),
+                md_cache.streaming_entry_count()
+            );
         }
 
         assert_eq!(work_order.len(), MAX_THREAD_WORK_ITEMS_ORDER_SESSIONS);
         assert!(work_order.contains_key("w7c-unit-soak-119"));
         assert!(!work_order.contains_key("w7c-unit-soak-0"));
-        md_cache.entries.clear();
-        assert_eq!(md_cache.entries.len(), 0);
+        md_cache.clear_streaming();
+        assert_eq!(md_cache.streaming_entry_count(), 0);
+        assert_eq!(md_cache.streaming_lru_len(), 0);
         let _ = ThreadPane::offscreen_cache_counts;
+    }
+
+    #[test]
+    fn streaming_md_cache_keeps_lru_synced_across_repeated_session_clears() {
+        let mut cache = StreamingMarkdownCache::default();
+        for round in 0..5 {
+            for idx in 0..80 {
+                let key = format!("s{round}-m{idx}");
+                let body =
+                    format!("Paragraph {round}-{idx}\n\n```rust\nlet x = {idx};\n```\n\ntail");
+                cache.parse_streaming_blocks(&key, &body);
+                assert_eq!(cache.streaming_lru_len(), cache.streaming_entry_count());
+                assert!(
+                    cache.streaming_entry_count() <= streaming_md_cache_mod::STREAMING_MD_CACHE_CAP
+                );
+            }
+            cache.clear_streaming();
+            assert_eq!(cache.streaming_entry_count(), 0);
+            assert_eq!(cache.streaming_lru_len(), 0);
+        }
     }
 
     #[test]

@@ -12,12 +12,14 @@ pub mod host_mode;
 pub mod inline_report;
 pub mod live_surface;
 pub mod lsp_document;
+pub mod pm_delegation;
 pub mod policy;
 pub mod provider_cli_update;
 pub mod provider_login;
 pub mod review_outcomes;
 pub mod review_policy;
 pub mod review_verdict;
+pub mod session_todos;
 pub use af_policy::{image_engines, policy_scalars, providers, swarm_scalars};
 pub mod settings;
 pub mod usage;
@@ -111,6 +113,16 @@ pub use live_surface::{
     LiveSurfaceState, LiveSurfaceSummary, LiveSurfaceTicketResponse, LiveSurfaceViewerMode,
     LiveSurfaceWatch, SurfaceStateEvent, decode_live_surface_frame,
 };
+pub use pm_delegation::{
+    CONSULT_MAX_EXPECTED_BENEFIT_BYTES, CONSULT_MAX_QUESTION_BYTES, CONSULT_MAX_QUESTIONS,
+    CONSULT_MAX_REF_BYTES, CONSULT_MAX_RESPONSE_BYTES, CONSULT_MAX_SCOPE_REF_BYTES,
+    CONSULT_MAX_SCOPE_REFS, ConsultReadOnlyOutcome, ConsultReadOnlyQuestion,
+    ConsultReadOnlyRequest, ConsultReadOnlyResponse, ModelOrchestrationMode, NativeControlSupport,
+    OrchestrationCapability, OrchestrationEvidenceKind, PM_AUTO_DELEGATION_CAPABILITY_ID,
+    PM_CONSULT_TOOL_NAME, PM_INITIAL_MAX_CHILDREN, PM_MAX_CHILD_AUTONOMY_CAP, PM_MAX_DEPTH,
+    PM_ORCHESTRATION_CONTRACT_SCHEMA, PmCancelScope, PmDelegationReason,
+    PmDelegationValidationError, PmExecutionMode, PmObservability, PmTurnDelegationSummary,
+};
 pub use policy::{
     AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,
     ElevationGrant, ModelResolutionInput, PolicyDecision, PolicyDenyReason, PolicyInput,
@@ -133,6 +145,20 @@ pub use provider_login::{
     ProviderAccountCapabilities, ProviderAccountIsolationStatus, ProviderLoginAttemptState,
     ProviderLoginCommandRequest, ProviderLoginCopyCommandResponse, ProviderLoginInteraction,
     ProviderLoginSessionResponse, ProviderLoginVerificationState,
+};
+pub use session_todos::{
+    ActiveTodoPlanSnapshot, FallbackTodoEntryInput, FallbackTodoOp, FallbackTodoToolRequest,
+    FallbackTodoToolResponse, SESSION_TODO_COMPACTION_SUMMARY_MAX_BYTES,
+    SESSION_TODO_CONTRACT_VERSION, SESSION_TODO_FALLBACK_TOOL_NAME, SESSION_TODO_MAX_CURSOR_CHARS,
+    SESSION_TODO_MAX_ENTRIES, SESSION_TODO_MAX_ENTRY_ID_CHARS,
+    SESSION_TODO_MAX_STALL_REMINDERS_PER_TURN, SESSION_TODO_MAX_TEXT_CHARS,
+    SESSION_TODO_STALL_REMINDER_MAX_BYTES, SESSION_WORK_ITEMS_MAX_ROWS, TodoCaptureKind,
+    TodoNativeAvailability, TodoPlanChangeEnvelope, TodoPlanChangeSemantics, TodoPlanEntry,
+    TodoPlanSource, TodoSessionScopeKind, TodoStepStatus, TodoStepWriteStatus,
+    TodoTrackingCapability, TodoTrackingContext, TodoTrackingDecision, TodoTrackingMode,
+    TodoTrackingReason, TodoValidationError, WorkItemActor, WorkItemConflictCode,
+    WorkItemProtectionPolicy, resolve_todo_tracking_mode, validate_compaction_summary,
+    validate_stall_reminder,
 };
 pub use settings::{
     AF_ATTACH_DEFAULT_BACKOFF_MS, AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS,

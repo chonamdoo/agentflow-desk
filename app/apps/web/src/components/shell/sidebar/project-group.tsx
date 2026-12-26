@@ -36,6 +36,7 @@ import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { statusTone } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import { isWorkTaskSession } from "@/lib/pm-work-tasks";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { useSessionActions } from "@/lib/session-actions";
 import { withArchivedSession } from "@/lib/snapshot-reducer";
@@ -611,7 +612,7 @@ export const ProjectGroup = memo(function ProjectGroup({
     fixedOrder: !drag,
   });
   const agents = sessions.filter(
-    (s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s),
+    (s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s) && !isWorkTaskSession(s),
   );
   const pmSessions = forceExpand ? sessions.filter((s) => s.role === "pm" && !s.archivedAt) : [];
   const childTasks = buildChildTasks(project.id, [...agents, ...pmSessions], runs, afCards);

@@ -799,9 +799,7 @@ fn scope_from_bearer(
             "This endpoint is not permitted for a qa:node session.",
         ));
     }
-    Ok(RecallProjectScope::from_allowed(Some(
-        verified.allowed_project_ids,
-    )))
+    Ok(verified.project_scope())
 }
 
 pub fn recall_scope_for_bearer(
@@ -2237,6 +2235,7 @@ mod tests {
             bound_host: "desk.local".to_string(),
             node_id: None,
             allowed_project_ids: allowed.iter().map(ToString::to_string).collect(),
+            project_scope_restricted: false,
             allowed_platforms: Vec::new(),
         }
     }

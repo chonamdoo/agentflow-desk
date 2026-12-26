@@ -6,10 +6,16 @@ use af_desk_db_core::models::ProjectRecord;
 use af_desk_db_sessions::SessionsDb;
 
 pub(super) fn validate_pinned_provider(provider: &str) -> Result<(), DbError> {
-    if !matches!(provider, "claude" | "codex") {
+    let bytes = provider.as_bytes();
+    let valid = (1..=63).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+    if !valid {
         return Err(DbError::InvalidInput {
             code: "invalid_pinned_provider",
-            message: "pinned provider must be claude or codex".to_string(),
+            message: "pinned provider must be a valid lowercase provider id".to_string(),
         });
     }
     Ok(())

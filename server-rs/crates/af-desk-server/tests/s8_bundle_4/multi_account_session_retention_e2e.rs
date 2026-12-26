@@ -742,26 +742,63 @@ async fn multi_account_login_gate_concurrent_guard_and_new_session_switch() {
         .api(
             Method::POST,
             &format!("/api/sessions/{sid_b}/messages"),
-            Some(json!({ "text": "concurrent acc-m2 must fail" })),
+            Some(json!({ "text": "concurrent acc-m2 must succeed" })),
         )
         .await;
-    assert_eq!(conc_st, StatusCode::CONFLICT, "{conc_body}");
-    assert_eq!(conc_body["error"]["code"], "account_concurrent_unsupported");
+    assert_eq!(conc_st, StatusCode::OK, "{conc_body}");
+
+    let non_concurrent_allow =
+        af_desk_server::providers::account_capabilities_for_provider_id("agy")
+            .supports_concurrent_multi_account();
+    assert!(!non_concurrent_allow);
+    let unknown_allow =
+        af_desk_server::providers::account_capabilities_for_provider_id("provider-unconfigured")
+            .supports_concurrent_multi_account();
+    assert!(!unknown_allow);
+    let guard_state = af_desk_server::routes_batch3::Batch3State::default();
+    let _held = guard_state
+        .try_reserve_active_account_turn("agy", "s-agy-1", "acc-agy-1", non_concurrent_allow)
+        .expect("first turn allowed");
+    assert_eq!(
+        guard_state.try_reserve_active_account_turn(
+            "agy",
+            "s-agy-2",
+            "acc-agy-2",
+            non_concurrent_allow
+        ),
+        Err(af_desk_server::routes_batch3::AccountTurnReserveError::ConcurrentUnsupported)
+    );
+
+    let detail_b = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let (_, d) = fx
+                .api(Method::GET, &format!("/api/sessions/{sid_b}"), None)
+                .await;
+            if d["session"]["status"] != "running" {
+                break d;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("m2 completed concurrently while m1 held");
+    assert_eq!(detail_b["turns"][0]["status"], "completed", "{detail_b}");
 
     fs::write(&release_flag, "go").unwrap();
-    tokio::time::timeout(TIMEOUT, async {
+    let detail_a = tokio::time::timeout(TIMEOUT, async {
         loop {
             let (_, d) = fx
                 .api(Method::GET, &format!("/api/sessions/{sid_a}"), None)
                 .await;
             if d["session"]["status"] != "running" {
-                break;
+                break d;
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     })
     .await
     .expect("m1 done");
+    assert_eq!(detail_a["turns"][0]["status"], "completed", "{detail_a}");
 
     let (no_new_st, no_new_body) = fx
         .api(
@@ -1751,14 +1788,14 @@ async fn a_bot_call_is_tracked_under_the_account_the_bot_runs_with() {
                     .await;
                 assert_eq!(st, StatusCode::OK, "{sent}");
             }
-            let (st, refused) = fx
+            let (st, sent) = fx
                 .api(Method::POST, &to_other, Some(json!({ "text": "other" })))
                 .await;
-            assert_eq!(st, StatusCode::CONFLICT, "{provider}: {refused}");
-            assert_eq!(refused["error"]["code"], "account_concurrent_unsupported");
+            assert_eq!(st, StatusCode::OK, "{provider}: {sent}");
         }
         fs::remove_file(fx.sub("hold")).expect("release the bot turn");
         fx.wait_for_turn(chat, 1, "completed").await;
+        fx.wait_for_turn(other, 1, "completed").await;
 
         fs::write(fx.sub("hold"), "").expect("hold the chat turn");
         for message in [json!({ "text": "running question" }), call_bot.clone()] {
@@ -1776,7 +1813,7 @@ async fn a_bot_call_is_tracked_under_the_account_the_bot_runs_with() {
         assert_eq!(st, StatusCode::OK, "{provider}: {sent}");
         fs::remove_file(fx.sub("hold")).expect("release the chat turn");
         fx.wait_for_turn(chat, 3, "completed").await;
-        fx.wait_for_turn(other, 0, "completed").await;
+        fx.wait_for_turn(other, 2, "completed").await;
 
         fs::write(fx.sub("hold"), "").expect("hold the bot turn");
         let (st, sent) = fx.api(Method::POST, &to_chat, Some(call_bot)).await;
@@ -2410,4 +2447,514 @@ async fn changing_the_account_by_patch_keeps_the_chat_while_multi_account_is_off
     assert_eq!(patched["id"], *chat);
     assert_eq!(patched["accountId"], "acc-next");
     assert_eq!(patched["title"], "renamed");
+}
+
+#[tokio::test]
+async fn d20_s3_unlimited_n_accounts_and_adapter_login_execution_e2e() {
+    let fx = ServerFx::start("d20-s3", &[("AFDESK_MULTI_ACCOUNT_LOGIN_AVAILABLE", "1")]).await;
+    let secret_tok = "sk-ant-api03-e2esecrettoken01234567890123456789";
+    let mode_file = fx.sub("claude-mode");
+    let pid_dir = fx.sub("pids");
+    fs::create_dir_all(&pid_dir).expect("mkdir pids");
+    let cwd_log = fx.sub("claude-cwd.log");
+    let agy_marker = fx.sub("agy-spawned");
+    let gemini_dir = fx.sub("home/.gemini");
+    fs::create_dir_all(&gemini_dir).expect("mkdir gemini");
+    let gemini_canary = gemini_dir.join("canary.txt");
+    fs::write(&gemini_canary, "untouched-host-state").expect("canary");
+
+    write_exec(
+        &fx.sub("bin/claude"),
+        &format!(
+            r#"#!/bin/sh
+set -eu
+CFG="${{CLAUDE_CONFIG_DIR:-}}"
+MODE="ok"
+if [ -f "{mode_file}" ]; then
+  MODE="$(cat "{mode_file}")"
+fi
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  printf '%s|%s\n' "$(pwd)" "$CFG" >> "{cwd_log}"
+  if [ "$MODE" = "hang" ]; then
+    /bin/sleep 60 &
+    printf '%s %s\n' "$$" "$!" > "{pid_dir}/$(basename "$CFG").pid"
+    echo "Open https://auth.example.test/device?tok={secret_tok}"
+    echo "User code: D20S-3344"
+    wait
+  elif [ "$MODE" = "fail" ]; then
+    echo "login rejected token={secret_tok}" >&2
+    exit 1
+  else
+    echo "Open https://auth.example.test/device?tok={secret_tok}"
+    echo "User code: D20S-1122"
+    /bin/sleep 0.25
+    exit 0
+  fi
+fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  case "$CFG" in
+    */profiles/acc-claude-*)
+      if [ "$MODE" = "unverified" ]; then
+        echo '{{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty","configDirectory":"'"$CFG"'"}}'
+        exit 0
+      fi
+      NAME="$(basename "$CFG")"
+      if [ "$MODE" = "wrong_org" ]; then
+        echo '{{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"'"$NAME"'@example.test","orgId":"org-mismatch-999","configDirectory":"'"$CFG"'"}}'
+        exit 0
+      fi
+      echo '{{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"'"$NAME"'@example.test","orgId":"org-'"$NAME"'","configDirectory":"'"$CFG"'"}}'
+      exit 0
+      ;;
+  esac
+  echo '{{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty","configDirectory":"'"$CFG"'"}}'
+  exit 0
+fi
+exit 0
+"#,
+            mode_file = mode_file.display(),
+            cwd_log = cwd_log.display(),
+            pid_dir = pid_dir.display(),
+            secret_tok = secret_tok,
+        ),
+    );
+    write_exec(
+        &fx.sub("bin/agy"),
+        &format!(
+            "#!/bin/sh\necho spawned >> '{}'\nexit 0\n",
+            agy_marker.display()
+        ),
+    );
+
+    #[cfg(feature = "synthetic-provider")]
+    let providers_for_n = ["claude", "codex", "synthetic"];
+    #[cfg(not(feature = "synthetic-provider"))]
+    let providers_for_n = ["claude", "codex"];
+
+    for provider in &providers_for_n {
+        for idx in 1..=3 {
+            let id = format!("acc-{provider}-{idx}");
+            let (st, created) = fx
+                .api(
+                    Method::POST,
+                    "/api/provider-accounts",
+                    Some(json!({
+                        "id": id,
+                        "providerKind": provider,
+                        "label": format!("{provider} #{idx}"),
+                        "authMode": "subscription_cli",
+                        "profileIsolation": "isolated_dir",
+                        "profileDir": format!("profiles/{id}"),
+                        "enabled": true
+                    })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::CREATED, "{provider} #{idx}: {created}");
+            let pdir = fx.sub(&format!("data/profiles/{id}"));
+            assert_eq!(
+                fs::metadata(&pdir)
+                    .expect("profile meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+    }
+
+    let (st_list, list_body) = fx.api(Method::GET, "/api/provider-accounts", None).await;
+    assert_eq!(st_list, StatusCode::OK, "{list_body}");
+    let accounts = list_body["accounts"].as_array().expect("accounts");
+    for provider in &providers_for_n {
+        let count = accounts
+            .iter()
+            .filter(|row| row["account"]["providerKind"] == *provider)
+            .count();
+        assert!(
+            count >= 3,
+            "expected >=3 accounts for {provider}, got {count}"
+        );
+    }
+    let caps_by_provider = list_body["accountCapabilitiesByProvider"]
+        .as_object()
+        .expect("accountCapabilitiesByProvider");
+    for provider in &providers_for_n {
+        let wire_caps: af_protocol::ProviderAccountCapabilities =
+            serde_json::from_value(caps_by_provider[*provider].clone()).expect("caps");
+        assert_eq!(
+            wire_caps,
+            af_desk_server::providers::account_capabilities_for_provider_id(provider)
+        );
+    }
+
+    let (st_start, start_body) = fx
+        .api(
+            Method::POST,
+            "/api/provider-accounts/acc-claude-1/login-command",
+            Some(json!({"action": "start", "requestId": "d20-s3-ok-1"})),
+        )
+        .await;
+    assert_eq!(st_start, StatusCode::OK, "{start_body}");
+    let attempt_id = start_body["attemptId"].as_str().expect("attemptId");
+    let mut saw_device_code = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let final_ok = loop {
+        let (st, poll) = fx
+            .api(
+                Method::POST,
+                "/api/provider-accounts/acc-claude-1/login-command",
+                Some(json!({"action": "status", "attemptId": attempt_id})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{poll}");
+        let raw = poll.to_string();
+        assert!(!raw.contains(secret_tok), "secret leaked in poll: {raw}");
+        assert!(poll.get("authUrl").is_none());
+        if poll.get("deviceUserCode").and_then(Value::as_str) == Some("D20S-1122") {
+            saw_device_code = true;
+        }
+        let state = poll["state"].as_str().unwrap_or("");
+        if matches!(state, "succeeded" | "failed" | "cancelled" | "expired") {
+            break poll;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "login timed out: {poll}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(saw_device_code, "expected deviceUserCode during login");
+    assert_eq!(final_ok["state"], "succeeded", "{final_ok}");
+    assert_eq!(final_ok["verificationState"], "verified", "{final_ok}");
+    assert_eq!(final_ok["recheckRequired"], false, "{final_ok}");
+
+    let logged_cwd = fs::read_to_string(&cwd_log).expect("cwd log");
+    let expected_profile =
+        fs::canonicalize(fx.sub("data/profiles/acc-claude-1")).expect("canonical profile");
+    assert!(
+        logged_cwd.lines().any(|line| {
+            let mut parts = line.splitn(2, '|');
+            let (Some(cwd_raw), Some(cfg_raw)) = (parts.next(), parts.next()) else {
+                return false;
+            };
+            let cwd_ok = fs::canonicalize(cwd_raw).ok().as_ref() == Some(&expected_profile);
+            let cfg_ok = fs::canonicalize(cfg_raw).ok().as_ref() == Some(&expected_profile);
+            cwd_ok && cfg_ok
+        }),
+        "unexpected cwd/env log: {logged_cwd}"
+    );
+
+    let (st_after, after_list) = fx.api(Method::GET, "/api/provider-accounts", None).await;
+    assert_eq!(st_after, StatusCode::OK);
+    let acc1_row = after_list["accounts"]
+        .as_array()
+        .expect("accounts")
+        .iter()
+        .find(|row| row["account"]["id"] == "acc-claude-1")
+        .expect("acc-claude-1 row");
+    assert_eq!(acc1_row["status"]["authState"], "ready", "{acc1_row}");
+    assert_eq!(
+        acc1_row["status"]["verificationState"], "verified",
+        "{acc1_row}"
+    );
+    let gen_before_rebind = acc1_row["account"]["authGeneration"].as_u64().expect("gen");
+
+    let (st_rebind, rebind_body) = fx
+        .api(
+            Method::POST,
+            "/api/provider-accounts/acc-claude-1/login-command",
+            Some(json!({"action": "start", "requestId": "d20-s3-rebind-1", "rebind": true})),
+        )
+        .await;
+    assert_eq!(st_rebind, StatusCode::OK, "{rebind_body}");
+    let rebind_gen = rebind_body["authGeneration"].as_u64().expect("rebind gen");
+    assert!(rebind_gen > gen_before_rebind);
+    let rebind_attempt = rebind_body["attemptId"].as_str().expect("attemptId");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let rebind_final = loop {
+        let (_, poll) = fx
+            .api(
+                Method::POST,
+                "/api/provider-accounts/acc-claude-1/login-command",
+                Some(json!({"action": "status", "attemptId": rebind_attempt})),
+            )
+            .await;
+        if matches!(
+            poll["state"].as_str(),
+            Some("succeeded" | "failed" | "cancelled" | "expired")
+        ) {
+            break poll;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "rebind timed out: {poll}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(rebind_final["state"], "succeeded", "{rebind_final}");
+    assert_eq!(rebind_final["authGeneration"], rebind_gen, "{rebind_final}");
+
+    fs::write(&mode_file, "wrong_org").expect("set wrong_org");
+    let (st_org, org_start) = fx
+        .api(
+            Method::POST,
+            "/api/provider-accounts/acc-claude-1/login-command",
+            Some(json!({"action": "start", "requestId": "d20-s3-wrong-org-1", "rebind": false})),
+        )
+        .await;
+    assert_eq!(st_org, StatusCode::OK, "{org_start}");
+    let org_attempt = org_start["attemptId"].as_str().expect("attemptId");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let org_final = loop {
+        let (_, poll) = fx
+            .api(
+                Method::POST,
+                "/api/provider-accounts/acc-claude-1/login-command",
+                Some(json!({"action": "status", "attemptId": org_attempt})),
+            )
+            .await;
+        if matches!(
+            poll["state"].as_str(),
+            Some("succeeded" | "failed" | "cancelled" | "expired")
+        ) {
+            break poll;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "wrong_org timed out: {poll}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(org_final["state"], "failed", "{org_final}");
+    assert_eq!(org_final["verificationState"], "unverified", "{org_final}");
+    assert_eq!(
+        org_final["reasonCode"], "account_org_mismatch",
+        "{org_final}"
+    );
+    assert_eq!(org_final["recheckRequired"], true, "{org_final}");
+
+    fs::write(&mode_file, "unverified").expect("set unverified");
+    let (st_unv, unv_start) = fx
+        .api(
+            Method::POST,
+            "/api/provider-accounts/acc-claude-2/login-command",
+            Some(json!({"action": "start", "requestId": "d20-s3-unv-1"})),
+        )
+        .await;
+    assert_eq!(st_unv, StatusCode::OK, "{unv_start}");
+    let unv_attempt = unv_start["attemptId"].as_str().expect("attemptId");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let unv_final = loop {
+        let (_, poll) = fx
+            .api(
+                Method::POST,
+                "/api/provider-accounts/acc-claude-2/login-command",
+                Some(json!({"action": "status", "attemptId": unv_attempt})),
+            )
+            .await;
+        if matches!(
+            poll["state"].as_str(),
+            Some("succeeded" | "failed" | "cancelled" | "expired")
+        ) {
+            break poll;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "unverified timed out: {poll}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(unv_final["state"], "failed", "{unv_final}");
+    assert_ne!(unv_final["verificationState"], "verified", "{unv_final}");
+    assert_eq!(unv_final["recheckRequired"], true, "{unv_final}");
+
+    fs::write(&mode_file, "fail").expect("set fail");
+    let (st_fail, fail_start) = fx
+        .api(
+            Method::POST,
+            "/api/provider-accounts/acc-claude-3/login-command",
+            Some(json!({"action": "start", "requestId": "d20-s3-fail-1"})),
+        )
+        .await;
+    assert_eq!(st_fail, StatusCode::OK, "{fail_start}");
+    let fail_attempt = fail_start["attemptId"].as_str().expect("attemptId");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let fail_final = loop {
+        let (_, poll) = fx
+            .api(
+                Method::POST,
+                "/api/provider-accounts/acc-claude-3/login-command",
+                Some(json!({"action": "status", "attemptId": fail_attempt})),
+            )
+            .await;
+        if matches!(
+            poll["state"].as_str(),
+            Some("succeeded" | "failed" | "cancelled" | "expired")
+        ) {
+            break poll;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "fail timed out: {poll}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(fail_final["state"], "failed", "{fail_final}");
+    assert!(!fail_final.to_string().contains(secret_tok), "{fail_final}");
+
+    fs::write(&mode_file, "hang").expect("set hang");
+    let mut concurrent_attempts = Vec::new();
+    for idx in 1..=3 {
+        let acc_id = format!("acc-claude-{idx}");
+        let req_id = format!("d20-s3-concurrent-{idx}");
+        let (st, resp) = fx
+            .api(
+                Method::POST,
+                &format!("/api/provider-accounts/{acc_id}/login-command"),
+                Some(json!({"action": "start", "requestId": req_id})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{acc_id}: {resp}");
+        concurrent_attempts.push((
+            acc_id,
+            resp["attemptId"].as_str().expect("attemptId").to_string(),
+        ));
+    }
+    let pid_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut tracked_pids = Vec::new();
+    for (acc_id, _) in &concurrent_attempts {
+        let pfile = pid_dir.join(format!("{acc_id}.pid"));
+        let pair = loop {
+            if let Ok(raw) = fs::read_to_string(&pfile) {
+                let mut parts = raw.split_whitespace();
+                if let (Some(pg), Some(sp)) = (
+                    parts.next().and_then(|s| s.parse::<u32>().ok()),
+                    parts.next().and_then(|s| s.parse::<u32>().ok()),
+                ) {
+                    break (pg, sp);
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < pid_deadline,
+                "hang pid missing for {acc_id}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        tracked_pids.push((acc_id.clone(), pair));
+    }
+    for (acc_id, att_id) in concurrent_attempts {
+        let (st, cancel) = fx
+            .api(
+                Method::POST,
+                &format!("/api/provider-accounts/{acc_id}/login-command"),
+                Some(json!({"action": "cancel", "attemptId": att_id})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{acc_id}: {cancel}");
+        assert_eq!(cancel["state"], "cancelled", "{cancel}");
+        assert_eq!(cancel["recheckRequired"], true, "{cancel}");
+        assert!(!cancel.to_string().contains(secret_tok), "{cancel}");
+    }
+    let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    for (acc_id, (shell_pgid, sleep_pid)) in tracked_pids {
+        while (af_desk_routes::process_group::is_process_group_alive(shell_pgid)
+            || af_desk_routes::process_group::signal_process(sleep_pid, "0"))
+            && tokio::time::Instant::now() < reap_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !af_desk_routes::process_group::is_process_group_alive(shell_pgid),
+            "{acc_id}: process group {shell_pgid} still alive after cancel"
+        );
+        assert!(
+            !af_desk_routes::process_group::signal_process(sleep_pid, "0"),
+            "{acc_id}: grandchild pid {sleep_pid} still alive after cancel"
+        );
+    }
+
+    let (st_agy_create, agy_created) = fx
+        .api(
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": "acc-agy-iso",
+                "providerKind": "agy",
+                "label": "Agy Isolated",
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": "profiles/acc-agy-iso",
+                "enabled": true
+            })),
+        )
+        .await;
+    assert_eq!(st_agy_create, StatusCode::CREATED, "{agy_created}");
+    let (st_agy_start, agy_start) = fx
+        .api(
+            Method::POST,
+            "/api/provider-accounts/acc-agy-iso/login-command",
+            Some(json!({"action": "start", "requestId": "d20-s3-agy-iso"})),
+        )
+        .await;
+    assert_eq!(st_agy_start, StatusCode::CONFLICT, "{agy_start}");
+    assert_eq!(
+        agy_start["error"]["code"], "login_unsupported",
+        "{agy_start}"
+    );
+    assert!(!agy_marker.exists(), "agy binary must not spawn");
+    assert_eq!(
+        fs::read_to_string(&gemini_canary).expect("canary"),
+        "untouched-host-state"
+    );
+
+    #[cfg(feature = "synthetic-provider")]
+    {
+        let (st_syn_start, syn_start) = fx
+            .api(
+                Method::POST,
+                "/api/provider-accounts/acc-synthetic-1/login-command",
+                Some(json!({"action": "start", "requestId": "d20-s3-syn-1"})),
+            )
+            .await;
+        assert_eq!(st_syn_start, StatusCode::CONFLICT, "{syn_start}");
+        assert_eq!(
+            syn_start["error"]["code"], "login_unsupported",
+            "{syn_start}"
+        );
+
+        let (st_loc_create, loc_created) = fx
+            .api(
+                Method::POST,
+                "/api/provider-accounts",
+                Some(json!({
+                    "id": "acc-syn-local-1",
+                    "providerKind": "synthetic-local",
+                    "label": "Synthetic Local",
+                    "authMode": "subscription_cli",
+                    "profileIsolation": "isolated_dir",
+                    "profileDir": "profiles/acc-syn-local-1",
+                    "enabled": true
+                })),
+            )
+            .await;
+        assert_eq!(st_loc_create, StatusCode::CREATED, "{loc_created}");
+        let (st_loc_start, loc_start) = fx
+            .api(
+                Method::POST,
+                "/api/provider-accounts/acc-syn-local-1/login-command",
+                Some(json!({"action": "start", "requestId": "d20-s3-syn-local-1"})),
+            )
+            .await;
+        assert_eq!(st_loc_start, StatusCode::CONFLICT, "{loc_start}");
+        assert_eq!(
+            loc_start["error"]["code"], "login_unsupported",
+            "{loc_start}"
+        );
+    }
+
+    let server_stderr = fs::read_to_string(fx.sub("server.stderr")).unwrap_or_default();
+    assert!(
+        !server_stderr.contains(secret_tok),
+        "secret leaked in server stderr"
+    );
 }
