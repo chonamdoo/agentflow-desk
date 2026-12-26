@@ -1034,7 +1034,16 @@ public struct RootView: View {
                 onOpenGlobalHalt: { router.push(.halt) }
             )
         case .notifications:
-            NotificationsView(store: stores.notifications) { item in
+            NotificationsView(
+                store: stores.notifications,
+                canDismiss: stores.connection.state.activeProfile?.scope == .standard
+                    && !stores.connection.state.requiresRepair,
+                isOffline: stores.connection.state.activeProfile == nil
+                    || stores.connection.state.requiresRepair
+                    || (stores.connection.state.health == nil
+                        && !stores.connection.state.isCheckingHealth
+                        && stores.connection.state.errorMessage != nil)
+            ) { item in
                 router.openNotification(
                     item,
                     bots: stores.bots.state.bots,

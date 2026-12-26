@@ -83,32 +83,23 @@ struct AttachStopLoader: ViewModifier {
 struct AttachStopSection: View {
     let stops: [AttachStop]
     let failed: Bool
-    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        let palette = AgentFlowPalette.resolved(for: scheme)
         if failed {
-            RefusalNoticeBanner(title: "멈춘 까닭을 불러오지 못했습니다", detail: "아래로 당겨 다시 불러와 주세요.")
+            NaraNote(
+                message: "멈춘 까닭을 불러오지 못했어요",
+                reason: "아래로 당겨 다시 불러와 주세요.",
+                tone: .failed
+            )
         }
         if !stops.isEmpty {
             SectionHeading(text: "멈춘 작업")
             ForEach(stops) { stop in
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                    Text(stop.title)
-                        .font(AgentFlowFont.ui.weight(.semibold))
-                        .foregroundStyle(palette.fg)
-                    Label(stop.reasonText(), systemImage: "pause.circle")
-                        .font(AgentFlowFont.ui)
-                        .foregroundStyle(palette.fg2)
-                    Text("다음에 할 일: \(stop.nextStepText)")
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
-                }
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(AgentFlowSpace.u3)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .agentFlowCard()
+                NaraNote(
+                    message: stop.title,
+                    reason: "\(stop.reasonText())\n다음에 할 일: \(stop.nextStepText)",
+                    tone: .neutral
+                )
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("attach-stop-\(stop.cardKey)")
             }
