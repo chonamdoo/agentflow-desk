@@ -549,6 +549,7 @@ interface ProjectGroupProps {
   waitingCount?: number;
   drag?: ProjectDrag;
   position: GroupPosition;
+  forceExpand?: boolean;
 }
 
 function sameProjectGroupProps(a: ProjectGroupProps, b: ProjectGroupProps): boolean {
@@ -558,6 +559,7 @@ function sameProjectGroupProps(a: ProjectGroupProps, b: ProjectGroupProps): bool
     a.waitingCount === b.waitingCount &&
     a.position.index === b.position.index &&
     a.position.count === b.position.count &&
+    Boolean(a.forceExpand) === Boolean(b.forceExpand) &&
     Boolean(a.drag) === Boolean(b.drag) &&
     a.drag?.isDragging === b.drag?.isDragging &&
     a.drag?.style.transform === b.drag?.style.transform &&
@@ -571,6 +573,7 @@ export const ProjectGroup = memo(function ProjectGroup({
   waitingCount: waitingCountProp,
   drag,
   position,
+  forceExpand = false,
 }: ProjectGroupProps) {
   const { t } = useI18n();
   const navigate = useNavigate();
@@ -583,7 +586,9 @@ export const ProjectGroup = memo(function ProjectGroup({
   }, []);
   const storedExpanded = useLayoutStore((s) => s.expandedProjects[project.id]);
   const toggleProject = useLayoutStore((s) => s.toggleProject);
-  const collapsed = !(storedExpanded ?? position.count <= COMPACT_PROJECT_LIMIT);
+  const collapsed = forceExpand
+    ? false
+    : !(storedExpanded ?? position.count <= COMPACT_PROJECT_LIMIT);
 
   const afState = useSnapshotData((s) => s.af, undefined);
   const automationsEnabled = useSnapshotData((s) => s.features?.automations ?? false, false);
@@ -608,7 +613,8 @@ export const ProjectGroup = memo(function ProjectGroup({
   const agents = sessions.filter(
     (s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s),
   );
-  const childTasks = buildChildTasks(project.id, agents, runs, afCards);
+  const pmSessions = forceExpand ? sessions.filter((s) => s.role === "pm" && !s.archivedAt) : [];
+  const childTasks = buildChildTasks(project.id, [...agents, ...pmSessions], runs, afCards);
   const hasChildTasks = childTasks.length > 0;
   const waitingSessions = agents.filter((s) => s.status === "waiting").length;
   const needsCardCount = afCards.filter((c) => c.card_state === "NEEDS_YOU").length;

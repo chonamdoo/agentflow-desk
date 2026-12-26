@@ -33,6 +33,14 @@ export type TimelineRow =
       turn: TurnState;
       cardErrorCode?: string;
       filesChanged: number;
+      changedFilePaths?: readonly string[];
+      toolCount?: number;
+      stepCount?: number;
+      steps?: readonly {
+        readonly id: string;
+        readonly label: string;
+        readonly durationMs: number | null;
+      }[];
       durationMs: number | null;
       /** The thread's latest turn (forking from it copies the whole conversation, §9). */
       latest: boolean;
@@ -75,6 +83,8 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
   const rows: TimelineRow[] = [];
   let group: { turnId: string; entries: WorkStep[]; firstId: string } | null = null;
   const filesByTurn = new Map<string, Set<string>>();
+  const toolsByTurn = new Map<string, number>();
+  const stepsByTurn = new Map<string, { id: string; label: string; durationMs: number | null }[]>();
 
   const flush = () => {
     if (!group) return;
@@ -103,12 +113,18 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
       turn.completedAt && turn.startedAt
         ? Date.parse(turn.completedAt) - Date.parse(turn.startedAt)
         : null;
+    const turnFiles = Array.from(filesByTurn.get(turnId) ?? []);
+    const turnSteps = stepsByTurn.get(turnId) ?? [];
     rows.push({
       key: `end:${turnId}`,
       type: "turn-end",
       turn,
       ...(cardTurn === turnId ? { cardErrorCode: cardCode } : {}),
-      filesChanged: filesByTurn.get(turnId)?.size ?? 0,
+      filesChanged: turnFiles.length,
+      changedFilePaths: turnFiles,
+      toolCount: toolsByTurn.get(turnId) ?? 0,
+      stepCount: turnSteps.length,
+      steps: turnSteps,
       durationMs: duration,
       latest: state.threads[threadId]?.turnIds.at(-1) === turnId,
     });
@@ -125,10 +141,28 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
       lastTurnRows(currentTurn);
     }
     currentTurn = turnId;
-    if (item.kind === "tool_call" && item.toolKind === "file_edit") {
-      const set = filesByTurn.get(turnId) ?? new Set<string>();
-      for (const c of item.changes) set.add(c.path);
-      filesByTurn.set(turnId, set);
+    if (item.kind === "tool_call") {
+      toolsByTurn.set(turnId, (toolsByTurn.get(turnId) ?? 0) + 1);
+      const list = stepsByTurn.get(turnId) ?? [];
+      list.push({
+        id: item.id,
+        label: item.title || item.toolKind,
+        durationMs: item.durationMs ?? null,
+      });
+      stepsByTurn.set(turnId, list);
+      if (item.toolKind === "file_edit") {
+        const set = filesByTurn.get(turnId) ?? new Set<string>();
+        for (const c of item.changes) set.add(c.path);
+        filesByTurn.set(turnId, set);
+      }
+    } else if (item.kind === "reasoning") {
+      const list = stepsByTurn.get(turnId) ?? [];
+      list.push({
+        id: item.id,
+        label: t("thread.work.thought"),
+        durationMs: null,
+      });
+      stepsByTurn.set(turnId, list);
     }
     if (item.kind === "hook_run" && hookStandsOut(item)) {
       flush();

@@ -1157,8 +1157,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "composer.filesTitle": "파일",
   "composer.placeholder.orchestrator":
     "홈에 프로젝트 진행 상황을 묻거나 다음 작업을 계획해 보세요…",
-  "composer.placeholder.orchestratorEmpty":
-    "홈에 작업 계획을 세우거나 Nara 사용법을 물어보세요…",
+  "composer.placeholder.orchestratorEmpty": "홈에 작업 계획을 세우거나 Nara 사용법을 물어보세요…",
   "composer.placeholder.pm": "프로젝트 대화에 메시지를 입력하세요…",
   "composer.placeholder.agent": "에이전트에게 메시지를 입력하세요",
   "composer.placeholder.running":
@@ -2703,4 +2702,38 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "sessionMenu.deletedElsewhere": "다른 기기에서 이 대화가 삭제됐어요",
   "sessionMenu.deleteBusy": "답하는 중이에요. 멈춘 뒤 지울 수 있어요",
   "sessionMenu.deleting": "삭제하는 중…",
+  "thread.queue.afterTurn": "끝난 뒤",
+  "thread.queue.cancel": "취소",
+  "thread.queue.sendNowWarning": "지금 보내면 하던 답을 멈춰요",
+  "thread.queue.waitingGroup": "기다리는 말 {count}",
+  "thread.queue.statusWaiting": "대기 중",
+  "thread.queue.statusAfterTurn": "답이 끝나면 보내요",
+  "thread.queue.restoredToComposer": "취소한 말을 입력창으로 돌려놓았어요",
+  "thread.queue.restoredWithLostAttachments":
+    "취소한 말을 입력창으로 돌려놓았어요. 첨부 파일은 남지 않아요.",
+  "thread.queue.canceled": "기다리던 말을 취소했어요.",
+  "thread.turn.doneSummary": "완료 · 도구 {count}회",
+  "thread.turn.stepCount": "{count}단계",
+  "thread.files.bundleTitle": "파일 {count}개 만듦",
+  "thread.files.execGuardNote": "실행할 수 있는 파일은 앱에서 바로 실행하지 않아요.",
+  "thread.files.execBadge": "실행 주의",
+  "thread.files.execAlertTitleDesktop": "이 파일은 바로 실행하지 않아요",
+  "thread.files.execAlertTitleMobile": "이 파일은 여기서 실행하지 않아요",
+  "thread.files.execAlertBodyDesktop":
+    "{name} 파일은 이 컴퓨터에서 명령을 실행할 수 있어요. 먼저 내용을 확인해 주세요.",
+  "thread.files.execAlertBodyMobile":
+    "{name} 파일은 컴퓨터에서 명령을 실행할 수 있어요. 여기서는 내용만 볼 수 있어요.",
+  "thread.files.viewContent": "내용 보기",
+  "thread.files.close": "닫기",
+  "nara.sift.empty": "정할 것이 없어요.",
+  "nara.sift.remaining": "남은 수 {remaining} / {total}",
+  "nara.sift.prev": "이전 항목",
+  "nara.sift.next": "다음 항목",
+  "nara.sift.guess": "추측: {guess}",
+  "nara.sift.pick": "고르기",
+  "nara.sift.defer": "보류",
+  "nara.sift.skip": "빼기",
+  "nara.sift.offlineHint": "연결되면 정한 값을 보낼게요.",
+  "nara.sift.bulkHint": "정한 값을 한 번에 보내기",
+  "nara.sift.send": "보내기",
 };

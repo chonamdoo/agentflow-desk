@@ -17,8 +17,12 @@ import {
   NaraSent,
   NaraSheet,
   NaraSheetGuardProvider,
+  NaraSift,
   NaraStop,
 } from "@/components/nara";
+import { isExecutableFile } from "@/lib/executable-file";
+import { MESSAGES } from "@/lib/i18n";
+import { useLocaleStore } from "@/stores/locale";
 
 afterEach(cleanup);
 
@@ -248,5 +252,69 @@ describe("nara common components", () => {
     fireEvent.click(screen.getByTestId("nara-overview-toggle-changes"));
     expect(screen.getByText("c.ts")).toBeTruthy();
     expect(screen.getByTestId("nara-pip-strip").textContent).not.toContain("브라우저 · 브라우저");
+  });
+
+  it("checks server isExecutable priority, extended extensions, and app bundle inner paths", () => {
+    expect(isExecutableFile("notes.txt", true)).toBe(true);
+    expect(isExecutableFile("run.sh", false)).toBe(false);
+    expect(isExecutableFile("deploy.sh")).toBe(true);
+    expect(isExecutableFile("Tool.app/")).toBe(true);
+    expect(isExecutableFile("Tool.app/Contents/MacOS/tool")).toBe(true);
+    expect(isExecutableFile("launch.command")).toBe(true);
+    expect(isExecutableFile("setup.ps1")).toBe(true);
+    expect(isExecutableFile("install.mpkg")).toBe(true);
+    expect(isExecutableFile("app.jar")).toBe(true);
+    expect(isExecutableFile("pkg.deb")).toBe(true);
+    expect(isExecutableFile("pkg.rpm")).toBe(true);
+    expect(isExecutableFile("script.scpt")).toBe(true);
+    expect(isExecutableFile("run.action")).toBe(true);
+    expect(isExecutableFile("flow.workflow")).toBe(true);
+    expect(isExecutableFile("open.terminal")).toBe(true);
+    expect(isExecutableFile("legacy.com")).toBe(true);
+    expect(isExecutableFile("README.md")).toBe(false);
+  });
+
+  it("guards NaraSheet Escape during CJK IME composition and keeps ko/en i18n parity for NaraSift", () => {
+    const onClose = vi.fn();
+    render(
+      <NaraSheetGuardProvider>
+        <NaraSheet open title="입력 시트" onClose={onClose}>
+          <input aria-label="한글 입력" type="text" />
+        </NaraSheet>
+      </NaraSheetGuardProvider>,
+    );
+    fireEvent.keyDown(window, { key: "Escape", isComposing: true });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "Escape", keyCode: 229 });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    expect(Object.keys(MESSAGES.en).length).toBe(Object.keys(MESSAGES.ko).length);
+
+    useLocaleStore.getState().setLanguage("en");
+    const enView = render(
+      <NaraSift
+        items={[{ id: "1", title: "Card 1", aiGuess: "keep" }]}
+        activeIndex={0}
+        onActiveIndexChange={vi.fn()}
+        onDecide={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("nara-sift-remaining").textContent).toBe("Remaining 1 / 1");
+    expect(screen.getByRole("button", { name: "Pick" })).toBeTruthy();
+    enView.unmount();
+
+    useLocaleStore.getState().setLanguage("ko");
+    render(
+      <NaraSift
+        items={[{ id: "1", title: "카드 1", aiGuess: "유지" }]}
+        activeIndex={0}
+        onActiveIndexChange={vi.fn()}
+        onDecide={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("nara-sift-remaining").textContent).toBe("남은 수 1 / 1");
+    expect(screen.getByRole("button", { name: "고르기" })).toBeTruthy();
   });
 });
