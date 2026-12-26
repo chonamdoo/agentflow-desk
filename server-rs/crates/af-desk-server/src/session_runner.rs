@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -29,6 +30,9 @@ use af_skill_bundle::verify::LoadedSkillReceiptEntry;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
+pub use crate::account_selection::{
+    account_matches_enabled_provider, select_active_account_for_provider,
+};
 use crate::agent_instructions::{
     AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, RepoInstructionFiles, SkillDeliveryMode,
     ensure_readonly_staged_skills_dir, format_resumed_turn_skill_reminder,
@@ -43,17 +47,17 @@ use crate::bot_chat_runner::{
     mentions_estopped_bot, model_context_window_for_id, prepare_bot_chat_turn,
     resolve_mentioned_bot, should_reseed_bot_resume,
 };
+pub use crate::cli_output::MAX_ERROR_MESSAGE_CHARS;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
-use crate::limit_resume::PendingLimitResume;
+use crate::http_primitives::run_db;
 use crate::project_materials::{TurnMaterial, prepend_turn_references};
 use crate::prompt_compaction::{
     CompactionMessage, CompactionToolEvent, compact_structured_checkpoint,
     render_handoff_summary_block, render_handoff_summary_block_with_executor,
 };
-use crate::providers::agy::{extract_agy_usage_snapshot, parse_agy_captured_output};
+pub use crate::providers::agy::{extract_agy_usage_snapshot, parse_agy_captured_output};
 use crate::providers::drivers::{
-    self, LiveProgressStreamConfig, ProviderCli, TurnExecutionControl, TurnHandles, json_f64,
-    json_i64, json_object_has_error_signal, non_empty_trimmed, parse_json_objects_rev,
+    self, LiveProgressStreamConfig, ProviderCli, TurnExecutionControl, TurnHandles,
     run_turn_with_live_progress_and_control,
 };
 use crate::providers::live_progress::{
@@ -65,14 +69,31 @@ use crate::providers::{
     ResolvedPermission, StreamDialect, SupportedProvider, TurnExecutionEvidence,
     TurnExecutionEvidenceSink, TurnInstructions, TurnRequest, TurnTransport, UsageMode,
 };
-use crate::routes_batch1::run_db;
-use crate::routes_batch2::providers_secrets::{
-    account_matches_enabled_provider, select_active_account_for_provider,
-};
-use crate::routes_batch3::{ActiveTurnHandle, Batch3State};
-use crate::turn_files::FileEvidence;
+use crate::runtime_state::ActiveTurnHandle;
+use crate::session_extensions::PendingLimitResume;
+use crate::session_state::SessionRuntimeState;
+pub use crate::turn_files::FileEvidence;
 
-pub(crate) use crate::providers::drivers::append_capped_chunk;
+pub use crate::cli_output::{
+    CODEX_CLIENT_STARTUP_TIMEOUT, CODEX_SERVER_STARTUP_TIMEOUT, InvocationTrace,
+    MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, tool_profile_for_session_role,
+};
+pub(crate) use crate::cli_output::{
+    classify_cli_turn_error, extract_claude_or_agy_tool_events, push_activity_event,
+};
+#[cfg(test)]
+pub(crate) use crate::cli_output::{
+    collect_rate_limits_from_value, validate_codex_startup_timeouts,
+};
+#[cfg(test)]
+pub(crate) use crate::cli_turn_types::turn_timeout_duration;
+pub use crate::cli_turn_types::{
+    CliCacheMetrics, CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, SessionCostSpan,
+    SessionCostTotal, ToolProfile, TurnPermissionPolicy,
+};
+pub use crate::cli_turn_types::{
+    CliProgressSignal, CliTurnError, FileEvidenceSink, ProviderCliOutput, UsageSnapshotSink,
+};
 pub use crate::providers::drivers::{
     build_enriched_path, build_enriched_path_with_system_dirs, finalize_capped_stream_bytes,
     is_safe_child_pgid,
@@ -84,18 +105,8 @@ mod live_tool_calls;
 
 use known_secrets::KnownSecrets;
 use live_tool_calls::{LiveToolCalls, queued_tool_calls};
-
-const DEFAULT_TURN_TIMEOUT_SECS: u64 = 3600;
-const DEFAULT_INACTIVITY_TIMEOUT_SECS: u64 = 600;
 const DEFAULT_CANCEL_TIMEOUT_MS: u64 = 600;
-/// Codex server-side startup budget before client startup timeout expires.
-pub const CODEX_SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
-/// Codex client startup wait timeout; strictly greater than `CODEX_SERVER_STARTUP_TIMEOUT`.
-pub const CODEX_CLIENT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
-pub(crate) const DEFAULT_PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
-pub(crate) const MIN_PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(10);
 const NORMAL_TURN_PROGRESS_LABEL: &str = "응답 생성 중…";
-const MAX_ERROR_MESSAGE_CHARS: usize = 2000;
 pub(crate) const MAX_HANDOFF_TURNS: usize = 12;
 const MAX_HANDOFF_CHARS: usize = 8_000;
 const MAX_HANDOFF_MESSAGE_CHARS: usize = 2_000;
@@ -106,32 +117,6 @@ pub const PM_SESSION_RESEED_TOKEN_THRESHOLD: i64 = BOT_COMPACTION_TOKEN_THRESHOL
 const PM_SESSION_LEGACY_OUTPUT_RESEED_THRESHOLD: i64 = 30_000;
 const SESSION_RESEED_SUMMARY_MAX_BYTES: usize = 4_096;
 const SESSION_RESEED_RECENT_TURNS: usize = 6;
-/// Hard byte cap for buffered provider CLI stdout (1 MiB).
-pub const MAX_CLI_STDOUT_BYTES: usize = 1_048_576;
-/// Hard byte cap for buffered provider CLI stderr (64 KiB).
-pub const MAX_CLI_STDERR_BYTES: usize = 65_536;
-const DEFAULT_PGID_REAP_GRACE: Duration = Duration::from_secs(2);
-
-/// Structural tool-access tier enforced via provider CLI flags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ToolProfile {
-    NoTools,
-    ReadOnlyExplorer,
-    #[default]
-    WriteWorker,
-}
-
-/// Explicit per-turn permission policy enforced across provider CLIs and AGY ACP.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TurnPermissionPolicy {
-    ReadOnly,
-    UnattendedReject,
-    BotWorkspaceWrite,
-    Supervised,
-    #[default]
-    WorkspaceAutoEdit,
-    FullBypass,
-}
 
 /// Resolves the effective workspace autonomy level following `session explicit -> project.autonomy -> settings.autonomy.default -> "auto"`, protecting unattended sessions from inheriting elevated autonomy and isolating Dark Factory `autonomy_mode`.
 pub fn resolve_effective_session_autonomy(
@@ -196,52 +181,6 @@ pub fn resolve_turn_permission_policy(
     resolve_turn_permission_policy_with_effective(session, tool_profile, &session.autonomy)
 }
 
-pub(crate) fn effective_permission_policy(
-    tool_profile: ToolProfile,
-    requested: TurnPermissionPolicy,
-) -> TurnPermissionPolicy {
-    match tool_profile {
-        ToolProfile::ReadOnlyExplorer => TurnPermissionPolicy::ReadOnly,
-        ToolProfile::NoTools => {
-            if requested == TurnPermissionPolicy::ReadOnly {
-                TurnPermissionPolicy::ReadOnly
-            } else {
-                TurnPermissionPolicy::UnattendedReject
-            }
-        }
-        ToolProfile::WriteWorker => requested,
-    }
-}
-
-pub(crate) fn effective_tool_profile_for_policy(
-    tool_profile: ToolProfile,
-    policy: TurnPermissionPolicy,
-) -> ToolProfile {
-    match policy {
-        TurnPermissionPolicy::UnattendedReject => ToolProfile::NoTools,
-        TurnPermissionPolicy::ReadOnly => match tool_profile {
-            ToolProfile::NoTools => ToolProfile::NoTools,
-            ToolProfile::ReadOnlyExplorer | ToolProfile::WriteWorker => {
-                ToolProfile::ReadOnlyExplorer
-            }
-        },
-        TurnPermissionPolicy::BotWorkspaceWrite
-        | TurnPermissionPolicy::Supervised
-        | TurnPermissionPolicy::WorkspaceAutoEdit
-        | TurnPermissionPolicy::FullBypass => tool_profile,
-    }
-}
-
-/// Resolves the structural tool profile for a session role.
-pub fn tool_profile_for_session_role(role: &str) -> ToolProfile {
-    match role.trim().to_ascii_lowercase().as_str() {
-        "orchestrator" | "pm" | "explorer" | "researcher" | "readonly" | "read-only" => {
-            ToolProfile::ReadOnlyExplorer
-        }
-        _ => ToolProfile::WriteWorker,
-    }
-}
-
 /// Returns `true` when `session` was initiated by an unattended background trigger rather than a human user.
 pub(crate) fn is_unattended_session(session: &SessionRecord) -> bool {
     if session.automation_run_id.is_some() {
@@ -281,31 +220,6 @@ pub fn effective_session_tool_profile(session: &SessionRecord) -> ToolProfile {
     effective_session_tool_profile_with_autonomy(session, &session.autonomy)
 }
 
-/// Lifecycle trace identifiers correlating provider invocations across `@bot` handoffs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InvocationTrace {
-    pub invocation_id: String,
-    pub parent_invocation_id: Option<String>,
-}
-
-impl InvocationTrace {
-    /// Creates a new root invocation trace with no parent.
-    pub fn root() -> Self {
-        Self {
-            invocation_id: uuid::Uuid::new_v4().to_string(),
-            parent_invocation_id: None,
-        }
-    }
-
-    /// Creates a child invocation trace linked to `parent_invocation_id`.
-    pub fn child(parent_invocation_id: impl Into<String>) -> Self {
-        Self {
-            invocation_id: uuid::Uuid::new_v4().to_string(),
-            parent_invocation_id: Some(parent_invocation_id.into()),
-        }
-    }
-}
-
 /// Built CLI arguments and extra environment variables for a provider turn invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliInvocation {
@@ -333,126 +247,10 @@ impl CliInvocation {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct CliRateLimitWindow {
-    pub window_id: String,
-    pub status: String,
-    pub used_percent: Option<f64>,
-    pub resets_at: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CliCacheMetrics {
-    pub api_request_count: Option<i64>,
-    pub last_context_tokens: Option<i64>,
-    pub peak_context_tokens: Option<i64>,
-    pub cache_write_5m_tokens: Option<i64>,
-    pub cache_write_1h_tokens: Option<i64>,
-    pub compact_boundary_seen: bool,
-    pub(crate) seen_message_ids: HashSet<String>,
-    pub(crate) assistant_message_usage: std::collections::HashMap<String, [i64; 5]>,
-    pub(crate) active_stream_message_ids: std::collections::HashMap<Option<String>, String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionCostTotal {
-    pub session_id: String,
-    pub span: SessionCostSpan,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionCostSpan {
-    SingleTurn,
-    NewSession,
-    ResumedSession,
-}
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct CliUsageSnapshot {
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub cache_read_tokens: i64,
-    pub cache_write_tokens: i64,
-    pub reasoning_tokens: i64,
-    pub reported_cost_usd: Option<f64>,
-    pub model: Option<String>,
-    pub rate_limits: Vec<CliRateLimitWindow>,
-    pub is_cumulative: bool,
-    pub codex_thread_id: Option<String>,
-    pub acp_session_id: Option<String>,
-    pub acp_is_resumed: bool,
-    pub session_cost_total: Option<SessionCostTotal>,
-    pub usage_observed: bool,
-    pub cache_metrics: Option<Box<CliCacheMetrics>>,
-}
-
-impl CliUsageSnapshot {
-    pub fn cache_metrics_mut(&mut self) -> &mut CliCacheMetrics {
-        self.cache_metrics
-            .get_or_insert_with(|| Box::new(CliCacheMetrics::default()))
-    }
-
-    pub fn api_request_count(&self) -> Option<i64> {
-        self.cache_metrics
-            .as_deref()
-            .and_then(|m| m.api_request_count)
-    }
-
-    pub fn last_context_tokens(&self) -> Option<i64> {
-        self.cache_metrics
-            .as_deref()
-            .and_then(|m| m.last_context_tokens)
-    }
-
-    pub fn peak_context_tokens(&self) -> Option<i64> {
-        self.cache_metrics
-            .as_deref()
-            .and_then(|m| m.peak_context_tokens)
-    }
-
-    pub fn cache_write_5m_tokens(&self) -> Option<i64> {
-        self.cache_metrics
-            .as_deref()
-            .and_then(|m| m.cache_write_5m_tokens)
-    }
-
-    pub fn cache_write_1h_tokens(&self) -> Option<i64> {
-        self.cache_metrics
-            .as_deref()
-            .and_then(|m| m.cache_write_1h_tokens)
-    }
-
-    pub fn compact_boundary_seen(&self) -> bool {
-        self.cache_metrics
-            .as_deref()
-            .is_some_and(|m| m.compact_boundary_seen)
-    }
-
-    pub fn has_tokens(&self) -> bool {
-        self.input_tokens > 0
-            || self.output_tokens > 0
-            || self.cache_read_tokens > 0
-            || self.cache_write_tokens > 0
-            || self.reasoning_tokens > 0
-    }
-
-    pub fn has_usage(&self) -> bool {
-        self.has_tokens() || self.reported_cost_usd.is_some() || self.usage_observed
-    }
-}
-
-/// Parsed assistant text, optional resume token, and structured tool/skill activity extracted from provider CLI stdout.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedCliOutput {
-    pub text: String,
-    pub resume_token: Option<String>,
-    pub tool_events: Vec<Value>,
-}
-
 /// Parameters required to execute a session turn asynchronously via a provider CLI.
 pub struct SpawnTurnParams {
     pub db: Arc<DeskDb>,
-    pub state: Arc<Batch3State>,
+    pub state: Arc<SessionRuntimeState>,
     pub realtime: Arc<Batch4State>,
     pub data_dir: PathBuf,
     pub session: SessionRecord,
@@ -461,7 +259,48 @@ pub struct SpawnTurnParams {
     pub prompt: String,
     pub attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
     pub is_queued_recovery: bool,
-    pub turn_wake: Option<crate::orchestration::role_wake::TurnWake>,
+    pub turn_wake: Option<crate::turn_wake::TurnWake>,
+}
+
+pub trait PmTurnHandle: Send + Sync {
+    fn pm_swarm_attachment(&self) -> crate::providers::PmSwarmMcpAttachment;
+}
+
+pub type PmTurnStarter =
+    for<'a> fn(
+        &'a Arc<SessionRuntimeState>,
+        &'a Arc<DeskDb>,
+        &'a Arc<Batch4State>,
+        &'a Path,
+        crate::role_turn_types::PmTurnSpec<'a>,
+    ) -> Pin<Box<dyn Future<Output = Option<Box<dyn PmTurnHandle>>> + Send + 'a>>;
+
+pub(crate) trait SessionTurnHost {
+    fn home_counter_line(&self) -> Option<String>;
+    fn start_pm_turn(
+        &self,
+        db: &Arc<DeskDb>,
+        realtime: &Arc<Batch4State>,
+        data_dir: &Path,
+        spec: crate::role_turn_types::PmTurnSpec<'_>,
+    ) -> impl Future<Output = Option<Box<dyn PmTurnHandle>>> + Send;
+}
+
+impl SessionTurnHost for Arc<SessionRuntimeState> {
+    fn home_counter_line(&self) -> Option<String> {
+        crate::session_extensions::home_counter_line(self.orchestration())
+    }
+
+    async fn start_pm_turn(
+        &self,
+        db: &Arc<DeskDb>,
+        realtime: &Arc<Batch4State>,
+        data_dir: &Path,
+        spec: crate::role_turn_types::PmTurnSpec<'_>,
+    ) -> Option<Box<dyn PmTurnHandle>> {
+        let start = self.pm_turn_starter.get()?;
+        start(self, db, realtime, data_dir, spec).await
+    }
 }
 
 /// Probes an installed provider CLI binary in enriched `PATH` directories without reading `AFDESK_TEST_PROVIDER_BIN`.
@@ -476,6 +315,7 @@ pub fn probe_installed_provider_binary(
 }
 
 /// Resolves a provider CLI binary using `AFDESK_TEST_PROVIDER_BIN` first, then the enriched `PATH` directories.
+#[cfg(any(test, feature = "test-support"))]
 pub fn resolve_provider_binary(
     provider: &str,
     home_dir: Option<&Path>,
@@ -487,6 +327,7 @@ pub fn resolve_provider_binary(
 }
 
 /// Resolves a provider CLI binary using `AFDESK_TEST_PROVIDER_BIN` first, then `PATH` and explicit system directories.
+#[cfg(any(test, feature = "test-support"))]
 pub fn resolve_provider_binary_with_system_dirs(
     provider: &str,
     home_dir: Option<&Path>,
@@ -549,8 +390,8 @@ const AGENTFLOW_NAMING_INSTRUCTION: &str = "Always refer to the platform and its
 
 #[cfg(test)]
 use crate::providers::claude::CLAUDE_SESSION_ISOLATION_ARGS;
-#[cfg(test)]
-use crate::providers::codex::CODEX_SESSION_ISOLATION_ARGS;
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::providers::codex::CODEX_SESSION_ISOLATION_ARGS;
 
 /// Formats a cache-friendly UTC calendar date line at day granularity (`Current UTC date: YYYY-MM-DD.`).
 pub fn format_utc_date_instruction(date: chrono::NaiveDate) -> String {
@@ -717,7 +558,7 @@ fn parse_session_mode_and_lens_from_record(
     Ok((mode, lens))
 }
 
-pub(crate) fn is_everyday_session_record(session: &SessionRecord) -> bool {
+pub fn is_everyday_session_record(session: &SessionRecord) -> bool {
     parse_session_mode_and_lens_from_record(session)
         .ok()
         .is_some_and(|(mode, _)| mode.is_some_and(SessionModeKind::is_everyday))
@@ -830,13 +671,11 @@ pub fn format_session_turn_context_for_date(
                 None => format!("[Turn Context]\n{date}"),
             })
         }
-        "orchestrator" => Some(
-            crate::orchestration::home_binding::format_home_turn_context(
-                utc_date,
-                project_names,
-                host_counter,
-            ),
-        ),
+        "orchestrator" => Some(crate::home_text::format_home_turn_context(
+            utc_date,
+            project_names,
+            host_counter,
+        )),
         _ => None,
     }
 }
@@ -1587,6 +1426,7 @@ pub enum SessionReseedReason {
     PriorTurnPoisoned,
     AccountChanged,
     OneShotQuoteIsolation,
+    IdleCacheExpired,
 }
 
 /// Outcome of evaluating whether a session turn should keep `--resume` or reseed cleanly.
@@ -1955,43 +1795,7 @@ pub fn resolve_workflow_step_invocation(
     (resolved, invocation)
 }
 
-const MAX_TOOL_EVENTS_PER_OUTPUT: usize = 32;
-const MAX_TOOL_EVENT_DETAIL_CHARS: usize = 120;
-
-fn sanitize_activity_text(raw: &str, max_chars: usize) -> String {
-    let redacted = redact_sensitive_text_untruncated(raw);
-    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_utf8_chars(&collapsed, max_chars).to_owned()
-}
-
-pub(crate) fn push_activity_event(out: &mut Vec<Value>, kind: &str, name: &str, detail: &str) {
-    if out.len() >= MAX_TOOL_EVENTS_PER_OUTPUT {
-        return;
-    }
-    let clean_kind = match kind {
-        "skill" => "skill",
-        "bot" => "bot",
-        _ => "tool",
-    };
-    let clean_name = sanitize_activity_text(name, MAX_TOOL_EVENT_DETAIL_CHARS);
-    if clean_name.is_empty() {
-        return;
-    }
-    let clean_detail = sanitize_activity_text(detail, MAX_TOOL_EVENT_DETAIL_CHARS);
-    let entry = json!({
-        "tool": clean_name,
-        "status": "done",
-        "kind": clean_kind,
-        "name": clean_name,
-        "detail": clean_detail,
-        "summary": clean_detail,
-    });
-    if !out.contains(&entry) {
-        out.push(entry);
-    }
-}
-
-pub(crate) fn merge_activity_events(target: &mut Vec<Value>, incoming: &[Value]) {
+pub fn merge_activity_events(target: &mut Vec<Value>, incoming: &[Value]) {
     for item in incoming {
         let Some(name) = item
             .get("name")
@@ -2010,195 +1814,6 @@ pub(crate) fn merge_activity_events(target: &mut Vec<Value>, incoming: &[Value])
     }
 }
 
-pub(crate) fn summarize_tool_input(input: Option<&Value>) -> String {
-    let Some(val) = input else {
-        return String::new();
-    };
-    if let Some(s) = val.as_str() {
-        return sanitize_activity_text(s, MAX_TOOL_EVENT_DETAIL_CHARS);
-    }
-    if let Some(obj) = val.as_object() {
-        for key in [
-            "command",
-            "cmd",
-            "query",
-            "file_path",
-            "path",
-            "pattern",
-            "url",
-            "skill",
-            "tool",
-            "prompt",
-        ] {
-            if let Some(text) = obj.get(key).and_then(Value::as_str)
-                && !text.trim().is_empty()
-            {
-                return sanitize_activity_text(text, MAX_TOOL_EVENT_DETAIL_CHARS);
-            }
-        }
-        if let Some(first_path) = obj
-            .get("changes")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(|c| c.get("path"))
-            .and_then(Value::as_str)
-        {
-            return sanitize_activity_text(first_path, MAX_TOOL_EVENT_DETAIL_CHARS);
-        }
-    }
-    String::new()
-}
-
-pub(crate) fn extract_preformatted_activity_events(val: &Value, out: &mut Vec<Value>) {
-    let Some(arr) = val
-        .get("toolEvents")
-        .or_else(|| val.get("tool_events"))
-        .and_then(Value::as_array)
-    else {
-        return;
-    };
-    for item in arr {
-        let Some(name) = item
-            .get("name")
-            .or_else(|| item.get("tool"))
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
-        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("tool");
-        let detail = item.get("detail").and_then(Value::as_str).unwrap_or("");
-        push_activity_event(out, kind, name, detail);
-    }
-}
-
-fn extract_tool_entry_from_object(obj: &Value, out: &mut Vec<Value>) {
-    let name = obj
-        .get("name")
-        .or_else(|| obj.get("tool"))
-        .or_else(|| obj.get("toolName"))
-        .or_else(|| obj.get("function").and_then(|func| func.get("name")))
-        .and_then(Value::as_str);
-    let Some(name) = name else {
-        return;
-    };
-    let input = obj
-        .get("input")
-        .or_else(|| obj.get("arguments"))
-        .or_else(|| obj.get("args"))
-        .or_else(|| obj.get("function").and_then(|func| func.get("arguments")));
-    if name.eq_ignore_ascii_case("Skill") {
-        let skill_name = input
-            .and_then(|i| i.get("skill").or_else(|| i.get("name")))
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(name);
-        let detail = input
-            .and_then(|i| i.get("args"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        push_activity_event(out, "skill", skill_name, detail);
-    } else {
-        push_activity_event(out, "tool", name, &summarize_tool_input(input));
-    }
-}
-
-pub(crate) fn extract_claude_or_agy_tool_events(val: &Value, out: &mut Vec<Value>, depth: usize) {
-    if depth >= 6 || out.len() >= MAX_TOOL_EVENTS_PER_OUTPUT {
-        return;
-    }
-    match val {
-        Value::Array(items) => {
-            for item in items {
-                extract_claude_or_agy_tool_events(item, out, depth + 1);
-            }
-        }
-        Value::Object(map) => {
-            extract_preformatted_activity_events(val, out);
-            if matches!(
-                map.get("type").and_then(Value::as_str),
-                Some("tool_use" | "tool_call" | "function_call")
-            ) {
-                extract_tool_entry_from_object(val, out);
-            }
-            for list_key in ["tool_calls", "toolCalls", "tools", "tool_uses", "toolUses"] {
-                if list_key == "tools" && (val["type"] == "system" || val["subtype"] == "init") {
-                    continue;
-                }
-                if let Some(Value::Array(entries)) = map.get(list_key) {
-                    for entry in entries {
-                        if let Some(name) = entry.as_str() {
-                            push_activity_event(out, "tool", name, "");
-                        } else if entry.is_object() {
-                            extract_tool_entry_from_object(entry, out);
-                        }
-                    }
-                }
-            }
-            for child_key in [
-                "content",
-                "message",
-                "messages",
-                "result",
-                "response",
-                "parts",
-                "candidates",
-            ] {
-                if let Some(child) = map.get(child_key) {
-                    extract_claude_or_agy_tool_events(child, out, depth + 1);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-pub(crate) fn extract_codex_item_tool_event(item: &Value, out: &mut Vec<Value>) {
-    match item.get("type").and_then(Value::as_str) {
-        Some("command_execution") => {
-            let detail = item.get("command").and_then(Value::as_str).unwrap_or("");
-            push_activity_event(out, "tool", "command_execution", detail);
-        }
-        Some("mcp_tool_call") => {
-            let name = item
-                .get("tool")
-                .or_else(|| item.get("name"))
-                .or_else(|| item.get("toolName"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("mcp_tool_call");
-            let detail = item
-                .get("server")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    summarize_tool_input(item.get("arguments").or_else(|| item.get("input")))
-                });
-            push_activity_event(out, "tool", name, &detail);
-        }
-        Some("web_search") => {
-            let detail = item.get("query").and_then(Value::as_str).unwrap_or("");
-            push_activity_event(out, "tool", "web_search", detail);
-        }
-        Some("file_change") => {
-            if let Some(changes) = item.get("changes").and_then(Value::as_array) {
-                for change in changes {
-                    if out.len() >= MAX_TOOL_EVENTS_PER_OUTPUT {
-                        break;
-                    }
-                    if let Some(path) = change.get("path").and_then(Value::as_str) {
-                        push_activity_event(out, "tool", "file_change", path);
-                    }
-                }
-            }
-        }
-        Some("tool_call" | "function_call" | "tool_use" | "custom_tool_call") => {
-            extract_tool_entry_from_object(item, out);
-        }
-        _ => {}
-    }
-}
-
 /// Extracts assistant message text, optional resume token, and structured activity events from provider stdout.
 pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
     match SupportedProvider::from_id(provider).map(SupportedProvider::stream_dialect) {
@@ -2214,704 +1829,11 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
     }
 }
 
-fn parse_resets_at_value(val: Option<&Value>) -> Option<String> {
-    let val = val?;
-    if let Some(s) = val.as_str() {
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        if let Ok(num) = trimmed.parse::<f64>()
-            && num.is_finite()
-            && num > 0.0
-        {
-            return unix_to_rfc3339(num);
-        }
-        return Some(trimmed.to_string());
-    }
-    if let Some(num) = val.as_f64()
-        && num.is_finite()
-        && num > 0.0
-    {
-        return unix_to_rfc3339(num);
-    }
-    None
-}
-
-fn unix_to_rfc3339(raw: f64) -> Option<String> {
-    let millis = if raw >= 10_000_000_000.0 {
-        raw.round() as i64
-    } else {
-        (raw * 1000.0).round() as i64
-    };
-    chrono::DateTime::from_timestamp_millis(millis)
-        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-}
-
-fn normalize_claude_window_id(raw: &str) -> String {
-    match raw.trim() {
-        "five_hour" => "5h".to_string(),
-        "seven_day" => "weekly".to_string(),
-        "seven_day_opus" => "weekly-opus".to_string(),
-        "seven_day_sonnet" => "weekly-sonnet".to_string(),
-        "" => "unknown".to_string(),
-        other => other.to_string(),
-    }
-}
-
-fn normalize_codex_window_id(window_minutes: Option<i64>, fallback: &str) -> String {
-    match window_minutes {
-        Some(300) => "5h".to_string(),
-        Some(10_080) => "weekly".to_string(),
-        Some(m) if m > 0 && m % 1440 == 0 => format!("{}d", m / 1440),
-        Some(m) if m > 0 && m % 60 == 0 => format!("{}h", m / 60),
-        Some(m) if m > 0 => format!("{m}m"),
-        _ => fallback.to_string(),
-    }
-}
-
-fn normalize_rate_limit_status(
-    raw: Option<&str>,
-    used_percent: Option<f64>,
-    reached: bool,
-) -> String {
-    if reached {
-        return "limited".into();
-    }
-    if let Some(status) = raw.map(str::trim).filter(|s| !s.is_empty()) {
-        return match status.to_ascii_lowercase().as_str() {
-            "rejected" | "limited" => "limited".to_string(),
-            "allowed_warning" | "warning" => "warning".to_string(),
-            "allowed" | "ok" => "ok".to_string(),
-            other => other.to_string(),
-        };
-    }
-    if used_percent.is_some_and(|p| p >= 100.0) {
-        "limited".to_string()
-    } else if used_percent.is_some_and(|p| p >= 80.0) {
-        "warning".to_string()
-    } else {
-        "ok".to_string()
-    }
-}
-
-pub(crate) fn upsert_rate_limit_entry(
-    out: &mut Vec<CliRateLimitWindow>,
-    entry: CliRateLimitWindow,
-) {
-    if let Some(existing) = out.iter_mut().find(|w| w.window_id == entry.window_id) {
-        *existing = entry;
-    } else {
-        out.push(entry);
-    }
-}
-
-fn extract_rate_limit_used_percent(value: &Value, scale_unit_utilization: bool) -> Option<f64> {
-    if let Some(used) = json_f64(
-        value,
-        &[
-            "used_percent",
-            "usedPercent",
-            "used_percentage",
-            "usedPercentage",
-        ],
-    )
-    .filter(|v| v.is_finite())
-    {
-        return Some(used.clamp(0.0, 100.0));
-    }
-    if let Some(util) = json_f64(value, &["utilization"]).filter(|v| v.is_finite()) {
-        let pct = if scale_unit_utilization && (0.0..=1.0).contains(&util) {
-            util * 100.0
-        } else {
-            util
-        };
-        return Some(pct.clamp(0.0, 100.0));
-    }
-    json_f64(
-        value,
-        &[
-            "remaining_percent",
-            "remainingPercent",
-            "remaining_percentage",
-            "remainingPercentage",
-        ],
-    )
-    .filter(|v| v.is_finite())
-    .map(|rem| (100.0 - rem).clamp(0.0, 100.0))
-}
-
-fn parse_claude_rate_limit_info(info: &Value, out: &mut Vec<CliRateLimitWindow>) {
-    let Some(obj) = info.as_object() else {
-        return;
-    };
-    let explicit_id = non_empty_trimmed(info.get("rateLimitType"))
-        .or_else(|| non_empty_trimmed(info.get("rate_limit_type")))
-        .or_else(|| non_empty_trimmed(info.get("window_id")))
-        .or_else(|| non_empty_trimmed(info.get("windowId")))
-        .or_else(|| non_empty_trimmed(info.get("id")));
-    if explicit_id.is_none()
-        && [
-            "five_hour",
-            "seven_day",
-            "seven_day_opus",
-            "seven_day_sonnet",
-        ]
-        .iter()
-        .any(|k| obj.get(*k).is_some_and(Value::is_object))
-    {
-        parse_generic_rate_limits_with_scale(info, out, true);
-        return;
-    }
-    let raw_id = explicit_id.unwrap_or_else(|| "unknown".to_string());
-    let window_id = normalize_claude_window_id(&raw_id);
-    let used_percent = extract_rate_limit_used_percent(info, true);
-    let raw_status = non_empty_trimmed(info.get("status"));
-    let status = normalize_rate_limit_status(raw_status.as_deref(), used_percent, false);
-    let resets_at = parse_resets_at_value(info.get("resetsAt").or_else(|| info.get("resets_at")));
-    upsert_rate_limit_entry(
-        out,
-        CliRateLimitWindow {
-            window_id,
-            status,
-            used_percent,
-            resets_at,
-        },
-    );
-}
-
-pub(crate) fn parse_generic_rate_limits(container: &Value, out: &mut Vec<CliRateLimitWindow>) {
-    parse_generic_rate_limits_with_scale(container, out, false);
-}
-
-fn parse_generic_rate_limits_with_scale(
-    container: &Value,
-    out: &mut Vec<CliRateLimitWindow>,
-    scale_unit_utilization: bool,
-) {
-    if let Some(arr) = container.as_array() {
-        for item in arr {
-            if let Some(win_id) = non_empty_trimmed(item.get("window_id"))
-                .or_else(|| non_empty_trimmed(item.get("windowId")))
-                .or_else(|| non_empty_trimmed(item.get("id")))
-            {
-                let used_percent = extract_rate_limit_used_percent(item, true);
-                let raw_status = non_empty_trimmed(item.get("status"));
-                let status =
-                    normalize_rate_limit_status(raw_status.as_deref(), used_percent, false);
-                let resets_at =
-                    parse_resets_at_value(item.get("resets_at").or_else(|| item.get("resetsAt")));
-                upsert_rate_limit_entry(
-                    out,
-                    CliRateLimitWindow {
-                        window_id: normalize_claude_window_id(&win_id),
-                        status,
-                        used_percent,
-                        resets_at,
-                    },
-                );
-            }
-        }
-        return;
-    }
-
-    let Some(obj) = container.as_object() else {
-        return;
-    };
-    let reached = obj
-        .get("rate_limit_reached_type")
-        .or_else(|| obj.get("rateLimitReachedType"));
-    if reached.and_then(Value::as_str).is_some_and(|r| {
-        !matches!(r, "primary" | "secondary") || !obj.get(r).is_some_and(Value::is_object)
-    }) || obj.get("spendControlReached").and_then(Value::as_bool) == Some(true)
-    {
-        upsert_rate_limit_entry(
-            out,
-            CliRateLimitWindow {
-                window_id: "account".into(),
-                status: "restricted".into(),
-                used_percent: None,
-                resets_at: None,
-            },
-        );
-    }
-    for slot in ["primary", "secondary"] {
-        if let Some(w) = obj.get(slot).filter(|v| v.is_object()) {
-            let used_percent = extract_rate_limit_used_percent(w, scale_unit_utilization);
-            let window_minutes = json_i64(
-                w,
-                &[
-                    "window_minutes",
-                    "windowDurationMins",
-                    "window_duration_mins",
-                ],
-            );
-            let window_id = non_empty_trimmed(w.get("window_id"))
-                .or_else(|| non_empty_trimmed(w.get("windowId")))
-                .or_else(|| non_empty_trimmed(w.get("id")))
-                .unwrap_or_else(|| normalize_codex_window_id(window_minutes, slot));
-            let raw_status = non_empty_trimmed(w.get("status"));
-            let status = normalize_rate_limit_status(
-                raw_status.as_deref(),
-                used_percent,
-                reached.and_then(Value::as_str) == Some(slot),
-            );
-            let resets_at = parse_resets_at_value(w.get("resets_at").or_else(|| w.get("resetsAt")));
-            upsert_rate_limit_entry(
-                out,
-                CliRateLimitWindow {
-                    window_id,
-                    status,
-                    used_percent,
-                    resets_at,
-                },
-            );
-        }
-    }
-    for (key, mapped) in [
-        ("five_hour", "5h"),
-        ("seven_day", "weekly"),
-        ("seven_day_opus", "weekly-opus"),
-        ("seven_day_sonnet", "weekly-sonnet"),
-    ] {
-        if let Some(w) = obj.get(key).filter(|v| v.is_object()) {
-            let used_percent = extract_rate_limit_used_percent(w, scale_unit_utilization);
-            let raw_status = non_empty_trimmed(w.get("status"));
-            let status = normalize_rate_limit_status(raw_status.as_deref(), used_percent, false);
-            let resets_at = parse_resets_at_value(w.get("resets_at").or_else(|| w.get("resetsAt")));
-            upsert_rate_limit_entry(
-                out,
-                CliRateLimitWindow {
-                    window_id: mapped.to_string(),
-                    status,
-                    used_percent,
-                    resets_at,
-                },
-            );
-        }
-    }
-}
-
-pub(crate) fn collect_rate_limits_from_value(val: &Value, out: &mut Vec<CliRateLimitWindow>) {
-    if let Some(info) = val.get("rate_limit_info") {
-        parse_claude_rate_limit_info(info, out);
-    } else if val.get("type").and_then(Value::as_str) == Some("rate_limit_event") {
-        parse_claude_rate_limit_info(val, out);
-    }
-    if let Some(events) = val.get("rate_limit_events").and_then(Value::as_array) {
-        for ev in events {
-            collect_rate_limits_from_value(ev, out);
-        }
-    }
-    for container in [
-        Some(val),
-        val.get("payload"),
-        val.get("msg"),
-        val.get("info"),
-        val.get("params")
-            .filter(|_| val["method"] == "account/rateLimits/updated"),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        crate::providers::codex::collect_codex_rate_limits(container, out);
-    }
-}
-
 pub fn extract_cli_usage_snapshot(provider: &str, stdout: &str) -> Option<CliUsageSnapshot> {
     match SupportedProvider::from_id(provider).map(SupportedProvider::stream_dialect) {
         Ok(Some(dialect)) => drivers::extract_usage_for_dialect(dialect, stdout),
         Ok(None) => extract_agy_usage_snapshot(stdout),
         Err(_) => None,
-    }
-}
-
-fn extract_direct_json_error_message(val: &Value) -> Option<String> {
-    non_empty_trimmed(val.get("result"))
-        .or_else(|| {
-            val.get("error")
-                .and_then(|e| non_empty_trimmed(e.get("message")))
-        })
-        .or_else(|| non_empty_trimmed(val.get("error")))
-        .or_else(|| non_empty_trimmed(val.get("message")))
-        .or_else(|| {
-            val.get("error")
-                .and_then(|e| e.get("error"))
-                .and_then(|e| non_empty_trimmed(e.get("message")))
-        })
-        .or_else(|| non_empty_trimmed(val.get("detail")))
-        .or_else(|| non_empty_trimmed(val.get("error_description")))
-}
-
-fn unwrap_embedded_json_object(raw: &str) -> Option<(Option<String>, Value)> {
-    let trimmed = raw.trim();
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    if start >= end {
-        return None;
-    }
-    let nested = serde_json::from_str::<Value>(&trimmed[start..=end]).ok()?;
-    if !nested.is_object() {
-        return None;
-    }
-    let prefix = trimmed[..start].trim().trim_end_matches(':').trim();
-    let prefix_opt = (!prefix.is_empty()).then(|| prefix.to_string());
-    Some((prefix_opt, nested))
-}
-
-fn strip_embedded_json_message(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if let Some((prefix_opt, nested)) = unwrap_embedded_json_object(trimmed) {
-        if let Some(inner) = extract_direct_json_error_message(&nested) {
-            return strip_embedded_json_message(&inner).or(prefix_opt);
-        }
-        return prefix_opt;
-    }
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
-fn extract_clean_json_error_message(val: &Value) -> Option<String> {
-    let raw = extract_direct_json_error_message(val)?;
-    strip_embedded_json_message(&raw)
-}
-
-fn find_structured_error_object(raw: &str) -> Option<Value> {
-    let objects = parse_json_objects_rev(raw);
-    if let Some(with_msg) = objects.iter().find(|obj| {
-        json_object_has_error_signal(obj) && extract_clean_json_error_message(obj).is_some()
-    }) {
-        return Some(with_msg.clone());
-    }
-    objects.into_iter().find(json_object_has_error_signal)
-}
-
-fn collect_error_tags(val: &Value) -> Vec<String> {
-    let candidates = [
-        val.get("api_error"),
-        val.get("api_error_type"),
-        val.get("code"),
-        val.get("error").and_then(|e| e.get("type")),
-        val.get("error").and_then(|e| e.get("code")),
-    ];
-    candidates
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-fn extract_http_status_code(val: &Value) -> Option<i64> {
-    val.get("api_error_status")
-        .and_then(Value::as_i64)
-        .or_else(|| val.get("status").and_then(Value::as_i64))
-        .or_else(|| {
-            val.get("error")
-                .and_then(|e| e.get("status"))
-                .and_then(Value::as_i64)
-        })
-        .or_else(|| {
-            val.get("error")
-                .and_then(|e| e.get("code"))
-                .and_then(Value::as_i64)
-        })
-}
-
-pub(crate) fn text_indicates_rate_limit(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("usage limit")
-        || lower.contains("hit your limit")
-        || lower.contains("rate limit")
-        || lower.contains("rate_limit")
-        || lower.contains("usage_limit_reached")
-        || lower.contains("weekly limit")
-        || lower.contains("quota exceeded")
-        || lower.contains("too many requests")
-        || lower.contains("http 429")
-        || lower.contains("status 429")
-        || lower.contains("status: 429")
-        || lower.contains("error: 429")
-        || lower.contains("error 429")
-}
-
-pub(crate) fn text_indicates_auth_error(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("failed to authenticate")
-        || lower.contains("oauth session expired")
-        || lower.contains("session expired")
-        || lower.contains("session has expired")
-        || lower.contains("could not be refreshed")
-        || lower.contains("invalid_grant")
-        || lower.contains("re-authenticate")
-        || lower.contains("reauthenticate")
-        || lower.contains("not logged in")
-        || lower.contains("please log in")
-        || lower.contains("please login")
-        || lower.contains("login required")
-        || lower.contains("authentication expired")
-        || lower.contains("auth expired")
-        || lower.contains("credentials expired")
-        || lower.contains("refresh token revoked")
-        || lower.contains("invalid api key")
-        || lower.contains("invalid x-api-key")
-        || lower.contains("token expired")
-        || lower.contains("expired token")
-        || lower.contains("unauthenticated")
-        || lower.contains("not authenticated")
-}
-
-pub(crate) fn text_indicates_unsupported_model(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("model is not supported")
-        || lower.contains("not supported when using codex")
-        || lower.contains("unsupported model")
-        || lower.contains("unsupported_model")
-        || lower.contains("model_not_found")
-        || lower.contains("model not found")
-        || lower.contains("does not exist or you do not have access")
-}
-
-pub(crate) fn text_indicates_context_full(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("prompt is too long")
-        || lower.contains("blocking_limit")
-        || lower.contains("context_length_exceeded")
-        || lower.contains("context length exceeded")
-        || lower.contains("maximum context length")
-        || lower.contains("exceeds the context window")
-        || lower.contains("exceeded the context window")
-        || lower.contains("context window exceeded")
-        || lower.contains("context window limit")
-        || lower.contains("input is too long")
-        || lower.contains("prompt is too large")
-        || lower.contains("too many tokens")
-}
-
-fn provider_display_label(provider: &str) -> &str {
-    if let Ok(official) = SupportedProvider::from_id(provider) {
-        return official.descriptor().display_name;
-    }
-    let trimmed = provider.trim();
-    if trimmed.is_empty() { "CLI" } else { trimmed }
-}
-
-fn provider_switch_alternatives(provider: &str) -> String {
-    let current = SupportedProvider::from_id(provider).ok();
-    SupportedProvider::ALL
-        .into_iter()
-        .filter(|p| Some(*p) != current)
-        .map(SupportedProvider::id)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn provider_login_hint(provider: &str) -> Option<&'static str> {
-    SupportedProvider::from_id(provider).map_or(Some("CLI 로그인"), |p| {
-        p.descriptor().setup.sign_in_command()
-    })
-}
-
-pub(crate) fn format_usage_limit_message(provider: &str, human_reason: &str) -> String {
-    let label = provider_display_label(provider);
-    let alts = provider_switch_alternatives(provider);
-    format!(
-        "{label} 사용 한도에 도달했습니다: {human_reason}\n하단 모델 선택에서 다른 프로바이더({alts})나 계정으로 전환해 이어서 진행할 수 있습니다."
-    )
-}
-
-pub(crate) fn format_auth_required_message(provider: &str, human_reason: &str) -> String {
-    let label = provider_display_label(provider);
-    let Some(login_hint) = provider_login_hint(provider) else {
-        return format!(
-            "{label} 인증이 필요합니다: {human_reason}\n이 프로바이더는 로그인 명령이 없습니다. 모델 서버의 인증 설정을 확인한 뒤 다시 시도해주세요."
-        );
-    };
-    format!(
-        "{label} 인증이 필요합니다: {human_reason}\n터미널에서 `{login_hint}` 실행 또는 설정에서 로그인한 뒤 다시 시도해주세요."
-    )
-}
-
-pub(crate) fn format_unsupported_model_message(provider: &str, human_reason: &str) -> String {
-    let label = provider_display_label(provider);
-    format!(
-        "{label}에서 선택한 모델이 지원되지 않습니다: {human_reason}\n하단 모델 선택이나 봇 설정에서 기본값 또는 지원 모델로 변경한 뒤 다시 시도해주세요."
-    )
-}
-
-pub(crate) fn format_context_full_message(provider: &str, human_reason: &str) -> String {
-    let label = provider_display_label(provider);
-    format!(
-        "{label} 컨텍스트 한도에 도달했습니다: {human_reason}\n이전 대화 연결을 초기화했으므로 다음 턴에서 요약된 문맥으로 이어서 진행됩니다."
-    )
-}
-
-fn reset_hint(text: &str) -> Option<String> {
-    let hint = text.lines().next()?.trim();
-    if hint.is_empty() || hint.chars().count() > 120 {
-        return None;
-    }
-    Some(redact_sensitive_text_untruncated(hint))
-}
-
-fn structured_reset_hint(error: &Value) -> Option<String> {
-    [error, &error["error"]]
-        .into_iter()
-        .flat_map(|value| [value.get("resetsAt"), value.get("resets_at")])
-        .flatten()
-        .filter_map(Value::as_str)
-        .find_map(reset_hint)
-}
-
-#[derive(Debug)]
-pub(crate) struct CliTurnError {
-    pub(crate) code: &'static str,
-    pub(crate) message: String,
-    pub(crate) resets_at: Option<String>,
-    pub(crate) usage: Option<Box<CliUsageSnapshot>>,
-}
-
-impl CliTurnError {
-    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            resets_at: None,
-            usage: None,
-        }
-    }
-
-    fn with_reset_hint(mut self, resets_at: Option<String>) -> Self {
-        if self.code == "usage_limit_reached" {
-            self.resets_at = resets_at.or(self.resets_at);
-        }
-        self
-    }
-}
-
-fn classify_error_from_parts(
-    provider: &str,
-    human_reason: Option<String>,
-    raw_hint: Option<&str>,
-    status_code: Option<i64>,
-    tags: &[String],
-    fallback_code: &'static str,
-    allow_unsupported_model_text: bool,
-) -> CliTurnError {
-    let is_rate_limit = status_code == Some(429)
-        || tags.iter().any(|t| {
-            t == "usage_limit_reached"
-                || t.contains("rate_limit")
-                || t.contains("quota")
-                || t == "too_many_requests"
-        })
-        || raw_hint.is_some_and(text_indicates_rate_limit)
-        || human_reason
-            .as_deref()
-            .is_some_and(text_indicates_rate_limit);
-
-    if is_rate_limit {
-        let reason =
-            human_reason.unwrap_or_else(|| "요청 또는 사용량 한도를 초과했습니다".to_string());
-        let msg = format_usage_limit_message(provider, &reason);
-        return CliTurnError {
-            code: "usage_limit_reached",
-            message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
-            resets_at: reason
-                .split_once(" · resets ")
-                .and_then(|(_, hint)| reset_hint(hint)),
-            usage: None,
-        };
-    }
-
-    if let Some(classified) = crate::account_auth_runtime::classify_cli_failure(
-        status_code.and_then(|v| u16::try_from(v).ok()),
-        tags,
-        raw_hint,
-        human_reason.as_deref(),
-        false,
-    ) {
-        let reason = human_reason.unwrap_or_else(|| classified.message_prefix.to_string());
-        let msg = if classified.code == "auth_required" {
-            format_auth_required_message(provider, &reason)
-        } else {
-            format!("{} ({reason})", classified.message_prefix)
-        };
-        return CliTurnError {
-            code: classified.code,
-            message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
-            resets_at: None,
-            usage: None,
-        };
-    }
-
-    let is_explicit_auth = raw_hint.is_some_and(text_indicates_auth_error)
-        || human_reason
-            .as_deref()
-            .is_some_and(text_indicates_auth_error);
-
-    if is_explicit_auth {
-        let reason =
-            human_reason.unwrap_or_else(|| "인증이 만료되었거나 로그인이 필요합니다".to_string());
-        let msg = format_auth_required_message(provider, &reason);
-        return CliTurnError {
-            code: "auth_required",
-            message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
-            resets_at: None,
-            usage: None,
-        };
-    }
-
-    let is_unsupported_model = tags.iter().any(|t| {
-        t == "unsupported_model" || t == "model_not_found" || t.contains("unsupported_model")
-    }) || (allow_unsupported_model_text
-        && (raw_hint.is_some_and(text_indicates_unsupported_model)
-            || human_reason
-                .as_deref()
-                .is_some_and(text_indicates_unsupported_model)));
-
-    if is_unsupported_model {
-        let reason = human_reason
-            .unwrap_or_else(|| "선택한 모델이 현재 계정/CLI에서 지원되지 않습니다".to_string());
-        let msg = format_unsupported_model_message(provider, &reason);
-        return CliTurnError {
-            code: "unsupported_model",
-            message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
-            resets_at: None,
-            usage: None,
-        };
-    }
-
-    let is_context_full = tags.iter().any(|t| {
-        t == "context_full"
-            || t == "context_length_exceeded"
-            || t == "blocking_limit"
-            || t.contains("context_length")
-            || t.contains("prompt_too_long")
-    }) || raw_hint.is_some_and(text_indicates_context_full)
-        || human_reason
-            .as_deref()
-            .is_some_and(text_indicates_context_full);
-
-    if is_context_full {
-        let reason = human_reason
-            .unwrap_or_else(|| "프롬프트 길이가 모델 컨텍스트 한도를 초과했습니다".to_string());
-        let msg = format_context_full_message(provider, &reason);
-        return CliTurnError {
-            code: "context_full",
-            message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
-            resets_at: None,
-            usage: None,
-        };
-    }
-
-    let label = provider_display_label(provider);
-    let reason = human_reason.unwrap_or_else(|| format!("{label} CLI 실행 중 오류가 발생했습니다"));
-    CliTurnError {
-        code: fallback_code,
-        message: truncate_utf8_chars(&reason, MAX_ERROR_MESSAGE_CHARS).to_string(),
-        resets_at: None,
-        usage: None,
     }
 }
 
@@ -2924,93 +1846,6 @@ pub fn extract_cli_error(
 ) -> (&'static str, String) {
     let error = classify_cli_turn_error(provider, stdout, stderr, exit_code);
     (error.code, error.message)
-}
-
-pub(crate) fn classify_cli_turn_error(
-    provider: &str,
-    stdout: &str,
-    stderr: &str,
-    exit_code: Option<i32>,
-) -> CliTurnError {
-    let structured = find_structured_error_object(stdout)
-        .map(|obj| (obj, stderr.trim()))
-        .or_else(|| find_structured_error_object(stderr).map(|obj| (obj, stdout.trim())));
-
-    if let Some((err_obj, alt_stream)) = structured {
-        let raw_direct = extract_direct_json_error_message(&err_obj);
-        let embedded = raw_direct.as_deref().and_then(unwrap_embedded_json_object);
-        let mut human_reason = extract_clean_json_error_message(&err_obj);
-        if human_reason.is_none()
-            && !alt_stream.is_empty()
-            && parse_json_objects_rev(alt_stream).is_empty()
-        {
-            human_reason = strip_embedded_json_message(alt_stream);
-        }
-
-        let status_code = extract_http_status_code(&err_obj).or_else(|| {
-            embedded
-                .as_ref()
-                .and_then(|(_, nested)| extract_http_status_code(nested))
-        });
-        let mut tags = collect_error_tags(&err_obj);
-        if let Some((_, nested)) = &embedded {
-            tags.extend(collect_error_tags(nested));
-        }
-
-        let resets_at = structured_reset_hint(&err_obj).or_else(|| {
-            embedded
-                .as_ref()
-                .and_then(|(_, nested)| structured_reset_hint(nested))
-        });
-        return classify_error_from_parts(
-            provider,
-            human_reason,
-            raw_direct.as_deref(),
-            status_code,
-            &tags,
-            "cli_error",
-            true,
-        )
-        .with_reset_hint(resets_at);
-    }
-
-    let from_stderr = !stderr.trim().is_empty();
-    let plain = if from_stderr {
-        stderr.trim().to_string()
-    } else if !stdout.trim().is_empty() {
-        stdout.trim().to_string()
-    } else {
-        format!(
-            "Provider CLI exited with status {}",
-            exit_code.map_or_else(|| "signal".to_string(), |c| c.to_string())
-        )
-    };
-
-    if let Some((_, nested)) = unwrap_embedded_json_object(&plain) {
-        let clean = strip_embedded_json_message(&plain);
-        let status_code = extract_http_status_code(&nested);
-        let tags = collect_error_tags(&nested);
-        return classify_error_from_parts(
-            provider,
-            clean,
-            Some(&plain),
-            status_code,
-            &tags,
-            "cli_exit_nonzero",
-            true,
-        )
-        .with_reset_hint(structured_reset_hint(&nested));
-    }
-
-    classify_error_from_parts(
-        provider,
-        Some(plain),
-        None,
-        None,
-        &[],
-        "cli_exit_nonzero",
-        from_stderr,
-    )
 }
 
 const QUEUE_DRAIN_RETRY_BACKOFFS: &[Duration] = &[
@@ -3054,9 +1889,9 @@ where
     Err(DbError::Poisoned)
 }
 
-pub(crate) async fn drain_next_queued_turn(
+pub async fn drain_next_queued_turn(
     db: &Arc<DeskDb>,
-    state: &Arc<Batch3State>,
+    state: &Arc<SessionRuntimeState>,
     realtime: &Arc<Batch4State>,
     data_dir: &Path,
     session_id: &str,
@@ -3147,7 +1982,7 @@ pub(crate) async fn drain_next_queued_turn(
 }
 
 /// Cancels and removes any active turn handle registered for `session_id`.
-pub fn cancel_active_turn(state: &Batch3State, session_id: &str) -> bool {
+pub fn cancel_active_turn(state: &SessionRuntimeState, session_id: &str) -> bool {
     let handle = {
         let mut guard = state
             .active_turns
@@ -3164,7 +1999,7 @@ pub fn cancel_active_turn(state: &Batch3State, session_id: &str) -> bool {
 }
 
 pub fn cancel_non_af_active_turns_on_estop(
-    state: &Batch3State,
+    state: &SessionRuntimeState,
 ) -> (Vec<String>, Vec<(String, oneshot::Receiver<()>)>) {
     let mut cancelled_ids = Vec::new();
     let mut senders = Vec::new();
@@ -3203,25 +2038,7 @@ pub fn cancel_non_af_active_turns_on_estop(
     (cancelled_ids, done_waiters)
 }
 
-pub(crate) fn turn_timeout_duration() -> Duration {
-    let secs = std::env::var("AFDESK_TURN_TIMEOUT_SECS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
-        .unwrap_or(DEFAULT_TURN_TIMEOUT_SECS);
-    Duration::from_secs(secs)
-}
-
-pub(crate) fn inactivity_timeout_duration() -> Duration {
-    let secs = std::env::var("AFDESK_INACTIVITY_TIMEOUT_SECS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
-        .unwrap_or(DEFAULT_INACTIVITY_TIMEOUT_SECS);
-    Duration::from_secs(secs)
-}
-
-pub(crate) fn cancel_timeout_duration() -> Duration {
+pub fn cancel_timeout_duration() -> Duration {
     let millis = std::env::var("AFDESK_CANCEL_TIMEOUT_MS")
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
@@ -3229,42 +2046,6 @@ pub(crate) fn cancel_timeout_duration() -> Duration {
         .unwrap_or(DEFAULT_CANCEL_TIMEOUT_MS);
     Duration::from_millis(millis)
 }
-
-pub(crate) fn codex_startup_timeout_duration() -> Duration {
-    if let Ok(raw) = std::env::var("AFDESK_CODEX_STARTUP_TIMEOUT_MS")
-        && let Ok(ms) = raw.trim().parse::<u64>()
-        && ms > 0
-    {
-        return Duration::from_millis(ms);
-    }
-    validate_codex_startup_timeouts(CODEX_CLIENT_STARTUP_TIMEOUT, CODEX_SERVER_STARTUP_TIMEOUT)
-        .expect("codex client startup timeout must exceed server startup timeout");
-    CODEX_CLIENT_STARTUP_TIMEOUT
-}
-
-pub(crate) fn validate_codex_startup_timeouts(
-    client: Duration,
-    server: Duration,
-) -> Result<(), &'static str> {
-    if client.is_zero() || server.is_zero() {
-        return Err("codex startup timeouts must be positive");
-    }
-    if client <= server {
-        return Err("codex client startup timeout must exceed server startup timeout");
-    }
-    Ok(())
-}
-
-pub(crate) fn pgid_reap_grace_duration() -> Duration {
-    let millis = std::env::var("AFDESK_PGID_REAP_GRACE_MS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|&ms| ms > 0);
-    millis.map_or(DEFAULT_PGID_REAP_GRACE, Duration::from_millis)
-}
-
-pub(crate) type UsageSnapshotSink = Arc<std::sync::Mutex<Option<CliUsageSnapshot>>>;
-pub(crate) type FileEvidenceSink = Arc<std::sync::Mutex<FileEvidence>>;
 
 fn reset_file_evidence_sink(sink: &FileEvidenceSink) {
     *sink.lock().unwrap_or_else(|e| e.into_inner()) = FileEvidence::default();
@@ -3283,27 +2064,6 @@ fn reset_retry_sinks(
     *usage_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *activity_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
     reset_file_evidence_sink(file_sink);
-}
-
-pub(crate) struct ProviderCliOutput {
-    pub(crate) parsed: ParsedCliOutput,
-    pub(crate) machine_fallback: bool,
-    pub(crate) usage: Option<CliUsageSnapshot>,
-    pub(crate) routing_call: Option<Box<crate::agy_routing::RoutingCall>>,
-}
-
-/// Signal emitted during provider CLI streaming to distinguish phase starts, stdout activity, and alive heartbeats.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CliProgressSignal {
-    pub(crate) heartbeat: bool,
-    pub(crate) has_output: bool,
-}
-
-impl CliProgressSignal {
-    pub(crate) const PHASE_START: Self = Self {
-        heartbeat: false,
-        has_output: false,
-    };
 }
 
 pub(crate) fn emit_turn_progress(
@@ -3341,7 +2101,7 @@ pub(crate) fn emit_turn_progress(
 }
 
 struct ActiveTurnSlotGuard {
-    state: Arc<Batch3State>,
+    state: Arc<SessionRuntimeState>,
     session_id: String,
     turn_id: String,
 }
@@ -3358,7 +2118,7 @@ impl Drop for ActiveTurnSlotGuard {
     }
 }
 
-fn release_active_turn_slot(state: &Batch3State, session_id: &str, turn_id: &str) {
+fn release_active_turn_slot(state: &SessionRuntimeState, session_id: &str, turn_id: &str) {
     let mut guard = state
         .active_turns
         .lock()
@@ -3374,7 +2134,7 @@ fn release_active_turn_slot(state: &Batch3State, session_id: &str, turn_id: &str
 }
 
 fn finish_active_turn_handle(
-    state: &Batch3State,
+    state: &SessionRuntimeState,
     session_id: &str,
     turn_id: &str,
     cancel_rx: &mut oneshot::Receiver<()>,
@@ -3406,7 +2166,7 @@ fn usable_account<'a>(
     })
 }
 
-pub(crate) fn calls_a_bot(db: &DeskDb, message: &Value) -> Result<bool, DbError> {
+pub fn calls_a_bot(db: &DeskDb, message: &Value) -> Result<bool, DbError> {
     let text = af_desk_db::write_sessions::extract_message_text(message);
     if !text.contains('@') {
         return Ok(false);
@@ -3415,10 +2175,10 @@ pub(crate) fn calls_a_bot(db: &DeskDb, message: &Value) -> Result<bool, DbError>
     Ok(resolve_mentioned_bot(&text, &bots).is_some() || mentions_estopped_bot(&text, &bots))
 }
 
-pub(crate) const CHAT_ACCOUNT_UNAVAILABLE: &str =
+pub const CHAT_ACCOUNT_UNAVAILABLE: &str =
     "이 대화에서 쓰던 계정을 사용할 수 없습니다. 사용할 계정을 골라 주세요.";
 
-pub(crate) fn chat_account_is_unavailable(
+pub fn chat_account_is_unavailable(
     db: &DeskDb,
     session_id: &str,
     provider: &str,
@@ -3455,8 +2215,8 @@ pub(crate) async fn resolve_session_account_isolation(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) async fn resolve_session_account_isolation_for_state(
-    state: &Batch3State,
+pub async fn resolve_session_account_isolation_for_state(
+    state: &crate::runtime_state::ExecEnvState,
     db: &Arc<DeskDb>,
     data_dir: &Path,
     provider: &str,
@@ -3472,7 +2232,7 @@ pub(crate) async fn resolve_session_account_isolation_for_state(
 }
 
 pub(crate) async fn resolve_session_account_isolation_for_state_with_generation(
-    state: &Batch3State,
+    state: &crate::runtime_state::ExecEnvState,
     db: &Arc<DeskDb>,
     data_dir: &Path,
     provider: &str,
@@ -3501,7 +2261,7 @@ pub(crate) async fn resolve_session_account_isolation_for_state_with_generation(
 
 #[cfg(any(test, feature = "test-support"))]
 fn claude_preflight_probe_env(
-    state: &Batch3State,
+    state: &crate::runtime_state::ExecEnvState,
     data_dir: &Path,
 ) -> crate::setup_status::SetupProbeEnv {
     if let Some(exec_env) = state
@@ -3521,7 +2281,7 @@ fn claude_preflight_probe_env(
 
 #[cfg(not(any(test, feature = "test-support")))]
 fn claude_preflight_probe_env(
-    _state: &Batch3State,
+    _state: &crate::runtime_state::ExecEnvState,
     data_dir: &Path,
 ) -> crate::setup_status::SetupProbeEnv {
     crate::setup_status::SetupProbeEnv::for_production(data_dir)
@@ -3615,7 +2375,7 @@ fn account_identity(matched: Option<&Value>) -> (Option<String>, Option<i64>) {
     (id, Some(auth_generation))
 }
 
-pub(crate) fn next_turn_account(
+pub fn next_turn_account(
     session: &SessionRecord,
     accounts: &[Value],
     login_in_use: Option<Option<String>>,
@@ -3768,8 +2528,8 @@ async fn resolve_session_account_isolation_with_agy_home(
     Ok((env, env_remove, resolved_id, auth_generation))
 }
 
-pub(crate) async fn resolve_agy_env_for_session(
-    state: &Batch3State,
+pub async fn resolve_agy_env_for_session(
+    state: &crate::runtime_state::ExecEnvState,
     db: &Arc<DeskDb>,
     data_dir: &Path,
     account_id: Option<&str>,
@@ -3899,7 +2659,7 @@ async fn at_real_project_folder(
     }
 }
 
-pub(crate) async fn resolve_effective_session_cwd(
+pub async fn resolve_effective_session_cwd(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     session: &SessionRecord,
@@ -4044,7 +2804,7 @@ async fn resolve_recorded_session_cwd(
     .await
 }
 
-pub(crate) async fn resolve_session_read_workspace_dir(
+pub async fn resolve_session_read_workspace_dir(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     session: &SessionRecord,
@@ -4297,7 +3057,7 @@ async fn resolve_session_project_metadata(
     }
 }
 
-pub(crate) fn resolve_raw_session_autonomy_on_db(
+pub fn resolve_raw_session_autonomy_on_db(
     db: &DeskDb,
     settings: &Value,
     session: &SessionRecord,
@@ -4318,7 +3078,7 @@ pub(crate) fn resolve_raw_session_autonomy_on_db(
     )
 }
 
-pub(crate) fn effective_session_autonomy_on_db(
+pub fn effective_session_autonomy_on_db(
     db: &DeskDb,
     data_dir: &Path,
     session: &SessionRecord,
@@ -4496,8 +3256,7 @@ pub fn infer_session_auto_skills_policy(
 
     let mut pinned_skill_ids = Vec::new();
     let mut seen_pins = HashSet::new();
-    if let Some(slug) =
-        turn_prompt.and_then(crate::routes_batch3::qa_summary_turn::parse_leading_slash_skill)
+    if let Some(slug) = turn_prompt.and_then(crate::slash_skill::parse_leading_slash_skill)
         && seen_pins.insert(slug.to_string())
     {
         pinned_skill_ids.push(slug.to_string());
@@ -4864,15 +3623,22 @@ pub async fn prepare_session_turn_context(
 }
 
 async fn session_host_counter(
-    state: &Arc<Batch3State>,
+    state: &Arc<SessionRuntimeState>,
     db: &Arc<DeskDb>,
     data_dir: &Path,
     session: &SessionRecord,
 ) -> Option<String> {
     if session.role == "pm" {
-        crate::orchestration::pm_work::work_digest(state, db, data_dir, &session.id).await
+        let host = state.work_tasks_host.get()?;
+        host.work_digest(
+            db,
+            data_dir,
+            &session.id,
+            state.current_host_mode() != af_protocol::host_mode::HostMode::Normal,
+        )
+        .await
     } else {
-        crate::orchestration::fleet_runtime::home_counter_line(state.orchestration())
+        state.home_counter_line()
     }
 }
 
@@ -5037,8 +3803,7 @@ async fn prepare_session_turn_context_with_options(
         .await
     };
 
-    let explicit_slash_skill =
-        crate::routes_batch3::qa_summary_turn::parse_leading_slash_skill(prompt);
+    let explicit_slash_skill = crate::slash_skill::parse_leading_slash_skill(prompt);
     let skill_scan_dir = project_meta.skill_scan_dir.clone().or_else(|| {
         explicit_slash_skill.map(|_| {
             project_meta
@@ -5108,7 +3873,8 @@ async fn prepare_session_turn_context_with_options(
     );
     let turn_context = if !has_resume
         && let Some(pid) = session.project_id.as_deref()
-        && let Some(block) = crate::self_improvement::project_learnings(db, data_dir, pid).await
+        && let Some(block) =
+            crate::self_improvement_learnings::project_learnings(db, data_dir, pid).await
     {
         Some(match turn_context {
             Some(context) => format!("{context}\n\n{block}"),
@@ -5157,10 +3923,7 @@ async fn prepare_session_turn_context_with_options(
                     })
                     .map(|role| {
                         if crate::capability::pm_work_tasks_enabled_for_data_dir(Some(data_dir)) {
-                            format!(
-                                "{role} {}",
-                                crate::orchestration::pm_work_plan::PM_WORK_TASKS_GUIDANCE
-                            )
+                            format!("{role} {}", crate::role_turn_types::PM_WORK_TASKS_GUIDANCE)
                         } else {
                             role
                         }
@@ -5549,9 +4312,210 @@ async fn resolve_role_prompt_for_session(
 
 #[derive(Debug, Clone)]
 struct PendingAutoCompactionRecord {
+    reason: &'static str,
     owner: &'static str,
     threshold_tokens: Option<i64>,
     context_tokens: Option<i64>,
+}
+
+fn evaluate_idle_compaction_record(
+    db: &DeskDb,
+    data_dir: &Path,
+    session_id: &str,
+    turn_id: &str,
+    context_window_tokens: Option<i64>,
+) -> Option<PendingAutoCompactionRecord> {
+    if crate::mcp_schema_compat::is_class_b_off() {
+        return None;
+    }
+    let policy = af_desk_db::idle_compaction::read_idle_compaction_policy(Some(data_dir))?;
+    let status = db
+        .evaluate_idle_compaction(
+            policy,
+            af_desk_db::idle_compaction::IdleCompactionQuery {
+                session_id,
+                exclude_turn_id: Some(turn_id),
+                context_window_tokens,
+                now_ms: chrono::Utc::now().timestamp_millis(),
+            },
+        )
+        .ok()?;
+    (status.verdict == af_desk_db::idle_compaction::IdleCompactionVerdict::Ready).then_some(
+        PendingAutoCompactionRecord {
+            reason: af_desk_db::idle_compaction::IDLE_COMPACTION_REASON,
+            owner: af_desk_db::idle_compaction::IDLE_COMPACTION_OWNER,
+            threshold_tokens: status.min_used_tokens,
+            context_tokens: status.used_tokens,
+        },
+    )
+}
+
+struct SessionReseedOutlook {
+    decision: SessionResumeDecision,
+    previous_context_tokens: Option<i64>,
+    observed_compaction_tokens: Option<i64>,
+    threshold_owner: &'static str,
+    threshold_tokens: Option<i64>,
+    known_window: Option<i64>,
+}
+
+fn assess_session_reseed(
+    d: &DeskDb,
+    data_dir: &Path,
+    session: &SessionRecord,
+    exclude_turn_id: Option<&str>,
+    resolved_account_id: Option<&str>,
+) -> Result<SessionReseedOutlook, DbError> {
+    let sid = session.id.as_str();
+    let role = session.role.as_str();
+    let provider = session.provider.as_str();
+    let start_meta_str = session
+        .start_meta
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok());
+    let is_floating_account = session
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty);
+    let resolved_norm = resolved_account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let latest_usage = d.latest_session_usage_metrics(sid, exclude_turn_id)?;
+    let prev_last_context_tokens = latest_usage
+        .as_ref()
+        .map(|u| u.last_context_tokens)
+        .filter(|&tokens| tokens > 0);
+    let prior_outcome =
+        d.latest_prior_session_turn_outcome(sid, exclude_turn_id.unwrap_or_default())?;
+    let prior_ref = prior_outcome
+        .as_ref()
+        .map(|(status, err_code)| (status.as_str(), err_code.as_deref()));
+    let explicit_model = session
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+        .map(ToString::to_string);
+    let eff_model = match explicit_model {
+        Some(m) => Some(m),
+        None => d.latest_session_usage_model(sid, exclude_turn_id)?,
+    };
+    let session_override =
+        af_desk_db::parse_session_auto_compact_override(start_meta_str.as_deref());
+    let global_pct = af_desk_db::read_global_auto_compact_threshold_percent(Some(data_dir));
+    let known_window =
+        af_desk_db::resolve_known_model_context_window(provider, eff_model.as_deref());
+    let resolved = af_desk_db::resolve_effective_compaction_threshold(
+        role,
+        known_window,
+        session_override,
+        global_pct,
+    );
+    let mut observed_compaction_tokens = prev_last_context_tokens;
+    let mut decision = if resolved.source == "session_provider_delegation" {
+        evaluate_session_resume_policy(
+            "worker",
+            provider,
+            eff_model.as_deref(),
+            session.resume_token.as_deref(),
+            None,
+            prior_ref,
+        )
+    } else if resolved.owner == "session" || resolved.owner == "user" {
+        let mut base = evaluate_session_resume_policy(
+            "worker",
+            provider,
+            eff_model.as_deref(),
+            session.resume_token.as_deref(),
+            None,
+            prior_ref,
+        );
+        if base.reseed_reason.is_none()
+            && base.effective_resume_token.is_some()
+            && let Some(limit) = resolved.threshold_tokens.filter(|&v| v > 0)
+            && let Some(usage) = latest_usage.as_ref()
+        {
+            let observed_tokens = if usage.last_context_tokens > 0 {
+                Some(usage.last_context_tokens)
+            } else if usage.peak_context_tokens > 0 {
+                Some(usage.peak_context_tokens)
+            } else {
+                let total_in = usage
+                    .input_tokens
+                    .saturating_add(usage.cache_read_tokens)
+                    .saturating_add(usage.cache_write_tokens);
+                (total_in > 0).then_some(total_in)
+            };
+            if let Some(tokens) = observed_tokens
+                && tokens >= limit
+            {
+                observed_compaction_tokens = Some(tokens);
+                base = SessionResumeDecision {
+                    effective_resume_token: None,
+                    reseed_reason: Some(SessionReseedReason::ContextThresholdExceeded),
+                    use_structured_handoff: true,
+                };
+            }
+        }
+        base
+    } else {
+        evaluate_session_resume_policy(
+            role,
+            provider,
+            eff_model.as_deref(),
+            session.resume_token.as_deref(),
+            latest_usage.as_ref(),
+            prior_ref,
+        )
+    };
+    if d.has_session_account_reseed(sid)? {
+        decision = SessionResumeDecision {
+            effective_resume_token: None,
+            reseed_reason: Some(SessionReseedReason::AccountChanged),
+            use_structured_handoff: true,
+        };
+    } else if is_floating_account
+        && let Some(ref token) = decision.effective_resume_token
+        && let Some(issuer_account) = d.get_session_resume_account_id(sid, token)?
+        && issuer_account != resolved_norm
+    {
+        decision = SessionResumeDecision {
+            effective_resume_token: None,
+            reseed_reason: Some(SessionReseedReason::AccountChanged),
+            use_structured_handoff: true,
+        };
+    } else if decision.effective_resume_token.is_none()
+        && crate::work_items::has_session_compaction_pending(d, sid)
+    {
+        decision.use_structured_handoff = true;
+    }
+    Ok(SessionReseedOutlook {
+        decision,
+        previous_context_tokens: prev_last_context_tokens,
+        observed_compaction_tokens,
+        threshold_owner: resolved.owner,
+        threshold_tokens: resolved.threshold_tokens,
+        known_window,
+    })
+}
+
+pub fn next_message_reseeds_for_account_change(
+    d: &DeskDb,
+    data_dir: &Path,
+    session_id: &str,
+) -> Result<bool, DbError> {
+    let session = d.get_session(session_id)?;
+    let Some(next) = next_turn_account(
+        &session,
+        &d.list_provider_accounts()?,
+        d.session_login_in_use(session_id, &session.provider)?,
+    ) else {
+        return Ok(false);
+    };
+    let outlook = assess_session_reseed(d, data_dir, &session, None, next.id.as_deref())?;
+    Ok(outlook.decision.reseed_reason == Some(SessionReseedReason::AccountChanged))
 }
 
 async fn resolve_session_resume_decision(
@@ -5568,150 +4532,59 @@ async fn resolve_session_resume_decision(
     ),
     DbError,
 > {
-    let sid = session.id.clone();
+    let session = session.clone();
     let tid = turn_id.to_string();
-    let role = session.role.clone();
-    let provider = session.provider.clone();
-    let model = session.model.clone();
-    let incoming_token = session.resume_token.clone();
-    let start_meta_str = session
-        .start_meta
-        .as_ref()
-        .and_then(|v| serde_json::to_string(v).ok());
     let data_dir_owned = data_dir.to_path_buf();
-    let is_floating_account = session
-        .account_id
-        .as_deref()
-        .map(str::trim)
-        .is_none_or(str::is_empty);
-    let resolved_norm = resolved_account_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let resolved_account = resolved_account_id.map(ToString::to_string);
     run_db(db, move |d| {
-        let latest_usage = d.latest_session_usage_metrics(&sid, Some(&tid))?;
-        let prev_last_context_tokens = latest_usage
-            .as_ref()
-            .map(|u| u.last_context_tokens)
-            .filter(|&tokens| tokens > 0);
-        let prior_outcome = d.latest_prior_session_turn_outcome(&sid, &tid)?;
-        let prior_ref = prior_outcome
-            .as_ref()
-            .map(|(status, err_code)| (status.as_str(), err_code.as_deref()));
-        let explicit_model = model
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
-            .map(ToString::to_string);
-        let eff_model = match explicit_model {
-            Some(m) => Some(m),
-            None => d.latest_session_usage_model(&sid, Some(&tid))?,
-        };
-        let session_override =
-            af_desk_db::parse_session_auto_compact_override(start_meta_str.as_deref());
-        let global_pct =
-            af_desk_db::read_global_auto_compact_threshold_percent(Some(&data_dir_owned));
-        let known_window =
-            af_desk_db::resolve_known_model_context_window(&provider, eff_model.as_deref());
-        let resolved = af_desk_db::resolve_effective_compaction_threshold(
-            &role,
+        let sid = session.id.as_str();
+        let SessionReseedOutlook {
+            mut decision,
+            previous_context_tokens,
+            observed_compaction_tokens,
+            threshold_owner,
+            threshold_tokens,
             known_window,
-            session_override,
-            global_pct,
-        );
-        let mut observed_compaction_tokens = prev_last_context_tokens;
-        let mut decision = if resolved.source == "session_provider_delegation" {
-            evaluate_session_resume_policy(
-                "worker",
-                &provider,
-                eff_model.as_deref(),
-                incoming_token.as_deref(),
-                None,
-                prior_ref,
-            )
-        } else if resolved.owner == "session" || resolved.owner == "user" {
-            let mut base = evaluate_session_resume_policy(
-                "worker",
-                &provider,
-                eff_model.as_deref(),
-                incoming_token.as_deref(),
-                None,
-                prior_ref,
-            );
-            if base.reseed_reason.is_none()
-                && base.effective_resume_token.is_some()
-                && let Some(limit) = resolved.threshold_tokens.filter(|&v| v > 0)
-                && let Some(usage) = latest_usage.as_ref()
-            {
-                let observed_tokens = if usage.last_context_tokens > 0 {
-                    Some(usage.last_context_tokens)
-                } else if usage.peak_context_tokens > 0 {
-                    Some(usage.peak_context_tokens)
-                } else {
-                    let total_in = usage
-                        .input_tokens
-                        .saturating_add(usage.cache_read_tokens)
-                        .saturating_add(usage.cache_write_tokens);
-                    (total_in > 0).then_some(total_in)
-                };
-                if let Some(tokens) = observed_tokens
-                    && tokens >= limit
-                {
-                    observed_compaction_tokens = Some(tokens);
-                    base = SessionResumeDecision {
-                        effective_resume_token: None,
-                        reseed_reason: Some(SessionReseedReason::ContextThresholdExceeded),
-                        use_structured_handoff: true,
-                    };
-                }
-            }
-            base
-        } else {
-            evaluate_session_resume_policy(
-                &role,
-                &provider,
-                eff_model.as_deref(),
-                incoming_token.as_deref(),
-                latest_usage.as_ref(),
-                prior_ref,
-            )
-        };
-        if d.has_session_account_reseed(&sid)? {
-            decision = SessionResumeDecision {
-                effective_resume_token: None,
-                reseed_reason: Some(SessionReseedReason::AccountChanged),
-                use_structured_handoff: true,
-            };
-        } else if is_floating_account
-            && let Some(ref token) = decision.effective_resume_token
-            && let Some(issuer_account) = d.get_session_resume_account_id(&sid, token)?
-            && issuer_account != resolved_norm
-        {
-            decision = SessionResumeDecision {
-                effective_resume_token: None,
-                reseed_reason: Some(SessionReseedReason::AccountChanged),
-                use_structured_handoff: true,
-            };
-        } else if decision.effective_resume_token.is_none()
-            && crate::work_items::has_session_compaction_pending(d, &sid)
-        {
-            decision.use_structured_handoff = true;
-        }
-        let pending_compaction = (decision.reseed_reason
+        } = assess_session_reseed(
+            d,
+            &data_dir_owned,
+            &session,
+            Some(&tid),
+            resolved_account.as_deref(),
+        )?;
+        let mut pending_compaction = (decision.reseed_reason
             == Some(SessionReseedReason::ContextThresholdExceeded))
         .then_some(PendingAutoCompactionRecord {
-            owner: resolved.owner,
-            threshold_tokens: resolved.threshold_tokens,
+            reason: "threshold_exceeded",
+            owner: threshold_owner,
+            threshold_tokens,
             context_tokens: observed_compaction_tokens,
         });
-        Ok((decision, prev_last_context_tokens, pending_compaction))
+        let mut drop_baseline_tokens = previous_context_tokens;
+        if d.idle_compaction_explains_context_drop(sid, Some(&tid), previous_context_tokens)? {
+            drop_baseline_tokens = None;
+        }
+        if decision.reseed_reason.is_none()
+            && decision.effective_resume_token.is_some()
+            && let Some(record) =
+                evaluate_idle_compaction_record(d, &data_dir_owned, sid, &tid, known_window)
+        {
+            decision = SessionResumeDecision {
+                effective_resume_token: None,
+                reseed_reason: Some(SessionReseedReason::IdleCacheExpired),
+                use_structured_handoff: true,
+            };
+            pending_compaction = Some(record);
+            drop_baseline_tokens = None;
+        }
+        Ok((decision, drop_baseline_tokens, pending_compaction))
     })
     .await
 }
 
 async fn resolve_handoff_context_for_session(
     db: &Arc<DeskDb>,
-    state: &Arc<Batch3State>,
+    state: &Arc<SessionRuntimeState>,
     data_dir: &Path,
     session: &SessionRecord,
     turn_id: &str,
@@ -5809,7 +4682,7 @@ async fn load_session_handoff_context(
 
 async fn load_session_handoff_context_with_floor_and_runtime(
     db: &Arc<DeskDb>,
-    runtime: Option<(&Arc<Batch3State>, &Path)>,
+    runtime: Option<(&Arc<SessionRuntimeState>, &Path)>,
     session_id: &str,
     turn_id: &str,
     structured_reseed: bool,
@@ -6036,11 +4909,8 @@ struct ModelTelemetryParams<'a> {
     attempted_models: &'a [String],
 }
 
-#[cfg(test)]
-pub(crate) fn capture_test_cli_stream(
-    provider: &str,
-    stdout: &str,
-) -> (ParsedCliOutput, Option<Value>) {
+#[cfg(any(test, feature = "test-support"))]
+pub fn capture_test_cli_stream(provider: &str, stdout: &str) -> (ParsedCliOutput, Option<Value>) {
     let sink = FileEvidenceSink::default();
     let dialect = SupportedProvider::from_id(provider).map(SupportedProvider::stream_dialect);
     let mut tracker = match dialect {
@@ -6075,6 +4945,9 @@ pub(crate) fn capture_test_cli_stream(
     };
     (parsed, files)
 }
+
+#[cfg(test)]
+mod idle_provider_tests;
 
 #[cfg(test)]
 mod file_stream_tests {
@@ -6350,7 +5223,7 @@ async fn fail_turn_and_notify(
         message,
         FailTurnNotifyExtra {
             resets_at,
-            limit_reset: crate::limit_resume::known_reset(resets_at, message),
+            limit_reset: crate::session_extensions::known_reset(resets_at, message),
             file_evidence,
             ..FailTurnNotifyExtra::default()
         },
@@ -6516,6 +5389,7 @@ async fn complete_turn_and_notify(
 
 async fn run_session_bot_handoff(
     runtime: &BotChatRuntime,
+    state: &Arc<SessionRuntimeState>,
     turn: &SessionTurn<'_>,
     bot: &Value,
     task: String,
@@ -6708,7 +5582,7 @@ async fn run_session_bot_handoff(
     .await
     .map_err(crate::bot_chat_runner::bot_db_error)?;
     if let Some((provider, account_id)) = &bot_login {
-        runtime.state.rebind_active_account_turn(
+        state.rebind_active_account_turn(
             provider,
             &turn.session.id,
             turn.turn_id,
@@ -6743,6 +5617,7 @@ async fn run_session_bot_handoff(
 
 async fn route_session_bot_mention(
     runtime: &BotChatRuntime,
+    state: &Arc<SessionRuntimeState>,
     turn: &SessionTurn<'_>,
     provenance: crate::policy_shadow::TurnProvenance,
     cancel: &mut oneshot::Receiver<()>,
@@ -6753,7 +5628,7 @@ async fn route_session_bot_mention(
     let result = match run_db(&runtime.db, DeskDb::list_bots).await {
         Ok(bots) => {
             if let Some((bot, task)) = resolve_mentioned_bot(turn.prompt, &bots) {
-                run_session_bot_handoff(runtime, turn, bot, task, provenance, cancel).await
+                run_session_bot_handoff(runtime, state, turn, bot, task, provenance, cancel).await
             } else if mentions_estopped_bot(turn.prompt, &bots) {
                 Err(CliTurnError::new(
                     "estop_active",
@@ -6775,9 +5650,9 @@ async fn route_session_bot_mention(
         }
         Err(_) => crate::session_genui::SessionGenuiBlocks::default(),
     };
-    let session_lock = runtime.state.session_lock(&turn.session.id);
+    let session_lock = state.session_lock(&turn.session.id);
     let _session_guard = session_lock.lock().await;
-    if finish_active_turn_handle(&runtime.state, &turn.session.id, turn.turn_id, cancel) {
+    if finish_active_turn_handle(state, &turn.session.id, turn.turn_id, cancel) {
         return true;
     }
     match result {
@@ -6796,9 +5671,9 @@ async fn route_session_bot_mention(
             if committed && identity_matches {
                 let settings = read_settings_json(&runtime.data_dir);
                 crate::utility_model::spawn_post_turn_utility_jobs(
-                    crate::automation_engine::AutomationRuntime {
+                    crate::utility_model::PostTurnRuntime {
                         db: Arc::clone(&runtime.db),
-                        state: Arc::clone(&runtime.state),
+                        state: Arc::clone(state),
                         realtime: Arc::clone(&runtime.realtime),
                         data_dir: runtime.data_dir.clone(),
                     },
@@ -6829,7 +5704,7 @@ async fn route_session_bot_mention(
     }
     drain_next_queued_turn(
         &runtime.db,
-        &runtime.state,
+        state,
         &runtime.realtime,
         &runtime.data_dir,
         &turn.session.id,
@@ -6839,23 +5714,23 @@ async fn route_session_bot_mention(
 }
 
 #[derive(Clone)]
-pub(crate) struct UsagePersistenceTarget {
-    pub(crate) session_id: String,
-    pub(crate) turn_id: String,
-    pub(crate) thread_id: String,
-    pub(crate) project_id: Option<String>,
-    pub(crate) provider: String,
-    pub(crate) account_id: Option<String>,
-    pub(crate) auth_generation: Option<i64>,
-    pub(crate) model: Option<String>,
-    pub(crate) role: String,
-    pub(crate) source: String,
-    pub(crate) automation_id: Option<String>,
-    pub(crate) initiator_kind: UsageInitiatorKind,
-    pub(crate) codex_thread_id: Option<String>,
-    pub(crate) codex_is_resumed: bool,
-    pub(crate) prefix_sha256: Option<String>,
-    pub(crate) started_at: Option<i64>,
+pub struct UsagePersistenceTarget {
+    pub session_id: String,
+    pub turn_id: String,
+    pub thread_id: String,
+    pub project_id: Option<String>,
+    pub provider: String,
+    pub account_id: Option<String>,
+    pub auth_generation: Option<i64>,
+    pub model: Option<String>,
+    pub role: String,
+    pub source: String,
+    pub automation_id: Option<String>,
+    pub initiator_kind: UsageInitiatorKind,
+    pub codex_thread_id: Option<String>,
+    pub codex_is_resumed: bool,
+    pub prefix_sha256: Option<String>,
+    pub started_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -7015,7 +5890,7 @@ fn resolve_session_cost_and_next_state_on_conn(
     }
 }
 
-pub(crate) async fn persist_usage_snapshot(
+pub async fn persist_usage_snapshot(
     db: &Arc<DeskDb>,
     target: UsagePersistenceTarget,
     snapshot: Option<&CliUsageSnapshot>,
@@ -7389,7 +6264,7 @@ async fn emit_session_usage_updated(
 
 struct SessionTurnShadowArgs<'a> {
     db: &'a Arc<DeskDb>,
-    state: &'a Arc<Batch3State>,
+    state: &'a Arc<SessionRuntimeState>,
     data_dir: &'a Path,
     site: &'static str,
     session: &'a SessionRecord,
@@ -7479,7 +6354,7 @@ fn spawn_session_turn_shadow(args: SessionTurnShadowArgs<'_>) {
 
 struct GatedSessionAttemptCtx<'a> {
     db: &'a Arc<DeskDb>,
-    state: &'a Batch3State,
+    state: &'a SessionRuntimeState,
     realtime: &'a Arc<Batch4State>,
     data_dir: &'a Path,
     session_id: &'a str,
@@ -7497,7 +6372,7 @@ struct GatedSessionAttemptCtx<'a> {
     cancel_timeout: Duration,
     usage_sink: &'a UsageSnapshotSink,
     file_sink: &'a FileEvidenceSink,
-    activity_sink: &'a crate::providers::drivers::ActivityLabelSink,
+    pub activity_sink: &'a crate::providers::drivers::ActivityLabelSink,
     tool_approval_ctx: &'a Option<crate::tool_approvals::TurnToolApprovalContext>,
     trace: &'a InvocationTrace,
     material: Option<&'a TurnMaterial>,
@@ -7619,6 +6494,7 @@ async fn run_gated_session_turn_attempt(
     let _provider_turn_guard = if !ctx.session_af_bound {
         match ctx
             .state
+            .env
             .provider_update
             .try_acquire_turn_guard_for_id(&enforced.resolved_model.provider)
         {
@@ -7668,13 +6544,19 @@ async fn run_gated_session_turn_attempt(
             ctx.turn_id,
             session_project_id,
         );
+    let tool_calls = LiveToolCalls::new(cli.cwd.clone(), known_secrets);
+    #[cfg(any(test, feature = "test-support"))]
+    let tool_calls = match ctx.state.running_output_interval() {
+        Some(interval) => tool_calls.with_running_output_interval(interval),
+        None => tool_calls,
+    };
     let (live_progress_tx, live_progress_handle, handled) = spawn_live_progress_consumer(
         Arc::clone(ctx.db),
         Arc::clone(ctx.realtime),
         ctx.session_id.to_string(),
         ctx.thread_id.to_string(),
         ctx.turn_id.to_string(),
-        LiveToolCalls::new(cli.cwd.clone(), known_secrets),
+        tool_calls,
         live_subagent_control,
     );
     let outcome = {
@@ -7763,6 +6645,7 @@ struct LiveProgressDrainReport {
     turn_closed_dropped_count: usize,
     db_error_count: usize,
     last_db_error: Option<String>,
+    loop_warning_count: usize,
     timed_out: bool,
 }
 
@@ -9279,13 +8162,14 @@ pub fn spawn_session_turn_with_provenance(
 
         let bot_runtime = BotChatRuntime {
             db: db.clone(),
-            state: state.clone(),
+            state: state.bot.clone(),
             realtime: realtime.clone(),
             data_dir: data_dir.clone(),
         };
         if !auto_turn_end.is_auto_turn()
             && Box::pin(route_session_bot_mention(
                 &bot_runtime,
+                &state,
                 &turn,
                 provenance,
                 &mut cancel_rx,
@@ -9451,7 +8335,7 @@ pub fn spawn_session_turn_with_provenance(
                 return;
             }
         };
-        if !session.is_af_bound() && state.provider_update.is_provider_updating(provider) {
+        if !session.is_af_bound() && state.env.provider_update.is_provider_updating(provider) {
             let session_lock = state.session_lock(&session.id);
             let _session_guard = session_lock.lock().await;
             if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
@@ -9531,7 +8415,7 @@ pub fn spawn_session_turn_with_provenance(
                 return;
             }
         };
-        crate::routes_batch3::derived_sessions::ensure_baseline_git_checkpoint(
+        crate::turn_git_checkpoint::ensure_baseline_git_checkpoint(
             &db,
             &realtime,
             &session,
@@ -9550,8 +8434,12 @@ pub fn spawn_session_turn_with_provenance(
             Path::new(&preferred_cwd),
             completion_check_start_fp.as_ref(),
         );
-        let cli = match ProviderCli::resolve(&state, provider, &data_dir, Path::new(&preferred_cwd))
-        {
+        let cli = match ProviderCli::resolve(
+            &state.env,
+            provider,
+            &data_dir,
+            Path::new(&preferred_cwd),
+        ) {
             Ok(cli) => {
                 cli.with_project_ci_env(&db, session.project_id.as_deref())
                     .await
@@ -9578,7 +8466,7 @@ pub fn spawn_session_turn_with_provenance(
 
         let (account_env, account_env_remove, mut resolved_account_id, mut turn_auth_generation) =
             match resolve_session_account_isolation_for_state_with_generation(
-                &state,
+                &state.env,
                 &db,
                 &data_dir,
                 provider.id(),
@@ -9632,7 +8520,7 @@ pub fn spawn_session_turn_with_provenance(
             1
         };
 
-        let (mut resume_decision, prev_last_context_tokens, pending_compaction) =
+        let (mut resume_decision, prev_last_context_tokens, mut pending_compaction) =
             match resolve_session_resume_decision(
                 &db,
                 &data_dir,
@@ -9701,6 +8589,9 @@ pub fn spawn_session_turn_with_provenance(
         };
         let has_one_shot_quotes = initial_quote_block.is_some();
         if has_one_shot_quotes {
+            if resume_decision.reseed_reason == Some(SessionReseedReason::IdleCacheExpired) {
+                pending_compaction = None;
+            }
             resume_decision = SessionResumeDecision {
                 effective_resume_token: None,
                 reseed_reason: Some(SessionReseedReason::OneShotQuoteIsolation),
@@ -9716,7 +8607,7 @@ pub fn spawn_session_turn_with_provenance(
                     let _ = d.record_session_compaction_event(
                         &sid_clear,
                         false,
-                        "threshold_exceeded",
+                        rec.reason,
                         rec.owner,
                         rec.threshold_tokens,
                         rec.context_tokens,
@@ -9873,7 +8764,7 @@ pub fn spawn_session_turn_with_provenance(
                 if let Some(acc) = maybe_acc
                     && acc.get("authMode").and_then(Value::as_str) != Some("api_key")
                 {
-                    let probe_env = claude_preflight_probe_env(&state, &data_dir);
+                    let probe_env = claude_preflight_probe_env(&state.env, &data_dir);
                     let preflight_res = tokio::select! {
                         _ = &mut cancel_rx => {
                             release_active_turn_slot(&state, &session.id, &turn_id);
@@ -9971,7 +8862,7 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
-        let pm_read_budget = crate::orchestration::pm_mcp::SharedReadBudget::default_turn();
+        let pm_read_budget = crate::role_turn_types::SharedReadBudget::default_turn();
         let mut session_readonly_mcp = if is_pm_or_orchestrator_role(&session.role) {
             crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_role_session(
                 Arc::clone(&db),
@@ -9992,32 +8883,30 @@ pub fn spawn_session_turn_with_provenance(
             None
         };
         let pm_turn_mcp = if session_readonly_mcp.is_some() {
-            crate::orchestration::pm_runtime::start_pm_turn_mcp(
-                &db,
-                &state,
-                &realtime,
-                &data_dir,
-                crate::orchestration::pm_runtime::PmTurnSpec {
-                    session: &session,
-                    turn_wake: turn_wake.as_ref(),
-                    provider,
-                    read_budget: pm_read_budget.clone(),
-                },
-            )
-            .await
+            state
+                .start_pm_turn(
+                    &db,
+                    &realtime,
+                    &data_dir,
+                    crate::role_turn_types::PmTurnSpec {
+                        session: &session,
+                        turn_wake: turn_wake.as_ref(),
+                        provider,
+                        read_budget: pm_read_budget.clone(),
+                    },
+                )
+                .await
         } else {
             None
         };
-        let pm_swarm_attachment = pm_turn_mcp
-            .as_ref()
-            .map(crate::orchestration::pm_runtime::PmTurnMcp::attachment);
+        let pm_swarm_attachment = pm_turn_mcp.as_ref().map(|turn| turn.pm_swarm_attachment());
         if let Some(active) = session_readonly_mcp.as_mut() {
             active.attachment.pm_swarm = pm_swarm_attachment.clone();
         }
-        let role_extras = crate::orchestration::pm_runtime::RoleTurnExtras {
+        let role_extras = crate::role_turn_types::RoleTurnExtras {
             pm_swarm: pm_swarm_attachment,
             read_budget: is_pm_or_orchestrator_role(&session.role).then_some(pm_read_budget),
-            role_scope: crate::orchestration::pm_runtime::RoleScopeExec::for_session(
+            role_scope: crate::turn_wake::RoleScopeExec::for_session(
                 cfg!(target_os = "linux"),
                 &data_dir,
                 &session.role,
@@ -11404,7 +10293,7 @@ pub fn spawn_session_turn_with_provenance(
                         if committed && identity_matches {
                             let utility_settings = read_settings_json(&data_dir);
                             crate::utility_model::spawn_post_turn_utility_jobs(
-                                crate::automation_engine::AutomationRuntime {
+                                crate::utility_model::PostTurnRuntime {
                                     db: Arc::clone(&db),
                                     state: Arc::clone(&state),
                                     realtime: Arc::clone(&realtime),
@@ -11423,14 +10312,14 @@ pub fn spawn_session_turn_with_provenance(
                                 session.project_id.clone(),
                                 session.worktree_path.clone(),
                             );
-                            crate::routes_batch3::derived_sessions::capture_git_checkpoint_for_turn(
-                            &db,
-                            &realtime,
-                            &session,
-                            Path::new(&preferred_cwd),
-                            Some(&turn_id),
-                        )
-                        .await;
+                            crate::turn_git_checkpoint::capture_git_checkpoint_for_turn(
+                                &db,
+                                &realtime,
+                                &session,
+                                Path::new(&preferred_cwd),
+                                Some(&turn_id),
+                            )
+                            .await;
                             crate::completion_checks::on_turn_completed(
                                 crate::completion_checks::TurnCompletedContext {
                                     db: &db,
@@ -11623,8 +10512,10 @@ pub fn spawn_session_turn_with_provenance(
                     fallback.as_ref(),
                 )
                 .await;
-                let limit_reset =
-                    crate::limit_resume::known_reset(error.resets_at.as_deref(), &error.message);
+                let limit_reset = crate::session_extensions::known_reset(
+                    error.resets_at.as_deref(),
+                    &error.message,
+                );
                 let (final_error_code, final_error_message) =
                     if provider == SupportedProvider::Codex {
                         let rec = crate::providers::codex_auth::reconcile_codex_turn_error(
@@ -11640,9 +10531,7 @@ pub fn spawn_session_turn_with_provenance(
                                 rec.updated_snapshot.as_ref(),
                             )
                         {
-                            crate::routes_batch2::providers_secrets::persist_probe_entry(
-                                &data_dir, acct_id, snap,
-                            );
+                            crate::account_selection::persist_probe_entry(&data_dir, acct_id, snap);
                         }
                         (rec.code, rec.message)
                     } else {
@@ -11739,8 +10628,8 @@ pub fn spawn_session_turn_with_provenance(
     });
 }
 
-pub(crate) fn resolve_session_auto_retry_delays_override(
-    state: &Batch3State,
+pub fn resolve_session_auto_retry_delays_override(
+    state: &SessionRuntimeState,
 ) -> Option<Vec<Duration>> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(delays) = state
@@ -11755,7 +10644,7 @@ pub(crate) fn resolve_session_auto_retry_delays_override(
     None
 }
 
-fn resolve_session_auto_retry_delays(state: &Batch3State) -> Vec<Duration> {
+fn resolve_session_auto_retry_delays(state: &SessionRuntimeState) -> Vec<Duration> {
     resolve_session_auto_retry_delays_override(state).unwrap_or_else(|| {
         vec![
             Duration::from_secs(20),
@@ -11900,12 +10789,12 @@ impl TurnPublicProjectIdSlot {
 #[derive(Clone, Copy)]
 struct SessionFailoverContext<'a> {
     db: &'a Arc<DeskDb>,
-    state: &'a Arc<Batch3State>,
+    state: &'a Arc<SessionRuntimeState>,
     realtime: &'a Arc<Batch4State>,
     data_dir: &'a Path,
     provider: SupportedProvider,
     cli: &'a ProviderCli,
-    role_extras: &'a crate::orchestration::pm_runtime::RoleTurnExtras,
+    role_extras: &'a crate::role_turn_types::RoleTurnExtras,
     preferred_cwd: &'a str,
     thread_id: &'a str,
     turn_id: &'a str,
@@ -12058,7 +10947,7 @@ async fn execute_session_failover_attempt(
 ) -> FailoverAttemptOutcome {
     let (account_env, account_env_remove, next_resolved_id, next_auth_generation) =
         match resolve_session_account_isolation_for_state_with_generation(
-            ctx.state,
+            &ctx.state.env,
             ctx.db,
             ctx.data_dir,
             ctx.provider.id(),
@@ -12130,6 +11019,7 @@ async fn execute_session_failover_attempt(
     let _provider_turn_guard = if !attempt_session.is_af_bound() {
         match ctx
             .state
+            .env
             .provider_update
             .try_acquire_turn_guard(ctx.provider)
         {
@@ -12457,13 +11347,19 @@ async fn execute_session_failover_attempt(
                 ctx.turn_id,
                 attempt_session.project_id.clone(),
             );
+        let tool_calls = LiveToolCalls::new(fut_cli.cwd.clone(), known_secrets);
+        #[cfg(any(test, feature = "test-support"))]
+        let tool_calls = match ctx.state.running_output_interval() {
+            Some(interval) => tool_calls.with_running_output_interval(interval),
+            None => tool_calls,
+        };
         let (live_progress_tx, live_progress_handle, handled) = spawn_live_progress_consumer(
             Arc::clone(ctx.db),
             Arc::clone(ctx.realtime),
             attempt_session.id.clone(),
             ctx.thread_id.to_string(),
             ctx.turn_id.to_string(),
-            LiveToolCalls::new(fut_cli.cwd.clone(), known_secrets),
+            tool_calls,
             fo_subagent_control,
         );
         let outcome = {
@@ -12729,7 +11625,11 @@ async fn run_session_account_failover(
             Ok(Ok(_)) => {
                 denied_backup_policy = None;
                 if !session.is_af_bound()
-                    && ctx.state.provider_update.is_provider_updating(ctx.provider)
+                    && ctx
+                        .state
+                        .env
+                        .provider_update
+                        .is_provider_updating(ctx.provider)
                 {
                     return SessionFailoverResult::TerminalOtherError {
                         err: CliTurnError::new(
@@ -13890,6 +12790,70 @@ mod tests {
         assert_eq!(acp_plan(&agy).tool_profile, ToolProfile::WriteWorker);
         for key in crate::agy_acp::AGY_ACP_STRIP_ENV_KEYS {
             assert!(agy.env_remove.iter().any(|removed| removed == key));
+        }
+    }
+
+    #[tokio::test]
+    async fn account_runtime_env_keeps_each_provider_subscription_rule() {
+        use crate::providers::{SubscriptionGuard, SupportedProvider, registered_descriptors};
+
+        for descriptor in registered_descriptors() {
+            if descriptor.account_env.subscription_guard != SubscriptionGuard::default() {
+                assert_eq!(
+                    descriptor.id, "claude",
+                    "{} has no login preflight",
+                    descriptor.id
+                );
+            }
+        }
+
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("db"),
+        );
+        let data_dir =
+            std::env::temp_dir().join(format!("af-subscription-rule-{}", std::process::id()));
+        for (provider, strips_unasked, strips_when_asked) in [
+            ("claude", true, true),
+            ("codex", false, true),
+            ("agy", false, true),
+            ("never-registered", false, false),
+        ] {
+            let account = format!("acc-rule-{provider}");
+            db.create_provider_account(&json!({
+                "id": account,
+                "providerKind": provider,
+                "label": provider,
+                "authMode": "subscription_cli",
+                "profileIsolation": "host_default",
+                "enabled": true
+            }))
+            .expect("create account");
+            let removals = SupportedProvider::from_id(provider)
+                .map(|known| known.descriptor().account_env.subscription_removals(false))
+                .unwrap_or_default();
+            assert_eq!(removals.is_empty(), !strips_when_asked, "{provider}");
+            for account_id in [None, Some(account.as_str())] {
+                for (subscription_only, strips) in
+                    [(false, strips_unasked), (true, strips_when_asked)]
+                {
+                    let resolved = crate::bot_shared::resolve_account_runtime_env(
+                        &db,
+                        &data_dir,
+                        provider,
+                        account_id,
+                        None,
+                        subscription_only,
+                    )
+                    .await
+                    .unwrap_or_else(|_| panic!("{provider} {account_id:?}"));
+                    let expected = if strips { removals.clone() } else { Vec::new() };
+                    assert_eq!(
+                        resolved.env_remove, expected,
+                        "{provider} {account_id:?} {subscription_only}"
+                    );
+                }
+            }
         }
     }
 
@@ -16766,8 +15730,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
         );
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (mut sess, _) = db
@@ -16965,8 +15933,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         std::fs::set_permissions(&agy_mock, std::fs::Permissions::from_mode(0o755))
             .expect("chmod agy mock");
 
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("lock") = Some(agy_mock);
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        *state.env.test_provider_bin.lock().expect("lock") = Some(agy_mock);
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let turn_val = db
@@ -17073,8 +16045,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         std::fs::set_permissions(&agy_mock, std::fs::Permissions::from_mode(0o755))
             .expect("chmod agy mock");
 
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("lock") = Some(agy_mock);
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        *state.env.test_provider_bin.lock().expect("lock") = Some(agy_mock);
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (sess, _) = db
@@ -18255,8 +17231,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let migrations = af_desk_db::test_support::migrations_dir();
         let db =
             std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("lock") = Some(claude_mock.clone());
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        *state.env.test_provider_bin.lock().expect("lock") = Some(claude_mock.clone());
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (proj, _) = db
@@ -18396,14 +17376,14 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         dir: std::path::PathBuf,
         calls_log: std::path::PathBuf,
         db: std::sync::Arc<af_desk_db::DeskDb>,
-        state: std::sync::Arc<crate::routes_batch3::Batch3State>,
+        state: std::sync::Arc<crate::session_state::SessionRuntimeState>,
         realtime: std::sync::Arc<crate::event_hub::Batch4State>,
         session_id: String,
     }
 
     #[cfg(unix)]
     impl ClaudeDowngradeHarness {
-        fn new(label: &str, accept_edits_body: &str) -> Self {
+        pub fn new(label: &str, accept_edits_body: &str) -> Self {
             use std::os::unix::fs::PermissionsExt;
 
             let dir = std::env::temp_dir().join(format!(
@@ -18445,8 +17425,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             let db = std::sync::Arc::new(
                 af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"),
             );
-            let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-            *state.test_provider_bin.lock().expect("lock") = Some(claude_mock);
+            let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                    std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+                )),
+            ));
+            *state.env.test_provider_bin.lock().expect("lock") = Some(claude_mock);
             let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
             let (proj, _) = db
                 .create_project(&json!({
@@ -18475,7 +17459,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             }
         }
 
-        async fn run_turn(&self, text: &str) -> af_desk_db::TurnRecord {
+        pub async fn run_turn(&self, text: &str) -> af_desk_db::TurnRecord {
             let current = self.db.get_session(&self.session_id).expect("get session");
             let turn_val = self
                 .db
@@ -18556,7 +17540,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 .collect()
         }
 
-        fn finish(self) {
+        pub fn finish(self) {
             super::instruction_receipts::invalidate_session_turn_context(&self.session_id);
             drop(self.db);
             let _ = std::fs::remove_dir_all(&self.dir);
@@ -19090,7 +18074,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let next_tid = next_turn["turnId"].as_str().expect("turnId");
         let _ = prior_turn_id;
 
-        let state = super::Arc::new(super::Batch3State::default());
+        let state = super::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
         *state.test_utility_executor.lock().expect("lock") =
             Some(super::Arc::new(FixedExec("UTILITY_RESEED_SUMMARY_OK")));
         let (ctx_enabled, _) = super::resolve_handoff_context_for_session(
@@ -19599,7 +18587,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .unwrap();
         session.id = "missing-session-id".to_string();
 
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
         let cli = super::ProviderCli {
             binary: std::path::PathBuf::from("claude"),
@@ -19624,7 +18616,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 data_dir: &dir,
                 provider: crate::providers::SupportedProvider::Claude,
                 cli: &cli,
-                role_extras: &crate::orchestration::pm_runtime::RoleTurnExtras::default(),
+                role_extras: &crate::role_turn_types::RoleTurnExtras::default(),
                 preferred_cwd: "/tmp/ws",
                 thread_id: "th-1",
                 turn_id: "turn-1",
@@ -20681,8 +19673,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).unwrap(),
         );
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().unwrap() = Some(cli);
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        *state.env.test_provider_bin.lock().unwrap() = Some(cli);
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (sess, _) = db
@@ -20917,7 +19913,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let thread_id = turn_val["threadId"].as_str().unwrap().to_string();
         let turn_id = turn_val["turnId"].as_str().unwrap().to_string();
 
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
         state.set_local_mcp_endpoint(Some("http://127.0.0.1:19999/mcp".to_string()));
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
         let provider_cli = super::ProviderCli {
@@ -20943,7 +19943,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 data_dir: &dir,
                 provider: crate::providers::SupportedProvider::Claude,
                 cli: &provider_cli,
-                role_extras: &crate::orchestration::pm_runtime::RoleTurnExtras::default(),
+                role_extras: &crate::role_turn_types::RoleTurnExtras::default(),
                 preferred_cwd: &dir.to_string_lossy(),
                 thread_id: &thread_id,
                 turn_id: &turn_id,
@@ -21070,8 +20070,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).unwrap(),
         );
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().unwrap() = Some(cli);
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        *state.env.test_provider_bin.lock().unwrap() = Some(cli);
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (sess, _) = db
@@ -22075,7 +21079,11 @@ sys.stdout.flush()
             std::fs::remove_file(dir.join("projection.db")).unwrap();
         }
 
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
         let provider_cli = super::ProviderCli {
             binary: cli,
@@ -22098,7 +21106,7 @@ sys.stdout.flush()
             data_dir: &dir,
             provider: crate::providers::SupportedProvider::Claude,
             cli: &provider_cli,
-            role_extras: &crate::orchestration::pm_runtime::RoleTurnExtras::default(),
+            role_extras: &crate::role_turn_types::RoleTurnExtras::default(),
             preferred_cwd: &work_dir.to_string_lossy(),
             thread_id: &thread_id,
             turn_id: &turn_id,

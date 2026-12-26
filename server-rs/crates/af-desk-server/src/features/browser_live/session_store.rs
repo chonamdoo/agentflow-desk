@@ -50,7 +50,7 @@ fn map_keystore_err(err: KeyStoreError) -> VaultError {
 }
 
 impl ProtectedWebSessionStore {
-    pub(crate) fn new(data_dir: &Path, keystore: Arc<dyn MasterKeyStore>) -> Self {
+    pub fn new(data_dir: &Path, keystore: Arc<dyn MasterKeyStore>) -> Self {
         Self {
             sessions_root: data_dir.join("personal-web-sessions"),
             keystore,

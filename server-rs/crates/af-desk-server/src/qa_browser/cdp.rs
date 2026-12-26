@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use super::diagnostics::{Diagnostics, field, redact, redact_url};
-use super::policy::{PNG_MAGIC, Viewport, browser_url, decode_base64};
+pub use super::policy::{PNG_MAGIC, Viewport, browser_url, decode_base64};
 use super::{QaError, QaResult};
 
 const CDP_TIMEOUT: Duration = Duration::from_secs(10);

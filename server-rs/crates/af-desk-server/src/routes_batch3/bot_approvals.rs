@@ -9,9 +9,10 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use crate::auth::try_decode_uri_component;
+use crate::batch1_context::db_error_response;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::read_api::registry::Registry;
-use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::skill_script_approvals::{list_scope, visible_approvals};
 use crate::routes_wave0::json_response_opts;
@@ -56,7 +57,7 @@ async fn handle_list_all_approvals(ctx: &Batch3Context<'_>) -> Response<Full<Byt
     let q = parse_query_map(ctx.raw_query);
     let bot_filter = q.get("botId").filter(|s| !s.is_empty()).cloned();
     let status_filter = q.get("status").filter(|s| !s.is_empty()).cloned();
-    let scope = crate::mobile_project_guard::request_read_scope(ctx);
+    let scope = crate::routes_batch3::request_read_scope(ctx);
     let res = run_db(ctx.db, move |db| {
         let mut list = db.list_bot_approval_cards(
             bot_filter.as_deref(),
@@ -431,8 +432,8 @@ async fn handle_session_runtime_respond(
                 "Missing or invalid token",
             );
         };
-        if verified.scope == crate::routes_batch2::SCOPE_QA_NODE
-            || verified.scope == crate::routes_batch2::SCOPE_MOBILE_READONLY
+        if verified.scope == crate::http_primitives::SCOPE_QA_NODE
+            || verified.scope == crate::http_primitives::SCOPE_MOBILE_READONLY
         {
             return ctx.err(
                 StatusCode::FORBIDDEN,
@@ -441,7 +442,7 @@ async fn handle_session_runtime_respond(
             );
         }
     }
-    let scope = crate::mobile_project_guard::request_read_scope(ctx);
+    let scope = crate::routes_batch3::request_read_scope(ctx);
     let b1 = ctx.as_batch1();
     let req_id = body
         .get("requestId")
@@ -497,6 +498,7 @@ async fn handle_session_runtime_respond(
         .is_ok_and(|v| v.get("idempotentReplay").and_then(Value::as_bool) != Some(true))
     {
         ctx.state
+            .session
             .tool_approvals
             .notify_question_settled(&sid_notify, &req_id_notify);
         sync_db_events_and_notify(ctx.db, ctx.realtime).await;

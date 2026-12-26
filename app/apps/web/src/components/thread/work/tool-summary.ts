@@ -157,12 +157,7 @@ export function errorSummaryFromOutput(
 }
 
 /** Cut to `max` characters (by code point), ending with an ellipsis when cut. */
-export function clipText(text: string, max: number): string {
-  return clip(text, max);
-}
-
-/** Cut to `max` characters (by code point), ending with an ellipsis when cut. */
-function clip(text: string, max: number): string {
+export function clip(text: string, max: number): string {
   const chars = Array.from(text);
   if (chars.length <= max) return text;
   return `${chars

@@ -315,7 +315,13 @@ async fn phones_merge_pull_requests_in_allowed_projects() {
     let (status, merged) = desk.merge(OWNER_TOKEN, 7, json!({ "sha": HEAD_SHA })).await;
     assert_eq!(status, StatusCode::OK, "{merged}");
     assert_eq!(merged["merged"], true, "{merged}");
-    let (status, merged) = desk.merge(OWNER_TOKEN, 8, json!({})).await;
+    let merges_before_missing = desk.merges();
+    let (status, missing) = desk.merge(OWNER_TOKEN, 8, json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{missing}");
+    assert_eq!(missing["error"]["code"], "missing_head_sha", "{missing}");
+    assert_eq!(desk.merges(), merges_before_missing);
+    assert_eq!(desk.state(8), "open");
+    let (status, merged) = desk.merge(OWNER_TOKEN, 8, json!({ "sha": HEAD_SHA })).await;
     assert_eq!(status, StatusCode::OK, "{merged}");
 
     let (status, issued) = desk
@@ -344,9 +350,22 @@ async fn phones_merge_pull_requests_in_allowed_projects() {
     let (status, _, merged) = post(desk.attach_port, &path, &ssh_owner, body).await;
     assert_eq!(status, StatusCode::OK, "{merged}");
 
+    let merges_before_missing = desk.merges();
+    let (status, missing) = desk
+        .merge(&only_b, 11, json!({ "projectId": desk.project_b }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{missing}");
+    assert_eq!(missing["error"]["code"], "missing_head_sha", "{missing}");
+    assert_eq!(desk.merges(), merges_before_missing);
+    assert_eq!(desk.state(11), "open");
+
     for (token, number, body) in [
         (&any_project, 10, json!({ "sha": HEAD_SHA })),
-        (&only_b, 11, json!({ "projectId": desk.project_b })),
+        (
+            &only_b,
+            11,
+            json!({ "projectId": desk.project_b, "sha": HEAD_SHA }),
+        ),
     ] {
         let (status, merged) = desk.merge(token, number, body).await;
         assert_eq!(status, StatusCode::OK, "{merged}");
@@ -358,10 +377,10 @@ async fn phones_merge_pull_requests_in_allowed_projects() {
         desk.merges(),
         [
             format!("pr merge 7 {repo} --match-head-commit {HEAD_SHA}"),
-            format!("pr merge 8 {repo}"),
+            format!("pr merge 8 {repo} --match-head-commit {HEAD_SHA}"),
             format!("pr merge 9 {repo} --match-head-commit {HEAD_SHA}"),
             format!("pr merge 10 {repo} --match-head-commit {HEAD_SHA}"),
-            format!("pr merge 11 {repo}"),
+            format!("pr merge 11 {repo} --match-head-commit {HEAD_SHA}"),
         ]
     );
     for number in PR_NUMBERS {

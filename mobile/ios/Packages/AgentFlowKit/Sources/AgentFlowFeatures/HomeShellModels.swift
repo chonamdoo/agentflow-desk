@@ -39,13 +39,34 @@ public struct HomeConnectionPillState: Sendable, Equatable {
         self.accessibilityLabel = accessibilityLabel
     }
 
-    public static func resolve(isConnected: Bool, pendingConfirmations: Int) -> HomeConnectionPillState {
+    public static func resolve(
+        isConnected: Bool,
+        pendingConfirmations: Int,
+        requiresRepair: Bool = false,
+        isUnreachable: Bool = false
+    ) -> HomeConnectionPillState {
         if !isConnected {
             return HomeConnectionPillState(
                 title: "기기 연결",
                 tone: .idle,
                 action: .pair,
                 accessibilityLabel: "기기 연결"
+            )
+        }
+        if requiresRepair {
+            return HomeConnectionPillState(
+                title: "다시 연결 필요",
+                tone: .failed,
+                action: .pair,
+                accessibilityLabel: "인증이 만료되어 다시 연결이 필요합니다"
+            )
+        }
+        if isUnreachable {
+            return HomeConnectionPillState(
+                title: "연결 확인 필요",
+                tone: .needs,
+                action: .openSettings,
+                accessibilityLabel: "Desk 연결 확인 필요, 설정 열기"
             )
         }
         if pendingConfirmations > 0 {

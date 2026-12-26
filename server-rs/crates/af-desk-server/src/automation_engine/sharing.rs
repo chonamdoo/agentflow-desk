@@ -258,7 +258,7 @@ fn document(auto: &AutomationRecord, token: &str) -> Result<(String, String), Db
     Ok((stem, markdown))
 }
 
-pub(crate) fn export_one(auto: &AutomationRecord, token: &str) -> Result<Value, DbError> {
+pub fn export_one(auto: &AutomationRecord, token: &str) -> Result<Value, DbError> {
     let (stem, markdown) = document(auto, token)?;
     Ok(json!({"fileName": format!("{stem}.md"), "markdown": markdown}))
 }
@@ -287,7 +287,7 @@ fn add_stored_entry(zip: &mut Vec<u8>, directory: &mut Vec<u8>, name: &str, cont
     directory.extend_from_slice(name.as_bytes());
 }
 
-pub(crate) fn export_all(list: &[AutomationRecord], token: &str) -> Result<Value, DbError> {
+pub fn export_all(list: &[AutomationRecord], token: &str) -> Result<Value, DbError> {
     let mut skipped = Vec::new();
     let mut included = 0u16;
     let mut names = HashSet::new();

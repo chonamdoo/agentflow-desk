@@ -17,6 +17,7 @@ import {
   DialogPortal,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 /** One image the viewer can show. */
@@ -123,6 +124,7 @@ function ImageViewer({
   onOpenChange: (open: boolean) => void;
   returnFocus: () => void;
 }) {
+  const { t } = useI18n();
   const closeRef = useRef<HTMLButtonElement>(null);
   const image = images[index];
   const many = images.length > 1;
@@ -175,7 +177,7 @@ function ImageViewer({
             <div className="ml-auto flex shrink-0 items-center gap-1">
               <Button variant="ghost" size="sm" className={onDark} asChild>
                 <a href={image.src} download={image.downloadName ?? ""}>
-                  <Download /> Download
+                  <Download /> {t("imageViewer.download")}
                 </a>
               </Button>
               <DialogPrimitive.Close asChild>
@@ -184,7 +186,7 @@ function ImageViewer({
                   variant="ghost"
                   size="icon-sm"
                   className={onDark}
-                  aria-label="Close"
+                  aria-label={t("common.close")}
                 >
                   <XIcon />
                 </Button>

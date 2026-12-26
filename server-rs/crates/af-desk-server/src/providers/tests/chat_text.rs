@@ -5,13 +5,13 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::chat_attachments::SavedChatAttachment;
+use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
 use crate::providers::claude::transport_with_claude_accept_edits_fallback;
 use crate::providers::drivers::{LaunchGateFuture, ProviderCli, TurnHandles, run_turn};
 use crate::providers::{
     AccountRuntimeEnv, IsolationScope, ProviderError, ResolvedPermission, SupportedProvider,
     TurnInstructions, TurnRequest, TurnTransport,
 };
-use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
 
 const REFERENCE: &str = "chat-text-marker-7f3a";
 
@@ -507,7 +507,7 @@ fn inactivity_limit_ends_a_turn_that_stops_reading_its_input() {
             ))
             .args(["--exact", "--test-threads=1"])
             .env(CHILD, "1")
-            .env("AFDESK_INACTIVITY_TIMEOUT_SECS", "2")
+            .env("AFDESK_INACTIVITY_TIMEOUT_SECS", "1")
             .output()
             .expect("child test");
         let stdout = String::from_utf8_lossy(&output.stdout);

@@ -68,6 +68,9 @@ test("the Files panel finds names and opened text, and attaches once without sen
   expect(started.status).toBe("started");
   const id = started.sessionId;
   try {
+    const chunk = page.waitForResponse((response) =>
+      /\/assets\/files-panel-[^/]*\.js$/.test(new URL(response.url()).pathname),
+    );
     await page.goto(`${new URL(env("CODEDEN_E2E_URL")).origin}/sessions/${id}`);
     await expect(page.getByText("No messages yet")).toBeVisible();
     const sends: string[] = [];
@@ -82,6 +85,7 @@ test("the Files panel finds names and opened text, and attaches once without sen
     await page.keyboard.press("Alt+2");
     const search = page.getByRole("textbox", { name: "파일 찾기" });
     await expect(search).toBeVisible();
+    expect((await chunk).ok()).toBeTruthy();
     await search.fill("package.json");
     const tree = page.getByTestId("files-tree");
     await expect(tree.getByText("README.md", { exact: true })).toHaveCount(0);
@@ -124,7 +128,9 @@ test("the browser panel streams a page the session's browser opened", async ({ p
     // Alt+3 opens the right panel on its Browser tab.
     await page.keyboard.press("Alt+3");
     await expect(page.getByTestId("browser-closed")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Open browser" })).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: /^(Open browser|브라우저 열기)$/ }),
+    ).toBeVisible();
   });
 
   await test.step("navigating through the API opens it and frames arrive", async () => {
@@ -134,7 +140,7 @@ test("the browser panel streams a page the session's browser opened", async ({ p
     await expect(page.getByTestId("browser-canvas")).toHaveAttribute("data-has-frame", "1", {
       timeout: 30_000,
     });
-    await expect(page.getByLabel("Address")).toHaveValue(siteUrl);
+    await expect(page.getByLabel(/^(Address|주소)$/)).toHaveValue(siteUrl);
     // The canvas really has pixels: the fixture page is blue.
     const blue = await page.getByTestId("browser-canvas").evaluate((el) => {
       const c = el as HTMLCanvasElement;
@@ -201,8 +207,8 @@ test("the browser panel streams a page the session's browser opened", async ({ p
   });
 
   await test.step("closing the browser returns to the open screen", async () => {
-    await page.getByRole("button", { name: "Browser options" }).click();
-    await page.getByRole("menuitem", { name: "Close browser" }).click();
+    await page.getByRole("button", { name: /^(Browser options|브라우저 옵션)$/ }).click();
+    await page.getByRole("menuitem", { name: /^(Close browser|브라우저 닫기)$/ }).click();
     await expect(page.getByTestId("browser-closed")).toBeVisible({ timeout: 15_000 });
   });
 

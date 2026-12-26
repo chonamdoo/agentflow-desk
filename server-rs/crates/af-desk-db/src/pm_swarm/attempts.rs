@@ -81,4 +81,15 @@ impl DeskDb {
     pub fn is_prior_pm_work_attempt_session(&self, session_id: &str) -> Result<bool, DbError> {
         self.with_conn(|conn| is_prior_work_attempt_on_conn(conn, session_id))
     }
+
+    pub fn reject_if_prior_pm_work_attempt_session(&self, session_id: &str) -> Result<(), DbError> {
+        if self.is_prior_pm_work_attempt_session(session_id)? {
+            return Err(DbError::Conflict {
+                code: "session_read_only",
+                message: "지난 시도의 대화는 읽기만 할 수 있어요. 새 말, 답, 멈춤, 이어 가기는 최신 시도에서 해 주세요."
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
 }

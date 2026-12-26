@@ -334,7 +334,7 @@ struct StageDirGuard {
 }
 
 impl StageDirGuard {
-    fn create(parent: &Path) -> Result<Self, HostAdoptError> {
+    pub fn create(parent: &Path) -> Result<Self, HostAdoptError> {
         let name = format!(".af-adopt-stage-{}-{}", std::process::id(), Uuid::new_v4());
         let path = parent.join(name);
         fs::create_dir(&path).map_err(|err| {
@@ -1752,7 +1752,7 @@ struct SanitizationContext<'a> {
     report: SqliteRestoreSanitizationReport,
 }
 
-pub(crate) fn sanitize_and_verify_restored_desk_db(
+pub fn sanitize_and_verify_restored_desk_db(
     staged_db_path: &Path,
     live_epochs: &BTreeMap<String, i64>,
     live_estop_active: bool,

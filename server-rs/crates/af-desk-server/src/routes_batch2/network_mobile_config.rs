@@ -24,6 +24,7 @@ use crate::agent_instructions::{
 };
 use crate::agy_account::resolve_user_home_dir;
 use crate::auth::IngressMode;
+pub use crate::network_config_file::read_network_json_for_update;
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::system_fs::{
     is_forbidden_config_relative_path, is_forbidden_read_config_target, resolve_path_for_guard,
@@ -38,7 +39,7 @@ use crate::routes_batch2::{
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::ssh_attach::DeviceExchangeInput;
 use crate::static_web::resolve_environment_id;
-use crate::tailscale_serve::{DEFAULT_TAILSCALE_SERVE_PORT, write_json_atomic_durable};
+pub use crate::tailscale_serve::{DEFAULT_TAILSCALE_SERVE_PORT, write_json_atomic_durable};
 use af_protocol::policy::{
     ConfigWriteRoot, is_allowed_home_config_relative_path, resolve_path_for_policy_strict,
     usual_path_spelling,
@@ -4907,64 +4908,12 @@ fn is_valid_device_id(did: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-pub(crate) fn sanitize_network_response(mut net: Value) -> Value {
-    if let Some(obj) = net.as_object_mut() {
-        obj.remove("passwordHash");
-    }
-    if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
-        for dev in arr {
-            if let Some(obj) = dev.as_object_mut() {
-                obj.remove("tokenHash");
-                obj.entry("is_current").or_insert_with(|| json!(false));
-            }
-        }
-    }
-    net
-}
+pub use crate::network_config_file::{read_network_json, sanitize_network_response};
 
 fn persist_network_json(data_dir: &Path, net: &Value) -> Result<(), String> {
     let file = data_dir.join("remote-access.json");
     write_json_atomic_durable(&file, net, true)
         .map_err(|err| format!("Failed to persist remote access settings: {err}"))
-}
-
-fn default_network_json(port: u16) -> Value {
-    json!({
-        "enabled": false,
-        "port": port,
-        "hasPassword": false,
-        "devices": [],
-    })
-}
-
-fn read_network_json_for_update(data_dir: &Path, port: u16) -> Result<Value, String> {
-    let file = data_dir.join("remote-access.json");
-    match fs::read_to_string(&file) {
-        Ok(raw) => {
-            let val: Value = serde_json::from_str(&raw)
-                .map_err(|err| format!("Failed to parse existing remote access state: {err}"))?;
-            if val.is_object() {
-                Ok(val)
-            } else {
-                Err("Existing remote access state is not a JSON object.".to_string())
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(default_network_json(port)),
-        Err(err) => Err(format!(
-            "Failed to read existing remote access state: {err}"
-        )),
-    }
-}
-
-pub(crate) fn read_network_json(data_dir: &Path, port: u16) -> Value {
-    let file = data_dir.join("remote-access.json");
-    if let Ok(raw) = fs::read_to_string(file)
-        && let Ok(val) = serde_json::from_str::<Value>(&raw)
-        && val.is_object()
-    {
-        return val;
-    }
-    default_network_json(port)
 }
 
 fn detect_mcp_marketplace_host_kind() -> &'static str {

@@ -160,7 +160,7 @@ public struct BotBrowserCardView: View {
                 screenshotError = nil
                 screenshotData = try await loadScreenshot(artifactId)
             } catch {
-                screenshotError = error.localizedDescription
+                screenshotError = UserFacingCopy.errorMessageKo(error)
             }
         }
         .onChange(of: activity.wallAlert) { _, nextWall in

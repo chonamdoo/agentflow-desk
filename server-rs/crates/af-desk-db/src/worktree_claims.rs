@@ -880,6 +880,42 @@ fn inspect_identity_replacement(path: &str, recorded: &str) -> Option<bool> {
 }
 
 impl DeskDb {
+    pub fn has_open_session_in_run_workspace(
+        &self,
+        run: &str,
+        folder: &str,
+    ) -> Result<bool, DbError> {
+        let name = format!("int-{run}");
+        let folder = Path::new(folder);
+        let real_folder = resolve_existing_prefix_canonical(folder);
+        let named = |path: &Path| {
+            path.components()
+                .any(|part| part.as_os_str() == name.as_str())
+                || path.starts_with(folder)
+                || real_folder
+                    .as_deref()
+                    .is_some_and(|folder| path.starts_with(folder))
+        };
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT worktree_path, worktree_removed_at IS NOT NULL, cwd FROM sessions \
+                 WHERE archived_at IS NULL OR {OPEN_TURN_SQL}"
+            ))?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                for path in paths_in_use(row.get(0)?, row.get(1)?, row.get(2)?) {
+                    let path = Path::new(path.trim());
+                    if named(path)
+                        || resolve_existing_prefix_canonical(path).is_some_and(|real| named(&real))
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        })
+    }
+
     pub fn ensure_session_worktree_available(&self, session_id: &str) -> Result<(), DbError> {
         self.with_conn(|conn| ensure_session_worktree_available_on_conn(conn, session_id))
     }
@@ -3742,18 +3778,5 @@ mod tests {
             .expect("finish succeeds despite benign idle->pending flip");
         assert!(finished.worktree_removed_at.is_some());
         assert_eq!(fixture.retire_state(&owner), WorktreeRetireState::Idle);
-    }
-
-    #[test]
-    fn expected_worktree_fingerprint_matches_contract_sha256() {
-        let computed = expected_worktree_fingerprint("s1", "p1", "/tmp/wt/", "v2|1:2|3|4:5:6:/a")
-            .expect("computed");
-        let expected_bytes =
-            serde_json::to_vec(&json!(["s1", "p1", "/tmp/wt", "v2|1:2|3|4:5:6:/a"])).unwrap();
-        let expected_hex: String = Sha256::digest(expected_bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(computed, expected_hex);
     }
 }

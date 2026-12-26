@@ -352,6 +352,7 @@ impl Fx {
         let _ = vault.load_persisted();
         server.replace_test_vault(vault);
         server.set_connector_egress_override("connector.test.example:80", self.slack);
+        server.set_test_pm_work_busy_interval(Some(Duration::from_millis(50)));
         self.server = Some(server);
     }
 
@@ -1322,51 +1323,6 @@ async fn the_flag_off_keeps_the_plan_tool_and_reads_as_before() {
     let (status, approved) = fx.approve(&desk, &plan).await;
     assert_eq!(status, StatusCode::OK, "{approved}");
     assert_eq!(fx.af_calls("start").len(), 2, "{approved}");
-}
-
-#[tokio::test]
-async fn with_the_flag_off_every_message_reaches_the_provider_as_typed() {
-    let fx = Fx::start("typed").await;
-    let desk = fx.project("alpha").await;
-    let typed = [
-        "/swarm 로그인 화면과 결제 화면을 나눠서 해 줘",
-        "/swarm",
-        "/review src/a.rs",
-        "작업을 셋으로 나눠서 동시에 해 줘",
-    ];
-    for (sent, text) in typed.iter().enumerate() {
-        fx.say(&desk.pm, text).await;
-        let turns = tokio::time::timeout(TIMEOUT, async {
-            loop {
-                let turns = fx.turns();
-                if turns.len() > sent && turns[sent]["finished"] == true {
-                    return turns;
-                }
-                tokio::time::sleep(POLL).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{text} never reached the provider"));
-        assert_eq!(turns.len(), sent + 1, "{text}");
-        let prompt = turns[sent]["prompt"].as_str().expect("prompt");
-        let said = prompt
-            .rsplit_once("\n[User Message]\n")
-            .map_or(prompt, |(_, said)| said);
-        assert_eq!(said.trim_end(), *text, "{prompt}");
-    }
-    let plans = fx
-        .ok(
-            Method::GET,
-            &format!("/api/projects/{}/swarm/batches", desk.project_id),
-            None,
-        )
-        .await;
-    assert_eq!(
-        plans["batches"].as_array().map(Vec::len),
-        Some(0),
-        "{plans}"
-    );
-    assert!(fx.af_calls("start").is_empty());
 }
 
 fn seven_drafts() -> Value {

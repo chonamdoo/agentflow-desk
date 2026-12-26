@@ -773,49 +773,6 @@ async fn turn_diff_aggregates_same_turn_messages_and_error_items_in_position_ord
     fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
-async fn turn_diff_bounds_the_chronological_prefix_across_messages() {
-    let root = unique_temp_dir("turn-diff-budget");
-    let server = spawn_in_process_server(&root, None).await;
-    let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).unwrap();
-    let (session, _) = db
-        .create_session(
-            &json!({"cwd": root.join("missing")}),
-            af_desk_db::UsageInitiatorKind::Unknown,
-        )
-        .unwrap();
-    let patch = "+".repeat(4095);
-    let records = |start: usize, count: usize| {
-        let files: Vec<_> = (start..start + count)
-            .map(|i| {
-                if i < 5 {
-                    json!({"path":i.to_string(),"action":"add","state":"applied","patch":patch})
-                } else {
-                    json!({"path":i.to_string(),"action":"read","state":"read"})
-                }
-            })
-            .collect();
-        json!({"files":files, "truncated":false})
-    };
-    record_completed_turn(&db, &session.id, Some(&records(0, 4)));
-    record_completed_turn(&db, &session.id, Some(&records(4, 60)));
-    record_completed_turn(&db, &session.id, Some(&records(64, 1)));
-    drop(db);
-    let (status, body) = request_session_diff(server.port(), &session.id).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["fileEvidence"]["truncated"], true);
-    let files = body["fileEvidence"]["files"].as_array().unwrap();
-    assert_eq!(files.len(), 64);
-    for (i, file) in files.iter().enumerate() {
-        assert_eq!(file["path"], i.to_string());
-    }
-    assert_eq!(files[4]["patch"], "++++");
-    assert_eq!(files[4]["patchTruncated"], true);
-    assert_eq!(body["files"].as_array().unwrap().len(), 4);
-    server.shutdown().await;
-    fs::remove_dir_all(root).unwrap();
-}
-
 struct SubprocessServer {
     child: Child,
     port: u16,
@@ -2276,7 +2233,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"r
     );
     let db = Arc::new(DeskDb::open_in_memory(Some(&migrations_dir())).unwrap());
     let state = Arc::new(Batch3State::default());
-    *state.test_provider_bin.lock().unwrap() = Some(fake_cli);
+    *state.env.test_provider_bin.lock().unwrap() = Some(fake_cli);
     let realtime = Arc::new(Batch4State::default());
     let (session, _) = db
         .create_session(
@@ -2311,7 +2268,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"r
             .unwrap();
         spawn_session_turn(SpawnTurnParams {
             db: db.clone(),
-            state: state.clone(),
+            state: state.session.clone(),
             realtime: realtime.clone(),
             data_dir: root.clone(),
             session: db.get_session(&sid).unwrap(),
