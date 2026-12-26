@@ -30,6 +30,9 @@ public struct InboxState: Sendable, Equatable {
     public fileprivate(set) var denialDraftOrder: [ApprovalDraftKey] = []
     public fileprivate(set) var loadGeneration = 0
     public fileprivate(set) var connectionGeneration = 0
+    public internal(set) var outboundSends: [String: OutboundSendCard] = [:]
+    public internal(set) var outboundSendAttempt = 0
+    public internal(set) var settledSendCount = 0
     public var refusals: [String: ApprovalRefusal]
     public var decisionErrors: [String: String] = [:]
     public var refusalBanner: String?
@@ -58,7 +61,7 @@ public struct InboxState: Sendable, Equatable {
         self.errorMessage = errorMessage
     }
 
-    fileprivate mutating func fetchApprovals() -> InboxEffect {
+    mutating func fetchApprovals() -> InboxEffect {
         loadGeneration += 1
         return .fetchApprovals(generation: loadGeneration)
     }
@@ -146,6 +149,7 @@ public struct InboxState: Sendable, Equatable {
         var cleared = InboxState(errorMessage: errorMessage)
         cleared.connectionGeneration = connectionGeneration + 1
         cleared.decisionAttempt = decisionAttempt
+        cleared.outboundSendAttempt = outboundSendAttempt
         return cleared
     }
 }
@@ -158,6 +162,8 @@ public enum InboxIntent: Sendable, Equatable {
     case decide(approvalId: String, decision: ApprovalResolution, reason: String? = nil)
     case decisionSubmitted(ApprovalOutcome, key: ApprovalDraftKey, connection: Int, attempt: Int)
     case decisionFailed(key: ApprovalDraftKey, message: String, connection: Int, attempt: Int)
+    case sendSettled(approvalId: String, result: OutboundSendResult, connection: Int, attempt: Int)
+    case checkSend(approvalId: String)
     case updateDenialDraft(ApprovalDraftKey, String)
     case dismissNotice
     case resetForConnectionChange
@@ -169,6 +175,7 @@ public enum InboxEffect: Sendable, Equatable {
     case observeApprovals([ApprovalRequest])
     case sessionUnauthorized
     case executeDecision(approval: ApprovalRequest, decision: ApprovalResolution, reason: String? = nil, connection: Int, attempt: Int)
+    case executeSend(approval: ApprovalRequest, connection: Int, attempt: Int)
 }
 
 public struct InboxReducer: MviReducer {
@@ -199,6 +206,7 @@ public struct InboxReducer: MviReducer {
                 next.forgetOutcome(id)
             }
             next.settleResolved(liveIds: liveIds)
+            let confirmed = OutboundSendReducer.loaded(&next)
             next.retainDenialDrafts(liveKeys: liveDraftKeys, liveIds: liveIds)
             next.refusals = next.refusals.filter { liveIds.contains($0.key) }
             next.pruneOutcomeKeys()
@@ -206,7 +214,7 @@ public struct InboxReducer: MviReducer {
                !next.approvals.contains(where: { $0.id == selected }) {
                 next.selectedApprovalId = next.approvals.first?.id
             }
-            return ReduceResult(state: next, effects: [.observeApprovals(items)])
+            return ReduceResult(state: next, effects: [.observeApprovals(items.filter { !$0.awaitingSend })] + confirmed)
 
         case .loadFailed(let message, let generation, let unauthorized):
             guard generation == next.loadGeneration else { return ReduceResult(state: next) }
@@ -217,6 +225,7 @@ public struct InboxReducer: MviReducer {
             }
             next.isLoading = false
             next.errorMessage = message
+            OutboundSendReducer.loadFailed(&next)
             return ReduceResult(state: next)
 
         case .select(let id):
@@ -224,13 +233,16 @@ public struct InboxReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .decide(let approvalId, let decision, let reason):
-            guard let approval = next.approvals.first(where: { $0.id == approvalId }) else {
+            guard let approval = next.approvals.first(where: { $0.id == approvalId })
+                ?? next.outboundSends[approvalId].flatMap({ $0.isRefused ? $0.approval : nil }) else {
                 return ReduceResult(state: next)
             }
             guard !next.pendingSubmissionIds.contains(approvalId),
                   next.acceptedMessages[approvalId] == nil else {
                 return ReduceResult(state: next)
             }
+            if let send = OutboundSendReducer.decide(next, approval: approval, decision: decision) { return send }
+            OutboundSendReducer.approving(&next, approval: approval, decision: decision)
             let key = ApprovalDraftKey(approval: approval)
             next.decisionAttempt += 1
             next.pendingSubmissionIds.insert(approvalId)
@@ -258,6 +270,7 @@ public struct InboxReducer: MviReducer {
                   next.ownsSubmission(key, connection: connection, attempt: attempt) else { return ReduceResult(state: next) }
             next.forgetSubmission(key.requestId)
             next.outcomeKeys[key.requestId] = key
+            if let send = OutboundSendReducer.decided(&next, outcome: outcome) { return send }
             if let refusalCode = outcome.refusalCode {
                 next.refusalBanner = "[\(refusalCode)] \(outcome.message)"
                 next.refusals[key.requestId] = ApprovalRefusal(code: refusalCode, message: outcome.message)
@@ -276,8 +289,19 @@ public struct InboxReducer: MviReducer {
             next.outcomeKeys[key.requestId] = key
             let liveIds = Set(next.approvals.map(\.id))
             next.decisionErrors = next.decisionErrors.filter { liveIds.contains($0.key) || $0.key == next.selectedApprovalId }
-            next.decisionErrors[key.requestId] = message
+            let shown = OutboundSendReducer.undecided(&next, approvalId: key.requestId, message: message)
+            next.decisionErrors[key.requestId] = shown
             return ReduceResult(state: next)
+
+        case .sendSettled(let approvalId, let result, let connection, let attempt):
+            guard var settled = OutboundSendReducer.settled(
+                next, approvalId: approvalId, result: result, connection: connection, attempt: attempt
+            ) else { return ReduceResult(state: next) }
+            let fetch = settled.fetchApprovals()
+            return ReduceResult(state: settled, effects: [fetch])
+
+        case .checkSend(let approvalId):
+            return OutboundSendReducer.checkAgain(next, approvalId: approvalId)
 
         case .updateDenialDraft(let key, let text):
             if text.isEmpty {
@@ -2964,6 +2988,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var session: ProjectSessionSummary?
     public var messages: [ProjectSessionMessage]
     public var reportedTodoLists: [SessionReportedTodoList]
+    public var activeTodoPlan: ActiveTodoPlan? = nil
     public var observedSubagents: [SessionObservedSubagent]
     public var subagentStopPhases: [String: SubagentStopPhase]
     public var expiredSubagentControlIds: Set<String>
@@ -3015,6 +3040,7 @@ public struct ProjectSessionState: Sendable, Equatable {
         session: ProjectSessionSummary? = nil,
         messages: [ProjectSessionMessage] = [],
         reportedTodoLists: [SessionReportedTodoList] = [],
+        activeTodoPlan: ActiveTodoPlan? = nil,
         observedSubagents: [SessionObservedSubagent] = [],
         subagentStopPhases: [String: SubagentStopPhase] = [:],
         expiredSubagentControlIds: Set<String> = [],
@@ -3055,6 +3081,7 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.session = session
         self.messages = messages
         self.reportedTodoLists = reportedTodoLists
+        self.activeTodoPlan = activeTodoPlan
         self.observedSubagents = observedSubagents
         self.subagentStopPhases = subagentStopPhases
         self.expiredSubagentControlIds = expiredSubagentControlIds
@@ -3107,6 +3134,7 @@ public struct ProjectSessionState: Sendable, Equatable {
         guard settings.enabled,
               canCompose,
               !isOffline,
+              !accessState.isUnavailable,
               !isTurnInFlight,
               !isSending,
               !isInterrupting,
@@ -3334,6 +3362,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.session = cachedSession
                 next.messages = []
                 next.reportedTodoLists = []
+                next.activeTodoPlan = nil
                 next.observedSubagents = []
                 next.subagentStopPhases = [:]
                 next.expiredSubagentControlIds = []
@@ -3450,6 +3479,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.followupIndex = 0
             }
             next.followups = detail.followups
+            next.activeTodoPlan = detail.activeTodoPlan
             next.replaceQuestions(with: detail.userQuestions)
             Self.reconcileObservedSubagents(in: &next, incoming: detail.observedSubagents, sessionId: detail.session.id)
             if next.session?.isActiveTurn == true {

@@ -168,6 +168,10 @@ final class ComposerFollowupSuggestionTests: XCTestCase {
         offline.isOffline = true
         XCTAssertNil(offline.visibleFollowupSuggestion(settings: enabled, canCompose: true))
 
+        var unavailable = base
+        unavailable.accessState = .unavailable(statusCode: 404, code: "not_found")
+        XCTAssertNil(unavailable.visibleFollowupSuggestion(settings: enabled, canCompose: true))
+
         var sending = base
         sending.isSending = true
         XCTAssertNil(sending.visibleFollowupSuggestion(settings: enabled, canCompose: true))

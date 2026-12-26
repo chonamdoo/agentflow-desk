@@ -5,6 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::validation::truncate_utf8_chars;
+use af_protocol::pm_delegation::{
+    ModelOrchestrationMode, OrchestrationCapability, PM_CONSULT_TOOL_NAME,
+};
 use af_redact::{
     is_sensitive_json_key, redact_sensitive_text_untruncated, redacted_marker, scan_secret_spans,
 };
@@ -41,7 +44,8 @@ pub use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group}
 use crate::providers::drivers::{append_capped_chunk, finalize_capped_stream_bytes};
 use crate::providers::login_dirs::LoginDirs;
 use crate::providers::{
-    ExternalMcpAttachment, ProviderError, ReadOnlyMcpAttachment, SessionWorkItemsMcpAttachment,
+    ExternalMcpAttachment, ModelOrchestrationQuery, ObservedNativeOrchestrationSignal,
+    OrchestrationTransport, ProviderError, ReadOnlyMcpAttachment, SessionWorkItemsMcpAttachment,
     SkillMcpAttachment, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
 };
 
@@ -2269,10 +2273,33 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 .is_some_and(|tool| allowed_tool_names.iter().any(|allowed| allowed == tool))
     }
 
+    fn pre_connect_pm_mcp_guard(&self, requested_model: Option<&str>) -> PreConnectPmMcpGuard {
+        evaluate_pre_connect_pm_mcp_guard(&PreConnectModelBinding {
+            requested_model,
+            observed_active_model: self.active_model.as_deref(),
+            observed_config_model: self.active_config_model.as_deref(),
+            cli_version: None,
+            fingerprint_matched: false,
+            probe_ok: false,
+            observed_signal: ObservedNativeOrchestrationSignal::None,
+        })
+    }
+
     fn is_role_or_brief_mcp_permission(&self, params: &Value) -> bool {
         self.readonly_mcp.as_ref().is_some_and(|ro| {
             self.matches_allowed_mcp_tool(params, &ro.server_name, &ro.allowed_tool_names)
                 || ro.pm_swarm.as_ref().is_some_and(|pm| {
+                    let has_consult = pm
+                        .allowed_tool_names
+                        .iter()
+                        .any(|tool| tool == PM_CONSULT_TOOL_NAME);
+                    if has_consult
+                        && !self
+                            .pre_connect_pm_mcp_guard(None)
+                            .allows_pm_mcp_attachment()
+                    {
+                        return false;
+                    }
                     self.matches_allowed_mcp_tool(params, &pm.server_name, &pm.allowed_tool_names)
                 })
         })
@@ -2402,6 +2429,25 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     }
 
     fn build_session_mcp_fields(&self, init: &Value) -> Result<Value, AcpFailure> {
+        let pm_guard = self.pre_connect_pm_mcp_guard(None);
+        self.build_session_mcp_fields_inner(init, pm_guard, true)
+    }
+
+    #[cfg(test)]
+    fn build_session_mcp_fields_with_pre_connect_guard(
+        &self,
+        init: &Value,
+        pm_guard: PreConnectPmMcpGuard,
+    ) -> Result<Value, AcpFailure> {
+        self.build_session_mcp_fields_inner(init, pm_guard, false)
+    }
+
+    fn build_session_mcp_fields_inner(
+        &self,
+        init: &Value,
+        pm_guard: PreConnectPmMcpGuard,
+        allow_legacy_pm_without_consult: bool,
+    ) -> Result<Value, AcpFailure> {
         let mut servers = Vec::new();
         let mut eager = Vec::new();
         if let Some(routing) = &self.routing {
@@ -2430,8 +2476,16 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             servers.push(ro.acp_server_entry());
             eager.push(Value::String(ro.server_name.clone()));
             if let Some(pm) = &ro.pm_swarm {
-                servers.push(pm.acp_server_entry());
-                eager.push(Value::String(pm.server_name.clone()));
+                let has_consult = pm
+                    .allowed_tool_names
+                    .iter()
+                    .any(|tool| tool == PM_CONSULT_TOOL_NAME);
+                let attach_pm = pm_guard.allows_pm_mcp_attachment()
+                    || (allow_legacy_pm_without_consult && !has_consult);
+                if attach_pm {
+                    servers.push(pm.acp_server_entry());
+                    eager.push(Value::String(pm.server_name.clone()));
+                }
             }
         }
         if let Some(wi) = &self.session_work_items_mcp
@@ -3869,6 +3923,86 @@ fn effective_model_for_state<F>(
                 .map(ToString::to_string)
         })
         .or_else(|| effective_model(plan, setup))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PreConnectModelBinding<'a> {
+    pub requested_model: Option<&'a str>,
+    pub observed_active_model: Option<&'a str>,
+    pub observed_config_model: Option<&'a str>,
+    pub cli_version: Option<&'a str>,
+    pub fingerprint_matched: bool,
+    pub probe_ok: bool,
+    pub observed_signal: ObservedNativeOrchestrationSignal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreConnectPmMcpGuard {
+    WithholdModelUnconfirmed,
+    WithholdModelBindingMismatch,
+    WithholdOrchestrationUnverified(OrchestrationCapability),
+    Verified(OrchestrationCapability),
+}
+
+impl PreConnectPmMcpGuard {
+    pub(crate) const fn allows_pm_mcp_attachment(self) -> bool {
+        match self {
+            Self::Verified(cap) => cap.allows_host_exclusive(),
+            Self::WithholdModelUnconfirmed
+            | Self::WithholdModelBindingMismatch
+            | Self::WithholdOrchestrationUnverified(_) => false,
+        }
+    }
+}
+
+pub(crate) fn observed_active_model_for_orchestration<'a>(
+    active_model: Option<&'a str>,
+    active_config_model: Option<&'a str>,
+) -> Option<&'a str> {
+    active_model
+        .map(str::trim)
+        .filter(|id| {
+            !id.is_empty() && !id.eq_ignore_ascii_case("default") && !is_placeholder_model_key(id)
+        })
+        .or_else(|| {
+            active_config_model.map(str::trim).filter(|id| {
+                !id.is_empty()
+                    && !id.eq_ignore_ascii_case("default")
+                    && !is_placeholder_model_key(id)
+            })
+        })
+}
+
+pub(crate) fn evaluate_pre_connect_pm_mcp_guard(
+    binding: &PreConnectModelBinding<'_>,
+) -> PreConnectPmMcpGuard {
+    let Some(observed) = observed_active_model_for_orchestration(
+        binding.observed_active_model,
+        binding.observed_config_model,
+    ) else {
+        return PreConnectPmMcpGuard::WithholdModelUnconfirmed;
+    };
+    if let Some(requested) = binding
+        .requested_model
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case("default"))
+        && (is_placeholder_model_key(requested) || requested != observed)
+    {
+        return PreConnectPmMcpGuard::WithholdModelBindingMismatch;
+    }
+    let capability = SupportedProvider::Agy.resolve_model_orchestration(&ModelOrchestrationQuery {
+        model_id: Some(observed),
+        resolved_model_id: Some(observed),
+        cli_version: binding.cli_version,
+        fingerprint_matched: binding.fingerprint_matched,
+        transport: OrchestrationTransport::AcpStdio,
+        probe_ok: binding.probe_ok,
+        observed_signal: binding.observed_signal,
+    });
+    if !capability.evidence.is_trusted() || capability.mode == ModelOrchestrationMode::Unknown {
+        return PreConnectPmMcpGuard::WithholdOrchestrationUnverified(capability);
+    }
+    PreConnectPmMcpGuard::Verified(capability)
 }
 
 async fn build_acp_prompt_blocks(
@@ -11853,5 +11987,160 @@ for line in sys.stdin:
         assert_eq!(ok_match.text, "unit-ok");
 
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn pre_connect_pm_mcp_guard_distinguishes_requested_from_observed_and_withholds_unconfirmed() {
+        let sink = Arc::new(std::sync::Mutex::new(None));
+        let mut state = TurnState::new(
+            ToolProfile::ReadOnlyExplorer,
+            sink,
+            Duration::from_secs(5),
+            |_| {},
+        );
+        let plan = AcpTurnPlan {
+            provider: SupportedProvider::Agy,
+            prompt: "hi".to_string(),
+            resume_session_id: None,
+            fallback_prompt: None,
+            model: Some("gemini-pro-orchestrator-neon".to_string()),
+            effort: None,
+            tool_profile: ToolProfile::ReadOnlyExplorer,
+            permission_policy: TurnPermissionPolicy::ReadOnly,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            inline_report_mcp: None,
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: Vec::new(),
+            extra_readable_dirs: Vec::new(),
+            web_url: false,
+            surface_session_not_found: false,
+        };
+        assert_eq!(
+            effective_model_for_state(&plan, &state, &json!({})).as_deref(),
+            Some("gemini-pro-orchestrator-neon")
+        );
+        assert_eq!(
+            observed_active_model_for_orchestration(
+                state.active_model.as_deref(),
+                state.active_config_model.as_deref(),
+            ),
+            None
+        );
+        assert_eq!(
+            state.pre_connect_pm_mcp_guard(plan.model.as_deref()),
+            PreConnectPmMcpGuard::WithholdModelUnconfirmed
+        );
+        assert!(
+            !state
+                .pre_connect_pm_mcp_guard(plan.model.as_deref())
+                .allows_pm_mcp_attachment()
+        );
+
+        let mismatch = evaluate_pre_connect_pm_mcp_guard(&PreConnectModelBinding {
+            requested_model: Some("gemini-pro-orchestrator-neon"),
+            observed_active_model: Some("gemini-4-neon"),
+            observed_config_model: None,
+            cli_version: None,
+            fingerprint_matched: true,
+            probe_ok: true,
+            observed_signal: ObservedNativeOrchestrationSignal::None,
+        });
+        assert_eq!(mismatch, PreConnectPmMcpGuard::WithholdModelBindingMismatch);
+        assert!(!mismatch.allows_pm_mcp_attachment());
+
+        let candidate_unverified = evaluate_pre_connect_pm_mcp_guard(&PreConnectModelBinding {
+            requested_model: Some("gemini-pro-orchestrator-neon"),
+            observed_active_model: Some("gemini-pro-orchestrator-neon"),
+            observed_config_model: None,
+            cli_version: None,
+            fingerprint_matched: true,
+            probe_ok: true,
+            observed_signal: ObservedNativeOrchestrationSignal::None,
+        });
+        assert!(matches!(
+            candidate_unverified,
+            PreConnectPmMcpGuard::WithholdOrchestrationUnverified(cap)
+                if cap.mode == ModelOrchestrationMode::Unknown
+                    && cap.evidence == af_protocol::pm_delegation::OrchestrationEvidenceKind::Candidate
+        ));
+        assert!(!candidate_unverified.allows_pm_mcp_attachment());
+
+        assert_eq!(
+            observed_active_model_for_orchestration(Some("MODEL_PLACEHOLDER_1"), Some("default"),),
+            None
+        );
+
+        let init_http = json!({
+            "agentCapabilities": { "mcpCapabilities": { "http": true } }
+        });
+        state.readonly_mcp = Some(ReadOnlyMcpAttachment {
+            url: "http://127.0.0.1:4100/ro".to_string(),
+            token: "ro-tok".to_string(),
+            server_name: "afdesk_ro".to_string(),
+            allowed_tool_names: vec!["read_file".to_string()],
+            mcp_config_path: None,
+            pm_swarm: Some(crate::providers::PmSwarmMcpAttachment {
+                url: "http://127.0.0.1:4101/pm".to_string(),
+                token: "pm-tok".to_string(),
+                server_name: "afdesk_pm".to_string(),
+                allowed_tool_names: vec![
+                    "get_project_status".to_string(),
+                    PM_CONSULT_TOOL_NAME.to_string(),
+                ],
+                mcp_config_path: None,
+            }),
+        });
+        let fields_with_consult = state
+            .build_session_mcp_fields(&init_http)
+            .expect("build mcp fields");
+        let names: Vec<&str> = fields_with_consult["mcpServers"]
+            .as_array()
+            .expect("mcpServers")
+            .iter()
+            .filter_map(|srv| srv["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["afdesk_ro"]);
+        assert_eq!(
+            fields_with_consult["_meta"]["antigravity"]["eagerMcpServers"],
+            json!(["afdesk_ro"])
+        );
+
+        let guarded_fields = state
+            .build_session_mcp_fields_with_pre_connect_guard(
+                &init_http,
+                PreConnectPmMcpGuard::WithholdModelUnconfirmed,
+            )
+            .expect("guarded fields");
+        assert_eq!(
+            guarded_fields["_meta"]["antigravity"]["eagerMcpServers"],
+            json!(["afdesk_ro"])
+        );
+
+        if let Some(ro) = &mut state.readonly_mcp
+            && let Some(pm) = &mut ro.pm_swarm
+        {
+            pm.allowed_tool_names = vec!["get_project_status".to_string()];
+        }
+        let legacy_fields = state
+            .build_session_mcp_fields(&init_http)
+            .expect("legacy fields");
+        assert_eq!(
+            legacy_fields["_meta"]["antigravity"]["eagerMcpServers"],
+            json!(["afdesk_ro", "afdesk_pm"])
+        );
+        let legacy_strict = state
+            .build_session_mcp_fields_with_pre_connect_guard(
+                &init_http,
+                PreConnectPmMcpGuard::WithholdModelUnconfirmed,
+            )
+            .expect("legacy strict fields");
+        assert_eq!(
+            legacy_strict["_meta"]["antigravity"]["eagerMcpServers"],
+            json!(["afdesk_ro"])
+        );
     }
 }

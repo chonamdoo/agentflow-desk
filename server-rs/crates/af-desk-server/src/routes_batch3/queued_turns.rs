@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use af_desk_db::models::SessionWireRole;
-use af_desk_db::write_sessions::ChatTurnModel;
+use af_desk_db::write_sessions::{ChatTurnModel, queued_owner_turn_id};
 use af_desk_db::{DbError, DeskDb, SessionRecord};
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -92,10 +92,23 @@ pub(super) fn check_send_now(
     Ok(())
 }
 
-async fn refuse_unless_owner_or_phone(
+pub(super) fn send_now_rights(
+    db: &DeskDb,
+    sid: &str,
+    message_id: &str,
+    clicked_by: TurnProvenance,
+) -> TurnProvenance {
+    let kept_under = queued_owner_turn_id(message_id).unwrap_or(message_id);
+    let sent_by = crate::policy_shadow::waiting_message_sender_db(db, sid, kept_under)
+        .unwrap_or_else(TurnProvenance::narrowest);
+    crate::policy_shadow::narrow_turn_provenance(sent_by, clicked_by)
+}
+
+pub(super) async fn refuse_unless_owner_or_phone(
     ctx: &Batch3Context<'_>,
     sid: &str,
-    turn_id: &str,
+    message_id: &str,
+    method: &Method,
 ) -> Option<Response<Full<Bytes>>> {
     if crate::http_primitives::is_owner_approval_actor(ctx.actor) {
         return None;
@@ -115,7 +128,7 @@ async fn refuse_unless_owner_or_phone(
         Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
     };
     let unseen = format!("No such session {sid}");
-    let (sid, turn_id) = (sid.to_string(), turn_id.to_string());
+    let (sid, message_id) = (sid.to_string(), message_id.to_string());
     let checked = run_db(ctx.db, move |db| {
         let session = db.get_session(&sid)?;
         let conversation = session.validate_wire_role()? != SessionWireRole::Orchestrator
@@ -129,14 +142,27 @@ async fn refuse_unless_owner_or_phone(
             Some(project) => scope.project_filter(db)?(&project),
             None => scope.allows_projectless(),
         };
-        let from_a_person = crate::policy_shadow::waiting_message_sender_db(db, &sid, &turn_id)
+        let turn_id = queued_owner_turn_id(&message_id);
+        let kept_under = turn_id.unwrap_or(&message_id);
+        let from_a_person = crate::policy_shadow::waiting_message_sender_db(db, &sid, kept_under)
             .is_some_and(|sender| sender.attended);
-        let waits = db.is_session_turn_queued(&sid, &turn_id)?;
+        let waits = match turn_id {
+            Some(turn_id) => db.is_session_turn_queued(&sid, turn_id)?,
+            None => db
+                .list_queued_messages(&sid)?
+                .iter()
+                .any(|message| message.id == message_id),
+        };
         let may_change = conversation && !owners_only && (from_a_person || !waits);
         Ok((allowed, may_change))
     })
     .await;
     match checked {
+        Ok((true, true)) if *method == Method::PATCH => Some(ctx.err(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Only the owner can edit this queued message",
+        )),
         Ok((true, true)) => None,
         Ok((true, false)) => owner_required(),
         Ok((false, _)) => Some(ctx.err(StatusCode::NOT_FOUND, "session_not_found", &unseen)),
@@ -170,7 +196,7 @@ pub(super) async fn send_now(
 ) -> Response<Full<Bytes>> {
     let lock = ctx.state.session_lock(&sid);
     let _guard = lock.lock().await;
-    if let Some(denied) = refuse_unless_owner_or_phone(ctx, &sid, turn_id).await {
+    if let Some(denied) = refuse_unless_owner_or_phone(ctx, &sid, message_id, &Method::POST).await {
         return denied;
     }
     if delivery_has(ctx, &sid, turn_id) {
@@ -187,9 +213,7 @@ pub(super) async fn send_now(
         super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_db)?;
         let input = db.queued_owner_input(&sid_db, &tid_db)?;
         let selected = db.turn_subscription_model(&sid_db, &tid_db)?;
-        let sent_by = crate::policy_shadow::waiting_message_sender_db(db, &sid_db, &tid_db)
-            .unwrap_or_else(TurnProvenance::narrowest);
-        let provenance = crate::policy_shadow::narrow_turn_provenance(sent_by, clicked_by);
+        let provenance = send_now_rights(db, &sid_db, &mid_db, clicked_by);
         check_send_now(
             db,
             &data_dir,
@@ -275,15 +299,8 @@ pub(super) async fn change(
 ) -> Response<Full<Bytes>> {
     let lock = ctx.state.session_lock(&sid);
     let _guard = lock.lock().await;
-    if let Some(denied) = refuse_unless_owner_or_phone(ctx, &sid, turn_id).await {
+    if let Some(denied) = refuse_unless_owner_or_phone(ctx, &sid, message_id, method).await {
         return denied;
-    }
-    if *method == Method::PATCH && !crate::http_primitives::is_owner_approval_actor(ctx.actor) {
-        return ctx.err(
-            StatusCode::FORBIDDEN,
-            "owner_required",
-            "Only the owner can edit this queued message",
-        );
     }
     let text = if *method == Method::PATCH {
         let body = match ctx.parse_json() {

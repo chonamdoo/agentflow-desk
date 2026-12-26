@@ -28,6 +28,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { serverOrigin, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { isWorkTaskSession } from "@/lib/pm-work-tasks";
 import { splitPinned } from "@/lib/project-order";
 import { useSnapshot } from "@/lib/queries";
 import { sidebarPalette } from "@/lib/shell-metrics";
@@ -242,7 +243,11 @@ export function Sidebar({
     }
   }
   const activeConversations = allSessions.filter(
-    (s) => (s.role === "agent" || s.role === "pm") && !s.archivedAt && !isSideChatSession(s),
+    (s) =>
+      (s.role === "agent" || s.role === "pm") &&
+      !s.archivedAt &&
+      !isSideChatSession(s) &&
+      !isWorkTaskSession(s),
   );
   const matchesStatus = (s: Session, mode: SidebarStatusFilter): boolean => {
     if (mode === "all") return true;

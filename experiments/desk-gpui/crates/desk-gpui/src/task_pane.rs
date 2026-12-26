@@ -3132,6 +3132,22 @@ fn render_sidebar_room_row(
         .take(3)
         .map(|(bot_id, seed)| resolve_bot_avatar(seed.as_deref(), bot_id, palette.agents.len()))
         .collect();
+    let room_seed_refs: Vec<String> = params
+        .member_avatars
+        .iter()
+        .take(3)
+        .map(|(bot_id, seed)| {
+            seed.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(bot_id.as_str())
+                .to_string()
+        })
+        .collect();
+    let has_custom_avatar = resolved_avatars
+        .iter()
+        .any(|av| matches!(av, ResolvedBotAvatar::Custom(_)));
+    let room_seed_slices: Vec<&str> = room_seed_refs.iter().map(String::as_str).collect();
     let pip_hex = matches!(
         params.badge.tone,
         StatusTone::Running | StatusTone::Needs | StatusTone::Done | StatusTone::Failed
@@ -3153,6 +3169,7 @@ fn render_sidebar_room_row(
             })
         })
         .id(params.id)
+        .tab_index(0)
         .relative()
         .w_full()
         .flex_shrink_0()
@@ -3171,13 +3188,9 @@ fn render_sidebar_room_row(
         })
         .hover(|s| s.bg(palette.sidebar_hover_bg()))
         .active(|s| s.bg(palette.sidebar_active_bg()))
-        .border_1()
-        .border_color(if params.active {
-            rgba(palette.line2)
-        } else {
-            crate::theme::transparent()
-        })
-        .when(params.active, |d| d.shadow(palette.lift_1()))
+        .border(px(border::FOCUS))
+        .border_color(crate::theme::transparent())
+        .focus(|s| s.border_color(rgb(palette.ring)))
         .on_click(move |_, _, _| on_click())
         .child(
             div()
@@ -3191,41 +3204,34 @@ fn render_sidebar_room_row(
                     })
                 })
                 .flex_1()
-                .min_w_0()
+                .min_w(px(nara_layout::ZERO_PX))
                 .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap(px(space::S2U))
-                .child(if resolved_avatars.is_empty() {
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon_svg(
-                            IconName::Bots,
-                            14.0,
-                            Hsla::from(if params.active {
-                                rgb(palette.fg)
-                            } else {
-                                rgb(palette.fg3)
-                            }),
-                        ))
-                        .into_any_element()
-                } else {
+                .child(if has_custom_avatar {
                     render_composite_group_avatar(
                         &resolved_avatars,
                         palette,
                         pip_hex,
-                        18.0,
+                        component_size::ICON_MD,
                         ground_hex,
                     )
                     .flex_shrink_0()
                     .into_any_element()
+                } else {
+                    crate::ui_components::nara::nara_group_faces_with_status(
+                        &room_seed_slices,
+                        component_size::ICON_MD,
+                        pip_hex,
+                        ground_hex,
+                        palette,
+                    )
+                    .into_any_element()
                 })
                 .child(
                     div()
-                        .min_w_0()
+                        .min_w(px(nara_layout::ZERO_PX))
                         .flex_1()
                         .overflow_hidden()
                         .pr(px(space::S0_5U))
@@ -3237,8 +3243,10 @@ fn render_sidebar_room_row(
                         })
                         .text_color(if params.active {
                             rgb(palette.fg)
-                        } else {
+                        } else if matches!(params.badge.tone, StatusTone::Needs) {
                             rgb(palette.fg2)
+                        } else {
+                            rgb(palette.fg3)
                         })
                         .truncate()
                         .child(params.label),
@@ -3248,7 +3256,7 @@ fn render_sidebar_room_row(
             div()
                 .flex_shrink_0()
                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(type_scale::legacy::T10_5))
+                .text_size(px(type_scale::XS3))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(badge_color)
                 .whitespace_nowrap()
@@ -3286,6 +3294,12 @@ fn render_sidebar_bot_row(
     };
     let resolved_avatar =
         resolve_bot_avatar(params.avatar_seed, params.bot_id, palette.agents.len());
+    let bot_face_seed = params
+        .avatar_seed
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(params.bot_id);
+    let is_custom_bot_avatar = matches!(resolved_avatar, ResolvedBotAvatar::Custom(_));
     let row_probe = params.probe.clone();
     let left_probe = params.probe;
     let mut row = div()
@@ -3302,6 +3316,7 @@ fn render_sidebar_bot_row(
             })
         })
         .id(params.id)
+        .tab_index(0)
         .relative()
         .w_full()
         .flex_shrink_0()
@@ -3320,13 +3335,9 @@ fn render_sidebar_bot_row(
         })
         .hover(|s| s.bg(palette.sidebar_hover_bg()))
         .active(|s| s.bg(palette.sidebar_active_bg()))
-        .border_1()
-        .border_color(if params.active {
-            rgba(palette.line2)
-        } else {
-            crate::theme::transparent()
-        })
-        .when(params.active, |d| d.shadow(palette.lift_1()))
+        .border(px(border::FOCUS))
+        .border_color(crate::theme::transparent())
+        .focus(|s| s.border_color(rgb(palette.ring)))
         .on_click(move |_, _, _| on_click())
         .child(
             div()
@@ -3340,29 +3351,37 @@ fn render_sidebar_bot_row(
                     })
                 })
                 .flex_1()
-                .min_w_0()
+                .min_w(px(nara_layout::ZERO_PX))
                 .flex()
                 .items_center()
-                .gap(px(space::legacy::PX9))
+                .gap(px(space::S2U))
                 .overflow_hidden()
-                .child(
+                .child(if is_custom_bot_avatar {
                     render_resolved_bot_avatar(
                         &resolved_avatar,
                         palette,
                         params.pip_hex,
-                        18.0,
+                        component_size::ICON_MD,
                         ground_hex,
                     )
-                    .flex_shrink_0(),
-                )
+                    .flex_shrink_0()
+                } else {
+                    crate::ui_components::nara::nara_bot_face_with_status(
+                        bot_face_seed,
+                        component_size::ICON_MD,
+                        params.pip_hex,
+                        ground_hex,
+                        palette,
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(nara_layout::ZERO_PX))
                         .overflow_hidden()
                         .pr(px(space::S0_5U))
                         .truncate()
-                        .text_size(px(type_scale::legacy::T13))
+                        .text_size(px(type_scale::UI))
                         .font_weight(if params.active {
                             FontWeight::SEMIBOLD
                         } else {
@@ -3370,8 +3389,14 @@ fn render_sidebar_bot_row(
                         })
                         .text_color(if params.active {
                             rgb(palette.fg)
-                        } else {
+                        } else if params
+                            .badge
+                            .as_ref()
+                            .is_some_and(|b| b.tone == StatusTone::Needs)
+                        {
                             rgb(palette.fg2)
+                        } else {
+                            rgb(palette.fg3)
                         })
                         .child(params.label),
                 ),
@@ -3639,17 +3664,18 @@ fn render_sidebar_project_task_row(
 
     let mut row = div()
         .id(row_id)
+        .tab_index(0)
         .relative()
         .w_full()
         .flex_shrink_0()
         .rounded(px(radius::SM))
-        .py(px(space::legacy::PX5))
+        .py(px(space::S1_5U))
         .pl(px(space::S2U))
-        .pr(px(space::legacy::PX5))
+        .pr(px(space::S1_5U))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(space::legacy::PX5))
+        .gap(px(space::S1_5U))
         .cursor_pointer()
         .bg(if active {
             palette.sidebar_active_bg()
@@ -3658,13 +3684,9 @@ fn render_sidebar_project_task_row(
         })
         .hover(|s| s.bg(palette.sidebar_hover_bg()))
         .active(|s| s.bg(palette.sidebar_active_bg()))
-        .border_1()
-        .border_color(if active {
-            rgba(palette.line2)
-        } else {
-            crate::theme::transparent()
-        })
-        .when(active, |d| d.shadow(palette.lift_1()))
+        .border(px(border::FOCUS))
+        .border_color(crate::theme::transparent())
+        .focus(|s| s.border_color(rgb(palette.ring)))
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
