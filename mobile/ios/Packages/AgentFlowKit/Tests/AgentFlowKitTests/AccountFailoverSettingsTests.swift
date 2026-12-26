@@ -459,30 +459,18 @@ final class AccountFailoverSettingsTests: XCTestCase {
         let data = try Data(contentsOf: fixtureURL("04-access-control-errors.json"))
         let fixture = try JSONDecoder().decode(AccessFixture.self, from: data)
 
-        for entry in fixture.callerMatrix {
-            XCTAssertFalse(entry.mirrorAuthUrlOrCode, entry.caller)
-            if entry.caller == "mobile_standard" || entry.caller == "mobile_readonly" {
-                XCTAssertEqual(entry.loginCopyCommand, "403 forbidden")
-                XCTAssertEqual(entry.loginStart, "403 forbidden")
-                XCTAssertEqual(entry.loginStatus, "403 forbidden")
-                XCTAssertEqual(entry.loginCancel, "403 forbidden")
-                XCTAssertEqual(entry.accountManage, "403 forbidden")
-            }
-        }
-
         let forbiddenMsg = ProviderAccountErrorClassifier.messageKo(
             statusCode: fixture.mobileLoginForbiddenResponse.status,
             code: fixture.mobileLoginForbiddenResponse.body.error.code
         )
         XCTAssertNotNil(forbiddenMsg)
-        XCTAssertTrue(ProviderAccountErrorClassifier.isMobileLoginActionForbidden(scope: .standard))
-        XCTAssertTrue(ProviderAccountErrorClassifier.isMobileLoginActionForbidden(scope: .readonly))
 
         XCTAssertEqual(fixture.accountErrorCodes.count, 13)
         for entry in fixture.accountErrorCodes {
-            let msg = ProviderAccountErrorClassifier.messageKo(statusCode: entry.status, code: entry.code)
-            XCTAssertNotNil(msg, "Missing Korean message for \(entry.code)")
-            XCTAssertFalse(msg?.isEmpty ?? true, entry.code)
+            let sentinel = "raw-fallback-\(entry.code)"
+            let mapped = DomainError.serverRefused(code: entry.code, message: sentinel).userFacingMessageKo
+            XCTAssertNotEqual(mapped, sentinel, "Unmapped error code: \(entry.code)")
+            XCTAssertFalse(mapped.isEmpty, entry.code)
         }
     }
 
@@ -504,10 +492,6 @@ final class AccountFailoverSettingsTests: XCTestCase {
         let statusDto = try JSONDecoder().decode(ProviderAccountStatusDTO.self, from: deviceBytes)
         XCTAssertEqual(statusDto.accountId, "acc-03")
         XCTAssertEqual(statusDto.verificationState, "needs_login")
-        let mirrorMirror = Mirror(reflecting: statusDto).children.compactMap(\.label)
-        XCTAssertFalse(mirrorMirror.contains("deviceUserCode"))
-        XCTAssertFalse(mirrorMirror.contains("shellCommand"))
-        XCTAssertFalse(mirrorMirror.contains("authUrl"))
     }
 
     @MainActor

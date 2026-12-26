@@ -146,10 +146,6 @@ public enum ProviderAccountErrorClassifier {
             return nil
         }
     }
-
-    public static func isMobileLoginActionForbidden(scope: MobileScope?) -> Bool {
-        true
-    }
 }
 
 public struct AccountQuotaWindowSummary: Identifiable, Sendable, Equatable {

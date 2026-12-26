@@ -84,6 +84,7 @@ struct AccountFailoverSectionView: View {
                 ProviderConnectedAccountsCardView(
                     slice: slice,
                     selectedAccountId: state.selectedNewChatAccounts[slice.provider],
+                    multiAccountLoginAvailable: state.multiAccountLoginAvailable,
                     onSelectAccount: { account in
                         let id = "account-detail-\(account.id)"
                         if NaraSheetSlotHelper.acquire(id: id, coordinator: sheetCoordinator) {
@@ -194,9 +195,12 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
     @Environment(\.accountFailoverBodyObserver) private var bodyObserver
     let slice: ProviderFailoverSlice
     let selectedAccountId: String?
+    let multiAccountLoginAvailable: Bool
     let onSelectAccount: (ProviderAccountItem) -> Void
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.slice == rhs.slice && lhs.selectedAccountId == rhs.selectedAccountId
+        lhs.slice == rhs.slice
+            && lhs.selectedAccountId == rhs.selectedAccountId
+            && lhs.multiAccountLoginAvailable == rhs.multiAccountLoginAvailable
     }
 
     private func quotaSummaryLine(for account: ProviderAccountItem) -> String {
@@ -220,9 +224,10 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
                 Text(slice.displayName).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
                 Spacer(minLength: 0)
                 if slice.hasReportedCapabilities {
+                    let multiUnlocked = multiAccountLoginAvailable && slice.capabilities.supportsMultiAccount
                     StatusPill(
-                        text: slice.capabilities.supportsMultiAccount ? "다중 계정 지원" : "단일 로그인",
-                        tone: slice.capabilities.supportsMultiAccount ? .done : .idle
+                        text: multiUnlocked ? "다중 계정 지원" : "단일 로그인",
+                        tone: multiUnlocked ? .done : .idle
                     )
                 }
             }
