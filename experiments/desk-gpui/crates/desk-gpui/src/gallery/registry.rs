@@ -452,6 +452,12 @@ screens! {
         frame: Center,
         required: [Typical, Empty, Dense, LongText, Blocked, Busy],
     },
+    NaraTools => {
+        key: "nara.tools",
+        entries: fixtures::nara_tools::TOOLS_ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText, Blocked, Busy],
+    },
     NaraUsage => {
         key: "nara.usage",
         entries: fixtures::nara_usage::USAGE_ENTRIES,

@@ -22,22 +22,23 @@ pub use bot_face::{
 pub use chat_parts::{
     NaraAskCard, NaraFlowStep, NaraInputBar, NaraMessage, NaraNote, NaraOutputTile, NaraRunLine,
     nara_ask, nara_flow, nara_input, nara_msg, nara_note, nara_note_with_actions, nara_out,
-    nara_run,
+    nara_out_with_slots, nara_run,
 };
 pub use copy_labels::{
     NaraAutonomyLevel, NaraSentItem, NaraSentStatus, NaraStalledReason, humanize_stalled_reason,
 };
 pub use shell_parts::{
     NaraDockPanel, NaraHead, NaraPipSpec, NaraSheet, NaraShellFrame, nara_dock,
-    nara_filter_capsule_grid, nara_head, nara_host_notice_bar, nara_host_notice_box,
-    nara_pip_frame, nara_rstack, nara_rstack_with_pip, nara_running_servers_section, nara_sheet,
-    nara_shell,
+    nara_dock_with_header, nara_filter_capsule_grid, nara_head, nara_host_notice_bar,
+    nara_host_notice_box, nara_pip_frame, nara_rstack, nara_rstack_with_pip,
+    nara_running_servers_section, nara_sheet, nara_shell,
 };
 pub use work_parts::{
     NaraCalItem, NaraFormRow, NaraHistRow, NaraNumCard, NaraPickMenu, NaraRow, NaraSentRow,
-    NaraSiftCard, NaraStopControl, NaraViewFrame, nara_cal, nara_form, nara_hist,
-    nara_hist_with_actions, nara_num, nara_num_with_body, nara_pick, nara_row, nara_sent,
-    nara_sent_with_actions, nara_sift, nara_sift_with_actions, nara_stop, nara_view,
+    NaraSiftCard, NaraStopControl, NaraViewFrame, nara_cal, nara_cal_with_slots, nara_form,
+    nara_hist, nara_hist_with_actions, nara_num, nara_num_with_body, nara_pick, nara_row,
+    nara_sent, nara_sent_with_actions, nara_sift, nara_sift_with_actions, nara_stop,
+    nara_stop_inline, nara_view, nara_view_with_slots,
 };
 
 pub use crate::theme::nara_layout::{

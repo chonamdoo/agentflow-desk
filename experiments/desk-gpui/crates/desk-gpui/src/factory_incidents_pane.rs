@@ -39,6 +39,7 @@ use crate::theme::{
     type_scale,
 };
 use crate::ui_components::factory_stop::FactoryStopControl;
+use crate::ui_components::nara::{NaraFlowStep, PartState, nara_flow};
 use crate::ui_components::{
     ChildLayoutProbe, probe_div_children, render_centered_block_scroll_viewport,
     render_pill_toggle_button, render_primary_button, render_secondary_button,
@@ -4503,6 +4504,47 @@ impl FactoryIncidentsPane {
             ),
         };
 
+        let loop_flow_state = match loop_tone {
+            StatusTone::Running => PartState::Running,
+            StatusTone::Failed | StatusTone::Refusal => PartState::Failed,
+            StatusTone::Needs | StatusTone::Human => PartState::Waiting,
+            StatusTone::Done | StatusTone::Merged | StatusTone::Sealed => PartState::Done,
+            StatusTone::Idle => PartState::Idle,
+        };
+        let vision_flow_state = if vision_is_empty {
+            PartState::Waiting
+        } else if vision_summary.filled_sections >= vision_summary.total_sections
+            && vision_summary.total_sections > 0
+        {
+            PartState::Done
+        } else {
+            PartState::Idle
+        };
+        let factory_flow_steps = [
+            NaraFlowStep {
+                label: "비전".to_string(),
+                owner: format!(
+                    "{}/{}",
+                    vision_summary.filled_sections, vision_summary.total_sections
+                ),
+                state: vision_flow_state,
+            },
+            NaraFlowStep {
+                label: "루프".to_string(),
+                owner: loop_label.to_string(),
+                state: loop_flow_state,
+            },
+            NaraFlowStep {
+                label: "검증".to_string(),
+                owner: "사람".to_string(),
+                state: if loop_flow_state == PartState::Done {
+                    PartState::Waiting
+                } else {
+                    PartState::Idle
+                },
+            },
+        ];
+
         col = col.child(
             div()
                 .w_full()
@@ -4533,6 +4575,7 @@ impl FactoryIncidentsPane {
                                 )),
                         ),
                 )
+                .child(nara_flow(&factory_flow_steps, palette))
                 .when_some(self.factory_state().and_then(|s| s.start_throttle.as_ref()), |d, throttle| {
                     let reason = throttle.reason.as_str();
                     let detail = throttle.detail.as_deref().unwrap_or_default();

@@ -28,7 +28,7 @@ use super::browser_field::{BrowserField, FieldSubmitted};
 use super::browser_frame::{BrowserFrame, map_canvas_point_to_viewport};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors,
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, border, danger_pill_colors,
     primary_action_style, radius, space, status_pill, type_scale,
 };
 use crate::ui_components::render_block_scroll_viewport;
@@ -1425,9 +1425,11 @@ impl QaBrowserPanel {
 
     fn render_canvas(
         &self,
+        window: &Window,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let focused = self.canvas_focus.is_focused(window);
         let mut canvas = div()
             .id("qa-browser-canvas")
             .relative()
@@ -1436,8 +1438,12 @@ impl QaBrowserPanel {
             .min_w_0()
             .overflow_hidden()
             .bg(rgb(palette.sunk))
-            .border_1()
-            .border_color(rgba(palette.line))
+            .border(px(border::FOCUS))
+            .border_color(if focused {
+                rgb(palette.ring)
+            } else {
+                rgba(palette.line)
+            })
             .rounded(px(radius::MD));
         let Some(frame) = &self.frame else {
             let label = if self.device.is_some() || self.session.is_some() {
@@ -1768,7 +1774,7 @@ impl QaBrowserPanel {
 }
 
 impl Render for QaBrowserPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let web_avail = self.is_capability_available(CapabilityId::QaHeadlessBrowser);
         let mobile_avail = self.is_capability_available(CapabilityId::QaMobileTooling);
         if let Some(slot) = self.client_slot.clone()
@@ -1953,7 +1959,7 @@ impl Render for QaBrowserPanel {
             .text_color(rgb(palette.fg))
             .bg(rgb(palette.s1))
             .child(top)
-            .child(self.render_canvas(palette, cx))
+            .child(self.render_canvas(window, palette, cx))
             .when_some(
                 self.device.as_ref().filter(|device| !device.can_touch),
                 |panel, device| panel.child(self.render_touch_blocked_notice(device, palette)),

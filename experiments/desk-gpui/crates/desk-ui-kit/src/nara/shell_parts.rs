@@ -199,41 +199,68 @@ pub struct NaraDockPanel {
 }
 
 pub fn nara_dock(panel: NaraDockPanel, palette: &ThemePalette) -> Div {
-    let mut col = div()
-        .w(px(panel.width_px.max(nara_layout::HOST_ALERT_WIDTH_PX)))
+    let header_slot = div()
+        .w_full()
+        .h(px(nara_layout::HEADER_HEIGHT_PX))
+        .flex_shrink_0()
+        .px(px(space::S4U))
+        .border_b_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .min_w(px(nara_layout::ZERO_PX))
+                .truncate()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(panel.title),
+        )
+        .into_any_element();
+    nara_dock_with_header(
+        header_slot,
+        panel.body,
+        panel.state,
+        panel.width_px,
+        false,
+        palette,
+    )
+}
+
+pub fn nara_dock_with_header(
+    header_slot: AnyElement,
+    body: AnyElement,
+    state: PartState,
+    width_px: f32,
+    focused: bool,
+    palette: &ThemePalette,
+) -> Div {
+    let base = div()
         .h_full()
         .min_h(px(nara_layout::ZERO_PX))
-        .flex_shrink_0()
+        .min_w(px(nara_layout::ZERO_PX))
         .flex()
         .flex_col()
         .overflow_hidden()
         .bg(rgb(palette.s1))
-        .border_l_1()
-        .border_color(rgba(palette.line))
-        .child(
-            div()
-                .w_full()
-                .h(px(nara_layout::HEADER_HEIGHT_PX))
-                .flex_shrink_0()
-                .px(px(space::S4U))
-                .border_b_1()
-                .border_color(rgba(palette.line))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .min_w(px(nara_layout::ZERO_PX))
-                        .truncate()
-                        .text_size(px(type_scale::UI))
-                        .line_height(px(type_scale::LH_UI))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg))
-                        .child(panel.title),
-                ),
-        );
+        .border_l(px(crate::theme::border::FOCUS))
+        .border_color(if focused {
+            rgb(palette.ring)
+        } else {
+            rgba(palette.line)
+        });
+    let mut col = if width_px > nara_layout::ZERO_PX {
+        base.w(px(width_px.max(nara_layout::HOST_ALERT_WIDTH_PX)))
+            .flex_shrink_0()
+    } else {
+        base.w_full()
+    }
+    .child(header_slot);
 
-    let body = match panel.state {
+    let body = match state {
         PartState::Loading => div()
             .p(px(space::S3U))
             .flex()
@@ -242,7 +269,7 @@ pub fn nara_dock(panel: NaraDockPanel, palette: &ThemePalette) -> Div {
             .child(render_skeleton_bar(palette))
             .child(render_skeleton_bar(palette))
             .into_any_element(),
-        _ => panel.body,
+        _ => body,
     };
 
     col = col.child(

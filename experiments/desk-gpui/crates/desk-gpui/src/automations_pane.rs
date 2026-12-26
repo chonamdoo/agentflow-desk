@@ -27,6 +27,9 @@ use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
     primary_action_style, radius, space, status_pill, type_scale,
 };
+use crate::ui_components::nara::{
+    NaraCalItem, NaraFlowStep, PartState, nara_cal_with_slots, nara_flow,
+};
 use crate::ui_components::{
     ChildLayoutProbe, probe_div_children, render_centered_block_scroll_viewport,
 };
@@ -810,6 +813,11 @@ impl AutomationsPane {
         self.automations = automations;
         self.runs = runs;
         self.project_settings = project_settings;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn automation_ids(&self) -> Vec<String> {
+        self.automations.iter().map(|a| a.id.clone()).collect()
     }
 
     pub fn sync_project_context(
@@ -1680,8 +1688,12 @@ impl AutomationsPane {
             .px(px(space::S2_5U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
-            .border_1()
-            .border_color(panel_border(palette, focused))
+            .border(px(border::FOCUS))
+            .border_color(if focused {
+                rgb(palette.ring)
+            } else {
+                panel_border(palette, false)
+            })
             .overflow_hidden()
             .flex()
             .items_center()
@@ -2618,46 +2630,39 @@ impl AutomationsPane {
             } else {
                 for (ux, item) in self.upcoming.iter().enumerate() {
                     let (name, at, skipped) = format_upcoming_entry_label(item);
-                    upcoming_box = upcoming_box.child(
-                        div()
-                            .id(("auto-upcoming-row", ux))
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_size(px(type_scale::XS2))
-                                    .text_color(rgb(palette.fg))
-                                    .child(name),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(space::S1_5U))
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FONT_FAMILY)
-                                            .text_size(px(type_scale::XS3))
-                                            .text_color(rgb(palette.fg3))
-                                            .child(at),
-                                    )
-                                    .when(skipped, |d| {
-                                        d.child(status_pill(
-                                            palette,
-                                            "•",
-                                            "건너뜀 예정",
-                                            StatusTone::Idle,
-                                        ))
-                                    }),
+                    let trailing = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S1_5U))
+                        .child(
+                            div()
+                                .font_family(MONO_FONT_FAMILY)
+                                .text_size(px(type_scale::XS3))
+                                .text_color(rgb(palette.fg3))
+                                .child(at),
+                        )
+                        .when(skipped, |d| {
+                            d.child(status_pill(palette, "•", "건너뜀 예정", StatusTone::Idle))
+                        })
+                        .into_any_element();
+                    upcoming_box =
+                        upcoming_box.child(div().id(("auto-upcoming-row", ux)).w_full().child(
+                            nara_cal_with_slots(
+                                NaraCalItem {
+                                    day_label: String::new(),
+                                    time_label: String::new(),
+                                    summary: name,
+                                    state: if skipped {
+                                        PartState::Done
+                                    } else {
+                                        PartState::Waiting
+                                    },
+                                },
+                                false,
+                                Some(trailing),
+                                palette,
                             ),
-                    );
+                        ));
                 }
             }
             col = col.child(upcoming_box);
@@ -2707,6 +2712,44 @@ impl AutomationsPane {
             let session_id = run.session_id.clone();
             let open_session_cb = self.callbacks.on_open_session.clone();
 
+            let flow_steps = match run.status.trim().to_ascii_lowercase().as_str() {
+                "running" => Some([
+                    NaraFlowStep {
+                        label: "대기".to_string(),
+                        owner: run.triggered_by.clone(),
+                        state: PartState::Done,
+                    },
+                    NaraFlowStep {
+                        label: "실행".to_string(),
+                        owner: "자동화".to_string(),
+                        state: PartState::Running,
+                    },
+                    NaraFlowStep {
+                        label: "완료".to_string(),
+                        owner: "결과".to_string(),
+                        state: PartState::Idle,
+                    },
+                ]),
+                "failed" | "error" => Some([
+                    NaraFlowStep {
+                        label: "대기".to_string(),
+                        owner: run.triggered_by.clone(),
+                        state: PartState::Done,
+                    },
+                    NaraFlowStep {
+                        label: "실행".to_string(),
+                        owner: "자동화".to_string(),
+                        state: PartState::Failed,
+                    },
+                    NaraFlowStep {
+                        label: "완료".to_string(),
+                        owner: "결과".to_string(),
+                        state: PartState::Idle,
+                    },
+                ]),
+                _ => None,
+            };
+
             col = col.child(
                 div()
                     .id(("auto-run-row", ix))
@@ -2752,7 +2795,12 @@ impl AutomationsPane {
                                         "{} · {} · {}",
                                         run.triggered_by, run.started_at, detail
                                     )),
-                            ),
+                            )
+                            .when_some(flow_steps, |d, steps| {
+                                d.child(
+                                    div().pt(px(space::S1_5U)).child(nara_flow(&steps, palette)),
+                                )
+                            }),
                     )
                     .child(
                         div()
