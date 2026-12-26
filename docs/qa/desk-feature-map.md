@@ -787,3 +787,12 @@
 | 입력창 대기 말 3버튼 (`queued-messages.tsx`) | `testid:queued-waiting-toggle`, `testid:queued-send-now-btn`, `testid:queued-after-turn-btn`, `testid:queued-cancel-btn` | 세션에 대기 중인 말이 1건 이상 있다. `queued-waiting-toggle`은 2건 이상일 때만 보인다. | `queued-send-now-btn`은 도는 턴을 멈추고 즉시 보낸다(`POST /api/sessions/:id/queue/:messageId/send-now`). `queued-after-turn-btn`은 기본 활성 토글이다. `queued-cancel-btn`은 대기열에서 지우고(`DELETE`) 입력창 초안을 복원한다. `queued-waiting-toggle`은 이전 대기 말을 접고 펼친다. |
 | 턴 요약 줄과 파일 묶음 (`timeline-row.tsx`) | `testid:turn-summary-row`, `testid:turn-bundle-file` | 도구 호출이나 파일 변경이 있는 완료된 턴이 대화에 표시된다. | `turn-summary-row`를 누르면 단계별 걸린 시간을 펼치고 접는다. `turn-bundle-file`은 일반 파일이면 파일 패널을 열고, 서버 `isExecutable` 또는 확장자 가드에 걸리는 실행 파일이면 안전 안내 알럿을 띄운다. |
 | 공유 아티팩트 실행 가드 (`shared-artifact-card.tsx`) | `testid:shared-artifact` | `shared_artifact` 알림이 대화에 있고 `isExecutable` 또는 실행 확장자로 판별된다. | 바로 내려받거나 실행하지 않고 안전 안내 알럿을 열어 `내용 보기`로 열기를 안내한다. |
+
+### 13.14 프로바이더 원클릭 공식 CLI 로그인 및 N-계정 수동 전환 (`D20 W1–W2`)
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 프로바이더 계정 수동 기본 전환 (`provider-accounts.tsx`) | `testid:provider-account-set-default-btn-*` | `/settings/providers`에서 활성 프로젝트가 있고 계정이 검증 완료(`verified`)이며 현재 프로젝트 기본 계정이 아니다. | 누르면 자동 전환 없이 해당 프로젝트의 `defaultAccounts`를 선택한 계정으로 수동 갱신한다. |
+| 공식 CLI 로그인 세션 취소 (`provider-login-dialog.tsx`) | `testid:login-session-cancel-btn` | 로컬 소유자 화면(`hostKind !== "cloud_vm" && !viewOnly`)에서 로그인 세션이 진행 중(`starting`/`awaiting_user`/`verifying`)이다. | `{ action: "cancel", attemptId }`를 호출해 진행 중 시도를 취소하고 `recheckRequired` 안내를 표시한다. |
+| 공식 CLI 명령 복사 폴백 (`provider-login-dialog.tsx`) | `testid:login-session-copy-fallback-btn` | 로컬 소유자 화면에서 로그인 세션이 표시 중이고 아직 명령 복사 영역이 열리지 않았다. | `{}` 레거시 복사 명령(`login-command-text`, `envRemove` 포함)을 조회해 표시한다. |
+| 공식 CLI 로그인 상태 재확인 (`provider-login-dialog.tsx`) | `testid:login-session-recheck-btn` | 로그인 다이얼로그가 열려 있다. | 다이얼로그를 닫고 `probe(id, { refresh: "manual" })`를 호출해 실제 계정 신원을 다시 확인한다. |

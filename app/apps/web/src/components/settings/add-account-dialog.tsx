@@ -1,9 +1,10 @@
-import type {
-  AccountAuthMode,
-  HostDeploymentKind,
-  ProviderAccountWithStatus,
-  ProviderInfo,
-  ProviderKind,
+import {
+  type AccountAuthMode,
+  type HostDeploymentKind,
+  type ProviderAccountWithStatus,
+  type ProviderInfo,
+  type ProviderKind,
+  supportsProviderMultiAccount,
 } from "@codeden/contracts";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -80,7 +81,7 @@ export function AddAccountDialog({
   );
   const multiProfileSupported =
     (multiAccountLoginAvailable &&
-      (descriptor === undefined ? true : descriptor.capabilities.isolatedMultiProfile === true)) ||
+      (descriptor === undefined ? true : supportsProviderMultiAccount(descriptor.capabilities))) ||
     sameProviderAccounts.length === 0;
   const officialLoginSupported =
     descriptor === undefined ? true : descriptor.capabilities.officialLogin !== false;
