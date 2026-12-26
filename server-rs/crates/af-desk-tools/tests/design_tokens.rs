@@ -147,10 +147,21 @@ fn color_token_single_injection_propagates_to_all_four_platforms_and_preserves_u
         fs::read_to_string(tmp.path().join(ANDROID_TOKENS_OUT_REL)).expect("android");
     let before_ios = fs::read_to_string(tmp.path().join(IOS_TOKENS_OUT_REL)).expect("ios");
 
-    let mutated_colors = colors_raw.replace(
-        "\"dark\": { \"web\": \"#cdcdd1\", \"gpui\": \"#cdcdd1\", \"android\": \"#CDCDD1\", \"ios\": \"#cdcdd1\" }",
-        "\"dark\": { \"web\": \"oklch(0.74 0.155 242)\", \"gpui\": \"#72d2eb\", \"android\": \"#72D2EB\", \"ios\": \"#72D2EB\" }",
-    );
+    let mut mutated_json: serde_json::Value =
+        serde_json::from_str(&colors_raw).expect("parse colors json");
+    let running_entry = mutated_json["tokens"]
+        .as_array_mut()
+        .expect("tokens array")
+        .iter_mut()
+        .find(|t| t["id"].as_str() == Some("running"))
+        .expect("running token");
+    running_entry["dark"] = serde_json::json!({
+        "web": "oklch(0.74 0.155 242)",
+        "gpui": "#72d2eb",
+        "android": "#72D2EB",
+        "ios": "#72D2EB"
+    });
+    let mutated_colors = serde_json::to_string_pretty(&mutated_json).expect("serialize colors");
     assert_ne!(mutated_colors, colors_raw, "color mutation must apply");
     fs::write(tmp.path().join(COLORS_SOURCE_REL), &mutated_colors).expect("write mutated colors");
 
@@ -201,20 +212,25 @@ fn color_token_single_injection_propagates_to_all_four_platforms_and_preserves_u
     assert_only_matching_lines_changed(
         &before_web,
         &after_web,
-        ": oklch(0.74 0.155 242);",
+        "--running: oklch(0.74 0.155 242);",
         "web color",
     );
-    assert_only_matching_lines_changed(&before_gpui, &after_gpui, ": 0x72d2eb,", "gpui color");
+    assert_only_matching_lines_changed(
+        &before_gpui,
+        &after_gpui,
+        "running: 0x72d2eb,",
+        "gpui color",
+    );
     assert_only_matching_lines_changed(
         &before_android,
         &after_android,
-        "= Color(0xFF72D2EB)",
+        "val running = Color(0xFF72D2EB)",
         "android color",
     );
     assert_only_matching_lines_changed(
         &before_ios,
         &after_ios,
-        "= Color(red: 114.0 / 255.0, green: 210.0 / 255.0, blue: 235.0 / 255.0)",
+        "static let running = Color(red: 114.0 / 255.0, green: 210.0 / 255.0, blue: 235.0 / 255.0)",
         "ios color",
     );
 
@@ -1434,16 +1450,21 @@ fn rgba_and_var_web_color_values_validate_and_reject_invalid_or_cyclic_refs() {
 
     let bundle = load_bundle(&colors_path, &primitives_path).expect("load live bundle");
     let web_css = render_all(&bundle).expect("render")[WEB_TOKENS_OUT_REL].clone();
+    let (_, dark_block) = web_css
+        .split_once(".dark,\n[data-theme=\"dark\"] {\n")
+        .expect("dark block");
     assert!(web_css.contains("  --hov: rgba(0, 0, 0, 0.045);\n"));
     assert!(web_css.contains("  --hov: rgba(255, 255, 255, 0.06);\n"));
     assert!(web_css.contains("  --sel: rgba(0, 0, 0, 0.08);\n"));
     assert!(web_css.contains("  --sel: rgba(255, 255, 255, 0.1);\n"));
     assert!(web_css.contains("  --tint: var(--sel);\n"));
+    assert!(dark_block.contains("  --tint: var(--sel);\n"));
     assert!(web_css.contains("  --edge: rgba(0, 0, 0, 0.18);\n"));
     assert!(web_css.contains("  --edge: rgba(255, 255, 255, 0.2);\n"));
     assert!(web_css.contains("  --scrim: rgba(0, 0, 0, 0.32);\n"));
     assert!(web_css.contains("  --scrim: rgba(0, 0, 0, 0.6);\n"));
     assert!(web_css.contains("  --ring: var(--fg3);\n"));
+    assert!(dark_block.contains("  --ring: var(--fg3);\n"));
 
     let bad_path = tmp.path().join("bad-colors-rgba-var.json");
     let reject = |mutate: &dyn Fn(&mut serde_json::Value), needle: &str| {
@@ -1485,8 +1506,28 @@ fn rgba_and_var_web_color_values_validate_and_reject_invalid_or_cyclic_refs() {
         "is invalid",
     );
     reject(
+        &|json| set_web(json, "hov", "light", "rgba(0, 0, 0, 0.)"),
+        "is invalid",
+    );
+    reject(
+        &|json| set_web(json, "hov", "light", "rgba(0, 0, 0, 1.)"),
+        "is invalid",
+    );
+    reject(
         &|json| set_web(json, "tint", "light", "var(--does-not-exist)"),
-        "undefined css var",
+        "undefined color css var",
+    );
+    reject(
+        &|json| set_web(json, "tint", "light", "var(--r-xs)"),
+        "undefined color css var",
+    );
+    reject(
+        &|json| set_web(json, "tint", "light", "var(--op-scrim)"),
+        "undefined color css var",
+    );
+    reject(
+        &|json| set_web(json, "tint", "light", "var(--term-blue)"),
+        "undefined color css var",
     );
     reject(
         &|json| set_web(json, "tint", "light", "var(--sel, #000)"),
@@ -1496,6 +1537,19 @@ fn rgba_and_var_web_color_values_validate_and_reject_invalid_or_cyclic_refs() {
         &|json| {
             set_web(json, "tint", "light", "var(--sel)");
             set_web(json, "sel", "light", "var(--tint)");
+        },
+        "cyclic",
+    );
+    reject(
+        &|json| {
+            json["terminal"][4]["dark"]["web"] = serde_json::json!("var(--r-xs)");
+        },
+        "undefined color css var",
+    );
+    reject(
+        &|json| {
+            json["terminal"][4]["dark"]["web"] = serde_json::json!("var(--term-cyan)");
+            json["terminal"][6]["dark"]["web"] = serde_json::json!("var(--term-blue)");
         },
         "cyclic",
     );

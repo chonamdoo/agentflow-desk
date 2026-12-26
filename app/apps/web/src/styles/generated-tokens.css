@@ -134,12 +134,14 @@
   --line-2: #66666d;
   --hov: rgba(255, 255, 255, 0.06);
   --sel: rgba(255, 255, 255, 0.1);
+  --tint: var(--sel);
   --edge: rgba(255, 255, 255, 0.2);
   --scrim: rgba(0, 0, 0, 0.6);
   --ember: #f4f4f5;
   --ember-ink: #0d0d0e;
   --action: #f4f4f5;
   --action-ink: #0d0d0e;
+  --ring: var(--fg3);
   --tile-bg: #222225;
   --tile-fg: #f4f4f5;
   --running: #cdcdd1;

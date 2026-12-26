@@ -114,7 +114,7 @@ public struct AgentFlowPalette: Sendable {
     }
 
     public func selectionMark(selected: Bool) -> Color {
-        selected ? ring : fg4
+        selected ? accent : fg4
     }
 
     public func agentColor(index: Int) -> Color {
@@ -163,7 +163,7 @@ public struct AgentFlowPalette: Sendable {
         emberInk: GeneratedAgentFlowDarkColors.emberInk,
         tileBg: GeneratedAgentFlowDarkColors.tileBg,
         tileFg: GeneratedAgentFlowDarkColors.tileFg,
-        accent: GeneratedAgentFlowDarkColors.ring,
+        accent: GeneratedAgentFlowDarkColors.needs,
         accentTint: GeneratedAgentFlowDarkColors.tileBg,
         accentTintInk: GeneratedAgentFlowDarkColors.tileFg,
         action: GeneratedAgentFlowDarkColors.action,
@@ -224,7 +224,7 @@ public struct AgentFlowPalette: Sendable {
         emberInk: GeneratedAgentFlowLightColors.emberInk,
         tileBg: GeneratedAgentFlowLightColors.tileBg,
         tileFg: GeneratedAgentFlowLightColors.tileFg,
-        accent: GeneratedAgentFlowLightColors.ring,
+        accent: GeneratedAgentFlowLightColors.needs,
         accentTint: GeneratedAgentFlowLightColors.tileBg,
         accentTintInk: GeneratedAgentFlowLightColors.tileFg,
         action: GeneratedAgentFlowLightColors.action,

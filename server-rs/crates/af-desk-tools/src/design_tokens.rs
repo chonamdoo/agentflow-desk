@@ -555,7 +555,7 @@ pub fn validate_bundle(bundle: &DesignTokensBundle) -> Result<(), String> {
         ));
     }
 
-    validate_web_color_refs(&bundle.colors, &css_vars)?;
+    validate_web_color_refs(&bundle.colors)?;
 
     Ok(())
 }
@@ -569,7 +569,31 @@ fn parse_css_var_ref(raw: &str) -> Option<&str> {
     }
 }
 
-fn validate_web_color_refs(colors: &ColorsSpec, css_vars: &BTreeSet<&str>) -> Result<(), String> {
+fn validate_ref_graph(theme: &str, refs: &BTreeMap<&str, &str>) -> Result<(), String> {
+    for &start in refs.keys() {
+        let mut visited = BTreeSet::new();
+        let mut current = start;
+        while let Some(&next) = refs.get(current) {
+            if !visited.insert(current) {
+                return Err(format!(
+                    "cyclic {theme}.web css var reference involving {:?}",
+                    start
+                ));
+            }
+            current = next;
+        }
+    }
+    Ok(())
+}
+
+fn validate_web_color_refs(colors: &ColorsSpec) -> Result<(), String> {
+    let token_css_vars: BTreeSet<&str> = colors
+        .tokens
+        .iter()
+        .map(|t| t.symbols.css.as_str())
+        .collect();
+    let terminal_css_vars: BTreeSet<&str> =
+        colors.terminal.iter().map(|t| t.css.as_str()).collect();
     let mut light_refs: BTreeMap<&str, &str> = BTreeMap::new();
     let mut dark_refs: BTreeMap<&str, &str> = BTreeMap::new();
     for token in &colors.tokens {
@@ -578,9 +602,9 @@ fn validate_web_color_refs(colors: &ColorsSpec, css_vars: &BTreeSet<&str>) -> Re
             ("dark", token.dark.web.as_str(), &mut dark_refs),
         ] {
             if let Some(target) = parse_css_var_ref(raw) {
-                if !css_vars.contains(target) {
+                if !token_css_vars.contains(target) {
                     return Err(format!(
-                        "color {:?} {theme}.web references undefined css var {:?}",
+                        "color {:?} {theme}.web references undefined color css var {:?}",
                         token.id, target
                     ));
                 }
@@ -588,21 +612,24 @@ fn validate_web_color_refs(colors: &ColorsSpec, css_vars: &BTreeSet<&str>) -> Re
             }
         }
     }
-    for (theme, refs) in [("light", &light_refs), ("dark", &dark_refs)] {
-        for &start in refs.keys() {
-            let mut visited = BTreeSet::new();
-            let mut current = start;
-            while let Some(&next) = refs.get(current) {
-                if !visited.insert(current) {
+    for token in &colors.terminal {
+        for (theme, raw, refs) in [
+            ("light", token.light.web.as_str(), &mut light_refs),
+            ("dark", token.dark.web.as_str(), &mut dark_refs),
+        ] {
+            if let Some(target) = parse_css_var_ref(raw) {
+                if !token_css_vars.contains(target) && !terminal_css_vars.contains(target) {
                     return Err(format!(
-                        "cyclic {theme}.web css var reference involving {:?}",
-                        start
+                        "terminal color {:?} {theme}.web references undefined color css var {:?}",
+                        token.id, target
                     ));
                 }
-                current = next;
+                refs.insert(token.css.as_str(), target);
             }
         }
     }
+    validate_ref_graph("light", &light_refs)?;
+    validate_ref_graph("dark", &dark_refs)?;
     Ok(())
 }
 
@@ -1095,7 +1122,10 @@ fn validate_rgba_color(raw: &str, token_id: &str, theme: &str) -> Result<(), Str
         }
     }
     let alpha_raw = parts[3];
-    if alpha_raw.is_empty() || !alpha_raw.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+    if alpha_raw.is_empty()
+        || alpha_raw.ends_with('.')
+        || !alpha_raw.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
         return Err(format!(
             "color {token_id:?} {theme}.web rgba alpha {alpha_raw:?} is invalid"
         ));
@@ -1417,12 +1447,12 @@ pub fn render_web_css(bundle: &DesignTokensBundle) -> String {
     ));
     out.push_str("}\n\n.dark,\n[data-theme=\"dark\"] {\n");
     for token in &bundle.colors.tokens {
-        if token.dark.web != token.light.web {
+        if token.dark.web != token.light.web || parse_css_var_ref(&token.dark.web).is_some() {
             out.push_str(&format!("  {}: {};\n", token.symbols.css, token.dark.web));
         }
     }
     for token in &bundle.colors.terminal {
-        if token.dark.web != token.light.web {
+        if token.dark.web != token.light.web || parse_css_var_ref(&token.dark.web).is_some() {
             out.push_str(&format!("  {}: {};\n", token.css, token.dark.web));
         }
     }
