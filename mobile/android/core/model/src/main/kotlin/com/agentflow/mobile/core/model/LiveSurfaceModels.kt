@@ -23,9 +23,6 @@ enum class LiveSurfaceKind(val wire: String) {
     UNKNOWN("unknown"),
     ;
 
-    val supportsBackButton: Boolean
-        get() = this == ANDROID || this == CHROME
-
     companion object {
         fun fromWire(raw: String?): LiveSurfaceKind =
             entries.firstOrNull { it.wire == raw?.trim()?.lowercase() } ?: UNKNOWN

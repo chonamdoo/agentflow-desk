@@ -1,5 +1,6 @@
 package com.agentflow.mobile.ui.components
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -30,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -62,6 +64,8 @@ import com.agentflow.mobile.core.model.LiveSurfaceControlOwner
 import com.agentflow.mobile.core.model.LiveSurfaceKey
 import com.agentflow.mobile.core.model.formatLiveSurfaceTime
 import com.agentflow.mobile.viewmodel.LiveSurfaceUiState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 internal fun LiveSurfaceChip(
@@ -128,6 +132,7 @@ internal fun LiveSurfaceMirrorOverlay(
     onEditTextDraft: (String) -> Unit,
     onSubmitText: (isComposing: Boolean) -> Unit,
     onCaptureScreenshot: () -> Unit,
+    onFrameRendered: (generation: Long, frameSeq: Long) -> Unit = { _, _ -> },
 ) {
     if (!state.isOpen || state.activeSurface == null) return
 
@@ -150,6 +155,7 @@ internal fun LiveSurfaceMirrorOverlay(
             onEditTextDraft = onEditTextDraft,
             onSubmitText = onSubmitText,
             onCaptureScreenshot = onCaptureScreenshot,
+            onFrameRendered = onFrameRendered,
         )
     }
 }
@@ -170,6 +176,7 @@ internal fun LiveSurfaceMirrorContent(
     onEditTextDraft: (String) -> Unit,
     onSubmitText: (isComposing: Boolean) -> Unit,
     onCaptureScreenshot: () -> Unit,
+    onFrameRendered: (generation: Long, frameSeq: Long) -> Unit = { _, _ -> },
 ) {
     val active = state.activeSurface ?: return
     val tokens = AgentFlowTokens.colors
@@ -185,15 +192,25 @@ internal fun LiveSurfaceMirrorContent(
     }
     val canSwitch = state.surfaces.size > 1
     val canControlNow = state.canSendControlInput
-    val showHome = !state.isReadOnly && active.canControl && active.actions.home &&
+    val canInteract = !state.isReadOnly && active.canControl &&
         !state.isDisconnected && !state.isReconnecting
-    val showBack = !state.isReadOnly && active.canControl && active.actions.back &&
-        !state.isDisconnected && !state.isReconnecting
+    val showHome = canInteract && active.actions.home
+    val showBack = canInteract && active.actions.back
     val canCapture = frameBytes != null && frameBytes.isNotEmpty() &&
         !state.sensitiveRedacted && !state.isDisconnected && !state.isReconnecting
-    val bitmap = remember(frameBytes) {
-        frameBytes?.takeIf { it.isNotEmpty() }?.let { bytes ->
-            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+    val bitmap by produceState<Bitmap?>(initialValue = null, key1 = frameBytes) {
+        value = if (frameBytes != null && frameBytes.isNotEmpty()) {
+            withContext(Dispatchers.Default) {
+                runCatching { BitmapFactory.decodeByteArray(frameBytes, 0, frameBytes.size) }.getOrNull()
+            }
+        } else {
+            null
+        }
+    }
+    val header = state.latestFrameHeader
+    LaunchedEffect(bitmap, header?.generation, header?.frameSeq) {
+        if (bitmap != null && header != null) {
+            onFrameRendered(header.generation, header.frameSeq)
         }
     }
     Surface(
@@ -275,7 +292,7 @@ internal fun LiveSurfaceMirrorContent(
                         NaraHeadIconButton(
                             icon = DsIcons.TabHome,
                             contentDescription = "홈",
-                            enabled = canControlNow,
+                            enabled = canInteract,
                             onClick = { onKey(LiveSurfaceKey.HOME) },
                             modifier = Modifier.testTag("live-surface-home"),
                         )
@@ -284,7 +301,7 @@ internal fun LiveSurfaceMirrorContent(
                         NaraHeadIconButton(
                             icon = DsIcons.Back,
                             contentDescription = "뒤로",
-                            enabled = canControlNow,
+                            enabled = canInteract,
                             onClick = { onKey(LiveSurfaceKey.BACK) },
                             modifier = Modifier.testTag("live-surface-back"),
                         )
@@ -308,7 +325,7 @@ internal fun LiveSurfaceMirrorContent(
                                     onCaptureScreenshot()
                                 },
                             )
-                            if (canControlNow && active.actions.unicodeText) {
+                            if (canInteract && active.actions.unicodeText) {
                                 DropdownMenuItem(
                                     text = { Text("글자 입력") },
                                     onClick = {
@@ -339,7 +356,7 @@ internal fun LiveSurfaceMirrorContent(
 
                 if (state.isReconnecting || state.isDisconnected) {
                     val lastFrameSuffix = formatLiveSurfaceTime(state.lastFrameAt)
-                        ?.let { " · ${it}까지 받은 화면" }.orEmpty()
+                        ?.let { " · 마지막 화면 $it" }.orEmpty()
                     NaraNote(
                         title = if (state.isReconnecting) "다시 연결하는 중" else "연결이 끊겼어요",
                         reason = (state.errorMessage ?: "화면 연결 상태를 확인해 주세요.") + lastFrameSuffix,
@@ -349,6 +366,15 @@ internal fun LiveSurfaceMirrorContent(
                         modifier = Modifier
                             .padding(horizontal = AgentFlowSpacing.s3u)
                             .testTag("live-surface-reconnect-banner"),
+                    )
+                } else if (!state.errorMessage.isNullOrBlank()) {
+                    NaraNote(
+                        title = "조작 안내",
+                        reason = state.errorMessage,
+                        isError = true,
+                        modifier = Modifier
+                            .padding(horizontal = AgentFlowSpacing.s3u)
+                            .testTag("live-surface-error-notice"),
                     )
                 }
 
@@ -377,8 +403,8 @@ internal fun LiveSurfaceMirrorContent(
                             .clip(frameShape)
                             .background(tokens.sunk, frameShape)
                             .border(AgentFlowBorder.hairline, tokens.line, frameShape)
-                            .pointerInput(canControlNow, active.surfaceId, active.controlEpoch) {
-                                if (canControlNow) {
+                            .pointerInput(canInteract, active.surfaceId, active.controlEpoch, state.holdsLocalControlLease) {
+                                if (canInteract) {
                                     detectTapGestures { offset ->
                                         val w = size.width.toDouble()
                                         val h = size.height.toDouble()
@@ -391,8 +417,8 @@ internal fun LiveSurfaceMirrorContent(
                                     }
                                 }
                             }
-                            .pointerInput(canControlNow, active.surfaceId, active.controlEpoch) {
-                                if (canControlNow) {
+                            .pointerInput(canInteract, active.surfaceId, active.controlEpoch, state.holdsLocalControlLease) {
+                                if (canInteract) {
                                     var dragStart = Offset.Zero
                                     var dragEnd = Offset.Zero
                                     var startedAtMs = 0L
@@ -428,12 +454,13 @@ internal fun LiveSurfaceMirrorContent(
                             .testTag("live-surface-viewport"),
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (bitmap != null && !state.sensitiveRedacted) {
+                        val currentBitmap = bitmap
+                        if (currentBitmap != null && !state.sensitiveRedacted) {
                             Image(
-                                bitmap = bitmap.asImageBitmap(),
+                                bitmap = currentBitmap.asImageBitmap(),
                                 contentDescription = "${active.displayName} 화면",
                                 contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier.fillMaxSize().testTag("live-surface-frame-image"),
                             )
                         } else {
                             Text(

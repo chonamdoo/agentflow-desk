@@ -179,4 +179,40 @@ class LiveSurfaceServerTest : WiringServerCase() {
             }
         }
     }
+
+    @Test
+    fun hidesLiveSurfaceChipWhenCapabilityAbsentFromRealServerSnapshot() {
+        val sessionId = createSession("실시간 화면 기능 없음")
+        val surfaceId = createLiveSurface(sessionId)
+        val token = pairedToken(MobileScope.MOBILE_STANDARD)
+        val device = Device(token, MobileScope.MOBILE_STANDARD.wire)
+        val snapshot = kotlinx.coroutines.runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
+        val vm = createLiveSurfaceViewModel(token, "live-cap-absent")
+
+        compose.setContent {
+            val state by vm.state.collectAsState()
+            AgentFlowTheme {
+                LiveSurfaceChip(state = state, onOpen = {})
+            }
+        }
+        try {
+            assertTrue(surfaceId.isNotBlank())
+            compose.runOnIdle {
+                vm.attachSession(sessionId, available = false, isReadOnly = false)
+            }
+            compose.waitForIdle()
+            assertFalse(vm.state.value.available)
+            assertTrue(vm.state.value.surfaces.isEmpty())
+            compose.onAllNodesWithTag("live-surface-chip").assertCountEquals(0)
+            if (!snapshot.liveSurfaceAvailable) {
+                compose.runOnIdle {
+                    vm.attachSession(sessionId, available = snapshot.liveSurfaceAvailable, isReadOnly = false)
+                }
+                compose.waitForIdle()
+                compose.onAllNodesWithTag("live-surface-chip").assertCountEquals(0)
+            }
+        } finally {
+            compose.runOnIdle { vm.detachSession() }
+        }
+    }
 }

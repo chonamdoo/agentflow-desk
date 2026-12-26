@@ -1,5 +1,6 @@
 package com.agentflow.mobile.core.network.realtime
 
+import com.agentflow.mobile.core.model.LiveSurfaceActionCapabilities
 import com.agentflow.mobile.core.model.LiveSurfaceConstants
 import com.agentflow.mobile.core.model.LiveSurfaceControlOwner
 import com.agentflow.mobile.core.model.LiveSurfaceFrame
@@ -36,6 +37,7 @@ sealed interface LiveSurfaceServerEvent {
         val controlEpoch: Long,
         val controlOwner: LiveSurfaceControlOwner,
         val canControl: Boolean,
+        val actions: LiveSurfaceActionCapabilities? = null,
         val geometry: LiveSurfaceGeometry?,
     ) : LiveSurfaceServerEvent
 
@@ -95,6 +97,7 @@ interface LiveSurfaceStreamHandle {
     fun sendInput(controlEpoch: Long, action: LiveSurfaceInputAction): String?
     fun pause(reason: String = "backgrounded"): Boolean
     fun resume(): Boolean
+    fun sendFrameAck(generation: Long, frameSeq: Long): Boolean
     fun close(reason: String = "user_closed")
 }
 
@@ -108,6 +111,7 @@ class LiveSurfaceWsClient(
         baseUrl: String,
         ticket: LiveSurfaceTicket,
         listener: LiveSurfaceStreamListener,
+        autoAckFrames: Boolean = true,
     ): LiveSurfaceStreamHandle {
         val url = buildWsUrl(baseUrl, ticket)
         val request = Request.Builder().url(url).build()
@@ -138,14 +142,16 @@ class LiveSurfaceWsClient(
 
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                     val frame = decodeLiveSurfaceFrame(bytes.toByteArray()) ?: return
-                    val ack = buildJsonObject {
-                        put("type", "frame.ack")
-                        put("generation", frame.header.generation)
-                        put("frameSeq", frame.header.frameSeq)
-                        put("droppedSinceLast", 0)
-                    }
                     listener.onFrame(frame)
-                    webSocket.send(ack.toString())
+                    if (autoAckFrames) {
+                        val ack = buildJsonObject {
+                            put("type", "frame.ack")
+                            put("generation", frame.header.generation)
+                            put("frameSeq", frame.header.frameSeq)
+                            put("droppedSinceLast", 0)
+                        }
+                        webSocket.send(ack.toString())
+                    }
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -219,6 +225,17 @@ class LiveSurfaceWsClient(
                     put("type", "resume")
                 }
                 return socket.send(msg.toString())
+            }
+
+            override fun sendFrameAck(generation: Long, frameSeq: Long): Boolean {
+                if (closed.get()) return false
+                val ack = buildJsonObject {
+                    put("type", "frame.ack")
+                    put("generation", generation)
+                    put("frameSeq", frameSeq)
+                    put("droppedSinceLast", 0)
+                }
+                return socket.send(ack.toString())
             }
 
             override fun close(reason: String) {
@@ -304,7 +321,7 @@ class LiveSurfaceWsClient(
     }
 }
 
-internal fun parseServerEvent(raw: String, json: Json): LiveSurfaceServerEvent? {
+fun parseServerEvent(raw: String, json: Json): LiveSurfaceServerEvent? {
     val obj = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return null
     return when (obj.str("type")) {
         "ready" -> LiveSurfaceServerEvent.Ready(
@@ -314,6 +331,7 @@ internal fun parseServerEvent(raw: String, json: Json): LiveSurfaceServerEvent? 
             controlEpoch = obj.long("controlEpoch") ?: 0L,
             controlOwner = LiveSurfaceControlOwner.fromWire(obj.str("controlOwner")),
             canControl = obj.bool("canControl") ?: false,
+            actions = (obj["actions"] as? JsonObject)?.let(::parseActions),
             geometry = (obj["geometry"] as? JsonObject)?.let(::parseGeometry),
         )
         "state" -> LiveSurfaceServerEvent.StateChanged(
@@ -357,6 +375,16 @@ internal fun parseServerEvent(raw: String, json: Json): LiveSurfaceServerEvent? 
         else -> null
     }
 }
+
+private fun parseActions(obj: JsonObject): LiveSurfaceActionCapabilities =
+    LiveSurfaceActionCapabilities(
+        tap = obj.bool("tap") ?: false,
+        swipe = obj.bool("swipe") ?: false,
+        unicodeText = obj.bool("unicodeText") ?: false,
+        home = obj.bool("home") ?: false,
+        back = obj.bool("back") ?: false,
+        enter = obj.bool("enter") ?: false,
+    )
 
 private fun parseGeometry(obj: JsonObject): LiveSurfaceGeometry? {
     val width = obj.int("width") ?: return null

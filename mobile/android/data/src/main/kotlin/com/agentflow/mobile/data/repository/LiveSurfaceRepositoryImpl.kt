@@ -73,6 +73,7 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
         val handle = wsClient.connect(
             baseUrl = active.baseUrl,
             ticket = ticket,
+            autoAckFrames = false,
             listener = object : LiveSurfaceStreamListener {
                 override fun onOpen() = listener.onConnected()
                 override fun onEvent(event: LiveSurfaceServerEvent) {
@@ -85,6 +86,7 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
                             controlOwner = event.controlOwner,
                             canControl = event.canControl,
                             geometry = event.geometry,
+                            actions = event.actions,
                         )
                         is LiveSurfaceServerEvent.StateChanged -> listener.onStateChanged(
                             surfaceId = event.surfaceId,
@@ -133,6 +135,8 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
                     handle.sendInput(controlEpoch, action)
                 override fun pause(reason: String): Boolean = handle.pause(reason)
                 override fun resume(): Boolean = handle.resume()
+                override fun sendFrameAck(generation: Long, frameSeq: Long): Boolean =
+                    handle.sendFrameAck(generation, frameSeq)
                 override fun close(reason: String) = handle.close(reason)
             },
         )

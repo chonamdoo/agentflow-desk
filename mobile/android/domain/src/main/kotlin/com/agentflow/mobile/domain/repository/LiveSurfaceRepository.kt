@@ -16,6 +16,7 @@ interface LiveSurfaceStreamSession {
     fun sendInput(controlEpoch: Long, action: LiveSurfaceInputAction): String?
     fun pause(reason: String = "backgrounded"): Boolean
     fun resume(): Boolean
+    fun sendFrameAck(generation: Long, frameSeq: Long): Boolean = false
     fun close(reason: String = "user_closed")
 }
 
@@ -29,6 +30,7 @@ interface LiveSurfaceEventListener {
         controlOwner: com.agentflow.mobile.core.model.LiveSurfaceControlOwner,
         canControl: Boolean,
         geometry: com.agentflow.mobile.core.model.LiveSurfaceGeometry?,
+        actions: com.agentflow.mobile.core.model.LiveSurfaceActionCapabilities? = null,
     )
     fun onStateChanged(
         surfaceId: String,

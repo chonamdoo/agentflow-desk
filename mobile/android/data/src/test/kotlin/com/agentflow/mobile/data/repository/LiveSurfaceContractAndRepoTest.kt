@@ -10,7 +10,9 @@ import com.agentflow.mobile.core.network.api.LiveSurfaceApi
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.core.network.realtime.LiveSurfaceServerEvent
 import com.agentflow.mobile.core.network.realtime.LiveSurfaceWsClient
+import com.agentflow.mobile.core.network.realtime.parseServerEvent
 import java.io.File
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -126,9 +128,21 @@ class LiveSurfaceContractAndRepoTest {
             assertEquals("GET /api/sessions/sess-001/live-surfaces", "${listReq.method} ${listReq.path}")
             assertEquals(3, surfaces.size)
             assertEquals(LiveSurfaceKind.ANDROID, surfaces[0].kind)
-            assertTrue(surfaces[0].kind.supportsBackButton)
-            assertFalse(surfaces[1].kind.supportsBackButton)
-            assertTrue(surfaces[2].kind.supportsBackButton)
+            assertTrue(surfaces[0].actions.back)
+            assertFalse(surfaces[1].actions.back)
+            assertTrue(surfaces[2].actions.back)
+
+            val readyEvent = parseServerEvent(
+                """{"type":"ready","surfaceId":"surf-and-001","state":"live","generation":1,"controlEpoch":2,"controlOwner":"agent","canControl":true,"actions":{"tap":true,"swipe":true,"unicodeText":false,"home":true,"back":false,"enter":true}}""",
+                json,
+            ) as LiveSurfaceServerEvent.Ready
+            val parsedActions = requireNotNull(readyEvent.actions)
+            assertTrue(parsedActions.tap)
+            assertTrue(parsedActions.swipe)
+            assertFalse(parsedActions.unicodeText)
+            assertTrue(parsedActions.home)
+            assertFalse(parsedActions.back)
+            assertTrue(parsedActions.enter)
 
             server.enqueue(MockResponse().setResponseCode(200).setBody(ticketJson))
             val ticket = repo.issueTicket("surf-and-001").getOrThrow()

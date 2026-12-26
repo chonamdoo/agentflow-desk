@@ -2,7 +2,10 @@ package com.agentflow.mobile
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.view.View
+import java.io.ByteArrayOutputStream
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.getValue
@@ -11,7 +14,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.assertCountEquals
-import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
@@ -96,7 +99,7 @@ class LiveSurfaceViewModelAndUiTest {
             swipe = true,
             unicodeText = true,
             home = true,
-            back = kind.supportsBackButton,
+            back = kind == LiveSurfaceKind.ANDROID || kind == LiveSurfaceKind.CHROME,
             enter = true,
         ),
         reasonCode: String? = null,
@@ -120,6 +123,8 @@ class LiveSurfaceViewModelAndUiTest {
     ) : LiveSurfaceRepository {
         var ticketCalls = 0
         var listCalls = 0
+        var claimCalls = 0
+        var ackedFrames = mutableListOf<Pair<Long, Long>>()
         var sentInputs = mutableListOf<Pair<String, LiveSurfaceInputAction>>()
         var failNextSend = false
         var ticketError: Throwable? = null
@@ -144,7 +149,10 @@ class LiveSurfaceViewModelAndUiTest {
             lastListener = listener
             return Result.success(
                 object : LiveSurfaceStreamSession {
-                    override fun claimControl(expectedEpoch: Long) = true
+                    override fun claimControl(expectedEpoch: Long): Boolean {
+                        claimCalls += 1
+                        return true
+                    }
                     override fun releaseControl(controlEpoch: Long) = true
                     override fun sendInput(controlEpoch: Long, action: LiveSurfaceInputAction): String? {
                         if (failNextSend) return null
@@ -157,6 +165,10 @@ class LiveSurfaceViewModelAndUiTest {
                         return true
                     }
                     override fun resume(): Boolean = true
+                    override fun sendFrameAck(generation: Long, frameSeq: Long): Boolean {
+                        ackedFrames += generation to frameSeq
+                        return true
+                    }
                     override fun close(reason: String) {
                         closedCount += 1
                     }
@@ -187,11 +199,21 @@ class LiveSurfaceViewModelAndUiTest {
 
         vm.sendTap(0.5, 0.5)
         assertTrue(repo.sentInputs.isEmpty())
+        assertEquals("넘겨받기를 먼저 눌러 주세요.", vm.state.value.noticeMessage)
 
         vm.claimControl()
+        vm.claimControl()
+        assertEquals(1, repo.claimCalls)
         repo.lastListener?.onControlChanged("s-and", 4L, LiveSurfaceControlOwner.USER, "나", true)
         runCurrent()
         assertTrue(vm.state.value.holdsLocalControlLease)
+        assertEquals("이제 내가 다뤄요", vm.state.value.noticeMessage)
+
+        repo.surfacesToReturn = listOf(surface(owner = LiveSurfaceControlOwner.AGENT, epoch = 2L))
+        vm.refreshSurfaces()
+        runCurrent()
+        assertEquals(4L, vm.state.value.activeSurface?.controlEpoch)
+        assertEquals(LiveSurfaceControlOwner.USER, vm.state.value.activeSurface?.controlOwner)
 
         vm.setTextInputOpen(true)
         vm.editTextDraft("안녕")
@@ -210,13 +232,76 @@ class LiveSurfaceViewModelAndUiTest {
         runCurrent()
         assertEquals("", vm.state.value.textInputDraft)
 
+        vm.editTextDraft("남은 초안")
+        repo.surfacesToReturn = listOf(surface(id = "s-and"), surface(id = "s-ios", kind = LiveSurfaceKind.IOS))
+        vm.refreshSurfaces()
+        runCurrent()
+        vm.switchSurface("s-ios")
+        runCurrent()
+        assertEquals("", vm.state.value.textInputDraft)
+
         vm.onAppBackgrounded()
         assertEquals(listOf("backgrounded"), repo.pausedReasons)
 
-        repo.lastListener?.onControlChanged("s-and", 5L, LiveSurfaceControlOwner.USER, "다른 기기", true)
+        repo.lastListener?.onControlChanged("s-ios", 5L, LiveSurfaceControlOwner.USER, "다른 기기", true)
         runCurrent()
         assertFalse(vm.state.value.holdsLocalControlLease)
-        vm.detachSession()
+        vm.detachSession("s-other")
+        assertEquals("sess-1", vm.state.value.sessionId)
+        vm.detachSession("sess-1")
+    }
+
+    @Test
+    fun autoClaimsOnHomeAndTextInputAndSchedulesIdleRefreshAfterClose() = runTest {
+        val noPointer = surface(
+            owner = LiveSurfaceControlOwner.AGENT,
+            epoch = 3L,
+            actions = LiveSurfaceActionCapabilities(
+                tap = false,
+                swipe = false,
+                unicodeText = true,
+                home = true,
+                back = true,
+                enter = true,
+            ),
+        )
+        val repo = FakeLiveSurfaceRepo(listOf(noPointer))
+        val vm = LiveSurfaceViewModel(repo)
+        vm.attachSession("sess-1", available = true, isReadOnly = false)
+        runCurrent()
+        vm.openOverlay()
+        runCurrent()
+        repo.lastListener?.onReady(
+            "s-and",
+            LiveSurfaceState.LIVE,
+            1L,
+            3L,
+            LiveSurfaceControlOwner.AGENT,
+            true,
+            null,
+        )
+        runCurrent()
+
+        vm.sendKey(LiveSurfaceKey.HOME)
+        assertEquals(1, repo.claimCalls)
+        assertTrue(repo.sentInputs.isEmpty())
+        repo.lastListener?.onControlChanged("s-and", 4L, LiveSurfaceControlOwner.USER, "나", true)
+        runCurrent()
+        assertEquals("이제 내가 다뤄요", vm.state.value.noticeMessage)
+        assertEquals(LiveSurfaceInputAction.Key(LiveSurfaceKey.HOME), repo.sentInputs.single().second)
+
+        vm.sendTap(0.5, 0.5)
+        vm.sendSwipe(0.1, 0.2, 0.8, 0.2)
+        assertEquals(1, repo.sentInputs.size)
+
+        val listBeforeClose = repo.listCalls
+        vm.closeOverlay()
+        runCurrent()
+        assertEquals(listBeforeClose + 1, repo.listCalls)
+        advanceTimeBy(LiveSurfaceViewModel.IDLE_DELETE_REFRESH_DELAY_MS)
+        runCurrent()
+        assertEquals(listBeforeClose + 2, repo.listCalls)
+        vm.detachSession("sess-1")
     }
 
     @Test
@@ -250,9 +335,12 @@ class LiveSurfaceViewModelAndUiTest {
         advanceTimeBy(30_000L)
         runCurrent()
         assertEquals(ticketsAfter404, repo.ticketCalls)
-        assertEquals(LiveSurfaceConnectionStatus.DISCONNECTED, vm.state.value.connectionStatus)
+        assertFalse(vm.state.value.isOpen)
+        assertEquals(LiveSurfaceConnectionStatus.IDLE, vm.state.value.connectionStatus)
+        assertTrue(vm.state.value.errorMessage != null)
         assertTrue(vm.state.value.surfaces.isEmpty())
-        vm.detachSession()
+        assertNull(vm.frameBytes.value)
+        vm.detachSession("sess-1")
     }
 
     @Test
@@ -349,7 +437,7 @@ class LiveSurfaceViewModelAndUiTest {
     }
 
     @Test
-    fun agentOwnedAndroidSurfaceDisablesHomeAndBackAndOtherUserShowsTakeover() {
+    fun connectedErrorBannerIsVisibleAndOtherUserShowsTakeoverWithEnabledHomeAndBack() {
         val state = LiveSurfaceUiState(
             sessionId = "sess-1",
             available = true,
@@ -359,6 +447,7 @@ class LiveSurfaceViewModelAndUiTest {
             isOpen = true,
             connectionStatus = LiveSurfaceConnectionStatus.CONNECTED,
             holdsLocalControlLease = false,
+            errorMessage = "제어권이 바뀌었어요.",
         )
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
@@ -379,8 +468,9 @@ class LiveSurfaceViewModelAndUiTest {
                 )
             }
         }
-        compose.onNodeWithTag("live-surface-home").assertIsNotEnabled()
-        compose.onNodeWithTag("live-surface-back").assertIsNotEnabled()
+        compose.onNodeWithTag("live-surface-home").assertIsEnabled()
+        compose.onNodeWithTag("live-surface-back").assertIsEnabled()
+        compose.onNodeWithTag("live-surface-error-notice").assertExists()
         compose.onNodeWithText("다른 기기에서 다루는 중").assertExists()
     }
 
@@ -389,6 +479,17 @@ class LiveSurfaceViewModelAndUiTest {
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun captureLiveSurfaceAt320dpLightAndDark() {
         val outDir = File(System.getProperty("af.evidence.dir") ?: "build/reports/screenshots/live-surface")
+        val sampleJpeg = buildSampleFrameJpeg()
+        val sampleHeader = LiveSurfaceFrameHeader(
+            version = 1,
+            codec = LiveSurfaceFrameCodec.JPEG,
+            rotationDeg = 0,
+            generation = 1L,
+            frameSeq = 7L,
+            timestampMs = 1_798_296_720_000L,
+            width = 360,
+            height = 640,
+        )
         val androidSurface = surface(id = "s-and", kind = LiveSurfaceKind.ANDROID, name = "Pixel 10")
         val iosSurface = surface(id = "s-ios", kind = LiveSurfaceKind.IOS, name = "iPhone 17")
         val androidState = LiveSurfaceUiState(
@@ -400,16 +501,20 @@ class LiveSurfaceViewModelAndUiTest {
             isOpen = true,
             connectionStatus = LiveSurfaceConnectionStatus.CONNECTED,
             holdsLocalControlLease = true,
+            latestFrameHeader = sampleHeader,
             lastFrameAt = "2026-12-26T14:52:00Z",
         )
         val iosReconnectState = androidState.copy(
             activeSurfaceId = "s-ios",
             connectionStatus = LiveSurfaceConnectionStatus.RECONNECTING,
             holdsLocalControlLease = false,
+            latestFrameHeader = null,
             sensitiveRedacted = false,
         )
         var darkTheme by mutableStateOf(false)
         var currentState by mutableStateOf(androidState)
+        var currentFrame by mutableStateOf<ByteArray?>(sampleJpeg)
+        var renderedSeq by mutableStateOf<Long?>(null)
         var hostView: View? = null
 
         compose.setContent {
@@ -419,7 +524,7 @@ class LiveSurfaceViewModelAndUiTest {
                     LiveSurfaceChip(state = currentState, onOpen = {})
                     LiveSurfaceMirrorContent(
                         state = currentState,
-                        frameBytes = null,
+                        frameBytes = currentFrame,
                         onClose = {},
                         onSwitchSurface = {},
                         onReconnect = {},
@@ -431,9 +536,14 @@ class LiveSurfaceViewModelAndUiTest {
                         onEditTextDraft = {},
                         onSubmitText = { _ -> },
                         onCaptureScreenshot = {},
+                        onFrameRendered = { _, seq -> renderedSeq = seq },
                     )
                 }
             }
+        }
+        compose.waitUntil(5_000L) {
+            compose.onAllNodesWithTag("live-surface-frame-image").fetchSemanticsNodes().isNotEmpty() &&
+                renderedSeq == 7L
         }
         savePng(renderView { hostView }, File(outDir, "live-surface-android-light-320.png"))
         compose.runOnIdle { darkTheme = true }
@@ -441,10 +551,37 @@ class LiveSurfaceViewModelAndUiTest {
         compose.runOnIdle {
             darkTheme = false
             currentState = iosReconnectState
+            currentFrame = null
         }
         savePng(renderView { hostView }, File(outDir, "live-surface-ios-reconnect-light-320.png"))
         compose.runOnIdle { darkTheme = true }
         savePng(renderView { hostView }, File(outDir, "live-surface-ios-reconnect-dark-320.png"))
+    }
+
+    private fun buildSampleFrameJpeg(): ByteArray {
+        val bmp = Bitmap.createBitmap(360, 640, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        canvas.drawColor(Color.rgb(244, 244, 245))
+        paint.color = Color.rgb(24, 24, 27)
+        canvas.drawRect(0f, 0f, 360f, 72f, paint)
+        paint.color = Color.WHITE
+        paint.textSize = 24f
+        canvas.drawText("Pixel 10 Preview", 24f, 46f, paint)
+        paint.color = Color.WHITE
+        canvas.drawRoundRect(24f, 96f, 336f, 224f, 16f, 16f, paint)
+        paint.color = Color.rgb(63, 63, 70)
+        paint.textSize = 20f
+        canvas.drawText("AgentFlow Demo Screen", 44f, 146f, paint)
+        paint.color = Color.rgb(161, 161, 170)
+        canvas.drawRoundRect(44f, 168f, 240f, 186f, 8f, 8f, paint)
+        paint.color = Color.rgb(24, 24, 27)
+        canvas.drawRoundRect(24f, 540f, 336f, 604f, 24f, 24f, paint)
+        paint.color = Color.WHITE
+        canvas.drawText("Continue", 132f, 580f, paint)
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, 92, out)
+        return out.toByteArray()
     }
 
     private fun renderView(provider: () -> View?): Bitmap {
