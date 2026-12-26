@@ -712,6 +712,7 @@ fn read_session_file_content(
         "sizeBytes": size_bytes,
         "binary": binary,
         "truncated": size_bytes > MAX_READ_FILE_BYTES as u64,
+        "isExecutable": af_protocol::is_executable_file(&response_path, Some(&target)),
     });
     json_response_opts(StatusCode::OK, &payload, csp_host, skip_csp)
 }
@@ -881,5 +882,41 @@ mod tests {
             }
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[tokio::test]
+    async fn read_session_file_content_includes_is_executable_metadata() {
+        let root = std::env::temp_dir().join(format!(
+            "af-session-exec-meta-{}-{}",
+            std::process::id(),
+            af_desk_db::write::new_uuid()
+        ));
+        fs::create_dir_all(&root).expect("mkdir");
+        let sh = root.join("deploy.sh");
+        let txt = root.join("notes.txt");
+        fs::write(&sh, b"echo deploy\n").expect("write sh");
+        fs::write(&txt, b"notes\n").expect("write txt");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sh, fs::Permissions::from_mode(0o644)).expect("chmod sh");
+            fs::set_permissions(&txt, fs::Permissions::from_mode(0o644)).expect("chmod txt");
+            let bin = root.join("tool");
+            fs::write(&bin, b"#!/bin/sh\n").expect("write tool");
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod tool");
+            let resp = read_session_file_content(&root, "tool", None, true);
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+            let json: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(json["isExecutable"].as_bool(), Some(true));
+        }
+        for (rel, want) in [("deploy.sh", true), ("notes.txt", false)] {
+            let resp = read_session_file_content(&root, rel, None, true);
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+            let json: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(json["isExecutable"].as_bool(), Some(want), "{rel}: {json}");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

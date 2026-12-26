@@ -161,7 +161,7 @@ servers: [{ port, host, url, label, source: "agent" | "project" | "host", projec
 
 `.sh`, `.app`, `.command`처럼 실행할 수 있는 파일은 눌러도 바로 열거나 실행하지 않습니다. 알럿으로 이유를 적고, 컴퓨터에는 `Finder에서 보기`, 휴대폰에는 `내용 보기`를 둡니다.
 
-실행 파일인지는 1차로 확장자를 보고 막고, 서버가 `isExecutable` 메타를 함께 주도록 계약을 넓힐 예정입니다(아직 `CONTRACTS.md`에 없음).
+실행 파일인지는 1차로 확장자와 번들 이름을 보고 막고, 서버가 `GET /api/artifacts`, `GET /api/artifacts/:id/meta`, `GET /api/files`, `GET /api/sessions/:id/files/content` 응답에 `isExecutable` 메타를 함께 보냅니다([CONTRACTS.md §58](../../../design/SPEC/CONTRACTS.md)).
 
 ### 끝 흐림과 가로로 든 휴대폰
 
@@ -197,8 +197,7 @@ Mac 앱의 왼쪽 목록 맨 윗줄은 높이 40이고, 창 위에서 6 아래�
 
 - 시안의 값은 [ui.css](ui.css)에 있습니다. 앱을 바꿀 때는 [design/tokens](../../../design/tokens)를 먼저 바꾸고 앱은 토큰만 씁니다([ADR-0008](../../adr/0008-design-system-ssot-and-shared-components.md)).
 - 계약 문장은 정했고 아직 만들지 않은 것: 끊은 휴대폰이 보낸 말 멈춰 두기([#3192](https://github.com/chonamdoo/agentflow-desk/issues/3192)), 직접 확인한 결과 저장([#3223](https://github.com/chonamdoo/agentflow-desk/issues/3223)), AI가 만든 결과물을 대화에 묶기([#3224](https://github.com/chonamdoo/agentflow-desk/issues/3224)), 서버가 꺼진 뒤 남은 AI 확인하기([#3258](https://github.com/chonamdoo/agentflow-desk/issues/3258)), 지난 시도 보기([#3289](https://github.com/chonamdoo/agentflow-desk/issues/3289)), AI 카드(A2UI)를 자유롭게 짜 맞추기([#3226](https://github.com/chonamdoo/agentflow-desk/issues/3226)). 서버가 들어간 뒤에 앱을 만듭니다.
-- 계약과 서버가 들어간 것: `GET /api/host/status`의 `hostResources`와 `servers`, `host.resources.changed` 이벤트, 휴대폰에 보낼 서버를 거르는 규칙([CONTRACTS.md §57](../../../design/SPEC/CONTRACTS.md)).
-- 계약 문장부터 넣어야 하는 것: 실행할 수 있는 파일인지 알리는 `isExecutable`.
+- 계약과 서버가 들어간 것: `GET /api/host/status`의 `hostResources`와 `servers`, `host.resources.changed` 이벤트, 휴대폰에 보낼 서버를 거르는 규칙([CONTRACTS.md §57](../../../design/SPEC/CONTRACTS.md)), 실행할 수 있는 파일인지 알리는 `isExecutable`([CONTRACTS.md §58](../../../design/SPEC/CONTRACTS.md)).
 - 계약 문장을 정하는 중: 사이드 챗에서 본 대화로 전하기([#3296](https://github.com/chonamdoo/agentflow-desk/issues/3296)).
 - 사람이 써 보는 테스트는 하지 않았습니다.
 

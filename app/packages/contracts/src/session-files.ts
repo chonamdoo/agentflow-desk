@@ -39,5 +39,6 @@ export const SessionFileContent = z.object({
   binary: z.boolean(),
   /** True when only the first part of a large file was returned. */
   truncated: z.boolean(),
+  isExecutable: z.boolean().optional(),
 });
 export type SessionFileContent = z.infer<typeof SessionFileContent>;
