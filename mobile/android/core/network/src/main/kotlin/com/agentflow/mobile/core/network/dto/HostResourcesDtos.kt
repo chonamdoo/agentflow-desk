@@ -58,6 +58,11 @@ data class TaggedHostResourcesEvent(
     val event: HostResourcesChangedEvent,
 )
 
+data class TaggedHostReconnectEvent(
+    val baseUrl: String,
+    val binding: HostBinding?,
+)
+
 object HostResourcesRealtimeParser {
     const val EVENT_TYPE: String = "host.resources.changed"
 

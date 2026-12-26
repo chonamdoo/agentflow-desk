@@ -56,6 +56,14 @@ class HostResourcesStoreTest {
         source = "project",
         projectId = "proj-1",
     )
+    private val server5174 = HostLocalServerDto(
+        port = 5174,
+        host = "localhost",
+        url = "http://localhost:5174",
+        label = "admin",
+        source = "project",
+        projectId = "proj-1",
+    )
 
     private fun fakeHosts(initial: HostProfile? = hostA): Pair<MutableStateFlow<HostProfile?>, HostConnectionRepository> {
         val activeFlow = MutableStateFlow(initial)
@@ -88,20 +96,58 @@ class HostResourcesStoreTest {
         assertEquals(listOf(server5173), store.state.value.servers)
         assertTrue(store.state.value.serversLoaded)
 
-        val snap2 = snap1.copy(pressureKind = "memory", overloaded = false)
+        val snap2 = snap1.copy(pressureKind = "memory", overloaded = false, sampledAt = "2026-12-26T00:00:05Z")
         store.applyEvent(hostA, HostResourcesChangedEvent(snap2, null, 2_000L))
         assertEquals("memory", store.state.value.hostResources?.pressureKind)
         assertEquals(listOf(server5173), store.state.value.servers)
         assertTrue(store.state.value.serversLoaded)
 
-        val snap3 = snap1.copy(pressureKind = null, overloaded = false)
+        val snap3 = snap1.copy(pressureKind = null, overloaded = false, sampledAt = "2026-12-26T00:00:10Z")
         store.applyEvent(hostA, HostResourcesChangedEvent(snap3, emptyList(), 3_000L))
         assertTrue(store.state.value.servers.isEmpty())
         assertTrue(store.state.value.serversLoaded)
     }
 
     @Test
-    fun applyTaggedEventRejectsOtherHostAndStaleBinding() {
+    fun olderSampledAtDoesNotOverwriteNewerSnapshot() {
+        val (_, hosts) = fakeHosts(hostA)
+        val registry = ActiveHostRegistry().apply {
+            update(hostA.baseUrl, "tok", hostA.id, hostA.pairedAtEpochMs)
+        }
+        val store = HostResourcesStore(hosts, StubApiService(), DeskRealtimeClient(OkHttpClient()), registry)
+
+        val newerWs = HostResourcesSnapshotDto(
+            cpuCores = 8,
+            pressureKind = "memory",
+            sampledAt = "2026-12-26T00:00:10Z",
+        )
+        store.applyEvent(hostA, HostResourcesChangedEvent(newerWs, listOf(server5174), 10_000L))
+
+        val olderHttp = HostStatusDto(
+            mode = "normal",
+            hostResources = HostResourcesSnapshotDto(
+                cpuCores = 8,
+                pressureKind = "cpu",
+                overloaded = true,
+                sampledAt = "2026-12-26T00:00:05Z",
+            ),
+            servers = listOf(server5173),
+        )
+        store.applyHttpStatus(hostA, olderHttp)
+        assertEquals("memory", store.state.value.hostResources?.pressureKind)
+        assertEquals(listOf(server5174), store.state.value.servers)
+
+        val newerHttp = olderHttp.copy(
+            hostResources = olderHttp.hostResources?.copy(sampledAt = "2026-12-26T00:00:15Z", pressureKind = "disk"),
+            servers = listOf(server5173),
+        )
+        store.applyHttpStatus(hostA, newerHttp)
+        assertEquals("disk", store.state.value.hostResources?.pressureKind)
+        assertEquals(listOf(server5173), store.state.value.servers)
+    }
+
+    @Test
+    fun applyTaggedEventAndReconnectMatchRejectOtherHostAndStaleBinding() {
         val (_, hosts) = fakeHosts(hostA)
         val registry = ActiveHostRegistry()
         registry.update(hostA.baseUrl, "tok-1", hostA.id, hostA.pairedAtEpochMs)
@@ -111,6 +157,10 @@ class HostResourcesStoreTest {
 
         val store = HostResourcesStore(hosts, StubApiService(), DeskRealtimeClient(OkHttpClient()), registry)
         val snap = HostResourcesSnapshotDto(cpuCores = 4, pressureKind = "disk", diskLow = true, sampledAt = "2026-12-26T00:00:00Z")
+
+        assertFalse(store.matchesActiveHost(hostB.baseUrl, null))
+        assertFalse(store.matchesActiveHost(hostA.baseUrl, staleBinding))
+        assertTrue(store.matchesActiveHost(hostA.baseUrl, currentBinding))
 
         assertFalse(
             store.applyTaggedEvent(
@@ -162,7 +212,7 @@ class HostResourcesStoreTest {
         }
         val store = HostResourcesStore(hosts, api, DeskRealtimeClient(OkHttpClient()), registry)
 
-        assertTrue(store.refresh(nowMs = 5_000L).isSuccess)
+        assertTrue(store.refresh().isSuccess)
         assertEquals(listOf(server5173), store.state.value.servers)
 
         activeFlow.value = hostB
@@ -173,7 +223,7 @@ class HostResourcesStoreTest {
 
         store.applyEvent(hostB, HostResourcesChangedEvent(HostResourcesSnapshotDto(cpuCores = 8, pressureKind = "memory"), listOf(server5173), 6_000L))
         nextStatus = Response.error(401, """{"error":"unauthorized"}""".toResponseBody("application/json".toMediaType()))
-        val unauthorizedResult = store.refresh(nowMs = 7_000L)
+        val unauthorizedResult = store.refresh()
         assertTrue(unauthorizedResult.exceptionOrNull() is UnauthorizedSessionException)
         assertNull(store.state.value.hostResources)
         assertTrue(store.state.value.servers.isEmpty())

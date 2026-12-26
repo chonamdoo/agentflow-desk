@@ -6,12 +6,15 @@ import com.agentflow.mobile.core.network.dto.HostLocalServerDto
 import com.agentflow.mobile.core.network.dto.HostResourcesChangedEvent
 import com.agentflow.mobile.core.network.dto.HostResourcesSnapshotDto
 import com.agentflow.mobile.core.network.dto.HostStatusDto
+import com.agentflow.mobile.core.network.dto.TaggedHostReconnectEvent
 import com.agentflow.mobile.core.network.dto.TaggedHostResourcesEvent
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import java.time.Instant
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.flow.Flow
@@ -27,7 +30,6 @@ data class HostResourcesStoreState(
     val hostResources: HostResourcesSnapshotDto? = null,
     val servers: List<HostLocalServerDto> = emptyList(),
     val serversLoaded: Boolean = false,
-    val lastUpdatedEpochMs: Long = 0L,
 )
 
 @Singleton
@@ -45,7 +47,20 @@ class HostResourcesStore @Inject constructor(
 
     fun realtimeEvents(): Flow<TaggedHostResourcesEvent> = realtimeClient.hostResourcesEvents()
 
-    suspend fun refresh(nowMs: Long = System.currentTimeMillis()): Result<HostStatusDto> = runCatching {
+    fun reconnectedEvents(): Flow<TaggedHostReconnectEvent> = realtimeClient.hostReconnectedEvents()
+
+    fun matchesActiveHost(baseUrl: String, binding: HostBinding?): Boolean {
+        val active = hostRepository.activeProfile.value ?: return false
+        val normalizedActive = active.baseUrl.trim().trimEnd('/')
+        if (baseUrl != normalizedActive) return false
+        val activeBinding = registry.snapshot()?.binding
+        if (binding != null && activeBinding != null && binding != activeBinding) {
+            return false
+        }
+        return true
+    }
+
+    suspend fun refresh(): Result<HostStatusDto> = runCatching {
         val requested = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
         val response = api.getHostStatus()
         if (response.code() == 401) {
@@ -59,7 +74,7 @@ class HostResourcesStore @Inject constructor(
             throw IllegalStateException("호스트 상태 조회 실패 (HTTP ${response.code()})")
         }
         if (matchesProfile(hostRepository.activeProfile.value, requested)) {
-            applyHttpStatus(requested, body, nowMs)
+            applyHttpStatus(requested, body)
         }
         body
     }
@@ -67,42 +82,31 @@ class HostResourcesStore @Inject constructor(
     fun applyHttpStatus(
         profile: HostProfile,
         status: HostStatusDto,
-        nowMs: Long = System.currentTimeMillis(),
     ) {
         mutableState.update { prev ->
             val sameHost = prev.hostId == profile.id &&
                 prev.baseUrl == profile.baseUrl &&
                 prev.pairedAtEpochMs == profile.pairedAtEpochMs
+            if (sameHost && !shouldAcceptSnapshot(prev.hostResources?.sampledAt, status.hostResources?.sampledAt)) {
+                return@update prev
+            }
             val baseServers = if (sameHost) prev.servers else emptyList()
             val baseLoaded = if (sameHost) prev.serversLoaded else false
             val baseResources = if (sameHost) prev.hostResources else null
-            val nextServers = status.servers ?: baseServers
-            val nextLoaded = status.servers != null || baseLoaded
-            val nextResources = status.hostResources ?: baseResources
             HostResourcesStoreState(
                 hostId = profile.id,
                 baseUrl = profile.baseUrl,
                 pairedAtEpochMs = profile.pairedAtEpochMs,
-                hostResources = nextResources,
-                servers = nextServers,
-                serversLoaded = nextLoaded,
-                lastUpdatedEpochMs = if (status.hostResources != null || status.servers != null) {
-                    nowMs
-                } else {
-                    if (sameHost) prev.lastUpdatedEpochMs else 0L
-                },
+                hostResources = status.hostResources ?: baseResources,
+                servers = status.servers ?: baseServers,
+                serversLoaded = status.servers != null || baseLoaded,
             )
         }
     }
 
     fun applyTaggedEvent(tagged: TaggedHostResourcesEvent): Boolean {
+        if (!matchesActiveHost(tagged.baseUrl, tagged.binding)) return false
         val active = hostRepository.activeProfile.value ?: return false
-        val normalizedActive = active.baseUrl.trim().trimEnd('/')
-        if (tagged.baseUrl != normalizedActive) return false
-        val activeBinding = registry.snapshot()?.binding
-        if (tagged.binding != null && activeBinding != null && tagged.binding != activeBinding) {
-            return false
-        }
         applyEvent(active, tagged.event)
         return true
     }
@@ -115,6 +119,9 @@ class HostResourcesStore @Inject constructor(
             val sameHost = prev.hostId == profile.id &&
                 prev.baseUrl == profile.baseUrl &&
                 prev.pairedAtEpochMs == profile.pairedAtEpochMs
+            if (sameHost && !shouldAcceptSnapshot(prev.hostResources?.sampledAt, event.hostResources.sampledAt)) {
+                return@update prev
+            }
             val baseServers = if (sameHost) prev.servers else emptyList()
             val baseLoaded = if (sameHost) prev.serversLoaded else false
             HostResourcesStoreState(
@@ -124,7 +131,6 @@ class HostResourcesStore @Inject constructor(
                 hostResources = event.hostResources,
                 servers = event.servers ?: baseServers,
                 serversLoaded = event.servers != null || baseLoaded,
-                lastUpdatedEpochMs = event.timestampEpochMs,
             )
         }
     }
@@ -159,4 +165,20 @@ class HostResourcesStore @Inject constructor(
             current.id == requested.id &&
             current.baseUrl == requested.baseUrl &&
             current.pairedAtEpochMs == requested.pairedAtEpochMs
+
+    internal companion object {
+        fun shouldAcceptSnapshot(
+            existingSampledAt: String?,
+            incomingSampledAt: String?,
+        ): Boolean {
+            if (existingSampledAt.isNullOrBlank() || incomingSampledAt.isNullOrBlank()) {
+                return true
+            }
+            val existing = runCatching { Instant.parse(existingSampledAt.trim()) }.getOrNull()
+                ?: return true
+            val incoming = runCatching { Instant.parse(incomingSampledAt.trim()) }.getOrNull()
+                ?: return true
+            return !incoming.isBefore(existing)
+        }
+    }
 }

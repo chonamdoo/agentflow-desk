@@ -721,6 +721,7 @@ fun UsageScreen(
     onBudget: (suspend (Double) -> Result<String>)? = null,
     onCloseSettings: (() -> Unit)? = null,
     saveScope: CoroutineScope = rememberCoroutineScope(),
+    onBudgetSaveFailure: ((String) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     var editing by rememberSaveable { mutableStateOf(false) }
@@ -728,7 +729,10 @@ fun UsageScreen(
     if (editing && onBudget != null) {
         BudgetDialog(
             close = { editing = false },
-            onSaveFailure = { budgetSaveError = it },
+            onSaveFailure = { msg ->
+                budgetSaveError = msg
+                onBudgetSaveFailure?.invoke(msg)
+            },
             saveScope = saveScope,
         ) { amount ->
             onBudget(amount).onSuccess {

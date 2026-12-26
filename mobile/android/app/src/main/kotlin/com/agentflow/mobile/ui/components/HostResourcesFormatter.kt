@@ -2,9 +2,7 @@ package com.agentflow.mobile.ui.components
 
 import com.agentflow.mobile.core.network.dto.HostLocalServerDto
 import com.agentflow.mobile.core.network.dto.HostResourcesSnapshotDto
-import java.net.URI
 import java.text.NumberFormat
-import java.time.Instant
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -50,18 +48,9 @@ data class HostResourcesUiState(
     val serversLoaded: Boolean = false,
     val offline: Boolean = false,
     val sheetOpen: Boolean = false,
-    val dismissed: Boolean = false,
-    val lastPressureKind: HostPressureKind? = null,
-    val nowEpochMs: Long = 0L,
 ) {
     val activePressureKind: HostPressureKind?
         get() = if (offline) null else HostResourcesFormatter.resolvePressureKind(resources)
-
-    val isSampleStale: Boolean
-        get() = HostResourcesFormatter.isSampleStale(resources?.sampledAt, nowEpochMs)
-
-    val showBanner: Boolean
-        get() = !offline && !sheetOpen && activePressureKind != null && !dismissed
 
     fun visibleProjectServers(currentProjectId: String?): List<HostLocalServerDto> =
         HostResourcesFormatter.sortAndFilterServers(
@@ -70,9 +59,11 @@ data class HostResourcesUiState(
             mobileOnly = true,
         )
 
-    fun showServerTrigger(currentProjectId: String?): Boolean =
+    fun showPressureCard(): Boolean =
+        !offline && activePressureKind != null
+
+    fun showServerCard(currentProjectId: String?): Boolean =
         !offline &&
-            !sheetOpen &&
             activePressureKind == null &&
             serversLoaded &&
             visibleProjectServers(currentProjectId).isNotEmpty()
@@ -85,24 +76,12 @@ object HostResourcesUiReducer {
         servers: List<HostLocalServerDto>,
         serversLoaded: Boolean,
         offline: Boolean = previous.offline,
-        nowEpochMs: Long = previous.nowEpochMs,
-    ): HostResourcesUiState {
-        val nextKind = if (offline) null else HostResourcesFormatter.resolvePressureKind(resources)
-        val (nextDismissed, nextLastKind) = when {
-            nextKind == null -> false to null
-            previous.lastPressureKind == null || previous.lastPressureKind != nextKind -> false to nextKind
-            else -> previous.dismissed to nextKind
-        }
-        return previous.copy(
-            resources = resources,
-            servers = servers,
-            serversLoaded = serversLoaded,
-            offline = offline,
-            dismissed = nextDismissed,
-            lastPressureKind = nextLastKind,
-            nowEpochMs = nowEpochMs,
-        )
-    }
+    ): HostResourcesUiState = previous.copy(
+        resources = resources,
+        servers = servers,
+        serversLoaded = serversLoaded,
+        offline = offline,
+    )
 
     fun onOfflineChanged(
         previous: HostResourcesUiState,
@@ -110,19 +89,9 @@ object HostResourcesUiReducer {
     ): HostResourcesUiState {
         if (previous.offline == offline) return previous
         return if (offline) {
-            previous.copy(
-                offline = true,
-                sheetOpen = false,
-                dismissed = false,
-                lastPressureKind = null,
-            )
+            previous.copy(offline = true, sheetOpen = false)
         } else {
-            val nextKind = HostResourcesFormatter.resolvePressureKind(previous.resources)
-            previous.copy(
-                offline = false,
-                dismissed = false,
-                lastPressureKind = nextKind,
-            )
+            previous.copy(offline = false)
         }
     }
 
@@ -130,18 +99,13 @@ object HostResourcesUiReducer {
         if (previous.offline) previous else previous.copy(sheetOpen = true)
 
     fun onCloseSheet(previous: HostResourcesUiState): HostResourcesUiState =
-        previous.copy(
-            sheetOpen = false,
-            dismissed = if (previous.activePressureKind != null) true else previous.dismissed,
-        )
+        previous.copy(sheetOpen = false)
 
-    fun onReset(nowEpochMs: Long = 0L): HostResourcesUiState =
-        HostResourcesUiState(nowEpochMs = nowEpochMs)
+    fun onReset(): HostResourcesUiState = HostResourcesUiState()
 }
 
 object HostResourcesFormatter {
     const val INITIAL_SERVER_COUNT: Int = 3
-    const val STALE_THRESHOLD_MS: Long = 30_000L
 
     private const val GIB: Double = 1024.0 * 1024.0 * 1024.0
     private const val GB: Double = 1_000_000_000.0
@@ -152,17 +116,6 @@ object HostResourcesFormatter {
         if (resources.diskLow) return HostPressureKind.DISK
         if (resources.overloaded) return HostPressureKind.CPU
         return null
-    }
-
-    fun isSampleStale(
-        sampledAt: String?,
-        nowEpochMs: Long,
-        thresholdMs: Long = STALE_THRESHOLD_MS,
-    ): Boolean {
-        if (sampledAt.isNullOrBlank() || nowEpochMs <= 0L) return false
-        val sampledMs = runCatching { Instant.parse(sampledAt.trim()).toEpochMilli() }.getOrNull()
-            ?: return false
-        return (nowEpochMs - sampledMs) > thresholdMs
     }
 
     fun formatPressureAlert(
@@ -245,20 +198,6 @@ object HostResourcesFormatter {
         val label = server.label.trim().takeIf { it.isNotEmpty() && it != address }
         return listOfNotNull(sourceLabel, label).joinToString(" · ")
     }
-
-    fun canOpenServerOnMobile(
-        server: HostLocalServerDto,
-        currentProjectId: String?,
-    ): Boolean {
-        if (HostServerSource.fromWire(server.source) != HostServerSource.PROJECT) return false
-        if (currentProjectId.isNullOrBlank() || server.projectId != currentProjectId) return false
-        return isSafeHttpUrl(server.url)
-    }
-
-    fun isSafeHttpUrl(url: String): Boolean = runCatching {
-        val scheme = URI(url.trim()).scheme?.lowercase(Locale.ROOT)
-        scheme == "http" || scheme == "https"
-    }.getOrDefault(false)
 
     private fun formatDiskFree(resources: HostResourcesSnapshotDto): String {
         val freeBytes = resources.diskFreeBytes ?: return ""

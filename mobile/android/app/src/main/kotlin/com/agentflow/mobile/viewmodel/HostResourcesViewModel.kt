@@ -39,7 +39,6 @@ class HostResourcesViewModel @Inject constructor(
                         resources = storeState.hostResources,
                         servers = storeState.servers,
                         serversLoaded = storeState.serversLoaded,
-                        nowEpochMs = System.currentTimeMillis(),
                     )
                 }
             }
@@ -47,6 +46,13 @@ class HostResourcesViewModel @Inject constructor(
         viewModelScope.launch {
             store.realtimeEvents().collect { tagged ->
                 store.applyTaggedEvent(tagged)
+            }
+        }
+        viewModelScope.launch {
+            store.reconnectedEvents().collect { event ->
+                if (store.matchesActiveHost(event.baseUrl, event.binding)) {
+                    refresh()
+                }
             }
         }
     }
@@ -60,12 +66,6 @@ class HostResourcesViewModel @Inject constructor(
     fun setOffline(offline: Boolean) {
         mutableUiState.update { prev ->
             HostResourcesUiReducer.onOfflineChanged(prev, offline)
-        }
-    }
-
-    fun updateNow(nowEpochMs: Long) {
-        mutableUiState.update { prev ->
-            if (prev.nowEpochMs == nowEpochMs) prev else prev.copy(nowEpochMs = nowEpochMs)
         }
     }
 

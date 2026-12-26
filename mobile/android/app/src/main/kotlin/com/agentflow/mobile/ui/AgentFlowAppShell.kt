@@ -61,7 +61,6 @@ import com.agentflow.mobile.navigation.followActiveHost
 import com.agentflow.mobile.navigation.isSameHostPairing
 import com.agentflow.mobile.navigation.rememberSettingsCloseFor
 import com.agentflow.mobile.navigation.shellUiState
-import com.agentflow.mobile.ui.components.HostResourcesBanner
 import com.agentflow.mobile.ui.components.HostResourcesSheet
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
@@ -407,6 +406,11 @@ fun AgentFlowAppShell(
     LaunchedEffect(qaViewModel) {
         qaViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
     }
+    LaunchedEffect(workspace) {
+        workspace.messages.collect {
+            snackbarHostState.showAgentFlowSnackbar(it, tone = SnackbarTone.ERROR)
+        }
+    }
     LaunchedEffect(botCatalogViewModel) {
         botCatalogViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
     }
@@ -478,9 +482,6 @@ fun AgentFlowAppShell(
     LaunchedEffect(hostResourcesOffline) {
         hostResourcesViewModel.setOffline(hostResourcesOffline)
         if (!hostResourcesOffline) hostResourcesViewModel.refresh()
-    }
-    LaunchedEffect(nowMs) {
-        hostResourcesViewModel.updateNow(nowMs)
     }
     val currentHostProjectId = remember(currentKey, snapshot?.projects, briefingState.selectedProjectId) {
         when (val key = currentKey) {
@@ -646,24 +647,13 @@ fun AgentFlowAppShell(
             dispatch(action)
         },
         snackbarHostState = snackbarHostState,
-        topNotice = if (showShellReconnectNotice || !hostResourcesOffline) {
+        topNotice = if (showShellReconnectNotice) {
             {
-                Column {
-                    if (showShellReconnectNotice) {
-                        NaraReconnectionNote(
-                            draftCleared = false,
-                            onReconnect = { push(AppDestination.Pairing) },
-                            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
-                        )
-                    }
-                    if (!hostResourcesOffline) {
-                        HostResourcesBanner(
-                            state = hostResourcesState,
-                            currentProjectId = currentHostProjectId,
-                            onOpenSheet = hostResourcesViewModel::openSheet,
-                        )
-                    }
-                }
+                NaraReconnectionNote(
+                    draftCleared = false,
+                    onReconnect = { push(AppDestination.Pairing) },
+                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+                )
             }
         } else {
             null
@@ -1035,6 +1025,9 @@ fun AgentFlowAppShell(
                         subagentActions = projectSessionViewModel.subagentActions,
                         queueActions = projectSessionViewModel.queueActions,
                         onOpenExistingSession = openSession,
+                        hostResourcesState = hostResourcesState,
+                        currentProjectId = currentHostProjectId,
+                        onOpenHostResourcesSheet = hostResourcesViewModel::openSheet,
                         compactAction = {
                             SessionCompactAction(
                                 enabled = allowEdit && sessionSynced && !sessionOffline &&
@@ -1663,7 +1656,7 @@ fun AgentFlowAppShell(
                     key(activeHost?.id) {
                         UsageScreen(usageState, nowMs, usageViewModel::load, ::pop, onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.Usage), onBudget = if (activeHost != null && allowEdit) {
                             { limit -> workspace.apply(activeHost, com.agentflow.mobile.domain.repository.WorkspaceEdit.DailyAlert(limit)) }
-                        } else null, saveScope = workspace.mutationScope)
+                        } else null, saveScope = workspace.mutationScope, onBudgetSaveFailure = workspace::reportBudgetSaveError)
                     }
                 }
                 entry<AppDestination.Incidents> {

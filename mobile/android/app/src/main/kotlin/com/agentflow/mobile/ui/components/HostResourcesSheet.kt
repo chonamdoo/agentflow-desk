@@ -30,53 +30,56 @@ fun HostResourcesSheet(
     currentProjectId: String?,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
-    onOpenProjectServer: ((HostLocalServerDto) -> Unit)? = null,
 ) {
     if (!state.sheetOpen) return
-    val alert = if (state.offline) {
-        null
-    } else {
-        HostResourcesFormatter.formatPressureAlert(state.resources, compact = false)
-    }
     NaraSheet(
         title = "호스트 상태",
         sheetId = "host-resources-sheet",
         onDismiss = onDismiss,
         modifier = modifier,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(bottom = AgentFlowSpacing.s2u)
-                .testTag("host-resources-sheet"),
-            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-        ) {
-            if (alert != null) {
-                val detailReason = listOfNotNull(
-                    alert.reason?.takeIf { it.isNotBlank() },
-                    alert.metrics.takeIf { it.isNotBlank() },
-                ).joinToString("\n").ifBlank { null }
-                NaraNote(
-                    title = alert.title,
-                    reason = detailReason,
-                    isError = false,
-                    modifier = Modifier.testTag("host-resource-detail-note"),
-                )
-            }
-            HostServersSection(
-                servers = state.servers,
-                currentProjectId = currentProjectId,
-                onOpenProjectServer = if (onOpenProjectServer != null) {
-                    { server ->
-                        onDismiss()
-                        onOpenProjectServer(server)
-                    }
-                } else {
-                    null
-                },
+        HostResourcesSheetBody(
+            state = state,
+            currentProjectId = currentProjectId,
+        )
+    }
+}
+
+@Composable
+fun HostResourcesSheetBody(
+    state: HostResourcesUiState,
+    currentProjectId: String?,
+    modifier: Modifier = Modifier,
+) {
+    val alert = if (state.offline) {
+        null
+    } else {
+        HostResourcesFormatter.formatPressureAlert(state.resources, compact = false)
+    }
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(bottom = AgentFlowSpacing.s2u)
+            .testTag("host-resources-sheet"),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+    ) {
+        if (alert != null) {
+            val detailReason = listOfNotNull(
+                alert.reason?.takeIf { it.isNotBlank() },
+                alert.metrics.takeIf { it.isNotBlank() },
+            ).joinToString("\n").ifBlank { null }
+            NaraNote(
+                title = alert.title,
+                reason = detailReason,
+                isError = false,
+                modifier = Modifier.testTag("host-resource-detail-note"),
             )
         }
+        HostServersSection(
+            servers = state.servers,
+            currentProjectId = currentProjectId,
+        )
     }
 }
 
@@ -85,7 +88,6 @@ fun HostServersSection(
     servers: List<HostLocalServerDto>,
     currentProjectId: String?,
     modifier: Modifier = Modifier,
-    onOpenProjectServer: ((HostLocalServerDto) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val visibleServers = HostResourcesFormatter.sortAndFilterServers(
@@ -145,11 +147,7 @@ fun HostServersSection(
         )
         if (expanded) {
             initialSlice.forEach { server ->
-                HostServerRow(
-                    server = server,
-                    currentProjectId = currentProjectId,
-                    onOpenProjectServer = onOpenProjectServer,
-                )
+                HostServerRow(server = server)
             }
             if (hiddenCount > 0) {
                 NaraRow(
@@ -167,22 +165,14 @@ fun HostServersSection(
                 )
             }
             overflowSlice.forEach { server ->
-                HostServerRow(
-                    server = server,
-                    currentProjectId = currentProjectId,
-                    onOpenProjectServer = onOpenProjectServer,
-                )
+                HostServerRow(server = server)
             }
         }
     }
 }
 
 @Composable
-private fun HostServerRow(
-    server: HostLocalServerDto,
-    currentProjectId: String?,
-    onOpenProjectServer: ((HostLocalServerDto) -> Unit)?,
-) {
+private fun HostServerRow(server: HostLocalServerDto) {
     val tokens = AgentFlowTokens.colors
     val source = HostServerSource.fromWire(server.source)
     val icon = when (source) {
@@ -190,8 +180,6 @@ private fun HostServerRow(
         HostServerSource.AGENT -> DsIcons.Terminal
         HostServerSource.HOST -> DsIcons.Device
     }
-    val canOpen = onOpenProjectServer != null &&
-        HostResourcesFormatter.canOpenServerOnMobile(server, currentProjectId)
     NaraRow(
         title = HostResourcesFormatter.formatServerAddress(server),
         subtitle = HostResourcesFormatter.formatServerSubtitle(server),
@@ -203,7 +191,6 @@ private fun HostServerRow(
                 modifier = Modifier.size(AgentFlowComponentSize.iconMd),
             )
         },
-        onClick = if (canOpen) ({ onOpenProjectServer?.invoke(server) }) else null,
         modifier = Modifier.testTag("host-server-row"),
     )
 }

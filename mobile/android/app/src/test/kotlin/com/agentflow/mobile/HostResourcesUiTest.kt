@@ -1,11 +1,20 @@
 package com.agentflow.mobile
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.view.View
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
-import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -25,19 +34,25 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheetController
 import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.network.dto.HostLocalServerDto
 import com.agentflow.mobile.core.network.dto.HostResourcesSnapshotDto
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.ui.components.HostPressureKind
-import com.agentflow.mobile.ui.components.HostResourcesBanner
 import com.agentflow.mobile.ui.components.HostResourcesFormatter
 import com.agentflow.mobile.ui.components.HostResourcesSheet
+import com.agentflow.mobile.ui.components.HostResourcesSheetBody
 import com.agentflow.mobile.ui.components.HostResourcesUiReducer
 import com.agentflow.mobile.ui.components.HostResourcesUiState
+import com.agentflow.mobile.ui.screens.NaraConversationCardDeck
+import com.agentflow.mobile.ui.screens.NaraDeckEntry
 import com.agentflow.mobile.ui.screens.UsageScreen
-import java.time.Instant
+import java.io.File
+import java.io.FileOutputStream
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -52,9 +67,11 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
+@Config(sdk = [34], qualifiers = "w320dp-h740dp-xhdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 class HostResourcesUiTest {
     @get:Rule
     val compose = createComposeRule()
@@ -109,6 +126,15 @@ class HostResourcesUiTest {
         sampledAt = "2026-12-26T00:00:00Z",
     )
 
+    private val sampleServers = listOf(
+        HostLocalServerDto(4226, "localhost", "http://localhost:4226", "sccache", "agent"),
+        HostLocalServerDto(3000, "localhost", "http://localhost:3000", "host-api", "host"),
+        HostLocalServerDto(5173, "localhost", "http://localhost:5173", "웹 개발 서버", "project", "proj-a"),
+        HostLocalServerDto(5174, "localhost", "http://localhost:5174", "관리자", "project", "proj-a"),
+        HostLocalServerDto(6006, "localhost", "http://localhost:6006", "갤러리", "project", "proj-a"),
+        HostLocalServerDto(4000, "localhost", "http://localhost:4000", "다른 프로젝트", "project", "proj-b"),
+    )
+
     @Test
     fun formatterHandlesAllThreePressureKindsParticlesAndNullFields() {
         val cpu = HostResourcesFormatter.formatPressureAlert(cpuSnapshot, compact = false)!!
@@ -146,95 +172,87 @@ class HostResourcesUiTest {
     }
 
     @Test
-    fun reducerHandlesDismissRecurKindSwitchAndStalenessRule() {
-        val sampledMs = Instant.parse("2026-12-26T00:00:00Z").toEpochMilli()
-        var state = HostResourcesUiState(nowEpochMs = sampledMs + 5_000L)
-        assertFalse(state.showBanner)
+    fun reducerKeepsEntryReopenableAfterClosingSheetAndHidesOffline() {
+        var state = HostResourcesUiState()
+        assertFalse(state.showPressureCard())
+        assertFalse(state.showServerCard("proj-a"))
 
-        state = HostResourcesUiReducer.onSnapshotUpdated(state, cpuSnapshot, emptyList(), true, nowEpochMs = sampledMs + 5_000L)
-        assertTrue(state.showBanner)
-        assertFalse(state.isSampleStale)
+        state = HostResourcesUiReducer.onSnapshotUpdated(state, cpuSnapshot, sampleServers, true)
+        assertTrue(state.showPressureCard())
 
         state = HostResourcesUiReducer.onOpenSheet(state)
         assertTrue(state.sheetOpen)
-        assertFalse(state.showBanner)
+        assertTrue(state.showPressureCard())
 
         state = HostResourcesUiReducer.onCloseSheet(state)
         assertFalse(state.sheetOpen)
-        assertFalse(state.showBanner)
+        assertTrue(state.showPressureCard())
 
-        state = HostResourcesUiReducer.onSnapshotUpdated(state, cpuSnapshot, emptyList(), true, nowEpochMs = sampledMs + 31_000L)
-        assertTrue(state.isSampleStale)
-        assertFalse(state.showBanner)
-
-        state = HostResourcesUiReducer.onSnapshotUpdated(state, memorySnapshot, emptyList(), true, nowEpochMs = sampledMs + 35_000L)
-        assertTrue(state.showBanner)
-
-        state = HostResourcesUiReducer.onCloseSheet(HostResourcesUiReducer.onOpenSheet(state))
-        assertFalse(state.showBanner)
-
-        state = HostResourcesUiReducer.onSnapshotUpdated(state, idleSnapshot, emptyList(), true, nowEpochMs = sampledMs + 40_000L)
-        assertFalse(state.showBanner)
-
-        state = HostResourcesUiReducer.onSnapshotUpdated(state, cpuSnapshot, emptyList(), true, nowEpochMs = sampledMs + 45_000L)
-        assertTrue(state.showBanner)
+        state = HostResourcesUiReducer.onSnapshotUpdated(state, idleSnapshot, sampleServers, true)
+        assertFalse(state.showPressureCard())
+        assertTrue(state.showServerCard("proj-a"))
 
         state = HostResourcesUiReducer.onOfflineChanged(state, offline = true)
-        assertFalse(state.showBanner)
+        assertFalse(state.showPressureCard())
+        assertFalse(state.showServerCard("proj-a"))
         assertNull(state.activePressureKind)
 
         state = HostResourcesUiReducer.onOfflineChanged(state, offline = false)
-        assertTrue(state.showBanner)
-        assertTrue(state.isSampleStale)
+        assertTrue(state.showServerCard("proj-a"))
     }
 
     @Test
-    fun bannerAndSheetHideDuplicatesFilterMobileServersAndToggleShowMore() {
-        val servers = listOf(
-            HostLocalServerDto(4226, "localhost", "http://localhost:4226", "sccache", "agent"),
-            HostLocalServerDto(3000, "localhost", "http://localhost:3000", "host-api", "host"),
-            HostLocalServerDto(5173, "localhost", "http://localhost:5173", "웹 개발 서버", "project", "proj-a"),
-            HostLocalServerDto(5174, "localhost", "http://localhost:5174", "관리자", "project", "proj-a"),
-            HostLocalServerDto(6006, "localhost", "http://localhost:6006", "갤러리", "project", "proj-a"),
-            HostLocalServerDto(4000, "localhost", "http://localhost:4000", "다른 프로젝트", "project", "proj-b"),
-        )
+    fun cardDeckShowsHostResourcesFirstOpensSheetWithoutFakeClickAndAllowsReentry() {
         var uiState by mutableStateOf(
             HostResourcesUiState(
                 resources = cpuSnapshot,
-                servers = servers,
+                servers = sampleServers,
                 serversLoaded = true,
-                nowEpochMs = Instant.parse("2026-12-26T00:00:00Z").toEpochMilli() + 45_000L,
             ),
         )
-        var openedServer: HostLocalServerDto? = null
         val controller = NaraSheetController()
 
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
                 ProvideNaraSheetHost(controller = controller) {
-                    HostResourcesBanner(
-                        state = uiState,
-                        currentProjectId = "proj-a",
-                        onOpenSheet = { uiState = HostResourcesUiReducer.onOpenSheet(uiState) },
+                    val alert = HostResourcesFormatter.formatPressureAlert(uiState.resources, compact = true)
+                    val deckEntries = buildList {
+                        if (alert != null) {
+                            add(
+                                NaraDeckEntry(
+                                    id = "host-resources",
+                                    title = alert.title,
+                                    detail = alert.metrics,
+                                    icon = DsIcons.Warning,
+                                    isCritical = true,
+                                    onClick = { uiState = HostResourcesUiReducer.onOpenSheet(uiState) },
+                                ),
+                            )
+                        }
+                        add(NaraDeckEntry(id = "turn", title = "답을 만드는 중", icon = DsIcons.Spinner))
+                    }
+                    NaraConversationCardDeck(
+                        entries = deckEntries,
+                        offline = uiState.offline,
+                        hasBlockingAsk = true,
+                        deckKey = "session-1",
                     )
                     HostResourcesSheet(
                         state = uiState,
                         currentProjectId = "proj-a",
                         onDismiss = { uiState = HostResourcesUiReducer.onCloseSheet(uiState) },
-                        onOpenProjectServer = { openedServer = it },
                     )
                 }
             }
         }
 
-        compose.onNodeWithTag("host-resource-alert").assertIsDisplayed()
+        compose.onNodeWithTag("nara-card-deck-single").assertIsDisplayed()
         compose.onNodeWithText("조남두의 맥북이 바빠요").assertIsDisplayed()
+        compose.onAllNodesWithText("답을 만드는 중").assertCountEquals(0)
         compose.onAllNodesWithText("2026-12-26T00:00:00Z").assertCountEquals(0)
-        compose.onAllNodesWithText("14.2").assertCountEquals(0)
-        compose.onNodeWithText("보기").performClick()
+        compose.onNodeWithTag("nara-card-deck-single").performSemanticsAction(SemanticsActions.OnClick)
         compose.waitForIdle()
 
-        compose.onAllNodesWithTag("host-resource-alert").assertCountEquals(0)
         compose.onNodeWithTag("host-resources-sheet").assertIsDisplayed()
         compose.onNodeWithText("작업 2개가 빈 CPU를 기다리고 있어요\nCPU 94% · 대기 2 · 남은 공간 4.2 GB").assertIsDisplayed()
         compose.onAllNodesWithText("공간 비우기").assertCountEquals(0)
@@ -242,6 +260,8 @@ class HostResourcesUiTest {
         compose.onAllNodesWithText("host-api").assertCountEquals(0)
 
         compose.onAllNodesWithTag("host-server-row").assertCountEquals(3)
+        compose.onNode(hasTestTag("host-server-row") and hasAnyDescendant(hasText("localhost:5173")))
+            .assertHasNoClickAction()
         compose.onNodeWithText("더 보기 1")
             .assertIsDisplayed()
             .performSemanticsAction(SemanticsActions.OnClick)
@@ -249,8 +269,6 @@ class HostResourcesUiTest {
             compose.onAllNodesWithTag("host-server-row").fetchSemanticsNodes().size == 4
         }
 
-        compose.onAllNodesWithTag("host-server-row").assertCountEquals(4)
-        compose.onNodeWithText("localhost:4000").assertExists()
         compose.onNode(hasTestTag("host-server-row") and hasAnyDescendant(hasText("localhost:4000")))
             .assertHasNoClickAction()
         compose.onNodeWithText("접기")
@@ -259,16 +277,11 @@ class HostResourcesUiTest {
         compose.waitUntil(timeoutMillis = 5_000) {
             compose.onAllNodesWithTag("host-server-row").fetchSemanticsNodes().size == 3
         }
-        compose.onAllNodesWithTag("host-server-row").assertCountEquals(3)
 
-        compose.onNode(hasTestTag("host-server-row") and hasText("localhost:5173", substring = true))
-            .assertHasClickAction()
-            .performSemanticsAction(SemanticsActions.OnClick)
-        compose.waitUntil(timeoutMillis = 5_000) { openedServer?.port == 5173 }
-
-        assertEquals(5173, openedServer?.port)
+        compose.runOnIdle { uiState = HostResourcesUiReducer.onCloseSheet(uiState) }
+        compose.waitForIdle()
         compose.onAllNodesWithTag("host-resources-sheet").assertCountEquals(0)
-        compose.onAllNodesWithTag("host-resource-alert").assertCountEquals(0)
+        compose.onNodeWithTag("nara-card-deck-single").assertIsDisplayed()
     }
 
     @Test
@@ -297,12 +310,12 @@ class HostResourcesUiTest {
     }
 
     @Test
-    fun usageBudgetSaveSurvivesLeavingUsageScreenWhenUsingExternalMutationScope() {
+    fun usageBudgetSaveFailureReportsGlobalCallbackAfterLeavingUsageScreen() {
         val externalScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         val deferred = CompletableDeferred<Result<String>>()
         var showUsage by mutableStateOf(true)
         var started = false
-        var completed = false
+        var globalError: String? = null
         val snapshot = UsageSnapshot(
             rangeLabel = "오늘",
             timezone = "Asia/Seoul",
@@ -327,11 +340,10 @@ class HostResourcesUiTest {
                                 onRetry = {},
                                 onBack = {},
                                 saveScope = externalScope,
+                                onBudgetSaveFailure = { globalError = it },
                                 onBudget = {
                                     started = true
-                                    val result = deferred.await()
-                                    completed = true
-                                    result
+                                    deferred.await()
                                 },
                             )
                         }
@@ -349,11 +361,85 @@ class HostResourcesUiTest {
 
             compose.runOnIdle { showUsage = false }
             compose.waitForIdle()
-            compose.runOnIdle { deferred.complete(Result.success("저장됨")) }
-            compose.waitUntil(timeoutMillis = 5_000) { completed }
-            assertTrue(completed)
+            compose.runOnIdle { deferred.complete(Result.failure(IllegalStateException("서버 저장 실패"))) }
+            compose.waitUntil(timeoutMillis = 5_000) { globalError != null }
+            assertEquals("서버 저장 실패", globalError)
         } finally {
             externalScope.cancel()
         }
+    }
+
+    @Test
+    fun render320dpDarkAndLightCapturesForDeckAndSheet() {
+        val outDir = System.getProperty("af.screenshot.dir") ?: "build/reports/screenshots/host-resources"
+        var darkTheme by mutableStateOf(false)
+        var hostView: View? = null
+        val uiState = HostResourcesUiState(
+            resources = cpuSnapshot,
+            servers = sampleServers,
+            serversLoaded = true,
+            sheetOpen = true,
+        )
+        compose.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                val tokens = AgentFlowTokens.colors
+                hostView = LocalView.current
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(tokens.bg)
+                        .padding(AgentFlowSpacing.s3u),
+                ) {
+                    val alert = HostResourcesFormatter.formatPressureAlert(cpuSnapshot, compact = true)!!
+                    NaraConversationCardDeck(
+                        entries = listOf(
+                            NaraDeckEntry(
+                                id = "host-resources",
+                                title = alert.title,
+                                detail = alert.metrics,
+                                icon = DsIcons.Warning,
+                                isCritical = true,
+                                onClick = {},
+                            ),
+                        ),
+                        offline = false,
+                        hasBlockingAsk = true,
+                        deckKey = "shot",
+                    )
+                    Box(modifier = Modifier.padding(top = AgentFlowSpacing.s4u)) {
+                        HostResourcesSheetBody(
+                            state = uiState,
+                            currentProjectId = "proj-a",
+                        )
+                    }
+                }
+            }
+        }
+        savePng(renderView { hostView }, File(outDir, "host-resources-light-320.png"))
+        compose.runOnIdle { darkTheme = true }
+        compose.waitForIdle()
+        savePng(renderView { hostView }, File(outDir, "host-resources-dark-320.png"))
+    }
+
+    private fun renderView(provider: () -> View?): Bitmap {
+        compose.waitForIdle()
+        return compose.runOnIdle {
+            val v = requireNotNull(provider())
+            val width = v.width.takeIf { it > 0 } ?: v.measuredWidth
+            val height = v.height.takeIf { it > 0 } ?: v.measuredHeight
+            assertTrue(width > 0 && height > 0)
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            v.draw(Canvas(bitmap))
+            bitmap
+        }
+    }
+
+    private fun savePng(bitmap: Bitmap, outFile: File) {
+        outFile.parentFile?.mkdirs()
+        FileOutputStream(outFile).use { stream ->
+            assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream))
+        }
+        assertTrue(outFile.exists() && outFile.length() > 0L)
+        bitmap.recycle()
     }
 }
