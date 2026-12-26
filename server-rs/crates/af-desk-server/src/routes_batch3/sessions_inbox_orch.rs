@@ -966,22 +966,76 @@ async fn dispatch_session_turn_action_locked(
             );
             let write_targets =
                 crate::policy_shadow::resolve_session_write_targets_on_db(db, &current, &autonomy);
-            if let Err(reason) = crate::policy_shadow::enforce_provider_policy_for_parent(
-                crate::policy_shadow::ProviderPolicyParams {
+            let picks_host_login = selection.as_ref().is_some_and(|s| s.picks_host_login());
+            let effective_account = if picks_host_login {
+                req_account.map(ToString::to_string)
+            } else {
+                crate::session_runner::effective_chat_account_id(
                     db,
+                    &sid_c,
+                    req_provider,
+                    req_account,
+                )?
+            };
+            let policy_account = crate::policy_shadow::precheck_account(
+                db,
+                req_provider,
+                effective_account.as_deref(),
+            );
+            let chat_account_unavailable = !picks_host_login
+                && crate::session_runner::chat_account_is_unavailable(
+                    db,
+                    &sid_c,
+                    req_provider,
+                    effective_account.as_deref(),
+                )?;
+            let skip_chat_account_readiness = chat_account_unavailable
+                && !crate::policy_shadow::account_belongs_to_other_provider_on_db(
+                    db,
+                    req_provider,
+                    policy_account,
+                )
+                && (db.session_has_client_message(&sid_c, &body)?
+                    || crate::session_runner::calls_a_bot(db, &body)?);
+            let account_ready = if skip_chat_account_readiness {
+                true
+            } else {
+                crate::policy_shadow::is_requested_account_ready_on_db(
+                    db,
+                    req_provider,
+                    policy_account,
+                )?
+            };
+            crate::policy_shadow::seed_provider_policy_logged(
+                db,
+                &data_dir_for_db,
+                "provider_policy",
+            );
+            let provider_contract =
+                crate::policy_shadow::provider_contract_input_for_accounts_on_db(
+                    db,
+                    req_provider,
+                    &[policy_account],
+                    cross_parent_control,
+                );
+            if let Err(reason) = crate::policy_shadow::enforce_provider_policy_with_stop(
+                crate::policy_shadow::ProviderPolicyStopParams {
+                    provider_contract,
+                    stop: af_protocol::policy::StopInput {
+                        host_mode,
+                        estop: crate::policy_shadow::read_estop_fail_closed(db),
+                        scope_paused: false,
+                        project_paused: false,
+                    },
                     data_dir: &data_dir_for_db,
-                    host_mode,
-                    scope_paused: false,
-                    project_paused: false,
                     requested_provider: req_provider,
                     requested_model: req_model,
-                    requested_account: crate::policy_shadow::precheck_account(db, req_provider, req_account),
-                    account_ready: true,
+                    requested_account: policy_account,
+                    account_ready,
                     backup_accounts: Vec::new(),
                     write_targets,
                     autonomy,
                 },
-                cross_parent_control,
             ) {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
             }
@@ -990,16 +1044,7 @@ async fn dispatch_session_turn_action_locked(
             {
                 return Err(crate::provider_update::provider_update_in_progress_db_error());
             }
-            if !selection.as_ref().is_some_and(|s| s.picks_host_login())
-                && crate::session_runner::chat_account_is_unavailable(
-                    db,
-                    &sid_c,
-                    req_provider,
-                    req_account,
-                )?
-                && !db.session_has_client_message(&sid_c, &body)?
-                && !crate::session_runner::calls_a_bot(db, &body)?
-            {
+            if chat_account_unavailable && !skip_chat_account_readiness {
                 return Err(DbError::Conflict {
                     code: "account_unavailable",
                     message: crate::session_runner::CHAT_ACCOUNT_UNAVAILABLE.to_string(),
@@ -1782,6 +1827,7 @@ impl RoleWakePort for EnvRoleWakePort {
 fn user_wake(target: RoleTarget, body: Value) -> WakeRequest {
     WakeRequest {
         target,
+        session_id: None,
         provenance: WakeProvenance::User,
         binding_id: None,
         raw_sha256: None,
@@ -2066,6 +2112,7 @@ async fn deliver_home_binding(
 ) -> Response<Full<Bytes>> {
     let request = WakeRequest {
         target: RoleTarget::Pm(project_id),
+        session_id: None,
         provenance: WakeProvenance::User,
         binding_id: Some(binding.binding_id.clone()),
         raw_sha256: Some(raw_sha256),
@@ -4911,6 +4958,12 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
     let create_res = run_db(ctx.db, move |db| {
         let source = db.get_session(&sid_create)?;
         source.validate_wire_role()?;
+        if source.archived_at.is_some() || source.status == "archived" {
+            return Err(DbError::Conflict {
+                code: "session_archived",
+                message: "Cannot start a side chat on an archived session".to_string(),
+            });
+        }
         new_session_provider_id(&source.provider)?;
         let norm_provider = normalize_session_provider_id(&source.provider)
             .unwrap_or_else(|| source.provider.clone());
@@ -5217,6 +5270,16 @@ async fn handle_queue(
         let provider_update_peek = Arc::clone(&ctx.state.env.provider_update);
         let (peeked, rights) = match run_db(ctx.db, move |db| {
             let current = db.get_session(&sid_peek)?;
+            if current.archived_at.is_some() || current.status == "archived" {
+                return Err(DbError::Conflict {
+                    code: if matches!(current.role.as_str(), "orchestrator" | "pm") {
+                        "role_session_archived"
+                    } else {
+                        "session_archived"
+                    },
+                    message: format!("Session {sid_peek} is archived"),
+                });
+            }
             let queued = db.peek_queued_message(&sid_peek, &mid_peek)?;
             let rights = super::queued_turns::send_now_rights(db, &sid_peek, &mid_peek, clicked_by);
             super::queued_turns::check_send_now(

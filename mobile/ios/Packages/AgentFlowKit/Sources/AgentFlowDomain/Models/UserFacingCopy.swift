@@ -230,6 +230,8 @@ public enum UserFacingCopy {
             return "안전 정책이 바뀌어 이전 요청은 처리할 수 없습니다. 최신 목록을 확인해 주세요."
         case "approval_expired":
             return "확인 유효 시간이 지나 처리할 수 없습니다."
+        case "run_state_not_waiting_human_wall":
+            return "이미 끝났거나 기다리는 작업이 없어서 처리하지 못했어요."
         case "busy":
             return "다른 작업이 진행 중입니다. 잠시 후 다시 시도해 주세요."
         case "payload_mismatch":
@@ -304,6 +306,16 @@ public enum UserFacingCopy {
              "idempotency_key_conflict", "cross_scope_recall_forbidden",
              "recall_budget_exceeded", "recall_permission_denied", "recall_memory_not_found":
             return ConversationRecallPolicy.classifyCode(code, fallbackMessage: fallback).userFacingMessageKo
+        case "approval_already_consumed", "approval_already_consumed_or_mismatched", "approval_not_pending":
+            return "다른 기기에서 먼저 답했거나 요청 상태가 바뀌었어요. 목록을 다시 확인해 주세요."
+        case "policy_epoch_mismatch":
+            return "안전 정책이 바뀌어 이전 요청은 처리할 수 없습니다. 최신 목록을 확인해 주세요."
+        case "script_approval_denied":
+            return "이 실행에서 쓰지 않기로 정한 스크립트예요."
+        case "script_approval_rejected":
+            return "내용이나 정책이 바뀌어 다시 승인이 필요해요."
+        case "script_execution_not_approved":
+            return "스크립트가 든 스킬은 승인한 뒤에만 쓸 수 있어요."
         case "capability_unavailable":
             return koreanFallback(fallback) ?? "현재 서버에서 이 기능을 지원하지 않습니다."
         default:
@@ -641,7 +653,8 @@ public enum UserFacingCopy {
             "policy_epoch_stale",
             "approval_expired",
             "busy",
-            "invalid_datetime"
+            "invalid_datetime",
+            "run_state_not_waiting_human_wall"
         ].map { refusalMessageKo(code: $0, fallback: "") })
         labels.append(contentsOf: [
             "general", "coding", "codebase-gardener", "codebase_gardener", "research", "ops", "finance", "pm", "orchestrator"

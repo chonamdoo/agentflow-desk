@@ -1,4 +1,4 @@
-import type { ModelPrice } from "@codeden/contracts";
+import type { ModelPrice, SnapshotProviderDescriptor } from "@codeden/contracts";
 import { Pencil, Tag, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -21,8 +21,11 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { useOptionalSnapshotData } from "@/lib/queries";
 import { useSaveUsageSettings, useUsageSettings } from "./api";
 import { localToday, PROVIDER_NAMES } from "./format";
+
+const EMPTY_PROVIDERS: readonly SnapshotProviderDescriptor[] = [];
 
 const FIELDS = [
   ["inputPerMTok", "Input"],
@@ -32,13 +35,13 @@ const FIELDS = [
 ] as const;
 
 /** A price being typed: an empty price box counts as $0. */
-type Draft = { provider: string; model: string } & Record<
+type Draft = { provider: string | null; model: string } & Record<
   (typeof FIELDS)[number][0],
   number | null
 >;
 
 const emptyDraft: Draft = {
-  provider: "claude",
+  provider: null,
   model: "",
   inputPerMTok: null,
   outputPerMTok: null,
@@ -46,11 +49,13 @@ const emptyDraft: Draft = {
   cacheWritePerMTok: null,
 };
 
-/** The price table behind estimated costs: bundled list prices plus your overrides. */
 export function PricesDialog() {
   const settings = useUsageSettings();
   const save = useSaveUsageSettings();
+  const providers = useOptionalSnapshotData((s) => s.providers ?? EMPTY_PROVIDERS, EMPTY_PROVIDERS);
   const [draft, setDraft] = useState<Draft>(emptyDraft);
+  const defaultProvider = providers[0]?.id ?? "";
+  const effectiveProvider = draft.provider ?? defaultProvider;
   const current = settings.data?.settings;
   const overrides = current?.prices ?? [];
   const bundled = settings.data?.bundledPrices ?? [];
@@ -69,8 +74,13 @@ export function PricesDialog() {
       toast.error("Enter a model id");
       return;
     }
+    const providerId = effectiveProvider.trim();
+    if (!providerId) {
+      toast.error("Enter a provider id");
+      return;
+    }
     const price: ModelPrice = {
-      provider: draft.provider.trim(),
+      provider: providerId,
       model: draft.model.trim(),
       inputPerMTok: draft.inputPerMTok ?? 0,
       outputPerMTok: draft.outputPerMTok ?? 0,
@@ -98,7 +108,9 @@ export function PricesDialog() {
   const row = (p: ModelPrice, override: boolean) => (
     <TableRow key={`${override ? "o" : "b"}:${p.provider}:${p.model}`}>
       <TableCell className="py-1.5 text-muted-foreground">
-        {PROVIDER_NAMES[p.provider] ?? p.provider}
+        {providers.find((entry) => entry.id === p.provider)?.displayName ??
+          PROVIDER_NAMES[p.provider] ??
+          p.provider}
       </TableCell>
       <TableCell className="py-1.5 font-mono">
         {p.model}
@@ -161,7 +173,7 @@ export function PricesDialog() {
           <Input
             aria-label="Provider"
             className="h-7"
-            value={draft.provider}
+            value={effectiveProvider}
             onChange={(e) => setDraft({ ...draft, provider: e.target.value })}
             placeholder="provider"
           />

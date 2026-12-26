@@ -54,6 +54,9 @@ public enum DomainError: Error, LocalizedError, Sendable, Equatable {
         case .approvalExpired:
             return "확인 유효 시간이 지나 처리할 수 없습니다."
         case .serverRefused(let code, let message):
+            if let accountMessage = ProviderAccountErrorClassifier.messageKo(statusCode: nil, code: code) {
+                return accountMessage
+            }
             return UserFacingCopy.refusalMessageKo(code: code, fallback: message)
         case .networkFailure(let message):
             return UserFacingCopy.sanitizeRawMessageKo(message, defaultMessage: "네트워크 오류로 요청을 처리하지 못했습니다.")

@@ -23,7 +23,7 @@ describe("diagnostics panels", () => {
       },
     };
 
-    renderWithClient(<ProviderDiagnosticsSection />, customClient);
+    renderWithClient(<ProviderDiagnosticsSection selectedProvider="agy" />, customClient);
 
     await waitFor(() => {
       expect(screen.getByTestId("active-env-count").textContent).toBe("3");

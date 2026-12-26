@@ -9,6 +9,7 @@ public final class MviStore<State: Sendable & Equatable, Intent: Sendable & Equa
 
     private let reduceFn: @Sendable (State, Intent) -> ReduceResult<State, Effect>
     private let effectHandler: @MainActor (Effect, @escaping @MainActor (Intent) -> Void) -> Void
+    @ObservationIgnored var onReduced: (@MainActor (Intent, State) -> Void)?
 
     public init<R: MviReducer>(
         initialState: State,
@@ -21,8 +22,10 @@ public final class MviStore<State: Sendable & Equatable, Intent: Sendable & Equa
     }
 
     public func send(_ intent: Intent) {
-        let result = reduceFn(state, intent)
+        let previous = state
+        let result = reduceFn(previous, intent)
         state = result.state
+        onReduced?(intent, previous)
         for effect in result.effects {
             effectHandler(effect) { [weak self] followUp in
                 self?.send(followUp)

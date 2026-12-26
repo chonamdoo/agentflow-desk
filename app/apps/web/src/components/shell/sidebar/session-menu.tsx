@@ -22,6 +22,7 @@ export function sessionMenuEntries(
   actions: SessionActions,
   startRename: () => void,
   onRequestDelete?: () => void,
+  onRequestArchive?: () => void,
 ): RowMenuEntry[] {
   const entries: RowMenuEntry[] = [
     { label: t("stopAll.open"), icon: <ExternalLink />, onSelect: actions.open },
@@ -59,7 +60,11 @@ export function sessionMenuEntries(
     "separator",
     actions.archived
       ? { label: t("sessionMenu.unarchive"), icon: <ArchiveRestore />, onSelect: actions.unarchive }
-      : { label: t("sessionMenu.archive"), icon: <Archive />, onSelect: actions.archive },
+      : {
+          label: t("sessionMenu.archive"),
+          icon: <Archive />,
+          onSelect: onRequestArchive ?? actions.archive,
+        },
   );
   if (actions.canDelete && onRequestDelete) {
     entries.push({

@@ -520,3 +520,91 @@ test("a refused group message keeps the draft and locks the group composer", asy
     await setupResult.server.stop();
   }
 });
+
+test("createFetcher locks viewOnly on a real-server readonly project write refusal and keeps layout intact", async ({
+  browser,
+  request,
+}) => {
+  test.setTimeout(90_000);
+  const setupResult = await setup(request);
+  const evidenceDir = process.env.AF_EVIDENCE_DIR;
+  try {
+    await setupResult.api("PATCH", "/settings", { appearance: { language: "ko" } });
+    const device = await openDevice(browser, request, setupResult, "mobile:readonly", 1440);
+    const { page, writes } = device;
+    await device.open("idle");
+    const addProjectTrigger = page
+      .getByRole("button", { name: /^(프로젝트 추가|Add project)$/ })
+      .first();
+    await addProjectTrigger.click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await dialog.getByLabel(/이름|Name/).fill("blocked-project");
+    writes.length = 0;
+    await dialog.getByRole("button", { name: /빈 프로젝트 만들기|Create empty/ }).click();
+    await expect
+      .poll(() => writes.some((entry) => entry === "POST /api/projects/empty 403"))
+      .toBe(true);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(notice(page)).toHaveText(SEND_REASON);
+    await expect(composer(page)).toBeDisabled();
+
+    for (const width of [320, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      for (const theme of ["light", "dark"] as const) {
+        await page.evaluate((mode) => {
+          document.documentElement.classList.toggle("dark", mode === "dark");
+          document.documentElement.dataset.theme = mode;
+        }, theme);
+        await page.waitForTimeout(350);
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth - window.innerWidth,
+        );
+        expect(overflow, `${theme} ${width}px overflow`).toBeLessThanOrEqual(1);
+        if (evidenceDir) {
+          await page.screenshot({
+            path: join(evidenceDir, `readonly-lock-${theme}-${width}.png`),
+            fullPage: false,
+          });
+        }
+      }
+    }
+    await device.context.close();
+  } finally {
+    await setupResult.server.stop();
+  }
+});
+
+test("createFetcher does not lock viewOnly on a real-server mobile:standard denied route", async ({
+  browser,
+  request,
+}) => {
+  test.setTimeout(60_000);
+  const setupResult = await setup(request);
+  try {
+    await setupResult.api("PATCH", "/settings", { appearance: { language: "ko" } });
+    const device = await openDevice(browser, request, setupResult, "mobile:standard", 1440);
+    const { page, writes } = device;
+    await page.goto(`${device.traffic.proxy.url}/settings/backup`);
+    await expect(page.getByTestId("settings-bot-backups")).toBeVisible();
+    const createBtn = page.getByRole("button", { name: /^(지금 백업|Back up now)$/ });
+    await expect(createBtn).toBeVisible();
+    writes.length = 0;
+    await createBtn.click();
+    await expect
+      .poll(() => writes.some((entry) => entry === "POST /api/bots/backups 403"))
+      .toBe(true);
+    await expect(page.getByRole("alert").first()).toContainText(
+      "연결된 기기에서는 할 수 없는 작업입니다.",
+    );
+    await page.getByRole("link", { name: /^(봇 관리|Bots)$/ }).click();
+    await page.locator('a[href="/bots/idle"]').first().click();
+    await expect(composer(page)).toBeVisible();
+    await expect(composer(page)).toBeEnabled();
+    await expect(notice(page)).toHaveCount(0);
+    await device.context.close();
+  } finally {
+    await setupResult.server.stop();
+  }
+});

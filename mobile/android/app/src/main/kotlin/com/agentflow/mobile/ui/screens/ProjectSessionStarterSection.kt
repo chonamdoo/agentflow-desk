@@ -76,6 +76,7 @@ internal object ProjectSessionStarterCopy {
     const val HEADING = "무엇을 도와드릴까요?"
     const val SUBHEADING = "카드를 고르면 초안이 채워져요. 내용을 바꾸고 직접 보내세요."
     const val ISSUES_HEADING = "이어서 확인하기"
+    const val START_SHEET_ISSUES_HEADING = "연결할 이슈 (선택)"
     const val EXAMPLES_HEADING = "사용법과 예시"
     const val GUIDE_OPEN_LABEL = "사용법 보기"
     const val GUIDE_CLOSE_LABEL = "사용법 닫기"
@@ -242,6 +243,100 @@ internal object ProjectSessionStarterCopy {
             StarterIssueConflictKind.OTHER,
             null,
             -> "호스트 상태 충돌로 전송을 멈췄어요. 초안과 첨부는 그대로 유지했어요."
+        }
+    }
+
+    fun startSheetListStatusNotice(
+        status: StarterIssuesStatus,
+        forbiddenKind: StarterIssueForbiddenKind?,
+        conflictKind: StarterIssueConflictKind?,
+    ): Pair<String, NoticeTone> = when (status) {
+        StarterIssuesStatus.OK ->
+            "연결할 추천 이슈가 없어요. 제목을 입력해 새 대화를 열 수 있어요." to NoticeTone.INFO
+        StarterIssuesStatus.UNSUPPORTED ->
+            "현재 서버는 추천 이슈 조회를 지원하지 않아요. 제목만 입력해 새 대화를 열 수 있어요." to NoticeTone.INFO
+        StarterIssuesStatus.UNLINKED ->
+            "연결된 GitHub 저장소가 없어 이슈를 선택할 수 없어요. 제목만 입력해 새 대화를 열 수 있어요." to NoticeTone.INFO
+        StarterIssuesStatus.NEVER_SYNCED ->
+            "아직 GitHub 이슈를 동기화하지 않았어요. 제목만 입력해 새 대화를 열 수 있어요." to NoticeTone.INFO
+        StarterIssuesStatus.STALE ->
+            "GitHub 이슈 동기화 시각이 오래되어 목록을 숨겼어요. 다시 확인하거나 제목만 입력해 새 대화를 열 수 있어요." to NoticeTone.WARN
+        StarterIssuesStatus.SYNC_FAILED ->
+            "최근 GitHub 동기화에 실패해 이슈 목록을 불러오지 못했어요. 다시 확인하거나 제목만 입력해 새 대화를 열 수 있어요." to NoticeTone.WARN
+        StarterIssuesStatus.NOT_FOUND ->
+            "이 프로젝트의 이슈 목록을 찾지 못했어요. 제목만 입력해 새 대화를 열 수 있어요." to NoticeTone.INFO
+        StarterIssuesStatus.OFFLINE ->
+            "오프라인 상태여서 이슈 목록을 확인할 수 없어요. 연결 후 다시 확인해 주세요." to NoticeTone.INFO
+        StarterIssuesStatus.UNAUTHORIZED ->
+            "기기 인증이 만료되어 이슈 목록을 숨겼어요. 다시 연결해 주세요." to NoticeTone.WARN
+        StarterIssuesStatus.FORBIDDEN -> when (forbiddenKind) {
+            StarterIssueForbiddenKind.PROJECT_FORBIDDEN ->
+                "이 프로젝트의 이슈 목록을 조회할 권한이 없어요. 제목만 입력해 새 대화를 열 수 있어요." to NoticeTone.WARN
+            StarterIssueForbiddenKind.QA_NODE_FORBIDDEN ->
+                "현재 노드 정책으로 이슈 목록을 불러올 수 없어요. 제목만 입력해 새 대화를 열 수 있어요." to NoticeTone.WARN
+            StarterIssueForbiddenKind.READONLY_SCOPE,
+            StarterIssueForbiddenKind.OTHER,
+            null,
+            -> "권한 제한으로 이슈 목록을 불러올 수 없어요." to NoticeTone.WARN
+        }
+        StarterIssuesStatus.CONFLICT -> when (conflictKind) {
+            StarterIssueConflictKind.ESTOP_ACTIVE ->
+                "전체 정지 상태여서 이슈 조회가 제한돼 있어요." to NoticeTone.WARN
+            StarterIssueConflictKind.HOST_BOOT_HOLD,
+            StarterIssueConflictKind.QUARANTINE,
+            StarterIssueConflictKind.ADOPTING,
+            -> "호스트 점검 중이어서 이슈 조회가 제한돼 있어요." to NoticeTone.WARN
+            StarterIssueConflictKind.OTHER,
+            null,
+            -> "호스트 상태 충돌로 이슈 목록을 불러오지 못했어요." to NoticeTone.WARN
+        }
+    }
+
+    fun startSheetBlockedMessage(
+        status: StarterIssueRevalidationStatus,
+        conflictKind: StarterIssueConflictKind?,
+        forbiddenKind: StarterIssueForbiddenKind?,
+    ): String = when (status) {
+        StarterIssueRevalidationStatus.OK ->
+            "이슈 연결 확인을 마쳤어요."
+        StarterIssueRevalidationStatus.CLOSED ->
+            "선택한 이슈가 이미 닫혀 새 대화를 열지 않았어요. 이슈 연결을 해제하면 일반 대화로 열 수 있어요."
+        StarterIssueRevalidationStatus.REPO_MISMATCH ->
+            "현재 프로젝트 저장소와 선택한 이슈의 저장소가 달라 새 대화를 열지 않았어요. 이슈 연결을 해제해 주세요."
+        StarterIssueRevalidationStatus.STALE ->
+            "GitHub 동기화 정보가 만료돼 새 대화를 열지 않았어요. 다시 확인하거나 이슈 연결을 해제해 주세요."
+        StarterIssueRevalidationStatus.NOT_LINKED ->
+            "이전 작업과의 연결 근거가 확인되지 않아 새 대화를 열지 않았어요. 이슈 연결을 해제해 주세요."
+        StarterIssueRevalidationStatus.NOT_FOUND ->
+            "선택한 이슈를 현재 목록에서 찾을 수 없어 새 대화를 열지 않았어요. 이슈 연결을 해제해 주세요."
+        StarterIssueRevalidationStatus.SYNC_FAILED ->
+            "최근 GitHub 동기화에 실패해 이슈 상태를 확인할 수 없어요. 이슈 연결을 해제하면 일반 대화로 열 수 있어요."
+        StarterIssueRevalidationStatus.NEVER_SYNCED ->
+            "이 프로젝트의 GitHub 이슈가 아직 동기화되지 않아 새 대화를 열지 않았어요."
+        StarterIssueRevalidationStatus.UNLINKED ->
+            "연결된 GitHub 저장소가 없어 이슈를 확인할 수 없어요. 이슈 연결을 해제해 주세요."
+        StarterIssueRevalidationStatus.OFFLINE ->
+            "오프라인 상태여서 이슈를 재확인할 수 없어요. 연결 복구 후 다시 시도하거나 연결을 해제해 주세요."
+        StarterIssueRevalidationStatus.UNSUPPORTED ->
+            "연결된 서버가 이슈 재검증을 지원하지 않아 새 대화를 열지 않았어요. 이슈 연결을 해제하면 일반 대화로 열 수 있어요."
+        StarterIssueRevalidationStatus.UNAUTHORIZED ->
+            "기기 인증이 만료돼 새 대화를 열지 않았어요. 다시 연결해 주세요."
+        StarterIssueRevalidationStatus.FORBIDDEN -> when (forbiddenKind) {
+            StarterIssueForbiddenKind.READONLY_SCOPE ->
+                "보기만 권한에서는 새 대화를 열 수 없어요."
+            else ->
+                "권한 정책으로 이슈를 연결한 새 대화를 열 수 없어요."
+        }
+        StarterIssueRevalidationStatus.CONFLICT -> when (conflictKind) {
+            StarterIssueConflictKind.ESTOP_ACTIVE ->
+                "전체 정지 상태여서 새 대화를 열지 않았어요."
+            StarterIssueConflictKind.HOST_BOOT_HOLD,
+            StarterIssueConflictKind.QUARANTINE,
+            StarterIssueConflictKind.ADOPTING,
+            -> "호스트 점검 중이어서 새 대화를 열지 않았어요."
+            StarterIssueConflictKind.OTHER,
+            null,
+            -> "호스트 상태 충돌로 새 대화를 열지 않았어요."
         }
     }
 }

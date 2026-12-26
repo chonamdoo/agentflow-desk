@@ -3156,7 +3156,8 @@ async fn cr1_redesign_unified_reseed_handoff_claude_codex_and_fail_closed() {
                 "id": format!("wi-redesign-{provider}"),
                 "originTurnSeq": 1,
                 "title": "Keep work item across quoted reseed",
-                "verbatimConstraint": wi_marker
+                "verbatimConstraint": wi_marker,
+                "expectedRevision": 0
             })),
         )
         .await;

@@ -442,7 +442,7 @@ public enum AppUpdateFailure: Error, Sendable, Equatable {
     public var headlineKo: String {
         switch self {
         case .unconfiguredFeed:
-            return "스토어 버전을 확인하지 못했어요"
+            return "스토어 버전을 확인할 수 없어요"
         case .offline, .targetMismatch, .unreadableVersion, .requestFailed:
             return "버전을 확인하지 못했어요"
         }
@@ -453,7 +453,7 @@ public enum AppUpdateFailure: Error, Sendable, Equatable {
         case .offline:
             return "현재 버전을 계속 사용할 수 있어요. 연결을 확인하고 다시 시도하세요."
         case .unconfiguredFeed:
-            return "현재 버전을 계속 사용할 수 있어요. 공식 iOS 배포 정보 경로가 아직 연결되지 않아 이 기기에서 스토어 가용성을 확인할 수 없어요."
+            return "현재 버전을 계속 사용할 수 있어요. 이 빌드나 기기에서는 App Store 배포 정보를 확인할 수 없어요."
         case .targetMismatch:
             return "현재 버전을 계속 사용할 수 있어요. 이 기기의 플랫폼·채널과 맞지 않는 배포 정보는 적용하지 않았어요."
         case .unreadableVersion:
@@ -708,11 +708,131 @@ public protocol AppUpdateChecker: Sendable {
     func checkForUpdates(installed: InstalledAppIdentity) async -> Result<OfficialReleaseMetadata, AppUpdateFailure>
 }
 
-public struct PendingContractAppUpdateChecker: AppUpdateChecker {
-    public init() {}
+public struct AppStoreLookupUpdateChecker: AppUpdateChecker {
+    private struct LookupResponse: Decodable {
+        let resultCount: Int?
+        let results: [LookupResult]?
+    }
+
+    private struct LookupResult: Decodable {
+        let bundleId: String?
+        let version: String?
+        let releaseNotes: String?
+    }
+
+    private let bundleId: String?
+    private let countryCode: String?
+    private let session: URLSession
+    private let now: @Sendable () -> Date
+
+    public init(
+        bundleId: String? = Bundle.main.bundleIdentifier,
+        countryCode: String? = Locale.current.region?.identifier,
+        session: URLSession = .shared,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.bundleId = bundleId
+        self.countryCode = countryCode
+        self.session = session
+        self.now = now
+    }
 
     public func checkForUpdates(installed: InstalledAppIdentity) async -> Result<OfficialReleaseMetadata, AppUpdateFailure> {
-        .failure(.unconfiguredFeed)
+        guard installed.channel == .appStore else {
+            return .failure(.unconfiguredFeed)
+        }
+        guard let rawBundleId = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawBundleId.isEmpty else {
+            return .failure(.unconfiguredFeed)
+        }
+        var components = URLComponents(string: "https://itunes.apple.com/lookup")
+        var items = [URLQueryItem(name: "bundleId", value: rawBundleId)]
+        if let country = Self.normalizedCountryCode(countryCode) {
+            items.append(URLQueryItem(name: "country", value: country))
+        }
+        components?.queryItems = items
+        guard let url = components?.url else {
+            return .failure(.unconfiguredFeed)
+        }
+
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 10
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                return .failure(.requestFailed("App Store 응답 형식을 확인하지 못했어요."))
+            }
+            guard http.statusCode == 200 else {
+                return .failure(.requestFailed("App Store 응답을 받지 못했어요 (HTTP \(http.statusCode))."))
+            }
+            return Self.decodeLookupResponse(
+                data: data,
+                expectedBundleId: rawBundleId,
+                installed: installed,
+                now: now()
+            )
+        } catch let error as URLError {
+            switch error.code {
+            case .notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotFindHost, .cannotConnectToHost:
+                return .failure(.offline)
+            default:
+                return .failure(.requestFailed("App Store에 연결하지 못했어요."))
+            }
+        } catch {
+            return .failure(.requestFailed("App Store에 연결하지 못했어요."))
+        }
+    }
+
+    static func decodeLookupResponse(
+        data: Data,
+        expectedBundleId: String,
+        installed: InstalledAppIdentity,
+        now: Date
+    ) -> Result<OfficialReleaseMetadata, AppUpdateFailure> {
+        guard let payload = try? JSONDecoder().decode(LookupResponse.self, from: data) else {
+            return .failure(.requestFailed("App Store 응답을 해석하지 못했어요."))
+        }
+        guard (payload.resultCount ?? 0) > 0, let entry = payload.results?.first else {
+            return .failure(.unconfiguredFeed)
+        }
+        let actualBundleId = entry.bundleId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !actualBundleId.isEmpty,
+              actualBundleId.caseInsensitiveCompare(expectedBundleId) == .orderedSame else {
+            return .failure(.targetMismatch(expected: expectedBundleId, actual: actualBundleId.isEmpty ? "unknown" : actualBundleId))
+        }
+        let version = entry.version?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !version.isEmpty, SemanticVersionComparator.parse(version) != nil else {
+            return .failure(.unreadableVersion(latest: version.isEmpty ? "unknown" : version, current: installed.version))
+        }
+        let notes = (entry.releaseNotes ?? "")
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return .success(
+            OfficialReleaseMetadata(
+                productId: installed.productId,
+                platform: installed.platform,
+                channel: .appStore,
+                latestVersion: version,
+                latestBuild: nil,
+                summary: "App Store에 \(version) 버전이 등록되어 있어요.",
+                releaseNotes: notes,
+                storeAvailability: .unverified,
+                checkedAt: now
+            )
+        )
+    }
+
+    private static func normalizedCountryCode(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              trimmed.count == 2,
+              trimmed.unicodeScalars.allSatisfy({ $0.value >= 97 && $0.value <= 122 }) else {
+            return nil
+        }
+        return trimmed
     }
 }
 
@@ -759,7 +879,7 @@ public enum AppUpdateStoreFactory {
     @MainActor
     public static func make(
         installed: InstalledAppIdentity = .current(),
-        checker: any AppUpdateChecker = PendingContractAppUpdateChecker(),
+        checker: any AppUpdateChecker = AppStoreLookupUpdateChecker(),
         defaults: UserDefaults = .standard,
         initialPhase: AppUpdatePhase = .idle
     ) -> AppUpdateStore {

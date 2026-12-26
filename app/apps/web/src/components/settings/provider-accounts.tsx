@@ -1,11 +1,12 @@
-import type {
-  AccountLoginCommandResponse,
-  Project,
-  ProviderAccountImpactResponse,
-  ProviderAccountWithStatus,
-  ProviderInfo,
-  ProviderKind,
-  RateLimitWindow,
+import {
+  type Project,
+  type ProviderAccountImpactResponse,
+  type ProviderAccountWithStatus,
+  type ProviderInfo,
+  type ProviderKind,
+  type RateLimitWindow,
+  supportsProviderIndividualLogout,
+  supportsProviderMultiAccount,
 } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
@@ -60,6 +61,8 @@ import {
   defaultAccountNumberLabel,
   effectiveAccountDisplayName,
   failoverSettingsKey,
+  isUnsupportedLoginSessionError,
+  LegacyLoginCommandFallbackError,
   normalizeAccountFailoverProvider,
   providerAccountsKey,
   providerUsageLimitsKey,
@@ -72,31 +75,18 @@ import { t as translateNow, useI18n } from "@/lib/i18n";
 import { snapshotKey, useOptionalSnapshotData } from "@/lib/queries";
 import { invalidateLimitResumeSessions } from "@/lib/realtime";
 import { describeErrorCode, describeRequestError, type ErrorMessages } from "@/lib/request-error";
+import { useConnectionStore } from "@/stores/connection";
 import { AddAccountDialog } from "./add-account-dialog";
+import {
+  formatIsolatedLoginCommand,
+  type LoginStartOutcome,
+  ProviderLoginDialog,
+} from "./provider-login-dialog";
 import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
 
+export { formatIsolatedLoginCommand };
+
 export type ProviderSettingsTab = "accounts" | "cli-updates";
-
-function shellQuoteEnvValue(val: string): string {
-  if (val.length === 0) {
-    return "''";
-  }
-  if (/[^A-Za-z0-9_./:@%+=,-]/.test(val)) {
-    return `'${val.replaceAll("'", "'\\''")}'`;
-  }
-  return val;
-}
-
-export function formatIsolatedLoginCommand(cmd: AccountLoginCommandResponse): string {
-  const trimmed = cmd.command.trim();
-  const prefixes: string[] = [];
-  for (const [key, value] of Object.entries(cmd.env)) {
-    const cleanKey = key.trim();
-    if (!cleanKey || trimmed.includes(`${cleanKey}=`)) continue;
-    prefixes.push(`${cleanKey}=${shellQuoteEnvValue(value)}`);
-  }
-  return prefixes.length > 0 ? `${prefixes.join(" ")} ${trimmed}` : trimmed;
-}
 
 function verificationStatusLabel(item: ProviderAccountWithStatus): string {
   const vs = item.status.verificationState;
@@ -222,6 +212,17 @@ const ACCOUNT_ERRORS: ErrorMessages = {
   subscription_owner_only_required: "providers.err.subscriptionOwnerOnly",
   account_alias_conflict: "providers.err.aliasConflict",
   account_logout_unsupported: "providers.err.logoutUnsupported",
+  account_auto_switch_forbidden: "providers.err.autoSwitchForbidden",
+  account_switch_retry_transfer_forbidden: "providers.err.retryTransferForbidden",
+  account_switch_new_session_required: "providers.err.newSessionRequired",
+  account_selection_required: "providers.err.selectionRequired",
+  account_unavailable: "providers.err.accountUnavailable",
+  account_identity_unverified: "providers.err.identityUnverified",
+  account_login_required: "providers.err.loginRequired",
+  account_multi_login_unsupported: "providers.err.multiLoginUnsupported",
+  account_concurrent_unsupported: "providers.err.concurrentUnsupported",
+  mobile_account_switch_forbidden: "providers.err.mobileSwitchForbidden",
+  forbidden: "providers.err.forbidden",
 };
 
 const SWITCH_BLOCKS: ErrorMessages = {
@@ -474,7 +475,19 @@ export function ProviderAccountsSettings({
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [probingId, setProbingId] = useState<string | null>(null);
-  const [loginInfo, setLoginInfo] = useState<AccountLoginCommandResponse | null>(null);
+  const [loginAttempt, setLoginAttempt] = useState<{
+    readonly accountId: string;
+    readonly seq: number;
+    readonly expectedAuthGeneration: number | null;
+    readonly outcome: LoginStartOutcome | null;
+    readonly error: unknown;
+  } | null>(null);
+  const loginRequestSeqRef = useRef(0);
+  const pendingLoginRequestIdRef = useRef<{ accountId: string; requestId: string } | null>(null);
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const hostKindRef = useRef<string>("local_other");
+  const viewOnlyRef = useRef(viewOnly);
+  viewOnlyRef.current = viewOnly;
   const [impactDialog, setImpactDialog] = useState<{
     accountId: string;
     mode: "logout" | "disconnect";
@@ -488,6 +501,7 @@ export function ProviderAccountsSettings({
   const accounts = data?.accounts ?? [];
   const hostKind = data?.hostKind ?? "local_other";
   const isBOff = data?.isBOff ?? false;
+  hostKindRef.current = hostKind;
   const windows = usageLimits?.windows ?? [];
   const activeProjects = snapshotProjects.filter((p) => !p.archivedAt);
   const activeProject =
@@ -616,13 +630,70 @@ export function ProviderAccountsSettings({
     }
   };
 
-  const handleLoginCommand = async (id: string) => {
-    try {
-      const info = await client.providerAccounts.loginCommand(id);
-      setLoginInfo(info);
-    } catch (error) {
-      toast.error(formatProviderAccountMutationError(error, t("providers.loginGuideFailed")));
-    }
+  const startLoginMutation = useMutation({
+    mutationFn: async ({
+      id,
+      requestId,
+    }: {
+      id: string;
+      requestId: string;
+      seq: number;
+    }): Promise<LoginStartOutcome> => {
+      try {
+        const started = await client.providerAccounts.startLoginSession(id, requestId);
+        return { kind: "session", session: started };
+      } catch (error) {
+        if (error instanceof LegacyLoginCommandFallbackError) {
+          return { kind: "legacy", command: error.command };
+        }
+        if (isUnsupportedLoginSessionError(error)) {
+          const info = await client.providerAccounts.loginCommand(id);
+          return { kind: "legacy", command: info };
+        }
+        throw error;
+      }
+    },
+    onSuccess: (outcome, { id, requestId, seq }) => {
+      if (pendingLoginRequestIdRef.current?.requestId === requestId) {
+        pendingLoginRequestIdRef.current = null;
+      }
+      if (loginRequestSeqRef.current !== seq) return;
+      setLoginAttempt((prev) =>
+        prev && prev.accountId === id && prev.seq === seq
+          ? { ...prev, outcome, error: null }
+          : prev,
+      );
+    },
+    onError: (error, { id, seq }) => {
+      if (loginRequestSeqRef.current !== seq) return;
+      setLoginAttempt((prev) =>
+        prev && prev.accountId === id && prev.seq === seq
+          ? { ...prev, outcome: null, error }
+          : prev,
+      );
+    },
+  });
+
+  const handleLoginCommand = (id: string) => {
+    const seq = ++loginRequestSeqRef.current;
+    const target = accounts.find((entry) => entry.account.id === id) ?? null;
+    const expectedAuthGeneration = target
+      ? (target.status.authGeneration ?? target.account.authGeneration ?? null)
+      : null;
+    setLoginAttempt({ accountId: id, seq, expectedAuthGeneration, outcome: null, error: null });
+    if (hostKindRef.current === "cloud_vm" || viewOnlyRef.current) return;
+    const reusedRequestId =
+      pendingLoginRequestIdRef.current?.accountId === id
+        ? pendingLoginRequestIdRef.current.requestId
+        : null;
+    const requestId =
+      reusedRequestId ??
+      `req-login-${
+        globalThis.crypto?.randomUUID?.() ??
+        `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+      }`;
+    pendingLoginRequestIdRef.current = { accountId: id, requestId };
+    startLoginMutation.mutate({ id, requestId, seq });
   };
 
   const handleSetProjectDefault = async (project: Project, item: ProviderAccountWithStatus) => {
@@ -636,7 +707,7 @@ export function ProviderAccountsSettings({
       refresh();
       setProjectPickerOpen(false);
       toast.success(
-        `${providerLabel(providerKey)} · ${effectiveAccountDisplayName(item, accountsByProvider(providerKey))} 계정을 프로젝트 기본으로 설정했습니다.`,
+        `${project.name} 프로젝트 기본 계정을 ${providerLabel(providerKey)} · ${effectiveAccountDisplayName(item, accountsByProvider(providerKey))}로 설정했습니다.`,
       );
     } catch (error) {
       toast.error(formatProviderAccountMutationError(error, t("providers.projectDefaultFailed")));
@@ -779,7 +850,6 @@ export function ProviderAccountsSettings({
     .sort()
     .at(-1);
 
-  const formattedLoginCommand = loginInfo ? formatIsolatedLoginCommand(loginInfo) : "";
   const allowMobileSwitch = settings.mobile?.allowConversationAccountSwitch === true;
   const impactBlocked =
     impactData !== null &&
@@ -1018,7 +1088,7 @@ export function ProviderAccountsSettings({
                     const multiSupported =
                       descriptor === undefined
                         ? true
-                        : descriptor.capabilities.isolatedMultiProfile === true;
+                        : supportsProviderMultiAccount(descriptor.capabilities);
                     const disabled = disabledProviders?.has(providerId) === true;
                     return (
                       <section
@@ -1211,13 +1281,35 @@ export function ProviderAccountsSettings({
                                         </Button>
                                       </>
                                     )}
+                                    {multiAccountLoginAvailable &&
+                                      activeProject &&
+                                      isAccountVerifiedForDefault(item) &&
+                                      !isProjectDefault(item) && (
+                                        <Button
+                                          type="button"
+                                          variant="outline"
+                                          size="sm"
+                                          data-testid={`provider-account-set-default-btn-${account.id}`}
+                                          aria-label={t("providers.setDefaultManualAria", {
+                                            name: displayName,
+                                            project: activeProject.name,
+                                          })}
+                                          onClick={() =>
+                                            void handleSetProjectDefault(activeProject, item)
+                                          }
+                                        >
+                                          {t("providers.setDefaultManualFor", {
+                                            project: activeProject.name,
+                                          })}
+                                        </Button>
+                                      )}
                                     {account.authMode === "subscription_cli" && (
                                       <Button
                                         type="button"
                                         variant="outline"
                                         size="sm"
                                         data-testid={`provider-account-login-btn-${account.id}`}
-                                        onClick={() => void handleLoginCommand(account.id)}
+                                        onClick={() => handleLoginCommand(account.id)}
                                       >
                                         <Terminal className="mr-[var(--s1u)] size-3.5" />
                                         로그인
@@ -1481,9 +1573,13 @@ export function ProviderAccountsSettings({
                         variant="outline"
                         size="sm"
                         data-testid="detail-individual-logout-btn"
-                        disabled={
-                          descriptorFor(detailProviderId)?.capabilities.individualLogout === false
-                        }
+                        disabled={(() => {
+                          const detailDesc = descriptorFor(detailProviderId);
+                          return (
+                            detailDesc !== undefined &&
+                            !supportsProviderIndividualLogout(detailDesc.capabilities)
+                          );
+                        })()}
                         onClick={() => void openImpactDialog(detailAccount.account.id, "logout")}
                       >
                         <LogOut className="mr-[var(--s1u)] size-3.5" />이 계정 로그아웃 (공식 CLI)
@@ -1775,71 +1871,28 @@ export function ProviderAccountsSettings({
         </DialogContent>
       </Dialog>
 
-      <Dialog open={loginInfo !== null} onOpenChange={(open) => !open && setLoginInfo(null)}>
-        <DialogContent className="sm:max-w-lg" data-testid="login-command-dialog">
-          <DialogHeader>
-            <DialogTitle>공식 CLI 로그인 명령</DialogTitle>
-            <DialogDescription>
-              호스트 터미널에서 아래 공식 CLI 명령으로 로그인한 뒤 상태 다시 확인을 누르세요. 서버가
-              동일 계정을 확인하기 전에는 연결됨으로 표시하지 않습니다.
-            </DialogDescription>
-          </DialogHeader>
-          {loginInfo && (
-            <div className="space-y-[var(--s2u)] text-xs">
-              <pre
-                data-testid="login-command-text"
-                className="overflow-x-auto rounded-md border border-border bg-muted/50 p-[var(--s3u)] font-mono text-xs text-foreground"
-              >
-                {formattedLoginCommand}
-              </pre>
-              {Object.keys(loginInfo.env).length > 0 && (
-                <div className="flex flex-wrap items-center gap-[var(--s1_5u)]">
-                  <span className="text-muted-foreground">격리 환경 변수:</span>
-                  {Object.entries(loginInfo.env).map(([k, v]) => (
-                    <code
-                      key={k}
-                      className="rounded border border-border bg-muted/40 px-[var(--s1_5u)] py-[var(--s0_5u)] font-mono text-xs"
-                    >
-                      {k}={v}
-                    </code>
-                  ))}
-                </div>
-              )}
-              <p className="text-muted-foreground">프로필 경로: {loginInfo.profileDir}</p>
-            </div>
-          )}
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => {
-                if (loginInfo) {
-                  void navigator.clipboard?.writeText(formattedLoginCommand);
-                  toast.success("명령어가 복사되었습니다.");
-                }
-              }}
-            >
-              명령 복사
-            </Button>
-            {loginInfo && (
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => {
-                  const id = loginInfo.accountId;
-                  setLoginInfo(null);
-                  void handleProbe(id);
-                }}
-              >
-                상태 다시 확인
-              </Button>
-            )}
-            <Button type="button" onClick={() => setLoginInfo(null)}>
-              닫기
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <ProviderLoginDialog
+        key={loginAttempt ? `${loginAttempt.accountId}:${loginAttempt.seq}` : "closed"}
+        accountId={loginAttempt?.accountId ?? null}
+        expectedAuthGeneration={loginAttempt?.expectedAuthGeneration ?? null}
+        hostKind={hostKind}
+        viewOnly={viewOnly}
+        startOutcome={loginAttempt?.outcome ?? null}
+        startPending={startLoginMutation.isPending && loginAttempt !== null}
+        startError={loginAttempt?.error ?? null}
+        onStartAttempt={(id) => handleLoginCommand(id)}
+        onCancelled={() => {
+          pendingLoginRequestIdRef.current = null;
+        }}
+        onClose={() => {
+          loginRequestSeqRef.current += 1;
+          pendingLoginRequestIdRef.current = null;
+          setLoginAttempt(null);
+        }}
+        onProbe={(id) => void handleProbe(id)}
+        onVerified={refresh}
+        formatError={formatProviderAccountMutationError}
+      />
     </div>
   );
 }
