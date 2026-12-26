@@ -161,9 +161,10 @@ final class SessionDecisionCardWiringTests: XCTestCase {
         XCTAssertEqual(state.composerText, "작성 중")
         XCTAssertEqual(state.attachments, [attachment])
         XCTAssertTrue(state.isSending)
-        guard case .postMessage(let sessionId, let text, let token, _, let attachments)? = sent.effects.first else {
+        guard case .postMessage(let sessionId, let text, let token, _, let attachments, let clientMessageId)? = sent.effects.first else {
             return XCTFail("expected postMessage")
         }
+        XCTAssertFalse(clientMessageId.isEmpty)
         XCTAssertEqual(sessionId, "s1")
         XCTAssertEqual(text, "안 A")
         XCTAssertTrue(attachments.isEmpty)
@@ -186,7 +187,7 @@ final class SessionDecisionCardWiringTests: XCTestCase {
         let reducer = ProjectSessionReducer()
         let attachment = ChatAttachmentDraft(name: "a.png", mimeType: "image/png", dataBase64: "AA==", sizeBytes: 1)
         let started = reducer.reduce(state: ProjectSessionState(sessionId: "s1", composerText: "안녕", attachments: [attachment]), intent: .sendMessage)
-        guard case .postMessage(_, _, let token, _, _)? = started.effects.first else { return XCTFail("expected postMessage") }
+        guard case .postMessage(_, _, let token, _, _, _)? = started.effects.first else { return XCTFail("expected postMessage") }
         let done = reducer.reduce(state: started.state, intent: .messageSent(sessionId: "s1", sentText: "안녕", sendToken: token))
         XCTAssertEqual(done.state.composerText, "")
         XCTAssertTrue(done.state.attachments.isEmpty)

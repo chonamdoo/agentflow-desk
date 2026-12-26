@@ -72,11 +72,36 @@ function makeCompositionsResponse(projectId = "proj-1"): AfCompositionListRespon
   };
 }
 
+function defaultDescriptorsFor(providers: readonly ProviderInfo[]) {
+  return providers.map((entry) => ({
+    id: entry.id,
+    displayName: entry.displayName,
+    ...(entry.id === "agy" ? { aliases: ["antigravity"] } : {}),
+    enabled: true,
+    capabilities: {
+      afCodingDelegation: entry.id === "claude" || entry.id === "codex",
+    },
+  }));
+}
+
 async function buildSnapshot(
   customize: (base: Snapshot) => Snapshot = (base) => base,
 ): Promise<Snapshot> {
   const base = await createMockClient().getSnapshot();
   return customize(base);
+}
+
+function makeCodingMockClient() {
+  const client = createMockClient();
+  const orig = client.getSnapshot.bind(client);
+  vi.spyOn(client, "getSnapshot").mockImplementation(async () => {
+    const base = await orig();
+    return {
+      ...base,
+      providers: defaultDescriptorsFor(base.runner.providers),
+    };
+  });
+  return client;
 }
 
 afterEach(() => {
@@ -89,22 +114,26 @@ afterEach(() => {
 describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () => {
   it("selects agy without substituting claude or codex when only agy is enabled, blocks submit, and causes zero side effects", async () => {
     const client = createMockClient();
-    const baseSnapshot = await buildSnapshot((base) => ({
-      ...base,
-      runner: {
-        ...base.runner,
-        providers: base.runner.providers.filter(
-          (p) => p.id === "claude" || p.id === "codex" || p.id === "agy",
-        ),
-      },
-      settings: {
-        ...base.settings,
-        providers: {
-          ...base.settings.providers,
-          disabled: ["claude", "codex"],
+    const baseSnapshot = await buildSnapshot((base) => {
+      const filtered = base.runner.providers.filter(
+        (p) => p.id === "claude" || p.id === "codex" || p.id === "agy",
+      );
+      return {
+        ...base,
+        providers: defaultDescriptorsFor(filtered),
+        runner: {
+          ...base.runner,
+          providers: filtered,
         },
-      },
-    }));
+        settings: {
+          ...base.settings,
+          providers: {
+            ...base.settings.providers,
+            disabled: ["claude", "codex"],
+          },
+        },
+      };
+    });
     vi.spyOn(client, "getSnapshot").mockResolvedValue(baseSnapshot);
     vi.spyOn(client, "listAfCompositions").mockResolvedValue(makeCompositionsResponse("proj-1"));
     const executeAf = vi.fn(async () => true);
@@ -153,6 +182,7 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
       if (!templateProject) throw new Error("missing project fixture");
       return {
         ...base,
+        providers: defaultDescriptorsFor(base.runner.providers),
         projects: [
           {
             ...templateProject,
@@ -227,6 +257,7 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
     ];
     const snapshot = await buildSnapshot((base) => ({
       ...base,
+      providers: defaultDescriptorsFor(base.runner.providers),
       settings: {
         ...base.settings,
         providers: {
@@ -357,6 +388,14 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
         presets: [],
         runnerProviders: [],
         disabledProviders: [],
+        providerDescriptors: [
+          {
+            id: "agy",
+            aliases: ["antigravity"],
+            enabled: true,
+            capabilities: { af_coding_delegation: false },
+          },
+        ],
       }),
     ).toBe("agy");
 
@@ -369,14 +408,28 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
       { id: "agy", displayName: "Antigravity", capabilities: baseCaps, models: [] },
     ];
 
-    expect(evaluateAfStartProviderBlock({ providerId: "agy", disabledProviders: [] })?.code).toBe(
-      "unsupported_af_coding_provider",
-    );
+    expect(
+      evaluateAfStartProviderBlock({
+        providerId: "agy",
+        disabledProviders: [],
+      })?.code,
+    ).toBe("unknown_provider");
+    expect(
+      evaluateAfStartProviderBlock({
+        providerId: "agy",
+        disabledProviders: [],
+        runnerProviders: agyOnlyRunner,
+      })?.code,
+    ).toBe("unsupported_af_coding_provider");
     expect(
       evaluateAfStartProviderBlock({
         providerId: "claude",
         disabledProviders: ["claude"],
         runnerProviders: claudeAndCodexRunner,
+        providerDescriptors: [
+          { id: "claude", enabled: true, capabilities: { af_coding_delegation: true } },
+          { id: "codex", enabled: true, capabilities: { af_coding_delegation: true } },
+        ],
       })?.code,
     ).toBe("provider_disabled");
     expect(
@@ -384,6 +437,10 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
         providerId: "codex",
         disabledProviders: [],
         runnerProviders: claudeAndCodexRunner,
+        providerDescriptors: [
+          { id: "claude", enabled: true, capabilities: { af_coding_delegation: true } },
+          { id: "codex", enabled: true, capabilities: { af_coding_delegation: true } },
+        ],
       }),
     ).toBeNull();
     expect(
@@ -443,8 +500,8 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
         providerId: "claude",
         disabledProviders: [],
         providerDescriptors: omittedAndExplicitDescriptors,
-      }),
-    ).toBeNull();
+      })?.code,
+    ).toBe("unsupported_af_coding_provider");
     expect(
       evaluateAfStartProviderBlock({
         providerId: "codex",
@@ -467,7 +524,7 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
         disabledProviders: [],
         providerDescriptors: omittedAndExplicitDescriptors,
       }),
-    ).toBe("claude");
+    ).toBe("");
 
     expect(
       resolveInitialAfStartProvider({
@@ -495,7 +552,7 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
 
     const claudeDisabledExplicitDescriptors = [
       { id: "claude", enabled: true, capabilities: { af_coding_delegation: false } },
-      { id: "codex", enabled: true },
+      { id: "codex", enabled: true, capabilities: { af_coding_delegation: true } },
       { id: "agy", enabled: true },
     ];
     expect(
@@ -646,13 +703,15 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
       const snapshot = await buildSnapshot((base) => {
         const templateProject = base.projects[0];
         if (!templateProject) throw new Error("missing project fixture");
+        const filtered = base.runner.providers.filter(
+          (p) => p.id === "claude" || p.id === "codex" || p.id === "agy",
+        );
         return {
           ...base,
+          providers: defaultDescriptorsFor(filtered),
           runner: {
             ...base.runner,
-            providers: base.runner.providers.filter(
-              (p) => p.id === "claude" || p.id === "codex" || p.id === "agy",
-            ),
+            providers: filtered,
           },
           projects: [
             {
@@ -768,7 +827,7 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
     expect(executeErr).not.toHaveBeenCalled();
     errView.unmount();
 
-    const restrictedClient = createMockClient();
+    const restrictedClient = makeCodingMockClient();
     const restrictedList = makeCompositionsResponse("proj-1");
     restrictedList.builtins = restrictedList.builtins.filter((item) => item.id === "bugfix");
     vi.spyOn(restrictedClient, "listAfCompositions").mockResolvedValue(restrictedList);
@@ -810,7 +869,7 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
   });
 
   it("blocks submission while re-verifying cached compositions after server removal with zero side effects", async () => {
-    const client = createMockClient();
+    const client = makeCodingMockClient();
     const initialList = makeCompositionsResponse("proj-stale");
     const updatedList = makeCompositionsResponse("proj-stale");
     updatedList.builtins = updatedList.builtins.filter((item) => item.id !== "bugfix");
@@ -1048,15 +1107,13 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
     expect(wfWarning.getAttribute("data-block-code")).toBe("unsupported_af_coding_provider");
     expect(wfWarning.getAttribute("data-provider")).toBe("agy");
 
-    fireEvent.click(screen.getByTestId("af-wf-default-provider-claude"));
-    const wfClaudeBlocked = await screen.findByTestId("af-wf-provider-blocked");
-    expect(wfClaudeBlocked.getAttribute("data-block-code")).toBe("unknown_provider");
-    expect(wfClaudeBlocked.getAttribute("data-provider")).toBe("claude");
+    expect(screen.queryByTestId("af-wf-default-provider-claude")).toBeNull();
+    expect(screen.queryByTestId("af-wf-default-provider-codex")).toBeNull();
     wfView.unmount();
   });
 
   it("blocks submission when cached compositions refetch is paused offline (fetchStatus=paused) until fresh online response arrives", async () => {
-    const client = createMockClient();
+    const client = makeCodingMockClient();
     const initialList = makeCompositionsResponse("proj-paused");
     const updatedList = makeCompositionsResponse("proj-paused");
     updatedList.builtins = updatedList.builtins.filter((item) => item.id !== "bugfix");
@@ -1298,9 +1355,8 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
     );
     const wfAgyNotice = await screen.findByTestId("af-wf-provider-agy-warning");
     expect(wfAgyNotice.getAttribute("data-block-code")).toBe("unsupported_af_coding_provider");
-    fireEvent.click(screen.getByTestId("af-wf-default-provider-claude"));
-    const wfUnlistedNotice = await screen.findByTestId("af-wf-provider-blocked");
-    expect(wfUnlistedNotice.getAttribute("data-block-code")).toBe("unknown_provider");
+    expect(screen.queryByTestId("af-wf-default-provider-claude")).toBeNull();
+    expect(screen.queryByTestId("af-wf-default-provider-codex")).toBeNull();
     wfAgyView.unmount();
 
     const emptyCatalogWirePayload = {
@@ -1374,10 +1430,13 @@ describe("C23 provider selection, Agy-only refusal, and inheritance (#834)", () 
 
     const absentSelect = await screen.findByTestId<HTMLSelectElement>("af-task-provider-select");
     await waitFor(() => {
-      expect(absentSelect.value).toBe("claude");
-      expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(false);
+      expect(absentSelect.value).toBe("");
+      expect(screen.getByTestId("af-start-provider-blocked").getAttribute("data-block-code")).toBe(
+        "no_eligible_af_coding_provider",
+      );
+      expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(true);
     });
-    expect(Array.from(absentSelect.options).map((o) => o.value)).toEqual(["claude", "codex"]);
+    expect(Array.from(absentSelect.options).map((o) => o.value)).toEqual(["", "claude", "codex"]);
     absentWithRunnerView.unmount();
 
     const absentNoRunnerWirePayload = {

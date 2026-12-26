@@ -373,4 +373,17 @@ describe("screens follow the server's provider list", () => {
     )) as HTMLSelectElement;
     expect(Array.from(sseSelect.options).map((opt) => opt.value)).toEqual(["aurora"]);
   });
+
+  it("renders server provider display names dynamically in McpInstallDrawer", async () => {
+    const client = await registryClient();
+    renderWithClient(
+      <McpInstallDrawer entry={MCP_ENTRY} onClose={() => {}} onInstalled={() => {}} />,
+      client,
+    );
+    const brandNew = await screen.findByTestId("mcp-provider-toggle-brand-new-cli");
+    expect(brandNew.textContent).toContain("Brand New CLI");
+    const claude = await screen.findByTestId("mcp-provider-toggle-claude");
+    expect(claude.textContent).toBe("Claude");
+    expect(claude.textContent).not.toContain("Claude Code");
+  });
 });
