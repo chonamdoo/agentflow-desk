@@ -4,6 +4,8 @@ import com.agentflow.mobile.core.model.BotChecklistSnapshot
 import com.agentflow.mobile.core.model.BotDashboardConfirmReceipt
 import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
 import com.agentflow.mobile.core.model.BotDashboardDecisionItem
+import com.agentflow.mobile.core.model.BotDashboardMetric
+import com.agentflow.mobile.core.model.BotDashboardMetricDraft
 import com.agentflow.mobile.core.model.BotDashboardMilestoneDraft
 import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotMemoryDraft
@@ -27,6 +29,8 @@ import com.agentflow.mobile.core.network.dto.DashboardConfirmRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardDecisionInputDto
 import com.agentflow.mobile.core.network.dto.DashboardDecisionsRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardEvidenceInputDto
+import com.agentflow.mobile.core.network.dto.DashboardMetricInputDto
+import com.agentflow.mobile.core.network.dto.DashboardMetricsRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardMilestoneInputDto
 import com.agentflow.mobile.core.network.dto.DashboardPreviewRequestDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
@@ -440,6 +444,72 @@ class BotParityRepositoryImpl @Inject constructor(
         val rawItems = body.decisionItems
             ?: throw ParityFailureException("invalid_response", "응답에 decisionItems가 없습니다.")
         rawItems.map(AndroidParityMappers::mapDecision)
+    }
+
+    override suspend fun recordDashboardMetrics(
+        host: HostProfile,
+        botId: String,
+        metrics: List<BotDashboardMetricDraft>,
+    ): Result<List<BotDashboardMetric>> = guard.execute(host, write = true) { binding ->
+        val cleanBot = requireCleanId(botId, "봇")
+        if (metrics.isEmpty()) {
+            throw ParityFailureException("invalid_metrics_payload", "저장할 지표를 하나 이상 입력하세요.")
+        }
+        val inputs = metrics.map { draft ->
+            val metricId = draft.metricId.trim()
+            if (metricId.isEmpty()) {
+                throw ParityFailureException("invalid_metric_id", "지표 ID를 입력하세요.")
+            }
+            val value = draft.value
+            if (value != null && !value.isFinite()) {
+                throw ParityFailureException("invalid_metric_value", "지표 값은 유한한 숫자여야 합니다.")
+            }
+            DashboardMetricInputDto(
+                metricId = metricId,
+                label = draft.label.trim().ifBlank { metricId },
+                value = value,
+                unit = draft.unit.trim(),
+            )
+        }
+        val body = guard.unwrap(
+            api.recordMetrics(binding, cleanBot, DashboardMetricsRequestDto(metrics = inputs)),
+            "지표를 저장하지 못했습니다",
+        )
+        AndroidParityMappers.mapDashboardMetrics(body, cleanBot)
+    }
+
+    override suspend fun deleteDashboard(
+        host: HostProfile,
+        botId: String,
+    ): Result<BotDashboardSnapshot> = guard.execute(host, write = true) { binding ->
+        val cleanBot = requireCleanId(botId, "봇")
+        val receipt = guard.unwrap(
+            api.deleteDashboard(binding, cleanBot),
+            "대시보드를 삭제하지 못했습니다",
+        )
+        AndroidParityMappers.mapDashboardDeleteReceipt(receipt, cleanBot)
+        val refreshed = guard.unwrap(
+            api.dashboard(binding, cleanBot),
+            "삭제 후 대시보드를 불러오지 못했습니다",
+        )
+        AndroidParityMappers.mapDashboard(refreshed, cleanBot)
+    }
+
+    override suspend fun restoreDashboard(
+        host: HostProfile,
+        botId: String,
+    ): Result<BotDashboardSnapshot> = guard.execute(host, write = true) { binding ->
+        val cleanBot = requireCleanId(botId, "봇")
+        val receipt = guard.unwrap(
+            api.restoreDashboard(binding, cleanBot),
+            "대시보드를 복구하지 못했습니다",
+        )
+        AndroidParityMappers.mapDashboardRestoreReceipt(receipt, cleanBot)
+        val refreshed = guard.unwrap(
+            api.dashboard(binding, cleanBot),
+            "복구 후 대시보드를 불러오지 못했습니다",
+        )
+        AndroidParityMappers.mapDashboard(refreshed, cleanBot)
     }
 
     override suspend fun loadMemory(

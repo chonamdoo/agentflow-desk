@@ -209,6 +209,30 @@ data class BotDashboardDecisionDraft(
     val evidenceLinks: List<BotDashboardEvidence> = emptyList(),
 )
 
+@Immutable
+data class BotDashboardMetricDraft(
+    val metricId: String,
+    val label: String,
+    val value: Double? = null,
+    val unit: String = "",
+)
+
+@Immutable
+data class BotDashboardDeleteReceipt(
+    val ok: Boolean,
+    val botId: String,
+    val deletedAt: Long,
+    val canRestore: Boolean,
+)
+
+@Immutable
+data class BotDashboardRestoreReceipt(
+    val ok: Boolean,
+    val botId: String,
+    val restored: Boolean,
+    val confirmedVersion: Long,
+)
+
 sealed interface BotDashboardSnapshot {
     val botId: String
     val starterQuestions: List<BotDashboardStarterQuestion>

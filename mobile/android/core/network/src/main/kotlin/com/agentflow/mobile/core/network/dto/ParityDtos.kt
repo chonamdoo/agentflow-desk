@@ -258,6 +258,47 @@ data class DashboardDecisionsResponseDto(
 )
 
 @Serializable
+data class DashboardMetricInputDto(
+    val metricId: String,
+    val label: String? = null,
+    val value: Double? = null,
+    val unit: String? = null,
+    val staleAfterSec: Long? = null,
+    val diagnostic: String? = null,
+)
+
+@Serializable
+data class DashboardMetricsRequestDto(
+    val metrics: List<DashboardMetricInputDto>,
+)
+
+@Serializable
+data class DashboardMetricsResponseDto(
+    val botId: String? = null,
+    val metrics: List<DashboardMetricDto>? = null,
+    val deduplicatedEvents: Long? = null,
+    val freshness: String? = null,
+    val stale: Boolean? = null,
+)
+
+@Serializable
+data class DashboardDeleteResponseDto(
+    val ok: Boolean? = null,
+    val botId: String? = null,
+    val state: String? = null,
+    val deletedAt: Long? = null,
+    val canRestore: Boolean? = null,
+)
+
+@Serializable
+data class DashboardRestoreResponseDto(
+    val ok: Boolean? = null,
+    val botId: String? = null,
+    val restored: Boolean? = null,
+    val confirmedVersion: Long? = null,
+)
+
+@Serializable
 data class MemoryNoteDto(
     val botId: String? = null,
     val noteId: String? = null,

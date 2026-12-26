@@ -1531,6 +1531,11 @@ fun AgentFlowAppShell(
                     LaunchedEffect(activeHost, key.botId) {
                         botParityViewModel.bind(activeHost, key.botId)
                     }
+                    LaunchedEffect(activeHost, key.botId, snapshot?.estop?.active) {
+                        botParityViewModel.updateDashboardGuards(
+                            estopActive = snapshot?.estop?.active == true,
+                        )
+                    }
                     LaunchedEffect(key.botId, checklistBlockIds) {
                         botParityViewModel.syncChecklistBlockIds(checklistBlockIds)
                     }
@@ -1593,6 +1598,21 @@ fun AgentFlowAppShell(
                                     onPageVisible = botParityViewModel::pageVisible,
                                     onRevokePage = botParityViewModel::revokePage,
                                     onConfirmDashboard = { sha -> botParityViewModel.confirmDashboard(sha) },
+                                    onPreviewDashboard = { goal, milestoneTitle ->
+                                        botParityViewModel.previewDashboard(
+                                            goal = goal,
+                                            milestones = listOf(
+                                                com.agentflow.mobile.core.model.BotDashboardMilestoneDraft(
+                                                    milestoneId = "ms-1",
+                                                    title = milestoneTitle,
+                                                    status = "planned",
+                                                ),
+                                            ),
+                                        )
+                                    },
+                                    onRecordMetric = botParityViewModel::recordMetric,
+                                    onDeleteDashboard = botParityViewModel::deleteDashboard,
+                                    onRestoreDashboard = botParityViewModel::restoreDashboard,
                                     onConfirmDecision = botParityViewModel::confirmDecision,
                                     onEditMemoryDraft = botParityViewModel::editMemoryDraft,
                                     onSaveMemoryDraft = botParityViewModel::saveMemoryDraft,

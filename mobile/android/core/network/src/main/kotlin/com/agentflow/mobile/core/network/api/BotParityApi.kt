@@ -10,9 +10,13 @@ import com.agentflow.mobile.core.network.dto.DashboardConfirmReceiptDto
 import com.agentflow.mobile.core.network.dto.DashboardConfirmRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardDecisionsRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardDecisionsResponseDto
+import com.agentflow.mobile.core.network.dto.DashboardDeleteResponseDto
+import com.agentflow.mobile.core.network.dto.DashboardMetricsRequestDto
+import com.agentflow.mobile.core.network.dto.DashboardMetricsResponseDto
 import com.agentflow.mobile.core.network.dto.DashboardPreviewRequestDto
 import com.agentflow.mobile.core.network.dto.DashboardPreviewResponseDto
 import com.agentflow.mobile.core.network.dto.DashboardResponseDto
+import com.agentflow.mobile.core.network.dto.DashboardRestoreResponseDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
 import com.agentflow.mobile.core.network.dto.MemoryApproveRequestDto
 import com.agentflow.mobile.core.network.dto.MemoryCreateRequestDto
@@ -130,6 +134,27 @@ interface BotParityApi {
         @Path("id") id: String,
         @Body request: DashboardDecisionsRequestDto,
     ): Response<DashboardDecisionsResponseDto>
+
+    @POST("/api/bots/{id}/dashboard/metrics")
+    suspend fun recordMetrics(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+        @Body request: DashboardMetricsRequestDto,
+    ): Response<DashboardMetricsResponseDto>
+
+    @POST("/api/bots/{id}/dashboard/delete")
+    suspend fun deleteDashboard(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+        @Body request: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<DashboardDeleteResponseDto>
+
+    @POST("/api/bots/{id}/dashboard/restore")
+    suspend fun restoreDashboard(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+        @Body request: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<DashboardRestoreResponseDto>
 
     @GET("/api/bots/{id}/memory")
     suspend fun memory(
