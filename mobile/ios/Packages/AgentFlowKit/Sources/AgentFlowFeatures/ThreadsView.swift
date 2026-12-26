@@ -1510,13 +1510,13 @@ public struct BotLiveRunView: View {
                 if let started = runStartedAt {
                     finishedElapsedSeconds = max(0.1, Date().timeIntervalSince(started))
                 }
-                if DevicePreferences.readAloud(),
-                   let last = viewModel.sessionState.messages.last?.text {
-                    SpeechReader.shared.speak(last)
-                }
                 onRefreshMessages?()
             }
         }
+        .modifier(ReadFinishedAnswers(moment: .bot(
+            hostId: hostId, botId: botId, conversationId: activeConversationId, messages: chatMessages,
+            sending: sending, terminal: state.lastTerminalBotChatMessage
+        )))
         .task(id: state.botChatRevision) {
             guard state.botChatRevision > 0 else { return }
             try? await Task.sleep(for: .milliseconds(80))
