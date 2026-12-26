@@ -374,7 +374,7 @@ class RoomThreadViewModel @Inject constructor(
             val error = result.exceptionOrNull()?.message?.let(::formatUserFacingNetworkError)
             val next = RoomThreadReducer.sendFailed(mutableState.value, error.orEmpty(), context.roomId)
             if (next.roomId == context.roomId) {
-                val clearedHeld = if (result.isSuccess) next.heldExecutions.toPersistentMap().remove(record.id) else next.heldExecutions
+                val clearedHeld = if (result.isSuccess) next.heldExecutions.toPersistentMap().removing(record.id) else next.heldExecutions
                 mutableState.value = next.copy(
                     errorMessage = error,
                     pending = if (result.isSuccess) null else record,
@@ -400,7 +400,7 @@ class RoomThreadViewModel @Inject constructor(
         val epoch = connection
         val attachments = submission?.attachments.orEmpty()
         val sentIds = attachments.mapTo(mutableSetOf()) { it.id }
-        val clearedHeld = if (retry != null) current.heldExecutions.toPersistentMap().remove(retry.id) else current.heldExecutions
+        val clearedHeld = if (retry != null) current.heldExecutions.toPersistentMap().removing(retry.id) else current.heldExecutions
         mutableState.value = RoomThreadReducer.sendStarted(current.copy(heldExecutions = clearedHeld), attachments.size, roomId)
         viewModelScope.launch {
             val result = when {
@@ -436,7 +436,7 @@ class RoomThreadViewModel @Inject constructor(
                                 HeldExecutionState.Resumable(resumableToken),
                             )
                         } else {
-                            next.heldExecutions.toPersistentMap().remove(error.pending.id)
+                            next.heldExecutions.toPersistentMap().removing(error.pending.id)
                         }
                         next = next.copy(pending = error.pending, heldExecutions = nextHeld)
                     }
@@ -444,7 +444,7 @@ class RoomThreadViewModel @Inject constructor(
                 }
             } else {
                 if (next.roomId == roomId) {
-                    val cleanedHeld = if (retry != null) next.heldExecutions.toPersistentMap().remove(retry.id) else next.heldExecutions
+                    val cleanedHeld = if (retry != null) next.heldExecutions.toPersistentMap().removing(retry.id) else next.heldExecutions
                     next = next.copy(pending = null, heldExecutions = cleanedHeld)
                 }
                 mutatedChannel.trySend(roomId)

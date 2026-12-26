@@ -1136,6 +1136,221 @@ final class PhoneActionsRealServerTests: XCTestCase {
             XCTAssertEqual(matchingMessages.count, 1)
         }
     }
+
+    func testSideChatPmForwardInboxResolveRetryAndRoomTurnSeqAgainstRealServer() async throws {
+        let serverHandle = try startServer()
+        let desk = Desk(serverHandle)
+        let liveDesk = LiveDesk(baseURL: serverHandle.baseURL, token: serverHandle.token, homeDir: serverHandle.homeDir)
+        do {
+            _ = try await owner(desk, "POST", "/api/setup/complete", [:])
+            let projectDir = serverHandle.homeDir.appendingPathComponent("proj-i3371-real", isDirectory: true)
+            try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+            let project = try await owner(desk, "POST", "/api/projects", [
+                "name": "실서버 신규 경로 검증",
+                "path": projectDir.path
+            ])
+            let projectId = try XCTUnwrap(
+                (project["project"] as? [String: Any])?["id"] as? String ?? project["id"] as? String
+            )
+            let createdSession = try await owner(desk, "POST", "/api/sessions", [
+                "projectId": projectId,
+                "cwd": projectDir.path,
+                "title": "원본 세션",
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "supervised"
+            ])
+            let sessionId = try XCTUnwrap(
+                (createdSession["session"] as? [String: Any])?["id"] as? String ?? createdSession["id"] as? String
+            )
+
+            let phone = try await pair(desk, scope: .standard)
+            let viewer = try await pair(desk, scope: .readonly)
+            let repo = phone.repository
+            let viewerRepo = viewer.repository
+            let surfaces = LiveSurfaceRepository(apiClient: phone.api, profileStore: phone.profiles, approvals: repo)
+            let viewerSurfaces = LiveSurfaceRepository(apiClient: viewer.api, profileStore: viewer.profiles, approvals: viewerRepo)
+
+            let capabilities = try await repo.fetchServerCapabilities()
+            XCTAssertTrue(capabilities.supportsSideChat)
+
+            let sideChat = try await repo.createSideChat(
+                sessionId: sessionId,
+                turnId: nil,
+                question: "이 부분만 따로 확인해 주세요"
+            )
+            XCTAssertTrue(sideChat.isSideChat)
+            XCTAssertNotEqual(sideChat.id, sessionId)
+
+            let nestedCode = try await refusalCode {
+                _ = try await repo.createSideChat(
+                    sessionId: sideChat.id,
+                    turnId: nil,
+                    question: "중첩 곁가지 질문"
+                )
+            }
+            XCTAssertNotNil(nestedCode)
+
+            let readonlySideChatClientCode = try await refusalCode {
+                _ = try await viewerRepo.createSideChat(
+                    sessionId: sessionId,
+                    turnId: nil,
+                    question: "읽기 전용 질문"
+                )
+            }
+            XCTAssertEqual(readonlySideChatClientCode, "mobile_readonly")
+            let readonlySideChatStatus = try await status(
+                desk,
+                "POST",
+                "/api/sessions/\(sessionId)/side-chat",
+                token: viewer.token,
+                ["question": "읽기 전용 질문"]
+            )
+            XCTAssertEqual(readonlySideChatStatus, 403)
+
+            let pmStatus = try await repo.sendProjectPmMessage(
+                projectId: projectId,
+                text: "대화에서 전달한 요약입니다."
+            )
+            XCTAssertFalse(pmStatus.isEmpty)
+
+            let readonlyPmClientCode = try await refusalCode {
+                _ = try await viewerRepo.sendProjectPmMessage(
+                    projectId: projectId,
+                    text: "읽기 전용 전달"
+                )
+            }
+            XCTAssertEqual(readonlyPmClientCode, "mobile_readonly")
+            let readonlyPmStatus = try await status(
+                desk,
+                "POST",
+                "/api/orchestration/projects/\(projectId)/pm/messages",
+                token: viewer.token,
+                ["input": ["text": "읽기 전용 전달", "attachments": []], "whenBusy": "queue"]
+            )
+            XCTAssertEqual(readonlyPmStatus, 403)
+
+            let ordinaryId = "inb-i3371-action-1"
+            let wreqId = "wreq-i3371-protected-1"
+            let afId = "af:p1:card-1:attach_stalled"
+            _ = try liveDesk.sql(
+                "INSERT INTO inbox_items (id, kind, status, priority, notify, title, project_id, attempts, created_at, updated_at) "
+                    + "VALUES "
+                    + "('\(ordinaryId)', 'error', 'open', 'normal', 'badge', '재시도 가능한 알림', '\(projectId)', 0, '2026-12-26T00:00:00Z', '2026-12-26T00:00:00Z'), "
+                    + "('\(wreqId)', 'info', 'open', 'normal', 'badge', '보호된 작업 요청 알림', '\(projectId)', 0, '2026-12-26T00:00:01Z', '2026-12-26T00:00:01Z')"
+            )
+
+            try await surfaces.retryNotification(id: ordinaryId)
+            let retriedRow = try liveDesk.sql(
+                "SELECT status || ':' || attempts FROM inbox_items WHERE id = '\(ordinaryId)'"
+            )
+            XCTAssertEqual(retriedRow, "open:1")
+
+            try await surfaces.resolveNotification(id: ordinaryId)
+            let resolvedStatus = try liveDesk.sql(
+                "SELECT status FROM inbox_items WHERE id = '\(ordinaryId)'"
+            )
+            XCTAssertEqual(resolvedStatus, "resolved")
+            let openNotifications = try await surfaces.fetchNotifications()
+            XCTAssertFalse(openNotifications.contains { $0.id == ordinaryId })
+
+            let afResolveCode = try await refusalCode {
+                try await surfaces.resolveNotification(id: afId)
+            }
+            XCTAssertEqual(afResolveCode, "af_inbox_read_only")
+
+            let wreqResolveCode = try await refusalCode {
+                try await surfaces.resolveNotification(id: wreqId)
+            }
+            XCTAssertNotNil(wreqResolveCode)
+
+            let wreqRetryCode = try await refusalCode {
+                try await surfaces.retryNotification(id: wreqId)
+            }
+            XCTAssertNotNil(wreqRetryCode)
+
+            let readonlyResolveClientCode = try await refusalCode {
+                try await viewerSurfaces.resolveNotification(id: ordinaryId)
+            }
+            XCTAssertEqual(readonlyResolveClientCode, "mobile_readonly")
+            let readonlyRetryClientCode = try await refusalCode {
+                try await viewerSurfaces.retryNotification(id: ordinaryId)
+            }
+            XCTAssertEqual(readonlyRetryClientCode, "mobile_readonly")
+            let readonlyResolveStatus = try await status(
+                desk, "POST", "/api/inbox/\(ordinaryId)/resolve", token: viewer.token, ["status": "resolved"]
+            )
+            XCTAssertEqual(readonlyResolveStatus, 403)
+            let readonlyRetryStatus = try await status(
+                desk, "POST", "/api/inbox/\(ordinaryId)/retry", token: viewer.token, [:]
+            )
+            XCTAssertEqual(readonlyRetryStatus, 403)
+
+            let botA = try await liveDesk.makeBot("i3371-alpha")
+            let botB = try await liveDesk.makeBot("i3371-beta")
+            let botC = try await liveDesk.makeBot("i3371-gamma")
+            let createdRoom = try await repo.createRoom(
+                name: "동시 편집 방",
+                mode: "coordinator",
+                botIds: [botA, botB],
+                maxHops: 4,
+                coordinatorBotId: botA,
+                starterPrompt: nil
+            )
+            let snapshotTurnSeq = createdRoom.turnSeq
+
+            let updatedRoom = try await repo.updateRoom(
+                roomId: createdRoom.id,
+                name: "동시 편집 방 v2",
+                botIds: [botA, botB, botC],
+                mode: "pipeline",
+                maxHops: 4,
+                coordinatorBotId: botA,
+                turnSeq: snapshotTurnSeq
+            )
+            XCTAssertEqual(updatedRoom.name, "동시 편집 방 v2")
+            XCTAssertEqual(Set(updatedRoom.members), Set([botA, botB, botC]))
+            XCTAssertEqual(updatedRoom.turnSeq, snapshotTurnSeq + 1)
+
+            let staleTurnSeqCode = try await refusalCode {
+                _ = try await repo.updateRoom(
+                    roomId: createdRoom.id,
+                    name: "옛 초안 덮어쓰기",
+                    botIds: [botA, botB],
+                    mode: "coordinator",
+                    maxHops: 4,
+                    coordinatorBotId: botA,
+                    turnSeq: snapshotTurnSeq
+                )
+            }
+            XCTAssertEqual(staleTurnSeqCode, "turn_seq_conflict")
+
+            let readonlyRoomClientCode = try await refusalCode {
+                _ = try await viewerRepo.updateRoom(
+                    roomId: createdRoom.id,
+                    name: "읽기 전용 수정",
+                    botIds: [botA, botB],
+                    mode: "coordinator",
+                    maxHops: 4,
+                    coordinatorBotId: botA,
+                    turnSeq: updatedRoom.turnSeq
+                )
+            }
+            XCTAssertEqual(readonlyRoomClientCode, "mobile_readonly")
+            let readonlyRoomStatus = try await status(
+                desk,
+                "PATCH",
+                "/api/bots/rooms/\(createdRoom.id)",
+                token: viewer.token,
+                ["name": "읽기 전용 수정", "members": [botA, botB], "mode": "coordinator", "turnSeq": updatedRoom.turnSeq]
+            )
+            XCTAssertEqual(readonlyRoomStatus, 403)
+        } catch {
+            await serverHandle.stop()
+            throw error
+        }
+        await serverHandle.stop()
+    }
 }
 
 private final class ClientMessageDropURLProtocol: URLProtocol, @unchecked Sendable {

@@ -1433,3 +1433,46 @@ fn ensure_work_items_schema_leaves_connection_clean_after_lock_and_nested_failur
     drop(conn2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn corrupted_done_report_columns_isolate_to_none_without_failing_list() {
+    let db = open_test_db();
+    let sid = seed_session(&db);
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO session_work_items
+             (id, session_id, project_id, origin_turn_seq, title, assignee, depends_on_json, verbatim_constraint, status, evidence_ref, done_report_evidence, done_report_at, revision, pinned, human_protected, last_editor, ai_edit_allowed, last_human_edit_at, created_at, updated_at)
+             VALUES
+             ('wi-valid', ?1, NULL, 1, 'Valid report', NULL, '[]', NULL, 'in_progress', NULL, 'cargo test ok', '2026-12-27T00:00:00Z', 1, 0, 0, 'agent', 1, NULL, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z'),
+             ('wi-blob', ?1, NULL, 2, 'Blob evidence', NULL, '[]', NULL, 'in_progress', NULL, X'000102', '2026-12-27T00:00:00Z', 1, 0, 0, 'agent', 1, NULL, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z'),
+             ('wi-bad-utf8', ?1, NULL, 3, 'Invalid utf8', NULL, '[]', NULL, 'in_progress', NULL, CAST(X'FFFE' AS TEXT), '2026-12-27T00:00:00Z', 1, 0, 0, 'agent', 1, NULL, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z'),
+             ('wi-blob-at', ?1, NULL, 4, 'Blob timestamp', NULL, '[]', NULL, 'in_progress', NULL, 'proof', X'01020304', 1, 0, 0, 'agent', 1, NULL, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z'),
+             ('wi-null-at', ?1, NULL, 5, 'Null timestamp', NULL, '[]', NULL, 'in_progress', NULL, 'proof', NULL, 1, 0, 0, 'agent', 1, NULL, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+            [&sid],
+        )
+        .map_err(DbError::from)?;
+        Ok(())
+    })
+    .expect("seed corrupted done_report rows");
+
+    let items = db
+        .list_session_work_items(&sid)
+        .expect("list survives corrupted columns");
+    assert_eq!(items.len(), 5);
+    let by_id = |id: &str| {
+        items
+            .iter()
+            .find(|item| item.id == id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+    };
+    assert_eq!(
+        by_id("wi-valid")
+            .done_report
+            .as_ref()
+            .map(|r| (r.evidence.as_str(), r.reported_at.as_str())),
+        Some(("cargo test ok", "2026-12-27T00:00:00Z"))
+    );
+    for id in ["wi-blob", "wi-bad-utf8", "wi-blob-at", "wi-null-at"] {
+        assert_eq!(by_id(id).done_report, None, "expected None for {id}");
+    }
+}

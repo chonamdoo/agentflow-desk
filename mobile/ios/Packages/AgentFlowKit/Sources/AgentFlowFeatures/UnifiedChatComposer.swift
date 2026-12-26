@@ -289,6 +289,8 @@ struct UnifiedChatComposer: View {
     let isSending: Bool
     let canSend: Bool
     let isInputDisabled: Bool
+    let isSessionArchived: Bool
+    let isDisconnected: Bool
     let isRunning: Bool
     let isStopping: Bool
     let onStop: (() -> Void)?
@@ -324,6 +326,8 @@ struct UnifiedChatComposer: View {
         isSending: Bool,
         canSend: Bool,
         isInputDisabled: Bool = false,
+        isSessionArchived: Bool = false,
+        isDisconnected: Bool = false,
         isRunning: Bool = false,
         isStopping: Bool = false,
         onStop: (() -> Void)? = nil,
@@ -358,6 +362,8 @@ struct UnifiedChatComposer: View {
         self.isSending = isSending
         self.canSend = canSend
         self.isInputDisabled = isInputDisabled
+        self.isSessionArchived = isSessionArchived
+        self.isDisconnected = isDisconnected
         self.isRunning = isRunning
         self.isStopping = isStopping
         self.onStop = onStop
@@ -1066,14 +1072,24 @@ struct UnifiedChatComposer: View {
             if let usageSource {
                 ComposerPermissionRow(source: usageSource)
                 if let scope = usageScope {
+                    let effectiveCanMutate = usageSource.canMutateCompaction && !isSessionArchived && !isDisconnected
+                    let effectiveDisabledReason: String? = {
+                        if isDisconnected {
+                            return "Desk에 연결되어 있지 않아 조회만 가능합니다."
+                        }
+                        if isSessionArchived {
+                            return "보관한 대화에서는 압축 설정과 수동 압축을 실행할 수 없습니다."
+                        }
+                        return usageSource.mutationDisabledReason
+                    }()
                     ComposerUsageButton(
                         repository: usageSource.repository,
                         compactionRepository: usageSource.compactionRepository,
                         scope: scope,
                         busy: isRunning || isSending,
                         state: $usageState,
-                        canMutate: usageSource.canMutateCompaction,
-                        mutationDisabledReason: usageSource.mutationDisabledReason
+                        canMutate: effectiveCanMutate,
+                        mutationDisabledReason: effectiveDisabledReason
                     )
                     .id(scope)
                     .padding(.horizontal, AgentFlowSpace.u3)

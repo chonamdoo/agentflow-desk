@@ -430,6 +430,26 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         maxHops: Int?,
         coordinatorBotId: String?
     ) async throws -> RoomSummary {
+        try await updateRoom(
+            roomId: roomId,
+            name: name,
+            botIds: botIds,
+            mode: mode,
+            maxHops: maxHops,
+            coordinatorBotId: coordinatorBotId,
+            turnSeq: nil
+        )
+    }
+
+    public func updateRoom(
+        roomId: String,
+        name: String?,
+        botIds: [String]?,
+        mode: String?,
+        maxHops: Int?,
+        coordinatorBotId: String?,
+        turnSeq: Int?
+    ) async throws -> RoomSummary {
         let (profile, token) = try await activeContext()
         if profile.scope == .readonly {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화를 수정할 수 없습니다.")
@@ -443,7 +463,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 botIds: botIds,
                 mode: mode,
                 maxHops: maxHops,
-                coordinatorBotId: coordinatorBotId
+                coordinatorBotId: coordinatorBotId,
+                turnSeq: turnSeq
             ),
             bearerToken: token
         )
@@ -1596,33 +1617,69 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             guard !approval.needsRunScreen else {
                 throw DomainError.serverRefused(code: "af_action_missing", message: UserFacingCopy.runApprovalNeedsRunScreen)
             }
-            let encodedId = try encodedSegment(approval.id, field: "approvalId")
             let mappedDecision: String
+            let expectedStatus: String
             switch decision {
             case .approve:
                 mappedDecision = "allow_once"
+                expectedStatus = "resolved"
             case .deny:
                 mappedDecision = "deny"
+                expectedStatus = "dismissed"
+            }
+            let cleanedReason = decision == .deny ? Self.cleanedReason(denialReason) : nil
+            let responsePayload = RuntimeApprovalResponseDTO(
+                kind: "approval",
+                decision: mappedDecision,
+                decidedBy: "user",
+                message: cleanedReason
+            )
+            struct SessionRespondApprovalRequestDTO: Encodable, Sendable {
+                let requestId: String
+                let response: RuntimeApprovalResponseDTO
+            }
+            struct SessionRespondApprovalResponseDTO: Decodable, Sendable {
+                let ok: Bool?
+                let status: String?
             }
             do {
+                if let sessionId = approval.inboxSessionId,
+                   !sessionId.isEmpty,
+                   let requestId = approval.inboxRequestId,
+                   !requestId.isEmpty {
+                    let encodedSession = try encodedSegment(sessionId, field: "sessionId")
+                    let response: SessionRespondApprovalResponseDTO = try await apiClient.post(
+                        baseURL: profile.baseURL,
+                        path: "/api/sessions/\(encodedSession)/respond",
+                        body: SessionRespondApprovalRequestDTO(
+                            requestId: requestId,
+                            response: responsePayload
+                        ),
+                        bearerToken: token
+                    )
+                    let accepted = response.status == expectedStatus || (response.status == nil && response.ok == true)
+                    return ApprovalOutcome(
+                        approvalId: approval.id,
+                        decision: decision,
+                        acceptedByServer: accepted,
+                        refusalCode: nil,
+                        message: "Resolved on Desk; awaiting next authoritative snapshot."
+                    )
+                }
+                let encodedId = try encodedSegment(approval.id, field: "approvalId")
                 let response: ResolveInboxResponseDTO = try await apiClient.post(
                     baseURL: profile.baseURL,
                     path: "/api/inbox/\(encodedId)/resolve",
                     body: ResolveInboxRequestDTO(
-                        response: RuntimeApprovalResponseDTO(
-                            kind: "approval",
-                            decision: mappedDecision,
-                            decidedBy: "user",
-                            message: decision == .deny ? denialReason : nil
-                        ),
-                        status: "resolved"
+                        response: responsePayload,
+                        status: expectedStatus
                     ),
                     bearerToken: token
                 )
                 return ApprovalOutcome(
                     approvalId: approval.id,
                     decision: decision,
-                    acceptedByServer: response.status == "resolved" || response.id != nil,
+                    acceptedByServer: response.status == expectedStatus || (response.status == nil && response.id != nil),
                     refusalCode: nil,
                     message: "Resolved on Nara; awaiting next authoritative snapshot."
                 )
@@ -2150,6 +2207,79 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         default:
             return .unknown
         }
+    }
+
+    public func createSideChat(
+        sessionId: String,
+        turnId: String?,
+        question: String?
+    ) async throws -> ProjectSessionSummary {
+        struct SideChatRequestDTO: Encodable, Sendable {
+            let turnId: String?
+            let question: String?
+        }
+        struct SideChatResponseDTO: Decodable, Sendable {
+            let sessionId: String?
+            let session: SnapshotResponseDTO.SessionDTO?
+        }
+        let (profile, token) = try await activeContext()
+        guard profile.scope == .standard else {
+            throw DomainError.serverRefused(
+                code: "mobile_readonly",
+                message: "보기 전용으로 연결된 기기에서는 곁가지 질문을 시작할 수 없습니다."
+            )
+        }
+        let encodedSession = try encodedSegment(sessionId, field: "sessionId")
+        let cleanTurnId = turnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanQuestion = question?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let response: SideChatResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/sessions/\(encodedSession)/side-chat",
+            body: SideChatRequestDTO(
+                turnId: (cleanTurnId?.isEmpty == false) ? cleanTurnId : nil,
+                question: (cleanQuestion?.isEmpty == false) ? cleanQuestion : nil
+            ),
+            bearerToken: token
+        )
+        if let sessionDto = response.session {
+            return DtoMapper.mapProjectSession(sessionDto)
+        }
+        if let newId = response.sessionId, !newId.isEmpty {
+            return ProjectSessionSummary(id: newId, projectId: "", title: "곁가지 질문", status: "idle", isSideChat: true)
+        }
+        throw DomainError.serverRefused(code: "invalid_response", message: "곁가지 대화 정보를 받지 못했습니다.")
+    }
+
+    public func sendProjectPmMessage(projectId: String, text: String) async throws -> String {
+        struct PmMessageRequestDTO: Encodable, Sendable {
+            let input: OrchestratorInput
+            let whenBusy: String
+        }
+        struct PmMessageResponseDTO: Decodable, Sendable {
+            let status: String?
+        }
+        let (profile, token) = try await activeContext()
+        guard profile.scope == .standard else {
+            throw DomainError.serverRefused(
+                code: "mobile_readonly",
+                message: "보기 전용으로 연결된 기기에서는 PM에게 전달할 수 없습니다."
+            )
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw DomainError.invalidInput("전달할 내용이 없습니다.")
+        }
+        let encodedProject = try encodedSegment(projectId, field: "projectId")
+        let response: PmMessageResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/orchestration/projects/\(encodedProject)/pm/messages",
+            body: PmMessageRequestDTO(
+                input: OrchestratorInput(text: trimmed, attachments: []),
+                whenBusy: "queue"
+            ),
+            bearerToken: token
+        )
+        return response.status ?? "queued"
     }
 
     public func fetchIssues(projectId: String) async throws -> [IssueSummary] {

@@ -19,6 +19,13 @@ pub fn is_terminal_work_item_status(status: &str) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SessionWorkItemDoneReport {
+    pub evidence: String,
+    pub reported_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionWorkItemRecord {
     pub id: String,
     pub session_id: String,
@@ -32,6 +39,8 @@ pub struct SessionWorkItemRecord {
     pub verbatim_constraint: Option<String>,
     pub status: String,
     pub evidence_ref: Option<String>,
+    #[serde(default)]
+    pub done_report: Option<SessionWorkItemDoneReport>,
     #[serde(default = "default_work_item_revision")]
     pub revision: i64,
     pub created_at: String,

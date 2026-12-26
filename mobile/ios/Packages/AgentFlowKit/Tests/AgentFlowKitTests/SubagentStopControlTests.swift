@@ -1402,4 +1402,42 @@ final class SubagentStopControlTests: XCTestCase {
         XCTAssertEqual(seen[2].event, .resync(sessionId: "sess-inval"))
         XCTAssertEqual(seen[2].connId, "wsc_cccccccccccccccccccccccccccccccc")
     }
+
+    func testStaleStopResponseWithOldControlIdDoesNotOverwriteNewStoppingPhase() {
+        let reducer = ProjectSessionReducer()
+        let session = makeRunningSession(id: "sess-a")
+        let child1 = makeControllableChild(id: "item-1", childThreadId: "child-1", controlId: "ctrl-1")
+        let child2 = makeControllableChild(id: "item-1", childThreadId: "child-1", controlId: "ctrl-2")
+
+        var state = reducer.reduce(state: ProjectSessionState(), intent: .open(sessionId: "sess-a", projectName: "desk", cachedSession: session)).state
+        state = reducer.reduce(state: state, intent: .loaded(ProjectSessionDetail(session: session, observedSubagents: [child1]), generation: state.loadGeneration)).state
+        state = reducer.reduce(state: state, intent: .stopSubagent(itemId: "item-1", sessionScope: .standard)).state
+        XCTAssertEqual(state.subagentStopPhases["item-1"], .stopping(controlId: "ctrl-1"))
+
+        let switched = reducer.reduce(state: state, intent: .open(sessionId: "sess-b", projectName: "desk", cachedSession: makeRunningSession(id: "sess-b")))
+        XCTAssertTrue(switched.effects.contains(.cancelPendingStopSubagents))
+
+        state = reducer.reduce(state: switched.state, intent: .open(sessionId: "sess-a", projectName: "desk", cachedSession: session)).state
+        state = reducer.reduce(state: state, intent: .loaded(ProjectSessionDetail(session: session, observedSubagents: [child2]), generation: state.loadGeneration)).state
+        state = reducer.reduce(state: state, intent: .stopSubagent(itemId: "item-1", sessionScope: .standard)).state
+        XCTAssertEqual(state.subagentStopPhases["item-1"], .stopping(controlId: "ctrl-2"))
+
+        let afterStaleAccept = reducer.reduce(
+            state: state,
+            intent: .subagentStopAccepted(sessionId: "sess-a", itemId: "item-1", controlId: "ctrl-1", status: .requested)
+        ).state
+        XCTAssertEqual(afterStaleAccept.subagentStopPhases["item-1"], .stopping(controlId: "ctrl-2"))
+
+        let afterStaleFail = reducer.reduce(
+            state: afterStaleAccept,
+            intent: .subagentStopFailed(sessionId: "sess-a", itemId: "item-1", controlId: "ctrl-1", code: "subagent_stale", message: "stale")
+        ).state
+        XCTAssertEqual(afterStaleFail.subagentStopPhases["item-1"], .stopping(controlId: "ctrl-2"))
+
+        let afterCurrentAccept = reducer.reduce(
+            state: afterStaleFail,
+            intent: .subagentStopAccepted(sessionId: "sess-a", itemId: "item-1", controlId: "ctrl-2", status: .requested)
+        ).state
+        XCTAssertEqual(afterCurrentAccept.subagentStopPhases["item-1"], .requested)
+    }
 }

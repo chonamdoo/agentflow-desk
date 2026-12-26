@@ -690,7 +690,8 @@ final class LiveRepositoryContractTests: XCTestCase {
             let url = try XCTUnwrap(request.url)
             let bodyData = self.readBody(request)
             let decoded = try XCTUnwrap(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
-            XCTAssertEqual(decoded["status"] as? String, "resolved")
+            XCTAssertEqual(url.path, "/api/sessions/sess-1/respond")
+            XCTAssertEqual(decoded["requestId"] as? String, "req-1")
             let responseObj = try XCTUnwrap(decoded["response"] as? [String: Any])
             XCTAssertEqual(responseObj["kind"] as? String, "approval")
             XCTAssertEqual(responseObj["decision"] as? String, "allow_once")
@@ -699,10 +700,10 @@ final class LiveRepositoryContractTests: XCTestCase {
             let response = try XCTUnwrap(
                 HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])
             )
-            return (response, Data(#"{"id":"inb-1","status":"resolved"}"#.utf8))
+            return (response, Data(#"{"ok":true,"status":"resolved"}"#.utf8))
         }
 
-        let inboxApproval = ApprovalRequest(
+        let sessionInboxApproval = ApprovalRequest(
             id: "inb-1",
             source: .decisionInbox,
             botId: "proj-1",
@@ -719,25 +720,28 @@ final class LiveRepositoryContractTests: XCTestCase {
             tainted: false,
             policyEpoch: 1,
             createdAt: Date(),
-            expiresAt: Date().addingTimeInterval(300)
+            expiresAt: Date().addingTimeInterval(300),
+            inboxSessionId: "sess-1",
+            inboxRequestId: "req-1"
         )
 
         let outcome = try await repo.submitApprovalDecision(
-            approval: inboxApproval,
+            approval: sessionInboxApproval,
             decision: .approve,
             biometricAttested: false
         )
         XCTAssertTrue(outcome.acceptedByServer)
         XCTAssertEqual(
             MockDeskURLProtocol.recordedRequests().compactMap { $0.url?.path },
-            ["/api/inbox/inb-1/resolve"]
+            ["/api/sessions/sess-1/respond"]
         )
 
         MockDeskURLProtocol.configure { request in
             let url = try XCTUnwrap(request.url)
             let bodyData = self.readBody(request)
             let decoded = try XCTUnwrap(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
-            XCTAssertEqual(decoded["status"] as? String, "resolved")
+            XCTAssertEqual(url.path, "/api/sessions/sess-1/respond")
+            XCTAssertEqual(decoded["requestId"] as? String, "req-1")
             let responseObj = try XCTUnwrap(decoded["response"] as? [String: Any])
             XCTAssertEqual(responseObj["kind"] as? String, "approval")
             XCTAssertEqual(responseObj["decision"] as? String, "deny")
@@ -747,11 +751,11 @@ final class LiveRepositoryContractTests: XCTestCase {
             let response = try XCTUnwrap(
                 HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])
             )
-            return (response, Data(#"{"id":"inb-1","status":"resolved"}"#.utf8))
+            return (response, Data(#"{"ok":true,"status":"dismissed"}"#.utf8))
         }
 
         let denyOutcome = try await repo.submitApprovalDecision(
-            approval: inboxApproval,
+            approval: sessionInboxApproval,
             decision: .deny,
             biometricAttested: false,
             denialReason: "Not needed"
@@ -759,7 +763,53 @@ final class LiveRepositoryContractTests: XCTestCase {
         XCTAssertTrue(denyOutcome.acceptedByServer)
         XCTAssertEqual(
             MockDeskURLProtocol.recordedRequests().compactMap { $0.url?.path },
-            ["/api/inbox/inb-1/resolve"]
+            ["/api/sessions/sess-1/respond"]
+        )
+
+        let fallbackInboxApproval = ApprovalRequest(
+            id: "inb-fallback",
+            source: .decisionInbox,
+            botId: "proj-1",
+            botName: "Desk Inbox",
+            runId: "inb-fallback",
+            actionId: "inb-fallback",
+            actionClass: .writeLocal,
+            title: "Allow fallback",
+            authorityTool: "inbox.approval",
+            authorityTarget: "proj-1",
+            payloadSha256: "inb-fallback",
+            botExplanation: "Run command",
+            reversible: true,
+            tainted: false,
+            policyEpoch: 1,
+            createdAt: Date(),
+            expiresAt: Date().addingTimeInterval(300)
+        )
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let bodyData = self.readBody(request)
+            let decoded = try XCTUnwrap(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            XCTAssertEqual(decoded["status"] as? String, "dismissed")
+            let responseObj = try XCTUnwrap(decoded["response"] as? [String: Any])
+            XCTAssertEqual(responseObj["decision"] as? String, "deny")
+
+            let response = try XCTUnwrap(
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])
+            )
+            return (response, Data(#"{"id":"inb-fallback","status":"dismissed"}"#.utf8))
+        }
+
+        let fallbackDenyOutcome = try await repo.submitApprovalDecision(
+            approval: fallbackInboxApproval,
+            decision: .deny,
+            biometricAttested: false,
+            denialReason: "Skip"
+        )
+        XCTAssertTrue(fallbackDenyOutcome.acceptedByServer)
+        XCTAssertEqual(
+            MockDeskURLProtocol.recordedRequests().compactMap { $0.url?.path },
+            ["/api/inbox/inb-fallback/resolve"]
         )
     }
 
@@ -1508,6 +1558,17 @@ final class LiveRepositoryContractTests: XCTestCase {
                   "status": "idle",
                   "updatedAt": "2026-11-30T02:49:00Z",
                   "archivedAt": "2026-11-30T02:49:30Z"
+                },
+                {
+                  "id": "sess-side-chat",
+                  "projectId": "proj-desk",
+                  "title": "곁가지 질문",
+                  "status": "idle",
+                  "role": "agent",
+                  "provider": "codex",
+                  "updatedAt": "2026-11-30T02:50:00Z",
+                  "archivedAt": null,
+                  "forkedFrom": { "sessionId": "sess-latest", "kind": "side_chat" }
                 }
               ]
             }
@@ -1619,6 +1680,84 @@ final class LiveRepositoryContractTests: XCTestCase {
             XCTFail("Expected readonly refusal")
         } catch let DomainError.serverRefused(code, _) {
             XCTAssertEqual(code, "mobile_readonly")
+        }
+    }
+
+    func testQueuedMessagesSideChatPmForwardAndReadonlyGuards() async throws {
+        let (repo, profileStore) = try await makeRepository()
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if request.httpMethod == "GET", url.path == "/api/sessions/sess-1" {
+                let json = #"""
+                {
+                  "session": { "id": "sess-1", "projectId": "proj-1", "title": "작업", "status": "running", "role": "agent" },
+                  "turns": [
+                    { "id": "t-done", "status": "completed", "kind": "messages" },
+                    { "id": "t-queued", "status": "queued", "kind": "messages" }
+                  ],
+                  "items": [
+                    { "turnId": "t-done", "position": 0, "item": { "id": "m-1", "kind": "user_message", "input": { "text": "첫 요청" } } },
+                    { "turnId": "t-queued", "position": 1, "item": { "id": "m-2", "kind": "user_message", "input": { "text": "대기 중" } } },
+                    { "turnId": "t-done", "position": 2, "item": { "id": "m-3", "kind": "user_message", "status": "cancelled", "input": { "text": "" } } }
+                  ],
+                  "queuedMessages": [
+                    { "id": "turn-t-queued", "sessionId": "sess-1", "input": { "text": "대기 중" }, "sender": "user", "createdAt": "2026-11-30T02:51:00Z" }
+                  ]
+                }
+                """#
+                return (try self.response(url), Data(json.utf8))
+            }
+            if request.httpMethod == "DELETE", url.path == "/api/sessions/sess-1/queue/turn-t-queued" {
+                return (try self.response(url), Data(#"{"ok":true,"messages":[]}"#.utf8))
+            }
+            if request.httpMethod == "POST", url.path == "/api/sessions/sess-1/queue/turn-t-queued/send-now" {
+                return (try self.response(url), Data(#"{"ok":true,"status":"steered","messages":[]}"#.utf8))
+            }
+            if request.httpMethod == "POST", url.path == "/api/sessions/sess-1/side-chat" {
+                return (try self.response(url), Data(#"{"sessionId":"sess-sc","session":{"id":"sess-sc","projectId":"proj-1","title":"곁가지","status":"idle","forkedFrom":{"sessionId":"sess-1","kind":"side_chat"}}}"#.utf8))
+            }
+            if request.httpMethod == "POST", url.path == "/api/orchestration/projects/proj-1/pm/messages" {
+                return (try self.response(url), Data(#"{"status":"queued"}"#.utf8))
+            }
+            throw URLError(.badURL)
+        }
+
+        let detail = try await repo.fetchSessionDetail(sessionId: "sess-1")
+        XCTAssertEqual(detail.messages.map(\.id), ["m-1"])
+        XCTAssertEqual(detail.queuedMessages.map(\.id), ["turn-t-queued"])
+        XCTAssertEqual(detail.queuedMessages.first?.text, "대기 중")
+
+        let afterDelete = try await repo.deleteQueuedMessage(sessionId: "sess-1", messageId: "turn-t-queued")
+        XCTAssertEqual(afterDelete, [])
+        let afterSendNow = try await repo.sendQueuedMessageNow(sessionId: "sess-1", messageId: "turn-t-queued")
+        XCTAssertEqual(afterSendNow, [])
+        let sideChat = try await repo.createSideChat(sessionId: "sess-1", turnId: "t-done", question: "왜 이 방식인가요?")
+        XCTAssertEqual(sideChat.id, "sess-sc")
+        XCTAssertTrue(sideChat.isSideChat)
+        let pmStatus = try await repo.sendProjectPmMessage(projectId: "proj-1", text: "요약 전달")
+        XCTAssertEqual(pmStatus, "queued")
+
+        let roProfile = RemoteHostProfile(
+            id: "https://ro-q.tail.ts.net",
+            label: "RO Desk",
+            baseURL: try XCTUnwrap(URL(string: "https://ro-q.tail.ts.net")),
+            scope: .readonly
+        )
+        try await profileStore.saveProfile(roProfile, bearerToken: "cds_ro")
+        _ = try await profileStore.selectProfile(id: roProfile.id)
+        for action in [
+            { () async throws in _ = try await repo.deleteQueuedMessage(sessionId: "sess-1", messageId: "turn-t-queued") },
+            { () async throws in _ = try await repo.sendQueuedMessageNow(sessionId: "sess-1", messageId: "turn-t-queued") },
+            { () async throws in _ = try await repo.createSideChat(sessionId: "sess-1", turnId: nil, question: "질문") },
+            { () async throws in _ = try await repo.sendProjectPmMessage(projectId: "proj-1", text: "전달") }
+        ] {
+            do {
+                try await action()
+                XCTFail("Expected readonly refusal")
+            } catch let DomainError.serverRefused(code, _) {
+                XCTAssertEqual(code, "mobile_readonly")
+            }
         }
     }
 

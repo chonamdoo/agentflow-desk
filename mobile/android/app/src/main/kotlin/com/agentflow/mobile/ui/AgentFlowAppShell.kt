@@ -131,6 +131,7 @@ import com.agentflow.mobile.ui.screens.FollowSessionToolApprovals
 import com.agentflow.mobile.ui.screens.GlobalToolApprovalsSection
 import com.agentflow.mobile.ui.screens.SessionCompactAction
 import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
+import com.agentflow.mobile.ui.screens.SwarmPlanSection
 import com.agentflow.mobile.ui.screens.lastQuestionId
 import com.agentflow.mobile.ui.screens.workActionsBlockedReason
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
@@ -140,6 +141,8 @@ import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import com.agentflow.mobile.viewmodel.SchedulesViewModel
 import com.agentflow.mobile.viewmodel.SessionRecoveryViewModel
 import com.agentflow.mobile.viewmodel.SettingsViewModel
+import com.agentflow.mobile.viewmodel.SwarmPlanActions
+import com.agentflow.mobile.viewmodel.SwarmPlanViewModel
 import com.agentflow.mobile.viewmodel.UsageViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.collections.immutable.toImmutableList
@@ -213,6 +216,7 @@ fun AgentFlowAppShell(
     val botParityViewModel: BotParityViewModel = hiltViewModel()
     val sessionParityViewModel: SessionParityViewModel = hiltViewModel()
     val afParityViewModel: AfParityViewModel = hiltViewModel()
+    val swarmPlanViewModel: SwarmPlanViewModel = hiltViewModel()
     val liveSurfaceViewModel: com.agentflow.mobile.viewmodel.LiveSurfaceViewModel = hiltViewModel()
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
@@ -239,6 +243,7 @@ fun AgentFlowAppShell(
     val personalAssistantState by personalAssistantViewModel.state.collectAsStateWithLifecycle()
     val botParityState by botParityViewModel.state.collectAsStateWithLifecycle()
     val sessionParityState by sessionParityViewModel.state.collectAsStateWithLifecycle()
+    val swarmPlanState by swarmPlanViewModel.state.collectAsStateWithLifecycle()
     val personalLifecycleOwner = LocalLifecycleOwner.current
     val currentActivity = LocalActivity.current
     DisposableEffect(personalLifecycleOwner, currentActivity) {
@@ -1187,6 +1192,39 @@ fun AgentFlowAppShell(
                     val sessionOffline = homeState.isHostOffline ||
                         projectSessionState.isConnectionLost ||
                         (!homeState.authExpired && HomeBriefingHelpers.isConnectivityError(projectSessionState.errorMessage))
+                    val pmSessionProjectId = projectSessionState.session
+                        ?.takeIf { sessionSynced && it.role.equals("pm", ignoreCase = true) }
+                        ?.projectId
+                        ?.takeIf { it.isNotBlank() }
+                    LaunchedEffect(homeState.activeHost, key.sessionId, pmSessionProjectId, homeState.authExpired) {
+                        if (pmSessionProjectId != null && homeState.activeHost != null && !homeState.authExpired) {
+                            swarmPlanViewModel.bind(homeState.activeHost, pmSessionProjectId)
+                        } else {
+                            swarmPlanViewModel.clear()
+                        }
+                    }
+                    LaunchedEffect(settingsViewModel, homeState.activeHost, pmSessionProjectId, homeState.authExpired) {
+                        if (pmSessionProjectId != null && homeState.activeHost != null && !homeState.authExpired) {
+                            settingsViewModel.swarmBatchRefreshSignals.collect { targetProjectId ->
+                                if (targetProjectId.isEmpty() || targetProjectId == pmSessionProjectId) {
+                                    swarmPlanViewModel.refresh()
+                                }
+                            }
+                        }
+                    }
+                    DisposableEffect(lifecycle, key.sessionId, homeState.activeHost, pmSessionProjectId, homeState.authExpired) {
+                        val swarmObserver = LifecycleEventObserver { _, event ->
+                            if (event == Lifecycle.Event.ON_START &&
+                                pmSessionProjectId != null &&
+                                homeState.activeHost != null &&
+                                !homeState.authExpired
+                            ) {
+                                swarmPlanViewModel.refresh()
+                            }
+                        }
+                        lifecycle.addObserver(swarmObserver)
+                        onDispose { lifecycle.removeObserver(swarmObserver) }
+                    }
                     LaunchedEffect(projectSessionState.isConnectionLost) {
                         if (!projectSessionState.isConnectionLost && homeState.isHostOffline) {
                             homeViewModel.refresh()
@@ -1285,6 +1323,33 @@ fun AgentFlowAppShell(
                                         }
                                     },
                                 )
+                            },
+                            swarmPlanSlot = if (
+                                pmSessionProjectId != null &&
+                                homeState.activeHost != null &&
+                                swarmPlanState.hostId == homeState.activeHost?.id &&
+                                swarmPlanState.projectId == pmSessionProjectId
+                            ) {
+                                {
+                                    SwarmPlanSection(
+                                        state = swarmPlanState,
+                                        canEdit = allowEdit && sessionSynced,
+                                        authExpired = homeState.authExpired,
+                                        isOffline = sessionOffline,
+                                        estopActive = snapshot?.estop?.active == true,
+                                        hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                                        actions = SwarmPlanActions(
+                                            onRefresh = swarmPlanViewModel::refresh,
+                                            onApprove = swarmPlanViewModel::approve,
+                                            onReject = swarmPlanViewModel::reject,
+                                            onRevise = swarmPlanViewModel::revise,
+                                            onRetry = swarmPlanViewModel::retry,
+                                            onDismissBatchMessage = swarmPlanViewModel::dismissBatchMessage,
+                                        ),
+                                    )
+                                }
+                            } else {
+                                null
                             },
                             toolApprovalsSlot = if (sessionParityState.sessionId == key.sessionId) {
                                 {

@@ -816,6 +816,22 @@ fn parse_optional_string_field(
     Ok(None)
 }
 
+fn parse_optional_non_null_string_field(
+    body: &Value,
+    key: &str,
+    code: &'static str,
+    field_label: &str,
+) -> Result<Option<String>, DbError> {
+    match body.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(DbError::InvalidInput {
+            code,
+            message: format!("{field_label} must be a non-null string"),
+        }),
+    }
+}
+
 fn parse_nullable_string_field(
     body: &Value,
     keys: &[&str],
@@ -1109,6 +1125,7 @@ pub fn parse_transition_work_item_input(
             "invalid_work_item_evidence",
             "evidenceRef",
         )?,
+        done_evidence: None,
         title: parse_optional_string_field(body, &["title"], "invalid_work_item_title", "title")?,
         assignee: parse_nullable_string_field(
             body,
@@ -1434,6 +1451,15 @@ fn work_item_record_output_schema(nullable: bool) -> Value {
                 ]
             },
             "evidenceRef": { "type": ["string", "null"] },
+            "doneReport": {
+                "type": ["object", "null"],
+                "properties": {
+                    "evidence": { "type": "string" },
+                    "reportedAt": { "type": "string" }
+                },
+                "required": ["evidence", "reportedAt"],
+                "additionalProperties": false
+            },
             "revision": { "type": "integer", "minimum": 1 },
             "createdAt": { "type": "string" },
             "updatedAt": { "type": "string" }
@@ -1449,6 +1475,7 @@ fn work_item_record_output_schema(nullable: bool) -> Value {
             "verbatimConstraint",
             "status",
             "evidenceRef",
+            "doneReport",
             "revision",
             "createdAt",
             "updatedAt"
@@ -1589,7 +1616,7 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
         }),
         json!({
             "name": MCP_TOOL_WORK_ITEMS_TRANSITION,
-            "description": "Transition a session work item among open, in_progress, and blocked statuses. verified_done and dropped_by_user are host/user-only and rejected on agent MCP calls. Omitting sessionId automatically uses the current bound session.",
+            "description": "Transition a session work item among open, in_progress, and blocked statuses. Optional doneEvidence (non-blank, <= 2000 chars) is accepted only when status is in_progress to record doneReport without becoming verified_done. verified_done and dropped_by_user are host/user-only and rejected on agent MCP calls. Omitting sessionId automatically uses the current bound session.",
             "annotations": transition_annotations,
             "inputSchema": {
                 "type": "object",
@@ -1599,6 +1626,12 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
                     "status": {
                         "type": "string",
                         "enum": ["open", "in_progress", "blocked"]
+                    },
+                    "doneEvidence": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 2000,
+                        "description": "Optional completion report evidence accepted only when status is in_progress. Records doneReport while keeping status in_progress."
                     },
                     "title": { "type": "string" },
                     "assignee": { "type": "string" },
@@ -1725,10 +1758,11 @@ const MCP_UPSERT_BATCH_ITEM_ALLOWED_KEYS: [&str; 8] = [
     "status",
     "expectedRevision",
 ];
-const MCP_TRANSITION_ALLOWED_KEYS: [&str; 8] = [
+const MCP_TRANSITION_ALLOWED_KEYS: [&str; 9] = [
     "sessionId",
     "itemId",
     "status",
+    "doneEvidence",
     "title",
     "assignee",
     "dependsOn",
@@ -2004,6 +2038,15 @@ pub async fn execute_mcp_work_items_tool(
                 Ok(inp) => inp,
                 Err(err) => return Some(Err(err)),
             };
+            input.done_evidence = match parse_optional_non_null_string_field(
+                args,
+                "doneEvidence",
+                "invalid_work_item_evidence",
+                "doneEvidence",
+            ) {
+                Ok(val) => val,
+                Err(err) => return Some(Err(err)),
+            };
             input.actor = WorkItemActor::AgentMcp;
             let sid_w = sid.clone();
             let res = run_db(db, move |d| {
@@ -2066,6 +2109,7 @@ mod tests {
             verbatim_constraint: constraint.map(ToString::to_string),
             status: status.to_string(),
             evidence_ref: None,
+            done_report: None,
             revision: 1,
             created_at: "2026-12-04T00:00:00Z".to_string(),
             updated_at: "2026-12-04T00:00:00Z".to_string(),
