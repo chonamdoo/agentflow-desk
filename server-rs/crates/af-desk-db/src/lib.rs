@@ -320,3 +320,33 @@ pub use write_usage::{
     RateLimitWriteScope, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionUsageAttribution,
     UsageInitiatorKind,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::DeskDb;
+
+    #[test]
+    fn sqlite_compiles_without_default_memstatus() {
+        let db = DeskDb::open_in_memory(None).expect("open db");
+        let options: Vec<String> = db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare("PRAGMA compile_options")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+            .expect("query compile_options");
+        assert!(
+            options.iter().any(|opt| opt == "DEFAULT_MEMSTATUS=0"),
+            "expected DEFAULT_MEMSTATUS=0 in PRAGMA compile_options, got: {options:?}"
+        );
+    }
+
+    #[test]
+    fn shrink_memory_if_idle_succeeds_without_memstatus() {
+        let db = DeskDb::open_in_memory(None).expect("open db");
+        let ran = db
+            .run_shrink_memory_if_idle(0)
+            .expect("run PRAGMA shrink_memory");
+        assert!(ran);
+    }
+}
