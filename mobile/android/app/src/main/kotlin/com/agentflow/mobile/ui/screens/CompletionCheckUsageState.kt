@@ -19,11 +19,12 @@ internal fun completionChecksWithUsage(
     sessionId: String,
     checks: ImmutableList<CompletionCheck>,
     reloadCount: Int,
+    isPartialHistory: Boolean = false,
 ): ImmutableList<CompletionCheck> {
     val source = LocalComposerUsage.current ?: return checks
     val scope = ComposerUsageScope(source.hostId, source.baseUrl, source.pairedAt, sessionId)
     val returned = checks.filter { it.autoTurnIds.isNotEmpty() }
-    val asks = sessionId.isNotEmpty() && returned.size == 1
+    val asks = !isPartialHistory && sessionId.isNotEmpty() && returned.size == 1
     var read by remember(scope) { mutableStateOf<Result<CompletionCheckUsage?>?>(null) }
     var answered by remember(scope) { mutableStateOf<List<CompletionCheck>?>(null) }
     var attempt by remember(scope) { mutableIntStateOf(0) }
@@ -34,15 +35,15 @@ internal fun completionChecksWithUsage(
             attempt++
         }
     }
-    LaunchedEffect(scope, returned, attempt) {
+    LaunchedEffect(scope, returned, attempt, isPartialHistory) {
         if (asks) {
             read = source.readChecks(sessionId)
             answered = returned
         }
     }
     val isLoading = asks && answered != returned
-    return remember(checks, read, isLoading) {
+    return remember(checks, read, isLoading, isPartialHistory) {
         val failure = read?.exceptionOrNull()?.let(::completionCheckUsageFailureText)
-        checks.withUsage(read?.getOrNull(), isLoading, failure)
+        checks.withUsage(read?.getOrNull(), isLoading, failure, isPartialHistory)
     }
 }

@@ -205,6 +205,7 @@ fun ProjectSessionScreen(
         state.sessionId,
         if (showsCompletionChecks) state.completionChecks else persistentListOf(),
         state.reloadCount,
+        isPartialHistory = state.hasEarlierTurns || state.resumesAtMessageId != null,
     )
     val transcript = remember(state.messages, completionChecks, state.automaticReturns, showsCompletionChecks) {
         sessionTranscriptRows(
@@ -327,6 +328,7 @@ fun ProjectSessionScreen(
                 itemId = focusItemId.takeIf { sessionSynced },
                 indicatorShown = state.isSending || isTurnActive,
                 approvalsAtEndShown = state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd,
+                transcript = transcript,
             ),
         ) {
             item {

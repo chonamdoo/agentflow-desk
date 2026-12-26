@@ -260,4 +260,14 @@ class CompletionCheckUsageScreenTest {
             )
         }
     }
+
+    @Test
+    fun partialHistoryDoesNotAttributeSessionUsageToVisibleCheck() {
+        answer = { Result.success(CompletionCheckUsage(1, 0, 9_100, 0.15)) }
+        shown = state("s-1", returned("t-2")).copy(hasEarlierTurns = true)
+        show()
+        assertCardSays("이 대화의 합계만 알 수 있어요.", "모름")
+        assertCardOmits("토큰 9,100 · 약 $0.15")
+        assertEquals(emptyList<String>(), asked)
+    }
 }

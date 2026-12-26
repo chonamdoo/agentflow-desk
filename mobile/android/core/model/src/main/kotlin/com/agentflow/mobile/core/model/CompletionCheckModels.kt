@@ -51,7 +51,9 @@ fun ImmutableList<CompletionCheck>.withUsage(
     usage: CompletionCheckUsage?,
     isLoading: Boolean = false,
     failure: String? = null,
+    isPartialHistory: Boolean = false,
 ): ImmutableList<CompletionCheck> {
+    if (isPartialHistory) return this
     val owner = singleOrNull { it.autoTurnIds.isNotEmpty() } ?: return this
     val own = usage?.takeIf { it.turns == owner.autoTurnIds.distinct().size }
     val waits = isLoading && own?.totalTokens == null

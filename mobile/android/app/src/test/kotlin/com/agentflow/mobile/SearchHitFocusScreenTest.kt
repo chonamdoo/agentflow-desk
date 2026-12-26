@@ -13,7 +13,9 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ActiveTodoPlan
+import com.agentflow.mobile.core.model.AutomaticReturn
 import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.CompletionCheck
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
@@ -26,6 +28,7 @@ import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.searchHitFocus
 import com.agentflow.mobile.ui.screens.searchHitMissing
+import com.agentflow.mobile.ui.screens.sessionTranscriptRows
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
@@ -217,5 +220,46 @@ class SearchHitFocusScreenTest {
         assertNull(searchHitFocus(conversation(), "gone", indicatorShown = false))
         assertNull(searchHitFocus(conversation(), null, indicatorShown = false))
         assertEquals(false, searchHitMissing(conversation().copy(errorMessage = "거절"), "gone"))
+    }
+
+    @Test
+    fun mixedTranscriptWithCompletionChecksCountsAllRowsBelowTheHit() {
+        val checks = persistentListOf(
+            CompletionCheck(id = "cc-1", state = "reported", status = "passed", afterMessageId = "m2"),
+            CompletionCheck(id = "cc-2", state = "reported", status = "failed", afterMessageId = "m10"),
+        )
+        val returns = persistentListOf(
+            AutomaticReturn(id = "ar-1", number = 1, afterMessageId = "m5"),
+        )
+        val mixed = conversation().copy(
+            completionChecks = checks,
+            automaticReturns = returns,
+        )
+        val transcript = sessionTranscriptRows(mixed.messages, checks, returns)
+        assertEquals(
+            ChatFocus("m2", 41),
+            searchHitFocus(mixed, "m2", indicatorShown = false, transcript = transcript),
+        )
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProjectSessionScreen(
+                    state = mixed,
+                    scope = MobileScope.MOBILE_READONLY.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onRetry = {},
+                    onBack = {},
+                    focusItemId = "m2",
+                    showsCompletionChecks = true,
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("알림 2 끝").assertIsDisplayed()
+        compose.onNodeWithText("알림 39 끝").assertDoesNotExist()
     }
 }
