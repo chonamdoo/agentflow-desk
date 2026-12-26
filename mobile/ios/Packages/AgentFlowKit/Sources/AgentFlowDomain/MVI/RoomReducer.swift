@@ -235,7 +235,7 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case consumeBotHandoff
     case dismissCommitHandoff
     case dismissCommitStatusBanner
-    case updateMembers(name: String?, botIds: [String], mode: String?)
+    case updateMembers(name: String?, botIds: [String], mode: String?, expectedTurnSeq: Int? = nil)
     case roomUpdated(RoomSummary, roomId: String? = nil)
     case updateFailed(String, roomId: String? = nil)
     case realtimeEvent(DeskRoomEvent, receivedAt: Date)
@@ -284,7 +284,14 @@ public enum RoomDetailEffect: Sendable, Equatable {
         optionId: String?,
         params: [String: String]?
     )
-    case patchRoom(roomId: String, name: String?, botIds: [String], mode: String?)
+    case patchRoom(
+        roomId: String,
+        name: String?,
+        botIds: [String],
+        mode: String?,
+        turnSeq: Int? = nil,
+        coordinatorBotId: String? = nil
+    )
 }
 
 extension RoomDetailState {
@@ -1169,7 +1176,7 @@ public struct RoomDetailReducer: MviReducer {
             next.commitStatusBanner = nil
             return ReduceResult(state: next)
 
-        case .updateMembers(let name, let botIds, let mode):
+        case .updateMembers(let name, let botIds, let mode, let expectedTurnSeq):
             guard let roomId = next.roomId, !next.isUpdatingMembers else {
                 return ReduceResult(state: next)
             }
@@ -1181,11 +1188,26 @@ public struct RoomDetailReducer: MviReducer {
                 next.errorMessage = "그룹 대화에는 봇을 2명 이상 선택해야 합니다."
                 return ReduceResult(state: next)
             }
+            let nextCoordinator: String?
+            if let existing = next.room?.coordinatorBotId, uniqueBots.contains(existing) {
+                nextCoordinator = existing
+            } else {
+                nextCoordinator = uniqueBots.first
+            }
             next.isUpdatingMembers = true
             next.errorMessage = nil
             return ReduceResult(
                 state: next,
-                effects: [.patchRoom(roomId: roomId, name: name, botIds: uniqueBots, mode: mode)]
+                effects: [
+                    .patchRoom(
+                        roomId: roomId,
+                        name: name,
+                        botIds: uniqueBots,
+                        mode: mode,
+                        turnSeq: expectedTurnSeq ?? next.room?.turnSeq,
+                        coordinatorBotId: nextCoordinator
+                    )
+                ]
             )
 
         case .roomUpdated(let updatedRoom, let explicitRoomId):

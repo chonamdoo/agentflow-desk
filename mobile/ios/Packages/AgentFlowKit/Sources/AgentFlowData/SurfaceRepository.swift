@@ -84,6 +84,51 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
         }
     }
 
+    public func resolveNotification(id: String) async throws {
+        struct ResolveBody: Encodable, Sendable {
+            let status: String
+        }
+        let context = try await profileStore.activeRequestContext()
+        guard context.profile.scope == .standard else {
+            throw DomainError.serverRefused(
+                code: "mobile_readonly",
+                message: "보기 전용으로 연결된 기기에서는 알림을 해결 처리할 수 없습니다."
+            )
+        }
+        guard let encodedId = RemoteHostProfile.encodePathSegment(id) else {
+            throw DomainError.invalidInput("유효한 알림 식별자가 아닙니다.")
+        }
+        try await profileStore.executeIsolated(context: context) { pinned in
+            let _: ResolveInboxResponseDTO = try await apiClient.post(
+                baseURL: pinned.profile.baseURL,
+                path: "/api/inbox/\(encodedId)/resolve",
+                body: ResolveBody(status: "resolved"),
+                bearerToken: pinned.token
+            )
+        }
+    }
+
+    public func retryNotification(id: String) async throws {
+        let context = try await profileStore.activeRequestContext()
+        guard context.profile.scope == .standard else {
+            throw DomainError.serverRefused(
+                code: "mobile_readonly",
+                message: "보기 전용으로 연결된 기기에서는 알림을 다시 시도할 수 없습니다."
+            )
+        }
+        guard let encodedId = RemoteHostProfile.encodePathSegment(id) else {
+            throw DomainError.invalidInput("유효한 알림 식별자가 아닙니다.")
+        }
+        try await profileStore.executeIsolated(context: context) { pinned in
+            let _: ResolveInboxResponseDTO = try await apiClient.post(
+                baseURL: pinned.profile.baseURL,
+                path: "/api/inbox/\(encodedId)/retry",
+                body: EmptyBody(),
+                bearerToken: pinned.token
+            )
+        }
+    }
+
     private static func dayString(from date: Date, calendar: Calendar) -> String {
         let components = calendar.dateComponents([.year, .month, .day], from: date)
         return String(

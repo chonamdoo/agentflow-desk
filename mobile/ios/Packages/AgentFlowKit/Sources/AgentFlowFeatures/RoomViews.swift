@@ -237,26 +237,65 @@ public struct EditRoomMembersSheetView: View {
     private let room: RoomSummary
     private let allBots: [BotSummary]
     private let isUpdating: Bool
-    private let onSave: (String?, [String], String?) -> Void
+    private let errorMessage: String?
+    private let onSave: (String?, [String], String?, Int) -> Void
 
     @State private var name: String
     @State private var selectedBotIds: [String]
     @State private var selectedMode: RoomMode
+    @State private var expectedTurnSeq: Int
+    @State private var preservedMemberIds: Set<String>
+    @State private var didSubmitSave = false
+
+    nonisolated public static func initialMemberIds(for room: RoomSummary) -> [String] {
+        let raw = room.members.isEmpty ? room.memberDetails.map(\.botId) : room.members
+        var seen = Set<String>()
+        return raw.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    nonisolated public static func selectableBots(
+        from allBots: [BotSummary],
+        preservingMemberIds: Set<String>
+    ) -> [BotSummary] {
+        allBots.filter { preservingMemberIds.contains($0.id) || isRoomEligibleBot($0) }
+    }
 
     public init(
         room: RoomSummary,
         allBots: [BotSummary],
         isUpdating: Bool,
-        onSave: @escaping (String?, [String], String?) -> Void
+        errorMessage: String? = nil,
+        onSave: @escaping (String?, [String], String?, Int) -> Void
     ) {
         self.room = room
         self.allBots = allBots
         self.isUpdating = isUpdating
+        self.errorMessage = errorMessage
         self.onSave = onSave
+        let initialMembers = Self.initialMemberIds(for: room)
         self._name = State(initialValue: room.name)
-        let initialMembers = room.members.isEmpty ? room.memberDetails.map(\.botId) : room.members
         self._selectedBotIds = State(initialValue: initialMembers)
         self._selectedMode = State(initialValue: room.roomMode)
+        self._expectedTurnSeq = State(initialValue: room.turnSeq)
+        self._preservedMemberIds = State(initialValue: Set(initialMembers))
+    }
+
+    public init(
+        room: RoomSummary,
+        allBots: [BotSummary],
+        isUpdating: Bool,
+        errorMessage: String? = nil,
+        onSave: @escaping (String?, [String], String?) -> Void
+    ) {
+        self.init(
+            room: room,
+            allBots: allBots,
+            isUpdating: isUpdating,
+            errorMessage: errorMessage,
+            onSave: { name, botIds, mode, _ in
+                onSave(name, botIds, mode)
+            }
+        )
     }
 
     private var canSave: Bool {
@@ -286,6 +325,9 @@ public struct EditRoomMembersSheetView: View {
             )
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    if let errorMessage {
+                        RefusalNoticeBanner(title: "그룹 대화를 저장하지 못했어요", detail: errorMessage)
+                    }
                     Text("그룹 이름")
                         .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.fg3)
@@ -317,8 +359,12 @@ public struct EditRoomMembersSheetView: View {
                         .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.fg3)
                         .accessibilityAddTraits(.isHeader)
+                    let displayedBots = Self.selectableBots(
+                        from: allBots,
+                        preservingMemberIds: preservedMemberIds
+                    )
                     VStack(spacing: AgentFlowSpace.u1) {
-                        ForEach(allBots) { bot in
+                        ForEach(displayedBots) { bot in
                             let isSelected = selectedBotIds.contains(bot.id)
                             NaraRow(
                                 title: bot.displayName,
@@ -350,12 +396,13 @@ public struct EditRoomMembersSheetView: View {
             VStack(spacing: 0) {
                 Divider().overlay(palette.line)
                 Button {
+                    didSubmitSave = true
                     onSave(
                         name.trimmingCharacters(in: .whitespacesAndNewlines),
                         selectedBotIds,
-                        selectedMode.rawValue
+                        selectedMode.rawValue,
+                        expectedTurnSeq
                     )
-                    dismiss()
                 } label: {
                     Text(isUpdating ? "저장 중…" : "구성원 저장")
                         .frame(maxWidth: .infinity)
@@ -371,6 +418,14 @@ public struct EditRoomMembersSheetView: View {
         }
         .background(palette.s1.ignoresSafeArea())
         .presentationCornerRadius(AgentFlowRadius.xl2)
+        .onChange(of: isUpdating) { wasUpdating, nowUpdating in
+            if didSubmitSave && wasUpdating && !nowUpdating {
+                didSubmitSave = false
+                if errorMessage == nil {
+                    dismiss()
+                }
+            }
+        }
         .presentationDragIndicator(.hidden)
     }
 
@@ -405,6 +460,7 @@ public struct RoomDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     @State private var editSheetPresented = false
+    @State private var editSheetDraftRoom: RoomSummary?
     @State private var choosingMaterial = false
     @FocusState private var composerFocused: Bool
 
@@ -817,7 +873,9 @@ public struct RoomDetailView: View {
             } else if canMutate, room != nil {
                 ToolbarItem(placement: .primaryAction) {
                     Button(UserFacingCopy.editRoomMembersTitle) {
+                        guard let currentRoom = room else { return }
                         guard sheetCoordinator?.presentSheet(id: "room-edit-members-\(roomId)") ?? true else { return }
+                        editSheetDraftRoom = currentRoom
                         editSheetPresented = true
                     }
                     .accessibilityIdentifier("room-edit-members-button")
@@ -830,15 +888,26 @@ public struct RoomDetailView: View {
         }
         .sheet(
             isPresented: $editSheetPresented,
-            onDismiss: { sheetCoordinator?.dismissSheet(id: "room-edit-members-\(roomId)") }
+            onDismiss: {
+                editSheetDraftRoom = nil
+                sheetCoordinator?.dismissSheet(id: "room-edit-members-\(roomId)")
+            }
         ) {
-            if let room {
+            if let draftRoom = editSheetDraftRoom ?? room {
                 EditRoomMembersSheetView(
-                    room: room,
+                    room: draftRoom,
                     allBots: allBots,
-                    isUpdating: state.isUpdatingMembers
-                ) { nextName, nextBotIds, nextMode in
-                    store.send(.updateMembers(name: nextName, botIds: nextBotIds, mode: nextMode))
+                    isUpdating: state.isUpdatingMembers,
+                    errorMessage: state.errorMessage
+                ) { nextName, nextBotIds, nextMode, expectedTurnSeq in
+                    store.send(
+                        .updateMembers(
+                            name: nextName,
+                            botIds: nextBotIds,
+                            mode: nextMode,
+                            expectedTurnSeq: expectedTurnSeq
+                        )
+                    )
                 }
                 .onDisappear { sheetCoordinator?.dismissSheet(id: "room-edit-members-\(roomId)") }
             }

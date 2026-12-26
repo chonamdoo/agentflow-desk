@@ -7,6 +7,8 @@ public struct NotificationsView: View {
     private let store: NotificationsStore
     private let canDismiss: Bool
     private let isOffline: Bool
+    private let canMutate: Bool
+    private let mutationBlockedReason: String?
     private let onOpen: (NotificationItem) -> Void
     @State private var siftMode = true
     @State private var heldIds: Set<String> = []
@@ -15,11 +17,15 @@ public struct NotificationsView: View {
         store: NotificationsStore,
         canDismiss: Bool = true,
         isOffline: Bool = false,
+        canMutate: Bool = true,
+        mutationBlockedReason: String? = nil,
         onOpen: @escaping (NotificationItem) -> Void
     ) {
         self.store = store
         self.canDismiss = canDismiss
         self.isOffline = isOffline
+        self.canMutate = canMutate
+        self.mutationBlockedReason = mutationBlockedReason
         self.onOpen = onOpen
     }
 
@@ -43,6 +49,22 @@ public struct NotificationsView: View {
                             }
                         }
                     }
+                }
+                if let blockedReason = Self.effectiveBlockedReason(
+                    canMutate: canMutate,
+                    isOffline: isOffline,
+                    mutationBlockedReason: mutationBlockedReason
+                ) {
+                    NaraNote(message: "알림 상태 변경 제한", reason: blockedReason, tone: .neutral)
+                }
+                if let actionError = state.actionError {
+                    NaraNote(
+                        message: "알림을 처리하지 못했어요",
+                        reason: actionError,
+                        tone: .failed,
+                        actionTitle: NaraCopy.closeAction,
+                        onAction: { store.send(.clearActionError) }
+                    )
                 }
                 if allowSift && !siftableItems.isEmpty {
                     HStack(spacing: AgentFlowSpace.u2) {
@@ -96,7 +118,7 @@ public struct NotificationsView: View {
                 if !protectedItems.isEmpty {
                     SectionHeading(text: "바로 확인할 항목 \(protectedItems.count)")
                     ForEach(protectedItems) { item in
-                        notificationRow(item, unread: !state.readIds.contains(item.id), palette: palette)
+                        notificationCard(item, state: state, palette: palette)
                     }
                 }
 
@@ -112,7 +134,8 @@ public struct NotificationsView: View {
                                 onOpen(current)
                             },
                             onReject: {
-                                guard !state.dismissingIds.contains(current.id) else { return }
+                                guard !state.dismissingIds.contains(current.id),
+                                      !state.mutatingIds.contains(current.id) else { return }
                                 heldIds.remove(current.id)
                                 store.send(.dismiss(current.id))
                             },
@@ -142,11 +165,11 @@ public struct NotificationsView: View {
                                 }
                             }
                         }
-                        .disabled(state.dismissingIds.contains(current.id))
+                        .disabled(state.dismissingIds.contains(current.id) || state.mutatingIds.contains(current.id))
                         .accessibilityIdentifier("notifications-sift-card")
                     } else {
                         ForEach(siftableItems) { item in
-                            notificationRow(item, unread: !state.readIds.contains(item.id), palette: palette)
+                            notificationCard(item, state: state, palette: palette)
                         }
                     }
                 }
@@ -175,6 +198,76 @@ public struct NotificationsView: View {
                 }
                 .foregroundStyle(state.unreadCount == 0 ? palette.fg3 : palette.fg)
                 .disabled(state.unreadCount == 0)
+            }
+        }
+    }
+
+    nonisolated public static func canRunMutationAction(canMutate: Bool, isOffline: Bool, isMutating: Bool) -> Bool {
+        canMutate && !isOffline && !isMutating
+    }
+
+    nonisolated public static func canRunDismissAction(canDismiss: Bool, isOffline: Bool, isMutating: Bool) -> Bool {
+        canDismiss && !isOffline && !isMutating
+    }
+
+    nonisolated public static func effectiveBlockedReason(
+        canMutate: Bool,
+        isOffline: Bool,
+        mutationBlockedReason: String?
+    ) -> String? {
+        if !canMutate, let mutationBlockedReason, !mutationBlockedReason.isEmpty {
+            return mutationBlockedReason
+        }
+        if isOffline {
+            if let mutationBlockedReason, !mutationBlockedReason.isEmpty {
+                return mutationBlockedReason
+            }
+            return "Nara에 연결되어 있지 않아 알림을 해결·다시 시도·숨기기할 수 없어요."
+        }
+        return nil
+    }
+
+    private func notificationCard(_ item: NotificationItem, state: NotificationsState, palette: AgentFlowPalette) -> some View {
+        let unread = !state.readIds.contains(item.id)
+        let isMutating = state.mutatingIds.contains(item.id) || state.dismissingIds.contains(item.id)
+        let allowMutateAction = Self.canRunMutationAction(
+            canMutate: canMutate,
+            isOffline: isOffline,
+            isMutating: isMutating
+        )
+        let allowDismissAction = Self.canRunDismissAction(
+            canDismiss: canDismiss,
+            isOffline: isOffline,
+            isMutating: isMutating
+        )
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            notificationRow(item, unread: unread, palette: palette)
+            if !item.isApproval && !item.isProtectedForSift {
+                AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
+                    if item.isError {
+                        Button(isMutating ? "처리 중…" : "다시 시도") {
+                            store.send(.retry(item.id))
+                        }
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
+                        .disabled(!allowMutateAction)
+                        .accessibilityIdentifier("notification-retry-\(item.id)")
+                    }
+                    Button("해결") {
+                        store.send(.resolve(item.id))
+                    }
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .frame(minHeight: AgentFlowComponentSize.controlMd)
+                    .disabled(!allowMutateAction)
+                    .accessibilityIdentifier("notification-resolve-\(item.id)")
+                    Button("숨기기") {
+                        store.send(.dismiss(item.id))
+                    }
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .frame(minHeight: AgentFlowComponentSize.controlMd)
+                    .disabled(!allowDismissAction)
+                    .accessibilityIdentifier("notification-dismiss-\(item.id)")
+                }
             }
         }
     }

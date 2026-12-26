@@ -282,6 +282,24 @@ final class SurfaceMapperTests: XCTestCase {
         XCTAssertEqual(withModelJson?["modelSelection"] as? [String: String], ["accountId": "acc-1", "model": "gpt-5"])
     }
 
+    func testNotificationMapsRoutingFieldsAndRealtimeParsesInboxEvents() throws {
+        let dto = try decode(
+            InboxItemDTO.self,
+            #"{"id":"inb-q","kind":"question","status":"open","title":"선택 필요","projectId":"proj-1","sessionId":"sess-1","requestId":"req-9","createdAt":1000}"#
+        )
+        let item = SurfaceMapper.notification(dto)
+        XCTAssertEqual(item.projectId, "proj-1")
+        XCTAssertEqual(item.sessionId, "sess-1")
+        XCTAssertEqual(item.requestId, "req-9")
+        XCTAssertEqual(item.status, "open")
+
+        let frame = #"{"type":"events","events":[{"seq":1,"type":"inbox.created","payload":{}},{"seq":2,"type":"session.updated","payload":{}},{"seq":3,"type":"inbox.updated","payload":{}},{"seq":4,"type":"inbox.retried","payload":{}}]}"#
+        XCTAssertEqual(
+            DeskRealtimeFrameParser.parseInboxChangedEvents(from: Data(frame.utf8)),
+            ["inbox.created", "inbox.updated", "inbox.retried"]
+        )
+    }
+
     func testSkillScriptApprovalDecodesRealServerShapeAndKeepsBoardTitle() throws {
         let payloadSha = String(repeating: "a", count: 64)
         let treeSha = String(repeating: "b", count: 64)

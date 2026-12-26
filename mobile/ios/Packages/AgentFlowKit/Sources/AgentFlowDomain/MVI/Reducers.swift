@@ -3477,6 +3477,7 @@ public enum ProjectSessionEffect: Sendable, Equatable {
     case postSendQueuedNow(sessionId: String, messageId: String)
     case deleteQueuedMessage(sessionId: String, messageId: String, restoredText: String, attachmentCount: Int = 0)
     case postStopSubagent(sessionId: String, itemId: String, controlId: String)
+    case cancelPendingStopSubagents
     case postQuestionResponse(sessionId: String, requestId: String, response: SessionQuestionResponse)
     case clearRealtimeConnectionId
 }
@@ -3516,7 +3517,8 @@ public struct ProjectSessionReducer: MviReducer {
         var next = state
         switch intent {
         case .open(let sessionId, let projectName, let cachedSession):
-            if next.sessionId != sessionId {
+            let switchingSession = next.sessionId != sessionId
+            if switchingSession {
                 if !next.sessionId.isEmpty {
                     let currentDraft = ComposerDraftSnapshot(
                         text: next.composerText,
@@ -3586,7 +3588,10 @@ public struct ProjectSessionReducer: MviReducer {
             next.isFetching = true
             next.isLoading = next.messages.isEmpty
             next.errorMessage = nil
-            return ReduceResult(state: next, effects: [.fetchSession(sessionId: sessionId, generation: next.loadGeneration)])
+            let effects: [ProjectSessionEffect] = switchingSession
+                ? [.cancelPendingStopSubagents, .fetchSession(sessionId: sessionId, generation: next.loadGeneration)]
+                : [.fetchSession(sessionId: sessionId, generation: next.loadGeneration)]
+            return ReduceResult(state: next, effects: effects)
 
         case .refresh:
             guard !next.sessionId.isEmpty, !next.isFetching else { return ReduceResult(state: next) }
@@ -4406,7 +4411,11 @@ public struct ProjectSessionReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             Self.recordExpiredControlId(controlId, in: &next)
-            Self.stripSubagentControl(in: &next, itemId: itemId)
+            Self.stripSubagentControl(in: &next, itemId: itemId, matchingControlId: controlId)
+            guard case .stopping(let activeControlId) = next.subagentStopPhases[itemId],
+                  activeControlId == controlId else {
+                return ReduceResult(state: next)
+            }
             next.subagentStopPhases[itemId] = (status == .requested) ? .requested : .unknown
             return ReduceResult(state: next)
 
@@ -4414,15 +4423,23 @@ public struct ProjectSessionReducer: MviReducer {
             guard next.sessionId == failedSessionId else {
                 return ReduceResult(state: next)
             }
+            guard case .stopping(let activeControlId) = next.subagentStopPhases[itemId],
+                  activeControlId == controlId else {
+                if code != "runner_unavailable" {
+                    Self.recordExpiredControlId(controlId, in: &next)
+                    Self.stripSubagentControl(in: &next, itemId: itemId, matchingControlId: controlId)
+                }
+                return ReduceResult(state: next)
+            }
             switch code {
             case "subagent_stale":
                 Self.recordExpiredControlId(controlId, in: &next)
-                Self.stripSubagentControl(in: &next, itemId: itemId)
+                Self.stripSubagentControl(in: &next, itemId: itemId, matchingControlId: controlId)
                 next.subagentStopPhases[itemId] = .notice("이미 종료되었거나 최신 상태가 바뀌어 멈출 수 없습니다.")
                 return Self.scheduleSubagentResync(in: next)
             case "subagent_not_controllable":
                 Self.recordExpiredControlId(controlId, in: &next)
-                Self.stripSubagentControl(in: &next, itemId: itemId)
+                Self.stripSubagentControl(in: &next, itemId: itemId, matchingControlId: controlId)
                 next.subagentStopPhases[itemId] = .notice("이 하위 에이전트는 개별 멈춤을 지원하지 않습니다.")
                 return ReduceResult(state: next)
             case "runner_unavailable":
@@ -4435,17 +4452,17 @@ public struct ProjectSessionReducer: MviReducer {
                 return ReduceResult(state: next)
             case "subagent_not_found":
                 Self.recordExpiredControlId(controlId, in: &next)
-                Self.stripSubagentControl(in: &next, itemId: itemId)
+                Self.stripSubagentControl(in: &next, itemId: itemId, matchingControlId: controlId)
                 next.subagentStopPhases[itemId] = .notice("대상 하위 에이전트를 찾을 수 없습니다.")
                 return Self.scheduleSubagentResync(in: next)
             case nil:
                 Self.recordExpiredControlId(controlId, in: &next)
-                Self.stripSubagentControl(in: &next, itemId: itemId)
+                Self.stripSubagentControl(in: &next, itemId: itemId, matchingControlId: controlId)
                 next.subagentStopPhases[itemId] = .unknown
                 return Self.scheduleSubagentResync(in: next)
             default:
                 Self.recordExpiredControlId(controlId, in: &next)
-                Self.stripSubagentControl(in: &next, itemId: itemId)
+                Self.stripSubagentControl(in: &next, itemId: itemId, matchingControlId: controlId)
                 next.subagentStopPhases[itemId] = .notice(message)
                 return Self.scheduleSubagentResync(in: next)
             }
@@ -4570,7 +4587,7 @@ public struct ProjectSessionReducer: MviReducer {
             return ReduceResult(state: next, effects: [.fetchSession(sessionId: next.sessionId, generation: next.loadGeneration)])
 
         case .resetForConnectionChange:
-            return ReduceResult(state: state.afterConnectionChange(), effects: [.clearRealtimeConnectionId])
+            return ReduceResult(state: state.afterConnectionChange(), effects: [.clearRealtimeConnectionId, .cancelPendingStopSubagents])
         }
     }
 
@@ -4704,11 +4721,14 @@ public struct ProjectSessionReducer: MviReducer {
         state.observedSubagents = state.observedSubagents.map { $0.strippingControl() }
     }
 
-    private static func stripSubagentControl(in state: inout ProjectSessionState, itemId: String) {
+    private static func stripSubagentControl(
+        in state: inout ProjectSessionState,
+        itemId: String,
+        matchingControlId: String
+    ) {
         guard let index = state.observedSubagents.firstIndex(where: { $0.id == itemId }) else { return }
-        if let controlId = state.observedSubagents[index].effectiveControlId {
-            recordExpiredControlId(controlId, in: &state)
-        }
+        guard state.observedSubagents[index].effectiveControlId == matchingControlId else { return }
+        recordExpiredControlId(matchingControlId, in: &state)
         state.observedSubagents[index] = state.observedSubagents[index].strippingControl()
     }
 

@@ -244,6 +244,7 @@ public final class AppStores {
     private let signer: any BiometricSigner
     let composerModelRepository: any ComposerModelRepository & ComposerUsageRepository & SessionCompactionPolicyRepository
     let botRepo: any BotRepository
+    let projectRepo: any ProjectRepository
     private let evidenceRepo: any EvidenceRepository
     private let pushSync: PushRegistrationCoordinator
     private let qaRepo: any QaRepository
@@ -468,6 +469,7 @@ public final class AppStores {
         self.signer = signer
         self.composerModelRepository = container.liveRepository()
         self.botRepo = botRepo
+        self.projectRepo = projectRepo
         self.evidenceRepo = evidenceRepo
         let pushSync = PushRegistrationCoordinator(pushRepo: pushRepo)
         self.pushSync = pushSync
@@ -1177,7 +1179,7 @@ public final class AppStores {
                         }
                         dispatch(.ownerCardCommitFailed(cardId: cardId, message: Self.roomErrorMessage(error), roomId: roomId))
                     }
-                case .patchRoom(let roomId, let name, let botIds, let mode):
+                case .patchRoom(let roomId, let name, let botIds, let mode, let turnSeq, let coordinatorBotId):
                     do {
                         let room = try await botRepo.updateRoom(
                             roomId: roomId,
@@ -1185,7 +1187,8 @@ public final class AppStores {
                             botIds: botIds,
                             mode: mode,
                             maxHops: nil,
-                            coordinatorBotId: botIds.first
+                            coordinatorBotId: coordinatorBotId,
+                            turnSeq: turnSeq
                         )
                         dispatch(.roomUpdated(room, roomId: roomId))
                         updateRoomList(room)
@@ -1470,6 +1473,36 @@ public final class AppStores {
                         guard access.isCurrent(token) else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.dismissFailed(id: id, message: Self.errorMessage(error)))
+                    }
+                case .resolveNotification(let id):
+                    guard access.isCurrent(token) else { return }
+                    do {
+                        try await notificationRepo.resolveNotification(id: id)
+                        guard access.isCurrent(token) else { return }
+                        dispatch(.actionSucceeded(id: id))
+                    } catch let error as DomainError where error.revokesApprovalAccess {
+                        guard access.isCurrent(token) else { return }
+                        access.revoke(token, error)
+                        dispatch(.actionFailed(id: id, message: Self.errorMessage(error)))
+                    } catch {
+                        guard access.isCurrent(token) else { return }
+                        notifyIfUnauthorized(error)
+                        dispatch(.actionFailed(id: id, message: Self.errorMessage(error)))
+                    }
+                case .retryNotification(let id):
+                    guard access.isCurrent(token) else { return }
+                    do {
+                        try await notificationRepo.retryNotification(id: id)
+                        guard access.isCurrent(token) else { return }
+                        dispatch(.actionSucceeded(id: id))
+                    } catch let error as DomainError where error.revokesApprovalAccess {
+                        guard access.isCurrent(token) else { return }
+                        access.revoke(token, error)
+                        dispatch(.actionFailed(id: id, message: Self.errorMessage(error)))
+                    } catch {
+                        guard access.isCurrent(token) else { return }
+                        notifyIfUnauthorized(error)
+                        dispatch(.actionFailed(id: id, message: Self.errorMessage(error)))
                     }
                 }
             }
@@ -2196,6 +2229,7 @@ public final class AppStores {
         let loadDetail = fetchDetail ?? { try await projectRepo.fetchSessionDetail(sessionId: $0) }
         @MainActor final class FetchTaskBox {
             var activeFetch: Task<Void, Never>?
+            var activeStopTasks: [UUID: Task<Void, Never>] = [:]
         }
         let fetchBox = FetchTaskBox()
         return ProjectSessionStore(initialState: ProjectSessionState(), reducer: ProjectSessionReducer()) { effect, send in
@@ -2429,20 +2463,26 @@ public final class AppStores {
                     }
                 }
             case .postStopSubagent(let sessionId, let itemId, let controlId):
-                Task {
+                let taskKey = UUID()
+                fetchBox.activeStopTasks[taskKey] = Task {
+                    defer { fetchBox.activeStopTasks.removeValue(forKey: taskKey) }
                     do {
                         let status = try await projectRepo.stopSubagent(
                             sessionId: sessionId,
                             itemId: itemId,
                             controlId: controlId
                         )
+                        guard !Task.isCancelled else { return }
                         dispatch(.subagentStopAccepted(
                             sessionId: sessionId,
                             itemId: itemId,
                             controlId: controlId,
                             status: status
                         ))
+                    } catch is CancellationError {
+                        return
                     } catch {
+                        guard !Task.isCancelled else { return }
                         notifyIfUnauthorized(error)
                         let code: String?
                         if case DomainError.serverRefused(let refusedCode, _) = error {
@@ -2461,6 +2501,11 @@ public final class AppStores {
                         ))
                     }
                 }
+            case .cancelPendingStopSubagents:
+                for task in fetchBox.activeStopTasks.values {
+                    task.cancel()
+                }
+                fetchBox.activeStopTasks.removeAll()
             case .clearRealtimeConnectionId:
                 onClearRealtimeConnectionId()
             }

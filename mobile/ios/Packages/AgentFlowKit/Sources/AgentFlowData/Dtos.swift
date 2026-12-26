@@ -524,11 +524,49 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         public let createdAt: FlexibleTimestamp?
         public let afRun: String?
         public let afRunSnake: String?
+        public let forkedFrom: JsonValue?
+
+        public var isSideChat: Bool {
+            forkedFrom?.objectValue?["kind"]?.stringValue == "side_chat"
+        }
+
+        public init(
+            id: String,
+            projectId: String?,
+            title: String?,
+            purpose: String?,
+            status: String?,
+            role: String?,
+            provider: String?,
+            model: String?,
+            archivedAt: String?,
+            updatedAt: FlexibleTimestamp?,
+            createdAt: FlexibleTimestamp?,
+            afRun: String?,
+            afRunSnake: String?,
+            forkedFrom: JsonValue? = nil
+        ) {
+            self.id = id
+            self.projectId = projectId
+            self.title = title
+            self.purpose = purpose
+            self.status = status
+            self.role = role
+            self.provider = provider
+            self.model = model
+            self.archivedAt = archivedAt
+            self.updatedAt = updatedAt
+            self.createdAt = createdAt
+            self.afRun = afRun
+            self.afRunSnake = afRunSnake
+            self.forkedFrom = forkedFrom
+        }
 
         private enum CodingKeys: String, CodingKey {
             case id, projectId, title, purpose, status, role, provider, model, archivedAt, updatedAt, createdAt
             case afRun
             case afRunSnake = "af_run"
+            case forkedFrom
         }
     }
 
@@ -572,6 +610,7 @@ public struct SessionItemDTO: Decodable, Sendable {
 
 public struct SessionTurnDTO: Decodable, Sendable {
     public let id: String?
+    public let status: String?
     public let kind: String?
 }
 
@@ -588,7 +627,6 @@ public struct QueueMutationResponseDTO: Decodable, Sendable {
     public let ok: Bool?
     public let messages: [QueuedMessageDTO]?
 }
-
 public struct SessionDetailResponseDTO: Decodable, Sendable {
     public let session: SnapshotResponseDTO.SessionDTO?
     public let items: [SessionItemDTO]?
@@ -930,19 +968,23 @@ enum DtoMapper {
 
     static func mapInboxApproval(_ dto: InboxItemDTO) -> ApprovalRequest {
         let createdAt = dto.createdAt?.date ?? Date()
+        let rawSessionId = dto.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let inboxSessionId = (rawSessionId?.isEmpty == false) ? rawSessionId : nil
+        let rawRequestId = dto.requestId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let inboxRequestId = (rawRequestId?.isEmpty == false) ? rawRequestId : nil
         return ApprovalRequest(
             id: dto.id,
             cardId: nil,
             source: .decisionInbox,
             botId: dto.projectId ?? "desk",
             botName: "Nara Inbox",
-            runId: dto.sessionId ?? dto.id,
-            actionId: dto.requestId ?? dto.id,
+            runId: inboxSessionId ?? dto.id,
+            actionId: inboxRequestId ?? dto.id,
             actionClass: .writeLocal,
             title: dto.title,
             authorityTool: "inbox.approval",
-            authorityTarget: dto.sessionId ?? dto.projectId ?? dto.id,
-            payloadSha256: dto.requestId ?? dto.id,
+            authorityTarget: inboxSessionId ?? dto.projectId ?? dto.id,
+            payloadSha256: inboxRequestId ?? dto.id,
             botExplanation: dto.body ?? dto.title,
             reversible: true,
             tainted: false,
@@ -950,7 +992,9 @@ enum DtoMapper {
             createdAt: createdAt,
             expiresAt: createdAt.addingTimeInterval(3600),
             runAction: dto.runAction,
-            needsRunScreen: dto.isRunApproval && dto.runAction == nil
+            needsRunScreen: dto.isRunApproval && dto.runAction == nil,
+            inboxSessionId: inboxSessionId,
+            inboxRequestId: inboxRequestId
         )
     }
 
@@ -2033,7 +2077,8 @@ extension DtoMapper {
             afRun: afRun,
             linkedCardState: linkedCardState,
             archivedAt: dto.archivedAt,
-            createdAt: dto.createdAt?.text
+            createdAt: dto.createdAt?.text,
+            isSideChat: dto.isSideChat
         )
     }
 
@@ -2071,7 +2116,10 @@ extension DtoMapper {
         let activeSessions = (snapshot.sessions ?? []).filter { session in
             let archived = (session.archivedAt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let projectId = (session.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return archived.isEmpty && session.status?.lowercased() != "archived" && !projectId.isEmpty
+            return archived.isEmpty
+                && session.status?.lowercased() != "archived"
+                && !projectId.isEmpty
+                && !session.isSideChat
         }
         let sessionsByProject = Dictionary(grouping: activeSessions) {
             ($0.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2155,11 +2203,32 @@ extension DtoMapper {
                 let rid = rhs.item?.objectValue?["id"]?.stringValue ?? "\(rhs.turnId ?? "")-\(rp)"
                 return lid < rid
             }
+        let queuedTurnIds = Set((dto.turns ?? []).compactMap { turn -> String? in
+            let status = turn.status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard status == "queued", let id = turn.id, !id.isEmpty else { return nil }
+            return id
+        })
+        let isHiddenQueuedOrCancelled: (SessionItemDTO) -> Bool = { entry in
+            guard let obj = entry.item?.objectValue else { return true }
+            let kind = (obj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard kind == "user_message" else { return false }
+            if let turnId = entry.turnId, queuedTurnIds.contains(turnId) {
+                return true
+            }
+            if obj["status"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "cancelled" {
+                return true
+            }
+            return false
+        }
         let automaticTurnIds = CompletionCheckMapper.automaticTurnIds(
             items: sortedItems, turns: dto.turns ?? [], sessionId: session.id
         )
         let mappedMessages = sortedItems.map { entry -> ProjectSessionMessage? in
-            CompletionCheckMapper.isAutomaticMessage(entry, automaticTurnIds: automaticTurnIds) ? nil : mapSessionItem(entry)
+            if isHiddenQueuedOrCancelled(entry)
+                || CompletionCheckMapper.isAutomaticMessage(entry, automaticTurnIds: automaticTurnIds) {
+                return nil
+            }
+            return mapSessionItem(entry)
         }
         let messages = mappedMessages.compactMap { $0 }
         let reportedTodoLists = sortedItems.compactMap(mapSessionTodoList)
@@ -2177,7 +2246,13 @@ extension DtoMapper {
             reportedTodoLists: reportedTodoLists,
             activeTodoPlan: dto.activeTodoPlan,
             observedSubagents: observedSubagents,
-            userQuestions: mapSessionUserQuestions(sortedItems) { mapSessionItem($0)?.id },
+            userQuestions: mapSessionUserQuestions(sortedItems) { entry in
+                if isHiddenQueuedOrCancelled(entry)
+                    || CompletionCheckMapper.isAutomaticMessage(entry, automaticTurnIds: automaticTurnIds) {
+                    return nil
+                }
+                return mapSessionItem(entry)?.id
+            },
             followups: followups,
             queuedMessages: queuedMessages,
             completionChecks: CompletionCheckMapper.map(

@@ -723,13 +723,15 @@ public struct PatchRoomRequestDTO: Encodable, Sendable {
     public let mode: String?
     public let maxHops: Int?
     public let coordinatorBotId: String?
+    public let turnSeq: Int?
 
     public init(
         name: String? = nil,
         botIds: [String]? = nil,
         mode: String? = nil,
         maxHops: Int? = nil,
-        coordinatorBotId: String? = nil
+        coordinatorBotId: String? = nil,
+        turnSeq: Int? = nil
     ) {
         self.name = name
         self.botIds = botIds
@@ -738,6 +740,7 @@ public struct PatchRoomRequestDTO: Encodable, Sendable {
         self.mode = mode
         self.maxHops = maxHops
         self.coordinatorBotId = coordinatorBotId
+        self.turnSeq = turnSeq
     }
 }
 
@@ -1116,6 +1119,8 @@ enum SurfaceMapper {
             isApproval: dto.kind == "approval",
             sessionId: dto.sessionId.flatMap { $0.isEmpty ? nil : $0 },
             projectId: dto.projectId,
+            requestId: dto.requestId.flatMap { $0.isEmpty ? nil : $0 },
+            status: dto.status.isEmpty ? nil : dto.status,
             isOpen: dto.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "open"
         )
     }
