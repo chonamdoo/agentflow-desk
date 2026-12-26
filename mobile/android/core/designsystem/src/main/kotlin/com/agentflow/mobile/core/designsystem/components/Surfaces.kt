@@ -11,6 +11,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -75,8 +76,11 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.selected
@@ -252,7 +256,7 @@ fun TextAction(label: String, onClick: () -> Unit, modifier: Modifier = Modifier
             .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = AgentFlowSpacing.s2u),
         contentAlignment = Alignment.Center,
-    ) { Text(label, style = MaterialTheme.typography.labelLarge, color = AgentFlowTokens.colors.accent) }
+    ) { Text(label, style = MaterialTheme.typography.labelLarge, color = AgentFlowTokens.colors.fg2) }
 }
 
 @Composable
@@ -294,7 +298,7 @@ fun DsCard(
     )
     val bgColor = if (selected) tokens.s2 else tokens.s1
     val highlight = if (selected) tokens.hl2 else tokens.hl
-    val borderColor = borderColorOverride ?: if (selected) tokens.accent.copy(alpha = 0.55f) else tokens.line
+    val borderColor = borderColorOverride ?: if (selected) tokens.edge else tokens.line
     val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.45f) else tokens.fg.copy(alpha = 0.08f)
     Column(
         modifier = modifier
@@ -838,13 +842,19 @@ private fun FloatingDockTabItem(
     val itemShape = RoundedCornerShape(AgentFlowRadius.dockTab)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
+    var focused by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(
         targetValue = if (pressed) AgentFlowMotion.CHIP_PRESS_SCALE else 1f,
         animationSpec = AgentFlowMotion.springSpec(),
         label = "dock-tab-scale",
     )
-    val contentColor = if (selected) tokens.accentTintInk else tokens.fg3
-    val indicatorColor = if (selected) tokens.accentTint else Color.Transparent
+    val contentColor = if (selected) tokens.fg else tokens.fg3
+    val indicatorColor = if (selected) tokens.sel else Color.Transparent
+    val focusRing = if (focused && LocalInputModeManager.current.inputMode == InputMode.Keyboard) {
+        Modifier.border(AgentFlowBorder.focus, tokens.ring, itemShape)
+    } else {
+        Modifier
+    }
 
     Column(
         modifier = modifier
@@ -855,7 +865,9 @@ private fun FloatingDockTabItem(
             .heightIn(min = AgentFlowDockMetrics.tabMinHeight)
             .clip(itemShape)
             .background(indicatorColor, itemShape)
-            .border(AgentFlowBorder.hairline, if (selected) contentColor else Color.Transparent, itemShape)
+            .then(focusRing)
+            .onFocusChanged { focused = it.isFocused }
+            .focusable(interactionSource = interactionSource)
             .semantics {
                 this.selected = selected
                 if (tab.badgeCount > 0) stateDescription = tab.badgeDescription ?: "${tab.badgeCount}건"

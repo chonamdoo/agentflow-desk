@@ -32,6 +32,7 @@ import androidx.navigation3.ui.NavDisplay
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.dismissTransientSuccessSnackbar
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.model.BoardProjection
@@ -47,6 +48,7 @@ import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.ProjectStart
+import com.agentflow.mobile.navigation.SavedConversationRef
 import com.agentflow.mobile.navigation.SettingsStart
 import com.agentflow.mobile.navigation.ShellAction
 import com.agentflow.mobile.navigation.TopLevelTab
@@ -55,6 +57,7 @@ import com.agentflow.mobile.navigation.ensureShellRoot
 import com.agentflow.mobile.navigation.followActiveHost
 import com.agentflow.mobile.navigation.isSameHostPairing
 import com.agentflow.mobile.navigation.rememberSettingsCloseFor
+import com.agentflow.mobile.navigation.resolveStartupDestination
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
@@ -463,7 +466,44 @@ fun AgentFlowAppShell(
     val realtimeConnected = connected && !homeState.authExpired
     val actionScope = homeState.actionScope(qaState.activeScope)
     val allowEdit = MobileScope.isMobileOwner(actionScope)
-    val openSession: (String, String) -> Unit = { id, title -> push(AppDestination.ProjectSession(id, title)) }
+    val lastConversationContext = androidx.compose.ui.platform.LocalContext.current
+    val lastConversationPrefs = remember(lastConversationContext) {
+        lastConversationContext.getSharedPreferences("agentflow_device_prefs", android.content.Context.MODE_PRIVATE)
+    }
+    val openSession: (String, String) -> Unit = { id, title ->
+        val hostId = activeHost?.id
+        val projectId = snapshot?.projects.orEmpty().firstOrNull { project ->
+            project.sessions.any { it.sessionId == id }
+        }?.projectId
+        if (!hostId.isNullOrBlank() && !projectId.isNullOrBlank()) {
+            lastConversationPrefs.edit().putString("last_conversation:$hostId", "$projectId\t$id").apply()
+        }
+        push(AppDestination.ProjectSession(id, title))
+    }
+    var restoredHostId by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(activeHost?.id, snapshot?.projects, realtimeConnected, incomingPairingUri, incomingQaAnchor, incomingNotificationRoute) {
+        val hostId = activeHost?.id ?: return@LaunchedEffect
+        if (!realtimeConnected || restoredHostId == hostId) return@LaunchedEffect
+        val projects = snapshot?.projects ?: return@LaunchedEffect
+        if (incomingPairingUri != null || incomingQaAnchor != null || incomingNotificationRoute != null) {
+            restoredHostId = hostId
+            return@LaunchedEffect
+        }
+        if (backStack.size != 1 || backStack.first() != AppDestination.Home) {
+            restoredHostId = hostId
+            return@LaunchedEffect
+        }
+        restoredHostId = hostId
+        val raw = lastConversationPrefs.getString("last_conversation:$hostId", null)
+        val saved = raw?.let {
+            val sep = it.indexOf('\t')
+            if (sep > 0 && sep < it.lastIndex) SavedConversationRef(it.substring(0, sep), it.substring(sep + 1)) else null
+        }
+        val target = resolveStartupDestination(projects, saved)
+        if (target is AppDestination.ProjectSession) {
+            backStack.add(target)
+        }
+    }
     var lastHost by remember { mutableStateOf(activeHost) }
     var lastAuthExpired by remember { mutableStateOf(false) }
     LaunchedEffect(activeHost, homeState.authExpired) {
@@ -522,6 +562,15 @@ fun AgentFlowAppShell(
             }
         }
     }
+    val showShellReconnectNotice = homeState.authExpired && currentKey !in setOf(
+        AppDestination.Pairing,
+        AppDestination.Home,
+        AppDestination.Approvals,
+        AppDestination.Bots,
+    ) && currentKey !is AppDestination.ProjectSession &&
+        currentKey !is AppDestination.BotThread &&
+        currentKey !is AppDestination.RoomThread &&
+        currentKey !is AppDestination.Projects
     ShellScreen(
         state = shellUiState(
             currentKey,
@@ -538,6 +587,17 @@ fun AgentFlowAppShell(
             dispatch(action)
         },
         snackbarHostState = snackbarHostState,
+        topNotice = if (showShellReconnectNotice) {
+            {
+                NaraReconnectionNote(
+                    draftCleared = false,
+                    onReconnect = { push(AppDestination.Pairing) },
+                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+                )
+            }
+        } else {
+            null
+        },
     ) { splitProjects ->
         Box(Modifier.fillMaxSize()) {
             androidx.compose.runtime.CompositionLocalProvider(

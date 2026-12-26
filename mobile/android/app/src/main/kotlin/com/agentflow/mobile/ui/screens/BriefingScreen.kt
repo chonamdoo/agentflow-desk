@@ -1924,7 +1924,7 @@ internal fun MobileQuickMenuSheet(
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                BrandLogo(size = AgentFlowComponentSize.avatarMd)
+                BrandLogo(size = AgentFlowComponentSize.avatarSm)
                 Text(
                     "Nara",
                     modifier = Modifier.weight(1f).testTag("home-drawer-heading"),
@@ -1981,17 +1981,17 @@ internal fun MobileQuickMenuSheet(
             MobileActionRow("운영 점검", DsIcons.Operations) { onDismiss(); actions.onOperations() }
             MobileActionRow("새 작업", DsIcons.Task) { onDismiss(); actions.onProjectTool(ProjectStart.TASK) }
         }
+        MobileActionRow("전체 봇 멈춤", DsIcons.Stop, hint = if (estopActive) "정지 중" else null, onClick = onOpenHalt)
         var more by rememberSaveable { mutableStateOf(false) }
         MobileActionRow(
             "추가 작업",
             DsIcons.Dots,
             modifier = Modifier.semantics { stateDescription = if (more) "펼쳐짐" else "접힘" },
-            hint = if (estopActive) "정지 중" else null,
+            hint = null,
         ) { more = !more }
         if (!more) return@MobileMenuDrawer
         MobileActionRow("모바일 QA", DsIcons.CheckCircle, hint = pendingQaCount.takeIf { it > 0 }?.toString(), onClick = onOpenQaList)
         MobileActionRow("알림", DsIcons.Bell, hint = unreadCount.takeIf { it > 0 }?.toString(), onClick = onOpenNotifications)
-        MobileActionRow("전체 봇 멈춤", DsIcons.Stop, hint = if (estopActive) "정지 중" else null, onClick = onOpenHalt)
         MobileActionRow("기기 연결", DsIcons.QrGrid, onClick = onOpenPairing)
         if (projects.isNotEmpty()) SearchInput("목록 필터", query, { query = it })
         projects.filter { it.name.contains(query.trim(), ignoreCase = true) }.forEach { project ->

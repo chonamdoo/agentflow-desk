@@ -5,9 +5,11 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.input.key.Key
 import androidx.navigation3.runtime.NavKey
+import com.agentflow.mobile.core.designsystem.components.nara.NaraPhoneLock
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMobileDepth
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.NotificationDeepLinkTarget
+import com.agentflow.mobile.core.model.RegisteredProject
 
 @Immutable
 internal data class ShellUiState(
@@ -141,6 +143,46 @@ internal fun MutableList<NavKey>.dispatchShell(action: ShellAction) {
         is ShellAction.Notification -> openNotification(action.target)
     }
 }
+
+internal data class SavedConversationRef(
+    val projectId: String,
+    val sessionId: String,
+)
+
+internal fun resolveStartupDestination(
+    projects: List<RegisteredProject>,
+    saved: SavedConversationRef?,
+): AppDestination {
+    val activeSessions = projects.flatMap { project ->
+        project.sessions
+            .filter { !it.isArchived }
+            .map { session -> Triple(project, session, session.updatedAtEpochMs) }
+    }
+    if (saved != null) {
+        activeSessions.firstOrNull { (project, session, _) ->
+            project.projectId == saved.projectId && session.sessionId == saved.sessionId
+        }?.let { (project, session, _) ->
+            return AppDestination.ProjectSession(session.sessionId, project.name)
+        }
+        activeSessions
+            .filter { (project, _, _) -> project.projectId == saved.projectId }
+            .maxByOrNull { (_, _, updatedAt) -> updatedAt }
+            ?.let { (project, session, _) ->
+                return AppDestination.ProjectSession(session.sessionId, project.name)
+            }
+    }
+    activeSessions
+        .maxByOrNull { (_, _, updatedAt) -> updatedAt }
+        ?.let { (project, session, _) ->
+            return AppDestination.ProjectSession(session.sessionId, project.name)
+        }
+    return AppDestination.Home
+}
+
+internal fun shellNavigationDepth(backStack: List<NavKey>): Int = backStack.size.coerceAtLeast(1)
+
+internal fun isWithinPhoneDepthLimit(backStack: List<NavKey>): Boolean =
+    shellNavigationDepth(backStack) <= NaraPhoneLock.MAX_PHONE_DEPTH
 
 private fun MutableList<NavKey>.openNotification(target: NotificationDeepLinkTarget) {
     fun openThread(thread: AppDestination) {

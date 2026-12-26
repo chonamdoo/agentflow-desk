@@ -3,6 +3,7 @@ package com.agentflow.mobile.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.components.AgentFlowTabBar
 import com.agentflow.mobile.core.designsystem.components.TabSpec
+import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDockMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowProjectMetrics
@@ -46,7 +48,7 @@ internal fun buildTopLevelTabSpecs(pendingConfirmCount: Int): List<TabSpec> =
         TabSpec(
             label = tab.labelKo,
             icon = when (tab) {
-                TopLevelTab.HOME -> DsIcons.TabHome
+                TopLevelTab.HOME -> DsIcons.TabBriefing
                 TopLevelTab.APPROVALS -> DsIcons.TabApprovals
                 TopLevelTab.PROJECTS -> DsIcons.TabProjects
             },
@@ -61,6 +63,7 @@ internal fun ShellScreen(
     onAction: (ShellAction) -> Unit,
     snackbarHostState: SnackbarHostState,
     modifier: Modifier = Modifier,
+    topNotice: (@Composable () -> Unit)? = null,
     content: @Composable (splitProjects: Boolean) -> Unit,
 ) {
     BoxWithConstraints(modifier.fillMaxSize()) {
@@ -68,7 +71,9 @@ internal fun ShellScreen(
         val direction = LocalLayoutDirection.current
         val width = maxWidth - insets.calculateLeftPadding(direction) - insets.calculateRightPadding(direction)
         val splitProjects = width >= AgentFlowProjectMetrics.splitMinWidth
-        ShellScaffold(state, onAction, snackbarHostState, splitProjects) { content(splitProjects) }
+        ProvideNaraSheetHost {
+            ShellScaffold(state, onAction, snackbarHostState, splitProjects, topNotice) { content(splitProjects) }
+        }
     }
 }
 
@@ -78,6 +83,7 @@ private fun ShellScaffold(
     onAction: (ShellAction) -> Unit,
     snackbarHostState: SnackbarHostState,
     splitProjects: Boolean,
+    topNotice: (@Composable () -> Unit)?,
     content: @Composable () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -104,14 +110,19 @@ private fun ShellScaffold(
             }
         },
     ) { innerPadding ->
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .consumeWindowInsets(innerPadding)
                 .imePadding(),
         ) {
-            CompositionLocalProvider(LocalAgentFlowColors provides contentColors, content = content)
+            CompositionLocalProvider(LocalAgentFlowColors provides contentColors) {
+                topNotice?.invoke()
+                Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+                    content()
+                }
+            }
         }
     }
 }
