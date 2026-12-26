@@ -342,6 +342,11 @@ public struct SessionReportedTodoList: Identifiable, Codable, Sendable, Equatabl
     public var totalCount: Int {
         todos.count
     }
+
+    public func closingOuterTurn(to terminalStatus: String) -> SessionReportedTodoList {
+        let resolved = terminalStatus == "interrupted" ? "interrupted" : "completed"
+        return SessionReportedTodoList(id: id, turnId: turnId, status: resolved, todos: todos)
+    }
 }
 
 public enum SessionSubagentLifecycleStatus: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
@@ -610,6 +615,7 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
     public let messages: [ProjectSessionMessage]
     public let hasResolvedCardState: Bool
     public let reportedTodoLists: [SessionReportedTodoList]
+    public let activeTodoPlan: ActiveTodoPlan?
     public let observedSubagents: [SessionObservedSubagent]
     public let userQuestions: [SessionUserQuestion]
     public let queuedMessages: [QueuedSessionMessage]
@@ -619,6 +625,7 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         messages: [ProjectSessionMessage] = [],
         hasResolvedCardState: Bool = false,
         reportedTodoLists: [SessionReportedTodoList] = [],
+        activeTodoPlan: ActiveTodoPlan? = nil,
         observedSubagents: [SessionObservedSubagent] = [],
         userQuestions: [SessionUserQuestion] = [],
         queuedMessages: [QueuedSessionMessage] = []
@@ -627,6 +634,7 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         self.messages = messages
         self.hasResolvedCardState = hasResolvedCardState
         self.reportedTodoLists = reportedTodoLists
+        self.activeTodoPlan = activeTodoPlan
         self.observedSubagents = observedSubagents
         self.userQuestions = userQuestions
         self.queuedMessages = queuedMessages

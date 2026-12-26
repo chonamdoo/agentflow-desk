@@ -668,6 +668,22 @@ public struct SessionWorkItemsSectionView: View {
                 .foregroundStyle(palette.accent)
                 .frame(minWidth: 44, minHeight: 44)
             }
+            if item.pinned || item.humanProtected || item.lastEditor != nil {
+                AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
+                    if item.pinned {
+                        KindTag("고정")
+                            .accessibilityIdentifier("session-work-item-pinned-\(item.id)")
+                    }
+                    if item.humanProtected {
+                        KindTag("보호됨")
+                            .accessibilityIdentifier("session-work-item-protected-\(item.id)")
+                    }
+                    if let editor = item.lastEditor {
+                        KindTag(editor.labelKo)
+                            .accessibilityIdentifier("session-work-item-editor-\(item.id)")
+                    }
+                }
+            }
             Text(item.title)
                 .font(AgentFlowFont.ui.weight(.semibold))
                 .foregroundStyle(palette.fg)

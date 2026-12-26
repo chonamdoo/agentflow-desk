@@ -13,6 +13,9 @@ struct SessionWorkItemDTO: Decodable, Sendable {
     let status: String
     let evidenceRef: String?
     let revision: Int
+    let pinned: Bool?
+    let humanProtected: Bool?
+    let lastEditor: String?
     let createdAt: String
     let updatedAt: String
 
@@ -29,6 +32,9 @@ struct SessionWorkItemDTO: Decodable, Sendable {
             status: SessionWorkItemStatus(rawValue: status) ?? .open,
             evidenceRef: evidenceRef,
             revision: revision,
+            pinned: pinned ?? false,
+            humanProtected: humanProtected ?? false,
+            lastEditor: lastEditor.map { WorkItemEditor(rawOptional: $0) },
             createdAt: createdAt,
             updatedAt: updatedAt
         )
@@ -137,6 +143,7 @@ struct CreateSessionWorkItemRequestDTO: Encodable, Sendable {
     let dependsOn: [String]
     let verbatimConstraint: String?
     let status: String
+    let expectedRevision: Int?
     let idempotencyKey: String
 }
 
@@ -218,6 +225,7 @@ public final class LiveSessionWorkItemsRepository: SessionWorkItemsRepository, S
             dependsOn: input.dependsOn,
             verbatimConstraint: input.verbatimConstraint?.trimmingCharacters(in: .whitespacesAndNewlines),
             status: input.status.rawValue,
+            expectedRevision: input.expectedRevision,
             idempotencyKey: input.idempotencyKey
         )
         let dto: SessionWorkItemMutationResponseDTO = try await execute(write: true) { context in

@@ -54,6 +54,9 @@ public struct SessionWorkItem: Identifiable, Sendable, Equatable, Hashable {
     public let status: SessionWorkItemStatus
     public let evidenceRef: String?
     public let revision: Int
+    public let pinned: Bool
+    public let humanProtected: Bool
+    public let lastEditor: WorkItemEditor?
     public let createdAt: String
     public let updatedAt: String
 
@@ -69,6 +72,9 @@ public struct SessionWorkItem: Identifiable, Sendable, Equatable, Hashable {
         status: SessionWorkItemStatus,
         evidenceRef: String?,
         revision: Int,
+        pinned: Bool = false,
+        humanProtected: Bool = false,
+        lastEditor: WorkItemEditor? = nil,
         createdAt: String,
         updatedAt: String
     ) {
@@ -83,6 +89,9 @@ public struct SessionWorkItem: Identifiable, Sendable, Equatable, Hashable {
         self.status = status
         self.evidenceRef = evidenceRef
         self.revision = revision
+        self.pinned = pinned
+        self.humanProtected = humanProtected
+        self.lastEditor = lastEditor
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -221,6 +230,7 @@ public struct SessionWorkItemCreateInput: Sendable, Equatable {
     public let dependsOn: [String]
     public let verbatimConstraint: String?
     public let status: SessionWorkItemStatus
+    public let expectedRevision: Int?
     public let idempotencyKey: String
 
     public init(
@@ -229,6 +239,7 @@ public struct SessionWorkItemCreateInput: Sendable, Equatable {
         dependsOn: [String] = [],
         verbatimConstraint: String? = nil,
         status: SessionWorkItemStatus = .open,
+        expectedRevision: Int? = nil,
         idempotencyKey: String = UUID().uuidString
     ) {
         self.title = title
@@ -236,6 +247,7 @@ public struct SessionWorkItemCreateInput: Sendable, Equatable {
         self.dependsOn = dependsOn
         self.verbatimConstraint = verbatimConstraint
         self.status = status
+        self.expectedRevision = expectedRevision
         self.idempotencyKey = idempotencyKey
     }
 }
@@ -300,7 +312,21 @@ public enum SessionWorkItemsPolicy {
         return nil
     }
 
+    public static func conflictCode(from error: Error) -> WorkItemConflictCode? {
+        guard let domainError = error as? DomainError else { return nil }
+        switch domainError {
+        case .serverRefused(let code, _):
+            let lowered = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return WorkItemConflictCode(rawValue: lowered)
+        default:
+            return nil
+        }
+    }
+
     public static func isStaleRevisionConflict(_ error: Error) -> Bool {
+        if conflictCode(from: error) == .revisionConflict {
+            return true
+        }
         guard let domainError = error as? DomainError else { return false }
         switch domainError {
         case .serverRefused(let code, _):
@@ -314,8 +340,11 @@ public enum SessionWorkItemsPolicy {
     }
 
     public static func userFacingError(_ error: Error) -> String {
+        if let code = conflictCode(from: error) {
+            return code.messageKo
+        }
         if isStaleRevisionConflict(error) {
-            return "다른 기기나 턴에서 항목이 이미 변경되었습니다(구버전 충돌). 최신 목록을 다시 불러왔습니다."
+            return WorkItemConflictCode.revisionConflict.messageKo
         }
         if let domainError = error as? DomainError {
             switch domainError {
