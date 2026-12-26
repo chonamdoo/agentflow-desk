@@ -1,3 +1,4 @@
+@testable import AgentFlowData
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import Foundation
@@ -293,13 +294,49 @@ final class NaraShellAndPartsTests: XCTestCase {
 
         state = reducer.reduce(state: held.state, intent: .updateComposer("초안")).state
         let cancelStart = reducer.reduce(state: state, intent: .cancelQueuedMessage(messageId: "q1"))
-        XCTAssertEqual(cancelStart.effects, [.deleteQueuedMessage(sessionId: "s1", messageId: "q1", restoredText: "먼저 봐 줘")])
+        XCTAssertEqual(cancelStart.effects, [.deleteQueuedMessage(sessionId: "s1", messageId: "q1", restoredText: "먼저 봐 줘", attachmentCount: 0)])
         let cancelled = reducer.reduce(
             state: cancelStart.state,
-            intent: .queuedMessageCancelled(sessionId: "s1", messageId: "q1", restoredText: "먼저 봐 줘", remaining: [q2])
+            intent: .queuedMessageCancelled(sessionId: "s1", messageId: "q1", restoredText: "먼저 봐 줘", attachmentCount: 0, remaining: [q2])
         )
         XCTAssertEqual(cancelled.state.queuedMessages.map(\.id), ["q2"])
         XCTAssertEqual(cancelled.state.composerText, "초안\n먼저 봐 줘")
+
+        let textAndAttachCancel = reducer.reduce(
+            state: cancelled.state,
+            intent: .queuedMessageCancelled(sessionId: "s1", messageId: "q-att", restoredText: "메모", attachmentCount: 2, remaining: [q2])
+        )
+        XCTAssertEqual(textAndAttachCancel.state.queueNotice, "글만 입력창에 돌려놨어요. 첨부파일 2개는 다시 붙여 주세요.")
+
+        let attachOnlyCancel = reducer.reduce(
+            state: textAndAttachCancel.state,
+            intent: .queuedMessageCancelled(sessionId: "s1", messageId: "q-att2", restoredText: "", attachmentCount: 1, remaining: [q2])
+        )
+        XCTAssertEqual(attachOnlyCancel.state.queueNotice, "기다리던 말을 취소했어요. 첨부파일 1개는 입력창에 복원되지 않아요.")
+
+        let afInfoItem = NotificationItem(
+            id: "af:p1:card-9:info",
+            title: "자동 알림",
+            kind: .info,
+            isError: false,
+            createdAt: nil,
+            rawKind: "info"
+        )
+        XCTAssertTrue(afInfoItem.isProtectedForSift)
+
+        let turnQueueItem = QueuedSessionMessage(id: "turn-t1", sessionId: "s1", text: "턴 대기")
+        let turnState = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: "s1", projectName: "Alpha", cachedSession: session)
+        ).state
+        let turnLoaded = reducer.reduce(
+            state: turnState,
+            intent: .loaded(ProjectSessionDetail(session: session, queuedMessages: [turnQueueItem]), generation: turnState.loadGeneration)
+        ).state
+        let turnSendNow = reducer.reduce(state: turnLoaded, intent: .sendQueuedMessageNow(messageId: "turn-t1"))
+        XCTAssertEqual(turnSendNow.effects, [.postSendQueuedNow(sessionId: "s1", messageId: "turn-t1")])
+        let turnCancel = reducer.reduce(state: turnLoaded, intent: .cancelQueuedMessage(messageId: "turn-t1"))
+        XCTAssertEqual(turnCancel.effects, [.deleteQueuedMessage(sessionId: "s1", messageId: "turn-t1", restoredText: "턴 대기", attachmentCount: 0)])
 
         let sendNowStart = reducer.reduce(state: cancelled.state, intent: .sendQueuedMessageNow(messageId: "q2"))
         XCTAssertEqual(sendNowStart.effects, [.postSendQueuedNow(sessionId: "s1", messageId: "q2")])
@@ -383,5 +420,35 @@ final class NaraShellAndPartsTests: XCTestCase {
 
         state = reducer.reduce(state: failedResult.state, intent: .loaded([afItem])).state
         XCTAssertGreaterThan(state.snapshotRevision, initialRev)
+    }
+
+    @MainActor
+    func testSheetCoordinatorReleasesTrackedSheetIdOnDismissEvenAfterStateCleared() {
+        let coordinator = NaraSheetCoordinator()
+        let trackedId = "approval-deny-apr-1"
+        XCTAssertTrue(coordinator.presentSheet(id: trackedId))
+        XCTAssertEqual(coordinator.activeSheetId, trackedId)
+        coordinator.dismissSheet(id: trackedId)
+        XCTAssertNil(coordinator.activeSheetId)
+        XCTAssertTrue(coordinator.presentSheet(id: "session-recall-search"))
+        coordinator.dismissSheet(id: "session-recall-search")
+        XCTAssertNil(coordinator.activeSheetId)
+
+        let mapped = DtoMapper.mapQueuedMessage(
+            QueuedMessageDTO(
+                id: "q-att",
+                sessionId: "s1",
+                input: .object([
+                    "text": .string("파일 확인해 줘"),
+                    "attachments": .array([.object(["name": .string("a.png")]), .object(["name": .string("b.pdf")])])
+                ]),
+                sender: "user",
+                createdAt: nil,
+                editable: true
+            ),
+            fallbackSessionId: "s1"
+        )
+        XCTAssertEqual(mapped.text, "파일 확인해 줘")
+        XCTAssertEqual(mapped.attachmentCount, 2)
     }
 }

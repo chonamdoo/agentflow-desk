@@ -2043,15 +2043,19 @@ extension DtoMapper {
 
     static func mapQueuedMessage(_ dto: QueuedMessageDTO, fallbackSessionId: String) -> QueuedSessionMessage {
         let text: String
+        let attachmentCount: Int
         if let raw = dto.input?.stringValue {
             text = raw
+            attachmentCount = 0
         } else if let obj = dto.input?.objectValue {
             text = obj["text"]?.stringValue
                 ?? obj["prompt"]?.stringValue
                 ?? obj["content"]?.stringValue
                 ?? ""
+            attachmentCount = obj["attachments"]?.arrayValue?.count ?? 0
         } else {
             text = ""
+            attachmentCount = 0
         }
         return QueuedSessionMessage(
             id: dto.id,
@@ -2059,7 +2063,8 @@ extension DtoMapper {
             text: text,
             sender: dto.sender,
             createdAt: dto.createdAt?.date,
-            editable: dto.editable
+            editable: dto.editable,
+            attachmentCount: attachmentCount
         )
     }
 

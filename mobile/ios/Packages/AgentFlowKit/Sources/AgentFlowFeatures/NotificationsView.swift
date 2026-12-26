@@ -46,22 +46,28 @@ public struct NotificationsView: View {
                 }
                 if allowSift && !siftableItems.isEmpty {
                     HStack(spacing: AgentFlowSpace.u2) {
-                        Button(siftMode ? "목록 보기" : "한 장씩 정리") {
+                        Button {
                             siftMode.toggle()
+                        } label: {
+                            Text(siftMode ? "목록 보기" : "한 장씩 정리")
+                                .font(AgentFlowFont.xxs.weight(.semibold))
+                                .foregroundStyle(palette.fg2)
+                                .frame(minHeight: AgentFlowComponentSize.controlMd)
+                                .contentShape(Rectangle())
                         }
-                        .font(AgentFlowFont.xxs.weight(.semibold))
-                        .foregroundStyle(palette.fg2)
-                        .frame(minHeight: AgentFlowComponentSize.controlMd)
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("notifications-sift-toggle")
                         Spacer(minLength: 0)
                         if !heldIds.isEmpty {
-                            Button("보류 다시 보기") {
+                            Button {
                                 heldIds.removeAll()
+                            } label: {
+                                Text("보류 다시 보기")
+                                    .font(AgentFlowFont.xxs)
+                                    .foregroundStyle(palette.fg3)
+                                    .frame(minHeight: AgentFlowComponentSize.controlMd)
+                                    .contentShape(Rectangle())
                             }
-                            .font(AgentFlowFont.xxs)
-                            .foregroundStyle(palette.fg3)
-                            .frame(minHeight: AgentFlowComponentSize.controlMd)
                             .buttonStyle(.plain)
                         }
                     }
@@ -99,7 +105,7 @@ public struct NotificationsView: View {
                     if allowSift, siftMode, let current = activeSift {
                         NaraSift(
                             remainingCount: remainingSift.count,
-                            aiGuessReason: UserFacingCopy.boardKindLabelKo(current.rawKind) ?? current.rawKind,
+                            aiGuessReason: nil,
                             onAccept: {
                                 store.send(.markRead(current.id))
                                 heldIds.remove(current.id)

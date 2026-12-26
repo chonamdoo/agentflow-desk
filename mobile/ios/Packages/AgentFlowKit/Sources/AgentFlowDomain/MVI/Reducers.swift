@@ -3135,7 +3135,7 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case holdQueuedMessage(messageId: String)
     case cancelQueuedMessage(messageId: String)
     case queuedMessageSentNow(sessionId: String, messageId: String, remaining: [QueuedSessionMessage]?)
-    case queuedMessageCancelled(sessionId: String, messageId: String, restoredText: String, remaining: [QueuedSessionMessage]?)
+    case queuedMessageCancelled(sessionId: String, messageId: String, restoredText: String, attachmentCount: Int = 0, remaining: [QueuedSessionMessage]?)
     case queuedMessageActionFailed(sessionId: String, messageId: String, code: String?, message: String)
     case selectModel(ComposerModel?)
     case updateComposer(String)
@@ -3226,7 +3226,7 @@ public enum ProjectSessionEffect: Sendable, Equatable {
     )
     case postInterruptSession(sessionId: String)
     case postSendQueuedNow(sessionId: String, messageId: String)
-    case deleteQueuedMessage(sessionId: String, messageId: String, restoredText: String)
+    case deleteQueuedMessage(sessionId: String, messageId: String, restoredText: String, attachmentCount: Int = 0)
     case postStopSubagent(sessionId: String, itemId: String, controlId: String)
     case postQuestionResponse(sessionId: String, requestId: String, response: SessionQuestionResponse)
     case clearRealtimeConnectionId
@@ -3499,7 +3499,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.queueNotice = nil
             return ReduceResult(
                 state: next,
-                effects: [.deleteQueuedMessage(sessionId: next.sessionId, messageId: messageId, restoredText: target.text)]
+                effects: [.deleteQueuedMessage(sessionId: next.sessionId, messageId: messageId, restoredText: target.text, attachmentCount: target.attachmentCount)]
             )
 
         case .queuedMessageSentNow(let sid, let messageId, let remaining):
@@ -3521,7 +3521,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.isFetching = true
             return ReduceResult(state: next, effects: [.fetchSession(sessionId: sid, generation: next.loadGeneration)])
 
-        case .queuedMessageCancelled(let sid, let messageId, let restoredText, let remaining):
+        case .queuedMessageCancelled(let sid, let messageId, let restoredText, let attachmentCount, let remaining):
             guard next.sessionId == sid else { return ReduceResult(state: next) }
             next.queueActionMessageId = nil
             next.heldQueuedMessageIds.remove(messageId)
@@ -3542,6 +3542,11 @@ public struct ProjectSessionReducer: MviReducer {
                 if draft.hasDraftState {
                     next.draftsBySessionId[sid] = draft
                 }
+                if attachmentCount > 0 {
+                    next.queueNotice = "글만 입력창에 돌려놨어요. 첨부파일 \(attachmentCount)개는 다시 붙여 주세요."
+                }
+            } else if attachmentCount > 0 {
+                next.queueNotice = "기다리던 말을 취소했어요. 첨부파일 \(attachmentCount)개는 입력창에 복원되지 않아요."
             } else {
                 next.queueNotice = "기다리던 말을 취소했어요."
             }

@@ -68,8 +68,10 @@ public struct ProjectSessionView: View {
     @State private var pendingChoiceBlockId: String?
     @State private var workItemsRefreshToken: UInt64 = 0
     @State private var showRecallSearch = false
+    @State private var activeRecallSheetId: String?
     @State private var isVerifyingQuotes = false
     @State private var choosingMaterial = false
+    @State private var activeMaterialSheetId: String?
     @State private var cardDeckExpanded = false
     @State private var earlierQueueExpanded = false
     @State private var showStopConfirm = false
@@ -81,13 +83,22 @@ public struct ProjectSessionView: View {
     private func openRecallSearch() {
         guard let coordinator = sheetCoordinator,
               coordinator.presentSheet(id: Self.recallSearchSheetId) else { return }
+        activeRecallSheetId = Self.recallSearchSheetId
         showRecallSearch = true
     }
 
     private func closeRecallSearch() {
-        guard showRecallSearch else { return }
         showRecallSearch = false
-        sheetCoordinator?.dismissSheet(id: Self.recallSearchSheetId)
+        let sheetId = activeRecallSheetId ?? Self.recallSearchSheetId
+        activeRecallSheetId = nil
+        sheetCoordinator?.dismissSheet(id: sheetId)
+    }
+
+    private func closeMaterialPicker() {
+        choosingMaterial = false
+        let sheetId = activeMaterialSheetId ?? Self.materialPickerSheetId
+        activeMaterialSheetId = nil
+        sheetCoordinator?.dismissSheet(id: sheetId)
     }
 
     private func requestStopConfirmation(isTurnInFlight: Bool) {
@@ -137,6 +148,7 @@ public struct ProjectSessionView: View {
             composerFocused = false
             guard let coordinator = sheetCoordinator,
                   coordinator.presentSheet(id: Self.materialPickerSheetId) else { return }
+            activeMaterialSheetId = Self.materialPickerSheetId
             choosingMaterial = true
         }
     }
@@ -338,10 +350,7 @@ public struct ProjectSessionView: View {
         .onDisappear {
             dismissStopConfirmation()
             closeRecallSearch()
-            if choosingMaterial {
-                choosingMaterial = false
-                sheetCoordinator?.dismissSheet(id: Self.materialPickerSheetId)
-            }
+            closeMaterialPicker()
         }
         .onChange(of: turnTransitionKey) { _, _ in
             dismissStopConfirmation()
@@ -357,13 +366,14 @@ public struct ProjectSessionView: View {
         }
         .onChange(of: hostId) { _, _ in
             closeRecallSearch()
+            closeMaterialPicker()
             dismissStopConfirmation()
             isVerifyingQuotes = false
             store.send(.clearSubagentControls)
         }
         .onChange(of: choosingMaterial) { _, presented in
             if !presented {
-                sheetCoordinator?.dismissSheet(id: Self.materialPickerSheetId)
+                closeMaterialPicker()
             }
         }
         .sheet(isPresented: $showRecallSearch, onDismiss: closeRecallSearch) {
@@ -380,7 +390,7 @@ public struct ProjectSessionView: View {
                         store.send(.attachQuote(AttachedQuoteDraft(source: source, hostId: currentHostId)))
                     },
                     open: { _, _ in
-                        showRecallSearch = false
+                        closeRecallSearch()
                     }
                 )
             }
@@ -631,12 +641,17 @@ public struct ProjectSessionView: View {
                                 .font(AgentFlowFont.xxs.weight(.semibold))
                                 .foregroundStyle(palette.fg)
                             Spacer(minLength: 0)
-                            Button("접기") { cardDeckExpanded = false }
-                                .font(AgentFlowFont.xxs.weight(.semibold))
-                                .foregroundStyle(palette.fg2)
-                                .frame(minHeight: AgentFlowComponentSize.controlMd)
-                                .buttonStyle(.plain)
-                                .accessibilityIdentifier("session-card-deck-collapse")
+                            Button {
+                                cardDeckExpanded = false
+                            } label: {
+                                Text("접기")
+                                    .font(AgentFlowFont.xxs.weight(.semibold))
+                                    .foregroundStyle(palette.fg2)
+                                    .frame(minHeight: AgentFlowComponentSize.controlMd)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("session-card-deck-collapse")
                         }
                         .padding(.horizontal, AgentFlowSpace.u3)
                         ForEach(entries) { entry in
@@ -668,6 +683,7 @@ public struct ProjectSessionView: View {
                 }
                 .background(shape.fill(palette.hov))
                 .padding(.horizontal, AgentFlowSpace.u4)
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("session-card-deck")
             }
         }
@@ -722,30 +738,39 @@ public struct ProjectSessionView: View {
                         Text(isHeld ? "답이 끝나면 보내요" : "대기 중")
                             .font(AgentFlowFont.xxxs)
                             .foregroundStyle(palette.fg3)
-                        Button("지금 보내기") {
+                        Button {
                             store.send(.sendQueuedMessageNow(messageId: latest.id))
+                        } label: {
+                            Text("지금 보내기")
+                                .font(AgentFlowFont.xxs.weight(.semibold))
+                                .foregroundStyle(palette.fg)
+                                .frame(minHeight: AgentFlowComponentSize.controlMd)
+                                .contentShape(Rectangle())
                         }
-                        .font(AgentFlowFont.xxs.weight(.semibold))
-                        .foregroundStyle(palette.fg)
-                        .frame(minHeight: AgentFlowComponentSize.controlMd)
                         .buttonStyle(.plain)
                         .disabled(!canAct)
                         .accessibilityIdentifier("session-queue-send-now")
-                        Button("끝난 뒤") {
+                        Button {
                             store.send(.holdQueuedMessage(messageId: latest.id))
+                        } label: {
+                            Text("끝난 뒤")
+                                .font(AgentFlowFont.xxs.weight(isHeld ? .semibold : .regular))
+                                .foregroundStyle(isHeld ? palette.fg : palette.fg2)
+                                .frame(minHeight: AgentFlowComponentSize.controlMd)
+                                .contentShape(Rectangle())
                         }
-                        .font(AgentFlowFont.xxs.weight(isHeld ? .semibold : .regular))
-                        .foregroundStyle(isHeld ? palette.fg : palette.fg2)
-                        .frame(minHeight: AgentFlowComponentSize.controlMd)
                         .buttonStyle(.plain)
                         .disabled(!canAct)
                         .accessibilityIdentifier("session-queue-hold")
-                        Button("취소") {
+                        Button {
                             store.send(.cancelQueuedMessage(messageId: latest.id))
+                        } label: {
+                            Text("취소")
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg2)
+                                .frame(minHeight: AgentFlowComponentSize.controlMd)
+                                .contentShape(Rectangle())
                         }
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg2)
-                        .frame(minHeight: AgentFlowComponentSize.controlMd)
                         .buttonStyle(.plain)
                         .disabled(!canAct)
                         .accessibilityIdentifier("session-queue-cancel")
@@ -758,6 +783,7 @@ public struct ProjectSessionView: View {
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
             .padding(.horizontal, AgentFlowSpace.u4)
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("session-queued-message-bubble")
         }
     }

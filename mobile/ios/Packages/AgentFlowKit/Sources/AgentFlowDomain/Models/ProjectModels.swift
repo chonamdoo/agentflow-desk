@@ -574,6 +574,7 @@ public struct QueuedSessionMessage: Identifiable, Codable, Sendable, Equatable, 
     public let sender: String?
     public let createdAt: Date?
     public let editable: Bool?
+    public let attachmentCount: Int
 
     public init(
         id: String,
@@ -581,7 +582,8 @@ public struct QueuedSessionMessage: Identifiable, Codable, Sendable, Equatable, 
         text: String,
         sender: String? = nil,
         createdAt: Date? = nil,
-        editable: Bool? = nil
+        editable: Bool? = nil,
+        attachmentCount: Int = 0
     ) {
         self.id = id
         self.sessionId = sessionId
@@ -589,6 +591,7 @@ public struct QueuedSessionMessage: Identifiable, Codable, Sendable, Equatable, 
         self.sender = sender
         self.createdAt = createdAt
         self.editable = editable
+        self.attachmentCount = attachmentCount
     }
 }
 

@@ -18,35 +18,47 @@ public struct ApprovalDetailView: View {
     private let estopActive: Bool
     private let hostMode: HostMode?
     @State private var confirmation: ApprovalRequest?
+    @State private var activeConfirmationSheetId: String?
     @State private var requestedId: String?
     @State private var denial: ApprovalRequest?
+    @State private var activeDenialSheetId: String?
     @FocusState private var reasonFocused: Bool
 
     private func confirmationSheetId(_ id: String) -> String { "approval-confirm-\(id)" }
     private func denialSheetId(_ id: String) -> String { "approval-deny-\(id)" }
 
     private func presentConfirmation(_ approval: ApprovalRequest) {
+        let sheetId = confirmationSheetId(approval.id)
         guard let coordinator = sheetCoordinator,
-              coordinator.presentSheet(id: confirmationSheetId(approval.id)) else { return }
+              coordinator.presentSheet(id: sheetId) else { return }
+        activeConfirmationSheetId = sheetId
         confirmation = approval
     }
 
     private func dismissConfirmation() {
-        guard let current = confirmation else { return }
+        let sheetId = activeConfirmationSheetId ?? confirmation.map { confirmationSheetId($0.id) }
         confirmation = nil
-        sheetCoordinator?.dismissSheet(id: confirmationSheetId(current.id))
+        activeConfirmationSheetId = nil
+        if let sheetId {
+            sheetCoordinator?.dismissSheet(id: sheetId)
+        }
     }
 
     private func presentDenial(_ approval: ApprovalRequest) {
+        let sheetId = denialSheetId(approval.id)
         guard let coordinator = sheetCoordinator,
-              coordinator.presentSheet(id: denialSheetId(approval.id)) else { return }
+              coordinator.presentSheet(id: sheetId) else { return }
+        activeDenialSheetId = sheetId
         denial = approval
     }
 
     private func dismissDenial() {
-        guard let current = denial else { return }
+        let sheetId = activeDenialSheetId ?? denial.map { denialSheetId($0.id) }
         denial = nil
-        sheetCoordinator?.dismissSheet(id: denialSheetId(current.id))
+        activeDenialSheetId = nil
+        if let sheetId {
+            sheetCoordinator?.dismissSheet(id: sheetId)
+        }
     }
 
     private var english: Bool {

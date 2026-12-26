@@ -136,6 +136,12 @@ final class SurfaceMapperTests: XCTestCase {
         XCTAssertEqual(unknown.rawKind, "future_unknown_kind")
         XCTAssertFalse(unknown.isProtectedForSift)
         XCTAssertNil(UserFacingCopy.boardKindLabelKo("future_unknown_kind"))
+
+        let afInfoDto = try decode(
+            InboxItemDTO.self,
+            #"{"id":"af:p1:card-1:info","kind":"info","status":"open","title":"자동 안내","createdAt":1000}"#
+        )
+        XCTAssertTrue(SurfaceMapper.notification(afInfoDto).isProtectedForSift)
     }
 
     func testUsageResponsesMapToOverviewWithoutInventingNumbers() throws {

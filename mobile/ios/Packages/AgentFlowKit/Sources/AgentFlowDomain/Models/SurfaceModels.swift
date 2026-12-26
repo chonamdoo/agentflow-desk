@@ -62,6 +62,7 @@ public struct NotificationItem: Identifiable, Sendable, Equatable, Hashable {
 
     public var isProtectedForSift: Bool {
         if isApproval || kind == .needsYou { return true }
+        if id.hasPrefix("af:") { return true }
         guard let raw = rawKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !raw.isEmpty else {
             return false

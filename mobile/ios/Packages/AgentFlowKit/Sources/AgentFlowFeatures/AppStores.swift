@@ -2081,7 +2081,7 @@ public final class AppStores {
                         )
                     }
                 }
-            case .deleteQueuedMessage(let sessionId, let messageId, let restoredText):
+            case .deleteQueuedMessage(let sessionId, let messageId, let restoredText, let attachmentCount):
                 Task {
                     do {
                         let remaining = try await projectRepo.deleteQueuedMessage(sessionId: sessionId, messageId: messageId)
@@ -2090,6 +2090,7 @@ public final class AppStores {
                                 sessionId: sessionId,
                                 messageId: messageId,
                                 restoredText: restoredText,
+                                attachmentCount: attachmentCount,
                                 remaining: remaining
                             )
                         )
