@@ -67,6 +67,47 @@ public enum DomainError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
+public struct SessionAccessDeniedError: Error, LocalizedError, Sendable, Equatable {
+    public let statusCode: Int
+    public let code: String?
+    public let message: String
+
+    public init(statusCode: Int, code: String?, message: String) {
+        self.statusCode = statusCode
+        self.code = code
+        self.message = message
+    }
+
+    public var errorDescription: String? {
+        "이 휴대폰에서 볼 수 없거나 없어진 대화예요"
+    }
+
+    public static func classify(statusCode: Int?, code: String?) -> SessionAccessState? {
+        let normalizedCode = code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let authLossCodes: Set<String> = [
+            "mobile_readonly",
+            "readonly_forbidden",
+            "forbidden_origin",
+            "token_revoked",
+            "unauthorized",
+            "sign_in_required",
+            "http_401"
+        ]
+        if let normalizedCode, authLossCodes.contains(normalizedCode) {
+            return nil
+        }
+        if statusCode == 403 || statusCode == 404 {
+            return .unavailable(statusCode: statusCode, code: normalizedCode)
+        }
+        switch normalizedCode {
+        case "project_forbidden", "session_not_found", "project_not_found", "forbidden", "http_403", "http_404":
+            return .unavailable(statusCode: statusCode, code: normalizedCode)
+        default:
+            return nil
+        }
+    }
+}
+
 public protocol ComposerModelRepository: Sendable {
     func fetchComposerModels(for target: ComposerModelTarget) async throws -> [ComposerModel]
 }
@@ -713,6 +754,8 @@ public protocol ProjectRepository: Sendable {
         clientMessageId: String?
     ) async throws -> String
     func interruptSession(sessionId: String) async throws -> String
+    func sendQueuedMessageNow(sessionId: String, messageId: String) async throws -> [QueuedSessionMessage]?
+    func deleteQueuedMessage(sessionId: String, messageId: String) async throws -> [QueuedSessionMessage]?
     func respondToSessionQuestion(
         sessionId: String,
         requestId: String,
@@ -825,6 +868,20 @@ public extension ProjectRepository {
 
     func interruptSession(sessionId: String) async throws -> String {
         "interrupted"
+    }
+
+    func sendQueuedMessageNow(sessionId: String, messageId: String) async throws -> [QueuedSessionMessage]? {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: "이 저장소에서는 대기 말을 바로 보낼 수 없습니다."
+        )
+    }
+
+    func deleteQueuedMessage(sessionId: String, messageId: String) async throws -> [QueuedSessionMessage]? {
+        throw DomainError.serverRefused(
+            code: "capability_unavailable",
+            message: "이 저장소에서는 대기 말을 취소할 수 없습니다."
+        )
     }
 
     func respondToSessionQuestion(

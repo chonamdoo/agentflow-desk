@@ -2,11 +2,12 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
-/// 알림함: server inbox items. Read state is kept on this device only.
 public struct NotificationsView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let store: NotificationsStore
     private let onOpen: (NotificationItem) -> Void
+    @State private var siftMode = true
+    @State private var heldIds: Set<String> = []
 
     public init(store: NotificationsStore, onOpen: @escaping (NotificationItem) -> Void) {
         self.store = store
@@ -16,6 +17,12 @@ public struct NotificationsView: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = store.state
+        let visible = state.visibleItems
+        let protectedItems = visible.filter(\.isProtectedForSift)
+        let siftableItems = visible.filter { !$0.isProtectedForSift }
+        let remainingSift = siftableItems.filter { !state.readIds.contains($0.id) && !heldIds.contains($0.id) }
+        let activeSift = remainingSift.first ?? siftableItems.first { !state.readIds.contains($0.id) }
+
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -27,71 +34,101 @@ public struct NotificationsView: View {
                         }
                     }
                 }
-                Text("안 읽음도 오류도 없으면 그 필터는 사라집니다.")
-                    .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
-                if let error = state.errorMessage {
-                    RefusalNoticeBanner(title: "알림을 불러오지 못했습니다", detail: error)
-                } else if state.visibleItems.isEmpty && !state.isLoading {
-                    EmptyStateCard(title: "알림이 없습니다", detail: "확인이 필요하거나 작업이 막히면 여기에 쌓입니다.")
+                if !siftableItems.isEmpty {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        Button(siftMode ? "목록 보기" : "한 장씩 정리") {
+                            siftMode.toggle()
+                        }
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg2)
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("notifications-sift-toggle")
+                        Spacer(minLength: 0)
+                        if !heldIds.isEmpty {
+                            Button("보류 다시 보기") {
+                                heldIds.removeAll()
+                            }
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                            .frame(minHeight: AgentFlowComponentSize.controlMd)
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
-                ForEach(state.visibleItems) { item in
-                    let unread = !state.readIds.contains(item.id)
-                    Button {
-                        store.send(.markRead(item.id))
-                        onOpen(item)
-                    } label: {
-                        HStack(alignment: .top, spacing: AgentFlowSpace.u3) {
-                            DsGlyphView(
-                                item.kind.cardState.glyph,
-                                size: 16,
-                                color: palette.color(for: item.kind.cardState.tone)
-                            )
-                            .padding(.top, AgentFlowSpace.u0_5)
-                            VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v5) {
+                if let error = state.errorMessage {
+                    NaraNote(
+                        message: "알림을 불러오지 못했어요",
+                        reason: error,
+                        tone: .failed,
+                        actionTitle: NaraCopy.retryAction,
+                        onAction: { store.send(.load) }
+                    )
+                } else if visible.isEmpty && !state.isLoading {
+                    EmptyStateCard(title: "알림이 없어요", detail: "확인이 필요하거나 작업이 막히면 여기에 쌓여요.")
+                }
+
+                if !protectedItems.isEmpty {
+                    SectionHeading(text: "바로 확인할 항목 \(protectedItems.count)")
+                    ForEach(protectedItems) { item in
+                        notificationRow(item, unread: !state.readIds.contains(item.id), palette: palette)
+                    }
+                }
+
+                if !siftableItems.isEmpty {
+                    SectionHeading(text: "알림 정리 \(siftableItems.count)")
+                    if siftMode, let current = activeSift {
+                        NaraSift(
+                            remainingCount: remainingSift.isEmpty ? siftableItems.filter { !state.readIds.contains($0.id) }.count : remainingSift.count,
+                            aiGuessReason: UserFacingCopy.boardKindLabelKo(current.rawKind) ?? current.rawKind,
+                            onAccept: {
+                                store.send(.markRead(current.id))
+                                heldIds.remove(current.id)
+                                onOpen(current)
+                            },
+                            onReject: {
+                                store.send(.markRead(current.id))
+                                heldIds.remove(current.id)
+                            },
+                            onHold: {
+                                heldIds.insert(current.id)
+                            }
+                        ) {
+                            VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                                Text(verbatim: current.title)
+                                    .font(AgentFlowFont.ui.weight(.semibold))
+                                    .foregroundStyle(palette.fg)
+                                    .fixedSize(horizontal: false, vertical: true)
                                 HStack(spacing: AgentFlowSpace.u1_5) {
-                                    if unread {
-                                        Circle()
-                                            .fill(palette.needs)
-                                            .frame(width: 6, height: 6)
-                                    }
-                                    Text(item.title)
-                                        .font(AgentFlowFont.ui.weight(unread ? .semibold : .regular))
-                                        .foregroundStyle(palette.fg)
-                                        .multilineTextAlignment(.leading)
-                                }
-                                HStack(spacing: AgentFlowSpace.u1_5) {
-                                    if let label = UserFacingCopy.boardKindLabelKo(item.rawKind) {
+                                    if let label = UserFacingCopy.boardKindLabelKo(current.rawKind) {
                                         KindTag(label)
+                                    } else if let raw = current.rawKind, !raw.isEmpty {
+                                        KindTag(raw)
                                     } else {
-                                        CardStateBadge(state: item.kind.cardState)
+                                        CardStateBadge(state: current.kind.cardState)
                                     }
-                                    if item.isError { KindTag("오류") }
-                                    if let createdAt = item.createdAt {
+                                    if current.isError { KindTag("오류") }
+                                    if let createdAt = current.createdAt {
                                         Text(RelativeAge.label(from: createdAt, now: Date()))
                                             .font(AgentFlowFont.monoSmall)
                                             .foregroundStyle(palette.fg4)
                                     }
                                 }
                             }
-                            Spacer(minLength: 0)
                         }
-                        .padding(AgentFlowSpace.u3)
-                        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                        .agentFlowCard()
+                        .accessibilityIdentifier("notifications-sift-card")
+                    } else {
+                        ForEach(siftableItems) { item in
+                            notificationRow(item, unread: !state.readIds.contains(item.id), palette: palette)
+                        }
                     }
-                    .buttonStyle(TactileCardButtonStyle())
                 }
 
-                SectionHeading(text: "푸시 본문")
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
-                    Text("\"봇 이름: 종류 승인 필요\"")
-                        .font(AgentFlowFont.mono.weight(.semibold)).foregroundStyle(palette.fg)
-                    Text("고정 형식입니다. 금액·수신자·해시는 본문에 넣지 않습니다.")
-                        .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
-                }
-                .padding(AgentFlowSpace.u3)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .agentFlowCard()
+                NaraNote(
+                    message: "푸시 본문",
+                    reason: "\"봇 이름: 종류 승인 필요\" 고정 형식이에요. 금액·수신자·해시는 본문에 넣지 않아요.",
+                    tone: .neutral
+                )
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u4)
@@ -102,10 +139,38 @@ public struct NotificationsView: View {
         .navigationTitle("알림함")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button("모두 읽음") { store.send(.markAllRead) }
-                    .foregroundStyle(state.unreadCount == 0 ? palette.fg3 : palette.accent)
-                    .disabled(state.unreadCount == 0)
+                Button("모두 읽음") {
+                    heldIds.removeAll()
+                    store.send(.markAllRead)
+                }
+                .foregroundStyle(state.unreadCount == 0 ? palette.fg3 : palette.fg)
+                .disabled(state.unreadCount == 0)
             }
         }
+    }
+
+    private func notificationRow(_ item: NotificationItem, unread: Bool, palette: AgentFlowPalette) -> some View {
+        let label = UserFacingCopy.boardKindLabelKo(item.rawKind)
+            ?? (item.rawKind?.isEmpty == false ? item.rawKind : nil)
+        let trailing = item.createdAt.map { RelativeAge.label(from: $0, now: Date()) }
+        let rowState: NaraRowState = item.isError ? .failed : (unread ? .waiting : .normal)
+        return NaraRow(
+            title: item.title,
+            subtitle: item.isError ? [label, "오류"].compactMap { $0 }.joined(separator: " · ") : label,
+            trailingText: trailing,
+            state: rowState,
+            action: {
+                store.send(.markRead(item.id))
+                heldIds.remove(item.id)
+                onOpen(item)
+            }
+        ) {
+            DsGlyphView(
+                item.kind.cardState.glyph,
+                size: AgentFlowComponentSize.iconMd,
+                color: palette.color(for: item.kind.cardState.tone)
+            )
+        }
+        .accessibilityIdentifier("notification-row-\(item.id)")
     }
 }

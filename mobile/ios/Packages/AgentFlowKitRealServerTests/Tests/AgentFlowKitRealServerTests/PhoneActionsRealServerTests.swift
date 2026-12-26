@@ -747,11 +747,91 @@ final class PhoneActionsRealServerTests: XCTestCase {
                 return row != nil
             }
             let notice = try XCTUnwrap(row)
+            XCTAssertEqual(notice.rawKind, "approval")
+            XCTAssertTrue(notice.isProtectedForSift)
             let router = AppRouter()
             router.openNotification(notice, bots: [], projects: [])
             XCTAssertEqual(router.homePath, [.approval(approvalId: notice.id)])
             let approvals = try await phone.repository.fetchPendingApprovals()
             XCTAssertEqual(approvals.filter { $0.id == notice.id }.map(\.title), [notice.title])
+        }
+    }
+
+    func testQueuedMessagesDeleteSendNowAndMissingSessionReturnsStructuredUnavailable() async throws {
+        let folder = try workFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let stubCLI = """
+        #!/usr/bin/env python3
+        import json, sys
+        if "--version" in sys.argv[1:]:
+            print("2.1.353 (Claude Code)")
+            sys.exit(0)
+        if sys.argv[1:3] == ["auth", "status"]:
+            print(json.dumps({"loggedIn": True, "authMethod": "oauth"}))
+            sys.exit(0)
+        sys.stdin.readline()
+        sys.stdout.write(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "ok", "session_id": "claude-queue-stub"}) + "\\n")
+        sys.stdout.flush()
+        """
+        try await withServer(providerScript: stubCLI) { server in
+            _ = try await owner(server, "POST", "/api/setup/complete", [:])
+            let project = try await owner(server, "POST", "/api/projects", [
+                "name": "큐 테스트",
+                "path": folder.path
+            ])
+            let projectId = try XCTUnwrap((project["project"] as? [String: Any])?["id"] as? String ?? project["id"] as? String)
+            let created = try await owner(server, "POST", "/api/sessions", [
+                "projectId": projectId,
+                "cwd": folder.path,
+                "title": "대기열 대화",
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "supervised"
+            ])
+            let sessionId = try XCTUnwrap((created["session"] as? [String: Any])?["id"] as? String ?? created["id"] as? String)
+
+            let enqueued1 = try await owner(server, "POST", "/api/sessions/\(sessionId)/queue", [
+                "input": ["text": "첫 대기 말"]
+            ])
+            let msg1 = try XCTUnwrap((enqueued1["message"] as? [String: Any])?["id"] as? String)
+            let enqueued2 = try await owner(server, "POST", "/api/sessions/\(sessionId)/queue", [
+                "input": ["text": "둘째 대기 말"]
+            ])
+            let msg2 = try XCTUnwrap((enqueued2["message"] as? [String: Any])?["id"] as? String)
+
+            let phone = try await pair(server, scope: .standard)
+            let detail = try await phone.repository.fetchSessionDetail(sessionId: sessionId)
+            XCTAssertEqual(detail.queuedMessages.map(\.id), [msg1, msg2])
+            XCTAssertEqual(detail.queuedMessages.map(\.text), ["첫 대기 말", "둘째 대기 말"])
+
+            let remainingAfterDelete = try await phone.repository.deleteQueuedMessage(sessionId: sessionId, messageId: msg1)
+            XCTAssertEqual(remainingAfterDelete?.map(\.id), [msg2])
+
+            let sendNowError = try await refusalCode {
+                let remaining = try await phone.repository.sendQueuedMessageNow(sessionId: sessionId, messageId: msg2)
+                XCTAssertEqual(remaining?.isEmpty ?? true, true)
+            }
+            if let sendNowError {
+                XCTAssertTrue(["owner_required", "forbidden", "already_sent"].contains(sendNowError), sendNowError)
+            }
+
+            let viewer = try await pair(server, scope: .readonly)
+            let readonlyCode = try await refusalCode {
+                _ = try await viewer.repository.deleteQueuedMessage(sessionId: sessionId, messageId: msg2)
+            }
+            XCTAssertEqual(readonlyCode, "mobile_readonly")
+
+            do {
+                _ = try await phone.repository.fetchSessionDetail(sessionId: "does-not-exist-\(UUID().uuidString)")
+                XCTFail("Expected SessionAccessDeniedError for 404 session")
+            } catch let denied as SessionAccessDeniedError {
+                XCTAssertEqual(denied.statusCode, 404)
+                XCTAssertEqual(denied.code, "session_not_found")
+                XCTAssertEqual(
+                    SessionAccessDeniedError.classify(statusCode: denied.statusCode, code: denied.code),
+                    .unavailable(statusCode: 404, code: "session_not_found")
+                )
+            }
         }
     }
 }

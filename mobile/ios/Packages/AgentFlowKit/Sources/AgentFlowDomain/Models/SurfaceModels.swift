@@ -36,6 +36,18 @@ public enum NotificationKind: String, Sendable, Equatable, Hashable {
 }
 
 public struct NotificationItem: Identifiable, Sendable, Equatable, Hashable {
+    public static let protectedKinds: Set<String> = [
+        "approval",
+        "question",
+        "triage",
+        "setup_change",
+        "conflict",
+        "handover",
+        "escalated",
+        "spec_approval",
+        "attach_stalled"
+    ]
+
     public let id: String
     public let title: String
     public let kind: NotificationKind
@@ -47,6 +59,15 @@ public struct NotificationItem: Identifiable, Sendable, Equatable, Hashable {
     public let isApproval: Bool
     public let sessionId: String?
     public let projectId: String?
+
+    public var isProtectedForSift: Bool {
+        if isApproval || kind == .needsYou { return true }
+        guard let raw = rawKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return false
+        }
+        return Self.protectedKinds.contains(raw)
+    }
 
     public init(
         id: String,

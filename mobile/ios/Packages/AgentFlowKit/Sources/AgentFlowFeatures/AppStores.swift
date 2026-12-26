@@ -1923,11 +1923,20 @@ public final class AppStores {
                         return
                     } catch {
                         guard !Task.isCancelled else { return }
+                        if let denied = error as? SessionAccessDeniedError {
+                            dispatch(.loadUnavailable(statusCode: denied.statusCode, code: denied.code, message: denied.message, generation: generation))
+                            return
+                        }
                         if case DomainError.unauthorized = error {
                             dispatch(.clearSubagentControls)
-                        } else if case DomainError.serverRefused(let code, _) = error,
-                                  ["mobile_readonly", "readonly_forbidden", "forbidden_origin", "token_revoked", "unauthorized", "sign_in_required"].contains(code) {
-                            dispatch(.clearSubagentControls)
+                        } else if case DomainError.serverRefused(let code, let message) = error {
+                            if ["mobile_readonly", "readonly_forbidden", "forbidden_origin", "token_revoked", "unauthorized", "sign_in_required"].contains(code) {
+                                dispatch(.clearSubagentControls)
+                            } else if let unavailable = SessionAccessDeniedError.classify(statusCode: nil, code: code),
+                                      case .unavailable(let statusCode, let normalizedCode) = unavailable {
+                                dispatch(.loadUnavailable(statusCode: statusCode, code: normalizedCode, message: message, generation: generation))
+                                return
+                            }
                         }
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
@@ -2032,6 +2041,59 @@ public final class AppStores {
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.interruptFailed(sessionId: sessionId, message: Self.errorMessage(error)))
+                    }
+                }
+            case .postSendQueuedNow(let sessionId, let messageId):
+                Task {
+                    do {
+                        let remaining = try await projectRepo.sendQueuedMessageNow(sessionId: sessionId, messageId: messageId)
+                        dispatch(.queuedMessageSentNow(sessionId: sessionId, messageId: messageId, remaining: remaining))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let code: String?
+                        if case DomainError.serverRefused(let refusedCode, _) = error {
+                            code = refusedCode
+                        } else {
+                            code = nil
+                        }
+                        dispatch(
+                            .queuedMessageActionFailed(
+                                sessionId: sessionId,
+                                messageId: messageId,
+                                code: code,
+                                message: Self.errorMessage(error)
+                            )
+                        )
+                    }
+                }
+            case .deleteQueuedMessage(let sessionId, let messageId, let restoredText):
+                Task {
+                    do {
+                        let remaining = try await projectRepo.deleteQueuedMessage(sessionId: sessionId, messageId: messageId)
+                        dispatch(
+                            .queuedMessageCancelled(
+                                sessionId: sessionId,
+                                messageId: messageId,
+                                restoredText: restoredText,
+                                remaining: remaining
+                            )
+                        )
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let code: String?
+                        if case DomainError.serverRefused(let refusedCode, _) = error {
+                            code = refusedCode
+                        } else {
+                            code = nil
+                        }
+                        dispatch(
+                            .queuedMessageActionFailed(
+                                sessionId: sessionId,
+                                messageId: messageId,
+                                code: code,
+                                message: Self.errorMessage(error)
+                            )
+                        )
                     }
                 }
             case .postQuestionResponse(let sessionId, let requestId, let response):
