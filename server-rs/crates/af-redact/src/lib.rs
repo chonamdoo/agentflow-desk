@@ -3351,29 +3351,65 @@ mod tests {
         assert_eq!(redact_sensitive_text(upper_marker_json), upper_marker_json);
     }
 
+    fn assert_linear_scaling(
+        build: impl Fn(usize) -> String,
+        run: impl Fn(&str) -> String,
+        n: usize,
+    ) -> String {
+        let small_n = n / 16;
+        let small_input = build(small_n);
+        let large_input = build(n);
+        let mut small_min = Duration::MAX;
+        let mut large_min = Duration::MAX;
+        let mut last_out = String::new();
+        for _ in 0..3 {
+            let small_start = Instant::now();
+            let small_out = std::hint::black_box(run(&small_input));
+            small_min = small_min.min(small_start.elapsed());
+            drop(small_out);
+
+            let large_start = Instant::now();
+            let large_out = std::hint::black_box(run(&large_input));
+            large_min = large_min.min(large_start.elapsed());
+            last_out = large_out;
+        }
+        assert!(
+            large_min < small_min.saturating_mul(64),
+            "expected linear scaling: n={small_n} took {small_min:?}, n={n} took {large_min:?}"
+        );
+        last_out
+    }
+
     #[test]
     fn remote_image_grants_urls_linear_bounds_and_colliding_keys() {
-        let mut big_inner = String::from("{");
-        for idx in 0..1200 {
-            if idx > 0 {
-                big_inner.push(',');
-            }
-            let _ = write!(big_inner, "\\\"k{idx}\\\":{idx}");
-        }
-        big_inner.push('}');
-        let large_js = format!("JSON.parse(\"{big_inner}\")");
-        let start = Instant::now();
-        let _ = redact_sensitive_text(&large_js);
-        assert!(start.elapsed() < Duration::from_millis(500));
+        let _ = assert_linear_scaling(
+            |count| {
+                let mut big_inner = String::from("{");
+                for idx in 0..count {
+                    if idx > 0 {
+                        big_inner.push(',');
+                    }
+                    let _ = write!(big_inner, "\\\"k{idx}\\\":{idx}");
+                }
+                big_inner.push('}');
+                format!("JSON.parse(\"{big_inner}\")")
+            },
+            redact_sensitive_text,
+            2400,
+        );
 
-        let mut large_arr = String::from(r#"[{"token":1,"nested":{"a":[1,2]}}"#);
-        for _ in 0..5000 {
-            large_arr.push_str(r#",{"token":1,"nested":{"a":[1,2]}}"#);
-        }
-        large_arr.push(']');
-        let arr_start = Instant::now();
-        let arr_out = redact_text_secrets_untruncated_json(&large_arr);
-        assert!(arr_start.elapsed() < Duration::from_millis(500));
+        let arr_out = assert_linear_scaling(
+            |count| {
+                let mut large_arr = String::from(r#"[{"token":1,"nested":{"a":[1,2]}}"#);
+                for _ in 0..count {
+                    large_arr.push_str(r#",{"token":1,"nested":{"a":[1,2]}}"#);
+                }
+                large_arr.push(']');
+                large_arr
+            },
+            redact_text_secrets_untruncated_json,
+            5000,
+        );
         assert_eq!(arr_out.matches("[REDACTED sha256:").count(), 5001);
         assert!(!arr_out.contains(r#""token":1"#));
 
@@ -3384,22 +3420,29 @@ mod tests {
         let deep_chain_out = redact_text_secrets_untruncated_json(&deep_chain);
         assert_eq!(deep_chain_out, redacted_marker(&deep_chain));
 
-        let mut colliding_obj = String::from("{");
-        for idx in 0..5000 {
-            if idx > 0 {
-                colliding_obj.push(',');
-            }
-            let spaces = " ".repeat((idx % 20) + 1);
-            let _ = write!(colliding_obj, "\"x?token={spaces}S{idx}\":{idx}");
-        }
-        colliding_obj.push('}');
-        let col_start = Instant::now();
-        let col_out = redact_text_secrets_untruncated_json(&colliding_obj);
-        assert!(
-            col_start.elapsed() < Duration::from_millis(500),
-            "quadratic collision slowdown"
+        let col_out = assert_linear_scaling(
+            |count| {
+                let mut colliding_obj = String::from("{");
+                for idx in 0..count {
+                    if idx > 0 {
+                        colliding_obj.push(',');
+                    }
+                    let dots: String = (0..13)
+                        .map(|bit| if idx >> bit & 1 == 0 { "./" } else { "%2e/" })
+                        .collect();
+                    let _ = write!(
+                        colliding_obj,
+                        "\"/api/remote-image/{dots}grant-same\":{idx}"
+                    );
+                }
+                colliding_obj.push('}');
+                colliding_obj
+            },
+            redact_text_secrets_untruncated_json,
+            2500,
         );
-        assert!(col_out.contains("[REDACTED sha256:"));
+        assert!(!col_out.contains("grant-same"));
+        assert_eq!(col_out.matches("]#").count(), 2499);
 
         let deep_repeat = format!("{{\"token\":1}}{}", ",}".repeat(20_000));
         let deep_out = redact_sensitive_text(&deep_repeat);
