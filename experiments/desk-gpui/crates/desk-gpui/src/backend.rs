@@ -504,6 +504,7 @@ pub enum BackendMsg {
     },
     ResolvedInboxLoaded {
         generation: u64,
+        request_seq: u64,
         result: Result<Vec<desk_protocol::InboxItem>, String>,
     },
     SessionQuestionRespondResult {
@@ -2175,6 +2176,7 @@ pub struct BackendController {
     self_improvement_project_gen: AtomicU64,
     self_improvement_export_gen: AtomicU64,
     work_items_req_seq: AtomicU64,
+    resolved_inbox_seq: AtomicU64,
     settings_order: Mutex<SettingsOrder>,
     quota_requests: QuotaRequests,
     composition_lists: Mutex<CompositionListRequests>,
@@ -2452,6 +2454,7 @@ impl BackendController {
             self_improvement_project_gen: AtomicU64::new(0),
             self_improvement_export_gen: AtomicU64::new(0),
             work_items_req_seq: AtomicU64::new(0),
+            resolved_inbox_seq: AtomicU64::new(0),
             settings_order: Default::default(),
             quota_requests: Default::default(),
             composition_lists: Default::default(),
@@ -2810,7 +2813,6 @@ impl BackendController {
             if let Some(prev) = old_rt {
                 prev.shutdown().await;
             }
-            refresh_resolved_inbox_and_emit(&client, expected_gen, &tx).await;
             start_realtime_on(client, rt_slot, rt_gen, expected_gen, tx).await;
         });
     }
@@ -3596,7 +3598,6 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
-        let client_gen = self.realtime_gen.load(Ordering::Acquire);
         self.runtime.spawn(async move {
             let kind_norm = item.kind.trim().to_ascii_lowercase();
             let res = if kind_norm == "spec_approval" {
@@ -3680,7 +3681,6 @@ impl BackendController {
                     result: res,
                 })
                 .await;
-            refresh_resolved_inbox_and_emit(&client, client_gen, &tx).await;
         });
     }
 
@@ -6100,22 +6100,20 @@ impl BackendController {
             return;
         };
         let rt_slot = self.realtime_slot.clone();
-        let expected_gen = self.realtime_gen.load(Ordering::Acquire);
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
-            refresh_resolved_inbox_and_emit(&client, expected_gen, &tx).await;
         });
     }
 
     pub fn refresh_resolved_inbox(&self) {
-        let Some(client) = self.current_desk_client() else {
+        let Some((client, generation)) = self.tagged_client() else {
             return;
         };
-        let generation = self.realtime_gen.load(Ordering::Acquire);
+        let request_seq = self.resolved_inbox_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            refresh_resolved_inbox_and_emit(&client, generation, &tx).await;
+            refresh_resolved_inbox_and_emit(&client, generation, request_seq, &tx).await;
         });
     }
 
@@ -12387,6 +12385,7 @@ async fn refresh_snapshot_and_emit(
 async fn refresh_resolved_inbox_and_emit(
     client: &DeskClient,
     generation: u64,
+    request_seq: u64,
     tx: &async_channel::Sender<BackendMsg>,
 ) {
     let result = client
@@ -12394,7 +12393,11 @@ async fn refresh_resolved_inbox_and_emit(
         .await
         .map_err(|err| err.to_string());
     let _ = tx
-        .send(BackendMsg::ResolvedInboxLoaded { generation, result })
+        .send(BackendMsg::ResolvedInboxLoaded {
+            generation,
+            request_seq,
+            result,
+        })
         .await;
 }
 

@@ -2128,7 +2128,7 @@ async fn run_connected_journey(
         .first()
         .map(|s| s.id.clone())
         .ok_or_else(|| "expected at least one real live session in snapshot".to_string())?;
-    let _ = real_resolved_from_server;
+    let real_resolved_count = real_resolved_from_server.len();
 
     let resolved_live: desk_protocol::InboxItem = serde_json::from_value(json!({
         "id": "inb-r-live",
@@ -2161,6 +2161,46 @@ async fn run_connected_journey(
         "sessionId": "   "
     }))
     .map_err(|e| format!("build resolved_blank: {e}"))?;
+    let resolved_stale_gen: desk_protocol::InboxItem = serde_json::from_value(json!({
+        "id": "inb-r-stale-gen",
+        "kind": "approval",
+        "status": "resolved",
+        "priority": "normal",
+        "title": "이전 세대 응답"
+    }))
+    .map_err(|e| format!("build resolved_stale_gen: {e}"))?;
+    let resolved_stale_seq: desk_protocol::InboxItem = serde_json::from_value(json!({
+        "id": "inb-r-stale-seq",
+        "kind": "approval",
+        "status": "resolved",
+        "priority": "normal",
+        "title": "이전 순번 응답"
+    }))
+    .map_err(|e| format!("build resolved_stale_seq: {e}"))?;
+    let question_proto: desk_protocol::InboxItem = serde_json::from_value(json!({
+        "id": "inb-q-live",
+        "kind": "question",
+        "status": "open",
+        "priority": "normal",
+        "title": "질문 항목",
+        "sessionId": live_session_sid,
+        "itemId": "item-q-1",
+        "requestId": "req-q-1",
+        "questions": [
+            {
+                "id": "q1",
+                "header": "확인",
+                "question": "계속할까요?",
+                "options": [
+                    { "id": "opt-1", "label": "예", "description": "진행" }
+                ]
+            }
+        ]
+    }))
+    .map_err(|e| format!("build question_proto: {e}"))?;
+    let question_meta =
+        crate::session_question_card::SessionQuestionMeta::from_inbox_item(&question_proto)
+            .ok_or_else(|| "expected valid SessionQuestionMeta for question_proto".to_string())?;
 
     let verified_sids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let verified_sids_cb = Arc::clone(&verified_sids);
@@ -2176,7 +2216,41 @@ async fn run_connected_journey(
         a.handle_backend_msg(
             BackendMsg::ResolvedInboxLoaded {
                 generation: gen_id,
+                request_seq: 1,
+                result: Ok(real_resolved_from_server),
+            },
+            &session_slot,
+            cx,
+        );
+        if a.inbox_pane.read(cx).sent_items.len() != real_resolved_count {
+            return Err(format!(
+                "expected real resolved inbox count {real_resolved_count}, got {}",
+                a.inbox_pane.read(cx).sent_items.len()
+            ));
+        }
+        a.handle_backend_msg(
+            BackendMsg::ResolvedInboxLoaded {
+                generation: gen_id,
+                request_seq: 2,
                 result: Ok(vec![resolved_live, resolved_deleted, resolved_blank]),
+            },
+            &session_slot,
+            cx,
+        );
+        a.handle_backend_msg(
+            BackendMsg::ResolvedInboxLoaded {
+                generation: gen_id.wrapping_sub(1),
+                request_seq: 99,
+                result: Ok(vec![resolved_stale_gen]),
+            },
+            &session_slot,
+            cx,
+        );
+        a.handle_backend_msg(
+            BackendMsg::ResolvedInboxLoaded {
+                generation: gen_id,
+                request_seq: 1,
+                result: Ok(vec![resolved_stale_seq]),
             },
             &session_slot,
             cx,
@@ -2220,6 +2294,10 @@ async fn run_connected_journey(
 
         a.inbox_pane.update(cx, |pane, cx| {
             pane.set_items(vec![q_item.clone(), a_item.clone()]);
+            pane.set_question_metas(HashMap::from([(q_item.id.clone(), question_meta)]));
+            pane.selected_item_id = Some(q_item.id.clone());
+            pane.view_mode = crate::inbox_pane::InboxViewMode::Sift;
+            pane.gate_blocked = false;
             if pane.is_sift_eligible(&q_item) || pane.current_sift_target(&q_item).is_some() {
                 return Err("question item must not be sift-eligible".to_string());
             }
@@ -2243,9 +2321,16 @@ async fn run_connected_journey(
             }
             if pane.sent_items.len() != 3 {
                 return Err(format!(
-                    "expected 3 sent items to survive snapshot refresh, got {}",
+                    "expected 3 sent items to survive snapshot refresh and stale responses, got {}",
                     pane.sent_items.len()
                 ));
+            }
+            if pane
+                .sent_items
+                .iter()
+                .any(|it| it.id == "inb-r-stale-gen" || it.id == "inb-r-stale-seq")
+            {
+                return Err("stale generation or request_seq overwrote sent_items".to_string());
             }
             if pane
                 .sent_items
@@ -2292,11 +2377,19 @@ async fn run_connected_journey(
                     ));
                 }
             }
-            pane.view_mode = crate::inbox_pane::InboxViewMode::Sent;
             cx.notify();
             Ok::<(), String>(())
         })?;
         a.center_mode = crate::CenterMode::Confirm;
+        if !a.inbox_detail_question_card_visible(cx) {
+            return Err(
+                "selected answerable question card must be visible in Sift view".to_string(),
+            );
+        }
+        a.inbox_pane.update(cx, |pane, cx| {
+            pane.view_mode = crate::inbox_pane::InboxViewMode::Sent;
+            cx.notify();
+        });
         if a.inbox_detail_question_card_visible(cx) {
             return Err("hidden question card must not accept keyboard in Sent view".to_string());
         }
@@ -2327,7 +2420,7 @@ async fn run_connected_journey(
 
     rt.block_on(realtime.shutdown());
     println!(
-        "auth_required_real_server_journey: PASSED (connected BackendController, ambiguous 401 auth_check_delayed retryable=true non-expiry, explicit auth_required -> account/provider isolation, stale epoch ignored, real ProbeAccount+ProviderAccountsLoaded recovery, historical ThreadLoaded non-replay, auto-session deferred resolution, real SetupStatusLoaded recovery, probe & setup recovery scoped per provider/account, inbox GET /api/inbox?status=resolved survives GET /api/snapshot, sift eligibility/revalidation/defer, live-vs-deleted session verify gating, Sent hides question keyboard)"
+        "auth_required_real_server_journey: PASSED (connected BackendController, ambiguous 401 auth_check_delayed retryable=true non-expiry, explicit auth_required -> account/provider isolation, stale epoch ignored, real ProbeAccount+ProviderAccountsLoaded recovery, historical ThreadLoaded non-replay, auto-session deferred resolution, real SetupStatusLoaded recovery, probe & setup recovery scoped per provider/account, inbox GET /api/inbox?status=resolved survives GET /api/snapshot, stale gen/seq rejected, sift eligibility/revalidation/defer, live-vs-deleted session verify gating, Sift true -> Sent false question keyboard)"
     );
     Ok(())
 }

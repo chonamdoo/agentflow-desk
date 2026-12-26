@@ -2703,6 +2703,7 @@ pub struct DeskApp {
     swarm_inbox_snapshot: Vec<desk_protocol::InboxItem>,
     resolved_inbox: Vec<desk_protocol::InboxItem>,
     last_snapshot_inbox: Vec<desk_protocol::InboxItem>,
+    last_resolved_inbox_seq: u64,
     swarm_question_drafts: crate::session_question_card::SessionQuestionDraftStore,
     swarm_decision_in_flight: Arc<Mutex<HashSet<(String, String)>>>,
     swarm_submit_guard_slot: Arc<Mutex<SwarmActiveQuestionSubmitGuard>>,
@@ -5761,6 +5762,7 @@ impl DeskApp {
             swarm_inbox_snapshot: Vec::new(),
             resolved_inbox: Vec::new(),
             last_snapshot_inbox: Vec::new(),
+            last_resolved_inbox_seq: 0,
             swarm_question_drafts:
                 crate::session_question_card::SessionQuestionDraftStore::with_shared_in_flight(
                     swarm_decision_in_flight.clone(),
@@ -9017,6 +9019,10 @@ impl DeskApp {
                 .reset_for_connection(generation);
             self.swarm_batches_state.reset_for_connection();
             self.swarm_inbox_snapshot.clear();
+            self.resolved_inbox.clear();
+            self.last_snapshot_inbox.clear();
+            self.last_resolved_inbox_seq = 0;
+            self.sync_inbox_sent_items(cx);
             self.thread_question_notice_session_id = None;
             self.pending_question_respond_epochs
                 .lock()
@@ -9350,6 +9356,7 @@ impl DeskApp {
                 }
                 self.refresh_health_studio_if_open(cx);
                 self.backend.refresh_settings_document();
+                self.backend.refresh_resolved_inbox();
                 if let Some((pid, project_gen, epoch)) =
                     self.swarm_batches_state.begin_refresh_active()
                 {
@@ -11022,6 +11029,7 @@ impl DeskApp {
                 self.workflow_records = Default::default();
                 self.resolved_inbox.clear();
                 self.last_snapshot_inbox.clear();
+                self.last_resolved_inbox_seq = 0;
                 self.sync_inbox_sent_items(cx);
                 self.backend.refresh_settings_document();
                 self.backend.refresh_resolved_inbox();
@@ -11504,12 +11512,19 @@ impl DeskApp {
                     self.backend.refresh_resolved_inbox();
                 }
             }
-            BackendMsg::ResolvedInboxLoaded { generation, result } => {
+            BackendMsg::ResolvedInboxLoaded {
+                generation,
+                request_seq,
+                result,
+            } => {
                 if generation == self.backend.connection_generation()
-                    && let Ok(items) = result
+                    && request_seq >= self.last_resolved_inbox_seq
                 {
-                    self.resolved_inbox = items;
-                    self.sync_inbox_sent_items(cx);
+                    self.last_resolved_inbox_seq = request_seq;
+                    if let Ok(items) = result {
+                        self.resolved_inbox = items;
+                        self.sync_inbox_sent_items(cx);
+                    }
                 }
             }
             BackendMsg::SessionQuestionRespondResult {
