@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-#[path = "common/provider_models.rs"]
-mod provider_models;
+use super::provider_models;
 
 use std::fs;
 use std::io::{BufRead, BufReader};

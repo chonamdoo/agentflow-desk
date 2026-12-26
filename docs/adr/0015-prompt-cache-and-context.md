@@ -450,7 +450,7 @@ Claude→Codex→Claude 전환, 승인 뒤 재시도, 재시드 뒤 "아까 승�
 ```bash
 cargo test --manifest-path server-rs/Cargo.toml -p af-desk-db
 cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --lib
-cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test provider_conformance
+cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test s8_bundle_4 -- provider_conformance::
 cargo clippy --manifest-path server-rs/Cargo.toml --workspace -- -D warnings
 sh tools/lint-diff.sh --staged
 ```
@@ -461,10 +461,10 @@ sh tools/lint-diff.sh --staged
 | PR-1 | 요청 단위 파서: `RequestUsageTracker`(Claude 방언의 `message.id` 중복 제거·하위 에이전트 분리, agy 마지막 관측, Codex는 `None`), `TurnUsageDetail`, 압축 경계·버전 관측. DB 없음 | 약 350줄 | 첫날 확인(2.3.1) | `cargo test … -p af-desk-server --features test-support --lib request_usage` (T-U1·T-U2) |
 | PR-2 | `usage_turn_detail` 마이그레이션, 같은 트랜잭션 쓰기, `TurnKind`·`context_mode`·`static_prefix_sha256`·`cli_version` 배선, CSV `?detail=1` | 약 400줄 | PR-1 | `cargo test … -p af-desk-db --test all -- db_migrations_and_reads::`; `cargo test … -p af-desk-server --features test-support --test usage_ledger_e2e` (T-U3–T-U6); `pnpm --dir app --filter @codeden/server test -- migrations` |
 | — | **게이트 G1–G3 측정**(사람, 승인 뒤). "변경 전" 기준선 수집 | — | PR-2 | 결과 문서 |
-| PR-3 | `bot_conversations.resume_context_tokens`, 회전 시 저장, 판정이 lease 값만 읽음, `latest_bot_conversation_input_tokens` 삭제 | 약 250줄 | PR-1 | `cargo test … -p af-desk-server --features test-support --test bot_resume_reseed_e2e` (T-S1–T-S3, T-S8); `cargo test … -p af-desk-db --test all -- bot_resume_reseed::` |
+| PR-3 | `bot_conversations.resume_context_tokens`, 회전 시 저장, 판정이 lease 값만 읽음, `latest_bot_conversation_input_tokens` 삭제 | 약 250줄 | PR-1 | `cargo test … -p af-desk-server --features test-support --test s8_bundle_4 -- bot_resume_reseed_e2e::` (T-S1–T-S3, T-S8); `cargo test … -p af-desk-db --test all -- bot_resume_reseed::` |
 | PR-4 | `TurnContext` 타입과 `frame_prompt` 렌더, 룸 `remaining hops` 이동 | 약 250줄 | — | `cargo test … -p af-desk-server --features test-support --lib prompt_layers` (T-L1, T-L5 룸 분) |
 | PR-5 | 세션: 날짜·프로젝트 목록·스킬을 턴 층으로, `StaticSystemPrompt` 이름 변경, 차분 전달, 영수증 시점·필드, 압축 경계 처리, `[Instructions Update]` | 약 450줄. 넘으면 스킬과 나머지로 나눈다 | PR-4, PR-1 | `cargo test … -p af-desk-server --features test-support --test skills_auto_loader_e2e` (T-R1–T-R5); `--lib prompt_layers` (T-L3·T-L4·T-L7) |
-| PR-6 | 1:1 봇: 날짜와 slot 가용성을 턴 층으로, 구성 slot 고정 번호, 결속 해시 `/2` | 약 300줄 | PR-4, PR-3 | `cargo test … -p af-desk-server --features test-support --test bot_resume_reseed_e2e` (T-S4–T-S7); `--lib prompt_layers` (T-L2); `--test bot_subagents_e2e` |
+| PR-6 | 1:1 봇: 날짜와 slot 가용성을 턴 층으로, 구성 slot 고정 번호, 결속 해시 `/2` | 약 300줄 | PR-4, PR-3 | `cargo test … -p af-desk-server --features test-support --test s8_bundle_4 -- bot_resume_reseed_e2e::` (T-S4–T-S7); `--lib prompt_layers` (T-L2); `--test bot_subagents_e2e` |
 | PR-7 | 구조화 체크포인트: 등급별 저장, 참조 줄 렌더, 실패 증거, 옛 형식 수용 | 약 350줄 | PR-3 | `cargo test … -p af-desk-db --test all -- bot_resume_reseed::` (T-C1–T-C8) |
 | PR-8 | 측정 스크립트와 X1–X4 결과 문서(사람이 실행) | 스크립트 약 200줄 | PR-4–PR-6 | `sh tools/measure/prompt_cache_ab.sh --dry-run`(mock CLI로 표 형식만 검증) |
 

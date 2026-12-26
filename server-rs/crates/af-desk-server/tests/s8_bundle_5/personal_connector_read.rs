@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-#[path = "common/codemode.rs"]
-pub mod support;
+pub use super::support;
 
 use http::{Method, StatusCode};
 use serde_json::json;

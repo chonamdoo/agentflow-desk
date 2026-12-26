@@ -120,7 +120,7 @@ Take a point-in-time encrypted snapshot of the `/data` volume, record the snapsh
 ## 6. Evidence Capture Checklist (EV-3)
 
 Record in `docs/evidence/135/`, keeping **static contract checks** strictly separate from **live restore measurements**:
-- **Static / offline contract checks** (seconds, no cloud I/O): `bash deploy/vm/test-static.sh`, `bash deploy/vm/test-bk1.sh`, `python3 tools/dev-check.py --parallel server -p af-desk-server --test personal_host_recovery`.
+- **Static / offline contract checks** (seconds, no cloud I/O): `bash deploy/vm/test-static.sh`, `bash deploy/vm/test-bk1.sh`, `python3 tools/dev-check.py --parallel server -p af-desk-server --test s8_bundle_5 -- personal_host_recovery::`.
 - **Live restore drill elapsed timings** (wall-clock minutes on real VM/EBS): snapshot creation, volume creation, boot to `quarantine`, read-only `cmp`, `adopt --commit`, `host resume`, and `resume-after-restore`.
 - Output of `deploy/vm/backup-status.sh --json` (last successful snapshot timestamp).
 - Output of `sudo /opt/afdesk/backup-status.sh --check-vm-no-aws-creds --check-imds`.

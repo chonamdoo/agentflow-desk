@@ -108,7 +108,7 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
 - **검증 명령**:
   ```bash
   cargo test --manifest-path server-rs/Cargo.toml -p af-desk-db --test all -- usage_cache_metrics::
-  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test bot_resume_reseed_e2e
+  cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test s8_bundle_4 -- bot_resume_reseed_e2e::
   cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test s8_bundle_1 -- cache_prefix_hygiene::
   ```
 

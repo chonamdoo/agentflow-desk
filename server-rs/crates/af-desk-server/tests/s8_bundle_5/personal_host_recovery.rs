@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-#[path = "common/personal_host.rs"]
-mod personal_host_helper;
+use super::personal_host_helper;
 
 use std::fs;
 use std::path::Path;
