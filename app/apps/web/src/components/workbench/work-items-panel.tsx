@@ -89,12 +89,15 @@ function isTerminalStatus(status: SessionWorkItemStatus): boolean {
   return status === "verified_done" || status === "dropped_by_user";
 }
 
-function latestRootTodoList(
-  transcript: TranscriptState | undefined,
-): { item: ItemOf<"todo_list">; active: boolean } | null {
-  if (!transcript?.rootThreadId) return null;
+type RootTodoState =
+  | { readonly kind: "none" }
+  | { readonly kind: "cleared"; readonly item: ItemOf<"todo_list"> }
+  | { readonly kind: "active"; readonly item: ItemOf<"todo_list">; readonly active: boolean };
+
+function latestRootTodoState(transcript: TranscriptState | undefined): RootTodoState {
+  if (!transcript?.rootThreadId) return { kind: "none" };
   const rootThread = transcript.threads[transcript.rootThreadId];
-  if (!rootThread || rootThread.parentThreadId !== null) return null;
+  if (!rootThread || rootThread.parentThreadId !== null) return { kind: "none" };
   for (let i = rootThread.itemIds.length - 1; i >= 0; i--) {
     const id = rootThread.itemIds[i];
     if (!id) continue;
@@ -102,13 +105,18 @@ function latestRootTodoList(
     if (!entry || entry.threadId !== transcript.rootThreadId || entry.item.kind !== "todo_list") {
       continue;
     }
-    if (entry.item.todos.length === 0) return null;
+    if (entry.item.todos.length === 0) {
+      return entry.item.status === "completed"
+        ? { kind: "cleared", item: entry.item }
+        : { kind: "none" };
+    }
     return {
+      kind: "active",
       item: entry.item,
       active: isTodoListActive(entry.item, transcript),
     };
   }
-  return null;
+  return { kind: "none" };
 }
 
 interface WorkItemDraft {
@@ -156,7 +164,8 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const archived = useProjectArchived(session?.projectId) || Boolean(session?.archivedAt);
   const transcript = useTranscriptsStore((s) => (sessionId ? s.byId[sessionId] : undefined));
-  const aiTodo = useMemo(() => latestRootTodoList(transcript), [transcript]);
+  const aiTodoState = useMemo(() => latestRootTodoState(transcript), [transcript]);
+  const aiTodo = aiTodoState.kind === "active" ? aiTodoState : null;
 
   const draft = useWorkItemDraftStore((s) => s.drafts[sessionId] ?? emptyWorkItemDraft);
   const title = draft.title;
@@ -464,6 +473,16 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
 
         {view === "list" ? (
           <>
+            {aiTodoState.kind === "cleared" && (
+              <div
+                data-testid="work-items-ai-todos-cleared"
+                data-plan-state="cleared"
+                className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))]/40 px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--fg3,var(--muted-foreground))]"
+              >
+                {t("workItems.aiTodos.cleared")}
+              </div>
+            )}
+
             {aiTodo && (
               <Card
                 data-testid="work-items-ai-todos"
@@ -725,13 +744,31 @@ function WorkItemCard({
       data-testid={`work-item-row-${item.id}`}
       data-status={item.status}
       data-revision={item.revision}
+      data-pinned={item.pinned ? "true" : "false"}
+      data-human-protected={item.humanProtected ? "true" : "false"}
+      data-last-editor={item.lastEditor ?? ""}
       className="space-y-[var(--s2u)] p-[var(--s3u)] text-xs"
     >
-      <div className="flex flex-wrap items-start justify-between gap-[var(--s2u)]">
-        <div className="min-w-0 flex-1 wrap-anywhere font-medium text-[var(--fg,var(--foreground))]">
+      <div className="space-y-[var(--s1u)]">
+        <div className="min-w-0 wrap-anywhere font-medium text-[var(--fg,var(--foreground))]">
           {item.title}
         </div>
         <div className="flex flex-wrap items-center gap-[var(--s1u)]">
+          {item.pinned && (
+            <Chip tone="running" data-testid={`work-item-pinned-${item.id}`}>
+              {translateCurrent("workItems.meta.pinned")}
+            </Chip>
+          )}
+          {item.humanProtected && (
+            <Chip tone="needs" data-testid={`work-item-protected-${item.id}`}>
+              {translateCurrent("workItems.meta.humanProtected")}
+            </Chip>
+          )}
+          {item.lastEditor && (
+            <Chip tone="idle" data-testid={`work-item-last-editor-${item.id}`}>
+              {translateCurrent(`workItems.meta.lastEditor.${item.lastEditor}`)}
+            </Chip>
+          )}
           <Chip tone={statusTone(item.status)}>{statusLabel(item.status, isKo)}</Chip>
           <Chip tone="idle">rev {item.revision}</Chip>
         </div>
