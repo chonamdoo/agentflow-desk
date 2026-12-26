@@ -45,7 +45,10 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-  await new Promise<void>((resolve) => site.close(() => resolve()));
+  await new Promise<void>((resolve) => {
+    site.close(() => resolve());
+    site.closeAllConnections();
+  });
 });
 
 test("nara rstack header width, dock width alignment, live browser pip flow, and responsive overflow", async ({
