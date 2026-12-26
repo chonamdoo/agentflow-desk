@@ -72,13 +72,13 @@ pub fn normalize_server_features(features: &[String]) -> Vec<String> {
 
 fn non_empty_env_path(value: Option<&OsStr>) -> Option<&OsStr> {
     let raw = value?;
-    if raw.is_empty() {
-        return None;
+    match raw.to_str() {
+        Some(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| OsStr::new(trimmed))
+        }
+        None => (!raw.is_empty()).then_some(raw),
     }
-    if raw.to_str().is_some_and(|s| s.trim().is_empty()) {
-        return None;
-    }
-    Some(raw)
 }
 
 fn same_binary_path(a: &OsStr, b: &OsStr) -> bool {
@@ -124,6 +124,16 @@ pub fn server_bin_meta_path(bin: &Path) -> PathBuf {
     let mut name = bin.as_os_str().to_os_string();
     name.push(SERVER_BIN_META_SUFFIX);
     PathBuf::from(name)
+}
+
+fn find_server_bin_meta_path(bin: &Path) -> Option<PathBuf> {
+    let direct = server_bin_meta_path(bin);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let real = fs::canonicalize(bin).ok()?;
+    let real_meta = server_bin_meta_path(&real);
+    real_meta.is_file().then_some(real_meta)
 }
 
 pub fn cargo_lock_sha256(repo_root: &Path) -> Result<String, String> {
@@ -271,35 +281,35 @@ pub fn check_server_bin_for_reuse_with_expected(
             path,
         });
     }
-    let meta_path = server_bin_meta_path(&path);
-    if meta_path.is_file() {
-        let raw = match fs::read_to_string(&meta_path) {
-            Ok(raw) => raw,
-            Err(err) => {
-                return Ok(ServerBinCheck::Fallback {
-                    reason: format!(
-                        "read server binary metadata `{}` failed: {err}",
-                        meta_path.display()
-                    ),
-                    path,
-                });
-            }
-        };
-        let meta: ServerBinMeta = match serde_json::from_str(&raw) {
-            Ok(meta) => meta,
-            Err(err) => {
-                return Ok(ServerBinCheck::Fallback {
-                    reason: format!(
-                        "parse server binary metadata `{}` failed: {err}",
-                        meta_path.display()
-                    ),
-                    path,
-                });
-            }
-        };
-        if let Err(reason) = validate_server_bin_meta(&meta, expected) {
-            return Ok(ServerBinCheck::Fallback { path, reason });
+    let Some(meta_path) = find_server_bin_meta_path(&path) else {
+        return Ok(ServerBinCheck::Reuse(path));
+    };
+    let raw = match fs::read_to_string(&meta_path) {
+        Ok(raw) => raw,
+        Err(err) => {
+            return Ok(ServerBinCheck::Fallback {
+                reason: format!(
+                    "read server binary metadata `{}` failed: {err}",
+                    meta_path.display()
+                ),
+                path,
+            });
         }
+    };
+    let meta: ServerBinMeta = match serde_json::from_str(&raw) {
+        Ok(meta) => meta,
+        Err(err) => {
+            return Ok(ServerBinCheck::Fallback {
+                reason: format!(
+                    "parse server binary metadata `{}` failed: {err}",
+                    meta_path.display()
+                ),
+                path,
+            });
+        }
+    };
+    if let Err(reason) = validate_server_bin_meta(&meta, expected) {
+        return Ok(ServerBinCheck::Fallback { path, reason });
     }
     Ok(ServerBinCheck::Reuse(path))
 }
@@ -323,8 +333,7 @@ pub fn check_server_bin_for_reuse(
             path,
         });
     }
-    let meta_path = server_bin_meta_path(&path);
-    if !meta_path.is_file() {
+    if find_server_bin_meta_path(&path).is_none() {
         return Ok(ServerBinCheck::Reuse(path));
     }
     let expected = match current_server_bin_meta(repo_root, profile, features) {
@@ -827,6 +836,19 @@ mod tests {
             None
         );
         assert_eq!(
+            super::resolve_server_bin_env_values(Some(OsStr::new("  /a/srv  ")), None)
+                .expect("trimmed primary"),
+            Some(PathBuf::from("/a/srv"))
+        );
+        assert_eq!(
+            super::resolve_server_bin_env_values(
+                Some(OsStr::new(" /same/srv ")),
+                Some(OsStr::new("/same/srv\n"))
+            )
+            .expect("trimmed exact match"),
+            Some(PathBuf::from("/same/srv"))
+        );
+        assert_eq!(
             super::resolve_server_bin_env_values(Some(OsStr::new("/a/srv")), None)
                 .expect("primary only"),
             Some(PathBuf::from("/a/srv"))
@@ -1017,5 +1039,28 @@ mod tests {
                 .expect("corrupt sidecar falls back"),
             super::ServerBinCheck::Fallback { .. }
         ));
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("af-desk-server-symlink");
+            std::os::unix::fs::symlink(&bin, &link).expect("symlink");
+            std::fs::write(
+                &meta_path,
+                serde_json::to_string(&wrong_features).expect("serialize wrong meta"),
+            )
+            .expect("write wrong meta");
+            match super::check_server_bin_for_reuse_with_expected(
+                Some(link.as_os_str()),
+                None,
+                &expected,
+            )
+            .expect("symlink resolves real target sidecar")
+            {
+                super::ServerBinCheck::Fallback { reason, .. } => {
+                    assert!(reason.contains("features mismatch"), "{reason}");
+                }
+                other => panic!("expected fallback for symlink target sidecar, got {other:?}"),
+            }
+        }
     }
 }

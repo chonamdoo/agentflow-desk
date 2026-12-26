@@ -725,7 +725,7 @@ canonical_path_if_exists() {
   done
   dir="$(dirname -- "$raw")"
   base="$(basename -- "$raw")"
-  dir="$(CDPATH= cd -- "$dir" && pwd -P)" || return 1
+  dir="$(CDPATH= cd -P -- "$dir" && pwd -P)" || return 1
   printf '%s/%s\n' "$dir" "$base"
 }
 
@@ -780,12 +780,13 @@ features_to_json() {
 }
 
 write_server_bin_meta() {
-  local bin="$1" profile="$2" lock_sha rustc_ver features_json
+  local bin="$1" profile="$2" lock_sha rustc_ver features_json tmp
   shift 2
   lock_sha="$(current_cargo_lock_sha256)"
   rustc_ver="$(current_rustc_version)"
   features_json="$(features_to_json "$@")"
-  jq -cn \
+  tmp="$(mktemp "$bin.meta.json.tmp.XXXXXX")" || return 1
+  if ! jq -cn \
     --argjson schemaVersion "$SERVER_BIN_META_SCHEMA" \
     --arg worktreeTree "$TREE_HASH" \
     --arg cargoLockSha256 "$lock_sha" \
@@ -799,13 +800,33 @@ write_server_bin_meta() {
       rustcVersion: $rustcVersion,
       profile: $profile,
       features: $features
-    }' > "$bin.meta.json" || return 1
+    }' > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! mv -f "$tmp" "$bin.meta.json"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+resolve_server_bin_meta_path() {
+  local bin="$1" real
+  if [ -f "$bin.meta.json" ]; then
+    printf '%s\n' "$bin.meta.json"
+    return 0
+  fi
+  if real="$(canonical_path_if_exists "$bin")" && [ -f "$real.meta.json" ]; then
+    printf '%s\n' "$real.meta.json"
+    return 0
+  fi
+  return 1
 }
 
 validate_server_bin_meta() {
-  local bin="$1" want_profile="$2" meta="$1.meta.json" lock_sha rustc_ver features_json
+  local bin="$1" want_profile="$2" meta lock_sha rustc_ver features_json
   shift 2
-  [ -f "$meta" ] || return 0
+  meta="$(resolve_server_bin_meta_path "$bin")" || return 0
   lock_sha="$(current_cargo_lock_sha256)"
   rustc_ver="$(current_rustc_version)"
   features_json="$(features_to_json "$@")"
@@ -823,7 +844,8 @@ validate_server_bin_meta() {
       and ($wantRustc == "" or .rustcVersion == $wantRustc)
       and .profile == $wantProfile
       and ((.features // null) | type == "array")
-      and ((.features | map(select(type == "string" and length > 0)) | sort | unique) == $wantFeatures)
+      and (.features | all(type == "string"))
+      and ((.features | map(select(length > 0)) | sort | unique) == $wantFeatures)
     ' "$meta" > /dev/null 2>&1
 }
 
@@ -905,6 +927,7 @@ job_server_warm() {
 }
 
 job_server() {
+  unset AFDESK_SERVER_BIN AF_DESK_SERVER_BIN
   test_group server server "$SERVER_THREADS"
 }
 
@@ -936,6 +959,7 @@ job_other() {
 run_feature_line() {
   local index="$1" pkg="${FEATURE_PKGS[$1]}" out="$WORK_DIR/feature.out" rc=0 ran
   local -a args=() filters=()
+  unset AFDESK_SERVER_BIN AF_DESK_SERVER_BIN
   read -r -a args <<< "${FEATURE_FLAGS[$index]}"
   if [ -n "${FEATURE_FILTERS[$index]}" ]; then
     read -r -a filters <<< "${FEATURE_FILTERS[$index]}"

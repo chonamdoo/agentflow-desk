@@ -76,6 +76,7 @@ async fn server_binary(repo: &Path, explicit: Option<PathBuf>) -> Result<PathBuf
         .map(PathBuf::from)
         .unwrap_or_else(|| repo.join("server-rs/target"));
     let built = target.join("debug/af-desk-server");
+    let mut rejected: Option<PathBuf> = None;
     let from_env = match explicit {
         Some(path) => Some(path),
         None => match crate::test_binaries::check_server_bin_for_reuse(
@@ -89,18 +90,42 @@ async fn server_binary(repo: &Path, explicit: Option<PathBuf>) -> Result<PathBuf
         {
             crate::test_binaries::ServerBinCheck::Reuse(path) => Some(path),
             crate::test_binaries::ServerBinCheck::Missing => None,
-            crate::test_binaries::ServerBinCheck::Fallback { reason, .. } => {
+            crate::test_binaries::ServerBinCheck::Fallback { path, reason } => {
                 eprintln!("warning: {reason}; falling back to built server binary");
+                rejected = Some(std::fs::canonicalize(&path).unwrap_or(path));
                 None
             }
         },
     };
-    for path in [from_env, Some(built.clone())].into_iter().flatten() {
-        if path
+    if let Some(path) = from_env
+        && path
             .metadata()
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    {
+        return Ok(path.canonicalize()?);
+    }
+    let built_matches_rejected = rejected.as_ref().is_some_and(|bad| {
+        bad == &built || std::fs::canonicalize(&built).is_ok_and(|canon| &canon == bad)
+    });
+    if !built_matches_rejected
+        && built
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    {
+        match crate::test_binaries::check_server_bin_for_reuse(
+            Some(built.as_os_str()),
+            None,
+            repo,
+            "debug",
+            &crate::test_binaries::ServerBinFeatures::Plain,
+        )
+        .map_err(std::io::Error::other)?
         {
-            return Ok(path.canonicalize()?);
+            crate::test_binaries::ServerBinCheck::Reuse(path) => return Ok(path.canonicalize()?),
+            crate::test_binaries::ServerBinCheck::Fallback { reason, .. } => {
+                eprintln!("warning: {reason}; rebuilding server binary");
+            }
+            crate::test_binaries::ServerBinCheck::Missing => {}
         }
     }
     checked(

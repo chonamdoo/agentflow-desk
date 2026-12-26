@@ -4,6 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -12,13 +13,17 @@ const PRIMARY_ENV: &str = "AFDESK_SERVER_BIN";
 const ALIAS_ENV: &str = "AF_DESK_SERVER_BIN";
 const META_SUFFIX: &str = ".meta.json";
 const META_SCHEMA_VERSION: u64 = 1;
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn non_empty(value: Option<&OsStr>) -> Option<&OsStr> {
     let raw = value?;
-    if raw.is_empty() || raw.to_str().is_some_and(|s| s.trim().is_empty()) {
-        return None;
+    match raw.to_str() {
+        Some(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| OsStr::new(trimmed))
+        }
+        None => (!raw.is_empty()).then_some(raw),
     }
-    Some(raw)
 }
 
 fn same_path(a: &OsStr, b: &OsStr) -> bool {
@@ -62,6 +67,16 @@ fn meta_path_for(bin: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+fn find_meta_path(bin: &Path) -> Option<PathBuf> {
+    let direct = meta_path_for(bin);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let real = fs::canonicalize(bin).ok()?;
+    let real_meta = meta_path_for(&real);
+    real_meta.is_file().then_some(real_meta)
+}
+
 fn normalize_features(values: &[String]) -> Vec<String> {
     let mut normalized: Vec<String> = values
         .iter()
@@ -101,12 +116,15 @@ struct ScratchDir(PathBuf);
 
 impl ScratchDir {
     fn create() -> Result<Self, String> {
+        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("af-server-bin-tree-{}-{nanos}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "af-server-bin-tree-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
         fs::create_dir(&path).map_err(|e| format!("create temp dir: {e}"))?;
         Ok(Self(path))
     }
@@ -226,10 +244,9 @@ fn current_fingerprint(repo_root: &Path) -> Result<&'static BuildFingerprint, St
 }
 
 fn validate_sidecar(bin: &Path, repo_root: &Path) -> Result<(), String> {
-    let meta_path = meta_path_for(bin);
-    if !meta_path.is_file() {
+    let Some(meta_path) = find_meta_path(bin) else {
         return Ok(());
-    }
+    };
     let raw =
         fs::read_to_string(&meta_path).map_err(|e| format!("read {}: {e}", meta_path.display()))?;
     let meta: Value =
@@ -253,12 +270,16 @@ fn validate_sidecar(bin: &Path, repo_root: &Path) -> Result<(), String> {
             "server binary profile mismatch (expected {want_profile})"
         ));
     }
-    let raw_features: Vec<String> = meta["features"]
+    let raw_features = meta["features"]
         .as_array()
         .ok_or_else(|| "missing server binary features array".to_string())?
         .iter()
-        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-        .collect();
+        .map(|v| {
+            v.as_str()
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| "non-string entry in server binary features array".to_string())
+        })
+        .collect::<Result<Vec<String>, String>>()?;
     let built_features = normalize_features(&raw_features);
     let want_features = expected_features();
     if built_features != want_features {

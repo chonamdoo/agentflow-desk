@@ -1255,8 +1255,10 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   CASE="stale or feature-mismatched sidecar metadata falls back to plain build"
   reset_fixtures
   meta_srv="$TMP_DIR/meta-af-desk-server"
+  link_meta_srv="$TMP_DIR/link-meta-af-desk-server"
   printf '#!/bin/sh\nexit 0\n' > "$meta_srv"
   chmod +x "$meta_srv"
+  ln -sf "$meta_srv" "$link_meta_srv"
   rustc_now="$(rustc --version 2>/dev/null | sed -n '1p' || printf '')"
   jq -cn --arg rustc "$rustc_now" \
     '{schemaVersion:1,worktreeTree:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",cargoLockSha256:"",rustcVersion:$rustc,profile:"debug",features:["test-support"]}' \
@@ -1270,12 +1272,31 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   [ -n "$tree_now" ] || fail "missing worktree tree hash in output"
   reset_fixtures
   jq -cn --arg tree "$tree_now" --arg rustc "$rustc_now" \
+    '{schemaVersion:1,worktreeTree:$tree,cargoLockSha256:"",rustcVersion:$rustc,profile:"debug",features:["test-support"]}' \
+    > "$meta_srv.meta.json"
+  run_ok AFDESK_SERVER_BIN="$link_meta_srv" "${run[@]}" run
+  has "$OUT" "메타데이터가 맞지 않아 다시 빌드합니다"
+  has "$CALLS" "--bin af-desk-server"
+  copied="$(sed -n 's/^env other AFDESK=\([^ ]*\) .*/\1/p' "$CALLS")"
+  [ "$copied" != "$link_meta_srv" ] || fail "symlink must not bypass real target sidecar metadata"
+  reset_fixtures
+  jq -cn --arg tree "$tree_now" --arg rustc "$rustc_now" \
+    '{schemaVersion:1,worktreeTree:$tree,cargoLockSha256:"",rustcVersion:$rustc,profile:"debug",features:[123]}' \
+    > "$meta_srv.meta.json"
+  run_ok AFDESK_SERVER_BIN="$meta_srv" "${run[@]}" run
+  has "$OUT" "메타데이터가 맞지 않아 다시 빌드합니다"
+  has "$CALLS" "--bin af-desk-server"
+  reset_fixtures
+  feature_fixtures
+  jq -cn --arg tree "$tree_now" --arg rustc "$rustc_now" \
     '{schemaVersion:1,worktreeTree:$tree,cargoLockSha256:"",rustcVersion:$rustc,profile:"debug",features:[]}' \
     > "$meta_srv.meta.json"
   run_ok AFDESK_SERVER_BIN="$meta_srv" "${run[@]}" run
   lacks "$CALLS" "--bin af-desk-server"
+  has "$CALLS" "env server AFDESK= AF_DESK="
   has "$CALLS" "env other AFDESK=$meta_srv AF_DESK=$meta_srv"
-  rm -f "$meta_srv" "$meta_srv.meta.json"
+  called "featureenv af-desk-server target=$TMP_DIR/target/nested binaries= server="
+  rm -f "$meta_srv" "$meta_srv.meta.json" "$link_meta_srv"
 
   for entry in "${HELPER_BINS[@]}"; do
     read -r pkg binary variable helper <<< "$entry"

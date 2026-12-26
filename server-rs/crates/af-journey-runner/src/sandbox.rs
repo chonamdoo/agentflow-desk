@@ -1825,25 +1825,35 @@ pub fn find_repo_root() -> Option<PathBuf> {
     Some(cur)
 }
 
-pub fn resolve_server_bin_from_env() -> Result<Option<PathBuf>, String> {
-    let primary = std::env::var_os("AFDESK_SERVER_BIN")
-        .filter(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()));
-    let alias = std::env::var_os("AF_DESK_SERVER_BIN")
-        .filter(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()));
-    match (primary, alias) {
+fn trimmed_env_path(value: Option<&std::ffi::OsStr>) -> Option<&std::ffi::OsStr> {
+    let raw = value?;
+    match raw.to_str() {
+        Some(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| std::ffi::OsStr::new(trimmed))
+        }
+        None => (!raw.is_empty()).then_some(raw),
+    }
+}
+
+fn resolve_server_bin_env_values(
+    primary: Option<&std::ffi::OsStr>,
+    alias: Option<&std::ffi::OsStr>,
+) -> Result<Option<PathBuf>, String> {
+    match (trimmed_env_path(primary), trimmed_env_path(alias)) {
         (Some(a), Some(b)) => {
             let same = a == b
-                || std::fs::canonicalize(&a)
+                || std::fs::canonicalize(a)
                     .ok()
-                    .zip(std::fs::canonicalize(&b).ok())
+                    .zip(std::fs::canonicalize(b).ok())
                     .is_some_and(|(ca, cb)| ca == cb);
             if same {
                 Ok(Some(PathBuf::from(a)))
             } else {
                 Err(format!(
                     "AFDESK_SERVER_BIN ({}) and AF_DESK_SERVER_BIN ({}) mismatch",
-                    Path::new(&a).display(),
-                    Path::new(&b).display()
+                    Path::new(a).display(),
+                    Path::new(b).display()
                 ))
             }
         }
@@ -1851,6 +1861,13 @@ pub fn resolve_server_bin_from_env() -> Result<Option<PathBuf>, String> {
         (None, Some(b)) => Ok(Some(PathBuf::from(b))),
         (None, None) => Ok(None),
     }
+}
+
+pub fn resolve_server_bin_from_env() -> Result<Option<PathBuf>, String> {
+    resolve_server_bin_env_values(
+        std::env::var_os("AFDESK_SERVER_BIN").as_deref(),
+        std::env::var_os("AF_DESK_SERVER_BIN").as_deref(),
+    )
 }
 
 pub fn resolve_default_paths(
@@ -2462,5 +2479,55 @@ mod tests {
             expanded["projects"][1]["path"],
             "/tmp/sb-root/repos/main_ext"
         );
+    }
+
+    #[test]
+    fn resolve_server_bin_handles_match_symlink_mismatch_and_whitespace() {
+        use std::ffi::OsStr;
+
+        assert_eq!(resolve_server_bin_env_values(None, None).unwrap(), None);
+        assert_eq!(
+            resolve_server_bin_env_values(Some(OsStr::new("  ")), Some(OsStr::new("\t\n")))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_server_bin_env_values(Some(OsStr::new(" /a/srv ")), None).unwrap(),
+            Some(PathBuf::from("/a/srv"))
+        );
+        assert_eq!(
+            resolve_server_bin_env_values(None, Some(OsStr::new(" /b/srv\n"))).unwrap(),
+            Some(PathBuf::from("/b/srv"))
+        );
+        assert_eq!(
+            resolve_server_bin_env_values(
+                Some(OsStr::new(" /same/srv ")),
+                Some(OsStr::new("/same/srv"))
+            )
+            .unwrap(),
+            Some(PathBuf::from("/same/srv"))
+        );
+        let err =
+            resolve_server_bin_env_values(Some(OsStr::new("/a/srv")), Some(OsStr::new("/b/srv")))
+                .expect_err("mismatch must fail");
+        assert!(err.contains("AFDESK_SERVER_BIN"), "{err}");
+        assert!(err.contains("AF_DESK_SERVER_BIN"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let dir =
+                std::env::temp_dir().join(format!("af-jr-server-bin-test-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("mkdir");
+            let real = dir.join("af-desk-server");
+            let link = dir.join("af-desk-server-link");
+            fs::write(&real, "#!/bin/sh\nexit 0\n").expect("write");
+            std::os::unix::fs::symlink(&real, &link).expect("symlink");
+            let resolved =
+                resolve_server_bin_env_values(Some(real.as_os_str()), Some(link.as_os_str()))
+                    .expect("symlink match");
+            assert_eq!(resolved, Some(real));
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
