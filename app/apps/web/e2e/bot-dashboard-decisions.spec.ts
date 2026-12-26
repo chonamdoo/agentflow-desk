@@ -494,34 +494,70 @@ test("stale decision add never reverts an item resolved on another device", asyn
       "확정하기",
     );
 
-    const deviceBResolved = await post(`${dashboard}/decisions`, {
-      expectedDecisionsVersion: staleVersion,
-      decisionItems: [
-        initialItems[0],
-        {
-          ...initialItems[1],
-          status: "resolved",
-        },
-      ],
+    const decisionsPath = `/api${dashboard}/decisions`;
+    const postStatuses: number[] = [];
+    const postVersions: Array<string | undefined> = [];
+    page.on("response", (response) => {
+      if (
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === decisionsPath
+      ) {
+        postStatuses.push(response.status());
+        const body = response.request().postDataJSON() as
+          | { expectedDecisionsVersion?: string }
+          | undefined;
+        postVersions.push(body?.expectedDecisionsVersion);
+      }
     });
-    expect(deviceBResolved.ok).toBe(true);
-    const currentVersion = (deviceBResolved.body as { decisionsVersion: string }).decisionsVersion;
-    expect(currentVersion).not.toBe(staleVersion);
 
-    const staleWrite = await post(`${dashboard}/decisions`, {
-      expectedDecisionsVersion: staleVersion,
-      decisionItems: [
-        ...initialItems,
-        { itemId: "stale-note", title: "Stale add attempt", status: "open" },
-      ],
-    });
-    expect(staleWrite.status).toBe(409);
-    expect((staleWrite.body as { error?: { code?: string } }).error?.code).toBe(
-      "dashboard_decisions_conflict",
-    );
+    const db = new DatabaseSync(join(server.home, "agentflow.db"));
+    let committed = false;
+    try {
+      db.exec("PRAGMA busy_timeout = 5000;");
+      const row = db
+        .prepare("SELECT decision_items_json FROM bot_dashboards WHERE bot_id = ?")
+        .get(botId) as { decision_items_json: string } | undefined;
+      if (!row) throw new Error("Missing bot_dashboards row");
+      const currentItems = JSON.parse(row.decision_items_json) as Array<{
+        itemId: string;
+        status: string;
+      }>;
+      const resolvedByDeviceB = currentItems.map((item) =>
+        item.itemId === "phone" ? { ...item, status: "resolved" } : item,
+      );
 
-    await page.getByTestId("bot-dashboard-decision-title-input").fill("Keep phone resolved");
-    await page.getByTestId("bot-dashboard-decision-submit-btn").click();
+      db.exec("BEGIN IMMEDIATE;");
+      db.prepare("UPDATE bot_dashboards SET decision_items_json = ? WHERE bot_id = ?").run(
+        JSON.stringify(resolvedByDeviceB),
+        botId,
+      );
+
+      const firstPost = page.waitForRequest(
+        (request) =>
+          request.method() === "POST" && new URL(request.url()).pathname === decisionsPath,
+      );
+      await page.getByTestId("bot-dashboard-decision-title-input").fill("Keep phone resolved");
+      await page.getByTestId("bot-dashboard-decision-submit-btn").click();
+      await firstPost;
+
+      db.exec("COMMIT;");
+      committed = true;
+    } finally {
+      if (!committed) {
+        try {
+          db.exec("ROLLBACK;");
+        } catch {
+          void 0;
+        }
+      }
+      db.close();
+    }
+
+    await expect.poll(() => postStatuses).toEqual([409, 200]);
+    expect(postVersions[0]).toBe(staleVersion);
+    expect(postVersions[1]).toBeTruthy();
+    expect(postVersions[1]).not.toBe(staleVersion);
+
     await expect(section).toContainText("Keep phone resolved");
     await expect(section.getByTestId("bot-dashboard-decision-status-phone")).toHaveText("확정");
     await expect(section.getByTestId("bot-dashboard-decision-confirm-phone")).toHaveCount(0);
@@ -546,7 +582,6 @@ test("stale decision add never reverts an item resolved on another device", asyn
       status: "resolved",
       evidenceLinks: [expect.objectContaining({ targetId: "wi-race" })],
     });
-    expect(saved.decisionItems.find((item) => item.itemId === "stale-note")).toBeUndefined();
   } finally {
     await server.stop();
   }
