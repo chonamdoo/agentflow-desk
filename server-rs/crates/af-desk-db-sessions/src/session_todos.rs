@@ -16,11 +16,20 @@ pub const ERR_TODO_REVISION_CONFLICT: &str = "todo_revision_conflict";
 pub const ERR_TODO_IDEMPOTENCY_MISMATCH: &str = "todo_idempotency_mismatch";
 pub const ERR_TODO_SINGLE_WRITER_CONFLICT: &str = "todo_single_writer_conflict";
 pub const ERR_TODO_PARENT_NOT_FOUND: &str = "todo_parent_not_found";
+pub const ERR_TODO_SPLIT_PARENT_CHILD_OVERLAP: &str = "todo_split_parent_child_overlap";
 pub const ERR_TODO_TOO_MANY_ENTRIES: &str = "too_many_entries";
 pub const ERR_TODO_SESSION_ARCHIVED: &str = "session_archived";
 pub const ERR_TODO_WRITE_DISABLED: &str = "todo_write_disabled";
 pub const ERR_TODO_INVALID_INTEGER: &str = "todo_invalid_integer";
 pub const ERR_TODO_INVALID_PERSISTED_STATE: &str = "todo_invalid_persisted_state";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTodoEntryTimestamps {
+    pub entry_id: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,6 +41,8 @@ pub struct SessionTodoState {
     pub source_cursor: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entry_timestamps: Vec<SessionTodoEntryTimestamps>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,8 +104,6 @@ struct StoredTodoRow {
     status: TodoStepStatus,
     source: TodoPlanSource,
     supersedes_id: Option<String>,
-    created_at: String,
-    updated_at: String,
     deleted_at: Option<String>,
 }
 
@@ -118,7 +127,6 @@ struct HistoryReceipt {
     payload_sha256: String,
     changed: bool,
     entries_json: String,
-    active_count: u32,
 }
 
 fn to_i64(value: u64, field: &str) -> Result<i64, DbError> {
@@ -182,37 +190,48 @@ fn parse_semantics(raw: &str) -> Result<TodoPlanChangeSemantics, DbError> {
 }
 
 fn validate_writer_mode(
-    source: TodoPlanSource,
+    envelope: &TodoPlanChangeEnvelope,
     tracking_mode: TodoTrackingMode,
 ) -> Result<(), DbError> {
     match tracking_mode {
         TodoTrackingMode::NativeStructuredPlanTool => {
-            if source != TodoPlanSource::NativeTool {
+            if envelope.source != TodoPlanSource::NativeTool {
                 return Err(DbError::Conflict {
                     code: ERR_TODO_SINGLE_WRITER_CONFLICT,
                     message: "native_structured_plan_tool accepts only native_tool writes"
                         .to_string(),
                 });
             }
-            Ok(())
         }
         TodoTrackingMode::FallbackMcpTodoTool => {
-            if source != TodoPlanSource::FallbackMcp {
+            if envelope.source != TodoPlanSource::FallbackMcp {
                 return Err(DbError::Conflict {
                     code: ERR_TODO_SINGLE_WRITER_CONFLICT,
                     message: "fallback_mcp_todo_tool accepts only fallback_mcp writes".to_string(),
                 });
             }
-            Ok(())
         }
-        TodoTrackingMode::ObserveOnly | TodoTrackingMode::Disabled => Err(DbError::Forbidden {
-            code: ERR_TODO_WRITE_DISABLED,
-            message: format!(
-                "todo writes are not allowed in {} mode",
-                tracking_mode.as_str()
-            ),
-        }),
+        TodoTrackingMode::ObserveOnly | TodoTrackingMode::Disabled => {
+            return Err(DbError::Forbidden {
+                code: ERR_TODO_WRITE_DISABLED,
+                message: format!(
+                    "todo writes are not allowed in {} mode",
+                    tracking_mode.as_str()
+                ),
+            });
+        }
     }
+    if envelope
+        .entries
+        .iter()
+        .any(|entry| entry.source != envelope.source)
+    {
+        return Err(DbError::Conflict {
+            code: ERR_TODO_SINGLE_WRITER_CONFLICT,
+            message: "every todo entry source must match envelope source".to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn compute_payload_sha256(
@@ -303,9 +322,13 @@ fn load_plan_meta(conn: &Connection, session_id: &str) -> Result<Option<StoredPl
     }))
 }
 
-fn load_active_entries(conn: &Connection, session_id: &str) -> Result<Vec<TodoPlanEntry>, DbError> {
+fn load_active_entries(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<(Vec<TodoPlanEntry>, Vec<SessionTodoEntryTimestamps>), DbError> {
     let mut stmt = conn.prepare(
-        "SELECT todo_id, native_id, position, entry_revision, text, status, source, supersedes_id
+        "SELECT todo_id, native_id, position, entry_revision, text, status, source,
+                supersedes_id, created_at, updated_at
          FROM session_todos
          WHERE session_id = ?1 AND deleted_at IS NULL
          ORDER BY position ASC, todo_id ASC",
@@ -320,12 +343,30 @@ fn load_active_entries(conn: &Connection, session_id: &str) -> Result<Vec<TodoPl
             r.get::<_, String>(5)?,
             r.get::<_, String>(6)?,
             r.get::<_, Option<String>>(7)?,
+            r.get::<_, String>(8)?,
+            r.get::<_, String>(9)?,
         ))
     })?;
     let mut entries = Vec::new();
+    let mut timestamps = Vec::new();
     for row in rows {
-        let (entry_id, native_id, position, entry_revision, text, status, source, supersedes_id) =
-            row?;
+        let (
+            entry_id,
+            native_id,
+            position,
+            entry_revision,
+            text,
+            status,
+            source,
+            supersedes_id,
+            created_at,
+            updated_at,
+        ) = row?;
+        timestamps.push(SessionTodoEntryTimestamps {
+            entry_id: entry_id.clone(),
+            created_at,
+            updated_at,
+        });
         entries.push(TodoPlanEntry {
             entry_id,
             native_id,
@@ -337,7 +378,7 @@ fn load_active_entries(conn: &Connection, session_id: &str) -> Result<Vec<TodoPl
             supersedes_id,
         });
     }
-    Ok(entries)
+    Ok((entries, timestamps))
 }
 
 fn load_all_rows_map(
@@ -346,7 +387,7 @@ fn load_all_rows_map(
 ) -> Result<BTreeMap<String, StoredTodoRow>, DbError> {
     let mut stmt = conn.prepare(
         "SELECT todo_id, plan_id, native_id, position, entry_revision, text, status, source,
-                supersedes_id, created_at, updated_at, deleted_at
+                supersedes_id, deleted_at
          FROM session_todos
          WHERE session_id = ?1",
     )?;
@@ -361,9 +402,7 @@ fn load_all_rows_map(
             r.get::<_, String>(6)?,
             r.get::<_, String>(7)?,
             r.get::<_, Option<String>>(8)?,
-            r.get::<_, String>(9)?,
-            r.get::<_, String>(10)?,
-            r.get::<_, Option<String>>(11)?,
+            r.get::<_, Option<String>>(9)?,
         ))
     })?;
     let mut map = BTreeMap::new();
@@ -378,8 +417,6 @@ fn load_all_rows_map(
             status,
             source,
             supersedes_id,
-            created_at,
-            updated_at,
             deleted_at,
         ) = row?;
         let key = todo_id.clone();
@@ -395,8 +432,6 @@ fn load_all_rows_map(
                 status: TodoStepStatus::parse_lossy(&status),
                 source: parse_source(&source)?,
                 supersedes_id,
-                created_at,
-                updated_at,
                 deleted_at,
             },
         );
@@ -411,7 +446,7 @@ fn load_session_todo_state_on_conn(
     let Some(meta) = load_plan_meta(conn, session_id)? else {
         return Ok(None);
     };
-    let entries = load_active_entries(conn, session_id)?;
+    let (entries, entry_timestamps) = load_active_entries(conn, session_id)?;
     Ok(Some(SessionTodoState {
         snapshot: ActiveTodoPlanSnapshot {
             plan_id: meta.plan_id,
@@ -429,6 +464,7 @@ fn load_session_todo_state_on_conn(
         source_cursor: meta.source_cursor,
         created_at: meta.created_at,
         updated_at: meta.updated_at,
+        entry_timestamps,
     }))
 }
 
@@ -439,7 +475,7 @@ fn find_history_receipt(
 ) -> Result<Option<HistoryReceipt>, DbError> {
     let row = conn
         .query_row(
-            "SELECT payload_sha256, changed, entries_json, active_count
+            "SELECT payload_sha256, changed, entries_json
              FROM session_todo_history
              WHERE session_id = ?1 AND operation_id = ?2",
             params![session_id, operation_id],
@@ -448,19 +484,17 @@ fn find_history_receipt(
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
                 ))
             },
         )
         .optional()?;
-    let Some((payload_sha256, changed, entries_json, active_count)) = row else {
+    let Some((payload_sha256, changed, entries_json)) = row else {
         return Ok(None);
     };
     Ok(Some(HistoryReceipt {
         payload_sha256,
         changed: changed != 0,
         entries_json,
-        active_count: from_i64_u32(active_count, "active_count")?,
     }))
 }
 
@@ -512,22 +546,9 @@ fn upsert_entry(
     if let Some(prev) = existing {
         if entry_matches_stored(entry, prev) {
             if prev.plan_id != plan_id {
-                let updated_at = if prev.updated_at.is_empty() {
-                    now
-                } else {
-                    prev.updated_at.as_str()
-                };
                 tx.execute(
-                    "UPDATE session_todos
-                     SET plan_id = ?3, created_at = ?4, updated_at = ?5
-                     WHERE session_id = ?1 AND todo_id = ?2",
-                    params![
-                        session_id,
-                        entry.entry_id,
-                        plan_id,
-                        prev.created_at,
-                        updated_at
-                    ],
+                    "UPDATE session_todos SET plan_id = ?3 WHERE session_id = ?1 AND todo_id = ?2",
+                    params![session_id, entry.entry_id, plan_id],
                 )?;
             }
             return Ok(false);
@@ -691,6 +712,43 @@ fn list_history_on_conn(
     Ok(rows)
 }
 
+fn ensure_session_writable_for_todos(
+    conn: &Connection,
+    session: &af_desk_db_core::models::SessionRecord,
+) -> Result<(), DbError> {
+    if session.archived_at.is_some() || session.status.eq_ignore_ascii_case("archived") {
+        return Err(DbError::Conflict {
+            code: ERR_TODO_SESSION_ARCHIVED,
+            message: format!("Session '{}' is archived and read-only", session.id),
+        });
+    }
+    if let Some(project_id) = session
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let project_archived: Option<String> = conn
+            .query_row(
+                "SELECT archived_at FROM projects WHERE id = ?1 LIMIT 1",
+                [project_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if project_archived.is_some() {
+            return Err(DbError::Conflict {
+                code: ERR_TODO_SESSION_ARCHIVED,
+                message: format!(
+                    "Project '{project_id}' for session '{}' is archived and read-only",
+                    session.id
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn apply_change_on_tx(
     tx: &Connection,
     envelope: &TodoPlanChangeEnvelope,
@@ -698,12 +756,7 @@ fn apply_change_on_tx(
     payload_sha256: &str,
 ) -> Result<TodoPlanApplyOutcome, DbError> {
     let session = get_session_on_conn(tx, &envelope.session_id)?;
-    if session.archived_at.is_some() || session.status == "archived" {
-        return Err(DbError::Conflict {
-            code: ERR_TODO_SESSION_ARCHIVED,
-            message: "cannot mutate todos for an archived or deleted session".to_string(),
-        });
-    }
+    ensure_session_writable_for_todos(tx, &session)?;
 
     if let Some(receipt) = find_history_receipt(tx, &envelope.session_id, &envelope.operation_id)? {
         if receipt.payload_sha256 != payload_sha256 {
@@ -719,6 +772,11 @@ fn apply_change_on_tx(
                     message: "history receipt exists without todo plan state".to_string(),
                 }
             })?;
+        let active_count =
+            u32::try_from(state.snapshot.entries.len()).map_err(|_| DbError::InvalidInput {
+                code: ERR_TODO_INVALID_INTEGER,
+                message: "active todo count overflow".to_string(),
+            })?;
         let replayed_entries: Vec<TodoPlanEntry> = serde_json::from_str(&receipt.entries_json)?;
         let assigned_ids = replayed_entries.into_iter().map(|e| e.entry_id).collect();
         return Ok(TodoPlanApplyOutcome {
@@ -726,12 +784,33 @@ fn apply_change_on_tx(
             changed: receipt.changed,
             deduplicated: true,
             assigned_ids,
-            active_count: receipt.active_count,
+            active_count,
         });
     }
 
     let existing_meta = load_plan_meta(tx, &envelope.session_id)?;
     let current_revision = existing_meta.as_ref().map_or(0, |m| m.plan_revision);
+
+    let prior_attempt_conflict: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM session_todo_history
+             WHERE session_id = ?1 AND turn_id = ?2 AND attempt_id = ?3 AND tracking_mode <> ?4
+             LIMIT 1",
+            params![
+                envelope.session_id,
+                envelope.turn_id,
+                envelope.attempt_id,
+                tracking_mode.as_str()
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if prior_attempt_conflict.is_some() {
+        return Err(DbError::Conflict {
+            code: ERR_TODO_SINGLE_WRITER_CONFLICT,
+            message: "turn attempt already bound to a different todo writer mode".to_string(),
+        });
+    }
 
     if let Some(meta) = existing_meta.as_ref() {
         if meta.turn_id == envelope.turn_id
@@ -826,6 +905,17 @@ fn apply_change_on_tx(
             for entry in &envelope.entries {
                 if let Some(parent_id) = entry.supersedes_id.as_deref() {
                     parent_ids.insert(parent_id);
+                }
+            }
+            for entry in &envelope.entries {
+                if parent_ids.contains(entry.entry_id.as_str()) {
+                    return Err(DbError::InvalidInput {
+                        code: ERR_TODO_SPLIT_PARENT_CHILD_OVERLAP,
+                        message: format!(
+                            "split child entry_id overlaps with superseded parent: {}",
+                            entry.entry_id
+                        ),
+                    });
                 }
             }
             for parent_id in &parent_ids {
@@ -1040,7 +1130,7 @@ impl SessionTodosStore for SessionsDb<'_> {
             code: err.code(),
             message: err.to_string(),
         })?;
-        validate_writer_mode(envelope.source, tracking_mode)?;
+        validate_writer_mode(envelope, tracking_mode)?;
         let payload_sha256 = compute_payload_sha256(envelope, tracking_mode)?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {

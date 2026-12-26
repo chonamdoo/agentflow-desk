@@ -1,14 +1,18 @@
 use af_desk_db::session_todos::{
     ERR_TODO_IDEMPOTENCY_MISMATCH, ERR_TODO_PARENT_NOT_FOUND, ERR_TODO_REVISION_CONFLICT,
-    ERR_TODO_SESSION_ARCHIVED, ERR_TODO_SINGLE_WRITER_CONFLICT, ERR_TODO_TOO_MANY_ENTRIES,
-    ERR_TODO_WRITE_DISABLED, SessionTodosStore,
+    ERR_TODO_SESSION_ARCHIVED, ERR_TODO_SINGLE_WRITER_CONFLICT,
+    ERR_TODO_SPLIT_PARENT_CHILD_OVERLAP, ERR_TODO_TOO_MANY_ENTRIES, ERR_TODO_WRITE_DISABLED,
+    SessionTodosStore,
 };
 use af_desk_db::test_support::migrations_dir;
-use af_desk_db::{DbError, DeskDb};
+use af_desk_db::{
+    DbError, DeskDb, UpsertSessionWorkItemInput, WORK_ITEM_STATUS_OPEN, WorkItemActor,
+};
 use af_protocol::session_todos::{
     SESSION_TODO_MAX_ENTRIES, SESSION_TODO_MAX_TEXT_CHARS, TodoPlanChangeEnvelope,
     TodoPlanChangeSemantics, TodoPlanEntry, TodoPlanSource, TodoStepStatus, TodoTrackingMode,
 };
+use serde_json::Value;
 
 fn seed_session(db: &DeskDb, session_id: &str) {
     db.with_conn(|conn| {
@@ -688,4 +692,630 @@ fn session_todos_isolates_sessions_rejects_archived_and_cleans_on_purge() {
             ..
         }
     ));
+}
+
+fn todo_events(db: &DeskDb, session_id: &str) -> Vec<(i64, Value)> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT seq, payload FROM events
+             WHERE session_id = ?1 AND type = 'session.todo_plan.changed'
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt
+            .query_map([session_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (seq, raw) in rows {
+            out.push((seq, serde_json::from_str(&raw)?));
+        }
+        Ok(out)
+    })
+    .expect("query todo events")
+}
+
+fn seed_session_with_project(
+    db: &DeskDb,
+    session_id: &str,
+    project_id: &str,
+    archived_at: Option<&str>,
+) {
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at, archived_at)
+             VALUES (?1, 'repo', ?2, ?3, ?4, '2026-12-26T00:00:00Z', '2026-12-26T00:00:00Z', ?5)",
+            rusqlite::params![
+                project_id,
+                format!("proj-{project_id}"),
+                format!("slug-{project_id}"),
+                format!("/tmp/proj-{project_id}"),
+                archived_at
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO sessions
+                 (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy,
+                  status, cwd, created_at, updated_at)
+             VALUES (?1, ?2, 'worker', 'user', 'todo test', ?3, 'write',
+                     'provider-alpha', 'standard', 'idle', '/tmp/todo-test',
+                     '2026-12-26T00:00:00Z', '2026-12-26T00:00:00Z')",
+            rusqlite::params![session_id, project_id, format!("wk-{session_id}")],
+        )?;
+        Ok(())
+    })
+    .expect("seed session with project");
+}
+
+#[test]
+fn session_todos_rejects_split_parent_child_overlap_and_mixed_entry_sources() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    seed_session(&db, "s-r2-guards");
+
+    let mixed_source_err = db
+        .apply_session_todo_change(
+            &make_env(
+                "s-r2-guards",
+                "op-mixed-src",
+                0,
+                TodoPlanChangeSemantics::ReplaceComplete,
+                TodoPlanSource::FallbackMcp,
+                vec![
+                    entry(
+                        "e1",
+                        0,
+                        "Valid source",
+                        TodoStepStatus::Pending,
+                        TodoPlanSource::FallbackMcp,
+                        None,
+                    ),
+                    entry(
+                        "e2",
+                        1,
+                        "Mismatched source",
+                        TodoStepStatus::Pending,
+                        TodoPlanSource::NativeTool,
+                        None,
+                    ),
+                ],
+            ),
+            TodoTrackingMode::FallbackMcpTodoTool,
+        )
+        .expect_err("mixed entry source must fail");
+    assert!(matches!(
+        mixed_source_err,
+        DbError::Conflict {
+            code: ERR_TODO_SINGLE_WRITER_CONFLICT,
+            ..
+        }
+    ));
+
+    let provisional_err = db
+        .apply_session_todo_change(
+            &make_env(
+                "s-r2-guards",
+                "op-provisional-src",
+                0,
+                TodoPlanChangeSemantics::ReplaceComplete,
+                TodoPlanSource::FallbackMcp,
+                vec![entry(
+                    "e1",
+                    0,
+                    "Provisional entry",
+                    TodoStepStatus::Pending,
+                    TodoPlanSource::ObservedProvisional,
+                    None,
+                )],
+            ),
+            TodoTrackingMode::FallbackMcpTodoTool,
+        )
+        .expect_err("observed_provisional entry must fail");
+    assert!(matches!(
+        provisional_err,
+        DbError::Conflict {
+            code: ERR_TODO_SINGLE_WRITER_CONFLICT,
+            ..
+        }
+    ));
+    assert!(todo_events(&db, "s-r2-guards").is_empty());
+
+    let seeded = db
+        .apply_session_todo_change(
+            &make_env(
+                "s-r2-guards",
+                "op-seed",
+                0,
+                TodoPlanChangeSemantics::ReplaceComplete,
+                TodoPlanSource::FallbackMcp,
+                vec![
+                    entry(
+                        "p1",
+                        0,
+                        "Parent 1",
+                        TodoStepStatus::InProgress,
+                        TodoPlanSource::FallbackMcp,
+                        None,
+                    ),
+                    entry(
+                        "p2",
+                        1,
+                        "Parent 2",
+                        TodoStepStatus::Pending,
+                        TodoPlanSource::FallbackMcp,
+                        None,
+                    ),
+                ],
+            ),
+            TodoTrackingMode::FallbackMcpTodoTool,
+        )
+        .expect("seed parents");
+    assert_eq!(todo_events(&db, "s-r2-guards").len(), 1);
+
+    let overlap_err = db
+        .apply_session_todo_change(
+            &make_env(
+                "s-r2-guards",
+                "op-split-overlap",
+                1,
+                TodoPlanChangeSemantics::Split,
+                TodoPlanSource::FallbackMcp,
+                vec![
+                    entry(
+                        "p2",
+                        0,
+                        "Overlaps parent p2",
+                        TodoStepStatus::Pending,
+                        TodoPlanSource::FallbackMcp,
+                        Some("p1"),
+                    ),
+                    entry(
+                        "c1b",
+                        1,
+                        "Second child of p1",
+                        TodoStepStatus::Pending,
+                        TodoPlanSource::FallbackMcp,
+                        Some("p1"),
+                    ),
+                    entry(
+                        "c2a",
+                        2,
+                        "First child of p2",
+                        TodoStepStatus::Pending,
+                        TodoPlanSource::FallbackMcp,
+                        Some("p2"),
+                    ),
+                    entry(
+                        "c2b",
+                        3,
+                        "Second child of p2",
+                        TodoStepStatus::Pending,
+                        TodoPlanSource::FallbackMcp,
+                        Some("p2"),
+                    ),
+                ],
+            ),
+            TodoTrackingMode::FallbackMcpTodoTool,
+        )
+        .expect_err("split parent/child overlap must fail");
+    assert!(matches!(
+        overlap_err,
+        DbError::InvalidInput {
+            code: ERR_TODO_SPLIT_PARENT_CHILD_OVERLAP,
+            ..
+        }
+    ));
+
+    let after = db
+        .get_session_todos("s-r2-guards")
+        .expect("read")
+        .expect("state");
+    assert_eq!(
+        after.snapshot.plan_revision,
+        seeded.state.snapshot.plan_revision
+    );
+    let ids: Vec<&str> = after
+        .snapshot
+        .entries
+        .iter()
+        .map(|e| e.entry_id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["p1", "p2"]);
+    assert_eq!(todo_events(&db, "s-r2-guards").len(), 1);
+    assert_eq!(table_count(&db, "session_todo_history", "s-r2-guards"), 1);
+}
+
+#[test]
+fn session_todos_replay_after_subsequent_write_matches_latest_state_and_emits_no_events() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    seed_session(&db, "s-r2-replay");
+
+    let op1 = make_env(
+        "s-r2-replay",
+        "op-1",
+        0,
+        TodoPlanChangeSemantics::ReplaceComplete,
+        TodoPlanSource::NativeTool,
+        vec![entry(
+            "e1",
+            0,
+            "First step",
+            TodoStepStatus::InProgress,
+            TodoPlanSource::NativeTool,
+            None,
+        )],
+    );
+    let first = db
+        .apply_session_todo_change(&op1, TodoTrackingMode::NativeStructuredPlanTool)
+        .expect("op-1");
+    assert_eq!(first.active_count, 1);
+
+    let op2 = make_env(
+        "s-r2-replay",
+        "op-2",
+        1,
+        TodoPlanChangeSemantics::ReplaceComplete,
+        TodoPlanSource::NativeTool,
+        vec![
+            entry(
+                "e1",
+                0,
+                "First step",
+                TodoStepStatus::Completed,
+                TodoPlanSource::NativeTool,
+                None,
+            ),
+            entry(
+                "e2",
+                1,
+                "Second step",
+                TodoStepStatus::Pending,
+                TodoPlanSource::NativeTool,
+                None,
+            ),
+        ],
+    );
+    let second = db
+        .apply_session_todo_change(&op2, TodoTrackingMode::NativeStructuredPlanTool)
+        .expect("op-2");
+    assert_eq!(second.active_count, 2);
+    assert_eq!(second.state.snapshot.plan_revision, 2);
+
+    let events_before = todo_events(&db, "s-r2-replay");
+    assert_eq!(events_before.len(), 2);
+
+    let replay = db
+        .apply_session_todo_change(&op1, TodoTrackingMode::NativeStructuredPlanTool)
+        .expect("replay op-1");
+    assert!(replay.deduplicated);
+    assert_eq!(replay.state.snapshot.plan_revision, 2);
+    assert_eq!(replay.state.snapshot.entries.len(), 2);
+    assert_eq!(
+        replay.active_count,
+        u32::try_from(replay.state.snapshot.entries.len()).expect("len")
+    );
+    assert_eq!(todo_events(&db, "s-r2-replay").len(), 2);
+    assert_eq!(table_count(&db, "session_todo_history", "s-r2-replay"), 2);
+}
+
+#[test]
+fn session_todos_emits_matching_events_and_leaves_work_items_untouched() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    seed_session(&db, "s-r2-events");
+
+    let work_item = db
+        .upsert_session_work_item(
+            "s-r2-events",
+            UpsertSessionWorkItemInput {
+                id: Some("wi-human-1".to_string()),
+                title: "Human checklist item".to_string(),
+                status: Some(WORK_ITEM_STATUS_OPEN.to_string()),
+                actor: WorkItemActor::UserHost,
+                ..Default::default()
+            },
+        )
+        .expect("seed work item")
+        .item;
+    let work_history_before = db
+        .list_session_work_item_history("s-r2-events", Some("wi-human-1"))
+        .expect("work item history before");
+
+    let rep = db
+        .apply_session_todo_change(
+            &make_env(
+                "s-r2-events",
+                "op-ev-1",
+                0,
+                TodoPlanChangeSemantics::ReplaceComplete,
+                TodoPlanSource::FallbackMcp,
+                vec![entry(
+                    "e1",
+                    0,
+                    "AI step",
+                    TodoStepStatus::InProgress,
+                    TodoPlanSource::FallbackMcp,
+                    None,
+                )],
+            ),
+            TodoTrackingMode::FallbackMcpTodoTool,
+        )
+        .expect("replace");
+    let created_ts = rep.state.entry_timestamps[0].created_at.clone();
+    let updated_ts = rep.state.entry_timestamps[0].updated_at.clone();
+
+    let mut same_entry_new_plan = make_env(
+        "s-r2-events",
+        "op-ev-2",
+        1,
+        TodoPlanChangeSemantics::Patch,
+        TodoPlanSource::FallbackMcp,
+        vec![entry(
+            "e1",
+            0,
+            "AI step",
+            TodoStepStatus::InProgress,
+            TodoPlanSource::FallbackMcp,
+            None,
+        )],
+    );
+    same_entry_new_plan.plan_id = "plan-moved".to_string();
+    let moved = db
+        .apply_session_todo_change(&same_entry_new_plan, TodoTrackingMode::FallbackMcpTodoTool)
+        .expect("plan_id only update");
+    assert_eq!(moved.state.entry_timestamps[0].created_at, created_ts);
+    assert_eq!(moved.state.entry_timestamps[0].updated_at, updated_ts);
+
+    let split = db
+        .apply_session_todo_change(
+            &make_env(
+                "s-r2-events",
+                "op-ev-3",
+                2,
+                TodoPlanChangeSemantics::Split,
+                TodoPlanSource::FallbackMcp,
+                vec![
+                    entry(
+                        "e1a",
+                        0,
+                        "Sub step A",
+                        TodoStepStatus::Completed,
+                        TodoPlanSource::FallbackMcp,
+                        Some("e1"),
+                    ),
+                    entry(
+                        "e1b",
+                        1,
+                        "Sub step B",
+                        TodoStepStatus::Pending,
+                        TodoPlanSource::FallbackMcp,
+                        Some("e1"),
+                    ),
+                ],
+            ),
+            TodoTrackingMode::FallbackMcpTodoTool,
+        )
+        .expect("split");
+
+    let cleared = db
+        .apply_session_todo_change(
+            &make_env(
+                "s-r2-events",
+                "op-ev-4",
+                3,
+                TodoPlanChangeSemantics::Clear,
+                TodoPlanSource::FallbackMcp,
+                Vec::new(),
+            ),
+            TodoTrackingMode::FallbackMcpTodoTool,
+        )
+        .expect("clear");
+
+    let events = todo_events(&db, "s-r2-events");
+    assert_eq!(events.len(), 4);
+    assert_eq!(rep.state.snapshot.last_seq, events[0].0 as u64);
+    assert_eq!(moved.state.snapshot.last_seq, events[1].0 as u64);
+    assert_eq!(split.state.snapshot.last_seq, events[2].0 as u64);
+    assert_eq!(cleared.state.snapshot.last_seq, events[3].0 as u64);
+    assert_eq!(events[0].1["sessionId"], "s-r2-events");
+    assert_eq!(events[0].1["planId"], "plan-s-r2-events");
+    assert_eq!(events[0].1["planRevision"], 1);
+    assert_eq!(events[0].1["semantics"], "replace_complete");
+    assert_eq!(events[0].1["active"], true);
+    assert_eq!(events[0].1["activeCount"], 1);
+    assert_eq!(events[0].1["trackingMode"], "fallback_mcp_todo_tool");
+    assert_eq!(events[0].1["source"], "fallback_mcp");
+    assert_eq!(events[0].1["turnId"], "turn-1");
+    assert_eq!(events[0].1["correlationId"], "corr-op-ev-1");
+    assert_eq!(events[3].1["active"], false);
+    assert_eq!(events[3].1["activeCount"], 0);
+
+    let failed = db
+        .apply_session_todo_change(
+            &make_env(
+                "s-r2-events",
+                "op-ev-stale",
+                0,
+                TodoPlanChangeSemantics::Clear,
+                TodoPlanSource::FallbackMcp,
+                Vec::new(),
+            ),
+            TodoTrackingMode::FallbackMcpTodoTool,
+        )
+        .expect_err("stale revision must fail");
+    assert!(matches!(
+        failed,
+        DbError::Conflict {
+            code: ERR_TODO_REVISION_CONFLICT,
+            ..
+        }
+    ));
+    let missing_parent = db
+        .apply_session_todo_change(
+            &make_env(
+                "s-r2-events",
+                "op-ev-missing",
+                4,
+                TodoPlanChangeSemantics::Split,
+                TodoPlanSource::FallbackMcp,
+                vec![
+                    entry(
+                        "x1",
+                        0,
+                        "Child 1",
+                        TodoStepStatus::Pending,
+                        TodoPlanSource::FallbackMcp,
+                        Some("nope"),
+                    ),
+                    entry(
+                        "x2",
+                        1,
+                        "Child 2",
+                        TodoStepStatus::Pending,
+                        TodoPlanSource::FallbackMcp,
+                        Some("nope"),
+                    ),
+                ],
+            ),
+            TodoTrackingMode::FallbackMcpTodoTool,
+        )
+        .expect_err("missing parent must fail");
+    assert!(matches!(
+        missing_parent,
+        DbError::NotFound {
+            code: ERR_TODO_PARENT_NOT_FOUND,
+            ..
+        }
+    ));
+    assert_eq!(todo_events(&db, "s-r2-events").len(), 4);
+
+    let work_item_after = db
+        .get_session_work_item("s-r2-events", "wi-human-1")
+        .expect("work item after");
+    assert_eq!(work_item_after, work_item);
+    let work_history_after = db
+        .list_session_work_item_history("s-r2-events", Some("wi-human-1"))
+        .expect("work item history after");
+    assert_eq!(work_history_after, work_history_before);
+}
+
+#[test]
+fn session_todos_fences_prior_turn_attempts_and_archived_projects() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    seed_session(&db, "s-r2-fence");
+
+    let t1 = make_env(
+        "s-r2-fence",
+        "op-t1",
+        0,
+        TodoPlanChangeSemantics::ReplaceComplete,
+        TodoPlanSource::NativeTool,
+        vec![entry(
+            "e1",
+            0,
+            "Turn 1 step",
+            TodoStepStatus::InProgress,
+            TodoPlanSource::NativeTool,
+            None,
+        )],
+    );
+    db.apply_session_todo_change(&t1, TodoTrackingMode::NativeStructuredPlanTool)
+        .expect("turn-1 native write");
+
+    let mut t2 = make_env(
+        "s-r2-fence",
+        "op-t2",
+        1,
+        TodoPlanChangeSemantics::ReplaceComplete,
+        TodoPlanSource::FallbackMcp,
+        vec![entry(
+            "e2",
+            0,
+            "Turn 2 step",
+            TodoStepStatus::Pending,
+            TodoPlanSource::FallbackMcp,
+            None,
+        )],
+    );
+    t2.turn_id = "turn-2".to_string();
+    t2.attempt_id = "att-2".to_string();
+    db.apply_session_todo_change(&t2, TodoTrackingMode::FallbackMcpTodoTool)
+        .expect("turn-2 fallback write");
+
+    let delayed_t1 = make_env(
+        "s-r2-fence",
+        "op-t1-delayed",
+        2,
+        TodoPlanChangeSemantics::Clear,
+        TodoPlanSource::FallbackMcp,
+        Vec::new(),
+    );
+    let fence_err = db
+        .apply_session_todo_change(&delayed_t1, TodoTrackingMode::FallbackMcpTodoTool)
+        .expect_err("delayed turn-1 attempt switching writer must fail");
+    assert!(matches!(
+        fence_err,
+        DbError::Conflict {
+            code: ERR_TODO_SINGLE_WRITER_CONFLICT,
+            ..
+        }
+    ));
+    assert_eq!(todo_events(&db, "s-r2-fence").len(), 2);
+
+    seed_session_with_project(
+        &db,
+        "s-r2-proj-arch",
+        "p-arch",
+        Some("2026-12-26T00:30:00Z"),
+    );
+    let proj_err = db
+        .apply_session_todo_change(
+            &make_env(
+                "s-r2-proj-arch",
+                "op-proj-arch",
+                0,
+                TodoPlanChangeSemantics::Clear,
+                TodoPlanSource::FallbackMcp,
+                Vec::new(),
+            ),
+            TodoTrackingMode::FallbackMcpTodoTool,
+        )
+        .expect_err("archived parent project must reject todo writes");
+    assert!(matches!(
+        proj_err,
+        DbError::Conflict {
+            code: ERR_TODO_SESSION_ARCHIVED,
+            ..
+        }
+    ));
+    assert!(todo_events(&db, "s-r2-proj-arch").is_empty());
+
+    seed_session(&db, "s-r2-case-arch");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET status = 'ARCHIVED' WHERE id = 's-r2-case-arch'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("set uppercase ARCHIVED status");
+    let case_err = db
+        .apply_session_todo_change(
+            &make_env(
+                "s-r2-case-arch",
+                "op-case-arch",
+                0,
+                TodoPlanChangeSemantics::Clear,
+                TodoPlanSource::FallbackMcp,
+                Vec::new(),
+            ),
+            TodoTrackingMode::FallbackMcpTodoTool,
+        )
+        .expect_err("case-insensitive ARCHIVED status must reject todo writes");
+    assert!(matches!(
+        case_err,
+        DbError::Conflict {
+            code: ERR_TODO_SESSION_ARCHIVED,
+            ..
+        }
+    ));
+    assert!(todo_events(&db, "s-r2-case-arch").is_empty());
 }
