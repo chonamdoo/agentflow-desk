@@ -1,8 +1,8 @@
 # ADR-0028: agy 1급 프로바이더 편입과 약관 경계
 
 - **상태**: 채택 (Accepted)
-- **날짜**: 2026-12-05 (2026-12-06 개정: §26.7 T4 opt-in 예외 및 Class B B9 추가; 2026-12-20 개정: `#1982` 구독 계정 자동 전환 전면 금지 및 Class B B9 자동 순환 하네스 Unship 반영; 2026-12-23 개정: `#2588` 로그인 폴더의 위치 확인만 허용)
-- **적용 범위**: `server-rs` (`af-desk-server`, `af-desk-db`), GPUI·Web의 시작 창·리뷰 패널·계정 전환 설정/UI(`desk-protocol`, `desk-gpui`, `app/packages/contracts`, `app/apps/web`), 모바일 설정(`mobile` Android·iOS), `af` 코어와의 계약(`CONTRACTS.md` §3.4, §14, §18.1, §26.2, §26.6, §26.7)
+- **날짜**: 2026-12-05 (2026-12-06 개정: §26.7 T4 opt-in 예외 및 Class B B9 추가; 2026-12-20 개정: `#1982` 구독 계정 자동 전환 전면 금지 및 Class B B9 자동 순환 하네스 Unship 반영; 2026-12-23 개정: `#2588` 로그인 폴더의 위치 확인만 허용; 2026-12-26 개정: D20 S0 원클릭 공식 CLI 로그인 세션 계약 및 전 제공자×N · 향후 제공자/모델 동일 능력 표 규칙)
+- **적용 범위**: `server-rs` (`af-protocol`, `af-desk-server`, `af-desk-db`), GPUI·Web의 시작 창·리뷰 패널·계정 전환 설정/UI(`desk-protocol`, `desk-gpui`, `app/packages/contracts`, `app/apps/web`), 모바일 설정(`mobile` Android·iOS), 공용 fixture(`design/fixtures/provider-login/v1/`), `af` 코어와의 계약(`CONTRACTS.md` §3.4, §7.6, §14, §18.1, §26.2, §26.6, §26.7, §28)
 - **관련 ADR**: [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md), [`ADR-0011`](0011-agy-routing-through-per-turn-desk-mcp-tools.md), [`ADR-0013`](0013-provider-adapter-interface-and-registry.md), [`ADR-0023`](0023-large-codebase-context-scoping-and-harness-boundaries.md), [`ADR-0024`](0024-scoped-bot-workspace-write.md), [`ADR-0027`](0027-desk-capability-flags-and-fail-closed-gate.md)
 - **설계 근거**: `design/SPEC/notes/agy-integration-tos-2026-12.md` (결정 기록 §17)
 
@@ -74,6 +74,16 @@ T4 (5)의 예외를 여는 전제다. **아직 확인하지 않았다.** 아래�
 |---|---|---|---|---|
 | `[미확인]` | `[미확인]` | `[미확인]` | `[미확인]` | `[미확인]` |
 
+### 2.6 전 제공자×N · 향후 제공자/모델 동일 능력 표 및 AGY 단계별 개방 원칙 (D20 S0)
+
+- **하드코딩된 2계정 상한 금지 (`ADR-0013 §2.8`).** `claude`, `codex`, `agy`를 포함한 모든 현행 제공자와 향후 추가되는 모든 제공자·모델은 동일한 8필드 `ProviderAccountCapabilities`(`af-protocol::ProviderAccountCapabilities`, `CONTRACTS.md` §26.7) 능력 표 기반 N-계정(`×N`) 격리·로그인·전환 계약을 따른다. `×2` 고정 상한과 제공자 이름 분기를 계약·서버·클라이언트 어디에도 두지 않는다.
+- **증거 기반 개방과 fail-closed 기본값.** 8개 능력 필드의 기본값은 모두 `false`다. `officialLogin && identityVerification && isolatedMultiProfile`이 모두 실측으로 입증된 제공자(현행·향후 동일)만 N개 계정을 개방하며, 미검증 능력은 `false`로 닫는다.
+- **AGY 단계별 개방 순서(상한 없는 능력 게이트).**
+  1. **단일 공식 ACP 로그인:** 기존 T2 허용 범위(`agy acp`, `agy acp --login`)의 공식 브라우저·터미널 인증을 먼저 제공한다. `agy login` 하위 명령은 T2 허용 목록 밖이므로 이 개정으로 열지 않는다.
+  2. **수동 N-계정 전환:** 비비밀 신원 확인(`identityVerification`)과 OS 키체인 공유 없는 독립 프로필 격리(`isolatedMultiProfile`)를 모두 실측 입증한 조합에서만 N개 계정의 수동 전환을 연다. 입증 전에는 단일 호스트 로그인으로 유지하되, 계약상 `2`계정 상한은 두지 않는다.
+  3. **개별 로그아웃 · 동시 실행 · 계정별 사용량:** `individualLogout`, `concurrentMultiAccount`, `perAccountUsageSource`는 각각 독립 증거를 확보한 뒤 개별적으로 연다.
+- **전 제공자 공통 금지 유지.** 구독 계정 자동 전환, 무음 대체, 다른 계정 원문 전달, 토큰 중계는 현행·향후 모든 제공자와 모델에서 영구 금지한다(`409 account_auto_switch_forbidden`, `409 account_switch_retry_transfer_forbidden`, `409 account_switch_new_session_required`). 원클릭 공식 CLI 로그인 세션 계약(`POST /api/provider-accounts/:id/login-command`의 `{}`·`start`·`status`·`cancel`)과 공용 합성 fixture는 `CONTRACTS.md` §26.7, `server-rs/crates/af-protocol/src/provider_login.rs`, `design/fixtures/provider-login/v1/`를 정본으로 삼는다.
+
 ## 3. 대안 및 영향 비교
 
 아래 표는 설계 근거 문서 §3의 표(안 A, B, C, D)에서 옮겼다. 표 안의 절 번호와 표시는 그 문서의 것이다.
@@ -96,7 +106,7 @@ T4 (5)의 예외를 여는 전제다. **아직 확인하지 않았다.** 아래�
 | ADR-0024의 권한 해석, 3중 방어, 작업 폴더 격리, 단일 쓰기 잠금 | `providers/agy.rs:115-128`, `agy_acp.rs:945-1057`, `:2741-2813` (ADR-0024 §4가 이미 A로 분류) |
 | 닫힌 argv와 환경 목록, 정직한 `clientInfo` (T1, T2, T6) | `agy_acp.rs:36-53`, 새 검사 규칙 |
 | 응답 글로 실행을 정하지 않는 규칙 (T3) | ADR-0011, `agy_routing.rs` |
-| 구독 프로바이더의 소유자 전용 실행, 구독 계정 자동 전환·순환 전면 차단(구형 opt-in 설정 무효화 포함), 신원·격리 검증, 기기 권한 차단, CLI 자격 증명 파일 비접근 (T4, T1) | `server-rs/crates/af-desk-db/src/write_bots.rs`, `server-rs/crates/af-desk-db/src/settings.rs`, `server-rs/crates/af-desk-server/src/session_runner.rs`, `server-rs/crates/af-desk-server/src/bot_chat_runner.rs`, `server-rs/crates/af-desk-server/src/account_failover.rs`의 자동 전환 차단 가드(`#1983`에서 B9 자동 순환 경로 제거 후 차단 가드만 유지) |
+| 구독 프로바이더의 소유자 전용 실행, 구독 계정 자동 전환·순환 전면 차단(구형 opt-in 설정 무효화 포함), 신원·격리 검증, 기기 권한 차단, CLI 자격 증명 파일 비접근 (T4, T1) | `server-rs/crates/af-desk-db/src/write_bots.rs`, `server-rs/crates/af-desk-db-base/src/settings.rs`, `server-rs/crates/af-desk-server/src/session_runner.rs`, `server-rs/crates/af-desk-server/src/bot_chat_runner.rs`, `server-rs/crates/af-desk-server/src/account_failover.rs`의 자동 전환 차단 가드(`#1983`에서 B9 자동 순환 경로 제거 후 차단 가드만 유지) |
 | af의 OS 샌드박스 프로필, 호출자 HOME의 열거 집합, 그룹 정지, 빌드 게이트 | af 코어 (정본 §8.1) |
 | 기능 표지의 관문과 거절 응답 | ADR-0027 §3 |
 

@@ -92,7 +92,7 @@ class E810AndroidTokensAndShellMeasurementTest {
                         ) {
                             BackHeader(
                                 onBack = {},
-                                title = "홈",
+                                title = "대화",
                                 trailing = {
                                     TextAction(
                                         label = "전체 대화",
@@ -147,7 +147,7 @@ class E810AndroidTokensAndShellMeasurementTest {
             val primaryBtn = composeRule.onNodeWithTag("e810-primary-btn").assertIsDisplayed().getUnclippedBoundsInRoot()
             val secondaryBtn = composeRule.onNodeWithTag("e810-secondary-btn").assertIsDisplayed().getUnclippedBoundsInRoot()
             val dock = composeRule.onNodeWithTag("e810-dock").assertIsDisplayed().getUnclippedBoundsInRoot()
-            val tabHome = composeRule.onAllNodesWithText("홈")[1].assertIsDisplayed().getUnclippedBoundsInRoot()
+            val tabHome = composeRule.onAllNodesWithText("대화")[1].assertIsDisplayed().getUnclippedBoundsInRoot()
 
             val headerH = (header.bottom - header.top).value
             val cardTopPad = (cardChild.top - card.top).value
@@ -287,7 +287,7 @@ class E810AndroidTokensAndShellMeasurementTest {
 
             val header = composeRule.onNodeWithTag("e810-header-390").assertIsDisplayed().getUnclippedBoundsInRoot()
             val dock = composeRule.onNodeWithTag("e810-dock-390").assertIsDisplayed().getUnclippedBoundsInRoot()
-            val tabHome = composeRule.onNodeWithText("홈").assertIsDisplayed().getUnclippedBoundsInRoot()
+            val tabHome = composeRule.onNodeWithText("대화").assertIsDisplayed().getUnclippedBoundsInRoot()
 
             assertEquals(74f, (header.bottom - header.top).value, 0.5f)
             assertEquals(390f, dock.right.value, 0.5f)
@@ -318,7 +318,7 @@ class E810AndroidTokensAndShellMeasurementTest {
             }
         }
 
-        assertEquals(listOf("홈", "확인", "프로젝트"), tabs.map { it.label })
+        assertEquals(listOf("대화", "확인", "프로젝트"), tabs.map { it.label })
         val dockInset = AgentFlowDockMetrics.horizontalInset.value + AgentFlowDockMetrics.capsulePadding.value
         val gap = AgentFlowDockMetrics.tabGap.value
         val tabWidth = (320f - 2 * dockInset - (tabs.size - 1) * gap) / tabs.size

@@ -171,24 +171,29 @@ fn acp_plan(entries: &Value) -> Value {
 }
 
 async fn assert_every_provider_shows(label: &str, signals: &Signals, expected: Option<&Value>) {
-    for provider in SupportedProvider::ALL {
-        let harness = SandboxHarness::start(&format!("{label}-{}", provider.id())).await;
-        install_fake_cli(&harness, provider, signals);
-        let snapshot = run_session_turn(&harness, provider, "make a list").await;
-        assert_eq!(
-            answers(&snapshot),
-            ["turn ok"],
-            "{label} {}: {snapshot}",
-            provider.id()
-        );
-        let shown: Vec<Value> = todo_items(&snapshot)
-            .iter()
-            .map(|item| item["todos"].clone())
-            .collect();
-        let wanted: Vec<Value> = expected.into_iter().cloned().collect();
-        assert_eq!(shown, wanted, "{label} {}: {snapshot}", provider.id());
-        harness.shutdown().await;
-    }
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let harness = SandboxHarness::start(&format!("{label}-{}", provider.id())).await;
+                install_fake_cli(&harness, provider, signals);
+                let snapshot = run_session_turn(&harness, provider, "make a list").await;
+                assert_eq!(
+                    answers(&snapshot),
+                    ["turn ok"],
+                    "{label} {}: {snapshot}",
+                    provider.id()
+                );
+                let shown: Vec<Value> = todo_items(&snapshot)
+                    .iter()
+                    .map(|item| item["todos"].clone())
+                    .collect();
+                let wanted: Vec<Value> = expected.into_iter().cloned().collect();
+                assert_eq!(shown, wanted, "{label} {}: {snapshot}", provider.id());
+                harness.shutdown().await;
+            }),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -222,7 +227,8 @@ async fn every_provider_shows_the_same_live_to_do_list() {
         .flat_map(|(id, entries)| claude_todo_write(id, entries, false))
         .collect::<Vec<_>>();
 
-    for (label, acp) in [
+    let shown = &shown;
+    let cases = [
         ("todo-plan", vec![acp_plan(&first), acp_plan(&last)]),
         (
             "todo-steps",
@@ -231,18 +237,15 @@ async fn every_provider_shows_the_same_live_to_do_list() {
                 .flat_map(|(id, second)| update_steps_call(id, &steps(*second), "completed"))
                 .collect(),
         ),
-    ] {
-        assert_every_provider_shows(
-            label,
-            &Signals {
-                acp,
-                codex: codex.clone(),
-                claude: claude.clone(),
-            },
-            Some(&shown),
-        )
-        .await;
-    }
+    ];
+    futures_util::future::join_all(cases.into_iter().map(|(label, acp)| {
+        let codex = codex.clone();
+        let claude = claude.clone();
+        async move {
+            assert_every_provider_shows(label, &Signals { acp, codex, claude }, Some(shown)).await;
+        }
+    }))
+    .await;
 }
 
 #[tokio::test]

@@ -94,7 +94,7 @@ class ProjectHome1193RealServerE2eTest {
         }
         val colors = if (dark) AgentFlowDarkColors else AgentFlowLightColors
         val ring = colors.ring.toArgb()
-        val merged = colors.merged.toArgb()
+        val accent = colors.accent.toArgb()
         val input = composeRule.onNodeWithTag("composer-input")
         val card = composeRule.onNodeWithTag("composer-container")
 
@@ -103,12 +103,12 @@ class ProjectHome1193RealServerE2eTest {
             val columns = image.width / 4 until image.width * 3 / 4
             assertTrue(!columns.isEmpty() && image.height > 1)
             val ringCount = columns.count { image.getPixel(it, 1) == ring }
-            val mergedCount = columns.count { image.getPixel(it, 1) == merged }
+            val accentCount = columns.count { image.getPixel(it, 1) == accent }
             val ringCoverage = (0 until image.width).count { image.getPixel(it, 1) == ring }.toFloat() / image.width
-            val sample = "dark=$dark focused=$focused ring=$ringCount merged=$mergedCount columns=${columns.count()} coverage=$ringCoverage"
+            val sample = "dark=$dark focused=$focused ring=$ringCount accent=$accentCount columns=${columns.count()} coverage=$ringCoverage"
             Log.i("HomeFocus", sample)
             assertTrue(sample, if (focused) ringCoverage >= 0.60f else ringCoverage < 0.05f)
-            assertEquals(sample, 0, mergedCount)
+            assertEquals(sample, 0, accentCount)
             assertEquals(sample, if (focused) columns.count() else 0, ringCount)
             if (InstrumentationRegistry.getArguments().getString("afdesk_capture") == "true") {
                 val file = File(activity.cacheDir, if (focused) "focused.png" else "unfocused.png")

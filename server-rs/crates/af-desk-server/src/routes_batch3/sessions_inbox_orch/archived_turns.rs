@@ -5,7 +5,7 @@ use af_desk_db::{DbError, DeskDb, SessionRecord};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::event_hub::sync_db_events_and_notify;
-use crate::routes_batch1::run_db;
+use crate::http_primitives::run_db;
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::session_runner::cancel_active_turn;
 
@@ -48,7 +48,7 @@ where
             }
         };
         for session_id in &started.2 {
-            cancel_active_turn(&state, session_id);
+            cancel_active_turn(&state.session, session_id);
             state.clear_queued_turn_wakes(session_id);
         }
         drop(leases);

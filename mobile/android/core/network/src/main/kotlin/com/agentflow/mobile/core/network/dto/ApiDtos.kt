@@ -332,10 +332,21 @@ data class SessionThreadDto(
 )
 
 @Serializable
+data class QueuedMessageDto(
+    val id: String = "",
+    val sessionId: String = "",
+    val input: JsonElement? = null,
+    val sender: String? = null,
+    val createdAt: String = "",
+    val editable: Boolean? = null,
+)
+
+@Serializable
 data class SessionDetailResponseDto(
     val session: SessionDto? = null,
     val items: List<SessionItemDto> = emptyList(),
     val threads: List<SessionThreadDto> = emptyList(),
+    val queuedMessages: List<QueuedMessageDto> = emptyList(),
 )
 
 @Serializable
@@ -353,6 +364,18 @@ data class StopSubagentResponseDto(
 data class OrchestratorSessionResponseDto(
     val session: SessionDto? = null,
     val seq: Long = 0L,
+)
+
+@Serializable
+data class DismissInboxRequestDto(
+    val ids: List<String>,
+)
+
+@Serializable
+data class DismissInboxResponseDto(
+    val ok: Boolean = false,
+    val updated: Int = 0,
+    val skippedAfIds: List<String> = emptyList(),
 )
 
 @Serializable
@@ -499,9 +522,23 @@ data class MobileSettingsDto(
 )
 
 @Serializable
+data class ResponseStyleSettingsDto(
+    val preset: String? = null,
+    val customText: String = "",
+)
+
+@Serializable
+data class CompactionSettingsDto(
+    val autoCompactThresholdPercent: Int? = null,
+)
+
+@Serializable
 data class DeskSettingsDto(
     val providers: ProvidersSettingsDto = ProvidersSettingsDto(),
     val mobile: MobileSettingsDto = MobileSettingsDto(),
+    val responseStyle: ResponseStyleSettingsDto? = null,
+    val compaction: CompactionSettingsDto? = null,
+    val autoCompactThresholdPercent: Int? = null,
 )
 
 @Serializable
@@ -1141,7 +1178,7 @@ data class AfOperationRequestDto(
 
 @Serializable
 data class AfOperationResponseDto(
-    val code: Int = 0,
+    val code: Int? = null,
     val stdout: String = "",
     val stderr: String = "",
     val timedOut: Boolean = false,
@@ -1300,6 +1337,8 @@ data class HostStatusDto(
     val canResume: Boolean = false,
     val instanceId: String = "",
     val desktopConnected: Boolean? = null,
+    val hostResources: HostResourcesSnapshotDto? = null,
+    val servers: List<HostLocalServerDto>? = null,
 )
 
 @Serializable

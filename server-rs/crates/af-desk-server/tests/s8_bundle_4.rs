@@ -1,0 +1,25 @@
+#[path = "common/fake_provider.rs"]
+pub mod fake_provider;
+#[path = "common/provider_models.rs"]
+pub mod provider_models;
+#[path = "common/codemode.rs"]
+pub mod support;
+
+#[path = "s8_bundle_4/bot_resume_reseed_e2e.rs"]
+pub mod bot_resume_reseed_e2e;
+#[path = "s8_bundle_4/c48_project_agents_hooks_compaction_e2e.rs"]
+pub mod c48_project_agents_hooks_compaction_e2e;
+#[path = "s8_bundle_4/fix_rust_sessions_audit.rs"]
+pub mod fix_rust_sessions_audit;
+#[path = "s8_bundle_4/mcp_codemode_contract_e2e.rs"]
+pub mod mcp_codemode_contract_e2e;
+#[path = "s8_bundle_4/multi_account_session_retention_e2e.rs"]
+pub mod multi_account_session_retention_e2e;
+#[path = "s8_bundle_4/pr_merge_permissions_e2e.rs"]
+pub mod pr_merge_permissions_e2e;
+#[path = "s8_bundle_4/provider_conformance.rs"]
+pub mod provider_conformance;
+#[path = "s8_bundle_4/response_style_redelivery_e2e.rs"]
+pub mod response_style_redelivery_e2e;
+#[path = "s8_bundle_4/room_skill_mcp_e2e.rs"]
+pub mod room_skill_mcp_e2e;

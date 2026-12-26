@@ -97,6 +97,7 @@ impl TestHarness {
         )
         .await
         .expect("spawn server");
+        server.set_test_delegation_poll_interval(Some(Duration::from_millis(20)));
         Self {
             server,
             data_dir,
@@ -5298,11 +5299,11 @@ async fn workflow_real_runner_isolates_conversation_and_disables_deep_drill() {
         fs::set_permissions(&fake_cli, perms).expect("chmod");
     }
     let b3 = std::sync::Arc::new(af_desk_server::routes_batch3::Batch3State::default());
-    *b3.test_provider_bin.lock().expect("lock") = Some(fake_cli);
+    *b3.env.test_provider_bin.lock().expect("lock") = Some(fake_cli);
     let b4 = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
     let bot_rt = af_desk_server::bot_chat_runner::BotChatRuntime {
         db: std::sync::Arc::clone(&db),
-        state: b3,
+        state: std::sync::Arc::clone(&b3.bot),
         realtime: std::sync::Arc::clone(&b4),
         data_dir: h.data_dir.clone(),
     };

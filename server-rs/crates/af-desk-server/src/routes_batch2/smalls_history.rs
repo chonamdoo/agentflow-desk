@@ -13,16 +13,16 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 use crate::approved_recall::recall_scope_unverified;
-use crate::model_discovery::read_json_line_matching;
+pub use crate::model_discovery::read_json_line_matching;
 use crate::providers::SupportedProvider;
-use crate::providers::codex::initialize_codex_metadata;
+pub use crate::providers::codex::initialize_codex_metadata;
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::smalls::{
     CODEX_RPC_TIMEOUT, apply_probe_command_env, b2_db_err, b2_err, b2_ok, b2_probe_env,
     write_jsonrpc_line,
 };
 use crate::routes_batch2::{Batch2Context, parse_json_body};
-use crate::setup_status::{SetupProbeEnv, find_executable};
+pub use crate::setup_status::{SetupProbeEnv, find_executable};
 
 const PROVIDER_HISTORY_MAX_ROWS: usize = 500;
 const CODEX_HISTORY_LIST_PAGE: usize = 200;
@@ -107,12 +107,8 @@ async fn handle_provider_history_preview(
     }
     let provider_id = normalize_provider_id(raw_provider);
     let Some(provider) = history_owner(provider_id) else {
-        return b2_err(
-            ctx,
-            StatusCode::CONFLICT,
-            "unsupported",
-            &format!("{provider_id} has no history of its own that AgentFlow can hide"),
-        );
+        let (status, code, msg) = unsupported_history_response(provider_id);
+        return b2_err(ctx, status, code, &msg);
     };
 
     let (recorded, by_token) = match load_recorded_history_target(ctx.db, provider_id).await {
@@ -196,12 +192,8 @@ async fn handle_provider_history_hide(
 
     let provider_id = normalize_provider_id(raw_provider);
     let Some(provider) = history_owner(provider_id) else {
-        return b2_err(
-            ctx,
-            StatusCode::CONFLICT,
-            "unsupported",
-            &format!("{provider_id} has no history of its own that AgentFlow can hide"),
-        );
+        let (status, code, msg) = unsupported_history_response(provider_id);
+        return b2_err(ctx, status, code, &msg);
     };
 
     let (_, by_token) = match load_recorded_history_target(ctx.db, provider_id).await {
@@ -259,6 +251,14 @@ struct CodexListedHistoryEntry {
     resume_token: String,
     preview: String,
     updated_at: Option<String>,
+}
+
+fn unsupported_history_response(provider_id: &str) -> (StatusCode, &'static str, String) {
+    (
+        StatusCode::CONFLICT,
+        "unsupported",
+        format!("{provider_id} has no history of its own that Nara can hide"),
+    )
 }
 
 fn history_owner(provider_id: &str) -> Option<SupportedProvider> {
@@ -444,4 +444,40 @@ async fn hide_codex_history(
     )
     .await?;
     Ok((outcome.hidden, outcome.missing, outcome.failed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_hide_reports_unsupported_for_providers_without_history_flag() {
+        for provider in SupportedProvider::ALL {
+            let expected = provider.descriptor().capabilities.history_hide;
+            assert!(is_known_provider_id(provider.id()), "{}", provider.id());
+            assert_eq!(
+                history_owner(provider.id()).is_some(),
+                expected,
+                "{}",
+                provider.id()
+            );
+            if !expected {
+                let (status, code, message) = unsupported_history_response(provider.id());
+                assert_eq!(status, StatusCode::CONFLICT, "{}", provider.id());
+                assert_eq!(code, "unsupported", "{}", provider.id());
+                assert!(message.contains(provider.id()), "{message}");
+                assert!(message.contains("no history"), "{message}");
+            }
+        }
+        assert!(!is_known_provider_id("newcli"));
+        assert!(history_owner("newcli").is_none());
+        for retired in ["cursor", "gemini"] {
+            assert!(is_known_provider_id(retired), "{retired}");
+            assert!(history_owner(retired).is_none(), "{retired}");
+            let (status, code, message) = unsupported_history_response(retired);
+            assert_eq!(status, StatusCode::CONFLICT, "{retired}");
+            assert_eq!(code, "unsupported", "{retired}");
+            assert!(message.contains(retired), "{message}");
+        }
+    }
 }

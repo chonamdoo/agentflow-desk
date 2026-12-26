@@ -233,13 +233,10 @@ pub const SUBAGENT_MODE_MANUAL: &str = "manual";
 pub const SUBAGENT_DEFAULT_MAX_CONCURRENCY: u8 = 2;
 pub const SUBAGENT_MAX_SLOTS: usize = 3;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BotProviderPreference {
-    pub harness: Option<String>,
-    pub model: Option<String>,
-    pub account_id: Option<String>,
-}
+pub use af_desk_db_core::{
+    BotProviderPreference, OwnerOnlyReason, StoredProviderPreference, bot_flag_on_conn,
+    stored_provider_preference_on_conn,
+};
 
 /// Configured sub-agent slot specification persisted in `bot_subagent_config:{bot_id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -441,58 +438,7 @@ pub(crate) fn validate_bot_exec_host_assignment_on_conn(
     }
 }
 
-pub(crate) fn ensure_bot_exec_host_local_ready_on_conn(
-    conn: &Connection,
-    bot_id: &str,
-) -> Result<String, DbError> {
-    let exec_host_id: Option<String> = conn
-        .query_row(
-            "SELECT exec_host_id FROM bots WHERE bot_id = ?1 OR slug = ?1 ORDER BY bot_id = ?1 DESC LIMIT 1",
-            [bot_id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .ok_or_else(|| DbError::NotFound {
-            code: "bot_not_found",
-            message: format!("Bot {bot_id} not found"),
-        })?;
-    let host_id = exec_host_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("local");
-    let row: Option<(String, String, String)> = conn
-        .query_row(
-            "SELECT kind, label, state FROM bot_exec_hosts WHERE host_id = ?1 LIMIT 1",
-            [host_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    match row {
-        Some((kind, label, state)) => {
-            if state != "ready" {
-                return Err(DbError::InvalidInput {
-                    code: "host_unavailable",
-                    message: format!("Execution host {label} ({host_id}) is {state}"),
-                });
-            }
-            if kind != "local" {
-                return Err(DbError::InvalidInput {
-                    code: "host_unavailable",
-                    message: format!(
-                        "Execution host {label} ({kind}) requires a remote AgentFlow runner and cannot execute locally"
-                    ),
-                });
-            }
-            Ok(host_id.to_string())
-        }
-        None if host_id == "local" => Ok("local".to_string()),
-        None => Err(DbError::InvalidInput {
-            code: "host_unavailable",
-            message: format!("Execution host {host_id} is not registered or unavailable"),
-        }),
-    }
-}
+pub(crate) use af_desk_db_core::ensure_bot_exec_host_local_ready_on_conn;
 
 pub(crate) fn get_bot_on_conn(conn: &Connection, bot_id: &str) -> Result<Value, DbError> {
     conn.query_row(
@@ -701,28 +647,6 @@ fn subagent_runtime_uses_subscription_on_conn(
     Ok(false)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OwnerOnlyReason {
-    Subscription,
-    DirectApi,
-}
-
-impl OwnerOnlyReason {
-    pub(crate) fn code(self) -> &'static str {
-        match self {
-            Self::Subscription => "subscription_owner_only_required",
-            Self::DirectApi => "direct_api_owner_only_chat_required",
-        }
-    }
-
-    pub(crate) fn message(self) -> &'static str {
-        match self {
-            Self::Subscription => "Subscription login bots require ownerOnlyChat=true",
-            Self::DirectApi => "Direct API bots require ownerOnlyChat=true",
-        }
-    }
-}
-
 pub(crate) fn harness_is_direct_api(raw: &str) -> bool {
     af_protocol::capabilities::CapabilityId::for_direct_api_runtime(raw).is_some()
 }
@@ -908,43 +832,6 @@ pub(crate) fn bot_requires_owner_only_chat_on_conn(
     bot_id: &str,
 ) -> Result<bool, DbError> {
     Ok(bot_owner_only_reason_on_conn(conn, data_dir, bot_id)?.is_some())
-}
-
-pub(crate) fn bot_flag_on_conn(
-    conn: &Connection,
-    prefix: &str,
-    bot_id: &str,
-) -> Result<Option<String>, DbError> {
-    Ok(conn
-        .query_row(
-            "SELECT value FROM desk_flags WHERE key = ?1",
-            [format!("{prefix}:{bot_id}")],
-            |row| row.get(0),
-        )
-        .optional()?)
-}
-
-pub(crate) enum StoredProviderPreference {
-    Missing,
-    Valid(BotProviderPreference),
-    Corrupt,
-}
-
-pub(crate) fn stored_provider_preference_on_conn(
-    conn: &Connection,
-    bot_id: &str,
-) -> Result<StoredProviderPreference, DbError> {
-    let raw = match bot_flag_on_conn(conn, "bot_provider_pref", bot_id)? {
-        Some(raw) => Some(raw),
-        None => bot_flag_on_conn(conn, "bot_pref", bot_id)?,
-    };
-    let Some(raw) = raw else {
-        return Ok(StoredProviderPreference::Missing);
-    };
-    Ok(match serde_json::from_str::<BotProviderPreference>(&raw) {
-        Ok(pref) => StoredProviderPreference::Valid(pref),
-        Err(_) => StoredProviderPreference::Corrupt,
-    })
 }
 
 pub(crate) fn bot_provider_preference_on_conn(

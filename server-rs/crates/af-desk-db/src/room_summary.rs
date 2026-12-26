@@ -503,14 +503,21 @@ pub(crate) fn count_room_messages_and_passes(
     conn: &rusqlite::Connection,
     room_id: &str,
 ) -> Result<(u64, u64), DbError> {
-    let mut stmt = conn.prepare("SELECT envelope_xml FROM p4_room_messages WHERE room_id = ?1")?;
-    let rows = stmt.query_map([room_id], |r| r.get::<_, Option<String>>(0))?;
-    let mut total = 0u64;
+    let total_i64: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM p4_room_messages WHERE room_id = ?1",
+        [room_id],
+        |r| r.get(0),
+    )?;
+    let total = u64::try_from(total_i64.max(0)).unwrap_or(0);
+    let mut stmt = conn.prepare(
+        r#"SELECT envelope_xml FROM p4_room_messages
+           WHERE room_id = ?1 AND instr(envelope_xml, '"passed"') > 0"#,
+    )?;
+    let rows = stmt.query_map([room_id], |r| r.get::<_, String>(0))?;
     let mut passes = 0u64;
     for row in rows {
-        total += 1;
-        if let Some(raw) = row?
-            && let Ok(meta) = serde_json::from_str::<RoomMessageMeta>(&raw)
+        let raw = row?;
+        if let Ok(meta) = serde_json::from_str::<RoomMessageMeta>(&raw)
             && meta.status.as_deref() == Some("passed")
         {
             passes += 1;

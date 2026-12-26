@@ -307,10 +307,20 @@ fn switch_computers(window: &mut Window, cx: &mut App) {
         BackendMsg::ConnectionSnapshotUpdated(connection, Box::new(desk_state(seq, sessions)))
     };
 
+    let last_session_dir =
+        std::env::temp_dir().join(format!("af-moved-chat-persist-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&last_session_dir);
+    let last_session_file = last_session_dir.join("last-active-session.json");
+    app.update(cx, |app, _| {
+        app.last_session_path = Some(last_session_file.clone());
+    });
     let mac = connect("mac");
     tell(listed(mac, 1, Some(&["A"])), cx);
     app.update(cx, |app, cx| {
+        app.center_mode = CenterMode::Project;
+        app.active_session_id = Some("A".to_owned());
         app.thread_pane.update(cx, |pane, cx| {
+            open(pane, "A");
             assert!(pane.retry_session_prompt(mac, "A", "넘어갈 말".to_owned(), cx));
         });
     });
@@ -320,6 +330,12 @@ fn switch_computers(window: &mut Window, cx: &mut App) {
             result: Ok(Some("B".to_owned())),
         },
         cx,
+    );
+    assert_eq!(app.read(cx).active_session_id.as_deref(), Some("B"));
+    assert_eq!(
+        crate::load_last_active_session(&last_session_file).as_deref(),
+        Some("B"),
+        "following a moved chat must persist the new session"
     );
     assert_eq!(card(cx).as_deref(), Some("B"));
     assert!(waits("B", cx));
@@ -402,6 +418,53 @@ fn switch_computers(window: &mut Window, cx: &mut App) {
     );
     assert_eq!(card_on_f(cx), None);
     assert_ne!(app.read(cx).active_session_id.as_deref(), Some("E"));
+
+    let mut archived_target = desk_state(3, Some(&["A", "B", "F", "G"]));
+    for session in archived_target
+        .snapshot
+        .iter_mut()
+        .flat_map(|s| &mut s.sessions)
+    {
+        if session.id == "G" {
+            session.archived_at = Some("2026-12-23T00:00:00Z".to_owned());
+        }
+    }
+    tell(
+        BackendMsg::ConnectionSnapshotUpdated(mac, Box::new(archived_target)),
+        cx,
+    );
+    app.update(cx, |app, cx| {
+        app.center_mode = CenterMode::Project;
+        app.active_session_id = Some("F".to_owned());
+        app.persist_last_active_session("F");
+        app.thread_pane.update(cx, |pane, cx| {
+            open(pane, "F");
+            assert!(pane.retry_session_prompt(mac, "F", "보관 대상 말".to_owned(), cx));
+        });
+    });
+    tell(
+        BackendMsg::ChatSendFinished {
+            request: 3,
+            result: Ok(Some("G".to_owned())),
+        },
+        cx,
+    );
+    assert!(
+        !waits("G", cx),
+        "an already-archived target must not be waited for"
+    );
+    assert_eq!(card_on_f(cx), None);
+    assert_eq!(
+        app.read(cx).active_session_id.as_deref(),
+        Some("F"),
+        "following must not jump to an already-archived target"
+    );
+    assert_eq!(
+        crate::load_last_active_session(&last_session_file).as_deref(),
+        Some("F"),
+        "last session must not persist an already-archived target"
+    );
+    let _ = std::fs::remove_dir_all(&last_session_dir);
 
     tell(
         BackendMsg::RealtimeConnectionChanged(ConnectionState::Disconnected),

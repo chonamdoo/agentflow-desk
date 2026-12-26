@@ -7,16 +7,16 @@ use af_desk_db::write::now_millis;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::agy_routing::ActionProposalSpec;
+pub use crate::agy_routing::ActionProposalSpec;
 use crate::decision_evidence::{
     CardEvidence, EvidenceClaim, EvidenceNormalizationSummary, GENUI_CONTAINER_PATHS,
     RecommendationOutcome, evidence_rejected_card, genui_block_kind, resolve_genui_options_key,
 };
 use crate::decision_grounding::GroundingSummary;
 use crate::mcp_schema_compat::is_class_b_disabled;
-use crate::session_genui::SessionGenuiBlocks;
+use crate::session_genui_blocks::SessionGenuiBlocks;
 
-pub const UNSHIP_TRIGGER: &str = "Remove, once the tool-output storage proposal has been decided: decision_metrics.rs and its export in lib.rs; features/read_api/decision_metrics.rs and its registration in features/read_api/mod.rs and routes_batch1/mod.rs; every record call in the session, room and bot paths; the summary extensions (EvidenceNormalizationSummary.claims_total and extra / SummaryExtra, GroundingSummary.moved_codes, SessionGenuiBlocks.stats); af-desk-db decision_metrics.rs with session_item_before and RoomBotTurnOutcome.created_card_ids if nothing else reads them; tests/dc4_decision_metrics_e2e.rs with its tools/check-adr-ci.sh registration; and add a migration that drops decision_card_metrics. After removal the behavior must equal AFDESK_B_OFF=1, which disables recording and the API until then.";
+pub const UNSHIP_TRIGGER: &str = "Remove, once the tool-output storage proposal has been decided: decision_metrics.rs and its export in lib.rs; features/read_api/decision_metrics.rs and its registration in features/read_api/mod.rs and routes_batch1/mod.rs; every record call in the session, room and bot paths; the summary extensions (EvidenceNormalizationSummary.claims_total and extra / SummaryExtra, GroundingSummary.moved_codes, SessionGenuiBlocks.stats); af-desk-db decision_metrics.rs with session_item_before and RoomBotTurnOutcome.created_card_ids if nothing else reads them; tests/s8_bundle_5/dc4_decision_metrics_e2e.rs and its s8_bundle_5.rs registration; and add a migration that drops decision_card_metrics. After removal the behavior must equal AFDESK_B_OFF=1, which disables recording and the API until then.";
 
 pub const SURFACE_SESSION: &str = "session";
 pub const SURFACE_BOT: &str = "bot";
@@ -225,7 +225,7 @@ impl CardMetrics {
         Some(assemble(normalization, grounding, shape))
     }
 
-    pub(crate) fn from_proposal(spec: &ActionProposalSpec) -> Self {
+    pub fn from_proposal(spec: &ActionProposalSpec) -> Self {
         let mut shape = CardShape {
             option_count: spec.options.len(),
             ..CardShape::default()

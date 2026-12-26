@@ -519,8 +519,8 @@ async fn manual_genui_single_sub_unknown_proposer_abstain_and_owner_guards_e2e()
         raw_query: None,
         body: b"{}",
     };
-    let r_f = handle_room_card_triangulate("r-single", &cid1, &ctx).await;
-    let g_f = handle_bot_genui_triangulate("bot-g", "blk-n", &ctx).await;
+    let r_f = handle_room_card_triangulate("r-single", &cid1, &ctx.as_triangulation()).await;
+    let g_f = handle_bot_genui_triangulate("bot-g", "blk-n", &ctx.as_triangulation()).await;
     let oc = "subscription_owner_only_required";
     assert_err(resp_parts(r_f).await, S::FORBIDDEN, oc);
     assert_err(resp_parts(g_f).await, S::FORBIDDEN, oc);

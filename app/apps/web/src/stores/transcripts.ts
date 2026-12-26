@@ -9,32 +9,6 @@ import {
 } from "@/lib/transcript/reducer";
 import { type SubagentStopPhase, stripSubagentControl } from "@/lib/transcript/subagent-control";
 
-/** A root-thread turn that just finished (read-aloud, notifications). */
-export interface TurnFinished {
-  sessionId: string;
-  turnId: string;
-  status: "completed" | "failed" | "interrupted";
-}
-
-type TurnListener = (event: TurnFinished) => void;
-const turnListeners = new Set<TurnListener>();
-
-/** Be told when a root-thread turn of a loaded transcript finishes. */
-export function onTurnFinished(listener: TurnListener): () => void {
-  turnListeners.add(listener);
-  return () => turnListeners.delete(listener);
-}
-
-function finishedTurns(prev: TranscriptState, next: TranscriptState): TurnFinished[] {
-  const out: TurnFinished[] = [];
-  for (const turn of Object.values(next.turns)) {
-    if (turn.threadId !== next.rootThreadId || turn.status === "running") continue;
-    if (prev.turns[turn.id]?.status !== "running") continue;
-    out.push({ sessionId: next.sessionId, turnId: turn.id, status: turn.status });
-  }
-  return out;
-}
-
 export const DEFAULT_MAX_RETAINED_SESSIONS = 8;
 
 function touchLruOrder(
@@ -144,6 +118,7 @@ interface TranscriptsState {
   load: (snap: SessionSnapshot, opts?: { replace?: boolean }) => void;
   apply: (sessionId: string, event: AgentEvent, seq: number, ts: string) => void;
   applyTranscript: (msg: TranscriptMessage) => void;
+  removeSession: (sessionId: string) => void;
   clearSubagentControls: () => void;
   invalidateSubagentControl: (
     sessionId: string,
@@ -275,7 +250,6 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
         subagentStopStatus: pruneSubagentStopStatus(retained.byId, s.subagentStopStatus),
       };
     });
-    for (const f of finishedTurns(existing, next)) for (const l of turnListeners) l(f);
   },
   applyTranscript: (msg) => {
     const existing = get().byId[msg.sessionId];
@@ -297,8 +271,24 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
         subagentStopStatus: pruneSubagentStopStatus(retained.byId, s.subagentStopStatus),
       };
     });
-    for (const f of finishedTurns(existing, next)) for (const l of turnListeners) l(f);
   },
+  removeSession: (sessionId) =>
+    set((s) => {
+      if (!Object.hasOwn(s.byId, sessionId) && !Object.hasOwn(s.pinnedIds, sessionId)) return s;
+      const nextById = { ...s.byId };
+      delete nextById[sessionId];
+      const nextPinned = { ...s.pinnedIds };
+      delete nextPinned[sessionId];
+      const nextStop = { ...s.subagentStopStatus };
+      delete nextStop[sessionId];
+      return {
+        byId: nextById,
+        lruOrder: s.lruOrder.filter((id) => id !== sessionId),
+        pinnedIds: nextPinned,
+        subagentStopStatus: nextStop,
+        activeSessionId: s.activeSessionId === sessionId ? null : s.activeSessionId,
+      };
+    }),
   clearSubagentControls: () =>
     set((s) => {
       let byIdChanged = false;

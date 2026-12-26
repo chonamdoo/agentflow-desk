@@ -290,6 +290,7 @@ public enum BoardIntent: Sendable, Equatable {
     case loadFailed(String, generation: Int? = nil)
     case loadDiscarded(generation: Int)
     case approvalAccessLost(String?)
+    case resetForConnectionChange
     case select(BoardFilter)
 }
 
@@ -358,6 +359,10 @@ public struct BoardReducer: MviReducer {
                 next.filter = .all
             }
             next.errorMessage = message
+            return ReduceResult(state: next)
+        case .resetForConnectionChange:
+            next = BoardState()
+            next.loadGeneration = state.loadGeneration + 1
             return ReduceResult(state: next)
         case .select(let filter):
             next.filter = filter

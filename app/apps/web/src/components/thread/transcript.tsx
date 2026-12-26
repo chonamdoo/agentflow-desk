@@ -232,13 +232,17 @@ export function Transcript({
                 >
                   {earlier.loading ? <Loader2 className="animate-spin" /> : <ArrowUp />}
                   {earlier.loading
-                    ? "Loading earlier turns…"
+                    ? t("transcript.loadingEarlier")
                     : earlier.count > 0
-                      ? `${earlier.count} earlier ${earlier.count === 1 ? "turn" : "turns"}`
-                      : "Load earlier turns"}
+                      ? earlier.count === 1
+                        ? t("transcript.earlierTurnOne")
+                        : t("transcript.earlierTurnMany", { count: earlier.count })
+                      : t("transcript.loadEarlier")}
                 </Button>
               ) : (
-                <span className="pt-1 text-3xs text-muted-foreground">Start of the session</span>
+                <span className="pt-1 text-3xs text-muted-foreground">
+                  {t("transcript.sessionStart")}
+                </span>
               )}
             </div>
           )}
@@ -261,8 +265,8 @@ export function Transcript({
                   <div
                     data-focused={focused || undefined}
                     className={cn(
-                      "rounded-xl transition-[background-color,box-shadow] duration-700",
-                      focused && "bg-primary/[0.06] ring-1 ring-primary/30",
+                      "rounded-[var(--r-lg)] transition-[background-color,box-shadow] duration-700",
+                      focused && "bg-[var(--sel)]",
                     )}
                   >
                     <TimelineRowView
@@ -291,7 +295,7 @@ export function Transcript({
             size="xs"
             variant="secondary"
             data-testid="transcript-latest-btn"
-            className="rounded-full border border-[var(--line,var(--border))] shadow-[var(--lift-1)]"
+            className="nara-focus-inset rounded-full bg-[var(--card)] text-[var(--fg)] shadow-[var(--lift-1)] hover:bg-[var(--hov)]"
             onClick={() => {
               stick.current = true;
               scrollToEnd(true);

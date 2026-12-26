@@ -27,13 +27,7 @@ import {
   resolveDraftChoice,
 } from "@/lib/new-session";
 import { getStarterCopy, resolveStarterBlockKind } from "@/lib/new-session-starters";
-import {
-  useEnabledProviders,
-  useProject,
-  useProjectChecks,
-  useSnapshot,
-  useSnapshotData,
-} from "@/lib/queries";
+import { useEnabledProviders, useProject, useProjectChecks, useSnapshotData } from "@/lib/queries";
 import {
   type RecallSendCheck,
   recallSendBlock,
@@ -60,7 +54,7 @@ import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
  * the session; the draft (text, options, work key) is kept in the browser until then.
  */
 export function NewSessionPage({ projectId }: { projectId: string }) {
-  const loaded = useSnapshot().data !== undefined;
+  const loaded = useSnapshotData(() => true, false);
   const project = useProject(projectId);
   const providers = useEnabledProviders();
   const { lang, t } = useI18n();

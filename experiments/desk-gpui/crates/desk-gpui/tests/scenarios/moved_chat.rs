@@ -2,8 +2,6 @@ use super::read_only_send::{Relay, connect};
 use super::*;
 use crate::backend::BackendMsg;
 use crate::bots_pane::LayoutProbe;
-use crate::thread_pane::moved_chat::OPEN_ID;
-use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
 
 const LIMIT: Duration = Duration::from_secs(20);
 const CARD: &str = "thread-moved-chat";
@@ -102,7 +100,12 @@ impl Desk {
             .map_err(|e| e.to_string())
     }
 
+    #[cfg(feature = "gallery-observe")]
     fn click_open(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        use crate::thread_pane::moved_chat::OPEN_ID;
+        use gpui::{
+            Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+        };
         self.draw(cx)?;
         let position = self
             .probe
@@ -135,10 +138,18 @@ impl Desk {
                         click_count: 1,
                     }),
                 ] {
-                    window.dispatch_event(event, cx);
+                    window.observe_dispatch_event(event, cx);
                 }
             })
             .map_err(|e| e.to_string())
+    }
+
+    #[cfg(not(feature = "gallery-observe"))]
+    fn click_open(&self, _cx: &mut AsyncApp) -> Result<(), String> {
+        Err(
+            "click_open requires --features gallery-observe (tools/gallery/gpui-observe.patch)"
+                .to_owned(),
+        )
     }
 
     fn holds(&self, chat: &str, text: &str) -> Result<bool, String> {

@@ -149,6 +149,41 @@ describe("usage components", () => {
     expect(screen.getByText("Expired")).toBeTruthy();
     expect(screen.getByText("Restricted")).toBeTruthy();
     expect(screen.getByText("reset since")).toBeTruthy();
+    expect(screen.queryByText("아직 값이 없어요")).toBeNull();
+    expect(screen.queryByText("42%")).toBeNull();
+    expect(screen.getByText("12%")).toBeTruthy();
+    expect(screen.queryByText("12% used")).toBeNull();
+    const restrictedCard = screen
+      .getAllByTestId("limit-window")
+      .find((el) => el.textContent?.includes("Restricted"));
+    expect(restrictedCard?.getAttribute("data-tone")).toBe("limited");
+    expect(restrictedCard?.querySelector("svg")).not.toBeNull();
+    expect(restrictedCard?.querySelector("[data-part='num']")?.className).toContain(
+      "text-[var(--failed)]",
+    );
+  });
+
+  it("does not duplicate 'Close to the limit' when warning window has null percentage", () => {
+    const now = new Date().toISOString();
+    const parsed = RateLimitsResponse.parse({
+      windows: [
+        {
+          provider: "claude",
+          windowId: "5h",
+          label: "5-hour window",
+          status: "warning",
+          usedPercent: null,
+          usedPercentAt: null,
+          resetsAt: null,
+          observedAt: now,
+          stale: false,
+        },
+      ],
+      warnPercent: 85,
+      billing: { claude: "subscription" },
+    });
+    renderWithClient(<RateLimitMeters data={parsed} />);
+    expect(screen.getAllByText("Close to the limit")).toHaveLength(1);
   });
 
   it("distinguishes measured 0% from unmeasured limited, restricted, stale, and expired windows", () => {
@@ -174,8 +209,10 @@ describe("usage components", () => {
   });
 
   it("renders per-run and per-task token usage with unpriced null cost instead of $0.00", () => {
-    expect(nullableCostText(null, 0, 0)).toBe("Unpriced");
-    expect(nullableCostText(null, 0.4, 0.4)).toBe("Unpriced (≈ $0.40 known)");
+    expect(nullableCostText(null, 0, 0)).toMatch(/^(Unpriced|미집계)$/);
+    expect(nullableCostText(null, 0.4, 0.4)).toMatch(
+      /^(Unpriced \(≈ \$0\.40 known\)|미집계 \(확인된 비용 ≈ \$0\.40\))$/,
+    );
     expect(nullableCostText(0.4, 0.4, 0.4)).toBe("≈ $0.40");
 
     const sample = mockBreakdown({ from: "2026-11-01", to: "2026-11-07", groupBy: "af_run" });
@@ -185,11 +222,11 @@ describe("usage components", () => {
     );
     expect(screen.getByTestId("tokens-per-completed-run").textContent).toBe("250k");
     expect(screen.getByTestId("tokens-per-completed-task").textContent).toBe("250k");
-    expect(screen.getByTestId("af-run-total-cost").textContent).toContain("Unpriced");
+    expect(screen.getByTestId("af-run-total-cost").textContent).toMatch(/Unpriced|미집계/);
     expect(screen.getByTestId("af-run-total-cost").textContent).not.toContain("$0.00");
     expect(screen.getAllByTestId("af-run-usage-row")).toHaveLength(2);
     expect(screen.getByText("run-checkout-1")).toBeTruthy();
-    expect(screen.getByText("Unpriced")).toBeTruthy();
+    expect(screen.getByText(/^(Unpriced|미집계)$/)).toBeTruthy();
 
     fireEvent.click(screen.getByRole("tab", { name: "By task" }));
     expect(onGroupBy).toHaveBeenCalledWith("af_task");

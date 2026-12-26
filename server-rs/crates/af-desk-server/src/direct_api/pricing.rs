@@ -94,11 +94,11 @@ impl DirectApiPricingCatalog for StaticDirectApiPricingCatalog {
     }
 }
 
-pub(crate) fn pricing_unavailable(message: impl Into<String>) -> DirectApiError {
+pub fn pricing_unavailable(message: impl Into<String>) -> DirectApiError {
     DirectApiError::new(DIRECT_API_PRICING_UNAVAILABLE, 503, message)
 }
 
-pub(crate) fn lookup_verified_rates(
+pub fn lookup_verified_rates(
     catalog: &dyn DirectApiPricingCatalog,
     runtime: DirectApiRuntime,
     model: &str,

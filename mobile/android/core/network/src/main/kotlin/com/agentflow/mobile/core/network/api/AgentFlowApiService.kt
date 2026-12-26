@@ -44,6 +44,8 @@ import com.agentflow.mobile.core.network.dto.CreateRoomRequestDto
 import com.agentflow.mobile.core.network.dto.DeleteBotResponseDto
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
 import com.agentflow.mobile.core.network.dto.DiffResultDto
+import com.agentflow.mobile.core.network.dto.DismissInboxRequestDto
+import com.agentflow.mobile.core.network.dto.DismissInboxResponseDto
 import com.agentflow.mobile.core.network.dto.HarnessRunProgressDto
 import com.agentflow.mobile.core.network.dto.HomeProjectRequestDto
 import com.agentflow.mobile.core.network.dto.HomeProjectRequestResponseDto
@@ -214,6 +216,11 @@ interface AgentFlowApiService {
         @Body request: ResolveInboxRequestDto,
     ): Response<Unit>
 
+    @POST("/api/inbox/dismiss")
+    suspend fun dismissInboxItems(
+        @Body request: DismissInboxRequestDto,
+    ): Response<DismissInboxResponseDto>
+
     @POST("/api/af/{op}")
     suspend fun invokeAfOp(
         @Path("op") op: String,
@@ -349,6 +356,19 @@ interface AgentFlowApiService {
         @Path("id") sessionId: String,
         @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
     ): Response<SendMessageResponseDto>
+
+    @POST("/api/sessions/{id}/queue/{messageId}/send-now")
+    suspend fun sendQueuedMessageNow(
+        @Path("id") sessionId: String,
+        @Path("messageId") messageId: String,
+        @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<JsonObject>
+
+    @DELETE("/api/sessions/{id}/queue/{messageId}")
+    suspend fun deleteQueuedMessage(
+        @Path("id") sessionId: String,
+        @Path("messageId") messageId: String,
+    ): Response<JsonObject>
 
     @POST("/api/sessions/{id}/subagents/stop")
     suspend fun stopSubagent(

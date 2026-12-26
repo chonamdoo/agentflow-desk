@@ -44,6 +44,7 @@ public struct BriefingView: View {
         case openConnections
     }
 
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     @FocusState private var composerFocused: Bool
     @AccessibilityFocusState private var targetButtonFocused: Bool
     @State private var quickAccessPresented = false
@@ -126,9 +127,16 @@ public struct BriefingView: View {
         let boardState = board.state
         let state = orchestrator.state
         let isConnected = connection.state.activeProfile != nil
+        let isUnreachable = isConnected
+            && !connection.state.requiresRepair
+            && connection.state.health == nil
+            && !connection.state.isCheckingHealth
+            && connection.state.errorMessage != nil
         let topPill = HomeConnectionPillState.resolve(
             isConnected: isConnected,
-            pendingConfirmations: boardState.titleCount
+            pendingConfirmations: boardState.titleCount,
+            requiresRepair: connection.state.requiresRepair,
+            isUnreachable: isUnreachable
         )
 
         GeometryReader { proxy in
@@ -167,7 +175,7 @@ public struct BriefingView: View {
         .screenBackground(palette, surface: palette.homeCanvas, regions: .all)
         .safeAreaInset(edge: .top, spacing: 0) {
             HomeTopChrome(
-                title: isConnected && projects != nil ? HomeStartCopy.recipientTitle(state) : "AgentFlow",
+                title: isConnected && projects != nil ? HomeStartCopy.recipientTitle(state) : "Nara",
                 pillState: topPill,
                 hasAttentionDot: unreadCount > 0 || qaPendingCount > 0,
                 estopActive: estopActive,
@@ -227,7 +235,11 @@ public struct BriefingView: View {
                 }
 
                 if isConnected, let projects {
-                    Button("전체 검색") { searching = true }
+                    Button("전체 검색") {
+                        if sheetCoordinator?.presentSheet(id: "drawer-search") ?? true {
+                            searching = true
+                        }
+                    }
                     .keyboardShortcut("k")
                     .frame(width: .zero, height: .zero)
                     .clipped()
@@ -392,6 +404,9 @@ public struct BriefingView: View {
             browsingMaterials = false
             focusComposerAfterTargetDismiss = false
             focusComposerAfterDraftSheetDismiss = false
+            if searching {
+                sheetCoordinator?.dismissSheet(id: "drawer-search")
+            }
             searching = false
         }
         .onChange(of: scenePhase) { _, phase in
@@ -445,6 +460,7 @@ public struct BriefingView: View {
                 availableVersion: appUpdates?.state.availableSnapshot?.latestVersion,
                 activeHostLabel: connection.state.activeProfile?.label,
                 isConnected: isConnected,
+                needsAttention: isUnreachable || connection.state.requiresRepair,
                 onOpenUpdates: {
                     pendingDeviceUpdateAction = .openUpdates
                     deviceUpdateMenuPresented = false
@@ -528,7 +544,7 @@ public struct BriefingView: View {
             }
 
             if let error = orchestratorState.errorMessage {
-                RefusalNoticeBanner(title: "지시를 보내지 못했습니다", detail: error)
+                RefusalNoticeBanner(title: orchestratorState.errorTitleKo, detail: error)
             }
 
             Spacer(minLength: AgentFlowSpace.u2)
@@ -622,7 +638,7 @@ public struct BriefingView: View {
             }
 
             if let error = orchestratorState.errorMessage {
-                RefusalNoticeBanner(title: "지시를 보내지 못했습니다", detail: error)
+                RefusalNoticeBanner(title: orchestratorState.errorTitleKo, detail: error)
             }
         }
         .padding(.horizontal, AgentFlowSpace.u4)
@@ -637,7 +653,7 @@ public struct BriefingView: View {
 
     private var footer: String? {
         if needsTarget { return "선택한 프로젝트가 없습니다. 받는 곳을 다시 선택하세요." }
-        if estopActive { return "긴급 중지 중입니다." }
+        if estopActive { return "전체 정지 중입니다." }
         if !connection.state.canEditWorkspace { return "연결 상태와 쓰기 권한을 확인하세요." }
         if pickedBotUnavailable {
             return bots?.state.isLoading == true ? "봇 목록을 확인하고 있어요." : "선택한 봇을 확인할 수 없어요. @로 다시 선택하세요."

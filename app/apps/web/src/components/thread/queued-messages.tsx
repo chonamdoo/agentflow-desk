@@ -1,35 +1,35 @@
 import type { Attachment, QueuedMessage, Session } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { FileText, ListOrdered, Pencil, SendHorizontal, Trash2 } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { ChevronDown, FileText, Pencil } from "lucide-react";
+import { useId, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import { isImeComposingEvent } from "@/components/af/af-task-navigation";
 import { ImageGallery, ImageThumbnail } from "@/components/common/image-viewer";
-import { useNow } from "@/components/factory-view/hooks";
+import { useBotsStatus } from "@/components/shell/bots-status";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
 import { attachmentGallery } from "@/lib/attachments";
-import { ageShort } from "@/lib/format";
-import { useI18n } from "@/lib/i18n";
+import { t as translateCurrent, useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
   isClientDisconnected,
   offlineActionErrorMessage,
+  useClientDisconnected,
 } from "@/lib/offline-guard";
 import { useProjectArchived } from "@/lib/queries";
 import { queueKey, queuePosition, senderLabel, useQueuedMessages } from "@/lib/queue";
 import { matchesCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
-
-const LONG_WAIT_MS = 10 * 60_000;
+import { getDraft, useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 
 function attachmentName(attachment: Attachment): string {
   if (attachment.type === "file") return attachment.name ?? attachment.path;
   if (attachment.source.type === "path") return attachment.name ?? attachment.source.path;
-  return attachment.name ?? "image";
+  return attachment.name ?? translateCurrent("thread.queue.image");
 }
 
-/** An image opens in the viewer (`image` is its place in the gallery); a file shows its name. */
 function Thumbnail({
   attachment,
   image,
@@ -39,12 +39,13 @@ function Thumbnail({
   image: number;
   src: string | undefined;
 }) {
+  const { t } = useI18n();
   if (image >= 0 && src) {
     return (
       <ImageThumbnail index={image} className="rounded-md">
         <img
           src={src}
-          alt={attachment.name ?? "Attached image"}
+          alt={attachment.name ?? t("thread.queue.attachedImage")}
           className="block size-8 rounded-md border border-border object-cover"
         />
       </ImageThumbnail>
@@ -59,27 +60,43 @@ function Thumbnail({
   );
 }
 
+function restoreToComposer(sessionId: string, text: string) {
+  const trimmed = text.trim();
+  if (!trimmed) return;
+  const store = useComposerStore.getState();
+  const current = getDraft(store, sessionId).text.trim();
+  const next = current ? `${trimmed}\n\n${current}` : trimmed;
+  store.setText(sessionId, next);
+  store.focus();
+}
+
 function QueuedRow({
   session,
   message,
   index,
   running,
   canSendNow,
+  offline,
+  primary = false,
 }: {
   session: Session;
   message: QueuedMessage;
   index: number;
   running: boolean;
   canSendNow: boolean;
+  offline: boolean;
+  primary?: boolean;
 }) {
-  const { lang, t } = useI18n();
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
+  const warningId = useId();
   const [draft, setDraft] = useState<string | null>(null);
+  const [afterTurn, setAfterTurn] = useState(true);
   const actionInFlightRef = useRef(false);
   const refresh = () => queryClient.invalidateQueries({ queryKey: queueKey(session.id) });
   const onError = (e: Error) => {
-    toast.error(e.message || "Couldn't change the queued message");
+    toast.error(e.message || t("thread.queue.changeFailed"));
     void refresh();
   };
   const edit = useMutation({
@@ -109,7 +126,23 @@ function QueuedRow({
       }
       return client.queue.remove(session.id, message.id);
     },
-    onSuccess: () => void refresh(),
+    onSuccess: () => {
+      const hasText = Boolean(message.input.text.trim());
+      const hasAttachments = message.input.attachments.length > 0;
+      if (message.from === "user" && hasText) {
+        restoreToComposer(session.id, message.input.text);
+        toast.info(
+          t(
+            hasAttachments
+              ? "thread.queue.restoredWithLostAttachments"
+              : "thread.queue.restoredToComposer",
+          ),
+        );
+      } else {
+        toast.info(t("thread.queue.canceled"));
+      }
+      void refresh();
+    },
     onError,
     onSettled: () => {
       actionInFlightRef.current = false;
@@ -125,7 +158,7 @@ function QueuedRow({
       return client.queue.sendNow(session.id, message.id);
     },
     onSuccess: () => {
-      toast(lang === "ko" ? "지금 보냈습니다" : "Sent now");
+      toast(t("thread.queue.sentNow"));
       void refresh();
     },
     onError,
@@ -138,10 +171,11 @@ function QueuedRow({
     [message.input.attachments, client],
   );
   const busy = edit.isPending || remove.isPending || sendNow.isPending;
+  const locked = busy || offline;
   const canEdit = message.editable !== false;
   const from = senderLabel(message.from);
   const save = () => {
-    if (!canEdit || draft === null || busy || actionInFlightRef.current) return;
+    if (!canEdit || draft === null || locked || actionInFlightRef.current) return;
     if (draft.trim() === message.input.text.trim()) {
       setDraft(null);
       return;
@@ -154,7 +188,7 @@ function QueuedRow({
     edit.mutate(draft.trim());
   };
   const handleSendNow = () => {
-    if (busy || actionInFlightRef.current) return;
+    if (locked || actionInFlightRef.current) return;
     if (isClientDisconnected()) {
       toast.error(offlineActionErrorMessage());
       return;
@@ -163,7 +197,7 @@ function QueuedRow({
     sendNow.mutate();
   };
   const handleRemove = () => {
-    if (busy || actionInFlightRef.current) return;
+    if (locked || actionInFlightRef.current) return;
     if (isClientDisconnected()) {
       toast.error(offlineActionErrorMessage());
       return;
@@ -174,107 +208,145 @@ function QueuedRow({
 
   return (
     <li
-      className="group flex items-start gap-2.5 px-3 py-2"
+      data-part="msg"
       data-testid="queued-message"
-      aria-label={`${queuePosition(index)} queued message`}
+      data-queued-primary={primary ? "true" : undefined}
+      aria-label={t("thread.queue.rowLabel", { pos: queuePosition(index) })}
+      className={cn(
+        "flex flex-col gap-1.5 rounded-[var(--r-lg)] px-3 py-2.5",
+        primary ? "bg-[var(--card)] shadow-[var(--lift-1)]" : "bg-[var(--hov)]",
+      )}
     >
-      <span className="mt-0.5 w-9 shrink-0 text-3xs font-medium text-muted-foreground uppercase">
-        {queuePosition(index)}
-      </span>
-      <div className="min-w-0 flex-1 space-y-1">
-        {from && <div className="text-3xs font-medium text-primary/80">{from}</div>}
-        {draft === null ? (
-          message.input.text && (
-            <p className="line-clamp-3 text-xs leading-relaxed whitespace-pre-wrap text-foreground">
-              {message.input.text}
-            </p>
-          )
-        ) : (
-          <div className="space-y-1.5">
-            <Textarea
-              autoFocus
-              aria-label="Edit queued message"
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") setDraft(null);
-                if (matchesCombo(e.nativeEvent, "mod+enter")) {
-                  e.preventDefault();
-                  if (!e.repeat) save();
-                }
-              }}
-              className="min-h-16 text-xs"
-            />
-            <div className="flex gap-1.5">
-              <Button size="xs" onClick={save} disabled={busy}>
-                Save
-              </Button>
-              <Button size="xs" variant="ghost" onClick={() => setDraft(null)}>
-                Cancel
-              </Button>
-            </div>
-          </div>
-        )}
-        {message.input.attachments.length > 0 && (
-          <ImageGallery images={gallery.images}>
-            <div className="flex flex-wrap gap-1">
-              {(() => {
-                const seen = new Map<string, number>();
-                return message.input.attachments.map((a, pos) => {
-                  const base = `${a.type}:${attachmentName(a)}`;
-                  const count = (seen.get(base) ?? 0) + 1;
-                  seen.set(base, count);
-                  const image = gallery.positions[pos] ?? -1;
-                  return (
-                    <Thumbnail
-                      key={`${base}#${count}`}
-                      attachment={a}
-                      image={image}
-                      src={gallery.images[image]?.src}
-                    />
-                  );
-                });
-              })()}
-            </div>
-          </ImageGallery>
-        )}
-      </div>
-      {draft === null && (
-        <div className="flex shrink-0 items-center gap-0.5 opacity-70 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-          {canSendNow && (
-            <Button
-              size="icon-xs"
-              variant="ghost"
-              aria-label="Send now"
-              title={t(running ? "thread.queue.sendNowStops" : "thread.queue.sendNow")}
-              disabled={busy}
-              onClick={handleSendNow}
-            >
-              <SendHorizontal />
-            </Button>
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0 flex-1 space-y-1">
+          {from && (
+            <div className="text-[length:var(--t-2xs)] font-medium text-[var(--fg3)]">{from}</div>
           )}
-          {canEdit && (
-            <Button
-              size="icon-xs"
-              variant="ghost"
-              aria-label="Edit"
-              title="Edit"
-              disabled={busy}
-              onClick={() => setDraft(message.input.text)}
-            >
-              <Pencil />
-            </Button>
+          {draft === null ? (
+            message.input.text && (
+              <p className="ml-auto line-clamp-3 max-w-full rounded-[var(--r-lg)] bg-[var(--s2)] px-3 py-2 text-[length:var(--t-body)] leading-relaxed whitespace-pre-wrap text-[var(--fg2)] opacity-80">
+                {message.input.text}
+              </p>
+            )
+          ) : (
+            <div className="space-y-1.5">
+              <Textarea
+                autoFocus
+                aria-label={t("thread.queue.editLabel")}
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (isImeComposingEvent(e)) return;
+                  if (e.key === "Escape") setDraft(null);
+                  if (matchesCombo(e.nativeEvent, "mod+enter")) {
+                    e.preventDefault();
+                    if (!e.repeat) save();
+                  }
+                }}
+                className="min-h-16 text-xs"
+              />
+              <div className="flex gap-1.5">
+                <Button size="xs" onClick={save} disabled={locked}>
+                  {t("common.save")}
+                </Button>
+                <Button size="xs" variant="ghost" onClick={() => setDraft(null)}>
+                  {t("ambient.cancel")}
+                </Button>
+              </div>
+            </div>
           )}
+          {message.input.attachments.length > 0 && (
+            <ImageGallery images={gallery.images}>
+              <div className="flex flex-wrap gap-1 pt-0.5">
+                {(() => {
+                  const seen = new Map<string, number>();
+                  return message.input.attachments.map((a, pos) => {
+                    const base = `${a.type}:${attachmentName(a)}`;
+                    const count = (seen.get(base) ?? 0) + 1;
+                    seen.set(base, count);
+                    const image = gallery.positions[pos] ?? -1;
+                    return (
+                      <Thumbnail
+                        key={`${base}#${count}`}
+                        attachment={a}
+                        image={image}
+                        src={gallery.images[image]?.src}
+                      />
+                    );
+                  });
+                })()}
+              </div>
+            </ImageGallery>
+          )}
+        </div>
+        {draft === null && canEdit && (
           <Button
             size="icon-xs"
             variant="ghost"
-            aria-label="Delete"
-            title="Delete"
-            disabled={busy}
-            onClick={handleRemove}
+            aria-label={t("common.edit")}
+            title={t("common.edit")}
+            disabled={locked}
+            onClick={() => setDraft(message.input.text)}
+            className="shrink-0 text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] max-md:size-[var(--sz-control-lg)]"
           >
-            <Trash2 />
+            <Pencil />
           </Button>
+        )}
+      </div>
+
+      {draft === null && (
+        <div className="flex flex-col gap-1">
+          <div className="flex flex-wrap items-center gap-1.5 text-[length:var(--t-2xs)]">
+            <span role="status" className="mr-auto text-[var(--fg3)]">
+              {afterTurn ? t("thread.queue.statusAfterTurn") : t("thread.queue.statusWaiting")}
+            </span>
+            {canSendNow && (
+              <button
+                type="button"
+                data-testid="queued-send-now-btn"
+                aria-describedby={running ? warningId : undefined}
+                title={t(running ? "thread.queue.sendNowStops" : "thread.queue.sendNow")}
+                disabled={locked}
+                onClick={handleSendNow}
+                className="nara-focus-inset min-h-8 rounded-[var(--r-md)] bg-[var(--s2)] px-2.5 font-medium text-[var(--fg)] hover:bg-[var(--s3)] disabled:opacity-40 max-md:min-h-[var(--sz-control-lg)]"
+              >
+                {t("thread.queue.sendNow")}
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="queued-after-turn-btn"
+              aria-pressed={afterTurn}
+              disabled={locked}
+              onClick={() => setAfterTurn((prev) => !prev)}
+              className={cn(
+                "nara-focus-inset min-h-8 rounded-[var(--r-md)] px-2.5 font-medium disabled:opacity-40 max-md:min-h-[var(--sz-control-lg)]",
+                afterTurn
+                  ? "bg-[var(--sel)] text-[var(--fg)]"
+                  : "bg-transparent text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
+              )}
+            >
+              {t("thread.queue.afterTurn")}
+            </button>
+            <button
+              type="button"
+              data-testid="queued-cancel-btn"
+              disabled={locked}
+              onClick={handleRemove}
+              className="nara-focus-inset min-h-8 rounded-[var(--r-md)] bg-transparent px-2.5 font-medium text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:opacity-40 max-md:min-h-[var(--sz-control-lg)]"
+            >
+              {t("thread.queue.cancel")}
+            </button>
+          </div>
+          {running && canSendNow && (
+            <p
+              id={warningId}
+              data-testid="queued-send-now-warning"
+              className="text-[length:var(--t-2xs)] text-[var(--fg3)]"
+            >
+              {t("thread.queue.sendNowWarning")}
+            </p>
+          )}
         </div>
       )}
     </li>
@@ -286,73 +358,78 @@ function QueuedMessagesTray({
   messages,
   running,
   canSendNow,
+  offline,
 }: {
   session: Session;
   messages: readonly QueuedMessage[];
   running: boolean;
   canSendNow: boolean;
+  offline: boolean;
 }) {
-  const { lang, t } = useI18n();
-  const now = useNow();
-  const next = messages[0]?.createdAt;
-  const waited = next ? now - Date.parse(next) : 0;
-  const preview = messages
-    .slice(0, 2)
-    .map((m) => m.input.text.trim())
-    .filter(Boolean)
-    .join(" · ");
-  const hint = canSendNow
-    ? t(running ? "thread.queue.waitsForTurn" : "thread.queue.waitsForYou")
-    : "";
-  const note = preview || hint;
-  const waitText = next
-    ? lang === "ko"
-      ? `다음 대기 ${ageShort(next, lang, now)}`
-      : `next waiting ${ageShort(next, lang, now)}`
-    : "";
-  const waitTitle = next
-    ? lang === "ko"
-      ? `다음 메시지가 대기열에 들어간 시각: ${new Date(next).toLocaleString()}`
-      : `The next message was queued ${new Date(next).toLocaleString()}`
-    : "";
+  const { t } = useI18n();
+  const [earlierOpen, setEarlierOpen] = useState(false);
+  const latestIndex = messages.length - 1;
+  const latest = messages[latestIndex];
+  const earlier = messages.slice(0, latestIndex);
+
   return (
     <section
-      aria-label={lang === "ko" ? "대기 중인 메시지" : "Queued messages"}
+      aria-label={t("thread.queue.label")}
       data-testid="queued-messages"
-      className="mx-auto w-full max-w-[46rem] px-3 pb-2 sm:px-6"
+      data-offline={offline ? "true" : undefined}
+      className="mx-auto w-full max-w-[46rem] space-y-1.5 px-3 pb-2 sm:px-6"
     >
-      <div className="overflow-hidden rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))] animate-rise">
-        <div className="flex items-center gap-2 border-b border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))]/55 px-3 py-1.5 text-3xs text-[var(--fg3,var(--muted-foreground))]">
-          <ListOrdered className="size-3 shrink-0" />
-          <span className="shrink-0 font-medium text-[var(--fg,var(--foreground))]">
-            {messages.length} queued
-          </span>
-          <span className="min-w-0 flex-1 truncate">{note && `· ${note}`}</span>
-          {next && waited >= 60_000 && (
-            <span
-              className={cn(
-                "shrink-0 tabular-nums",
-                waited >= LONG_WAIT_MS && "font-medium text-status-waiting",
-              )}
-              title={waitTitle}
-            >
-              {waitText}
+      {earlier.length > 0 && (
+        <div className="space-y-1.5">
+          <button
+            type="button"
+            data-testid="queued-waiting-toggle"
+            aria-expanded={earlierOpen}
+            onClick={() => setEarlierOpen((prev) => !prev)}
+            className="nara-focus-inset flex min-h-8 w-full items-center justify-between gap-2 rounded-[var(--r-md)] bg-[var(--hov)] px-3 text-[length:var(--t-2xs)] font-medium text-[var(--fg2)] hover:bg-[var(--sel)] hover:text-[var(--fg)] max-md:min-h-[var(--sz-control-lg)]"
+          >
+            <span className="tabular-nums">
+              {t("thread.queue.waitingGroup", { count: earlier.length })}
             </span>
+            <ChevronDown
+              aria-hidden="true"
+              className={cn(
+                "size-3.5 shrink-0 text-[var(--fg3)] transition-transform duration-[var(--dur-1)]",
+                earlierOpen && "rotate-180",
+              )}
+            />
+          </button>
+          {earlierOpen && (
+            <ul className="max-h-64 space-y-1.5 overflow-y-auto scroll-thin">
+              {earlier.map((m, i) => (
+                <QueuedRow
+                  key={m.id}
+                  session={session}
+                  message={m}
+                  index={i}
+                  running={running}
+                  canSendNow={canSendNow}
+                  offline={offline}
+                />
+              ))}
+            </ul>
           )}
         </div>
-        <ul className="max-h-64 divide-y divide-[var(--line,var(--border))] overflow-y-auto scroll-thin">
-          {messages.map((m, i) => (
-            <QueuedRow
-              key={m.id}
-              session={session}
-              message={m}
-              index={i}
-              running={running}
-              canSendNow={canSendNow}
-            />
-          ))}
+      )}
+      {latest && (
+        <ul className="space-y-1.5">
+          <QueuedRow
+            key={latest.id}
+            session={session}
+            message={latest}
+            index={latestIndex}
+            running={running}
+            canSendNow={canSendNow}
+            offline={offline}
+            primary
+          />
         </ul>
-      </div>
+      )}
     </section>
   );
 }
@@ -360,6 +437,10 @@ function QueuedMessagesTray({
 export function QueuedMessages({ session, running }: { session: Session; running: boolean }) {
   const { data: messages = [] } = useQueuedMessages(session.id);
   const projectArchived = useProjectArchived(session.projectId);
+  const offline = useClientDisconnected();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const botsStatus = useBotsStatus(undefined, 15_000);
+  const estopActive = botsStatus.data?.estop ?? false;
   const readOnly = projectArchived || Boolean(session.archivedAt);
   if (messages.length === 0) return null;
   return (
@@ -368,6 +449,7 @@ export function QueuedMessages({ session, running }: { session: Session; running
       messages={messages}
       running={running}
       canSendNow={running || !readOnly}
+      offline={offline || viewOnly || estopActive}
     />
   );
 }

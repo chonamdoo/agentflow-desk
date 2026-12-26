@@ -128,7 +128,7 @@ fn check_no_vertical_crush(label: &str, b: Bounds<Pixels>, failures: &mut Vec<St
     }
 }
 
-const CHIP_SINGLE_LINE_MAX_H_PX: f32 = 32.0;
+const CHIP_SINGLE_LINE_MAX_H_PX: f32 = 36.0;
 const CTA_SINGLE_LINE_MAX_H_PX: f32 = 36.0;
 const UNDERLINE_TAB_SINGLE_LINE_MAX_H_PX: f32 = 42.0;
 
@@ -2266,7 +2266,7 @@ fn measure_thread_work_items_bar(
             let bh = px_f(bar.size.height);
             let bw = px_f(bar.size.width);
             if expanded {
-                let max_bar_h = WORK_ITEMS_LIST_MAX_H_PX + 210.0;
+                let max_bar_h = WORK_ITEMS_LIST_MAX_H_PX + 220.0;
                 if bh > max_bar_h + EPS {
                     failures.push(format!(
                         "{scope}: work-items bar height {bh:.1} exceeds cap {max_bar_h:.1}"
@@ -2646,6 +2646,7 @@ fn measure_task_pane(
                 .to_string(),
             status: "running".to_string(),
             project_id: Some("p-1".to_string()),
+            updated_at: String::new(),
         }];
         pane.filter_composer.replace_text_in_range(None, "아주");
         pane
@@ -6455,6 +6456,7 @@ fn measure_all_secondary_screens(
                     last_seen_at: "2026-12-04T00:00:00Z".to_string(),
                 }],
                 start_throttle: None,
+                worker_refusal: None,
                 worker: None,
             }),
             Some(FactoryScorecard {

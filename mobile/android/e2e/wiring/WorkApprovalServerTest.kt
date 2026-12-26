@@ -77,6 +77,7 @@ class WorkApprovalServerTest : WiringServerCase() {
                   state-root) echo '{"resolved":"${File(root, "state").absolutePath}"}' ;;
                   status) /bin/cat "${root.absolutePath}/board.json" ;;
                   continue|decision)
+                    if [ -f "${root.absolutePath}/die" ]; then kill -9 ${'$'}${'$'}; fi
                     line="${'$'}{AF_HUMAN_SURFACE:-unset}"
                     for arg in "${'$'}@"; do line="${'$'}line|${'$'}arg"; done
                     case "${'$'}*" in *--text-stdin) line="${'$'}line|stdin=${'$'}(/bin/cat)" ;; esac
@@ -217,6 +218,21 @@ class WorkApprovalServerTest : WiringServerCase() {
             compose.onNodeWithText("답변 보내기").performClick()
         }
         assertEquals(expectedActs, acts())
+    }
+
+    @Test
+    fun anAfRunThatEndsWithoutAnExitCodeIsNotReportedAsDone() {
+        startBoard()
+        val token = pairedToken(MobileScope.MOBILE_STANDARD)
+        val phone = Device(token, MobileScope.MOBILE_STANDARD.wire)
+        val target = waitForTarget(phone)
+        File(root, "die").createNewFile()
+
+        val outcome = runBlocking { repository(token, phone).act(target, target.actions.first(), AfActionAnswer()).getOrThrow() }
+
+        assertTrue(!outcome.accepted)
+        assertTrue(outcome.awaitingSnapshot)
+        assertEquals("결과를 확인하지 못했어요. 접수됐을 수 있으니 새 상태를 확인해 주세요.", outcome.detail)
     }
 
     private fun repository(token: String, phone: Device): AfActionRepositoryImpl {

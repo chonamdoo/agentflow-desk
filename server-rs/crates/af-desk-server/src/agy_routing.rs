@@ -37,12 +37,12 @@ pub(crate) const ROUTING_SERVER_NAME: &str = "afdesk";
 const BOXING_TOOL: &str = "submit_boxing_moves";
 pub(crate) const DELEGATE_SUBAGENTS_TOOL: &str = "delegate_subagents";
 pub(crate) const ROOM_ROUTE_TOOL: &str = "room_route";
-pub(crate) const PROPOSE_NEXT_ACTIONS_TOOL: &str = "propose_next_actions";
-pub(crate) const SUBMIT_TRIANGULATION_VOTE_TOOL: &str = "submit_triangulation_vote";
+pub const PROPOSE_NEXT_ACTIONS_TOOL: &str = "propose_next_actions";
+pub const SUBMIT_TRIANGULATION_VOTE_TOOL: &str = "submit_triangulation_vote";
 pub(crate) const GITHUB_READ_REPO_ACTIVITY_TOOL: &str = "github_read_repo_activity";
 pub(crate) const WEB_FETCH_READONLY_TOOL: &str = "web_fetch_readonly";
 
-pub(crate) const ALLOWED_ACTION_KINDS: [&str; 6] = [
+pub const ALLOWED_ACTION_KINDS: [&str; 6] = [
     "save_research_artifact",
     "generate_wireframe_preview",
     "start_coding_new_branch",
@@ -51,7 +51,7 @@ pub(crate) const ALLOWED_ACTION_KINDS: [&str; 6] = [
     "dismiss",
 ];
 
-const MCP_PATH: &str = "/mcp";
+pub const MCP_PATH: &str = "/mcp";
 const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 8;
@@ -63,12 +63,12 @@ const DEFAULT_ACTION_PROPOSAL_TTL_SECS: i64 = 86_400;
 const MIN_ACTION_PROPOSAL_TTL_SECS: i64 = 60;
 const MAX_ACTION_PROPOSAL_TTL_SECS: i64 = 604_800;
 const MAX_ACTION_PROPOSAL_OPTIONS: usize = 6;
-pub(crate) const MAX_TRIANGULATION_EVIDENCE_REFS: usize = 16;
-pub(crate) const MAX_TRIANGULATION_REF_CHARS: usize = 512;
+pub const MAX_TRIANGULATION_EVIDENCE_REFS: usize = 16;
+pub const MAX_TRIANGULATION_REF_CHARS: usize = 512;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const PROTOCOL_VERSIONS: [&str; 2] = ["2025-06-18", "2025-11-25"];
-const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
+pub const PROTOCOL_VERSIONS: [&str; 2] = ["2025-06-18", "2025-11-25"];
+pub const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 const JSONRPC_PARSE_ERROR: i64 = -32700;
 const JSONRPC_INVALID_REQUEST: i64 = -32600;
 const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
@@ -106,7 +106,7 @@ pub struct RoomRouteSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ActionProposalOption {
+pub struct ActionProposalOption {
     pub(crate) option_id: String,
     pub(crate) action_kind: String,
     pub(crate) label: String,
@@ -117,20 +117,20 @@ pub(crate) struct ActionProposalOption {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) impact: Vec<EvidenceClaim>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) pros: Vec<EvidenceClaim>,
+    pub pros: Vec<EvidenceClaim>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) cons: Vec<EvidenceClaim>,
+    pub cons: Vec<EvidenceClaim>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ActionProposalSpec {
-    pub(crate) reason: String,
-    pub(crate) prompt: Option<String>,
-    pub(crate) options: Vec<ActionProposalOption>,
-    pub(crate) ttl_seconds: i64,
-    pub(crate) evidence: Option<Box<CardEvidence>>,
+pub struct ActionProposalSpec {
+    pub reason: String,
+    pub prompt: Option<String>,
+    pub options: Vec<ActionProposalOption>,
+    pub ttl_seconds: i64,
+    pub evidence: Option<Box<CardEvidence>>,
     pub(crate) evidence_summary: EvidenceNormalizationSummary,
-    pub(crate) grounded: bool,
+    pub grounded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,7 +150,7 @@ pub struct TriangulationVoteCall {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RoutingCall {
+pub enum RoutingCall {
     Boxing(Vec<String>),
     Subagents(Vec<Value>),
     Room(RoomRoute),
@@ -158,21 +158,21 @@ pub(crate) enum RoutingCall {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RoomRoute {
-    pub(crate) action: Option<RoomRouteAction>,
-    pub(crate) summary: Option<String>,
-    pub(crate) action_proposal: Option<ActionProposalSpec>,
+pub struct RoomRoute {
+    pub action: Option<RoomRouteAction>,
+    pub summary: Option<String>,
+    pub action_proposal: Option<ActionProposalSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RoomRouteAction {
+pub enum RoomRouteAction {
     Handoff { to: String, brief: String },
     Complete,
     AskOwner { reason: String },
 }
 
 impl RoomRoute {
-    pub(crate) fn display_text(&self) -> &str {
+    pub fn display_text(&self) -> &str {
         if let Some(summary) = &self.summary {
             return summary;
         }
@@ -220,7 +220,7 @@ impl RoutingToolset {
         }
     }
 
-    pub(crate) fn allowed_tool_names(&self) -> Vec<&'static str> {
+    pub fn allowed_tool_names(&self) -> Vec<&'static str> {
         let mut names = self.control_tool_names();
         names.extend(self.lookup_tool_names());
         names
@@ -241,7 +241,7 @@ impl RoutingToolset {
             })],
             Self::Subagents { slot_count } => vec![json!({
                 "name": DELEGATE_SUBAGENTS_TOOL,
-                "description": "Ask AgentFlow to run up to three of the listed sub-agents in parallel. AgentFlow runs them after this turn ends and sends their results back in a new message.",
+                "description": "Ask Nara to run up to three of the listed sub-agents in parallel. Nara runs them after this turn ends and sends their results back in a new message.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -330,7 +330,7 @@ impl RoutingToolset {
         match call {
             RoutingCall::Boxing(_) => "Recorded. End the turn without further calls.".to_owned(),
             RoutingCall::Subagents(tasks) => format!(
-                "Accepted {} sub-agent task(s). End your turn now without further output; AgentFlow runs the sub-agents and sends you their results in a new message.",
+                "Accepted {} sub-agent task(s). End your turn now without further output; Nara runs the sub-agents and sends you their results in a new message.",
                 tasks.len()
             ),
             RoutingCall::Room(_) => {
@@ -394,7 +394,7 @@ fn room_route_tool_definition(spec: &RoomRouteSpec) -> Value {
     }
     json!({
         "name": ROOM_ROUTE_TOOL,
-        "description": "Tell AgentFlow how this group room continues after your reply.",
+        "description": "Tell Nara how this group room continues after your reply.",
         "inputSchema": schema,
         "outputSchema": {"type":"object","properties":{"message":{"type":"string"}},"required":["message"],"additionalProperties":false},
         "annotations": crate::mcp_contract::ToolAnnotations::local_write(false).to_json(),
@@ -554,7 +554,7 @@ fn submit_triangulation_vote_tool_definition(option_ids: &[String]) -> Value {
     })
 }
 
-pub(crate) fn validate_triangulation_vote_args(
+pub fn validate_triangulation_vote_args(
     args: &Map<String, Value>,
     allowed: &[String],
 ) -> Result<TriangulationVoteCall, String> {
@@ -629,7 +629,7 @@ pub fn routing_mcp_catalog_entry() -> Value {
     })
 }
 
-pub(crate) fn reject_unknown_keys(
+pub fn reject_unknown_keys(
     args: &Map<String, Value>,
     allowed: &[&str],
     context: Option<&str>,
@@ -770,7 +770,7 @@ impl RoomRouteSpec {
     }
 }
 
-pub(crate) fn redact_clean_text(text: &str) -> String {
+pub fn redact_clean_text(text: &str) -> String {
     if inspect_chat_markdown_for_persistence(text) == SecretVerdict::Clean {
         return text.to_string();
     }
@@ -794,7 +794,7 @@ fn redact_json_value(value: &Value) -> Value {
     }
 }
 
-pub(crate) fn bounded_trimmed_text(raw: &str, max_chars: usize) -> String {
+pub fn bounded_trimmed_text(raw: &str, max_chars: usize) -> String {
     let trimmed = raw.trim();
     if trimmed.chars().count() <= max_chars {
         return trimmed.to_string();
@@ -802,7 +802,7 @@ pub(crate) fn bounded_trimmed_text(raw: &str, max_chars: usize) -> String {
     trimmed.chars().take(max_chars).collect()
 }
 
-pub(crate) fn validate_action_proposal(arguments: &Value) -> Result<ActionProposalSpec, String> {
+pub fn validate_action_proposal(arguments: &Value) -> Result<ActionProposalSpec, String> {
     validate_action_proposal_with_mode(arguments, EvidenceStrictness::RejectOnError)
 }
 
@@ -1012,7 +1012,7 @@ pub(crate) fn validate_action_proposal_with_mode(
     })
 }
 
-pub(crate) fn is_forbidden_lookup_ip(ip: IpAddr) -> bool {
+pub fn is_forbidden_lookup_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let octets = v4.octets();
@@ -1066,7 +1066,7 @@ pub(crate) fn is_forbidden_lookup_ip(ip: IpAddr) -> bool {
     }
 }
 
-pub(crate) fn validate_readonly_web_url(raw: &str) -> Result<Url, String> {
+pub fn validate_readonly_web_url(raw: &str) -> Result<Url, String> {
     if raw
         .chars()
         .any(|ch| ch.is_control() || is_bidi_or_invisible_control(ch))
@@ -1379,29 +1379,29 @@ enum DecisionSlot {
 }
 
 #[derive(Clone)]
-pub(crate) struct DecisionGate(Arc<RoutingShared>);
+pub struct DecisionGate(Arc<RoutingShared>);
 
 impl DecisionGate {
-    pub(crate) fn open(&self) {
+    pub fn open(&self) {
         let mut decision = self.0.decision.lock().expect("routing decision");
         if matches!(*decision, DecisionSlot::Pending) {
             *decision = DecisionSlot::Open(Box::default());
         }
     }
 
-    pub(crate) fn close_and_take(&self) -> Option<RoutingCall> {
+    pub fn close_and_take(&self) -> Option<RoutingCall> {
         self.0.close_and_take()
     }
 }
 
-struct RoutingShared {
+pub struct RoutingShared {
     toolset: RoutingToolset,
     token: String,
     port: u16,
     decision: Mutex<DecisionSlot>,
 }
 
-pub(crate) struct RoutingMcpServer {
+pub struct RoutingMcpServer {
     shared: Arc<RoutingShared>,
     accept_task: JoinHandle<()>,
 }
@@ -1413,7 +1413,7 @@ impl Drop for RoutingMcpServer {
 }
 
 impl RoutingMcpServer {
-    pub(crate) async fn start(toolset: RoutingToolset) -> std::io::Result<Self> {
+    pub async fn start(toolset: RoutingToolset) -> std::io::Result<Self> {
         let token = random_bearer_token()?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
@@ -1430,7 +1430,7 @@ impl RoutingMcpServer {
         })
     }
 
-    pub(crate) fn attach_one_shot(
+    pub fn attach_one_shot(
         &self,
         spawn: &mut crate::providers::ProcessSpec,
         dialect: crate::providers::StreamDialect,
@@ -1493,11 +1493,11 @@ impl RoutingMcpServer {
         self.shared.toolset.hidden_tool_names()
     }
 
-    pub(crate) fn decision_gate(&self) -> DecisionGate {
+    pub fn decision_gate(&self) -> DecisionGate {
         DecisionGate(Arc::clone(&self.shared))
     }
 
-    pub(crate) fn close_and_take(&self) -> Option<RoutingCall> {
+    pub fn close_and_take(&self) -> Option<RoutingCall> {
         self.shared.close_and_take()
     }
 }
@@ -1512,7 +1512,7 @@ fn random_bearer_token() -> std::io::Result<String> {
     Ok(token)
 }
 
-async fn accept_connections(listener: TcpListener, shared: Arc<RoutingShared>) {
+pub async fn accept_connections(listener: TcpListener, shared: Arc<RoutingShared>) {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
@@ -1635,7 +1635,7 @@ fn admit_request(request: &Request<Incoming>, shared: &RoutingShared) -> Result<
     Ok(())
 }
 
-fn status_response(status: StatusCode) -> RoutingResponse {
+pub fn status_response(status: StatusCode) -> RoutingResponse {
     let mut response = Response::new(Full::new(Bytes::new()));
     *response.status_mut() = status;
     response
@@ -1691,7 +1691,7 @@ fn is_valid_response(message: &Map<String, Value>) -> bool {
 }
 
 impl RoutingShared {
-    fn close_and_take(&self) -> Option<RoutingCall> {
+    pub fn close_and_take(&self) -> Option<RoutingCall> {
         let mut decision = self.decision.lock().expect("routing decision");
         match std::mem::replace(&mut *decision, DecisionSlot::Closed) {
             DecisionSlot::Open(open) => match (open.routing, open.proposal) {
@@ -1774,7 +1774,7 @@ impl RoutingShared {
             "capabilities": { "tools": { "listChanged": false } },
             "serverInfo": {
                 "name": ROUTING_SERVER_NAME,
-                "title": "AgentFlow Desk routing",
+                "title": "Nara routing",
                 "version": env!("CARGO_PKG_VERSION"),
             },
         })
@@ -1957,39 +1957,13 @@ impl RoutingShared {
     }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_client {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
-    const READ_DEADLINE: Duration = Duration::from_secs(2);
-
-    fn room_spec(pipeline: bool) -> RoutingToolset {
-        RoutingToolset::Room(RoomRouteSpec {
-            enable_room_route: true,
-            handoff_targets: vec!["bot-b".to_string()],
-            allow_complete: pipeline,
-            allow_summary: pipeline,
-            allow_readonly_lookup: false,
-            allow_action_proposal: false,
-            grounding: None,
-        })
-    }
-
-    fn full_research_room_spec() -> RoutingToolset {
-        RoutingToolset::Room(RoomRouteSpec {
-            enable_room_route: true,
-            handoff_targets: vec!["bot-b".to_string()],
-            allow_complete: true,
-            allow_summary: true,
-            allow_readonly_lookup: true,
-            allow_action_proposal: true,
-            grounding: None,
-        })
-    }
-
-    async fn send(
+    pub(crate) async fn send(
         server: &RoutingMcpServer,
         headers: &[(&str, String)],
         method: &str,
@@ -2023,7 +1997,7 @@ mod tests {
         (status, payload)
     }
 
-    async fn post(
+    pub(crate) async fn post(
         server: &RoutingMcpServer,
         headers: &[(&str, String)],
         method: &str,
@@ -2032,7 +2006,7 @@ mod tests {
         send(server, headers, method, body.len(), body).await
     }
 
-    fn valid_headers(server: &RoutingMcpServer) -> Vec<(&'static str, String)> {
+    pub(crate) fn valid_headers(server: &RoutingMcpServer) -> Vec<(&'static str, String)> {
         vec![
             ("Host", format!("127.0.0.1:{}", server.shared.port)),
             ("Authorization", format!("Bearer {}", server.shared.token)),
@@ -2040,7 +2014,7 @@ mod tests {
         ]
     }
 
-    fn call_body(name: &str, arguments: &Value) -> String {
+    pub(crate) fn call_body(name: &str, arguments: &Value) -> String {
         json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -2050,11 +2024,45 @@ mod tests {
         .to_string()
     }
 
-    async fn call_named(server: &RoutingMcpServer, tool: &str, arguments: &Value) -> Value {
+    pub async fn call_named(server: &RoutingMcpServer, tool: &str, arguments: &Value) -> Value {
         let body = call_body(tool, arguments);
         let (status, reply) = post(server, &valid_headers(server), "POST", &body).await;
         assert_eq!(status, 200, "{reply}");
         reply
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_client::{call_body, call_named, post, send, valid_headers};
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpStream;
+
+    const READ_DEADLINE: Duration = Duration::from_secs(2);
+
+    fn room_spec(pipeline: bool) -> RoutingToolset {
+        RoutingToolset::Room(RoomRouteSpec {
+            enable_room_route: true,
+            handoff_targets: vec!["bot-b".to_string()],
+            allow_complete: pipeline,
+            allow_summary: pipeline,
+            allow_readonly_lookup: false,
+            allow_action_proposal: false,
+            grounding: None,
+        })
+    }
+
+    fn full_research_room_spec() -> RoutingToolset {
+        RoutingToolset::Room(RoomRouteSpec {
+            enable_room_route: true,
+            handoff_targets: vec!["bot-b".to_string()],
+            allow_complete: true,
+            allow_summary: true,
+            allow_readonly_lookup: true,
+            allow_action_proposal: true,
+            grounding: None,
+        })
     }
 
     async fn call(server: &RoutingMcpServer, arguments: &Value) -> Value {
@@ -2727,107 +2735,6 @@ mod tests {
             }
             other => panic!("unexpected call: {other:?}"),
         }
-    }
-
-    #[tokio::test]
-    async fn r3_12_mcp_proposal_chains_through_the_room_pipeline_with_conversation_grounding() {
-        let db = std::sync::Arc::new(
-            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
-                .expect("db"),
-        );
-        let room_id = "room-r3-12";
-        af_desk_db::test_support::seed_room_bots(&db, &["bot-a"]);
-        db.create_or_upsert_p4_room(&json!({
-            "roomId": room_id,
-            "name": room_id,
-            "mode": "coordinator",
-            "memberBotIds": ["bot-a"],
-            "starterPrompt": "go"
-        }))
-        .expect("room");
-        db.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO p4_room_messages
-                    (msg_id, room_id, chain_id, origin_class, author_ref, taint, body_ref, body_text, body_sha256, envelope_xml, created_at, seq_order)
-                 VALUES ('owner-msg-1', ?1, NULL, 'owner', 'a', 0, 'ref', '모바일 먼저 출시합니다', 'sha', NULL, 1, 1)",
-                af_desk_db::rusqlite::params![room_id],
-            )?;
-            Ok(())
-        })
-        .expect("owner message");
-        let data_dir = std::env::temp_dir().join(format!("af-r3-12-{}", std::process::id()));
-        let scope = crate::decision_grounding::RoomGroundingScope::new(
-            std::sync::Arc::clone(&db),
-            data_dir,
-            room_id.to_string(),
-        );
-        let server = RoutingMcpServer::start(RoutingToolset::Room(RoomRouteSpec {
-            enable_room_route: true,
-            handoff_targets: vec!["bot-b".to_string()],
-            allow_complete: true,
-            allow_summary: true,
-            allow_readonly_lookup: false,
-            allow_action_proposal: true,
-            grounding: Some(scope.clone()),
-        }))
-        .await
-        .expect("start");
-        server.decision_gate().open();
-        let reply = call_named(
-            &server,
-            PROPOSE_NEXT_ACTIONS_TOOL,
-            &json!({
-                "reason": "R3-12 room MCP conversation grounding",
-                "options": [{
-                    "optionId": "opt-1",
-                    "actionKind": "dismiss",
-                    "label": "Hold",
-                    "pros": [{
-                        "text": "Owner said mobile first",
-                        "evidence": [{ "kind": "conversation_ref", "quote": "모바일 먼저 출시" }]
-                    }],
-                    "cons": [{
-                        "text": "Forged owner statement",
-                        "evidence": [{ "kind": "conversation_ref", "quote": "웹은 다음 분기에 출시합니다" }]
-                    }]
-                }]
-            }),
-        )
-        .await;
-        assert_eq!(reply["result"]["isError"], false, "{reply}");
-        let call = server.close_and_take().expect("recorded");
-        match &call {
-            RoutingCall::Room(route) => {
-                let proposal = route.action_proposal.as_ref().expect("proposal");
-                assert!(
-                    proposal.grounded,
-                    "the MCP handler must ground the proposal"
-                );
-                assert_eq!(
-                    proposal.options[0].pros[0].evidence[0]
-                        .message_id
-                        .as_deref(),
-                    Some("owner-msg-1")
-                );
-                assert!(proposal.options[0].cons.is_empty());
-                let ev = proposal.evidence.as_ref().expect("unverified evidence");
-                assert_eq!(ev.unverified[0].code.as_deref(), Some("quote_not_found"));
-            }
-            other => panic!("unexpected call: {other:?}"),
-        }
-        let (_, insert) =
-            crate::room_runner::parse_and_ground_room_response(&scope, "agy", "", Some(call)).await;
-        let insert = insert.expect("proposal insert");
-        let options: Value = serde_json::from_str(&insert.options_json).expect("options json");
-        let filled = &options[0]["pros"][0]["evidence"][0];
-        assert_eq!(filled["messageId"], "owner-msg-1");
-        assert_eq!(filled["quote"], "모바일 먼저 출시");
-        assert!(options[0].get("cons").is_none_or(|c| c == &json!([])));
-        let evidence: Value =
-            serde_json::from_str(insert.evidence_json.as_deref().expect("evidence json"))
-                .expect("evidence json");
-        assert_eq!(evidence["unverified"][0]["code"], "quote_not_found");
-        assert_eq!(evidence["unverified"][0]["origin"], "host");
     }
 
     #[test]

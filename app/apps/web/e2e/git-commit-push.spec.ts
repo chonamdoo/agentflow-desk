@@ -50,19 +50,24 @@ test("commit and push from Changes report the result the server gave", async ({ 
     const commit = changes.getByRole("button", { name: "Commit", exact: true });
     await expect(commit).toBeEnabled();
     await commit.click();
-    const dialog = page.getByRole("dialog", { name: "Commit changes" });
-    await dialog.getByLabel("Commit message").fill("Say when applications close");
+    const dialog = page.getByRole("dialog", { name: /Commit changes|변경 사항 Commit/ });
+    await dialog.getByLabel(/Commit message|Commit 메시지/).fill("Say when applications close");
     await dialog.getByRole("button", { name: "Commit", exact: true }).click();
 
     await expect.poll(() => git("log", "-1", "--format=%s")).toBe("Say when applications close");
     const sha = git("rev-parse", "HEAD");
-    await expect(page.getByText(`Committed ${sha.slice(0, 7)}`)).toBeVisible();
+    const shortSha = sha.slice(0, 7);
+    await expect(
+      page.getByText(new RegExp(`Committed ${shortSha}|Commit 완료 \\(${shortSha}\\)`)),
+    ).toBeVisible();
     await expect(dialog).toBeHidden();
-    await expect(page.getByText("Commit failed")).toHaveCount(0);
+    await expect(page.getByText(/Commit failed|Commit 실패/)).toHaveCount(0);
 
     await changes.getByRole("button", { name: "Push", exact: true }).click();
-    await expect(page.getByText("Pushed feat/apply-window to origin")).toBeVisible();
-    await expect(page.getByText("Push failed")).toHaveCount(0);
+    await expect(
+      page.getByText(/Pushed feat\/apply-window to origin|origin에 feat\/apply-window Push 완료/),
+    ).toBeVisible();
+    await expect(page.getByText(/Push failed|Push 실패/)).toHaveCount(0);
     expect(git("ls-remote", "origin", "refs/heads/feat/apply-window")).toContain(sha);
   } finally {
     await server.stop();

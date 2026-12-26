@@ -729,8 +729,233 @@ fn cargo_metadata(repo_root: &Path, manifest: &str) -> Result<Value, String> {
         .map_err(|err| format!("cargo metadata output for {manifest} is not valid JSON: {err}"))
 }
 
-pub fn enumerate_test_targets(repo_root: &Path) -> Result<BTreeMap<String, TestTarget>, String> {
+struct AutotestsFalseCrate {
+    manifest: String,
+    package: String,
+    dir: PathBuf,
+}
+
+fn has_autotests_false(manifest_path: &Path) -> bool {
+    let Ok(src) = fs::read_to_string(manifest_path) else {
+        return false;
+    };
+    let parsed = crate::manifests::parse_toml(&src);
+    parsed.entries.iter().any(|entry| {
+        entry.path.as_slice() == ["package", "autotests"]
+            && matches!(entry.value, crate::manifests::TomlVal::Bool(false))
+    })
+}
+
+fn extract_path_attr(attrs: &[syn::Attribute]) -> Option<String> {
+    for attr in attrs {
+        if !attr.path().is_ident("path") {
+            continue;
+        }
+        if let syn::Meta::NameValue(meta) = &attr.meta
+            && let syn::Expr::Lit(expr_lit) = &meta.value
+            && let syn::Lit::Str(lit_str) = &expr_lit.lit
+        {
+            return Some(lit_str.value());
+        }
+    }
+    None
+}
+
+fn has_cfg_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
+}
+
+fn walk_mod_items(
+    items: &[syn::Item],
+    base_dir: &Path,
+    file_dir: &Path,
+    is_mod_root: bool,
+    skip_cfg: bool,
+    out: &mut Vec<(PathBuf, bool)>,
+) {
+    for item in items {
+        let syn::Item::Mod(item_mod) = item else {
+            continue;
+        };
+        if skip_cfg && has_cfg_attr(&item_mod.attrs) {
+            continue;
+        }
+        let path_attr = extract_path_attr(&item_mod.attrs);
+        let mod_name = item_mod.ident.to_string();
+        if let Some((_, inline_items)) = &item_mod.content {
+            let next_base = match &path_attr {
+                Some(rel) => base_dir.join(rel),
+                None => base_dir.join(&mod_name),
+            };
+            walk_mod_items(inline_items, &next_base, &next_base, true, skip_cfg, out);
+            continue;
+        }
+        let loaded_via_path_attr = path_attr.is_some();
+        let target = match path_attr {
+            Some(rel) => {
+                let cand = base_dir.join(&rel);
+                if cand.is_file() || is_mod_root {
+                    cand
+                } else {
+                    file_dir.join(&rel)
+                }
+            }
+            None => {
+                let direct = base_dir.join(format!("{mod_name}.rs"));
+                if direct.is_file() {
+                    direct
+                } else {
+                    base_dir.join(&mod_name).join("mod.rs")
+                }
+            }
+        };
+        if target.is_file() {
+            out.push((target, loaded_via_path_attr));
+        }
+    }
+}
+
+fn collect_transitive_mod_files(root_file: &Path, skip_cfg: bool) -> BTreeSet<PathBuf> {
+    let mut visited = BTreeSet::new();
+    let mut seen_states = BTreeSet::new();
+    let Ok(canon_root) = fs::canonicalize(root_file) else {
+        return visited;
+    };
+    let mut worklist = vec![(canon_root.clone(), true)];
+    seen_states.insert((canon_root.clone(), true));
+    visited.insert(canon_root);
+    while let Some((file, use_parent_as_base)) = worklist.pop() {
+        let Ok(src) = fs::read_to_string(&file) else {
+            continue;
+        };
+        let Ok(parsed) = syn::parse_file(&src) else {
+            continue;
+        };
+        let Some(file_dir) = file.parent() else {
+            continue;
+        };
+        let is_mod_root = use_parent_as_base
+            || file
+                .file_name()
+                .is_some_and(|n| n == "mod.rs" || n == "lib.rs" || n == "main.rs");
+        let base_dir = if is_mod_root {
+            file_dir.to_path_buf()
+        } else {
+            file.with_extension("")
+        };
+        let mut children = Vec::new();
+        walk_mod_items(
+            &parsed.items,
+            &base_dir,
+            file_dir,
+            is_mod_root,
+            skip_cfg,
+            &mut children,
+        );
+        for (child, loaded_via_path_attr) in children {
+            if let Ok(canon) = fs::canonicalize(&child) {
+                visited.insert(canon.clone());
+                if seen_states.insert((canon.clone(), loaded_via_path_attr)) {
+                    worklist.push((canon, loaded_via_path_attr));
+                }
+            }
+        }
+    }
+    visited
+}
+
+fn collect_autotests_false_candidates(crate_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let tests_dir = crate_dir.join("tests");
+    let Ok(entries) = fs::read_dir(&tests_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        } else if file_type.is_dir() {
+            let main_rs = path.join("main.rs");
+            if let Ok(meta) = fs::symlink_metadata(&main_rs)
+                && meta.file_type().is_file()
+            {
+                out.push(main_rs);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn candidate_has_test_marker(candidate: &Path) -> bool {
+    let files: Vec<PathBuf> = collect_transitive_mod_files(candidate, false)
+        .into_iter()
+        .collect();
+    if !files.is_empty() && any_file_has_test_marker(&files) {
+        return true;
+    }
+    fs::read_to_string(candidate)
+        .map(|src| has_test_marker(&src))
+        .unwrap_or(false)
+}
+
+fn check_autotests_false_orphans(
+    repo_root: &Path,
+    crates: &[AutotestsFalseCrate],
+    targets: &BTreeMap<String, TestTarget>,
+    runs: &[CiRun],
+    violations: &mut Vec<Violation>,
+) {
+    for krate in crates {
+        let mut covered = BTreeSet::new();
+        for (id, target) in targets {
+            if target.manifest != krate.manifest
+                || target.package != krate.package
+                || !matches!(target.kind, TargetKind::Integration(_))
+                || !target_is_run(runs, target)
+            {
+                continue;
+            }
+            let root_file = repo_root.join(id);
+            covered.extend(collect_transitive_mod_files(&root_file, true));
+        }
+        for candidate in collect_autotests_false_candidates(&krate.dir) {
+            let canon = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+            if covered.contains(&canon) {
+                continue;
+            }
+            let rel = relative_id(repo_root, &candidate);
+            if targets.contains_key(&rel) {
+                continue;
+            }
+            if candidate_has_test_marker(&candidate) {
+                violations.push(Violation {
+                    rule: UNRUN_TESTS_RULE,
+                    path: rel.clone(),
+                    line: 1,
+                    message: format!(
+                        "test file `{rel}` in crate `{}` (with `autotests = false`) is neither an active CI-run `[[test]]` target nor included by one via `mod`/`#[path]`; wire it into `tests/suite/all.rs` or add a CI-run `[[test]]` entry (ADR-0029 §3.1)",
+                        krate.package
+                    ),
+                });
+            }
+        }
+    }
+}
+
+fn enumerate_test_targets_with_crates(
+    repo_root: &Path,
+) -> Result<(BTreeMap<String, TestTarget>, Vec<AutotestsFalseCrate>), String> {
     let mut targets = BTreeMap::new();
+    let mut autotests_false_crates = Vec::new();
     let manifests: [(&str, Option<&[&str]>); 2] = [
         (SERVER_MANIFEST, None),
         (GPUI_MANIFEST, Some(&GPUI_PACKAGES)),
@@ -753,10 +978,20 @@ pub fn enumerate_test_targets(repo_root: &Path) -> Result<BTreeMap<String, TestT
             if only.is_some_and(|names| !names.contains(&name)) {
                 continue;
             }
+            if let Some(manifest_path) = package.get("manifest_path").and_then(Value::as_str)
+                && has_autotests_false(Path::new(manifest_path))
+                && let Some(dir) = Path::new(manifest_path).parent()
+            {
+                autotests_false_crates.push(AutotestsFalseCrate {
+                    manifest: manifest.to_string(),
+                    package: name.to_string(),
+                    dir: dir.to_path_buf(),
+                });
+            }
             collect_package_targets(repo_root, manifest, package, &mut targets);
         }
     }
-    Ok(targets)
+    Ok((targets, autotests_false_crates))
 }
 
 pub fn check_unrun_tests_repo(repo_root: &Path, violations: &mut Vec<Violation>) {
@@ -821,8 +1056,8 @@ pub fn check_unrun_tests_repo(repo_root: &Path, violations: &mut Vec<Violation>)
         )));
         return;
     }
-    let targets = match enumerate_test_targets(&root) {
-        Ok(targets) => targets,
+    let (targets, autotests_false_crates) = match enumerate_test_targets_with_crates(&root) {
+        Ok(result) => result,
         Err(err) => {
             violations.push(script_violation(err));
             return;
@@ -836,6 +1071,7 @@ pub fn check_unrun_tests_repo(repo_root: &Path, violations: &mut Vec<Violation>)
     }
     let list = fs::read_to_string(root.join(UNRUN_TESTS_LIST)).ok();
     check_unrun_tests_state(&targets, &runs, list.as_deref(), violations);
+    check_autotests_false_orphans(&root, &autotests_false_crates, &targets, &runs, violations);
 }
 
 #[cfg(test)]

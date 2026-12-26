@@ -12,7 +12,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.MonoTag
@@ -20,6 +19,10 @@ import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraRun
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.StatusTone
@@ -50,23 +53,21 @@ internal fun ProjectSubagentsSection(
             .testTag("project_subagents_section"),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "하위 에이전트 (${state.items.size})",
-                style = MaterialTheme.typography.titleSmall,
-                color = tokens.fg,
-            )
-            if (runningCount > 0) {
-                StatusPill(
-                    text = "실행 중 $runningCount",
-                    tone = StatusTone.RUNNING,
-                )
-            }
-        }
+        val doneCount = state.items.count { it.status == SubagentStatus.COMPLETED }
+        NaraRun(
+            summary = if (runningCount > 0) {
+                "분담 작업 $doneCount/${state.items.size} · 실행 중 $runningCount"
+            } else {
+                "분담 작업 $doneCount/${state.items.size}"
+            },
+            timeLabel = "${state.items.size}건",
+            state = when {
+                runningCount > 0 -> NaraLoadState.RUNNING
+                state.items.any { it.status == SubagentStatus.FAILED } -> NaraLoadState.FAILED
+                else -> NaraLoadState.DONE
+            },
+            detail = state.items.joinToString("\n") { "${it.title} · ${it.status.labelKo}" },
+        )
         state.items.forEach { item ->
             val isStopping = item.itemId in state.stoppingItemIds
             val isStopRequested = item.itemId in state.stopRequestedItemIds
@@ -145,14 +146,14 @@ private fun SubagentItemCard(
                 }
                 if (isStopRequested) {
                     StatusPill(
-                        text = "중지 요청됨",
+                        text = NaraStoppedWorkCopy.STOP_REQUESTED,
                         tone = StatusTone.NEEDS,
                         modifier = Modifier.testTag("subagent_stop_requested_${item.itemId}"),
                     )
                 }
                 if (isStopUnknown) {
                     StatusPill(
-                        text = "중지 결과 미확인",
+                        text = NaraStoppedWorkCopy.STOP_UNKNOWN,
                         tone = StatusTone.FAILED,
                         modifier = Modifier.testTag("subagent_stop_unknown_${item.itemId}"),
                     )
@@ -191,8 +192,8 @@ private fun SubagentItemCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                        strokeWidth = AgentFlowBorder.thick,
                         color = tokens.failed,
                     )
                     Text(

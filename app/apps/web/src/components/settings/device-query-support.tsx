@@ -92,7 +92,7 @@ export function DeviceQuerySupport({ status }: { status: NetworkStatus }) {
               resetForScopeChange();
               setSelectedDeviceId(e.target.value);
             }}
-            className="in h-8 px-2.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
+            className="in nara-focus-inset h-8 px-2.5 text-xs outline-none"
           >
             {standardDevices.map((device) => (
               <option key={device.id} value={device.id}>

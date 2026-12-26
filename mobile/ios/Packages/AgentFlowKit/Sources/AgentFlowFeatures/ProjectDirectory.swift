@@ -332,7 +332,7 @@ private struct AddProjectForm: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("연결된 Desk의 저장소 경로") {
+                Section("연결된 Nara의 저장소 경로") {
                     TextField("저장소 절대 경로", text: $path, axis: .vertical)
                         .autocorrectionDisabled()
                         #if os(iOS)

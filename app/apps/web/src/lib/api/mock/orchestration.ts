@@ -3,10 +3,8 @@ import {
   type GithubConnection,
   type GithubPr,
   type GithubPrDetails,
-  type ProjectStatus,
   type Session,
   type StartSessionResponse,
-  type WorkSummary,
 } from "@codeden/contracts";
 import type { CodeDenClient } from "../client";
 import { checks, mockIssues, mockPrs, searchPrChecksLater } from "./fixtures/github";
@@ -43,22 +41,6 @@ interface Deps {
   createSession: (projectId: string, prompt: string, workKey: string) => string;
 }
 
-function summary(s: Session): WorkSummary {
-  return {
-    kind: "session",
-    id: s.id,
-    sessionId: s.id,
-    projectId: s.projectId,
-    startedBy: s.startedBy,
-    purpose: s.purpose,
-    workKey: s.workKey,
-    scope: s.scope,
-    progress: s.progress,
-    status: s.status,
-    startedAt: s.createdAt,
-  };
-}
-
 /** Orchestration, conflicts and GitHub for the mock client. */
 export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationParts {
   const roleSession = (role: "orchestrator" | "pm", projectId: string | null) =>
@@ -81,39 +63,6 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
     });
     world.emitDomain({ type: "session.created", sessionId: null, payload: { session } });
     return session;
-  };
-  const projectStatus = (projectId: string): ProjectStatus => {
-    const project = world.snapshot.projects.find((p) => p.id === projectId);
-    const sessions = world.snapshot.sessions.filter(
-      (s) => s.projectId === projectId && s.role === "agent",
-    );
-    const inbox = world.snapshot.inbox.filter(
-      (i) => i.projectId === projectId && i.status === "open",
-    );
-    return {
-      project: {
-        id: projectId,
-        name: project?.name ?? projectId,
-        kind: project?.kind ?? "local",
-        mode: project?.autonomyMode ?? "assisted",
-      },
-      running: sessions
-        .filter((s) => ["starting", "running", "waiting"].includes(s.status))
-        .map(summary),
-      queued: sessions.filter((s) => s.status === "queued").map(summary),
-      scheduled: world.snapshot.scheduled.filter((r) => r.projectId === projectId),
-      inbox: {
-        open: inbox.length,
-        items: inbox.map((i) => ({
-          id: i.id,
-          kind: i.kind,
-          title: i.title,
-          sessionId: i.sessionId,
-        })),
-      },
-      recent: [],
-      factory: null,
-    };
   };
   // PR 57's checks move on 20 s after the mock starts, so the next refetch shows a check finish.
   const startedAt = Date.now();
@@ -196,7 +145,6 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
       };
     },
     orchestration: {
-      proposedBatches: async () => ({ batches: [] }),
       listBatches: async () => ({ batches: [] }),
       inspectBatch: async () => {
         throw new Error("Batch not found");
@@ -208,10 +156,10 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
         throw new Error("Batch not found");
       },
       ensure: (role, projectId) => delay(ensure(role, projectId)),
-      async send(role, projectId, input, whenBusy = "queue") {
+      async send(role, projectId, input, whenBusy = "queue", opts) {
         const session = ensure(role, projectId);
         // Like the server: a message to a busy role session waits in its queue.
-        await deps.sendMessage(session.id, input, whenBusy === "steer" ? "steer" : "queue");
+        await deps.sendMessage(session.id, input, whenBusy === "steer" ? "steer" : "queue", opts);
         return { sessionId: session.id, status: "sent" };
       },
       async sendHomeProjectRequest(req) {
@@ -319,14 +267,6 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
           sessions: world.snapshot.sessions.filter((s) => s.projectId === id),
         });
       },
-      overview: () =>
-        delay({
-          generatedAt: new Date().toISOString(),
-          projects: world.snapshot.projects.map((p) => projectStatus(p.id)),
-          sharedWork: [],
-          pmMessages: [],
-        }),
-      notices: () => delay([]),
     },
     github: {
       connection: () => delay(connection),

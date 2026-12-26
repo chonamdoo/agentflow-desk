@@ -15,6 +15,11 @@ use crate::agy_account::{
 };
 use crate::agy_acp::{AGY_ACP_ARGS, AGY_ACP_STRIP_ENV_KEYS, AcpTurnPlan, MAX_ACP_LINE_BYTES};
 use crate::chat_attachments::{append_attachments_prompt_block, collect_attachment_parent_dirs};
+pub use crate::cli_output::extract_claude_or_agy_tool_events;
+use crate::cli_turn_types::{
+    CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
+    UsageSnapshotSink, pgid_reap_grace_duration,
+};
 use crate::model_discovery::{
     ChildDiscoveryEnv, apply_child_discovery_env, resolve_discovery_binary,
 };
@@ -47,21 +52,17 @@ use crate::providers::{
     IsolationScope, LoginStoreSpec, LoginVerification, ModelDiscoverer, ModelPolicy,
     ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
     ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec,
-    StartupTimeout, SupportedProvider, TurnLauncher, TurnOutput, TurnRequest, TurnSpec,
-    TurnTransport, VisualDecisionSupport,
+    StartupTimeout, SubscriptionGuard, SupportedProvider, TurnLauncher, TurnOutput, TurnRequest,
+    TurnSpec, TurnTransport, VisualDecisionSupport,
 };
 use crate::publish_credential::{
     is_publish_credential_isolation_active_in_env, is_stripped_publish_credential_env_key,
-};
-use crate::session_runner::{
-    CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
-    UsageSnapshotSink, extract_claude_or_agy_tool_events, pgid_reap_grace_duration,
 };
 use crate::setup_status::{
     CommandRun, DEFAULT_COMMAND_TIMEOUT, SetupCheck, SetupProbeEnv, base_provider_check,
     elapsed_ms, find_executable, fix_cmd, locate_provider_binary, parse_version,
 };
-use crate::turn_files::FileEvidence;
+pub use crate::turn_files::FileEvidence;
 use af_protocol::providers::{ProviderId, ProviderRegistration};
 
 const SANDBOX_ARG: &str = "--sandbox";
@@ -147,6 +148,7 @@ impl ProviderAdapter for AgyAdapter {
                 "GOOGLE_CLOUD_LOCATION",
             ],
             isolated_only_subscription_removals: &[],
+            subscription_guard: SubscriptionGuard::Off,
             api_key: ApiKeyEnv {
                 api_key_var: "GEMINI_API_KEY",
                 base_url_var: None,
@@ -189,6 +191,7 @@ impl ProviderAdapter for AgyAdapter {
             project_dir: Some(".agents/skills"),
             override_store: None,
         },
+        unrecorded_worker: false,
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: false,
@@ -1229,11 +1232,11 @@ impl JsonStreamIngestor for AgyStreamIngestor {
     }
 }
 
-pub(crate) fn new_agy_usage_tracker(sink: Option<UsageSnapshotSink>) -> StreamingUsageTracker {
+pub fn new_agy_usage_tracker(sink: Option<UsageSnapshotSink>) -> StreamingUsageTracker {
     StreamingUsageTracker::with_ingestor(Box::new(AgyStreamIngestor), sink)
 }
 
-pub(crate) fn extract_agy_usage_snapshot(stdout: &str) -> Option<CliUsageSnapshot> {
+pub fn extract_agy_usage_snapshot(stdout: &str) -> Option<CliUsageSnapshot> {
     if stdout.trim().is_empty() {
         return None;
     }
@@ -1242,7 +1245,7 @@ pub(crate) fn extract_agy_usage_snapshot(stdout: &str) -> Option<CliUsageSnapsho
     tracker.finish()
 }
 
-pub(crate) fn parse_agy_captured_output(
+pub fn parse_agy_captured_output(
     stdout: &str,
     truncated: bool,
     streamed_files: Option<bool>,
@@ -1390,7 +1393,7 @@ struct ScratchDiscoveryDir {
 }
 
 impl ScratchDiscoveryDir {
-    fn create() -> Self {
+    pub fn create() -> Self {
         let seq = AGY_DISCOVERY_SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

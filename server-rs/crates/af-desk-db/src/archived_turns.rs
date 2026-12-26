@@ -2,7 +2,7 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
-use crate::models::SessionRecord;
+use crate::models::{SessionRecord, TURN_STOP_REASON_SYSTEM_INTERRUPTED};
 use crate::role_sessions::open_role_session_ids_newest_first;
 use crate::write::append_event_on_conn;
 use crate::write_sessions::finalize_aborted_subagents_on_conn;
@@ -23,14 +23,15 @@ pub(crate) fn end_running_turns_on_conn(
     now: &str,
 ) -> Result<usize, DbError> {
     let mut statement = conn.prepare(
-        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
+        "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2), stop_reason = ?3 \
          WHERE session_id = ?1 AND status IN ('running', 'starting') \
          RETURNING id, thread_id",
     )?;
     let ended = statement
-        .query_map(params![session_id, now], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
+        .query_map(
+            params![session_id, now, TURN_STOP_REASON_SYSTEM_INTERRUPTED],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
     if ended.is_empty() {
@@ -47,11 +48,13 @@ pub(crate) fn end_running_turns_on_conn(
                 "sessionId": session_id,
                 "threadId": thread_id,
                 "turnId": turn_id,
+                "stopReason": TURN_STOP_REASON_SYSTEM_INTERRUPTED,
                 "turn": {
                     "id": turn_id,
                     "sessionId": session_id,
                     "threadId": thread_id,
                     "status": "interrupted",
+                    "stopReason": TURN_STOP_REASON_SYSTEM_INTERRUPTED,
                     "completedAt": now
                 }
             }),

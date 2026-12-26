@@ -233,6 +233,8 @@ struct AttachInner {
     no_scope_runs: BTreeMap<String, String>,
     self_refusals: BTreeMap<String, String>,
     run_self_refusals: BTreeMap<String, String>,
+    run_skips: BTreeMap<String, AttachSkipReason>,
+    decisions_settled: bool,
     run_states: BTreeMap<String, RunAttachRecord>,
     board_cards: BTreeMap<String, BoardCardRef>,
     pending_wake_cwd: Option<PathBuf>,
@@ -247,7 +249,7 @@ struct StderrTailBuffer {
 }
 
 impl StderrTailBuffer {
-    fn new(max_chars: usize) -> Self {
+    pub fn new(max_chars: usize) -> Self {
         Self {
             buf: String::new(),
             max_chars,
@@ -274,7 +276,7 @@ impl StderrTailBuffer {
         }
     }
 
-    fn snapshot(&self) -> Option<String> {
+    pub fn snapshot(&self) -> Option<String> {
         let trimmed = self.buf.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
@@ -1387,6 +1389,27 @@ impl AfAttachSupervisor {
         self.attach_report_at(self.now_ms())
     }
 
+    pub fn settled_run_block(&self, run: &str) -> Option<Option<String>> {
+        let now_ms = self.now_ms();
+        let guard = self.inner.lock().ok()?;
+        if !guard.decisions_settled {
+            return None;
+        }
+        let status = self.status_from_guard(&guard, now_ms);
+        Some(
+            blocked_cards(&guard, &status)
+                .into_iter()
+                .find(|card| card.run == run)
+                .map(|card| card.code)
+                .or_else(|| {
+                    guard
+                        .run_skips
+                        .get(run)
+                        .map(|reason| reason.as_str().to_string())
+                }),
+        )
+    }
+
     pub fn attach_report_at(&self, now_ms: u64) -> AttachReport {
         let Ok(guard) = self.inner.lock() else {
             return AttachReport {
@@ -1567,6 +1590,8 @@ impl AfAttachSupervisor {
                 .retain(|run, _| present_runs.contains(run));
             guard.self_refusals.clear();
             guard.run_self_refusals.clear();
+            guard.run_skips.clear();
+            guard.decisions_settled = false;
             guard.board_cards = board_cards;
             self.reconcile_run_states(&mut guard, &board_meta, &host_id, now_ms, b_off);
             let stalled_runs = guard
@@ -1598,11 +1623,13 @@ impl AfAttachSupervisor {
 
         let decisions = plan_attach(&board, &host_id, &local, now_ms);
         let mut report = AttachTickReport::default();
+        let mut cut_short = false;
 
         for decision in decisions {
             if self.host_mode.current_mode() != HostMode::Normal
                 || self.is_stopping(&self.shutdown_rx)
             {
+                cut_short = true;
                 break;
             }
             match decision {
@@ -1627,6 +1654,15 @@ impl AfAttachSupervisor {
                                 .run_self_refusals
                                 .insert(run_id, reason.as_str().to_string());
                         }
+                    } else if matches!(
+                        reason,
+                        AttachSkipReason::MissingWorktree
+                            | AttachSkipReason::OtherHost
+                            | AttachSkipReason::NoHost
+                    ) && let Some(run_id) = run
+                        && let Ok(mut guard) = self.inner.lock()
+                    {
+                        guard.run_skips.insert(run_id, reason);
                     }
                     report.skipped.push((key, reason.as_str().to_string()));
                 }
@@ -1634,6 +1670,10 @@ impl AfAttachSupervisor {
                     self.attach_target(*target, &mut report).await;
                 }
             }
+        }
+
+        if !cut_short && let Ok(mut guard) = self.inner.lock() {
+            guard.decisions_settled = true;
         }
 
         report
@@ -2047,6 +2087,12 @@ impl AfAttachSupervisor {
 
     fn is_stopping(&self, shutdown_rx: &watch::Receiver<bool>) -> bool {
         self.shutting_down.load(Ordering::SeqCst) || *shutdown_rx.borrow()
+    }
+}
+
+impl crate::session_extensions::AfAttachNotifier for AfAttachSupervisor {
+    fn notify_start(&self, cwd: Option<&Path>, host_id: Option<&str>) {
+        AfAttachSupervisor::notify_start(self, cwd, host_id);
     }
 }
 

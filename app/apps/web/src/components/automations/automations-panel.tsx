@@ -1,11 +1,12 @@
 import type { AutomationTrigger } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { AlertTriangle, Plus, RefreshCw, Sparkles, Workflow } from "lucide-react";
+import { Plus, RefreshCw, Sparkles, Workflow } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
 import { listQueryFailed, QueryErrorAlert } from "@/components/common/query-error-alert";
+import { NaraNote } from "@/components/nara";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { automationKeys, useAutomations, useProjectAutomationSettings } from "@/lib/automations";
@@ -62,7 +63,7 @@ export function AutomationSwitches({ projectId }: { projectId: string }) {
   });
   return (
     <div
-      className="card flex flex-wrap items-center gap-x-5 gap-y-2.5 rounded-[var(--r-lg)] px-4 py-3 t-2xs"
+      className="flex flex-wrap items-center gap-x-5 gap-y-2.5 rounded-[var(--r-lg)] bg-[var(--card)] px-4 py-3 t-2xs shadow-[var(--lift-1)]"
       data-testid="automation-switches"
     >
       <div className="flex items-center gap-2.5">
@@ -243,16 +244,12 @@ export function AutomationsPanel({
         </div>
       )}
       {data?.errors.map((e) => (
-        <div
+        <NaraNote
           key={e.path}
-          className="card flex items-start gap-2.5 p-4 t-2xs shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed)_28%,transparent)]"
-        >
-          <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-[var(--failed)]" />
-          <span className="min-w-0">
-            <code className="font-mono font-semibold text-[var(--failed)]">{e.path}</code>
-            <span className="mt-1 block ink3">{e.message}</span>
-          </span>
-        </div>
+          tone="failed"
+          title={t("automations.loadError")}
+          reason={`${e.path}: ${e.message}`}
+        />
       ))}
     </div>
   );

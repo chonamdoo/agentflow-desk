@@ -1,4 +1,5 @@
 import type { Role, UiLanguage } from "@codeden/contracts";
+import { Link } from "@tanstack/react-router";
 import { AlertTriangle, CheckCircle2, CircleMinus } from "lucide-react";
 import type { CSSProperties } from "react";
 import { ProviderMark } from "@/components/common/bits";
@@ -78,6 +79,8 @@ export function GeneralSettings() {
   const afState = useSnapshotData((s) => s.af, undefined);
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const showPrFeedback = isCapabilityAvailable(capabilities, "sessions.pr_feedback");
+  const showUtilityModel = isCapabilityAvailable(capabilities, "settings.utility_model");
+  const utilityAuto = settings.utilityModel.provider === "auto";
   const preference = useThemeStore((s) => s.preference);
   const setPreference = useThemeStore((s) => s.setPreference);
   const { lang, setLanguage, t } = useI18n();
@@ -120,7 +123,30 @@ export function GeneralSettings() {
         title={t("settings.general.followupsTitle")}
         description={t("settings.general.followupsDesc")}
       >
-        <SettingRow label={t("settings.general.followupsShow")}>
+        <SettingRow
+          label={t("settings.general.followupsShow")}
+          help={
+            utilityAuto ? (
+              <span
+                data-testid="settings-followups-auto-help"
+                className="flex flex-wrap items-center gap-x-[var(--s2u)] gap-y-[var(--s1u)]"
+              >
+                <span>{t("settings.general.followupsAutoHelp")}</span>
+                {showUtilityModel && (
+                  <Link
+                    to="/settings/$section"
+                    params={{ section: "utility" }}
+                    replace
+                    data-testid="settings-followups-utility-link"
+                    className="inline-flex items-center font-medium text-foreground underline underline-offset-2 hover:text-fg2 pointer-coarse:min-h-[var(--sz-control-lg)]"
+                  >
+                    {t("settings.general.followupsAutoLink")}
+                  </Link>
+                )}
+              </span>
+            ) : undefined
+          }
+        >
           <Switch
             checked={settings.followups.enabled}
             onCheckedChange={(v) => update({ followups: { enabled: v } })}
@@ -217,8 +243,8 @@ export function GeneralSettings() {
         </SettingRow>
       </SettingsSection>
       <SettingsSection
-        title="AgentFlow 상태 뿌리"
-        description="AgentFlow 작업 기록 및 상태가 저장되는 루트 디렉터리입니다."
+        title="Nara 데이터 폴더"
+        description="작업 기록과 앱 상태가 저장되는 기본 폴더입니다."
       >
         {afState?.state_root_mismatch && (
           <div
@@ -227,13 +253,13 @@ export function GeneralSettings() {
           >
             <AlertTriangle className="size-4 shrink-0" />
             <span>
-              {afState.state_root_warning || "호스트 상태 뿌리와 af 상태 뿌리가 일치하지 않습니다."}
+              {afState.state_root_warning || "앱과 CLI가 서로 다른 데이터 폴더를 보고 있습니다."}
             </span>
           </div>
         )}
         <SettingRow
-          label="상태 뿌리 경로"
-          help="호스트 및 CLI가 참조하는 상태 저장소 디렉터리입니다 (읽기 전용)."
+          label="데이터 폴더 경로"
+          help="앱과 CLI가 함께 쓰는 폴더입니다 (읽기 전용)."
         >
           <Input
             readOnly
@@ -421,7 +447,7 @@ export function ProviderSettings({
       <ProviderSecretKeysSettings />
       <ProviderHistorySettings />
       <ProviderFeatureControls />
-      <ProviderDiagnosticsSection />
+      <ProviderDiagnosticsSection defaultExpanded={false} />
     </>
   );
 }

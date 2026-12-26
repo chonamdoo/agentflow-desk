@@ -14,30 +14,30 @@ pub struct SkillSpec {
     pub override_store: Option<SkillOverrideStore>,
 }
 
-pub(crate) fn capabilities_of(raw: &str) -> Option<&'static Capabilities> {
+pub fn capabilities_of(raw: &str) -> Option<&'static Capabilities> {
     SupportedProvider::from_id(raw)
         .ok()
         .map(|provider| &provider.descriptor().capabilities)
 }
 
-pub(crate) fn asks_interactive_questions(raw: &str) -> bool {
+pub fn asks_interactive_questions(raw: &str) -> bool {
     capabilities_of(raw).is_some_and(|capabilities| capabilities.interactive_question)
 }
 
-pub(crate) fn supports_subagent_stop(raw: &str) -> bool {
+pub fn supports_subagent_stop(raw: &str) -> bool {
     capabilities_of(raw).is_some_and(|capabilities| capabilities.subagent_stop)
 }
 
-pub(crate) fn chooses_screen_action_by_move_calls(raw: &str) -> bool {
+pub fn chooses_screen_action_by_move_calls(raw: &str) -> bool {
     SupportedProvider::from_id(raw).is_ok_and(|provider| provider.stream_dialect().is_none())
 }
 
-pub(crate) fn reads_project_skill_dir(raw: &str, dir: &str) -> bool {
+pub fn reads_project_skill_dir(raw: &str, dir: &str) -> bool {
     SupportedProvider::from_id(raw)
         .is_ok_and(|provider| provider.descriptor().skills.project_dir == Some(dir))
 }
 
-pub(crate) fn project_skill_dirs() -> Vec<(&'static str, &'static str)> {
+pub fn project_skill_dirs() -> Vec<(&'static str, &'static str)> {
     let mut dirs: Vec<(&'static str, &'static str)> = Vec::new();
     for provider in SupportedProvider::ALL {
         if let Some(dir) = provider.descriptor().skills.project_dir
@@ -49,7 +49,7 @@ pub(crate) fn project_skill_dirs() -> Vec<(&'static str, &'static str)> {
     dirs
 }
 
-pub(crate) fn sole_reader_of_project_skill_dir(dir: &str) -> Option<&'static str> {
+pub fn sole_reader_of_project_skill_dir(dir: &str) -> Option<&'static str> {
     let mut readers = SupportedProvider::ALL
         .into_iter()
         .filter(|provider| provider.descriptor().skills.project_dir == Some(dir));
@@ -57,7 +57,7 @@ pub(crate) fn sole_reader_of_project_skill_dir(dir: &str) -> Option<&'static str
     readers.next().is_none().then(|| first.id())
 }
 
-pub(crate) fn read_only_refusal(reason: &str) -> String {
+pub fn read_only_refusal(reason: &str) -> String {
     let names: Vec<&str> = SupportedProvider::ALL
         .into_iter()
         .map(SupportedProvider::descriptor)

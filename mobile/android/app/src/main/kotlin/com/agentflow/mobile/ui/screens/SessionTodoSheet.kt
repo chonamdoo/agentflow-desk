@@ -24,12 +24,14 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -46,6 +48,8 @@ import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraBackHandler
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
@@ -69,7 +73,26 @@ internal fun SessionTodoSheet(
     onDismiss: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
-    AgentFlowModalBottomSheet(onDismissRequest = onDismiss) {
+    val controller = LocalNaraSheetController.current
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
+    val sheetId = "session-todo:$sessionId"
+    var admitted by remember(controller, sheetId) { mutableStateOf(controller == null) }
+    DisposableEffect(controller, sheetId) {
+        if (controller != null) {
+            admitted = controller.openSheet(sheetId) { currentOnDismiss() }
+        }
+        onDispose {
+            if (controller != null && admitted) {
+                controller.clearSheetSlot(sheetId)
+            }
+        }
+    }
+    if (!admitted) return
+    val dismissAction: () -> Unit = {
+        if (controller != null) controller.closeSheet(sheetId) else currentOnDismiss()
+    }
+    LocalNaraBackHandler.current?.invoke(true, dismissAction)
+    AgentFlowModalBottomSheet(onDismissRequest = dismissAction) {
         Column(modifier = Modifier.fillMaxWidth().imePadding().testTag("session_todo_sheet")) {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(start = AgentFlowSpacing.s4u, end = AgentFlowSpacing.s2u),
@@ -85,7 +108,7 @@ internal fun SessionTodoSheet(
                     modifier = Modifier
                         .size(AgentFlowSpacing.s8u)
                         .clip(RoundedCornerShape(AgentFlowRadius.md))
-                        .clickable(role = Role.Button, onClick = onDismiss)
+                        .clickable(role = Role.Button, onClick = dismissAction)
                         .semantics { contentDescription = "작업 창 닫기" }
                         .testTag("session_todo_close"),
                     contentAlignment = Alignment.Center,

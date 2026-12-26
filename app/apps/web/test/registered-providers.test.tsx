@@ -1,11 +1,13 @@
-import type { McpCatalogEntry, SnapshotProviderDescriptor } from "@codeden/contracts";
+import type { McpCatalogEntry, SetupStatus, SnapshotProviderDescriptor } from "@codeden/contracts";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { McpServerDialog } from "@/components/agents/mcp-server-dialog";
 import { McpInstallDrawer } from "@/components/mcp-marketplace/McpInstallDrawer";
+import { SetupChecklist } from "@/components/setup/checklist";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { useProviderChoices } from "@/lib/provider-choices";
+import { setupKey } from "@/lib/queries";
 import { parseSetupStatus } from "@/lib/setup-compat";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
@@ -13,6 +15,9 @@ import { renderWithClient } from "./utils";
 vi.mock("@tanstack/react-router", async (original) => ({
   ...(await original<typeof import("@tanstack/react-router")>()),
   useNavigate: () => vi.fn(),
+}));
+vi.mock("@/components/on-demand", () => ({
+  TerminalView: () => null,
 }));
 
 const REGISTRY = [
@@ -181,5 +186,118 @@ describe("screens follow the server's provider list", () => {
     reply.tool = id;
     reply.command = "";
     await expect(client.loginCommand(id)).rejects.toThrow("has no sign-in command");
+  });
+
+  it("matches the server's setup tool list while loading and keeps unseen providers visible", async () => {
+    const client = await registryClient();
+    const resolved = parseSetupStatus({
+      checkedAt: "2026-12-23T00:00:00.000Z",
+      setupCompleted: false,
+      ready: true,
+      warnings: [],
+      checks: [
+        ...IDS.map((id) => ({
+          id,
+          label: `${id} check`,
+          state: "missing",
+          installed: false,
+          message: "missing",
+        })),
+        {
+          id: "opencode",
+          label: "OpenCode",
+          state: "missing",
+          installed: false,
+          message: "missing",
+        },
+        { id: "gh", label: "GitHub CLI", state: "ok", installed: true, message: "ready" },
+        { id: "git", label: "git", state: "ok", installed: true, message: "ready" },
+        { id: "node", label: "Node.js", state: "ok", installed: true, message: "ready" },
+      ],
+    });
+    let finish = () => {};
+    const pending = new Promise<typeof resolved>((resolve) => {
+      finish = () => resolve(resolved);
+    });
+    renderWithClient(<SetupChecklist />, { ...client, getSetupStatus: () => pending });
+
+    const list = await screen.findByTestId("setup-checklist");
+    await waitFor(() => expect(list.querySelector('[data-check="brand-new-cli"]')).not.toBeNull());
+    const pendingIds = Array.from(list.querySelectorAll("[data-check]")).map((el) =>
+      el.getAttribute("data-check"),
+    );
+    expect(pendingIds).toEqual([...IDS, "gh", "git", "node"]);
+    expect(list.querySelector('[data-check="git"]')?.textContent).toContain("git");
+    expect(list.querySelector('[data-check="node"]')?.textContent).toContain("Node.js");
+    expect(list.querySelector('[data-check="browser"]')).toBeNull();
+    expect(screen.queryByTestId("setup-optional-providers")).toBeNull();
+
+    finish();
+    await waitFor(() => expect(list.querySelector('[data-check="opencode"]')).not.toBeNull());
+    expect(list.querySelector('[data-check="brand-new-cli"]')).not.toBeNull();
+    expect(screen.queryByTestId("setup-optional-providers")).toBeNull();
+  });
+
+  it("ignores an earlier recheck response when closing the fix dialog starts a newer recheck", async () => {
+    const base = await registryClient();
+    const makeStatus = (state: "missing" | "ok" | "error") =>
+      parseSetupStatus({
+        checkedAt: "2026-12-23T00:00:00.000Z",
+        setupCompleted: false,
+        ready: state === "ok",
+        warnings: [],
+        checks: [
+          {
+            id: "brand-new-cli",
+            label: "Brand New CLI",
+            state,
+            installed: state === "ok",
+            message: state,
+            fix: { kind: "login", command: "brand-new-cli login" },
+          },
+          { id: "gh", label: "GitHub CLI", state: "ok", installed: true, message: "ready" },
+          { id: "git", label: "git", state: "ok", installed: true, message: "ready" },
+          { id: "node", label: "Node.js", state: "ok", installed: true, message: "ready" },
+        ],
+      });
+    let resolveFirst!: (value: SetupStatus) => void;
+    let resolveSecond!: (value: SetupStatus) => void;
+    const first = new Promise<SetupStatus>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const second = new Promise<SetupStatus>((resolve) => {
+      resolveSecond = resolve;
+    });
+    const getSetupStatus = vi
+      .fn()
+      .mockResolvedValueOnce(makeStatus("missing"))
+      .mockReturnValueOnce(first)
+      .mockReturnValueOnce(second);
+
+    const { queryClient } = renderWithClient(<SetupChecklist />, { ...base, getSetupStatus });
+    await screen.findByRole("button", { name: "Sign in" });
+    fireEvent.click(screen.getByRole("button", { name: "Re-check" }));
+    await waitFor(() => expect(getSetupStatus).toHaveBeenCalledTimes(2));
+
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Done, re-check" }));
+    await waitFor(() => expect(getSetupStatus).toHaveBeenCalledTimes(3));
+
+    resolveSecond(makeStatus("ok"));
+    await waitFor(() =>
+      expect(
+        queryClient
+          .getQueryData<SetupStatus>(setupKey)
+          ?.checks.find((c) => c.id === "brand-new-cli")?.state,
+      ).toBe("ok"),
+    );
+
+    resolveFirst(makeStatus("error"));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(
+      queryClient.getQueryData<SetupStatus>(setupKey)?.checks.find((c) => c.id === "brand-new-cli")
+        ?.state,
+    ).toBe("ok");
+    expect(getSetupStatus).toHaveBeenCalledTimes(3);
   });
 });

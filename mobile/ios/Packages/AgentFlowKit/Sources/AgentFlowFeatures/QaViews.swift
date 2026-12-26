@@ -121,7 +121,7 @@ public struct QaRequestListView: View {
 
                 if connection.state.activeProfile == nil {
                     EmptyStateCard(
-                        title: "연결된 Desk가 없습니다",
+                        title: "연결된 Nara가 없습니다",
                         detail: "기기를 연결하면 모바일 QA 요청과 실행 결과를 확인할 수 있습니다.",
                         actionTitle: "기기 연결",
                         action: onPair
@@ -325,7 +325,7 @@ public struct QaApprovalSheetView: View {
                         QaDenyNotice(
                             icon: "eye",
                             title: "보기 전용 프로필에서는 승인할 수 없습니다",
-                            detail: "읽기 전용 프로필(mobile:readonly)에서는 승인·버리기·취소·다시 실행 버튼이 표시되지 않으며 서버도 403으로 거절합니다."
+                            detail: "보기 전용으로 연결한 기기에서는 승인·버리기·취소·다시 실행 버튼이 보이지 않으며 서버도 요청을 거절합니다."
                         )
                     } else if latest.isDiscarded {
                         InlineNotice(
@@ -747,7 +747,7 @@ public struct QaBindingChainRowView: View {
                 || links.contains { $0.status == .mismatched && $0.index <= 4 })
         let headerTitle = chain.matched
             ? "결속 사슬 여섯 고리 · 모두 일치"
-            : (isBindingMismatch ? "결속 사슬 여섯 고리 · 불일치 (binding_mismatch)" : "결속 사슬 여섯 고리 · 대조 안 됨")
+            : (isBindingMismatch ? "결속 사슬 여섯 고리 · 불일치" : "결속 사슬 여섯 고리 · 대조 안 됨")
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(spacing: AgentFlowSpace.u1_5) {
                 Image(systemName: chain.matched ? "link.badge.plus" : "exclamationmark.triangle")
@@ -907,7 +907,7 @@ private struct QaArtifactCardView: View {
                     phase = .textPreview(preview)
                 }
             } catch {
-                phase = .failed(error.localizedDescription)
+                phase = .failed(UserFacingCopy.errorMessageKo(error))
             }
         }
     }

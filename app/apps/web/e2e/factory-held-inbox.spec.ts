@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, test } from "@playwright/test";
@@ -144,6 +144,51 @@ esac
         `${server.url}/projects/${project.id}/factory/${held?.itemId ?? "missing"}`,
       );
       await expect(page.locator("main").getByText("Change the build").first()).toBeVisible();
+    }
+  } finally {
+    await server.stop();
+  }
+});
+
+test("a second browser viewing the factory updates within 5 seconds when another browser updates the loop", async ({
+  page,
+  browser,
+}) => {
+  const server = await startFactoryServer();
+  try {
+    const project = await openFactoryProject(server, page);
+    const headers = { authorization: `Bearer ${server.token}` };
+    const api = `${server.url}/api/projects/${encodeURIComponent(project.id)}`;
+    const workUrl = `${server.url}/projects/${project.id}?tab=work`;
+    const putOk = async (path: string, data: object) => {
+      const response = await page.request.put(`${api}${path}`, { headers, data });
+      expect(response.ok(), await response.text()).toBe(true);
+    };
+    await putOk("/vision", { vision: "# Vision\n- Keep daily spend bounded\n" });
+    await putOk("/autonomy", {
+      mode: "software_factory",
+      limits: { dailyBudgetUsd: 25 },
+    });
+    const otherContext = await browser.newContext();
+    try {
+      const otherPage = await otherContext.newPage();
+      await page.goto(workUrl);
+      await expect(page.getByTestId("factory-panel")).toContainText("$0.00 / $25");
+
+      await otherPage.goto(server.launchUrl);
+      await otherPage.goto(workUrl);
+      const otherPanel = otherPage.getByTestId("factory-panel");
+      await expect(otherPanel).toContainText("$0.00 / $25");
+
+      const costPath = join(server.afStateDir, "cost.json");
+      writeFileSync(`${costPath}.tmp`, JSON.stringify({ usd: 12.5 }));
+      renameSync(`${costPath}.tmp`, costPath);
+      const tick = await page.request.post(`${api}/factory/tick`, { headers, data: {} });
+      expect(tick.ok(), await tick.text()).toBe(true);
+
+      await expect(otherPanel).toContainText("$13 / $25", { timeout: 5_000 });
+    } finally {
+      await otherContext.close();
     }
   } finally {
     await server.stop();

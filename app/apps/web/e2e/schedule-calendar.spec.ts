@@ -46,6 +46,7 @@ for (const [zone, local, calendarDate] of [
         await page.goto(server.launchUrl);
         await page.goto(`${server.url}/schedules`);
         const calendar = page.getByTestId("schedule-calendar");
+        await expect(calendar).toHaveAttribute("data-part", "cal");
         await expect(calendar.getByText("Local midnight", { exact: true })).toBeVisible();
         const event = calendar.locator('time[datetime="2026-12-31T15:30:00Z"]');
         await expect(event).toHaveText(local);
@@ -63,3 +64,66 @@ for (const [zone, local, calendarDate] of [
     });
   });
 }
+
+test("real server bot routine appears on /schedules and persists across reload", async ({
+  page,
+}) => {
+  const server = await startProxiedServer({ useAfStub: true, pinPath: true });
+  try {
+    const headers = { authorization: `Bearer ${server.token}` };
+    expect(
+      (
+        await page.request.patch(`${server.url}/api/settings`, {
+          headers,
+          data: { appearance: { language: "ko" } },
+        })
+      ).ok(),
+    ).toBe(true);
+    expect(
+      (
+        await page.request.post(`${server.url}/api/setup/complete`, {
+          headers,
+          data: {},
+        })
+      ).ok(),
+    ).toBe(true);
+    const botRes = await page.request.post(`${server.url}/api/bots`, {
+      headers,
+      data: {
+        botId: "schedule-e2e-bot",
+        slug: "schedule-e2e-bot",
+        displayName: "일정 봇",
+        role: "Daily schedule check",
+      },
+    });
+    expect(botRes.ok(), await botRes.text()).toBe(true);
+    const routineRes = await page.request.post(`${server.url}/api/bots/schedule-e2e-bot/routines`, {
+      headers,
+      data: {
+        title: "실제 봇 점검 루틴",
+        scheduleMode: "daily",
+        timeOfDay: "09:00",
+        timezone: "Asia/Seoul",
+        promptMd: "상태 요약",
+        paused: false,
+      },
+    });
+    expect(routineRes.ok(), await routineRes.text()).toBe(true);
+    const routineJson = (await routineRes.json()) as { routine: { routineId: string } };
+    const routineId = routineJson.routine.routineId;
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/schedules`);
+    await expect(page.getByTestId(`schedules-bot-routine-${routineId}`)).toBeVisible();
+    await expect(page.getByTestId("schedules-bot-routines")).toContainText("실제 봇 점검 루틴");
+    await expect(page.getByTestId(`schedule-bot-item-${routineId}`).first()).toContainText(
+      "실제 봇 점검 루틴",
+    );
+
+    await page.reload();
+    await expect(page.getByTestId(`schedules-bot-routine-${routineId}`)).toBeVisible();
+    await expect(page.getByTestId("schedules-bot-routines")).toContainText("실제 봇 점검 루틴");
+  } finally {
+    await server.stop();
+  }
+});
