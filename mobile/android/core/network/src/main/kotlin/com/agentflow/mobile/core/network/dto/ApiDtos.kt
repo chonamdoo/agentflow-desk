@@ -1337,6 +1337,8 @@ data class HostStatusDto(
     val canResume: Boolean = false,
     val instanceId: String = "",
     val desktopConnected: Boolean? = null,
+    val hostResources: HostResourcesSnapshotDto? = null,
+    val servers: List<HostLocalServerDto>? = null,
 )
 
 @Serializable
