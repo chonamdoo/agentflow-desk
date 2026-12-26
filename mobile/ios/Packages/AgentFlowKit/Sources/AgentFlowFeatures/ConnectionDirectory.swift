@@ -21,6 +21,17 @@ struct DirectoryScope: Hashable {
         attempt = state.pairingAttemptId
         instance = state.health?.instanceId
     }
+
+    static func isInitialInstanceFill(from previous: DirectoryScope, to next: DirectoryScope) -> Bool {
+        previous.profile == next.profile
+            && previous.host == next.host
+            && previous.environment == next.environment
+            && previous.permission == next.permission
+            && previous.generation == next.generation
+            && previous.attempt == next.attempt
+            && previous.instance == nil
+            && next.instance != nil
+    }
 }
 
 struct DirectoryLink: View {

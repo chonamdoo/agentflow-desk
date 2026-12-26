@@ -234,7 +234,7 @@ final class StateJourneyRealServerUITests: XCTestCase {
         app.terminate()
         app.launch()
 
-        let expiredBanner = app.staticTexts["세션 인증이 만료되었습니다"].firstMatch
+        let expiredBanner = app.staticTexts["연결이 만료됐어요. 다시 연결을 누르면 쓰던 글이 지워져요. 먼저 복사해 두세요."].firstMatch
         let homeDrawer = app.buttons["home-drawer-button"].firstMatch
         XCTAssertTrue(
             expiredBanner.waitForExistence(timeout: 12),
