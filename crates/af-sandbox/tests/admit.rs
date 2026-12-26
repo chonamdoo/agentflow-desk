@@ -1726,6 +1726,8 @@ fn execute_admitted_in_leaf_validates_managed_worker_profile() {
                 cwd: env.state_dir.clone(),
                 rules: Vec::new(),
                 protected_roots: Vec::new(),
+                optional_deny_writes: Vec::new(),
+                allow_private_pty: false,
                 env: Vec::new(),
                 inherit_env: false,
                 network: af_sandbox::Network::Inherit,
