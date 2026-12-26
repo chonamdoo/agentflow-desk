@@ -27,6 +27,7 @@
     {
       "caller": "local_owner",
       "listAndWatch": "allow",
+      "issueTicket": "allow",
       "createAndDelete": "allow",
       "remoteControl": "allow",
       "projectScopeEnforced": false
@@ -34,6 +35,7 @@
     {
       "caller": "ssh_attach",
       "listAndWatch": "allow",
+      "issueTicket": "allow",
       "createAndDelete": "allow",
       "remoteControl": "allow",
       "projectScopeEnforced": false
@@ -41,6 +43,7 @@
     {
       "caller": "mobile_standard",
       "listAndWatch": "allowed_project_only",
+      "issueTicket": "allowed_project_only",
       "createAndDelete": "allowed_project_only",
       "remoteControl": "allowed_project_only",
       "projectScopeEnforced": true
@@ -48,6 +51,7 @@
     {
       "caller": "mobile_readonly",
       "listAndWatch": "allowed_project_only",
+      "issueTicket": "allowed_project_only_readonly_ticket",
       "createAndDelete": "403 forbidden",
       "remoteControl": "403 forbidden",
       "projectScopeEnforced": true
@@ -55,6 +59,7 @@
     {
       "caller": "remote_browser",
       "listAndWatch": "existing_auth_scope_only",
+      "issueTicket": "existing_auth_scope_only",
       "createAndDelete": "existing_auth_scope_only",
       "remoteControl": "existing_auth_scope_only",
       "projectScopeEnforced": true

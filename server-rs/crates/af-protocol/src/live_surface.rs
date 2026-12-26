@@ -292,12 +292,15 @@ fn validate_opaque_id(value: &str, field: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err(format!("{field} is required"));
     }
-    if trimmed.len() > LIVE_SURFACE_MAX_ID_LEN {
+    if trimmed != value {
+        return Err(format!("{field} must not have surrounding whitespace"));
+    }
+    if value.len() > LIVE_SURFACE_MAX_ID_LEN {
         return Err(format!(
             "{field} exceeds maximum length of {LIVE_SURFACE_MAX_ID_LEN}"
         ));
     }
-    if !trimmed
+    if !value
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
     {
@@ -404,8 +407,12 @@ pub struct LiveSurfaceTicketResponse {
 
 impl LiveSurfaceTicketResponse {
     pub fn has_dedicated_scope(&self) -> bool {
+        let valid_path =
+            self.ws_path == LIVE_SURFACE_WS_PATH || self.ws_path.starts_with("/ws/live-surface?");
         self.ticket_scope == LIVE_SURFACE_TICKET_SCOPE
-            && self.ws_path.starts_with(LIVE_SURFACE_WS_PATH)
+            && valid_path
+            && !self.ticket.trim().is_empty()
+            && self.ttl_secs > 0
     }
 }
 
@@ -459,6 +466,9 @@ impl LiveSurfaceFrameHeader {
             return Err("invalid frame header magic".to_owned());
         }
         let version = bytes[4];
+        if version != LIVE_SURFACE_FRAME_VERSION {
+            return Err(format!("unsupported frame version: {version}"));
+        }
         let codec = LiveSurfaceFrameCodec::from_byte(bytes[5])
             .ok_or_else(|| format!("unknown frame codec: {}", bytes[5]))?;
         let rotation_deg = u16::from_be_bytes([bytes[6], bytes[7]]);
@@ -502,6 +512,7 @@ pub fn decode_live_surface_frame(bytes: &[u8]) -> Result<(LiveSurfaceFrameHeader
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FramePacer {
+    generation: u64,
     in_flight_seq: Option<u64>,
     latest_queued_seq: Option<u64>,
     dropped_frames: u32,
@@ -510,17 +521,34 @@ pub struct FramePacer {
 impl FramePacer {
     pub const fn new() -> Self {
         Self {
+            generation: 0,
             in_flight_seq: None,
             latest_queued_seq: None,
             dropped_frames: 0,
         }
     }
 
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub const fn dropped_frames(&self) -> u32 {
         self.dropped_frames
     }
 
-    pub fn on_frame(&mut self, seq: u64) -> bool {
+    pub fn reset_generation(&mut self, generation: u64) {
+        self.generation = generation;
+        self.in_flight_seq = None;
+        self.latest_queued_seq = None;
+    }
+
+    pub fn on_frame(&mut self, generation: u64, seq: u64) -> bool {
+        if generation < self.generation {
+            return false;
+        }
+        if generation > self.generation {
+            self.reset_generation(generation);
+        }
         if self.in_flight_seq.is_none() {
             self.in_flight_seq = Some(seq);
             return true;
@@ -531,8 +559,8 @@ impl FramePacer {
         false
     }
 
-    pub fn on_ack(&mut self, ack_seq: u64) -> Option<u64> {
-        if self.in_flight_seq != Some(ack_seq) {
+    pub fn on_ack(&mut self, generation: u64, ack_seq: u64) -> Option<u64> {
+        if generation != self.generation || self.in_flight_seq != Some(ack_seq) {
             return None;
         }
         self.in_flight_seq = None;
@@ -553,10 +581,29 @@ pub struct LiveSurfaceHello {
     pub max_fps: Option<u8>,
 }
 
+impl LiveSurfaceHello {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_opaque_id(&self.surface_id, "surfaceId")?;
+        if self.viewer_mode == LiveSurfaceViewerMode::Unknown {
+            return Err("viewerMode is unsupported".to_owned());
+        }
+        if let Some(fps) = self.max_fps {
+            validate_fps(fps)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LiveSurfaceWatch {
     pub surface_id: String,
+}
+
+impl LiveSurfaceWatch {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_opaque_id(&self.surface_id, "surfaceId")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -596,6 +643,15 @@ pub struct LiveSurfacePause {
     pub reason: Option<LiveSurfacePauseReason>,
 }
 
+impl LiveSurfacePause {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.reason == Some(LiveSurfacePauseReason::Unknown) {
+            return Err("pause reason is unsupported".to_owned());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LiveSurfaceResume {}
@@ -615,6 +671,12 @@ pub struct ControlAcquire {
     pub request_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_epoch: Option<u64>,
+}
+
+impl ControlAcquire {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_opaque_id(&self.request_id, "requestId")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -756,6 +818,22 @@ pub enum LiveSurfaceClientMessage {
     ControlInput(ControlInput),
     #[serde(rename = "close")]
     Close(LiveSurfaceClose),
+}
+
+impl LiveSurfaceClientMessage {
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Hello(msg) => msg.validate(),
+            Self::Watch(msg) => msg.validate(),
+            Self::Configure(msg) => msg.validate(),
+            Self::Pause(msg) => msg.validate(),
+            Self::ControlAcquire(msg) => msg.validate(),
+            Self::ControlInput(msg) => msg.validate(),
+            Self::Resume(_) | Self::FrameAck(_) | Self::ControlRelease(_) | Self::Close(_) => {
+                Ok(())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -981,6 +1059,31 @@ mod tests {
             doc["listResponse"]
         );
 
+        assert_eq!(
+            doc["endpoints"]["list"].as_str(),
+            Some("GET /api/sessions/:sid/live-surfaces")
+        );
+        assert_eq!(
+            doc["endpoints"]["create"].as_str(),
+            Some("POST /api/sessions/:sid/live-surfaces")
+        );
+        assert_eq!(
+            doc["endpoints"]["get"].as_str(),
+            Some("GET /api/live-surfaces/:id")
+        );
+        assert_eq!(
+            doc["endpoints"]["delete"].as_str(),
+            Some("DELETE /api/live-surfaces/:id")
+        );
+        assert_eq!(
+            doc["endpoints"]["ticket"].as_str(),
+            Some("POST /api/live-surfaces/:id/ticket")
+        );
+        assert_eq!(
+            doc["endpoints"]["ws"].as_str(),
+            Some("GET /ws/live-surface?surfaceId=:id&ticket=<ticket>")
+        );
+
         let ticket: LiveSurfaceTicketResponse =
             serde_json::from_value(doc["ticketResponse"].clone()).expect("ticketResponse");
         assert!(ticket.has_dedicated_scope());
@@ -990,12 +1093,25 @@ mod tests {
             doc["ticketResponse"]
         );
 
+        let mut bare_ws_path = ticket.clone();
+        bare_ws_path.ws_path = LIVE_SURFACE_WS_PATH.to_owned();
+        assert!(bare_ws_path.has_dedicated_scope());
+
         let mut reused_ws_ticket = ticket.clone();
         reused_ws_ticket.ticket_scope = "general_ws".to_owned();
         assert!(!reused_ws_ticket.has_dedicated_scope());
-        let mut wrong_path_ticket = ticket;
+        let mut wrong_path_ticket = ticket.clone();
         wrong_path_ticket.ws_path = "/ws".to_owned();
         assert!(!wrong_path_ticket.has_dedicated_scope());
+        let mut prefix_confusion_ticket = ticket.clone();
+        prefix_confusion_ticket.ws_path = "/ws/live-surface-evil".to_owned();
+        assert!(!prefix_confusion_ticket.has_dedicated_scope());
+        let mut empty_ticket = ticket.clone();
+        empty_ticket.ticket = "   ".to_owned();
+        assert!(!empty_ticket.has_dedicated_scope());
+        let mut zero_ttl_ticket = ticket;
+        zero_ttl_ticket.ttl_secs = 0;
+        assert!(!zero_ttl_ticket.has_dedicated_scope());
     }
 
     #[test]
@@ -1012,19 +1128,51 @@ mod tests {
         {
             let msg: LiveSurfaceClientMessage =
                 serde_json::from_value(case["message"].clone()).expect("valid client message");
-            match &msg {
-                LiveSurfaceClientMessage::Configure(cfg) => cfg.validate().expect("cfg valid"),
-                LiveSurfaceClientMessage::ControlInput(input) => {
-                    input.validate().expect("input valid")
-                }
-                _ => {}
-            }
+            msg.validate().expect("client message valid");
             let roundtrip = serde_json::to_value(&msg).expect("serialize client message");
             assert_eq!(
                 roundtrip,
                 case["message"],
                 "roundtrip mismatch for {}",
                 case["name"].as_str().unwrap_or("unnamed")
+            );
+        }
+
+        for invalid_msg in [
+            LiveSurfaceClientMessage::Hello(LiveSurfaceHello {
+                surface_id: "surf-1".to_owned(),
+                viewer_mode: LiveSurfaceViewerMode::Unknown,
+                max_fps: Some(15),
+            }),
+            LiveSurfaceClientMessage::Hello(LiveSurfaceHello {
+                surface_id: " surf-1\n".to_owned(),
+                viewer_mode: LiveSurfaceViewerMode::Pip,
+                max_fps: Some(15),
+            }),
+            LiveSurfaceClientMessage::Hello(LiveSurfaceHello {
+                surface_id: "surf-1".to_owned(),
+                viewer_mode: LiveSurfaceViewerMode::Pip,
+                max_fps: Some(0),
+            }),
+            LiveSurfaceClientMessage::Hello(LiveSurfaceHello {
+                surface_id: "surf-1".to_owned(),
+                viewer_mode: LiveSurfaceViewerMode::Pip,
+                max_fps: Some(LIVE_SURFACE_MAX_FPS + 1),
+            }),
+            LiveSurfaceClientMessage::Watch(LiveSurfaceWatch {
+                surface_id: "surf-1 ".to_owned(),
+            }),
+            LiveSurfaceClientMessage::Pause(LiveSurfacePause {
+                reason: Some(LiveSurfacePauseReason::Unknown),
+            }),
+            LiveSurfaceClientMessage::ControlAcquire(ControlAcquire {
+                request_id: " ".to_owned(),
+                expected_epoch: None,
+            }),
+        ] {
+            assert!(
+                invalid_msg.validate().is_err(),
+                "expected validate() failure for {invalid_msg:?}"
             );
         }
 
@@ -1170,17 +1318,21 @@ mod tests {
         );
         let mut pacer = FramePacer::new();
         for step in bp["sequence"].as_array().expect("sequence") {
+            let generation = step["generation"].as_u64().expect("generation");
             match step["op"].as_str().expect("op") {
                 "frame" => {
                     let seq = step["seq"].as_u64().expect("seq");
                     assert_eq!(
-                        pacer.on_frame(seq),
+                        pacer.on_frame(generation, seq),
                         step["expectSend"].as_bool().expect("expectSend")
                     );
                 }
                 "ack" => {
                     let seq = step["seq"].as_u64().expect("seq");
-                    assert_eq!(pacer.on_ack(seq), step["expectFlushSeq"].as_u64());
+                    assert_eq!(
+                        pacer.on_ack(generation, seq),
+                        step["expectFlushSeq"].as_u64()
+                    );
                 }
                 other => panic!("unexpected op {other}"),
             }
@@ -1191,6 +1343,11 @@ mod tests {
                     .expect("expectDroppedTotal")
             );
         }
+        assert_eq!(pacer.generation(), 2);
+        assert!(!pacer.on_frame(1, 999));
+        pacer.reset_generation(3);
+        assert_eq!(pacer.generation(), 3);
+        assert!(pacer.on_frame(3, 1));
     }
 
     #[test]
@@ -1229,6 +1386,10 @@ mod tests {
             Some(u64::from(LIVE_SURFACE_MOBILE_MAX_OPEN_DEVICES))
         );
         assert_eq!(
+            doc["mobileSingleSurfaceConstraint"]["switchingPolicy"].as_str(),
+            Some("replace_or_pause_previous")
+        );
+        assert_eq!(
             doc["otherProjectLocalServerOpensInSystemBrowser"].as_bool(),
             Some(true)
         );
@@ -1238,13 +1399,48 @@ mod tests {
 
         let callers = doc["callerMatrix"].as_array().expect("callerMatrix");
         assert_eq!(callers.len(), 5);
-        let readonly = callers
-            .iter()
-            .find(|c| c["caller"].as_str() == Some("mobile_readonly"))
-            .expect("mobile_readonly row");
-        assert_eq!(readonly["remoteControl"].as_str(), Some("403 forbidden"));
-        assert_eq!(readonly["createAndDelete"].as_str(), Some("403 forbidden"));
-        assert_eq!(readonly["projectScopeEnforced"].as_bool(), Some(true));
+        for (name, list_watch, issue_ticket, create_del, remote_ctrl, scope_enforced) in [
+            ("local_owner", "allow", "allow", "allow", "allow", false),
+            ("ssh_attach", "allow", "allow", "allow", "allow", false),
+            (
+                "mobile_standard",
+                "allowed_project_only",
+                "allowed_project_only",
+                "allowed_project_only",
+                "allowed_project_only",
+                true,
+            ),
+            (
+                "mobile_readonly",
+                "allowed_project_only",
+                "allowed_project_only_readonly_ticket",
+                "403 forbidden",
+                "403 forbidden",
+                true,
+            ),
+            (
+                "remote_browser",
+                "existing_auth_scope_only",
+                "existing_auth_scope_only",
+                "existing_auth_scope_only",
+                "existing_auth_scope_only",
+                true,
+            ),
+        ] {
+            let row = callers
+                .iter()
+                .find(|c| c["caller"].as_str() == Some(name))
+                .unwrap_or_else(|| panic!("missing caller row {name}"));
+            assert_eq!(row["listAndWatch"].as_str(), Some(list_watch), "{name}");
+            assert_eq!(row["issueTicket"].as_str(), Some(issue_ticket), "{name}");
+            assert_eq!(row["createAndDelete"].as_str(), Some(create_del), "{name}");
+            assert_eq!(row["remoteControl"].as_str(), Some(remote_ctrl), "{name}");
+            assert_eq!(
+                row["projectScopeEnforced"].as_bool(),
+                Some(scope_enforced),
+                "{name}"
+            );
+        }
 
         assert_eq!(
             doc["mobileReadonlyControlForbiddenResponse"]["status"].as_u64(),
@@ -1307,6 +1503,34 @@ mod tests {
                 case["name"].as_str().unwrap_or("unnamed")
             );
         }
+
+        let mut v2_unknown_codec = [0u8; LIVE_SURFACE_FRAME_HEADER_LEN];
+        v2_unknown_codec[0..4].copy_from_slice(&LIVE_SURFACE_FRAME_MAGIC);
+        v2_unknown_codec[4] = 2;
+        v2_unknown_codec[5] = 0x7f;
+        let version_err =
+            LiveSurfaceFrameHeader::decode(&v2_unknown_codec).expect_err("version rejected first");
+        assert!(
+            version_err.contains("unsupported frame version"),
+            "unexpected error: {version_err}"
+        );
+
+        let valid_hdr = LiveSurfaceFrameHeader {
+            version: LIVE_SURFACE_FRAME_VERSION,
+            codec: LiveSurfaceFrameCodec::Jpeg,
+            rotation_deg: 0,
+            generation: 1,
+            frame_seq: 1,
+            timestamp_ms: 1,
+            width: 10,
+            height: 10,
+        };
+        let mut oversized = valid_hdr.encode().expect("encode valid header").to_vec();
+        oversized.resize(
+            LIVE_SURFACE_FRAME_HEADER_LEN + LIVE_SURFACE_MAX_FRAME_BYTES + 1,
+            0,
+        );
+        assert!(decode_live_surface_frame(&oversized).is_err());
     }
 
     #[test]

@@ -9,7 +9,8 @@
     "create": "POST /api/sessions/:sid/live-surfaces",
     "get": "GET /api/live-surfaces/:id",
     "delete": "DELETE /api/live-surfaces/:id",
-    "ws": "GET /ws/live-surface?surfaceId=:id"
+    "ticket": "POST /api/live-surfaces/:id/ticket",
+    "ws": "GET /ws/live-surface?surfaceId=:id&ticket=<ticket>"
   },
   "createValid": [
     {

@@ -78,14 +78,19 @@
     "maxInFlightFramesPerViewer": 1,
     "idleCaptureStopMs": 2000,
     "sequence": [
-      { "op": "frame", "seq": 1, "expectSend": true, "expectDroppedTotal": 0 },
-      { "op": "frame", "seq": 2, "expectSend": false, "expectDroppedTotal": 0 },
-      { "op": "frame", "seq": 3, "expectSend": false, "expectDroppedTotal": 1 },
-      { "op": "frame", "seq": 4, "expectSend": false, "expectDroppedTotal": 2 },
-      { "op": "ack", "seq": 99, "expectFlushSeq": null, "expectDroppedTotal": 2 },
-      { "op": "ack", "seq": 1, "expectFlushSeq": 4, "expectDroppedTotal": 2 },
-      { "op": "ack", "seq": 4, "expectFlushSeq": null, "expectDroppedTotal": 2 },
-      { "op": "frame", "seq": 5, "expectSend": true, "expectDroppedTotal": 2 }
+      { "op": "frame", "generation": 1, "seq": 1, "expectSend": true, "expectDroppedTotal": 0 },
+      { "op": "frame", "generation": 1, "seq": 2, "expectSend": false, "expectDroppedTotal": 0 },
+      { "op": "frame", "generation": 1, "seq": 3, "expectSend": false, "expectDroppedTotal": 1 },
+      { "op": "frame", "generation": 1, "seq": 4, "expectSend": false, "expectDroppedTotal": 2 },
+      { "op": "ack", "generation": 1, "seq": 99, "expectFlushSeq": null, "expectDroppedTotal": 2 },
+      { "op": "ack", "generation": 1, "seq": 1, "expectFlushSeq": 4, "expectDroppedTotal": 2 },
+      { "op": "ack", "generation": 1, "seq": 4, "expectFlushSeq": null, "expectDroppedTotal": 2 },
+      { "op": "frame", "generation": 1, "seq": 5, "expectSend": true, "expectDroppedTotal": 2 },
+      { "op": "frame", "generation": 2, "seq": 1, "expectSend": true, "expectDroppedTotal": 2 },
+      { "op": "ack", "generation": 1, "seq": 5, "expectFlushSeq": null, "expectDroppedTotal": 2 },
+      { "op": "frame", "generation": 2, "seq": 2, "expectSend": false, "expectDroppedTotal": 2 },
+      { "op": "ack", "generation": 1, "seq": 1, "expectFlushSeq": null, "expectDroppedTotal": 2 },
+      { "op": "ack", "generation": 2, "seq": 1, "expectFlushSeq": 2, "expectDroppedTotal": 2 }
     ]
   }
 }

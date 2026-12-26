@@ -17,7 +17,7 @@
 
 | 파일 | 검증 대상 |
 |---|---|
-| `01-rest-and-ticket.json` | 세션별 live-surface 목록·생성·조회·삭제 REST DTO, 전용 WS 티켓(`ticketScope: "live_surface"`), `/ws/browser` 하위 호환, 다른 프로젝트 서버 브라우저 열기 정책 |
+| `01-rest-and-ticket.json` | 세션별 live-surface 목록·생성·조회·삭제·티켓 발급(`POST /api/live-surfaces/:id/ticket`) REST DTO, 전용 WS 쿼리 전달(`GET /ws/live-surface?surfaceId=:id&ticket=<ticket>`, `ticketScope: "live_surface"`), `/ws/browser` 하위 호환, 다른 프로젝트 서버 브라우저 열기 정책 |
 | `02-ws-control-and-input.json` | C→S 메시지(`hello`, `watch`, `configure`, `pause`, `resume`, `frame.ack`, `control.claim`, `control.release`, `input`, `close`), S→C 이벤트(`ready`, `state`, `control.changed`, `geometry`, `input.ack`, `error`, `ended`), 잘못된 좌표·조합 중·초과 텍스트 거절 |
 | `03-states-and-fencing.json` | 표면 종류(`android`, `ios`, `chrome`), 뷰어 모드(`pip`, `docked`, `expanded`, `mobile_single`), 상태 전이, `controlEpoch` 펜싱(`None` 거절 포함), `frame.ack` 백프레셔 시퀀스 |
 | `04-access-control-and-capabilities.json` | 기능 표지 5종(`live.surface`, `live.android`, `live.ios`, `live.chrome`, `live.remote_control`), 호출자 권한 표(`mobile:readonly` `403 forbidden`), 티켓 비재사용, 모바일 단일 화면 제한, 민감 화면 차단 |
