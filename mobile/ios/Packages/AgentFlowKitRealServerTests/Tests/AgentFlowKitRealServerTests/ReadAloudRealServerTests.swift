@@ -30,16 +30,8 @@ private final class RealReadAloudDriver: SpeechSynthesizerDriver {
     }
 }
 
-@MainActor
-@Observable
-private final class RealBotFeed {
-    var conversationId: String?
-    var messages: [BotChatMessage] = []
-    var loads = 0
-}
-
 private struct RealBotFeedScreen: View {
-    let feed: RealBotFeed
+    let store: BotsStore
     let botId: String
 
     var body: some View {
@@ -47,9 +39,9 @@ private struct RealBotFeedScreen: View {
             botId: botId,
             botName: "읽기 도우미",
             runId: nil,
-            activeConversationId: feed.conversationId,
-            chatMessages: feed.messages,
-            chatLoads: feed.loads,
+            activeConversationId: store.state.chatConversationIdByBotId[botId],
+            chatMessages: store.state.chatMessagesByBotId[botId] ?? [],
+            chatLoads: store.state.chatLoadsByBotId[botId] ?? 0,
             hasPendingApproval: false,
             onSendPrompt: { _, _, _, _ in },
             onSubmitForm: { _, _ in },
@@ -332,34 +324,67 @@ final class ReadAloudRealServerTests: XCTestCase {
             let conversationId = try XCTUnwrap(first.conversationId)
             var thread = try await finished(repository, botId: botId, conversationId: conversationId, count: 1)
 
-            let feed = RealBotFeed()
-            feed.conversationId = conversationId
+            let store = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { effect, dispatch in
+                guard case .fetchBotMessages(let targetBotId, let targetConversationId, let generation) = effect else { return }
+                Task { @MainActor in
+                    do {
+                        let fetched = try await repository.fetchBotMessages(
+                            botId: targetBotId,
+                            conversationId: targetConversationId
+                        )
+                        dispatch(.botMessagesLoaded(
+                            botId: targetBotId,
+                            requestedConversationId: targetConversationId,
+                            generation: generation,
+                            thread: fetched
+                        ))
+                    } catch {
+                        dispatch(.botMessagesFailed(
+                            botId: targetBotId,
+                            requestedConversationId: targetConversationId,
+                            generation: generation,
+                            message: error.localizedDescription
+                        ))
+                    }
+                }
+            }
+            store.send(.selectBotConversation(botId: botId, conversationId: conversationId))
             let driver = RealReadAloudDriver()
-            let screen = try hosted(RealBotFeedScreen(feed: feed, botId: botId), driver)
+            let screen = try hosted(RealBotFeedScreen(store: store, botId: botId), driver)
             defer { screen.close() }
             try await Task.sleep(for: .milliseconds(300))
             screen.settle()
-            feed.messages = thread.messages
-            feed.loads += 1
+            let initialLoads = store.state.chatLoadsByBotId[botId] ?? 0
+            store.send(.loadBotMessages(botId: botId, conversationId: conversationId))
+            try await wait("첫 봇 대화 목록") {
+                screen.settle()
+                return (store.state.chatLoadsByBotId[botId] ?? 0) > initialLoads
+            }
             try await Task.sleep(for: .milliseconds(300))
             screen.settle()
             XCTAssertEqual(driver.spoken, [])
 
             _ = try await send(repository, botId: botId, prompt: "둘째 지시", conversationId: conversationId)
-            feed.messages = try await repository.fetchBotMessages(botId: botId, conversationId: conversationId).messages
-            feed.loads += 1
-            try await Task.sleep(for: .milliseconds(100))
-            screen.settle()
+            let midLoads = store.state.chatLoadsByBotId[botId] ?? 0
+            store.send(.loadBotMessages(botId: botId, conversationId: conversationId))
+            try await wait("중간 봇 대화 목록") {
+                screen.settle()
+                return (store.state.chatLoadsByBotId[botId] ?? 0) > midLoads
+            }
             thread = try await finished(repository, botId: botId, conversationId: conversationId, count: 2)
-            feed.messages = thread.messages
-            feed.loads += 1
+            let doneLoads = store.state.chatLoadsByBotId[botId] ?? 0
+            store.send(.loadBotMessages(botId: botId, conversationId: conversationId))
             try await wait("봇 답을 읽음") {
                 screen.settle()
-                return !driver.spoken.isEmpty
+                return (store.state.chatLoadsByBotId[botId] ?? 0) > doneLoads && !driver.spoken.isEmpty
             }
             XCTAssertEqual(driver.spoken, [Self.spoken])
-            feed.messages = try await repository.fetchBotMessages(botId: botId, conversationId: conversationId).messages
-            feed.loads += 1
+            let repeatLoads = store.state.chatLoadsByBotId[botId] ?? 0
+            store.send(.loadBotMessages(botId: botId, conversationId: conversationId))
+            try await wait("중복 봇 대화 목록") {
+                screen.settle()
+                return (store.state.chatLoadsByBotId[botId] ?? 0) > repeatLoads
+            }
             try await Task.sleep(for: .milliseconds(300))
             screen.settle()
             XCTAssertEqual(driver.spoken.count, 1)

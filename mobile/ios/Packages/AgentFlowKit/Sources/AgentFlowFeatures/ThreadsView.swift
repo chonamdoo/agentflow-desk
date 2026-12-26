@@ -1518,7 +1518,7 @@ public struct BotLiveRunView: View {
         }
         .modifier(ReadFinishedAnswers(moment: .bot(
             hostId: hostId, botId: botId, conversationId: activeConversationId, messages: chatMessages,
-            loads: chatLoads, stopped: isConversationStopInProgress
+            loads: chatLoads, stopped: isConversationStopInProgress, resync: state.botResyncRevision
         )))
         .task(id: state.botChatRevision) {
             guard state.botChatRevision > 0 else { return }

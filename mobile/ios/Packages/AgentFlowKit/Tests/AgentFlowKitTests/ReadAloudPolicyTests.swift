@@ -135,4 +135,39 @@ final class ReadAloudPolicyTests: XCTestCase {
         XCTAssertGreaterThan(long.count, 5_000)
         XCTAssertEqual(ReadAloudText.spoken(long), long)
     }
+
+    func testNestedFencedIndentedAndPreCodeBlocksAreNotSpoken() {
+        let nested = "앞이에요.\n````markdown\n```kotlin\nval secret = 1\n```\n````\n뒤예요."
+        XCTAssertEqual(ReadAloudText.spoken(nested), "앞이에요. 뒤예요.")
+
+        let nestedTilde = "앞이에요.\n~~~~~\n~~~\nsecret\n~~~\n~~~~~\n뒤예요."
+        XCTAssertEqual(ReadAloudText.spoken(nestedTilde), "앞이에요. 뒤예요.")
+
+        let indented = "앞이에요.\n    let secret = 1\n\tlet secret2 = 2\n뒤예요."
+        XCTAssertEqual(ReadAloudText.spoken(indented), "앞이에요. 뒤예요.")
+
+        let nestedList = "앞이에요.\n- 항목\n    - 하위 항목"
+        XCTAssertEqual(ReadAloudText.spoken(nestedList), "앞이에요. 항목 하위 항목")
+
+        let preCode = "앞이에요.\n<pre><code class=\"swift\">\nlet secret = 1\n</code></pre>\n뒤예요."
+        XCTAssertEqual(ReadAloudText.spoken(preCode), "앞이에요. 뒤예요.")
+
+        let unclosedPre = "앞이에요.\n<pre><code>let secret = 1"
+        XCTAssertEqual(ReadAloudText.spoken(unclosedPre), "앞이에요.")
+
+        let inlineFence = "앞이에요. ```val secret = 1``` 뒤예요."
+        XCTAssertEqual(ReadAloudText.spoken(inlineFence), "앞이에요. 뒤예요.")
+    }
+
+    func testAnswersLoadedAfterReconnectResyncAreNotRead() {
+        var answers = opened([old])
+        XCTAssertEqual(answers.next(loaded: true, loads: 1, resync: 1, answers: [old]), [])
+        XCTAssertEqual(answers.next(loaded: true, loads: 2, resync: 1, answers: [old, new]), [])
+        XCTAssertEqual(answers.next(loaded: true, loads: 3, resync: 1, answers: [old, new, next]), [next])
+
+        var coalesced = opened([old])
+        XCTAssertEqual(coalesced.next(loaded: true, loads: 2, resync: 1, answers: [old, new]), [])
+        XCTAssertEqual(coalesced.next(loaded: true, loads: 3, resync: 1, answers: [old, new, next]), [])
+        XCTAssertEqual(coalesced.next(loaded: true, loads: 4, resync: 1, answers: [old, new, next, SpokenAnswer(id: "a4", markdown: "넷째 답")]), [SpokenAnswer(id: "a4", markdown: "넷째 답")])
+    }
 }

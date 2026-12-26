@@ -28,6 +28,7 @@ struct ReadAloudMoment: Equatable {
     let loaded: Bool
     let loads: Int
     let stopped: Bool
+    let resync: Int
     let answers: [SpokenAnswer]
 
     static func bot(
@@ -36,13 +37,15 @@ struct ReadAloudMoment: Equatable {
         conversationId: String?,
         messages: [BotChatMessage],
         loads: Int,
-        stopped: Bool
+        stopped: Bool,
+        resync: Int = 0
     ) -> ReadAloudMoment {
         ReadAloudMoment(
             conversation: conversationId.map { "\(hostId ?? "")/\(botId)/\($0)" },
             loaded: conversationId != nil,
             loads: loads,
             stopped: stopped,
+            resync: resync,
             answers: SpokenAnswer.all(in: messages)
         )
     }
@@ -53,6 +56,7 @@ struct ReadAloudMoment: Equatable {
             loaded: state.sessionId == sessionId,
             loads: state.loads,
             stopped: state.isInterrupting,
+            resync: 0,
             answers: SpokenAnswer.all(in: state.messages)
         )
     }
@@ -106,6 +110,7 @@ struct ReadFinishedAnswers: ViewModifier {
             loaded: moment.loaded,
             loads: moment.loads,
             stopped: moment.stopped,
+            resync: moment.resync,
             answers: moment.answers
         )
         guard !finished.isEmpty, DevicePreferences.readAloud(defaults),
