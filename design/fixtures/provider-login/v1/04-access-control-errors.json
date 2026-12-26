@@ -1,0 +1,74 @@
+{
+  "schema": 1,
+  "callerMatrix": [
+    {
+      "caller": "local_owner",
+      "loginStart": "allow",
+      "loginStatus": "allow",
+      "loginCancel": "allow",
+      "accountManage": "allow",
+      "manualConversationSwitch": "allow",
+      "mirrorAuthUrlOrCode": false
+    },
+    {
+      "caller": "ssh_attach",
+      "loginStart": "host_terminal_or_official_only",
+      "loginStatus": "allow",
+      "loginCancel": "allow",
+      "accountManage": "allow",
+      "manualConversationSwitch": "allow",
+      "mirrorAuthUrlOrCode": false
+    },
+    {
+      "caller": "mobile_standard",
+      "loginStart": "403 forbidden",
+      "loginStatus": "403 forbidden",
+      "loginCancel": "403 forbidden",
+      "accountManage": "403 forbidden",
+      "manualConversationSwitch": "conditional_allowed_project_and_owner_setting",
+      "mirrorAuthUrlOrCode": false
+    },
+    {
+      "caller": "mobile_readonly",
+      "loginStart": "403 forbidden",
+      "loginStatus": "403 forbidden",
+      "loginCancel": "403 forbidden",
+      "accountManage": "403 forbidden",
+      "manualConversationSwitch": "403 forbidden",
+      "mirrorAuthUrlOrCode": false
+    },
+    {
+      "caller": "remote_browser",
+      "loginStart": "403 forbidden",
+      "loginStatus": "403 forbidden",
+      "loginCancel": "403 forbidden",
+      "accountManage": "403 forbidden",
+      "manualConversationSwitch": "existing_auth_scope_only",
+      "mirrorAuthUrlOrCode": false
+    }
+  ],
+  "mobileLoginForbiddenResponse": {
+    "status": 403,
+    "body": {
+      "error": {
+        "code": "forbidden",
+        "message": "Provider login must be started on the host machine."
+      }
+    }
+  },
+  "accountErrorCodes": [
+    { "status": 409, "code": "account_auto_switch_forbidden", "appliesTo": "all_current_and_future_providers" },
+    { "status": 409, "code": "account_switch_retry_transfer_forbidden", "appliesTo": "all_current_and_future_providers" },
+    { "status": 409, "code": "account_switch_new_session_required", "appliesTo": "all_current_and_future_providers" },
+    { "status": 409, "code": "account_selection_required", "appliesTo": "all_current_and_future_providers" },
+    { "status": 409, "code": "account_unavailable", "appliesTo": "all_current_and_future_providers" },
+    { "status": 409, "code": "account_identity_unverified", "appliesTo": "all_current_and_future_providers" },
+    { "status": 409, "code": "account_login_required", "appliesTo": "all_current_and_future_providers" },
+    { "status": 409, "code": "account_multi_login_unsupported", "appliesTo": "all_current_and_future_providers" },
+    { "status": 409, "code": "account_concurrent_unsupported", "appliesTo": "all_current_and_future_providers" },
+    { "status": 409, "code": "account_logout_unsupported", "appliesTo": "all_current_and_future_providers" },
+    { "status": 409, "code": "account_switch_blocked", "appliesTo": "all_current_and_future_providers" },
+    { "status": 403, "code": "owner_required", "appliesTo": "all_current_and_future_providers" },
+    { "status": 403, "code": "mobile_account_switch_forbidden", "appliesTo": "all_current_and_future_providers" }
+  ]
+}
