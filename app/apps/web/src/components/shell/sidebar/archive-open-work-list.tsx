@@ -243,26 +243,18 @@ export function ArchiveSessionDialog({
         : s,
     );
     void queryClient.invalidateQueries({ queryKey: snapshotKey });
-    if (archived.worktree.status === "none" || archived.worktree.status === "removed") {
-      toast.success(
-        t("sidebar.archiveChatDone"),
-        projectId
-          ? {
-              action: {
-                label: t("sidebar.openArchive"),
-                onClick: () =>
-                  void navigate({
-                    to: "/projects/$projectId",
-                    params: { projectId },
-                    search: { tab: "work", archived: true },
-                  }),
-              },
-            }
-          : undefined,
-      );
-      return;
-    }
     announceArchive(archived, {
+      archiveDone: {
+        title: t("sidebar.archiveChatDone"),
+        openArchive: projectId
+          ? () =>
+              void navigate({
+                to: "/projects/$projectId",
+                params: { projectId },
+                search: { tab: "work", archived: true },
+              })
+          : undefined,
+      },
       undo: () => {
         if (isClientDisconnected()) {
           toast.error(offlineActionErrorMessage());

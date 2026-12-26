@@ -745,10 +745,66 @@ describe("archive and project removal with open work tasks (#2778)", () => {
             action: expect.objectContaining({
               label: expect.stringMatching(/보관함 열기|Open the archive/),
             }),
+            cancel: expect.objectContaining({
+              label: "Undo",
+            }),
           }),
         );
       });
       first.unmount();
+      successSpy.mockClear();
+
+      const removedClient = await createWorkTasksClient();
+      const removedSession: Session = {
+        ...removedClient.baseSession,
+        id: "proj-archive-removed-toast",
+        role: "agent",
+        title: "Removed worktree chat",
+        status: "idle",
+        archivedAt: null,
+      };
+      const removedSnapshot = { ...removedClient.snapshot, sessions: [removedSession] };
+      removedClient.client.getSnapshot = vi.fn().mockResolvedValue(removedSnapshot);
+      removedClient.client.getSessionWorkTasks = vi.fn().mockResolvedValue(null);
+      removedClient.client.archiveSession = vi.fn(async () => ({
+        session: { ...removedSession, archivedAt: new Date().toISOString() },
+        worktree: { status: "removed" as const, message: "Clean tree removed" },
+      }));
+      const removedView = renderWithClient(
+        <ArchiveSessionDialog
+          sessionId={removedSession.id}
+          projectId={removedClient.project.id}
+          title={removedSession.title ?? removedSession.purpose}
+          session={removedSession}
+          open
+          onOpenChange={() => undefined}
+        />,
+        removedClient.client,
+        { withRouter: true },
+      );
+      removedView.queryClient.setQueryData(snapshotKey, removedSnapshot);
+      const removedConfirmBtn = (await screen.findByTestId(
+        "confirm-task-delete-btn",
+      )) as HTMLButtonElement;
+      await waitFor(() => {
+        expect(removedConfirmBtn.disabled).toBe(false);
+      });
+      fireEvent.click(removedConfirmBtn);
+      await waitFor(() => {
+        expect(successSpy).toHaveBeenCalledWith(
+          expect.stringMatching(/대화를 보관했어요|Chat archived/),
+          expect.objectContaining({
+            description: "Session archived and its worktree removed · Clean tree removed",
+            action: expect.objectContaining({
+              label: expect.stringMatching(/보관함 열기|Open the archive/),
+            }),
+            cancel: expect.objectContaining({
+              label: "Undo",
+            }),
+          }),
+        );
+      });
+      removedView.unmount();
       successSpy.mockClear();
 
       const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -790,7 +846,11 @@ describe("archive and project removal with open work tasks (#2778)", () => {
       await waitFor(() => {
         expect(successSpy).toHaveBeenCalledWith(
           expect.stringMatching(/대화를 보관했어요|Chat archived/),
-          undefined,
+          expect.objectContaining({
+            action: expect.objectContaining({
+              label: "Undo",
+            }),
+          }),
         );
       });
       await waitFor(() => {
