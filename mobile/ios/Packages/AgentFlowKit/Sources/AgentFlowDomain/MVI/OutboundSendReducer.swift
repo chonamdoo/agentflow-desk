@@ -105,7 +105,7 @@ enum OutboundSendReducer {
                 effects += started.effects
             } else {
                 state.outboundSends[id] = nil
-                state.refusals[id] = refusal
+                state.setRefusal(refusal, for: id)
                 state.decisionErrors[id] = "다른 기기에서 이미 처리됐을 수 있어요. 목록을 새로 고쳐 상태를 확인해 주세요."
                 state.refusalBanner = "[\(refusal.code)] \(refusal.message)"
             }
@@ -126,7 +126,7 @@ enum OutboundSendReducer {
         var next = state
         next.outboundSendAttempt += 1
         next.decisionErrors[approval.id] = nil
-        next.refusals[approval.id] = nil
+        next.setRefusal(nil, for: approval.id)
         next.outboundSends[approval.id] = OutboundSendCard(
             approval: approval, phase: .sending, attempt: next.outboundSendAttempt, isCheck: isCheck
         )

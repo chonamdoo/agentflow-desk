@@ -320,6 +320,8 @@ public enum UserFacingCopy {
             return "스크립트가 든 스킬은 승인한 뒤에만 쓸 수 있어요."
         case "capability_unavailable":
             return koreanFallback(fallback) ?? "현재 서버에서 이 기능을 지원하지 않습니다."
+        case "not_accepted":
+            return koreanFallback(fallback) ?? "요청이 접수되지 않았습니다. 상태를 다시 확인해 주세요."
         default:
             if let message = koreanFallback(fallback) { return message }
             let cleanCode = code.trimmingCharacters(in: .whitespacesAndNewlines)

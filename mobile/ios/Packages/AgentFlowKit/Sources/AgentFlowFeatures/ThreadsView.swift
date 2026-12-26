@@ -1102,7 +1102,7 @@ public struct BotLiveRunView: View {
             isRunning: state.isRunning
         )
         let badge = Self.headerBadge(for: header.card, isKnownBot: botSummary != nil)
-        let connection = Self.connection(state.connectionStatus)
+        let connection = Self.connection(state.connectionStatus, hasAttemptedConnect: viewModel.hasAttemptedConnect)
         let transcript = ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 HStack(spacing: AgentFlowSpace.u3) {
@@ -2156,12 +2156,15 @@ public struct BotLiveRunView: View {
         }
     }
 
-    nonisolated static func connection(_ status: AgUiStreamConnectionStatus) -> ConversationConnection {
+    nonisolated static func connection(
+        _ status: AgUiStreamConnectionStatus,
+        hasAttemptedConnect: Bool = true
+    ) -> ConversationConnection {
         switch status {
         case .connected: return .connected
         case .connecting: return .connecting
         case .reconnecting: return .reconnecting
-        case .disconnected: return .disconnected(reason: nil)
+        case .disconnected: return hasAttemptedConnect ? .disconnected(reason: nil) : .connecting
         case .failed(let message):
             return .disconnected(
                 reason: UserFacingCopy.sanitizeRawMessageKo(message, defaultMessage: "서버가 이 대화를 열지 않았습니다.")

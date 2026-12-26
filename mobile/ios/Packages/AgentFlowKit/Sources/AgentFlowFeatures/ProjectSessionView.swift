@@ -191,6 +191,27 @@ public struct ProjectSessionView: View {
         return "지금 연결 상태나 권한에서는 곁가지 질문을 시작할 수 없어요."
     }
 
+    nonisolated public static func sideChatBanner(
+        unavailableMessage: String?,
+        sideChatError: String?
+    ) -> (title: String, detail: String, identifier: String?)? {
+        if let unavailableMessage {
+            return (
+                title: "곁가지 질문을 시작할 수 없어요",
+                detail: unavailableMessage,
+                identifier: "session-side-chat-unavailable"
+            )
+        }
+        if let sideChatError {
+            return (
+                title: "곁가지 질문을 보내지 못했어요",
+                detail: sideChatError,
+                identifier: nil
+            )
+        }
+        return nil
+    }
+
     private struct SideChatTarget: Identifiable {
         let id = UUID()
         let turnId: String?
@@ -1633,11 +1654,13 @@ public struct ProjectSessionView: View {
             )
         return NavigationStack {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                if let sideChatError {
-                    RefusalNoticeBanner(title: "곁가지 질문을 보내지 못했어요", detail: sideChatError)
-                } else if let unavailableMessage {
-                    RefusalNoticeBanner(title: "곁가지 질문을 시작할 수 없어요", detail: unavailableMessage)
-                        .accessibilityIdentifier("session-side-chat-unavailable")
+                if let banner = Self.sideChatBanner(unavailableMessage: unavailableMessage, sideChatError: sideChatError) {
+                    if let identifier = banner.identifier {
+                        RefusalNoticeBanner(title: banner.title, detail: banner.detail)
+                            .accessibilityIdentifier(identifier)
+                    } else {
+                        RefusalNoticeBanner(title: banner.title, detail: banner.detail)
+                    }
                 }
                 Text("원본 대화 흐름은 그대로 두고 곁에서 따로 질문해요.")
                     .font(AgentFlowFont.xxs)

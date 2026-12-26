@@ -26,11 +26,20 @@ public struct HostModeBannerView: View {
                 NaraNote(
                     message: "재개 대기 · 재부팅 뒤 멈춰 있습니다",
                     reason: "조회와 승인은 지금도 됩니다. 자동 실행만 멈춰 있습니다.",
-                    tone: .neutral,
-                    actionTitle: state.canShowResumeButton ? (state.isResuming ? "재개 중…" : "재개") : "보기",
-                    actionIdentifier: state.canShowResumeButton ? "host-boot-hold-resume-button" : "host-boot-hold-detail-button",
-                    onAction: state.canShowResumeButton ? onResume : onOpenDetail
-                )
+                    tone: .neutral
+                ) {
+                    if state.canShowResumeButton {
+                        Button(state.isResuming ? "재개 중…" : "재개", action: onResume)
+                            .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
+                            .fixedSize()
+                            .accessibilityIdentifier("host-boot-hold-resume-button")
+                    } else {
+                        Button("보기", action: onOpenDetail)
+                            .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
+                            .fixedSize()
+                            .accessibilityIdentifier("host-boot-hold-detail-button")
+                    }
+                }
                 .disabled(state.isResuming)
                 if state.canShowResumeButton {
                     Button(action: onOpenDetail) {
@@ -59,11 +68,13 @@ public struct HostModeBannerView: View {
             NaraNote(
                 message: "데스크톱만 끊겼습니다 · 폰·QA 노드 연결됨",
                 reason: "VM과 돌던 작업은 계속됩니다. 승인도 지금 됩니다.",
-                tone: .offline,
-                actionTitle: "보기",
-                actionIdentifier: "host-remote-alive-banner",
-                onAction: onOpenDetail
-            )
+                tone: .offline
+            ) {
+                Button("보기", action: onOpenDetail)
+                    .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
+                    .fixedSize()
+                    .accessibilityIdentifier("host-remote-alive-banner")
+            }
             .padding(.horizontal, AgentFlowSpace.u3)
             .padding(.vertical, AgentFlowSpace.u1_5)
         }

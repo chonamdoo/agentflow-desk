@@ -304,6 +304,26 @@ final class StoppedRunTests: XCTestCase {
         XCTAssertEqual(korean.cancel, "실행 취소")
         XCTAssertEqual(english.notice, "This run stopped when it was moved to another computer or restored from a backup. To continue, ask the bot again.")
         XCTAssertEqual(english.cancel, "Cancel run")
+
+        let rawNotAcceptedKo = StoppedRunCard.refusalDetail(
+            ApprovalRefusal(code: "not_accepted", message: "not_accepted"),
+            english: false
+        )
+        XCTAssertFalse(rawNotAcceptedKo.contains("not_accepted"))
+        XCTAssertTrue(UserFacingCopy.containsHangul(rawNotAcceptedKo))
+
+        let emptyNotAcceptedKo = StoppedRunCard.refusalDetail(
+            ApprovalRefusal(code: "not_accepted", message: ""),
+            english: false
+        )
+        XCTAssertFalse(emptyNotAcceptedKo.contains("not_accepted"))
+        XCTAssertTrue(UserFacingCopy.containsHangul(emptyNotAcceptedKo))
+
+        let rawNotAcceptedEn = StoppedRunCard.refusalDetail(
+            ApprovalRefusal(code: "not_accepted", message: "not_accepted"),
+            english: true
+        )
+        XCTAssertFalse(rawNotAcceptedEn.contains("not_accepted"))
     }
 
     func testStoppedRunsAndAwaitingSendApprovalsCoexistWithoutDuplication() async throws {

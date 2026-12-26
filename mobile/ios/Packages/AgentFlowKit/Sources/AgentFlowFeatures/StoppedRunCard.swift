@@ -28,6 +28,20 @@ struct StoppedRunCard: View {
     let english: Bool
     let cancel: () -> Void
 
+    nonisolated static func refusalDetail(_ refusal: ApprovalRefusal, english: Bool) -> String {
+        let trimmed = refusal.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if english {
+            if refusal.code == "not_accepted" && (trimmed.isEmpty || trimmed == "not_accepted" || UserFacingCopy.containsHangul(trimmed)) {
+                return "The server did not accept the cancellation request."
+            }
+            return trimmed.isEmpty ? "This run was already cancelled or finished." : trimmed
+        }
+        if refusal.code == "not_accepted" || trimmed == "not_accepted" {
+            return UserFacingCopy.refusalMessageKo(code: "not_accepted", fallback: trimmed == "not_accepted" ? "" : trimmed)
+        }
+        return UserFacingCopy.refusalMessageKo(code: refusal.code, fallback: trimmed)
+    }
+
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let copy = StoppedRunCopy(english: english)
@@ -55,9 +69,7 @@ struct StoppedRunCard: View {
             if let refusal {
                 RefusalNoticeBanner(
                     title: english ? "The request was not processed" : "요청이 처리되지 않았습니다",
-                    detail: english
-                        ? (refusal.message.isEmpty ? "This run was already cancelled or finished." : refusal.message)
-                        : UserFacingCopy.refusalMessageKo(code: refusal.code, fallback: refusal.message)
+                    detail: Self.refusalDetail(refusal, english: english)
                 )
                 .accessibilityIdentifier("stopped-run-refusal")
             }

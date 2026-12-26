@@ -107,7 +107,7 @@ describe("scroll-to-end", () => {
     stop();
   });
 
-  it("shows the pill instead of stranding at distance=200 when resize cannot advance scrollTop", () => {
+  it("shows the pill instead of stranding at distance=200 when resize cannot advance scrollTop", async () => {
     const resizeRef: { cb: ResizeObserverCallback | null } = { cb: null };
     class MockResizeObserver {
       constructor(cb: ResizeObserverCallback) {
@@ -138,6 +138,19 @@ describe("scroll-to-end", () => {
     resizeRef.cb?.([], {} as ResizeObserver);
 
     expect(changes).toEqual([true]);
+
+    scroller.dispatchEvent(new Event("scroll"));
+    content.appendChild(document.createElement("div"));
+    await Promise.resolve();
+    expect(changes).toEqual([true]);
+
+    distance = 40;
+    scroller.dispatchEvent(new Event("scroll"));
+    expect(changes).toEqual([true, false]);
+
+    distance = 200;
+    scroller.dispatchEvent(new Event("scroll"));
+    expect(changes).toEqual([true, false]);
     stop();
   });
 

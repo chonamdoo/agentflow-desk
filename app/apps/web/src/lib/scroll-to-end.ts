@@ -39,15 +39,22 @@ export function observeScrollEnd({
   onChange: (visible: boolean) => void;
 }): () => void {
   let visible = false;
+  let allowFollowingWhileFar = false;
   const watched = new Set<Element>();
   const onScreen = new Set<Element>();
 
   const update = (allowFollowingDistance = false) => {
     const distance = distanceToEnd();
+    const following = isFollowing();
+    if (!following || distance <= HIDE_DISTANCE_PX) {
+      allowFollowingWhileFar = false;
+    } else if (allowFollowingDistance && (visible || distance >= SHOW_DISTANCE_PX)) {
+      allowFollowingWhileFar = true;
+    }
     const far = visible ? distance > HIDE_DISTANCE_PX : distance >= SHOW_DISTANCE_PX;
     const next =
       far &&
-      (allowFollowingDistance || !isFollowing()) &&
+      (allowFollowingWhileFar || !following) &&
       onScreen.size === 0 &&
       scroller.clientHeight >= MIN_VIEWPORT_PX;
     if (next === visible) return;

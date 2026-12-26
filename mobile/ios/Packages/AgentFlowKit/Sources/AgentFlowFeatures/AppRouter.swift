@@ -507,6 +507,7 @@ public final class AppRouter {
 @Observable
 public final class BotLiveStreamViewModel {
     public private(set) var sessionState = AgUiSessionState()
+    public private(set) var hasAttemptedConnect = false
     private let client: any AgUiStreamingClient
     private let progressClient: any DeskProgressStreamingClient
     private let profileStore: RemoteProfileStore
@@ -614,6 +615,8 @@ public final class BotLiveStreamViewModel {
         currentBotId = botId
         currentRunId = runId
         disconnect()
+        hasAttemptedConnect = true
+        sessionState.connectionStatus = .connecting
         streamTask = Task { [weak self] in
             guard let self else { return }
             guard let profile = await self.profileStore.activeProfile(),
@@ -661,7 +664,10 @@ public final class BotLiveStreamViewModel {
 
     private func openCards(from source: CardSource) {
         if let cardSource, !cardSource.matches(source) {
-            sessionState = AgUiSessionState(activeConversationId: sessionState.activeConversationId)
+            sessionState = AgUiSessionState(
+                connectionStatus: sessionState.connectionStatus,
+                activeConversationId: sessionState.activeConversationId
+            )
         }
         cardSource = source
     }

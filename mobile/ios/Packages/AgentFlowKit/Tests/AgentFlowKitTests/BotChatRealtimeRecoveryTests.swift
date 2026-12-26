@@ -88,6 +88,7 @@ private struct BotChatStubSigner: BiometricSigner {
 private final class ControlledAgUiStreamClient: AgUiStreamingClient, @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: AsyncStream<AgUiStreamOutput>.Continuation?
+    private var streamCount = 0
 
     var isSubscribed: Bool {
         lock.lock()
@@ -95,10 +96,17 @@ private final class ControlledAgUiStreamClient: AgUiStreamingClient, @unchecked 
         return continuation != nil
     }
 
+    var subscriptionCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return streamCount
+    }
+
     func stream(url: URL, bearerToken: String?) -> AsyncStream<AgUiStreamOutput> {
         AsyncStream { continuation in
             self.lock.lock()
             self.continuation = continuation
+            self.streamCount += 1
             self.lock.unlock()
         }
     }
@@ -789,7 +797,12 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
             profileStore: profileStore
         )
 
+        XCTAssertFalse(viewModel.hasAttemptedConnect)
+        XCTAssertEqual(BotLiveRunView.connection(viewModel.sessionState.connectionStatus, hasAttemptedConnect: viewModel.hasAttemptedConnect), .connecting)
+
         viewModel.connect(botId: "b1", runId: nil)
+        XCTAssertTrue(viewModel.hasAttemptedConnect)
+        XCTAssertEqual(viewModel.sessionState.connectionStatus, .connecting)
         try await waitUntil { sseClient.isSubscribed && wsClient.isSubscribed }
 
         sseClient.emit(.status(.connected))
@@ -804,6 +817,65 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
         wsClient.emit(.custom(name: "desk.realtime.resync", value: .object(["botId": .string("b1")]), timestamp: 0))
         try await waitUntil { viewModel.sessionState.botChatRevision == 2 }
         XCTAssertEqual(viewModel.sessionState.botResyncRevision, 2)
+
+        viewModel.disconnect()
+        sseClient.finish()
+        wsClient.finish()
+    }
+
+    @MainActor
+    func testBotLiveStreamViewModelPreservesConnectingStatusAcrossBotAndHostSwitch() async throws {
+        let tokenStore = BotChatTestTokenStore()
+        let profileStore = RemoteProfileStore(tokenStore: tokenStore)
+        let firstProfile = RemoteHostProfile(
+            id: "https://desk-a.tail.ts.net",
+            label: "Desk A",
+            baseURL: try XCTUnwrap(URL(string: "https://desk-a.tail.ts.net"))
+        )
+        let secondProfile = RemoteHostProfile(
+            id: "https://desk-b.tail.ts.net",
+            label: "Desk B",
+            baseURL: try XCTUnwrap(URL(string: "https://desk-b.tail.ts.net"))
+        )
+        try await profileStore.saveProfile(firstProfile, bearerToken: "cds_tok_a")
+        try await profileStore.saveProfile(secondProfile, bearerToken: "cds_tok_b")
+        _ = try await profileStore.selectProfile(id: firstProfile.id)
+
+        let sseClient = ControlledAgUiStreamClient()
+        let wsClient = ControlledDeskProgressClient()
+        let viewModel = BotLiveStreamViewModel(
+            client: sseClient,
+            progressClient: wsClient,
+            profileStore: profileStore
+        )
+
+        viewModel.connect(botId: "b1", runId: nil)
+        try await waitUntil { sseClient.subscriptionCount == 1 }
+        sseClient.emit(.status(.connected))
+        try await waitUntil { viewModel.sessionState.connectionStatus == .connected }
+
+        viewModel.connect(botId: "b2", runId: nil)
+        try await waitUntil { sseClient.subscriptionCount == 2 }
+        XCTAssertEqual(viewModel.sessionState.connectionStatus, .connecting)
+        XCTAssertEqual(
+            BotLiveRunView.connection(
+                viewModel.sessionState.connectionStatus,
+                hasAttemptedConnect: viewModel.hasAttemptedConnect
+            ),
+            .connecting
+        )
+
+        _ = try await profileStore.selectProfile(id: secondProfile.id)
+        viewModel.connect(botId: "b2", runId: nil)
+        try await waitUntil { sseClient.subscriptionCount == 3 }
+        XCTAssertEqual(viewModel.sessionState.connectionStatus, .connecting)
+        XCTAssertEqual(
+            BotLiveRunView.connection(
+                viewModel.sessionState.connectionStatus,
+                hasAttemptedConnect: viewModel.hasAttemptedConnect
+            ),
+            .connecting
+        )
 
         viewModel.disconnect()
         sseClient.finish()
