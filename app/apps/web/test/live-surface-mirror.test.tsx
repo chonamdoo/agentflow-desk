@@ -59,6 +59,7 @@ function makeMockSocket() {
   const socket: LiveSurfaceSocketLike & {
     triggerOpen: () => void;
     triggerMessage: (data: unknown) => void;
+    triggerClose: () => void;
   } = {
     binaryType: "blob",
     readyState: 0,
@@ -78,6 +79,10 @@ function makeMockSocket() {
     },
     triggerMessage: (data: unknown) => {
       socket.onmessage?.({ data } as MessageEvent);
+    },
+    triggerClose: () => {
+      (socket as { readyState: number }).readyState = 3;
+      socket.onclose?.(new CloseEvent("close"));
     },
   };
   return { socket, sent };
@@ -155,15 +160,29 @@ describe("LiveSurfaceConnection", () => {
 
     socket.triggerMessage(makeFakeFrameBytes(1, 1));
     expect(conn.getSnapshot().frameUrl).toBe("blob:frame-1");
+    expect(sent.filter((raw) => JSON.parse(raw).type === "frame.ack")).toHaveLength(0);
+
+    socket.triggerMessage(makeFakeFrameBytes(1, 2));
+    socket.triggerMessage(makeFakeFrameBytes(1, 3));
+    expect(conn.getSnapshot().frameUrl).toBe("blob:frame-1");
+
+    expect(conn.ackFrame(1, 1)).toBe(true);
     expect(JSON.parse(sent.at(-1) ?? "{}")).toEqual({
       type: "frame.ack",
       generation: 1,
       frameSeq: 1,
+      droppedSinceLast: 1,
     });
-
-    socket.triggerMessage(makeFakeFrameBytes(1, 2));
     expect(conn.getSnapshot().frameUrl).toBe("blob:frame-2");
+    expect(conn.getSnapshot().frameHeader?.frameSeq).toBe(3);
     expect(revoked).toContain("blob:frame-1");
+
+    expect(conn.ackFrame(1, 3)).toBe(true);
+    expect(JSON.parse(sent.at(-1) ?? "{}")).toEqual({
+      type: "frame.ack",
+      generation: 1,
+      frameSeq: 3,
+    });
 
     socket.triggerMessage(
       JSON.stringify({
@@ -189,8 +208,57 @@ describe("LiveSurfaceConnection", () => {
     );
     expect(conn.sendKey("home")).toBe(false);
 
-    conn.close();
+    const unsub = conn.subscribe(() => {});
+    unsub();
     expect(revoked).toContain("blob:frame-2");
+    expect(socket.readyState).toBe(3);
+  });
+
+  it("retries with backoff on unexpected close and stops cleanly at max attempts", async () => {
+    vi.useFakeTimers();
+    try {
+      const ticket: LiveSurfaceTicketResponse = {
+        surfaceId: "surf-and-1",
+        ticket: "lst_retry",
+        wsPath: "/ws/live-surface?surfaceId=surf-and-1",
+        expiresAt: "2026-12-26T15:00:00Z",
+        ttlSecs: 30,
+        ticketScope: "live_surface",
+        canControl: true,
+      };
+      const sockets: Array<ReturnType<typeof makeMockSocket>["socket"]> = [];
+      const issueTicket = vi.fn(async () => ticket);
+      const conn = new LiveSurfaceConnection({
+        issueTicket,
+        createSocket: () => {
+          const { socket } = makeMockSocket();
+          sockets.push(socket);
+          return socket;
+        },
+        wsOrigin: "http://127.0.0.1:4318",
+        reconnectDelayMs: 50,
+        maxReconnectAttempts: 2,
+      });
+
+      await conn.open("surf-and-1");
+      sockets[0]?.triggerOpen();
+      sockets[0]?.triggerClose();
+      expect(conn.getSnapshot().state).toBe("reconnecting");
+
+      await vi.advanceTimersByTimeAsync(50);
+      expect(issueTicket).toHaveBeenCalledTimes(2);
+      sockets[1]?.triggerClose();
+      expect(conn.getSnapshot().state).toBe("reconnecting");
+
+      await vi.advanceTimersByTimeAsync(100);
+      expect(issueTicket).toHaveBeenCalledTimes(3);
+      sockets[2]?.triggerClose();
+      expect(conn.getSnapshot().state).toBe("error");
+      expect(conn.getSnapshot().lastErrorCode).toBe("reconnect_exhausted");
+      conn.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -217,6 +285,8 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
   it("shows back button only for android/chrome, blocks readonly, and shows sensitive screen notice", () => {
     const onOpen = vi.fn();
     const onKey = vi.fn();
+    const onCapture = vi.fn();
+    const onFrameRendered = vi.fn();
     const android = makeSurface({ controlOwner: "user" });
     const ios = makeSurface({
       surfaceId: "surf-ios-1",
@@ -226,6 +296,67 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
     });
 
     const { rerender } = render(
+      <>
+        <LiveSurfaceChip surfaces={[android]} activeSurface={android} onOpen={onOpen} />
+        <LiveSurfaceMirrorDialog
+          open
+          surfaces={[android, ios]}
+          activeSurface={android}
+          snapshot={{
+            surfaceId: android.surfaceId,
+            kind: "android",
+            state: "live",
+            generation: 1,
+            controlEpoch: 2,
+            controlOwner: "agent",
+            controlOwnerLabel: "Agent",
+            canControl: true,
+            actions: android.actions,
+            geometry: android.geometry ?? null,
+            frameUrl: "blob:frame-preview",
+            frameHeader: {
+              version: 1,
+              codec: "jpeg",
+              rotationDeg: 0,
+              generation: 1,
+              frameSeq: 7,
+              timestampMs: 1798296720000,
+              width: 1080,
+              height: 2400,
+            },
+            lastFrameAt: null,
+            reasonCode: null,
+            message: null,
+            lastErrorCode: null,
+            lastErrorMessage: null,
+            connected: true,
+          }}
+          readOnly={false}
+          onClose={() => {}}
+          onSelectSurface={() => {}}
+          onClaimControl={() => {}}
+          onReleaseControl={() => {}}
+          onTap={() => {}}
+          onSwipe={() => {}}
+          onScroll={() => {}}
+          onKey={onKey}
+          onSendText={() => {}}
+          onReconnect={() => {}}
+          onCapture={onCapture}
+          onFrameRendered={onFrameRendered}
+        />
+      </>,
+    );
+
+    expect((screen.getByTestId("live-surface-key-home") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("live-surface-key-back") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.load(screen.getByAltText("Pixel 10 live frame"));
+    expect(onFrameRendered).toHaveBeenCalledWith(1, 7);
+    fireEvent.click(screen.getByTestId("live-surface-more"));
+    fireEvent.click(screen.getByTestId("live-surface-capture"));
+    expect(onCapture).toHaveBeenCalledWith("blob:frame-preview");
+
+    rerender(
       <>
         <LiveSurfaceChip surfaces={[android]} activeSurface={android} onOpen={onOpen} />
         <LiveSurfaceMirrorDialog
@@ -263,6 +394,8 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
           onKey={onKey}
           onSendText={() => {}}
           onReconnect={() => {}}
+          onCapture={onCapture}
+          onFrameRendered={onFrameRendered}
         />
       </>,
     );
