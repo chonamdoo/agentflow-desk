@@ -161,6 +161,7 @@ fun ProjectSessionScreen(
     onInterrupt: (() -> Unit)? = null,
     onLoadModels: suspend (String) -> Result<List<ChatModelOption>>,
     onSelectModel: (ChatModelOption?) -> Unit,
+    onRefreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? = null,
     onRetry: () -> Unit,
     onBack: () -> Unit,
     onReconnect: (() -> Unit)? = null,
@@ -174,6 +175,7 @@ fun ProjectSessionScreen(
     toolApprovalsSlot: (@Composable () -> Unit)? = null,
     parityState: SessionParityUiState = SessionParityUiState(),
     onAnswerQuestion: ((requestId: String, answers: Map<String, List<String>>) -> Unit)? = null,
+    focusItemId: String? = null,
     hostResourcesState: HostResourcesUiState = HostResourcesUiState(),
     currentProjectId: String? = null,
     onOpenHostResourcesSheet: (() -> Unit)? = null,
@@ -304,6 +306,12 @@ fun ProjectSessionScreen(
             hasMessages = state.messages.isNotEmpty(),
             scrollToLatestSignal = state.scrollToLatestSignal,
             modifier = Modifier.weight(1f),
+            focus = searchHitFocus(
+                state = state,
+                itemId = focusItemId.takeIf { sessionSynced },
+                indicatorShown = state.isSending || isTurnActive,
+                approvalsAtEndShown = state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd,
+            ),
         ) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
@@ -324,6 +332,11 @@ fun ProjectSessionScreen(
                         )
                         compactAction?.invoke()
                     }
+                }
+            }
+            if (state.hasEarlierTurns) {
+                item(key = "search-window-line") {
+                    SearchWindowLine("찾은 메시지와 최근 대화만 불러왔어요.")
                 }
             }
             if (isInaccessible) {
@@ -426,52 +439,60 @@ fun ProjectSessionScreen(
                 }
             }
             items(state.messages.size, key = { state.messages[it].messageId }) { index ->
-                val userQuestion = state.messages[index].userQuestion
-                if (userQuestion != null) {
-                    val requestId = userQuestion.requestId
-                    SessionQuestionCard(
-                        userQuestion = userQuestion,
-                        disabledReason = when {
-                            lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED -> ""
-                            session?.isArchived == true -> "보관된 대화에서는 답할 수 없습니다."
-                            lockReason != null -> projectSessionLockNoticeText(lockReason)
-                            onAnswerQuestion == null ->
-                                projectSessionLockNoticeText(ProjectSessionComposerLockReason.SYNCING)
-                            else -> null
-                        },
-                        isSending = requestId in parityState.answeringRequestIds,
-                        isSent = requestId in parityState.answeredRequestIds,
-                        errorMessage = parityState.questionErrors[requestId],
-                        onAnswer = { answers -> onAnswerQuestion?.invoke(requestId, answers) },
-                    )
-                    return@items
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                ) {
+                    if (state.messages[index].messageId == state.resumesAtMessageId) {
+                        SearchWindowLine("중간 대화는 생략했어요")
+                    }
+                    val userQuestion = state.messages[index].userQuestion
+                    if (userQuestion != null) {
+                        val requestId = userQuestion.requestId
+                        SessionQuestionCard(
+                            userQuestion = userQuestion,
+                            disabledReason = when {
+                                lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED -> ""
+                                session?.isArchived == true -> "보관된 대화에서는 답할 수 없습니다."
+                                lockReason != null -> projectSessionLockNoticeText(lockReason)
+                                onAnswerQuestion == null ->
+                                    projectSessionLockNoticeText(ProjectSessionComposerLockReason.SYNCING)
+                                else -> null
+                            },
+                            isSending = requestId in parityState.answeringRequestIds,
+                            isSent = requestId in parityState.answeredRequestIds,
+                            errorMessage = parityState.questionErrors[requestId],
+                            onAnswer = { answers -> onAnswerQuestion?.invoke(requestId, answers) },
+                        )
+                    } else {
+                        val showSideChatEntry = sideChatAvailable && session?.isArchived != true && session?.isSideChat != true
+                        val sideChatAllowedNow = canSendRole && providerSupportsReadOnly
+                        SessionMessageRow(
+                            message = state.messages[index],
+                            onChoiceSubmit = if (canSendRole && index == state.lastSentMessageIndex && state.canSubmitChoice) onChoiceSelected else null,
+                            isSessionActive = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank(),
+                            onRestoreUnsent = if (canSendRole && session?.isArchived != true) { text ->
+                                val nextInput = appendUnsentTextToDraft(state.inputText, text)
+                                onEditInput(nextInput)
+                            } else {
+                                null
+                            },
+                            onFollowUpQuote = if (canSendRole && session?.isArchived != true && !effectiveOffline) {
+                                { replyText ->
+                                    onEditInput(appendQuotedReply(state.inputText, replyText))
+                                    runCatching { composerFocusRequester.requestFocus() }
+                                }
+                            } else {
+                                null
+                            },
+                            onSideChatQuote = if (showSideChatEntry && sideChatAllowedNow) {
+                                { replyText -> onOpenSideChat(formatReplyQuote(replyText)) }
+                            } else {
+                                null
+                            },
+                        )
+                    }
                 }
-                val showSideChatEntry = sideChatAvailable && session?.isArchived != true && session?.isSideChat != true
-                val sideChatAllowedNow = canSendRole && providerSupportsReadOnly
-                SessionMessageRow(
-                    message = state.messages[index],
-                    onChoiceSubmit = if (canSendRole && index == state.lastSentMessageIndex && state.canSubmitChoice) onChoiceSelected else null,
-                    isSessionActive = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank(),
-                    onRestoreUnsent = if (canSendRole && session?.isArchived != true) { text ->
-                        val nextInput = appendUnsentTextToDraft(state.inputText, text)
-                        onEditInput(nextInput)
-                    } else {
-                        null
-                    },
-                    onFollowUpQuote = if (canSendRole && session?.isArchived != true && !effectiveOffline) {
-                        { replyText ->
-                            onEditInput(appendQuotedReply(state.inputText, replyText))
-                            runCatching { composerFocusRequester.requestFocus() }
-                        }
-                    } else {
-                        null
-                    },
-                    onSideChatQuote = if (showSideChatEntry && sideChatAllowedNow) {
-                        { replyText -> onOpenSideChat(formatReplyQuote(replyText)) }
-                    } else {
-                        null
-                    },
-                )
             }
             if (state.activeTodoPlan != null) {
                 val outerTurn = when {
@@ -570,6 +591,14 @@ fun ProjectSessionScreen(
                     )
                 }
             }
+        }
+        if (sessionSynced && searchHitMissing(state, focusItemId)) {
+            NoticeBox(
+                title = "찾은 메시지를 보여 드릴 수 없어요",
+                body = "지워졌거나 이 화면에 보이지 않는 항목이에요.",
+                tone = NoticeTone.WARN,
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2u),
+            )
         }
         val hasPendingQuestion = state.messages.any { it.userQuestion?.isPending == true }
         val deckEntries = buildList {
@@ -828,6 +857,7 @@ fun ProjectSessionScreen(
                 modelEnabled = !composerBusy && state.sessionId.isNotBlank(),
                 onLoadModels = onLoadModels,
                 onSelectModel = onSelectModel,
+                onRefreshModels = onRefreshModels.takeIf { canSendRole },
                 attachments = state.attachments,
                 onRemoveAttachment = onRemoveAttachment,
                 errorBanner = starterNoticeBanner,

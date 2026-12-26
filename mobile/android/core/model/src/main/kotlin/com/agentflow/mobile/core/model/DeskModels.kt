@@ -33,6 +33,7 @@ data class BotSummary(
     val provider: String? = null,
     val model: String? = null,
     val writeMode: String? = null,
+    val projectId: String? = null,
     @kotlinx.serialization.Transient val hasServerSlug: Boolean = false,
 ) {
     val isPaused: Boolean
@@ -1131,6 +1132,8 @@ data class ProjectSessionDetail(
     val hasResolvedCardState: Boolean = false,
     val subagents: ImmutableList<SubagentItem> = persistentListOf(),
     val reportedTodo: ReportedTodoList? = null,
+    val resumesAtMessageId: String? = null,
+    val hasEarlierTurns: Boolean = false,
     val activeTodoPlan: ActiveTodoPlan? = null,
     val activeTodoPlanOuterTurnState: TodoOuterTurnState? = null,
     val queuedMessages: ImmutableList<QueuedSessionMessage> = persistentListOf(),

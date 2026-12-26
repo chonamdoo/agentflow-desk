@@ -1009,6 +1009,7 @@ fn session_todos_emits_matching_events_and_leaves_work_items_untouched() {
                 id: Some("wi-human-1".to_string()),
                 title: "Human checklist item".to_string(),
                 status: Some(WORK_ITEM_STATUS_OPEN.to_string()),
+                expected_revision: Some(0),
                 actor: WorkItemActor::UserHost,
                 ..Default::default()
             },

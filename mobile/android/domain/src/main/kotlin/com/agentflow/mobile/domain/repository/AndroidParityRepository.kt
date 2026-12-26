@@ -4,6 +4,8 @@ import com.agentflow.mobile.core.model.BotChecklistSnapshot
 import com.agentflow.mobile.core.model.BotDashboardConfirmReceipt
 import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
 import com.agentflow.mobile.core.model.BotDashboardDecisionItem
+import com.agentflow.mobile.core.model.BotDashboardMetric
+import com.agentflow.mobile.core.model.BotDashboardMetricDraft
 import com.agentflow.mobile.core.model.BotDashboardMilestoneDraft
 import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotMemoryDraft
@@ -68,6 +70,13 @@ interface BotParityRepository {
         items: List<BotDashboardDecisionDraft>,
         expectedDecisionsVersion: String? = null,
     ): Result<List<BotDashboardDecisionItem>>
+    suspend fun recordDashboardMetrics(
+        host: HostProfile,
+        botId: String,
+        metrics: List<BotDashboardMetricDraft>,
+    ): Result<List<BotDashboardMetric>>
+    suspend fun deleteDashboard(host: HostProfile, botId: String): Result<BotDashboardSnapshot>
+    suspend fun restoreDashboard(host: HostProfile, botId: String): Result<BotDashboardSnapshot>
     suspend fun loadMemory(host: HostProfile, botId: String, includeInactive: Boolean): Result<List<BotMemoryNote>>
     suspend fun createMemory(host: HostProfile, botId: String, draft: BotMemoryDraft): Result<BotMemoryReceipt>
     suspend fun updateMemory(host: HostProfile, botId: String, noteId: String, draft: BotMemoryDraft): Result<BotMemoryReceipt>

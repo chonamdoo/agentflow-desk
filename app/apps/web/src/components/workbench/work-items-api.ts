@@ -76,6 +76,16 @@ export function formatWorkItemError(
         message: translate(lang, "workItems.error.readOnly"),
       };
     }
+    if (
+      (error.status === 400 || error.status === 409) &&
+      (error.code === "work_item_limit_exceeded" || error.code === "too_many_work_items")
+    ) {
+      return {
+        status: error.status,
+        code: error.code,
+        message: translate(lang, "workItems.error.limitExceeded", { code: error.code }),
+      };
+    }
     if (error.status === 409) {
       if (error.code === "work_item_revision_conflict") {
         return {
@@ -84,7 +94,34 @@ export function formatWorkItemError(
           message: translate(lang, "workItems.error.revisionConflict", { code: error.code }),
         };
       }
-      if (error.code === "work_item_unmet_dependencies") {
+      if (error.code === "work_item_human_protected") {
+        return {
+          status: error.status,
+          code: error.code,
+          message: translate(lang, "workItems.error.humanProtected", { code: error.code }),
+        };
+      }
+      if (error.code === "work_item_terminal_locked") {
+        return {
+          status: error.status,
+          code: error.code,
+          message: translate(lang, "workItems.error.terminalLocked", { code: error.code }),
+        };
+      }
+      if (
+        error.code === "work_item_idempotency_mismatch" ||
+        error.code === "work_item_idempotency_conflict"
+      ) {
+        return {
+          status: error.status,
+          code: error.code,
+          message: translate(lang, "workItems.error.idempotencyMismatch", { code: error.code }),
+        };
+      }
+      if (
+        error.code === "work_item_dependency_incomplete" ||
+        error.code === "work_item_unmet_dependencies"
+      ) {
         return {
           status: error.status,
           code: error.code,

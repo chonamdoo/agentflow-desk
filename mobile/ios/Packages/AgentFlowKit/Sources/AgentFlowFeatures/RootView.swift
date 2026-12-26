@@ -88,6 +88,7 @@ public struct RootView: View {
         #endif
         .environment(projectNotes)
         .environment(\.naraSheetCoordinator, router.sheetCoordinator)
+        .environment(\.searchHitHost, SearchHitHost(stores: stores))
         .environment(
             \.projectWorkspaceContext,
             ProjectWorkspaceContext(
@@ -730,6 +731,16 @@ public struct RootView: View {
                 hostResourcesStore: stores.hostResources,
                 liveSurfaceClient: stores.connection.state.workspace?.liveSurfaceClient()
             )
+            .followingMovedSession { movedId in
+                stores.projects.send(.load)
+                router.follow(
+                    from: route,
+                    to: .projectSession(
+                        projectId: projectId, sessionId: movedId,
+                        projectName: projectName, initialTitle: initialTitle
+                    )
+                )
+            }
         case .newProjectSession(let projectId, let projectName):
             NewProjectSessionView(
                 projectId: projectId,
@@ -861,6 +872,7 @@ public struct RootView: View {
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
                 browserCapabilities: stores.bots.state.browserCapabilitiesByBotId[botId] ?? BotBrowserCapabilities(),
+                browserWallRequest: stores.bots.state.browserWallRequestByBotId[botId],
                 routines: stores.bots.state.routinesByBotId[botId] ?? [],
                 routineBusyIds: stores.bots.state.routineBusyIds,
                 routineError: stores.bots.state.routineError,
@@ -918,8 +930,8 @@ public struct RootView: View {
                 onLoadScreenshot: { artifactId in
                     try await stores.loadBrowserScreenshot(botId: botId, artifactId: artifactId)
                 },
-                onResolveBrowserWall: { action, wallRunId in
-                    stores.bots.send(.resolveBrowserWall(botId: botId, action: action, runId: wallRunId))
+                onResolveBrowserWall: { action, wallRunId, wallAt in
+                    stores.bots.send(.resolveBrowserWall(botId: botId, action: action, runId: wallRunId, wallAt: wallAt))
                 },
                 onResumeSession: { sessionId in
                     stores.bots.send(.resumeSessionRecovery(sessionId: sessionId))
@@ -1041,12 +1053,6 @@ public struct RootView: View {
                 pendingApprovals: stores.inbox.state.approvals,
                 onOpenApproval: { router.push(.approval(approvalId: $0)) },
                 onDismiss: router.dismissal(for: route)
-            )
-        case .stopHandoff(let runId, let exitCode):
-            RemoteStopHandoffView(
-                runId: runId,
-                exitCode: exitCode,
-                onOpenGlobalHalt: { router.push(.halt) }
             )
         case .notifications:
             NotificationsView(

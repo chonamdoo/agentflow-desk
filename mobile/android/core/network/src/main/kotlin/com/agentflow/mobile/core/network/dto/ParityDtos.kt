@@ -190,6 +190,7 @@ data class DashboardMilestoneInputDto(
     val milestoneId: String,
     val title: String,
     val status: String,
+    val evidenceLinks: List<DashboardEvidenceInputDto>? = null,
 )
 
 @Serializable
@@ -255,6 +256,32 @@ data class DashboardDecisionsRequestDto(
 data class DashboardDecisionsResponseDto(
     val botId: String? = null,
     val decisionItems: List<DashboardDecisionDto>? = null,
+)
+
+@Serializable
+data class DashboardMetricsResponseDto(
+    val botId: String? = null,
+    val metrics: List<DashboardMetricDto>? = null,
+    val deduplicatedEvents: Long? = null,
+    val freshness: String? = null,
+    val stale: Boolean? = null,
+)
+
+@Serializable
+data class DashboardDeleteResponseDto(
+    val ok: Boolean? = null,
+    val botId: String? = null,
+    val state: String? = null,
+    val deletedAt: Long? = null,
+    val canRestore: Boolean? = null,
+)
+
+@Serializable
+data class DashboardRestoreResponseDto(
+    val ok: Boolean? = null,
+    val botId: String? = null,
+    val restored: Boolean? = null,
+    val confirmedVersion: Long? = null,
 )
 
 @Serializable

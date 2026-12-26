@@ -292,4 +292,65 @@ describe("Phase-5 shared contracts (Wave 0)", () => {
     expect(receipt.verifiedScope).toHaveLength(1);
     expect(SHA).toHaveLength(64);
   });
+
+  it("validates shared work-board snapshot fixture strictly against WorkBoardSnapshotSchema", () => {
+    const fixture = {
+      kind: "snapshot",
+      epoch: 1,
+      seq: 1,
+      asOf: 1766361600000,
+      workingCount: 1,
+      needsYouCount: 1,
+      bots: [
+        {
+          botId: "bot-alpha",
+          displayName: "Alpha Bot",
+          workingCount: 1,
+          needsYouCount: 1,
+          activeRing: true,
+          estopped: false,
+        },
+      ],
+      rows: [
+        {
+          truth: "bot",
+          rowId: "bot:run-2",
+          bucket: "needs_you",
+          botId: "bot-alpha",
+          runId: "run-2",
+          botRunState: "WAITING_APPROVAL",
+          deliverableSealed: false,
+          title: "Daily Digest",
+          unread: false,
+          updatedAt: 1766361590000,
+          stopReason: null,
+        },
+        {
+          truth: "bot",
+          rowId: "bot:run-1",
+          bucket: "in_progress",
+          botId: "bot-alpha",
+          runId: "run-1",
+          botRunState: "RUNNING",
+          deliverableSealed: false,
+          title: "Alpha Bot",
+          unread: false,
+          updatedAt: 1766361580000,
+          stopReason: {
+            kind: "human_hold",
+            mode: "paused",
+          },
+        },
+      ],
+      nextCursor:
+        "1766361580000:2:5b82ab52bb5b17b409181375d05a7d0daa61334e73ec1acdf569872f1bf3bd76:bot:run-1",
+    };
+    const parsed = WorkBoardSnapshotSchema.parse(fixture);
+    expect(parsed.kind).toBe("snapshot");
+    expect(parsed.rows).toHaveLength(2);
+    expect(parsed.rows.every((row) => row.truth === "bot" && row.unread === false)).toBe(true);
+    expect(parsed.nextCursor).toBe(
+      "1766361580000:2:5b82ab52bb5b17b409181375d05a7d0daa61334e73ec1acdf569872f1bf3bd76:bot:run-1",
+    );
+  });
 });

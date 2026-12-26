@@ -200,6 +200,9 @@ data class ProjectSessionUiState(
     val starter: ProjectSessionStarterUiState = ProjectSessionStarterUiState(),
     val recall: ProjectSessionRecallUiState = ProjectSessionRecallUiState(),
     val subagents: SubagentUiState = SubagentUiState(),
+    val awaitingRefresh: Boolean = false,
+    val resumesAtMessageId: String? = null,
+    val hasEarlierTurns: Boolean = false,
     val reportedTodo: ReportedTodoList? = null,
     val activeTodoPlan: com.agentflow.mobile.core.model.ActiveTodoPlan? = null,
     val activeTodoPlanOuterTurnState: com.agentflow.mobile.core.model.TodoOuterTurnState? = null,
@@ -359,6 +362,7 @@ class ProjectSessionViewModel internal constructor(
     private val pendingRecallSends = mutableMapOf<String, PendingRecallSend>()
     private val choiceClientMessageIds = mutableMapOf<Triple<String, String, String>, String>()
     private var visibleSessionId: String? = null
+    private var focusItemId: String? = null
     private val subagentCoordinator = SubagentControlCoordinator()
     private val subagentStopJobs = mutableMapOf<String, Job>()
     private var subagentStopEpoch: Long = 0L
@@ -674,6 +678,7 @@ class ProjectSessionViewModel internal constructor(
 
     fun resetConnection() {
         visibleSessionId = null
+        focusItemId = null
         activeSendId = null
         screenSessionId = null
         followedSessionId = null
@@ -765,10 +770,13 @@ class ProjectSessionViewModel internal constructor(
         sessionId: String,
         projectName: String = "",
         cachedSession: ProjectSessionSummary? = null,
+        focusItemId: String? = null,
     ) {
         val current = mutableState.value
         val sameSession = current.sessionId == sessionId
         val wasVisible = visibleSessionId == sessionId
+        val focusChanged = this.focusItemId != focusItemId
+        this.focusItemId = focusItemId
         visibleSessionId = sessionId
         screenSessionId = sessionId
         mutableState.value = if (sameSession) {
@@ -786,6 +794,7 @@ class ProjectSessionViewModel internal constructor(
                 isConnectionLost = false,
                 subagents = nextSubagents,
                 sideChat = if (!wasVisible) current.sideChat.copy(isSending = false) else current.sideChat,
+                awaitingRefresh = current.awaitingRefresh || focusChanged,
             )
         } else {
             saveCurrentSessionDraft()
@@ -851,7 +860,7 @@ class ProjectSessionViewModel internal constructor(
             continuedSessionId = movedSessions.target(hostRepository?.activeProfile?.value, sessionId),
         )
         ensureRealtime(sessionId)
-        if (!sameSession || !wasVisible || loadJob?.isActive != true) {
+        if (!sameSession || !wasVisible || loadJob?.isActive != true || focusChanged) {
             val followed = followedSessionId == sessionId
             if (followed) {
                 followedSessionId = null
@@ -949,10 +958,11 @@ class ProjectSessionViewModel internal constructor(
                     subagents = clearedSubagents,
                 )
             }
+            mutableState.value = mutableState.value.copy(awaitingRefresh = true)
         }
     }
 
-    fun setVisible(sessionId: String, visible: Boolean) {
+    fun setVisible(sessionId: String, visible: Boolean, focusItemId: String? = this.focusItemId) {
         if (!visible) {
             if (visibleSessionId == sessionId) {
                 visibleSessionId = null
@@ -981,6 +991,9 @@ class ProjectSessionViewModel internal constructor(
                 workItemsGeneration += 1L
                 workItemsHistoryGeneration += 1L
                 workItemsSessionEpoch += 1L
+                if (mutableState.value.sessionId == sessionId) {
+                    mutableState.value = mutableState.value.copy(awaitingRefresh = true)
+                }
                 val current = mutableState.value
                 if (current.sessionId == sessionId && (
                         current.subagents != clearedSubagents ||
@@ -1022,12 +1035,14 @@ class ProjectSessionViewModel internal constructor(
                 }
             }
         } else if (visibleSessionId != sessionId && mutableState.value.sessionId == sessionId) {
+            val focusChanged = this.focusItemId != focusItemId
             visibleSessionId = sessionId
+            this.focusItemId = focusItemId
             ensureRealtime(sessionId)
             loadInternal(
                 sessionId = sessionId,
                 forcePoll = isTurnLikelyActive(mutableState.value),
-                suppressFailureUi = mutableState.value.messages.isNotEmpty(),
+                suppressFailureUi = mutableState.value.messages.isNotEmpty() && !focusChanged && focusItemId == null,
             )
             loadWorkItemsInternal(sessionId, preserveError = false)
             if (mutableState.value.workItems.showHistory) {
@@ -3572,7 +3587,8 @@ class ProjectSessionViewModel internal constructor(
         val capturedSubagentEpoch = subagentStopEpoch
         val capturedTodoRevision = reportedTodoRevision
         val capturedFollowupsRevision = followupsRevision
-        val result = repository.loadSession(sessionId)
+        val around = focusItemId
+        val result = if (around == null) repository.loadSession(sessionId) else repository.loadSessionAround(sessionId, around)
         if (requestGeneration != loadGeneration ||
             mutableState.value.sessionId != sessionId ||
             visibleSessionId != sessionId
@@ -3601,7 +3617,8 @@ class ProjectSessionViewModel internal constructor(
                 hostRepository?.activeProfile?.value?.let { sessionExpiry?.expire(it) }
             }
             val fetchErr = error as? com.agentflow.mobile.core.model.SessionDetailFetchException
-            if (!suppressFailureUi || mutableState.value.messages.isEmpty()) {
+            val isInaccessibleError = fetchErr?.httpStatus == 403 || fetchErr?.httpStatus == 404
+            if (!suppressFailureUi || mutableState.value.messages.isEmpty() || isInaccessibleError) {
                 mutableState.value = mutableState.value.copy(
                     isLoading = false,
                     errorMessage = error.message ?: "대화를 불러오지 못했습니다",
@@ -3710,6 +3727,9 @@ class ProjectSessionViewModel internal constructor(
             session = mergedSession,
             messages = detail.messages,
             isLoading = false,
+            awaitingRefresh = false,
+            resumesAtMessageId = detail.resumesAtMessageId,
+            hasEarlierTurns = detail.hasEarlierTurns,
             liveProgressLabel = if (turnActive) current.liveProgressLabel else null,
             turnStartedAtEpochMs = resolvedTurnStart,
             errorMessage = null,
