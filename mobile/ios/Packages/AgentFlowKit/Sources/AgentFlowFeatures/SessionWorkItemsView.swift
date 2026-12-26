@@ -99,6 +99,7 @@ public final class SessionWorkItemsViewModel {
         if switchedContext {
             historyGeneration &+= 1
             mutationGeneration &+= 1
+            isLoadingHistory = false
             needsReloadAfterMutation = false
             conflictNotice = nil
             isMutating = false

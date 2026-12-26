@@ -303,7 +303,7 @@ public struct ProjectSessionView: View {
                             scope: sessionScope,
                             estopActive: estopActive,
                             hostMode: hostMode,
-                            isConnected: hostId != nil
+                            isConnected: hostId != nil && !workItemsIsExpired
                         ) && session?.isArchived != true,
                         refreshTrigger: workItemsRefreshToken,
                         repository: workItemsRepository
