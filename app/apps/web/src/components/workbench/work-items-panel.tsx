@@ -105,7 +105,11 @@ function latestRootTodoState(transcript: TranscriptState | undefined): RootTodoS
     if (!entry || entry.threadId !== transcript.rootThreadId || entry.item.kind !== "todo_list") {
       continue;
     }
-    if (entry.item.todos.length === 0) return { kind: "cleared", item: entry.item };
+    if (entry.item.todos.length === 0) {
+      return entry.item.status === "completed"
+        ? { kind: "cleared", item: entry.item }
+        : { kind: "none" };
+    }
     return {
       kind: "active",
       item: entry.item,
@@ -745,8 +749,8 @@ function WorkItemCard({
       data-last-editor={item.lastEditor ?? ""}
       className="space-y-[var(--s2u)] p-[var(--s3u)] text-xs"
     >
-      <div className="flex flex-wrap items-start justify-between gap-[var(--s2u)]">
-        <div className="min-w-0 flex-1 wrap-anywhere font-medium text-[var(--fg,var(--foreground))]">
+      <div className="space-y-[var(--s1u)]">
+        <div className="min-w-0 wrap-anywhere font-medium text-[var(--fg,var(--foreground))]">
           {item.title}
         </div>
         <div className="flex flex-wrap items-center gap-[var(--s1u)]">

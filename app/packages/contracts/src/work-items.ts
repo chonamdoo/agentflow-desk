@@ -25,8 +25,7 @@ export const SessionWorkItem = z.object({
   revision: z.number(),
   pinned: z.boolean().optional(),
   humanProtected: z.boolean().optional(),
-  lastEditor: WorkItemActor.optional(),
-  terminalLocked: z.boolean().optional(),
+  lastEditor: WorkItemActor.optional().catch(undefined),
   createdAt: z.string(),
   updatedAt: z.string(),
 });

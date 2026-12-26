@@ -1485,7 +1485,6 @@ describe("WorkItemsPanel (#856 C52)", () => {
       pinned: true,
       humanProtected: true,
       lastEditor: "human" as const,
-      terminalLocked: false,
       createdAt: "2026-12-26T12:00:00Z",
       updatedAt: "2026-12-26T12:00:00Z",
     };
@@ -1525,7 +1524,9 @@ describe("WorkItemsPanel (#856 C52)", () => {
     expect(row.getAttribute("data-last-editor")).toBe("human");
     expect(screen.getByTestId("work-item-pinned-wi-prot-1").textContent).toBe("고정");
     expect(screen.getByTestId("work-item-protected-wi-prot-1").textContent).toBe("사람 보호");
-    expect(screen.getByTestId("work-item-last-editor-wi-prot-1").textContent).toBe("작성: 사람");
+    expect(screen.getByTestId("work-item-last-editor-wi-prot-1").textContent).toBe(
+      "마지막 수정: 사람",
+    );
 
     fireEvent.click(screen.getByTestId("work-item-start-wi-prot-1"));
     await waitFor(() => {
@@ -1535,18 +1536,92 @@ describe("WorkItemsPanel (#856 C52)", () => {
     });
     expect(patchBodies[0]?.expectedRevision).toBe(4);
 
-    for (const code of [
-      "work_item_revision_conflict",
-      "work_item_human_protected",
-      "work_item_terminal_locked",
-      "work_item_idempotency_mismatch",
-      "work_item_dependency_incomplete",
-      "work_item_limit_exceeded",
-    ]) {
-      const formatted = formatWorkItemError(new WorkItemApiError(409, code, "conflict"), true);
+    for (const [status, code] of [
+      [409, "work_item_revision_conflict"],
+      [409, "work_item_human_protected"],
+      [409, "work_item_terminal_locked"],
+      [409, "work_item_idempotency_mismatch"],
+      [409, "work_item_idempotency_conflict"],
+      [409, "work_item_dependency_incomplete"],
+      [400, "too_many_work_items"],
+      [400, "work_item_limit_exceeded"],
+    ] as const) {
+      const formatted = formatWorkItemError(new WorkItemApiError(status, code, "conflict"), true);
       expect(formatted.code).toBe(code);
       expect(formatted.message).toContain(code);
       expect(formatted.message).not.toContain("지금 상태에서는 바꿀 수 없어요.");
+      if (status === 400) {
+        expect(formatted.message).toContain("최대 개수");
+      }
+    }
+  });
+
+  it("does not show cleared AI plan notice when an empty todo_list is failed or in_progress", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      jsonResponse({
+        sessionId: AGENT_SESSION.id,
+        workItems: [],
+        completionAuthority: "af_run_done_only",
+        isRunDoneTruth: false,
+      }),
+    );
+
+    const now = "2026-12-26T12:00:00Z";
+    const client = await makeHttpTestClient([AGENT_SESSION]);
+    renderWithClient(<WorkItemsPanel sessionId={AGENT_SESSION.id} />, client);
+    await screen.findByTestId("work-items-empty");
+
+    for (const status of ["in_progress", "failed", "declined"] as const) {
+      act(() => {
+        useTranscriptsStore.getState().load(
+          {
+            session: { ...AGENT_SESSION, rootThreadId: "th-root" },
+            seq: 1,
+            threads: [
+              {
+                id: "th-root",
+                sessionId: AGENT_SESSION.id,
+                parentThreadId: null,
+                parentItemId: null,
+                title: null,
+                agentType: null,
+                createdAt: now,
+              },
+            ],
+            turns: [
+              {
+                id: "turn-1",
+                threadId: "th-root",
+                sessionId: AGENT_SESSION.id,
+                status: "running",
+                startedAt: now,
+                completedAt: null,
+                error: null,
+              },
+            ],
+            items: [
+              {
+                sessionId: AGENT_SESSION.id,
+                threadId: "th-root",
+                turnId: "turn-1",
+                position: 0,
+                item: {
+                  id: `todo-empty-${status}`,
+                  kind: "todo_list",
+                  status,
+                  todos: [],
+                },
+                createdAt: now,
+                updatedAt: now,
+              },
+            ],
+            earlierTurns: 0,
+          },
+          { replace: true },
+        );
+      });
+      expect(screen.queryByTestId("work-items-ai-todos-cleared")).toBeNull();
+      expect(screen.queryByTestId("work-items-ai-todos")).toBeNull();
     }
   });
 });

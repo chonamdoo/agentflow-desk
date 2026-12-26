@@ -340,9 +340,9 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "workItems.reopen": "다시 열기",
   "workItems.meta.pinned": "고정",
   "workItems.meta.humanProtected": "사람 보호",
-  "workItems.meta.lastEditor.human": "작성: 사람",
-  "workItems.meta.lastEditor.agent": "작성: 에이전트",
-  "workItems.meta.lastEditor.system": "작성: 시스템",
+  "workItems.meta.lastEditor.human": "마지막 수정: 사람",
+  "workItems.meta.lastEditor.agent": "마지막 수정: 에이전트",
+  "workItems.meta.lastEditor.system": "마지막 수정: 시스템",
   "workItems.error.readOnly": "읽기 전용 권한에서는 할 일을 추가하거나 바꿀 수 없어요.",
   "workItems.error.revisionConflict":
     "다른 곳에서 먼저 바뀐 할 일이에요. 새 목록을 불러왔어요. ({code})",
