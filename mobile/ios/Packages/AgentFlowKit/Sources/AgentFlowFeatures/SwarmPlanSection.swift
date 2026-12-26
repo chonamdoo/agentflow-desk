@@ -17,6 +17,17 @@ public struct SwarmPlanSection: View {
     @State private var editingSlices: [SwarmPlanSliceEdit] = []
     @State private var activeEditSheetId: String?
 
+    static func rejectAlertModel() -> NaraAlertModel {
+        NaraAlertModel(
+            id: Self.rejectAlertId,
+            title: "병렬 계획을 거절할까요?",
+            message: "이 계획은 실행되지 않아요. 필요하면 PM에게 새 계획을 요청할 수 있어요.",
+            primaryLabel: "거절",
+            secondaryLabel: "닫기",
+            isDestructive: true
+        )
+    }
+
     private static let rejectAlertId = "swarm-plan-reject-confirm"
     private static let editSheetId = "swarm-plan-edit-sheet"
 
@@ -95,6 +106,7 @@ public struct SwarmPlanSection: View {
                     slices: $editingSlices,
                     isSaving: viewModel.inFlightBatchId == batch.batchId,
                     canMutate: canMutate,
+                    errorMessage: viewModel.actionError,
                     onClose: { closeEditSheet() },
                     onSave: {
                         let submitted = editingSlices
@@ -107,7 +119,7 @@ public struct SwarmPlanSection: View {
                                 repository: repository,
                                 canMutate: canMutate
                             )
-                            if ok {
+                            if ok || SwarmPlanErrorCopy.shouldReloadAfterError(code: viewModel.lastActionErrorCode) {
                                 closeEditSheet()
                             }
                         }
@@ -115,38 +127,27 @@ public struct SwarmPlanSection: View {
                 )
             }
         }
-        .overlay {
-            if let batch = pendingRejectBatch,
-               let alert = sheetCoordinator?.activeAlert,
-               alert.id == Self.rejectAlertId {
-                ZStack {
-                    Color.black.opacity(AgentFlowOpacity.scrim)
-                        .ignoresSafeArea()
-                        .onTapGesture { dismissRejectAlert() }
-                    NaraAlert(
-                        model: alert,
-                        onPrimary: {
-                            let target = batch
-                            dismissRejectAlert()
-                            Task {
-                                await viewModel.reject(
-                                    batch: target,
-                                    projectId: projectId,
-                                    authContextKey: authContextKey,
-                                    repository: repository,
-                                    canMutate: canMutate
-                                )
-                            }
-                        },
-                        onSecondary: { dismissRejectAlert() }
+        .naraManagedAlert(
+            model: pendingRejectBatch.map { _ in Self.rejectAlertModel() },
+            onPrimary: {
+                guard let target = pendingRejectBatch else { return }
+                pendingRejectBatch = nil
+                Task {
+                    await viewModel.reject(
+                        batch: target,
+                        projectId: projectId,
+                        authContextKey: authContextKey,
+                        repository: repository,
+                        canMutate: canMutate
                     )
-                    .padding(.horizontal, AgentFlowSpace.u4)
                 }
-                .accessibilityIdentifier("swarm-plan-reject-alert")
+            },
+            onSecondary: {
+                pendingRejectBatch = nil
             }
-        }
+        )
         .onDisappear {
-            dismissRejectAlert()
+            pendingRejectBatch = nil
             closeEditSheet()
         }
     }
@@ -186,7 +187,7 @@ public struct SwarmPlanSection: View {
                         SwarmPlanSliceRow(slice: slice)
                     }
                 }
-                .onAppear {
+                .onChange(of: batch.compositionViewKey, initial: true) { _, _ in
                     viewModel.markCompositionsShown(for: batch)
                 }
             } else {
@@ -259,26 +260,7 @@ public struct SwarmPlanSection: View {
     }
 
     private func requestRejectConfirmation(for batch: SwarmPlanBatch) {
-        let model = NaraAlertModel(
-            id: Self.rejectAlertId,
-            title: "병렬 계획을 거절할까요?",
-            message: "이 계획은 실행되지 않아요. 필요하면 PM에게 새 계획을 요청할 수 있어요.",
-            primaryLabel: "거절",
-            secondaryLabel: "닫기",
-            isDestructive: true
-        )
-        if let sheetCoordinator {
-            guard sheetCoordinator.presentAlert(model) else { return }
-        }
         pendingRejectBatch = batch
-    }
-
-    private func dismissRejectAlert() {
-        guard pendingRejectBatch != nil else { return }
-        pendingRejectBatch = nil
-        if sheetCoordinator?.activeAlert?.id == Self.rejectAlertId {
-            sheetCoordinator?.dismissAlert()
-        }
     }
 
     private func openEditSheet(for batch: SwarmPlanBatch) {
@@ -286,6 +268,7 @@ public struct SwarmPlanSection: View {
             guard sheetCoordinator.presentSheet(id: Self.editSheetId) else { return }
             activeEditSheetId = Self.editSheetId
         }
+        viewModel.clearActionFeedback()
         editingSlices = batch.slices.map(SwarmPlanSliceEdit.init(slice:))
         editingBatch = batch
     }
@@ -303,6 +286,9 @@ public struct SwarmPlanSection: View {
 public struct SwarmPlanSliceRow: View {
     @Environment(\.colorScheme) private var colorScheme
     private let slice: SwarmPlanSlice
+
+    private static let rejectAlertId = "swarm-plan-reject-confirm"
+    private static let editSheetId = "swarm-plan-edit-sheet"
 
     public init(slice: SwarmPlanSlice) {
         self.slice = slice
@@ -338,7 +324,7 @@ public struct SwarmPlanSliceRow: View {
             }
 
             if let composition = slice.composition {
-                let dispositionSuffix = composition.disposition.map { " · \($0)" } ?? ""
+                let dispositionSuffix = composition.dispositionLabelKo.map { " · \($0)" } ?? ""
                 let detail = "\(composition.label)\(dispositionSuffix) · \(composition.filename) · \(composition.sha256Prefix)"
                 metadataLine(label: "흐름", value: detail, palette: palette)
             } else {
@@ -368,9 +354,23 @@ struct SwarmPlanEditSheet: View {
     @Binding var slices: [SwarmPlanSliceEdit]
     let isSaving: Bool
     let canMutate: Bool
+    let errorMessage: String?
     let onClose: () -> Void
     let onSave: () -> Void
     @FocusState private var focusedField: String?
+
+    static func canSaveEdits(
+        slices: [SwarmPlanSliceEdit],
+        canMutate: Bool,
+        isSaving: Bool
+    ) -> Bool {
+        guard canMutate, !isSaving, !slices.isEmpty else { return false }
+        return slices.allSatisfy { slice in
+            !slice.task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !slice.provider.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !slice.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -381,22 +381,31 @@ struct SwarmPlanEditSheet: View {
                 onClose()
             },
             footerTitle: isSaving ? "저장 중..." : "수정 저장",
-            isFooterDisabled: !canMutate || isSaving,
+            isFooterDisabled: !Self.canSaveEdits(slices: slices, canMutate: canMutate, isSaving: isSaving),
             onFooterAction: {
                 focusedField = nil
                 onSave()
             }
         ) {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
-                ForEach(slices.indices, id: \.self) { index in
-                    if index > 0 {
-                        AgentFlowGroupedRowDivider(leadingInset: 0)
-                    }
-                    sliceEditor(index: index, palette: palette)
-                }
-            }
-            .padding(.top, AgentFlowSpace.u2)
+            editorContent(palette: palette)
         }
+    }
+
+    @ViewBuilder
+    func editorContent(palette: AgentFlowPalette) -> some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
+            if let errorMessage, !errorMessage.isEmpty {
+                NaraNote(message: errorMessage, tone: .failed)
+                    .accessibilityIdentifier("swarm-plan-edit-error")
+            }
+            ForEach(slices.indices, id: \.self) { index in
+                if index > 0 {
+                    AgentFlowGroupedRowDivider(leadingInset: 0)
+                }
+                sliceEditor(index: index, palette: palette)
+            }
+        }
+        .padding(.top, AgentFlowSpace.u2)
     }
 
     @ViewBuilder

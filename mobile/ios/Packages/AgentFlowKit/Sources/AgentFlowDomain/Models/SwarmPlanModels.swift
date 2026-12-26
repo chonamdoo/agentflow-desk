@@ -28,6 +28,19 @@ public struct SwarmPlanComposition: Equatable, Sendable, Hashable {
     public var sha256Prefix: String {
         String(sha256.prefix(12))
     }
+
+    public var dispositionLabelKo: String? {
+        guard let raw = disposition?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        switch raw {
+        case "pr": return "PR"
+        case "report": return "보고"
+        case "managed": return "관리"
+        default: return raw
+        }
+    }
 }
 
 public struct SwarmPlanSlice: Equatable, Sendable, Identifiable {
@@ -143,6 +156,15 @@ public struct SwarmPlanBatch: Equatable, Sendable, Identifiable {
 
     public var isProposed: Bool {
         state == "proposed"
+    }
+
+    public var isVisibleInPmChat: Bool {
+        switch state {
+        case "proposed", "active", "running", "partial_failure", "conflict":
+            return true
+        default:
+            return false
+        }
     }
 
     public var retryableSliceRefs: [String] {
@@ -301,16 +323,39 @@ public enum SwarmPlanErrorCopy {
         return refreshTriggerCodes.contains(code)
     }
 
+    public static func conflictMessageKo(code: String?, reloaded: Bool) -> String {
+        switch code {
+        case "composition_changed":
+            return reloaded
+                ? "작업 흐름 파일이 바뀌었어요. 최신 계획을 다시 불러왔어요. 흐름을 다시 선택하거나 파일을 되돌린 뒤 승인해 주세요."
+                : "작업 흐름 파일이 바뀌었어요. 최신 계획을 불러오지 못했어요. 다시 불러온 뒤 흐름을 다시 선택하거나 파일을 되돌려 승인해 주세요."
+        case "composition_not_shown":
+            return reloaded
+                ? "작업 흐름 정보를 먼저 확인해야 승인할 수 있어요. 최신 계획을 다시 불러왔어요."
+                : "작업 흐름 정보를 먼저 확인해야 승인할 수 있어요. 최신 계획을 불러오지 못했으니 다시 확인해 주세요."
+        case "plan_sha_mismatch":
+            return reloaded
+                ? "계획이 이미 수정되었어요. 최신 계획을 다시 불러왔으니 확인 후 진행해 주세요."
+                : "계획이 이미 수정되었어요. 최신 계획을 불러오지 못했으니 다시 확인해 주세요."
+        case "plan_already_consumed":
+            return reloaded
+                ? "이미 처리된 계획이에요. 최신 상태를 다시 불러왔어요."
+                : "이미 처리된 계획이에요. 최신 상태를 불러오지 못했으니 다시 확인해 주세요."
+        default:
+            return messageKo(code: code)
+        }
+    }
+
     public static func messageKo(code: String?, fallback: String? = nil) -> String {
         switch code {
         case "composition_changed":
-            return "작업 흐름 파일이 바뀌었어요. 최신 계획을 다시 불러왔어요. 바뀐 내용을 확인한 뒤 다시 승인해 주세요."
+            return conflictMessageKo(code: code, reloaded: true)
         case "composition_not_shown":
-            return "작업 흐름 정보를 먼저 확인해야 승인할 수 있어요. 최신 계획을 다시 불러왔어요."
+            return conflictMessageKo(code: code, reloaded: true)
         case "plan_sha_mismatch":
-            return "계획이 이미 수정되었어요. 최신 계획을 다시 불러왔으니 확인 후 진행해 주세요."
+            return conflictMessageKo(code: code, reloaded: true)
         case "plan_already_consumed":
-            return "이미 처리된 계획이에요. 최신 상태를 다시 불러왔어요."
+            return conflictMessageKo(code: code, reloaded: true)
         case "forbidden", "mobile_readonly", "readonly_forbidden":
             return "읽기 전용 연결이라 계획을 바꿀 수 없어요."
         case "owner_required":

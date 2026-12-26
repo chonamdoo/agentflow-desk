@@ -99,6 +99,10 @@ final class SwarmPlanRealServerTests: XCTestCase {
             XCTAssertEqual(initial.slices.first { $0.ref == "slice-a" }?.effort, "high")
             XCTAssertEqual(initial.slices.first { $0.ref == "slice-a" }?.composition?.filename, "demo.yaml")
 
+            await assertRefused("missing project 404", codes: ["project_not_found"]) {
+                _ = try await ownerClient.listBatches(projectId: "missing-project-3281", state: "all", limit: 20)
+            }
+
             await assertRefused("composition_not_shown", codes: ["composition_not_shown"]) {
                 _ = try await ownerClient.approveBatch(
                     projectId: projectId,
@@ -165,6 +169,52 @@ final class SwarmPlanRealServerTests: XCTestCase {
                     compositionsShown: true
                 )
             }
+
+            let approveBatchId = "batch-approve-\(UUID().uuidString.lowercased())"
+            let approveBody: [String: Any] = [
+                "baseOid": baseOid,
+                "slices": [
+                    [
+                        "ref": "slice-a",
+                        "task": "approve slice a",
+                        "ownedPaths": ["a.txt"],
+                        "acceptanceCommand": "true",
+                        "provider": "claude",
+                        "model": "sonnet",
+                        "effort": "high",
+                    ],
+                    [
+                        "ref": "slice-b",
+                        "task": "approve slice b",
+                        "ownedPaths": ["b.txt"],
+                        "acceptanceCommand": "true",
+                        "provider": "claude",
+                        "model": "sonnet",
+                        "effort": "medium",
+                    ],
+                ],
+            ]
+            let approveRaw = try JSONSerialization.data(
+                withJSONObject: approveBody,
+                options: [.sortedKeys, .withoutEscapingSlashes]
+            )
+            let approveSha = SHA256.hash(data: approveRaw).map { String(format: "%02x", $0) }.joined()
+            let approveJSON = String(decoding: approveRaw, as: UTF8.self).replacingOccurrences(of: "'", with: "''")
+            try desk.sql(
+                "INSERT INTO pm_swarm_notes (note_id, project_id, kind, body_json, plan_id, plan_sha, created_at, updated_at) " +
+                "VALUES ('note-\(approveBatchId)', '\(projectId)', 'plan', '\(approveJSON)', '\(approveBatchId)', '\(approveSha)', '\(now)', '\(now)'); " +
+                "INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, declared_owned_paths_json, plan_id, plan_sha, authorized_estop_epoch, start_attempted, request_id, pinned_provider, pinned_model, pinned_effort, model_observation_status, created_at, updated_at) " +
+                "VALUES ('slice-a-\(approveBatchId)', '\(projectId)', 'plan', 'scoped', 'user', '[\"a.txt\"]', '\(approveBatchId)', '\(approveSha)', 0, 0, '\(approveBatchId):attempt-0:slice-a', 'claude', 'sonnet', 'high', 'none', '\(now)', '\(now)'); " +
+                "INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, declared_owned_paths_json, plan_id, plan_sha, authorized_estop_epoch, start_attempted, request_id, pinned_provider, pinned_model, pinned_effort, model_observation_status, created_at, updated_at) " +
+                "VALUES ('slice-b-\(approveBatchId)', '\(projectId)', 'plan', 'scoped', 'user', '[\"b.txt\"]', '\(approveBatchId)', '\(approveSha)', 0, 0, '\(approveBatchId):attempt-0:slice-b', 'claude', 'sonnet', 'medium', 'none', '\(now)', '\(now)');"
+            )
+            let approved = try await ownerClient.approveBatch(
+                projectId: projectId,
+                batchId: approveBatchId,
+                planSha: approveSha,
+                compositionsShown: true
+            )
+            XCTAssertEqual(approved.slices.count, 2)
         }
     }
 }

@@ -327,6 +327,111 @@ final class SwarmPlanApprovalTests: XCTestCase {
         )
         XCTAssertEqual(comp.filename, "demo-flow.yaml")
         XCTAssertEqual(comp.sha256Prefix, "0123456789ab")
+        XCTAssertEqual(comp.dispositionLabelKo, "관리")
+        XCTAssertEqual(SwarmPlanComposition(selector: "a.yaml", label: "A", disposition: "pr", sha256: "1").dispositionLabelKo, "PR")
+        XCTAssertEqual(SwarmPlanComposition(selector: "b.yaml", label: "B", disposition: "report", sha256: "1").dispositionLabelKo, "보고")
+        XCTAssertEqual(SwarmPlanComposition(selector: "c.yaml", label: "C", disposition: "custom", sha256: "1").dispositionLabelKo, "custom")
+    }
+
+    @MainActor
+    func testPmListFiltersCompletedAndRejectedBatches() async {
+        let states = ["proposed", "active", "partial_failure", "conflict", "completed", "rejected"]
+        let all = states.map { Self.sampleBatch(batchId: "b-\($0)", state: $0) }
+        let repo = FakeSwarmBatchRepository(batches: all)
+        let vm = SwarmPlanViewModel()
+
+        await vm.load(projectId: "proj-1", authContextKey: "host-a", repository: repo)
+        XCTAssertEqual(vm.batches.map(\.state), ["proposed", "active", "partial_failure", "conflict"])
+    }
+
+    @MainActor
+    func testCompositionChangedReloadFailureShowsHonestCopy() async {
+        let batch = Self.sampleBatch()
+        let repo = FakeSwarmBatchRepository(
+            batches: [batch],
+            listQueue: [
+                .success([batch]),
+                .failure(DomainError.networkFailure("offline")),
+            ],
+            approveQueue: [.failure(DomainError.serverRefused(code: "composition_changed", message: "changed"))]
+        )
+        let vm = SwarmPlanViewModel()
+        await vm.load(projectId: "proj-1", authContextKey: "host-a", repository: repo)
+        vm.markCompositionsShown(for: batch)
+
+        let ok = await vm.approve(batch: batch, projectId: "proj-1", authContextKey: "host-a", repository: repo, canMutate: true)
+        XCTAssertFalse(ok)
+        XCTAssertEqual(vm.reloadCountForConflict, 1)
+        XCTAssertEqual(vm.actionError, SwarmPlanErrorCopy.conflictMessageKo(code: "composition_changed", reloaded: false))
+        XCTAssertTrue(vm.actionError?.contains("불러오지 못했어요") == true)
+    }
+
+    @MainActor
+    func testSameBatchIdWithRevisedPlanShaRequiresAndAcceptsFreshShownKey() async {
+        let v1 = Self.sampleBatch(batchId: "batch-same", planSha: "sha-v1")
+        let v2 = Self.sampleBatch(batchId: "batch-same", planSha: "sha-v2")
+        let repo = FakeSwarmBatchRepository(batches: [v1], reviseResult: .success(v2))
+        let vm = SwarmPlanViewModel()
+
+        await vm.load(projectId: "proj-1", authContextKey: "host-a", repository: repo)
+        vm.markCompositionsShown(for: v1)
+        XCTAssertTrue(vm.hasShownCompositions(for: v1))
+        XCTAssertFalse(vm.hasShownCompositions(for: v2))
+
+        await repo.setDefaultList([v2])
+        let revised = await vm.revise(
+            batch: v1,
+            edits: [SwarmPlanSliceEdit(slice: v1.slices[0])],
+            projectId: "proj-1",
+            authContextKey: "host-a",
+            repository: repo,
+            canMutate: true
+        )
+        XCTAssertTrue(revised)
+        XCTAssertEqual(vm.batches.first?.compositionViewKey, "batch-same:sha-v2")
+        XCTAssertFalse(vm.hasShownCompositions(for: v2))
+
+        vm.markCompositionsShown(for: v2)
+        XCTAssertTrue(vm.hasShownCompositions(for: v2))
+        let approved = await vm.approve(
+            batch: v2,
+            projectId: "proj-1",
+            authContextKey: "host-a",
+            repository: repo,
+            canMutate: true
+        )
+        XCTAssertTrue(approved)
+        let calls = await repo.approveCalls
+        XCTAssertEqual(calls.map(\.planSha), ["sha-v2"])
+        XCTAssertEqual(calls.map(\.compositionsShown), [true])
+    }
+
+    @MainActor
+    func testEditSheetRejectsBlankRequiredFields() {
+        let valid = SwarmPlanSliceEdit(
+            ref: "s1",
+            task: "work",
+            ownedPaths: ["a.swift"],
+            acceptanceCommand: "true",
+            provider: "brand-new-cli",
+            model: "m1"
+        )
+        XCTAssertTrue(SwarmPlanEditSheet.canSaveEdits(slices: [valid], canMutate: true, isSaving: false))
+        XCTAssertFalse(SwarmPlanEditSheet.canSaveEdits(slices: [], canMutate: true, isSaving: false))
+        XCTAssertFalse(SwarmPlanEditSheet.canSaveEdits(slices: [valid], canMutate: false, isSaving: false))
+        XCTAssertFalse(SwarmPlanEditSheet.canSaveEdits(slices: [valid], canMutate: true, isSaving: true))
+
+        var blankTask = valid
+        blankTask.task = "   "
+        XCTAssertFalse(SwarmPlanEditSheet.canSaveEdits(slices: [blankTask], canMutate: true, isSaving: false))
+
+        var blankProvider = valid
+        blankProvider.provider = ""
+        XCTAssertFalse(SwarmPlanEditSheet.canSaveEdits(slices: [blankProvider], canMutate: true, isSaving: false))
+
+        var blankModel = valid
+        blankModel.model = "\n"
+        XCTAssertFalse(SwarmPlanEditSheet.canSaveEdits(slices: [blankModel], canMutate: true, isSaving: false))
     }
 
     @MainActor
@@ -345,10 +450,42 @@ final class SwarmPlanApprovalTests: XCTestCase {
 
         let widths: [CGFloat] = [320, 375]
         let schemes: [(String, ColorScheme)] = [("light", .light), ("dark", .dark)]
+        func saveImage<V: View>(_ view: V, width: CGFloat, filename: String) throws {
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 2.0
+            renderer.proposedSize = ProposedViewSize(width: width, height: nil)
+            let cgImage = try XCTUnwrap(renderer.cgImage)
+            let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+            let tiff = try XCTUnwrap(nsImage.tiffRepresentation)
+            let bitmap = try XCTUnwrap(NSBitmapImageRep(data: tiff))
+            let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            try png.write(to: dirURL.appendingPathComponent(filename))
+        }
+        func saveHostedImage<V: View>(_ view: V, width: CGFloat, scheme: ColorScheme, filename: String) throws {
+            let hosting = NSHostingView(rootView: view)
+            hosting.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+            hosting.frame = NSRect(x: 0, y: 0, width: width, height: 1000)
+            hosting.layoutSubtreeIfNeeded()
+            let targetHeight = max(hosting.fittingSize.height, 420)
+            hosting.frame = NSRect(x: 0, y: 0, width: width, height: targetHeight)
+            let window = NSWindow(
+                contentRect: hosting.frame,
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.appearance = hosting.appearance
+            window.contentView = hosting
+            hosting.layoutSubtreeIfNeeded()
+            let rep = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+            hosting.cacheDisplay(in: hosting.bounds, to: rep)
+            let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            try png.write(to: dirURL.appendingPathComponent(filename))
+        }
         for width in widths {
             for (name, scheme) in schemes {
                 let palette = AgentFlowPalette.resolved(for: scheme)
-                let view = SwarmPlanSection(
+                let cardView = SwarmPlanSection(
                     projectId: "proj-1",
                     authContextKey: "host-a",
                     canMutate: true,
@@ -359,16 +496,51 @@ final class SwarmPlanApprovalTests: XCTestCase {
                 .frame(width: width)
                 .background(palette.bg)
                 .environment(\.colorScheme, scheme)
+                try saveImage(cardView, width: width, filename: "swarm-plan-card-\(Int(width))-\(name).png")
 
-                let renderer = ImageRenderer(content: view)
-                renderer.scale = 2.0
-                renderer.proposedSize = ProposedViewSize(width: width, height: nil)
-                let cgImage = try XCTUnwrap(renderer.cgImage)
-                let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-                let tiff = try XCTUnwrap(nsImage.tiffRepresentation)
-                let bitmap = try XCTUnwrap(NSBitmapImageRep(data: tiff))
-                let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-                try png.write(to: dirURL.appendingPathComponent("swarm-plan-\(Int(width))-\(name).png"))
+                let editSheet = SwarmPlanEditSheet(
+                    batch: batch,
+                    slices: .constant(batch.slices.map(SwarmPlanSliceEdit.init(slice:))),
+                    isSaving: false,
+                    canMutate: true,
+                    errorMessage: "작업 흐름 파일이 바뀌었어요. 흐름을 다시 선택해 주세요.",
+                    onClose: {},
+                    onSave: {}
+                )
+                let editView = VStack(spacing: AgentFlowSpace.u3) {
+                    NaraHead(
+                        title: "병렬 계획 수정",
+                        actions: [
+                            NaraHeadAction(
+                                id: "close",
+                                systemImage: "xmark",
+                                label: NaraCopy.closeAction,
+                                action: {}
+                            )
+                        ]
+                    )
+                    editSheet.editorContent(palette: palette)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                    Button("수정 저장") {}
+                        .buttonStyle(AchromaticPrimaryButtonStyle())
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.bottom, AgentFlowSpace.u4)
+                }
+                .frame(width: width)
+                .background(palette.s1)
+                .environment(\.colorScheme, scheme)
+                try saveHostedImage(editView, width: width, scheme: scheme, filename: "swarm-plan-edit-sheet-\(Int(width))-\(name).png")
+
+                let alertView = NaraAlert(
+                    model: SwarmPlanSection.rejectAlertModel(),
+                    onPrimary: {},
+                    onSecondary: {}
+                )
+                .padding(AgentFlowSpace.u4)
+                .frame(width: width)
+                .background(palette.bg)
+                .environment(\.colorScheme, scheme)
+                try saveImage(alertView, width: width, filename: "swarm-plan-reject-alert-\(Int(width))-\(name).png")
             }
         }
     }

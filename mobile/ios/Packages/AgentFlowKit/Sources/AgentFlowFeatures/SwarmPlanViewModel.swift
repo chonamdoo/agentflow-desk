@@ -11,6 +11,7 @@ public final class SwarmPlanViewModel {
     public private(set) var loadError: String?
     public private(set) var loadErrorCode: String?
     public private(set) var actionError: String?
+    public private(set) var lastActionErrorCode: String?
     public private(set) var actionNotice: String?
     public private(set) var shownCompositionKeys: Set<String> = []
     public private(set) var reloadCountForConflict: Int = 0
@@ -45,6 +46,7 @@ public final class SwarmPlanViewModel {
 
     public func clearActionFeedback() {
         actionError = nil
+        lastActionErrorCode = nil
         actionNotice = nil
     }
 
@@ -63,6 +65,7 @@ public final class SwarmPlanViewModel {
             batches = []
             shownCompositionKeys = []
             actionError = nil
+            lastActionErrorCode = nil
             actionNotice = nil
             inFlightBatchId = nil
         }
@@ -87,7 +90,7 @@ public final class SwarmPlanViewModel {
                   activeAuthContextKey == resolvedAuth else {
                 return
             }
-            batches = loaded
+            batches = loaded.filter(\.isVisibleInPmChat)
         } catch {
             guard loadGeneration == gen,
                   activeProjectId == projectId,
@@ -248,6 +251,7 @@ public final class SwarmPlanViewModel {
         let resolvedAuth = authContextKey ?? "offline"
         inFlightBatchId = batchId
         actionError = nil
+        lastActionErrorCode = nil
         actionNotice = nil
         defer {
             if inFlightBatchId == batchId {
@@ -267,10 +271,16 @@ public final class SwarmPlanViewModel {
                 return false
             }
             let code = SwarmPlanErrorCopy.errorCode(from: error)
-            actionError = SwarmPlanErrorCopy.messageKo(error: error)
+            lastActionErrorCode = code
             if SwarmPlanErrorCopy.shouldReloadAfterError(code: code) {
                 reloadCountForConflict += 1
                 await load(projectId: projectId, authContextKey: authContextKey, repository: repository)
+                guard activeProjectId == projectId, activeAuthContextKey == resolvedAuth else {
+                    return false
+                }
+                actionError = SwarmPlanErrorCopy.conflictMessageKo(code: code, reloaded: loadError == nil)
+            } else {
+                actionError = SwarmPlanErrorCopy.messageKo(error: error)
             }
             return false
         }
