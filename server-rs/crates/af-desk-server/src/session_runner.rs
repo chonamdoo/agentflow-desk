@@ -2182,6 +2182,9 @@ pub async fn drain_next_queued_turn(
     data_dir: &Path,
     session_id: &str,
 ) {
+    if !crate::held_queue::flush_expired_before_drain(db, state, realtime).await {
+        return;
+    }
     let drain_host_mode = state.current_host_mode();
     let stop_blocked = run_db(db, move |d| {
         Ok(crate::policy_shadow::enforce_stop_policy(d, drain_host_mode, false, false).is_err())
@@ -2262,7 +2265,7 @@ pub async fn drain_next_queued_turn(
     let sid_prov = session_id.to_string();
     let tid_prov = turn_id.clone();
     let effective_provenance = run_db(&db_prov, move |d| {
-        Ok(crate::policy_shadow::take_queued_turn_provenance_db(
+        Ok(crate::policy_shadow::peek_queued_turn_provenance_db(
             d, &sid_prov, &tid_prov,
         ))
     })
@@ -2337,7 +2340,6 @@ pub fn cancel_non_af_active_turns_on_estop(
     }
     for sid in &cancelled_ids {
         state.unregister_active_account_turn(sid);
-        state.clear_queued_turn_wakes(sid);
     }
     for tx in senders {
         let _ = tx.send(());
@@ -8799,8 +8801,11 @@ pub fn spawn_session_turn_with_provenance(
         params
             .state
             .unregister_active_account_turn_if_idle(&params.session.id);
-        params.state.clear_queued_turn_wakes(&params.session.id);
-        crate::policy_shadow::clear_queued_turn_provenance_db(&params.db, &params.session.id);
+        crate::held_queue::clear_non_held_provenance_and_wakes(
+            &params.db,
+            &params.state,
+            &params.session.id,
+        );
         let (db, realtime) = (params.db, params.realtime);
         tokio::spawn(async move { sync_db_events_and_notify(&db, &realtime).await });
         return;
@@ -8819,24 +8824,14 @@ pub fn spawn_session_turn_with_provenance(
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(active) = active_guard.get(&params.session.id) {
                 if active.turn_id != params.turn_id {
-                    if let Err(err) = crate::policy_shadow::park_queued_turn_provenance_db(
+                    crate::held_queue::park_queued_turn(
                         &params.db,
+                        &params.state,
                         &params.session.id,
                         &params.turn_id,
                         provenance,
-                    ) {
-                        eprintln!(
-                            "Failed to park queued turn provenance for {}:{}: {err}",
-                            params.session.id, params.turn_id
-                        );
-                    }
-                    if let Some(wake) = params.turn_wake.take() {
-                        params.state.park_queued_turn_wake(
-                            &params.session.id,
-                            params.turn_id.clone(),
-                            wake,
-                        );
-                    }
+                        params.turn_wake.take(),
+                    );
                 }
                 let running_turn_id = active.turn_id.clone();
                 drop(active_guard);
@@ -8844,49 +8839,80 @@ pub fn spawn_session_turn_with_provenance(
                 return;
             }
         }
-        if let Ok(Some((thread_id, turn_id, prompt, raw_attachments))) = params
+        match params
             .db
             .next_queued_session_turn_with_attachments(&params.session.id)
         {
-            if turn_id != params.turn_id {
-                if let Err(err) = crate::policy_shadow::park_queued_turn_provenance_db(
+            Ok(Some((thread_id, turn_id, prompt, raw_attachments))) => {
+                if turn_id != params.turn_id {
+                    crate::held_queue::park_queued_turn(
+                        &params.db,
+                        &params.state,
+                        &params.session.id,
+                        &params.turn_id,
+                        provenance,
+                        None,
+                    );
+                    provenance = crate::policy_shadow::peek_queued_turn_provenance_db(
+                        &params.db,
+                        &params.session.id,
+                        &turn_id,
+                    )
+                    .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
+                    crate::policy_shadow::remember_turn_sender_db(
+                        &params.db,
+                        &params.session.id,
+                        &turn_id,
+                        provenance,
+                    );
+                }
+                params.turn_wake = params.state.exchange_queued_turn_wake(
+                    &params.session.id,
+                    params.turn_id.clone(),
+                    params.turn_wake.take(),
+                    &turn_id,
+                );
+                params.thread_id = thread_id;
+                params.turn_id = turn_id;
+                params.prompt = prompt;
+                params.attachments = crate::chat_attachments::rehydrate_saved_attachments(
+                    &raw_attachments,
+                    &params.data_dir,
+                    Some(&params.db),
+                );
+            }
+            Ok(None) => {
+                crate::held_queue::park_queued_turn(
                     &params.db,
+                    &params.state,
                     &params.session.id,
                     &params.turn_id,
                     provenance,
-                ) {
-                    eprintln!(
-                        "Failed to park queued turn provenance for {}:{}: {err}",
-                        params.session.id, params.turn_id
-                    );
-                }
-                provenance = crate::policy_shadow::take_queued_turn_provenance_db(
-                    &params.db,
-                    &params.session.id,
-                    &turn_id,
-                )
-                .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
-                crate::policy_shadow::remember_turn_sender_db(
-                    &params.db,
-                    &params.session.id,
-                    &turn_id,
-                    provenance,
+                    params.turn_wake.take(),
                 );
+                params
+                    .state
+                    .unregister_active_account_turn_if_idle(&params.session.id);
+                return;
             }
-            params.turn_wake = params.state.exchange_queued_turn_wake(
-                &params.session.id,
-                params.turn_id.clone(),
-                params.turn_wake.take(),
-                &turn_id,
-            );
-            params.thread_id = thread_id;
-            params.turn_id = turn_id;
-            params.prompt = prompt;
-            params.attachments = crate::chat_attachments::rehydrate_saved_attachments(
-                &raw_attachments,
-                &params.data_dir,
-                Some(&params.db),
-            );
+            Err(err) => {
+                eprintln!(
+                    "held_queue: next queued turn lookup failed for {}: {err}",
+                    params.session.id
+                );
+                crate::held_queue::park_queued_turn(
+                    &params.db,
+                    &params.state,
+                    &params.session.id,
+                    &params.turn_id,
+                    provenance,
+                    params.turn_wake.take(),
+                );
+                params
+                    .state
+                    .unregister_active_account_turn_if_idle(&params.session.id);
+                return;
+            }
         }
         params.is_queued_recovery = true;
     }
@@ -8973,8 +8999,11 @@ pub fn spawn_session_turn_with_provenance(
         params
             .state
             .unregister_active_account_turn_if_idle(&params.session.id);
-        params.state.clear_queued_turn_wakes(&params.session.id);
-        crate::policy_shadow::clear_queued_turn_provenance_db(&params.db, &params.session.id);
+        crate::held_queue::clear_non_held_provenance_and_wakes(
+            &params.db,
+            &params.state,
+            &params.session.id,
+        );
         let (db, realtime) = (params.db, params.realtime);
         tokio::spawn(async move { sync_db_events_and_notify(&db, &realtime).await });
         return;
@@ -9018,6 +9047,7 @@ pub fn spawn_session_turn_with_provenance(
             let session_lock = state.session_lock(&session.id);
             let _session_guard = session_lock.lock().await;
             if cancel_rx.try_recv().is_ok() {
+                crate::held_queue::clear_owner_send_now(&session.id, &turn_id);
                 slot_guard.leave_to_next_turn();
                 return;
             }
@@ -9056,69 +9086,35 @@ pub fn spawn_session_turn_with_provenance(
             )
             .await;
             if cc_decision == crate::completion_checks::AutoTurnStartDecision::Denied {
+                crate::held_queue::clear_owner_send_now(&session.id, &turn_id);
                 if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                     drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                 }
                 return;
             }
             if cc_decision == crate::completion_checks::AutoTurnStartDecision::NotAutoTurn {
-                let sid = session.id.clone();
-                let tid = thread_id.clone();
-                let trid = turn_id.clone();
-                let message = json!({ "text": &prompt });
-                let started = run_db(&db, move |d| {
-                    let queued_key = crate::policy_shadow::queued_turn_provenance_key(&sid, &trid);
-                    let last_key = crate::policy_shadow::last_turn_provenance_key(&sid);
-                    let resolve_last = |raw: Option<&str>| {
-                        raw.and_then(crate::policy_shadow::TurnProvenance::decode)
-                            .map_or(provenance, |stored| {
-                                crate::policy_shadow::narrow_turn_provenance(stored, provenance)
-                            })
-                            .encode()
-                    };
-                    let prov_move = af_desk_db::write_sessions::QueuedTurnProvenanceMove {
-                        queued_key: &queued_key,
-                        last_key: &last_key,
-                        resolve_last: &resolve_last,
-                    };
-                    let started = if calls_a_bot(d, &message)? {
-                        d.start_queued_bot_call_with_provenance(&sid, &tid, &trid, &prov_move)?
-                    } else {
-                        d.start_queued_session_turn_with_provenance(&sid, &tid, &trid, &prov_move)?
-                    };
-                    if !started {
-                        crate::policy_shadow::take_queued_turn_provenance_db(d, &sid, &trid);
+                match crate::held_queue::start_queued_turn_or_hold(
+                    &db,
+                    &state,
+                    &realtime,
+                    session.id.clone(),
+                    thread_id.clone(),
+                    turn_id.clone(),
+                    prompt.clone(),
+                    provenance,
+                )
+                .await
+                {
+                    crate::held_queue::PreStartStartResult::Ready => {}
+                    crate::held_queue::PreStartStartResult::StopNoDrain => return,
+                    crate::held_queue::PreStartStartResult::FallthroughDrain => {
+                        if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx)
+                        {
+                            drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
+                                .await;
+                        }
+                        return;
                     }
-                    Ok(started)
-                })
-                .await;
-                let start_ok = matches!(started, Ok(true));
-                if started.is_ok() {
-                    state.take_queued_turn_wake(&session.id, &turn_id);
-                }
-                if !start_ok {
-                    let drain_after = matches!(
-                        &started,
-                        Ok(false)
-                            | Err(DbError::Conflict {
-                                code:
-                                    af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_CODE,
-                                ..
-                            })
-                    );
-                    if let Err(err) = &started {
-                        eprintln!(
-                            "session_runner: failed to start queued turn {}:{}: {err}",
-                            session.id, turn_id
-                        );
-                    }
-                    if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx)
-                        && drain_after
-                    {
-                        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
-                            .await;
-                    }
-                    return;
                 }
             }
             let sid_refresh = session.id.clone();
@@ -9319,22 +9315,17 @@ pub fn spawn_session_turn_with_provenance(
                 let session_lock = state.session_lock(&session.id);
                 let _session_guard = session_lock.lock().await;
                 if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    let sid_stop = session.id.clone();
-                    let _ = run_db(&db, move |d| {
-                        crate::policy_shadow::clear_queued_turn_provenance_db(d, &sid_stop);
-                        d.append_session_turn_message(
-                            &sid_stop,
-                            "interrupt",
-                            &json!({
-                                "reason": reason.as_str(),
-                                "message": crate::policy_shadow::stop_deny_message(reason),
-                            }),
-                            TurnOrigin::Host,
-                        )
-                    })
+                    crate::held_queue::interrupt_preserving_held(
+                        &db,
+                        &state,
+                        &realtime,
+                        &session.id,
+                        json!({
+                            "reason": reason.as_str(),
+                            "message": crate::policy_shadow::stop_deny_message(reason),
+                        }),
+                    )
                     .await;
-                    state.clear_queued_turn_wakes(&session.id);
-                    sync_db_events_and_notify(&db, &realtime).await;
                 }
                 return;
             }
@@ -9342,24 +9333,18 @@ pub fn spawn_session_turn_with_provenance(
                 let session_lock = state.session_lock(&session.id);
                 let _session_guard = session_lock.lock().await;
                 if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    let sid_stop = session.id.clone();
                     crate::policy_shadow::log_stop_state_unavailable(&err);
-                    let msg = crate::policy_shadow::STOP_STATE_UNAVAILABLE_MESSAGE;
-                    let _ = run_db(&db, move |d| {
-                        crate::policy_shadow::clear_queued_turn_provenance_db(d, &sid_stop);
-                        d.append_session_turn_message(
-                            &sid_stop,
-                            "interrupt",
-                            &json!({
-                                "reason": "internal_error",
-                                "message": msg,
-                            }),
-                            TurnOrigin::Host,
-                        )
-                    })
+                    crate::held_queue::interrupt_preserving_held(
+                        &db,
+                        &state,
+                        &realtime,
+                        &session.id,
+                        json!({
+                            "reason": "internal_error",
+                            "message": crate::policy_shadow::STOP_STATE_UNAVAILABLE_MESSAGE,
+                        }),
+                    )
                     .await;
-                    state.clear_queued_turn_wakes(&session.id);
-                    sync_db_events_and_notify(&db, &realtime).await;
                 }
                 return;
             }
@@ -10890,24 +10875,17 @@ pub fn spawn_session_turn_with_provenance(
             )
             .await;
             if let Some(stop_err) = policy_stop_reason {
-                let sid_stop = session.id.clone();
-                let stop_code = stop_err.code("internal_error");
-                let stop_msg = stop_err.message();
-                let _ = run_db(&db, move |d| {
-                    crate::policy_shadow::clear_queued_turn_provenance_db(d, &sid_stop);
-                    d.append_session_turn_message(
-                        &sid_stop,
-                        "interrupt",
-                        &json!({
-                            "reason": stop_code,
-                            "message": stop_msg,
-                        }),
-                        TurnOrigin::Host,
-                    )
-                })
+                crate::held_queue::interrupt_preserving_held(
+                    &db,
+                    &state,
+                    &realtime,
+                    &session.id,
+                    json!({
+                        "reason": stop_err.code("internal_error"),
+                        "message": stop_err.message(),
+                    }),
+                )
                 .await;
-                state.clear_queued_turn_wakes(&session.id);
-                sync_db_events_and_notify(&db, &realtime).await;
             }
             return;
         };

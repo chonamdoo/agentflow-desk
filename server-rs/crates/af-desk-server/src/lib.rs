@@ -50,6 +50,7 @@ pub mod features;
 pub use af_desk_routes::file_line_check;
 pub use af_desk_routes::fleet_projector;
 pub use af_desk_routes::git_env;
+pub use af_desk_routes::held_queue;
 pub mod hill_climb_runs;
 pub(crate) use af_desk_routes::hill_climb_value;
 pub use af_desk_routes::host_adopt;

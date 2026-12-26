@@ -55,6 +55,7 @@ pub use af_desk_factory::git_env;
 pub use af_desk_factory::github_gh;
 pub use af_desk_factory::github_remote;
 pub use af_desk_factory::harness_issue_tool;
+pub use af_desk_factory::held_queue;
 pub use af_desk_factory::hill_climb_value;
 pub use af_desk_factory::hold_gate_scalars;
 pub use af_desk_factory::home_text;

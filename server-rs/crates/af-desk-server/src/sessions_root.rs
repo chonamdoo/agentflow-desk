@@ -51,6 +51,7 @@ pub use af_desk_providers::git_env;
 pub use af_desk_providers::github_gh;
 pub use af_desk_providers::github_remote;
 pub use af_desk_providers::harness_issue_tool;
+pub mod held_queue;
 pub use af_desk_providers::hill_climb_value;
 pub mod hold_gate_scalars;
 pub use af_desk_providers::home_text;

@@ -147,6 +147,30 @@ pub struct VerifiedAttachSession {
     pub expires_at: Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedMobileDevice {
+    pub session_id: String,
+    pub label: String,
+}
+
+pub fn verified_mobile_device_for_caller(
+    actor: &str,
+    bearer_token: Option<&str>,
+    verify: impl FnOnce(&str) -> Option<crate::http_primitives::VerifiedMobileSession>,
+) -> Option<VerifiedMobileDevice> {
+    if !actor.starts_with("mobile:") {
+        return None;
+    }
+    let session = verify(bearer_token?)?;
+    if !crate::http_primitives::is_valid_mobile_scope(&session.scope) {
+        return None;
+    }
+    Some(VerifiedMobileDevice {
+        session_id: session.session_id,
+        label: session.label,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEndReason {
     Revoked,
