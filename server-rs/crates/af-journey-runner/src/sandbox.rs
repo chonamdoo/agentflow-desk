@@ -6,6 +6,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -510,14 +511,107 @@ fn run_sandbox_git(
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(s)?;
+    for entry in fs::read_dir(src).map_err(s)? {
+        let entry = entry.map_err(s)?;
+        let file_type = entry.file_type().map_err(s)?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if file_type.is_symlink() {
+            symlink(fs::read_link(&from).map_err(s)?, &to).map_err(s)?;
+        } else {
+            fs::copy(&from, &to).map_err(s)?;
+        }
+    }
+    Ok(())
+}
+
+struct GitTemplateCache {
+    git_bin: PathBuf,
+    skeleton_git: PathBuf,
+    empty_commit_git: PathBuf,
+}
+
+fn git_template_cache() -> &'static Mutex<Option<GitTemplateCache>> {
+    static CACHE: OnceLock<Mutex<Option<GitTemplateCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn ensure_git_templates(git_bin: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let mut guard = git_template_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cache) = guard.as_ref()
+        && cache.git_bin == git_bin
+        && cache.skeleton_git.is_dir()
+        && cache.empty_commit_git.is_dir()
+    {
+        return Ok((cache.skeleton_git.clone(), cache.empty_commit_git.clone()));
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let base =
+        std::env::temp_dir().join(format!("af-journey-git-tpl-{}-{stamp}", std::process::id()));
+    let tpl_root = base.join("root");
+    let skel_repo = base.join("skel");
+    let empty_repo = base.join("empty");
+    for d in [
+        tpl_root.join("home"),
+        tpl_root.join("bin"),
+        skel_repo.clone(),
+        empty_repo.clone(),
+    ] {
+        fs::create_dir_all(d).map_err(s)?;
+    }
+    for args in [
+        &["init", "-q"][..],
+        &["symbolic-ref", "HEAD", "refs/heads/main"][..],
+        &["config", "user.name", "Journey Test"][..],
+        &["config", "user.email", "journey@example.com"][..],
+    ] {
+        run_sandbox_git(git_bin, &tpl_root, &skel_repo, args)?;
+    }
+    let skeleton_git = skel_repo.join(".git");
+    let empty_commit_git = empty_repo.join(".git");
+    copy_dir_recursive(&skeleton_git, &empty_commit_git)?;
+    run_sandbox_git(
+        git_bin,
+        &tpl_root,
+        &empty_repo,
+        &["commit", "--allow-empty", "-q", "-m", "init"],
+    )?;
+    *guard = Some(GitTemplateCache {
+        git_bin: git_bin.to_path_buf(),
+        skeleton_git: skeleton_git.clone(),
+        empty_commit_git: empty_commit_git.clone(),
+    });
+    Ok((skeleton_git, empty_commit_git))
+}
+
 fn init_git_repo(git_bin: &Path, root: &Path, repo_dir: &Path) -> Result<(), String> {
-    let run_git = |args: &[&str]| run_sandbox_git(git_bin, root, repo_dir, args);
-    run_git(&["init", "-q"])?;
-    run_git(&["symbolic-ref", "HEAD", "refs/heads/main"])?;
-    run_git(&["config", "user.name", "Journey Test"])?;
-    run_git(&["config", "user.email", "journey@example.com"])?;
-    run_git(&["add", "-A"])?;
-    run_git(&["commit", "--allow-empty", "-q", "-m", "init"])?;
+    let (skeleton_git, empty_commit_git) = ensure_git_templates(git_bin)?;
+    let has_entries = fs::read_dir(repo_dir).map_err(s)?.next().is_some();
+    let dst_git = repo_dir.join(".git");
+    if dst_git.exists() {
+        let _ = fs::remove_dir_all(&dst_git);
+    }
+    if has_entries {
+        copy_dir_recursive(&skeleton_git, &dst_git)?;
+        run_sandbox_git(git_bin, root, repo_dir, &["add", "-A"])?;
+        run_sandbox_git(
+            git_bin,
+            root,
+            repo_dir,
+            &["commit", "--allow-empty", "-q", "-m", "init"],
+        )?;
+    } else {
+        copy_dir_recursive(&empty_commit_git, &dst_git)?;
+    }
     Ok(())
 }
 

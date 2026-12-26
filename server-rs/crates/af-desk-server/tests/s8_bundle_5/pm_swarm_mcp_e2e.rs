@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
 
 use af_desk_db::rusqlite::{Connection, OpenFlags, OptionalExtension};
 use af_desk_db::{DeskDb, NewPmSwarmSlice, SliceMode, SliceProvenance, SliceState};
@@ -35,7 +38,7 @@ const PM_TOOLS: [&str; 5] = [
 
 const RECORDING_PROVIDER: &str = r#"#!__PY__
 import json, os, sys, threading, time, urllib.request
-log = "__LOG__"
+log = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0]))), "logs")
 argv = sys.argv[1:]
 if "-p" in argv and "--input-format" not in argv and "--" not in argv and all(a.startswith("--") for a in argv[argv.index("-p") + 1:][:1]):
     argv.insert(argv.index("-p") + 1, (sys.stdin.read() or sys.exit('fake cli: empty input')))
@@ -259,18 +262,16 @@ print(json.dumps({"type": "assistant", "message": {"id": "m" + provider_sid, "co
 print(json.dumps({"type": "result", "subtype": "success", "session_id": provider_sid, "result": "ok"}))
 "#;
 
-fn fake_af_script(root: &Path) -> String {
-    let root = root.display();
-    format!(
-        r#"#!/bin/sh
+const FAKE_AF_SCRIPT: &str = r#"#!/bin/sh
 set -eu
-cmd="${{1:-}}"
+root="$(cd "$(dirname "$0")" && pwd)"
+cmd="${1:-}"
 case "$cmd" in
   host)
-    if [ -f "{root}/logs/hold-host" ] && [ ! -f "{root}/logs/host-go" ]; then
-      : > "{root}/logs/host-ready"
+    if [ -f "$root/logs/hold-host" ] && [ ! -f "$root/logs/host-go" ]; then
+      : > "$root/logs/host-ready"
       i=0
-      while [ ! -f "{root}/logs/host-go" ] && [ "$i" -lt 4000 ]; do
+      while [ ! -f "$root/logs/host-go" ] && [ "$i" -lt 4000 ]; do
         sleep 0.005
         i=$((i+1))
       done
@@ -282,50 +283,50 @@ case "$cmd" in
     exit 1
     ;;
   start)
-    if [ "$2" != "--request-id" ] || [ "${{#3}}" != 36 ] || ! printf '%s' "$3" | grep -Eq '^[[:xdigit:]]{{8}}(-[[:xdigit:]]{{4}}){{3}}-[[:xdigit:]]{{12}}$'; then
+    if [ "$2" != "--request-id" ] || [ "${#3}" != 36 ] || ! printf '%s' "$3" | grep -Eq '^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$'; then
       printf '%s\n' 'invalid_request_id' >&2
       exit 2
     fi
     for task do :; done
-    printf '%s\n' "$task" >> "{root}/af-tasks.log"
-    printf '%s\n' "$*" >> "{root}/af-start.log"
-    printf '%s\n' "${{AF_HUMAN_SURFACE-unset}}" >> "{root}/af-start-env.log"
-    while [ -f "{root}/hold-start" ]; do sleep 0.02; done
-    n=$(wc -l < "{root}/af-start.log" | tr -d ' ')
-    if [ -f "{root}/fail-start-$n" ]; then exit 1; fi
-    if [ -f "{root}/show-started-run" ]; then
-      printf '{{"schema":"af-board/1","runs":[{{"run":"af-run-pm-%s","request_id":"%s","desired":"live","card_state":"WORKING","waiting":{{"kind":"none"}}}}],"requests":[],"prs":[]}}' "$n" "$3" > "{root}/board-${{PWD##*/}}.json"
+    printf '%s\n' "$task" >> "$root/af-tasks.log"
+    printf '%s\n' "$*" >> "$root/af-start.log"
+    printf '%s\n' "${AF_HUMAN_SURFACE-unset}" >> "$root/af-start-env.log"
+    while [ -f "$root/hold-start" ]; do sleep 0.02; done
+    n=$(wc -l < "$root/af-start.log" | tr -d ' ')
+    if [ -f "$root/fail-start-$n" ]; then exit 1; fi
+    if [ -f "$root/show-started-run" ]; then
+      printf '{"schema":"af-board/1","runs":[{"run":"af-run-pm-%s","request_id":"%s","desired":"live","card_state":"WORKING","waiting":{"kind":"none"}}],"requests":[],"prs":[]}' "$n" "$3" > "$root/board-${PWD##*/}.json"
     fi
-    printf '{{"run":"af-run-pm-%s","branch":"af/pm-%s","worktree":"{root}/wt"}}\n' "$n" "$n"
+    printf '{"run":"af-run-pm-%s","branch":"af/pm-%s","worktree":"%s/wt"}\n' "$n" "$n" "$root"
     exit 0
     ;;
   status)
-    if [ "${{2:-}}" = "--all" ]; then printf 'read\n' >> "{root}/board-all-reads.log"; fi
-    if [ "${{2:-}}" = "--all" ] && [ -f "{root}/board-all.fail" ]; then exit 1; fi
-    if [ "${{2:-}}" = "--all" ] && [ -f "{root}/board-all.json" ]; then
-      cat "{root}/board-all.json"
+    if [ "${2:-}" = "--all" ]; then printf 'read\n' >> "$root/board-all-reads.log"; fi
+    if [ "${2:-}" = "--all" ] && [ -f "$root/board-all.fail" ]; then exit 1; fi
+    if [ "${2:-}" = "--all" ] && [ -f "$root/board-all.json" ]; then
+      cat "$root/board-all.json"
       exit 0
     fi
-    if [ "${{2:-}}" = "--board" ] && [ -f "{root}/queued-${{PWD##*/}}.json" ]; then
-      cat "{root}/queued-${{PWD##*/}}.json"
+    if [ "${2:-}" = "--board" ] && [ -f "$root/queued-${PWD##*/}.json" ]; then
+      cat "$root/queued-${PWD##*/}.json"
       exit 0
     fi
-    if [ "${{2:-}}" = "--project" ]; then
-      printf '%s\n' "${{PWD##*/}}" >> "{root}/board-reads.log"
-      if [ -f "{root}/board-${{PWD##*/}}.fail" ]; then exit 1; fi
-      if [ -f "{root}/board-${{PWD##*/}}.json" ]; then
-        cat "{root}/board-${{PWD##*/}}.json"
+    if [ "${2:-}" = "--project" ]; then
+      printf '%s\n' "${PWD##*/}" >> "$root/board-reads.log"
+      if [ -f "$root/board-${PWD##*/}.fail" ]; then exit 1; fi
+      if [ -f "$root/board-${PWD##*/}.json" ]; then
+        cat "$root/board-${PWD##*/}.json"
         exit 0
       fi
     fi
-    printf '%s\n' '{{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}}'
+    printf '%s\n' '{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}'
     exit 0
     ;;
   abort)
-    printf '%s\n' "$*" >> "{root}/af-abort.log"
-    if [ "${{2:-}}" = "--request" ]; then
-      rm -f "{root}/queued-${{PWD##*/}}.json"
-      printf '{{"schema":"af-board/1","projects":[],"global":{{}}}}' > "{root}/board-all.json"
+    printf '%s\n' "$*" >> "$root/af-abort.log"
+    if [ "${2:-}" = "--request" ]; then
+      rm -f "$root/queued-${PWD##*/}.json"
+      printf '{"schema":"af-board/1","projects":[],"global":{}}' > "$root/board-all.json"
     fi
     exit 0
     ;;
@@ -333,13 +334,83 @@ case "$cmd" in
     exit 0
     ;;
 esac
-"#
-    )
+"#;
+
+fn script_cache() -> &'static Mutex<(PathBuf, HashSet<String>)> {
+    static CACHE: OnceLock<Mutex<(PathBuf, HashSet<String>)>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let root = std::env::temp_dir().join(format!(
+            "af-pm-mcp-cli-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).expect("script cache dir");
+        Mutex::new((root, HashSet::new()))
+    })
 }
 
 fn write_exec(path: &Path, body: &str) {
-    fs::write(path, body).expect("write executable");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+    let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
+    let cached = {
+        let mut guard = script_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cached = guard.0.join(&digest);
+        if !guard.1.contains(&digest) || !cached.exists() {
+            let tmp = guard
+                .0
+                .join(format!(".{digest}.{}.tmp", uuid::Uuid::new_v4()));
+            fs::write(&tmp, body).expect("write cached executable");
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o555))
+                .expect("chmod cached executable");
+            fs::rename(&tmp, &cached).expect("publish cached executable");
+            guard.1.insert(digest);
+        }
+        cached
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    let _ = fs::remove_file(path);
+    if fs::hard_link(&cached, path).is_err() {
+        std::os::unix::fs::symlink(&cached, path).expect("link executable");
+    }
+}
+
+fn seed_repo_template() -> &'static Path {
+    static SEED: OnceLock<PathBuf> = OnceLock::new();
+    SEED.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!(
+            "af-pm-mcp-git-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(dir.join("src")).expect("seed repo dir");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        fs::write(dir.join("src").join("a.rs"), "fn a() {}\n").expect("seed");
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "seed"]);
+        dir
+    })
+    .as_path()
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).expect("mkdir copy");
+    for entry in fs::read_dir(src).expect("read_dir copy") {
+        let entry = entry.expect("dir entry copy");
+        let file_type = entry.file_type().expect("file_type copy");
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&from, &to);
+        } else if file_type.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(&from).expect("read_link"), &to)
+                .expect("symlink copy");
+        } else {
+            fs::copy(&from, &to).expect("file copy");
+        }
+    }
 }
 
 fn python3_path() -> &'static str {
@@ -666,26 +737,15 @@ impl Fx {
     }
 
     fn install_fakes(&self) {
-        let logs = self.sub("logs");
-        write_exec(
-            &self.sub("bin").join("claude"),
-            &RECORDING_PROVIDER
-                .replace("__PY__", python3_path())
-                .replace("__LOG__", &logs.display().to_string()),
-        );
-        fs::copy(
-            self.sub("bin").join("claude"),
-            self.sub("bin").join("codex"),
-        )
-        .unwrap();
+        let host_provider = RECORDING_PROVIDER.replace("__PY__", python3_path());
+        write_exec(&self.sub("bin").join("claude"), &host_provider);
+        write_exec(&self.sub("bin").join("codex"), &host_provider);
         write_exec(
             &self.sub("bin").join("agy"),
-            &RECORDING_PROVIDER
-                .replace("__PY__", "/usr/bin/python3")
-                .replace("__LOG__", &logs.display().to_string()),
+            &RECORDING_PROVIDER.replace("__PY__", "/usr/bin/python3"),
         );
         let af_bin = self.sub("fake-af.sh");
-        write_exec(&af_bin, &fake_af_script(&self.root));
+        write_exec(&af_bin, FAKE_AF_SCRIPT);
         fs::write(
             self.sub("data").join("tools.lock.json"),
             json!({ "schema": 1, "af": { "path": af_bin.display().to_string() } }).to_string(),
@@ -695,11 +755,7 @@ impl Fx {
 
     fn make_repo(&self, name: &str) -> PathBuf {
         let dir = self.sub(name);
-        fs::create_dir_all(dir.join("src")).expect("repo dir");
-        git(&dir, &["init", "-q", "-b", "main"]);
-        fs::write(dir.join("src").join("a.rs"), "fn a() {}\n").expect("seed");
-        git(&dir, &["add", "-A"]);
-        git(&dir, &["commit", "-q", "-m", "seed"]);
+        copy_dir_recursive(seed_repo_template(), &dir);
         dir
     }
 
@@ -2155,11 +2211,10 @@ impl Fx {
                 .count()
         };
         let (before, deadline) = (reads(), Instant::now() + Duration::from_secs(60));
-        while reads() < before + 3 {
+        while reads() < before + 4 {
             assert!(Instant::now() < deadline, "the queue was not read again");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
