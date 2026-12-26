@@ -21,6 +21,7 @@ use crate::publish_credential::{
 pub const AF_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const AF_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const AF_LONG_WRITE_TIMEOUT: Duration = Duration::from_secs(600);
+const STATE_ROOT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const AF_KILL_GRACE: Duration = Duration::from_secs(2);
 const AF_CALLS_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -328,11 +329,18 @@ pub fn resolve_af_executable(
     )
 }
 
-async fn probe_state_root_from_af(
+async fn probe_state_root_once(
     af_exe: &Path,
     cwd: &Path,
     isolation_active: bool,
-) -> Option<PathBuf> {
+    timeout: Duration,
+) -> Result<PathBuf, AfInvokeError> {
+    let unresolved = |reason: String| AfInvokeError {
+        code: "state_root_resolution_failed",
+        message: format!(
+            "Nara가 상태 저장 위치를 확인하지 못해 실행을 멈췄습니다. 까닭: {reason}. 잠시 뒤 다시 시도해 주세요."
+        ),
+    };
     let mut cmd = Command::new(af_exe);
     cmd.arg("state-root")
         .current_dir(cwd)
@@ -342,19 +350,61 @@ async fn probe_state_root_from_af(
         .stderr(Stdio::null())
         .kill_on_drop(true);
     strip_publish_credential_env_with_isolation(&mut cmd, isolation_active);
-    let child = cmd.spawn().ok()?;
-    let out = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
-        .await
-        .ok()?
-        .ok()?;
+    let child = cmd.spawn().map_err(|err| AfInvokeError {
+        code: "af_invoke_failed",
+        message: format!("Failed to invoke {}: {err}", af_exe.display()),
+    })?;
+    let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) => {
+            return Err(unresolved(format!(
+                "af state-root 실행 결과 읽기 실패({err})"
+            )));
+        }
+        Err(_) => {
+            return Err(unresolved(format!(
+                "af state-root 응답 시간 초과({}초)",
+                timeout.as_secs()
+            )));
+        }
+    };
     if !out.status.success() {
-        return None;
+        let reason = match out.status.code() {
+            Some(code) => format!("종료 코드 {code}"),
+            None => "신호로 종료됨".to_string(),
+        };
+        return Err(unresolved(format!("af state-root 실패({reason})")));
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let val: Value = serde_json::from_str(text.trim()).ok()?;
-    let resolved = val.get("resolved").and_then(Value::as_str)?.trim();
+    let val: Value = serde_json::from_str(text.trim())
+        .map_err(|_| unresolved("af state-root 출력 JSON 해석 실패".to_string()))?;
+    let resolved = val
+        .get("resolved")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| unresolved("af state-root 출력에 resolved 경로 없음".to_string()))?;
     let p = PathBuf::from(resolved);
-    if p.is_absolute() { Some(p) } else { None }
+    if p.is_absolute() {
+        Ok(p)
+    } else {
+        Err(unresolved(
+            "af state-root가 절대 경로를 돌려주지 않음".to_string(),
+        ))
+    }
+}
+
+async fn probe_state_root_from_af(
+    af_exe: &Path,
+    cwd: &Path,
+    isolation_active: bool,
+) -> Result<PathBuf, AfInvokeError> {
+    if let Ok(path) =
+        probe_state_root_once(af_exe, cwd, isolation_active, STATE_ROOT_PROBE_TIMEOUT).await
+    {
+        return Ok(path);
+    }
+    probe_state_root_once(af_exe, cwd, isolation_active, STATE_ROOT_PROBE_TIMEOUT * 4).await
 }
 
 pub fn is_secret_start_refusal(code: Option<i32>, stdout: &str) -> bool {
@@ -629,6 +679,26 @@ pub fn read_effective_af_env(
     Ok((af_bin_env, effective_state_root_env))
 }
 
+pub async fn resolve_af_launch_for_probe_with_env(
+    home_dir: &Path,
+    cwd: &Path,
+    state_root_override: Option<&Path>,
+    af_bin_env: Option<&str>,
+    state_root_env: Option<&str>,
+    isolation_active: bool,
+) -> Result<(PathBuf, Option<PathBuf>), AfInvokeError> {
+    let launch = resolve_af_launch(
+        home_dir,
+        cwd,
+        state_root_override,
+        af_bin_env,
+        state_root_env,
+        isolation_active,
+    )
+    .await?;
+    Ok((launch.exe_path, launch.state_root))
+}
+
 pub async fn resolve_af_launch_for_probe(
     home_dir: &Path,
     cwd: &Path,
@@ -637,7 +707,7 @@ pub async fn resolve_af_launch_for_probe(
 ) -> Result<(PathBuf, Option<PathBuf>), AfInvokeError> {
     let (af_bin_env, effective_state_root_env) =
         read_effective_af_env(home_dir, state_root_override)?;
-    let launch = resolve_af_launch(
+    resolve_af_launch_for_probe_with_env(
         home_dir,
         cwd,
         state_root_override,
@@ -645,8 +715,7 @@ pub async fn resolve_af_launch_for_probe(
         effective_state_root_env.as_deref(),
         isolation_active,
     )
-    .await?;
-    Ok((launch.exe_path, launch.state_root))
+    .await
 }
 
 pub struct AfLaunch {
@@ -672,16 +741,14 @@ pub async fn resolve_af_launch(
     let state_root = match explicit_root {
         Some(r) => Some(r),
         None => {
-            let probed = probe_state_root_from_af(&exe_path, cwd, isolation_active).await;
-            if let Some(ref root) = probed {
-                exe_path = resolve_af_executable_with_env(
-                    home_dir,
-                    Some(root),
-                    af_bin_env,
-                    state_root_env,
-                )?;
-            }
-            probed
+            let probed = probe_state_root_from_af(&exe_path, cwd, isolation_active).await?;
+            exe_path = resolve_af_executable_with_env(
+                home_dir,
+                Some(&probed),
+                af_bin_env,
+                state_root_env,
+            )?;
+            Some(probed)
         }
     };
     Ok(AfLaunch {

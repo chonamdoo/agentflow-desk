@@ -281,7 +281,8 @@ case "$cmd" in
     exit 0
     ;;
   state-root)
-    exit 1
+    printf '{{"resolved":"%s/state-root","source":"env"}}\n' "$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
+    exit 0
     ;;
   start)
     printf '%s\n' '{{"requested":"req-gardener","origin":"bot:codebase-gardener","run":"{run_id}"}}'

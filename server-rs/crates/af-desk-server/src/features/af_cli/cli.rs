@@ -2553,7 +2553,7 @@ pub(crate) async fn resolve_locked_provider_executable_with_env(
     let explicit_root = resolve_explicit_state_root_with_env(state_root_hint, state_root_env)?;
     let resolved_root = match explicit_root {
         Some(root) => Some(root),
-        None => resolve_af_launch(
+        None => match resolve_af_launch(
             home_dir,
             cwd,
             None,
@@ -2562,8 +2562,18 @@ pub(crate) async fn resolve_locked_provider_executable_with_env(
             publish_credential.is_some(),
         )
         .await
-        .ok()
-        .and_then(|launch| launch.state_root),
+        {
+            Ok(launch) => launch.state_root,
+            Err(err)
+                if matches!(
+                    err.code,
+                    "state_root_resolution_failed" | "tools_lock_invalid"
+                ) =>
+            {
+                return Err(err);
+            }
+            Err(_) => None,
+        },
     };
     let xdg_root = if resolved_root.is_none() {
         default_xdg_af_state_root_if_locked().map(PathBuf::from)
@@ -5106,6 +5116,61 @@ mod tests {
         .await
         .expect("resolve locked provider via probed state root");
         assert_eq!(resolved, claude_bin);
+
+        let failing_af = bin_dir.join("af-failing");
+        std::fs::write(&failing_af, "#!/bin/sh\nexit 1\n").expect("write failing af");
+        std::fs::set_permissions(&failing_af, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod failing af");
+        std::fs::write(
+            home_dir.join("tools.lock.json"),
+            json!({
+                "schema": 1,
+                "af": { "path": failing_af.display().to_string() },
+                "providers": {
+                    "claude": { "path": claude_bin.display().to_string() }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write home tools.lock.json for failing state-root");
+        let probe_err = super::resolve_locked_provider_executable_with_env(
+            &home_dir,
+            &root,
+            None,
+            None,
+            None,
+            None,
+            crate::providers::SupportedProvider::Claude,
+        )
+        .await
+        .expect_err("state_root_resolution_failed must not fall back to home lockfile");
+        assert_eq!(probe_err.code, "state_root_resolution_failed");
+
+        std::fs::write(
+            home_dir.join("tools.lock.json"),
+            json!({
+                "schema": 1,
+                "af": { "path": af_bin.display().to_string() },
+                "providers": {
+                    "claude": { "path": claude_bin.display().to_string() }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write home tools.lock.json for lock mismatch");
+        let failing_af_str = failing_af.display().to_string();
+        let mismatch_err = super::resolve_locked_provider_executable_with_env(
+            &home_dir,
+            &root,
+            None,
+            Some(&failing_af_str),
+            None,
+            None,
+            crate::providers::SupportedProvider::Claude,
+        )
+        .await
+        .expect_err("tools_lock_invalid must not fall back to home lockfile");
+        assert_eq!(mismatch_err.code, "tools_lock_invalid");
 
         let _ = std::fs::remove_dir_all(&root);
     }

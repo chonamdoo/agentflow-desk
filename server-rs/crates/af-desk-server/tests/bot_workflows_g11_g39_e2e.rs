@@ -2653,7 +2653,8 @@ if [ "$cmd" = "host" ] && [ "${{1:-}}" = "id" ]; then
   exit 0
 fi
 if [ "$cmd" = "state-root" ]; then
-  exit 1
+  printf '{{"resolved":"{root_s}/state-root","source":"env"}}\n'
+  exit 0
 fi
 if [ "$cmd" = "start" ]; then
   printf '%s\n' "$*" >> "$ROOT/af-start.log"
