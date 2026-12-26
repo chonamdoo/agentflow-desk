@@ -13,8 +13,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.res.imageResource
@@ -32,8 +32,11 @@ import com.agentflow.mobile.core.model.BotSilhouette
 private const val LOGO_TILE_SQUIRCLE_PATH =
     "M512 0C204.8 0 102.4 0 51.2 51.2 0 102.4 0 204.8 0 512s0 409.6 51.2 460.8C102.4 1024 204.8 1024 512 1024s409.6 0 460.8-51.2C1024 921.6 1024 819.2 1024 512s0-409.6-51.2-460.8C921.6 0 819.2 0 512 0Z"
 
-private const val LOGO_A_PATH =
-    "M478 190h68a44 44 0 0 1 41 28l196 520a40 40 0 0 1-37 54h-40a44 44 0 0 1-41-28L512 400 359 764a44 44 0 0 1-41 28h-40a40 40 0 0 1-37-54l196-520a44 44 0 0 1 41-28Z"
+private const val LOGO_MARK_PATH =
+    "M3.0 6.5 C2.7 4.7 2.9 2.7 3.7 2.4 C4.5 2.0 5.9 3.3 6.7 4.1 C7.5 3.9 8.5 3.9 9.3 4.1 C10.1 3.3 11.5 2.0 12.3 2.4 C13.1 2.7 13.3 4.7 13.0 6.5 C14.3 7.9 14.8 9.6 14.2 11.3 C13.4 13.5 11.0 14.5 8.0 14.5 C5.0 14.5 2.6 13.5 1.8 11.3 C1.2 9.6 1.7 7.9 3.0 6.5 Z M4.7 7.6 A0.9 0.9 0 0 1 6.5 7.6 L6.5 9.4 A0.9 0.9 0 0 1 4.7 9.4 Z M9.5 7.6 A0.9 0.9 0 0 1 11.3 7.6 L11.3 9.4 A0.9 0.9 0 0 1 9.5 9.4 Z M6.6 10.6 C7.1 11.3 7.6 11.3 8.0 10.8 C8.4 11.3 8.9 11.3 9.4 10.6 L9.9 11.0 C9.2 12.0 8.5 12.0 8.0 11.5 C7.5 12.0 6.8 12.0 6.1 11.0 Z"
+
+private const val LOGO_MARK_VIEWBOX = 16f
+private const val LOGO_TILE_INSET_RATIO = 0.12f
 
 @Composable
 fun BrandLogo(
@@ -49,36 +52,24 @@ fun BrandLogo(
     }
     val markColor = tint ?: tokens.tileFg
     val tileBg = tokens.tileBg
-    val opticalSmall = !withTileBackground && size <= 22.dp
     val tilePath = remember { PathParser().parsePathString(LOGO_TILE_SQUIRCLE_PATH).toPath() }
-    val monogramPath = remember { PathParser().parsePathString(LOGO_A_PATH).toPath() }
+    val markPath = remember {
+        PathParser().parsePathString(LOGO_MARK_PATH).toPath().apply { fillType = PathFillType.EvenOdd }
+    }
     Canvas(modifier = modifier.size(size)) {
-        val scale = this.size.minDimension / 1024f
-        withTransform({ scale(scale, scale, pivot = Offset.Zero) }) {
-            if (withTileBackground) {
+        val side = this.size.minDimension
+        if (withTileBackground) {
+            withTransform({ scale(side / 1024f, side / 1024f, pivot = Offset.Zero) }) {
                 drawPath(path = tilePath, color = tileBg)
             }
-            drawPath(path = monogramPath, color = markColor)
-            if (opticalSmall) {
-                drawPath(
-                    path = monogramPath,
-                    color = markColor,
-                    style = Stroke(width = 36f, join = StrokeJoin.Round),
-                )
-                drawRoundRect(
-                    color = markColor,
-                    topLeft = Offset(358f, 574f),
-                    size = Size(308f, 118f),
-                    cornerRadius = CornerRadius(59f, 59f),
-                )
-            } else {
-                drawRoundRect(
-                    color = markColor,
-                    topLeft = Offset(372f, 588f),
-                    size = Size(280f, 90f),
-                    cornerRadius = CornerRadius(45f, 45f),
-                )
-            }
+        }
+        val inset = if (withTileBackground) side * LOGO_TILE_INSET_RATIO else 0f
+        val markScale = (side - inset * 2f) / LOGO_MARK_VIEWBOX
+        withTransform({
+            translate(inset, inset)
+            scale(markScale, markScale, pivot = Offset.Zero)
+        }) {
+            drawPath(path = markPath, color = markColor)
         }
     }
 }

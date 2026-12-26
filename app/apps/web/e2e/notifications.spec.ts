@@ -460,7 +460,7 @@ test("an approval chimes, badges the favicon and keeps a sticky toast until reso
   test.setTimeout(90_000);
   await withIsolatedServer(page, request, async ({ server, projectId, markerDir }) => {
     await openInbox(page, server);
-    const icon = page.locator('link[rel~="icon"]');
+    const icon = page.locator('link[rel~="icon"]').first();
     const toast = page.getByTestId("attention-toast");
     await expect(icon).toHaveAttribute("href", "/favicon.svg");
     await page.keyboard.press("Shift");
@@ -681,7 +681,7 @@ test("resolving an approval while offline clears stale cues on reconnect and a f
       try {
         await openInbox(page, server, proxy.url);
         await expect.poll(() => hasReadySocket(0), { timeout: 15_000 }).toBe(true);
-        const icon = page.locator('link[rel~="icon"]');
+        const icon = page.locator('link[rel~="icon"]').first();
         const toast = page.getByTestId("attention-toast");
         await expect(icon).toHaveAttribute("href", "/favicon.svg");
         await page.keyboard.press("Shift");
@@ -926,7 +926,7 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
         const isolatedProjectId = isolatedProject.project?.id ?? isolatedProject.id ?? "";
         expect(isolatedProjectId).not.toBe("");
 
-        const icon = page.locator('link[rel~="icon"]');
+        const icon = page.locator('link[rel~="icon"]').first();
         const toast = page.getByTestId("attention-toast");
         await expect(icon).toHaveAttribute("href", "/favicon.svg");
         await page.keyboard.press("Shift");

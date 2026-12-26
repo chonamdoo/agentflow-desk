@@ -3,48 +3,14 @@ import SwiftUI
 import UIKit
 #endif
 
-public struct BrandMonogramShape: Shape {
-    private static let aPathData =
-        "M478 190h68a44 44 0 0 1 41 28l196 520a40 40 0 0 1-37 54h-40a44 44 0 0 1-41-28L512 400 359 764a44 44 0 0 1-41 28h-40a40 40 0 0 1-37-54l196-520a44 44 0 0 1 41-28Z"
+public struct BrandMarkShape: Shape {
+    private static let catPathData =
+        "M3.0 6.5 C2.7 4.7 2.9 2.7 3.7 2.4 C4.5 2.0 5.9 3.3 6.7 4.1 C7.5 3.9 8.5 3.9 9.3 4.1 C10.1 3.3 11.5 2.0 12.3 2.4 C13.1 2.7 13.3 4.7 13.0 6.5 C14.3 7.9 14.8 9.6 14.2 11.3 C13.4 13.5 11.0 14.5 8.0 14.5 C5.0 14.5 2.6 13.5 1.8 11.3 C1.2 9.6 1.7 7.9 3.0 6.5 Z M4.7 7.6 A0.9 0.9 0 0 1 6.5 7.6 L6.5 9.4 A0.9 0.9 0 0 1 4.7 9.4 Z M9.5 7.6 A0.9 0.9 0 0 1 11.3 7.6 L11.3 9.4 A0.9 0.9 0 0 1 9.5 9.4 Z M6.6 10.6 C7.1 11.3 7.6 11.3 8.0 10.8 C8.4 11.3 8.9 11.3 9.4 10.6 L9.9 11.0 C9.2 12.0 8.5 12.0 8.0 11.5 C7.5 12.0 6.8 12.0 6.1 11.0 Z"
 
-    private let opticalSmall: Bool
-
-    public init(opticalSmall: Bool = false) {
-        self.opticalSmall = opticalSmall
-    }
+    public init() {}
 
     public func path(in rect: CGRect) -> Path {
-        let scale = min(rect.width, rect.height) / 1024.0
-        let offsetX = rect.minX + (rect.width - 1024.0 * scale) / 2.0
-        let offsetY = rect.minY + (rect.height - 1024.0 * scale) / 2.0
-
-        var path = SvgPathShape(Self.aPathData, viewBox: 1024).path(in: rect)
-
-        let barRect: CGRect
-        let barCorner: CGFloat
-        if opticalSmall {
-            barRect = CGRect(
-                x: offsetX + 358 * scale,
-                y: offsetY + 574 * scale,
-                width: 308 * scale,
-                height: 118 * scale
-            )
-            barCorner = 59 * scale
-        } else {
-            barRect = CGRect(
-                x: offsetX + 372 * scale,
-                y: offsetY + 588 * scale,
-                width: 280 * scale,
-                height: 90 * scale
-            )
-            barCorner = 45 * scale
-        }
-
-        path.addRoundedRect(
-            in: barRect,
-            cornerSize: CGSize(width: barCorner, height: barCorner)
-        )
-        return path
+        SvgPathShape(Self.catPathData, viewBox: 16).path(in: rect)
     }
 }
 
@@ -68,18 +34,16 @@ public struct BrandLogoView: View {
                 .clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
                 .accessibilityLabel("AgentFlow")
         } else {
-            monogram
+            drawnMark
         }
         #else
-        monogram
+        drawnMark
         #endif
     }
 
-    private var monogram: some View {
+    private var drawnMark: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let tileRadius = size * 0.24
-        let useSmallOptical = !showTile && size <= 22
-        let fill = palette.tileFg
         return ZStack {
             if showTile {
                 RoundedRectangle(cornerRadius: tileRadius, style: .continuous)
@@ -90,15 +54,9 @@ public struct BrandLogoView: View {
                             .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
                     )
             }
-            ZStack {
-                BrandMonogramShape(opticalSmall: useSmallOptical)
-                    .fill(fill)
-                if useSmallOptical {
-                    BrandMonogramShape(opticalSmall: true)
-                        .stroke(fill, style: StrokeStyle(lineWidth: size * (36.0 / 1024.0), lineJoin: .round))
-                }
-            }
-            .padding(showTile ? size * AgentFlowBrandMetrics.tileInsetRatio : 0)
+            BrandMarkShape()
+                .fill(palette.tileFg, style: FillStyle(eoFill: true))
+                .padding(showTile ? size * AgentFlowBrandMetrics.tileInsetRatio : 0)
         }
         .frame(width: size, height: size)
         .accessibilityLabel("AgentFlow")
