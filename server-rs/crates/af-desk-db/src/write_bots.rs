@@ -282,7 +282,7 @@ fn deny_when_estopped(estop: bool) -> Result<(), DbError> {
     }) {
         return Err(DbError::Forbidden {
             code: reason.as_str(),
-            message: "Desk emergency stop is active".to_string(),
+            message: "Nara emergency stop is active".to_string(),
         });
     }
     Ok(())
@@ -354,6 +354,19 @@ pub struct UpdateMemoryNoteInput<'a> {
     pub priority: i64,
     pub expires_at: Option<i64>,
     pub scope_ref: Option<&'a str>,
+}
+
+pub struct UpdateMemoryNotePatch<'a> {
+    pub bot_id: &'a str,
+    pub note_id: &'a str,
+    pub expected_rev: i64,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub pinned: Option<bool>,
+    pub priority: Option<i64>,
+    pub expires_at: Option<Option<i64>>,
+    pub source_ref: Option<Option<&'a str>>,
+    pub scope_ref: Option<Option<&'a str>>,
 }
 
 pub struct ApproveMemoryProposalInput<'a> {
@@ -2911,6 +2924,16 @@ fn approve_bot_retry_on_tx(
     Ok(approved)
 }
 
+type ExistingMemoryNoteRow = (
+    i64,
+    String,
+    Option<String>,
+    Option<String>,
+    i64,
+    i64,
+    Option<i64>,
+);
+
 impl DeskDb {
     /// Returns the current emergency-stop flag and its last update timestamp.
     pub fn get_estop(&self) -> Result<(bool, i64), DbError> {
@@ -3140,76 +3163,76 @@ impl DeskDb {
                 expected_gen,
             ));
         }
-        let refreshed = current;
-        let display_name = patch
-            .get("displayName")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| {
-                refreshed
-                    .get("displayName")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Bot")
-                    .to_string()
-            });
-        let role = patch
-            .get("role")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| {
-                refreshed
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .unwrap_or("assistant")
-                    .to_string()
-            });
-        let state = patch
-            .get("state")
-            .and_then(Value::as_str)
-            .filter(|s| matches!(*s, "active" | "paused" | "estopped" | "archived"))
-            .unwrap_or_else(|| {
-                refreshed
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .unwrap_or("active")
-            })
-            .to_string();
-        let autonomy_level = patch
-            .get("autonomyLevel")
-            .and_then(Value::as_i64)
-            .or(parsed_approval_level)
-            .unwrap_or_else(|| {
-                refreshed
-                    .get("autonomyLevel")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
-            })
-            .clamp(0, 3);
-        let avatar_seed = match avatar_seed_patch {
-            Some(next) => next,
-            None => refreshed
-                .get("avatarSeed")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-        };
-        let exec_host_id = match exec_host_patch.as_ref() {
-            Some(next) => next.clone(),
-            None => refreshed
-                .get("execHostId")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-        };
         let now = now_millis();
         let wants_workspace_write = settings.write_mode == Some(Some("workspace_write"));
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let refreshed = get_bot_on_conn(tx, &bid)?;
+                let display_name = patch
+                    .get("displayName")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        refreshed
+                            .get("displayName")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Bot")
+                            .to_string()
+                    });
+                let role = patch
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        refreshed
+                            .get("role")
+                            .and_then(Value::as_str)
+                            .unwrap_or("assistant")
+                            .to_string()
+                    });
+                let state = patch
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .filter(|s| matches!(*s, "active" | "paused" | "estopped" | "archived"))
+                    .unwrap_or_else(|| {
+                        refreshed
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .unwrap_or("active")
+                    })
+                    .to_string();
+                let autonomy_level = patch
+                    .get("autonomyLevel")
+                    .and_then(Value::as_i64)
+                    .or(parsed_approval_level)
+                    .unwrap_or_else(|| {
+                        refreshed
+                            .get("autonomyLevel")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                    })
+                    .clamp(0, 3);
+                let avatar_seed = match avatar_seed_patch {
+                    Some(next) => next,
+                    None => refreshed
+                        .get("avatarSeed")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                };
+                let exec_host_id = match exec_host_patch.as_ref() {
+                    Some(next) => next.clone(),
+                    None => refreshed
+                        .get("execHostId")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                };
                 if let Some((target_binding, expected_gen)) = binding_switch {
                     switch_bot_binding_on_tx(tx, &bid, target_binding, expected_gen, now)?;
                 }
                 if state == "active" && is_estop_on_conn(tx)? {
                     return Err(DbError::Forbidden {
                         code: "estop_active",
-                        message: "Desk emergency stop is active.".to_string(),
+                        message: "Nara emergency stop is active.".to_string(),
                     });
                 }
                 if exec_host_patch.is_some()
@@ -7213,7 +7236,7 @@ impl DeskDb {
         if cid == "desk" {
             return Err(DbError::InvalidInput {
                 code: "reserved_connector_id",
-                message: "Connector id 'desk' is reserved for the local Desk MCP server"
+                message: "Connector id 'desk' is reserved for the local Nara MCP server"
                     .to_string(),
             });
         }
@@ -8237,13 +8260,23 @@ impl DeskDb {
         &self,
         input: UpdateMemoryNoteInput<'_>,
     ) -> Result<Value, DbError> {
-        self.update_bot_memory_note_with_source(input, None)
+        self.patch_bot_memory_note(UpdateMemoryNotePatch {
+            bot_id: input.bot_id,
+            note_id: input.note_id,
+            expected_rev: input.expected_rev,
+            title: input.title,
+            body: input.body,
+            pinned: Some(input.pinned),
+            priority: Some(input.priority),
+            expires_at: Some(input.expires_at),
+            source_ref: Some(None),
+            scope_ref: Some(input.scope_ref),
+        })
     }
 
-    pub fn update_bot_memory_note_with_source(
+    pub fn patch_bot_memory_note(
         &self,
-        input: UpdateMemoryNoteInput<'_>,
-        source_ref: Option<&str>,
+        input: UpdateMemoryNotePatch<'_>,
     ) -> Result<Value, DbError> {
         let bid = validate_memory_id(input.bot_id, "botId")?;
         let nid = validate_memory_id(input.note_id, "noteId")?;
@@ -8255,9 +8288,15 @@ impl DeskDb {
         }
         let title = validate_memory_title(input.title)?;
         let body = validate_memory_body(input.body)?;
-        let source_ref = validate_opt_memory_ref(source_ref, "sourceRef")?;
-        let scope_ref = validate_opt_memory_ref(input.scope_ref, "scopeRef")?;
-        if input.expires_at.is_some_and(|ts| ts < 0) {
+        let source_ref = input
+            .source_ref
+            .map(|opt| validate_opt_memory_ref(opt, "sourceRef"))
+            .transpose()?;
+        let scope_ref = input
+            .scope_ref
+            .map(|opt| validate_opt_memory_ref(opt, "scopeRef"))
+            .transpose()?;
+        if input.expires_at.flatten().is_some_and(|ts| ts < 0) {
             return Err(DbError::InvalidInput {
                 code: "invalid_expires_at",
                 message: "expiresAt must be non-negative".to_string(),
@@ -8289,14 +8328,34 @@ impl DeskDb {
                         ),
                     });
                 }
-                let existing: Option<(i64, String)> = tx
+                let existing: Option<ExistingMemoryNoteRow> = tx
                     .query_row(
-                        "SELECT rev, status FROM p4_bot_memory_notes WHERE bot_id = ?1 AND note_id = ?2 LIMIT 1",
+                        "SELECT rev, status, source_ref, scope_ref, pinned, priority, expires_at \
+                         FROM p4_bot_memory_notes WHERE bot_id = ?1 AND note_id = ?2 LIMIT 1",
                         params![resolved_bid, nid],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                            ))
+                        },
                     )
                     .optional()?;
-                let Some((cur_rev, cur_status)) = existing else {
+                let Some((
+                    cur_rev,
+                    cur_status,
+                    cur_source_ref,
+                    cur_scope_ref,
+                    cur_pinned,
+                    cur_priority,
+                    cur_expires_at,
+                )) = existing
+                else {
                     return Err(DbError::NotFound {
                         code: "note_not_found",
                         message: format!("Memory note ({resolved_bid}, {nid}) not found"),
@@ -8324,6 +8383,13 @@ impl DeskDb {
                         });
                     }
                 }
+                let next_source_ref = source_ref.unwrap_or(cur_source_ref);
+                let next_scope_ref = scope_ref.unwrap_or(cur_scope_ref);
+                let next_pinned = input.pinned.map(i64::from).unwrap_or(cur_pinned);
+                let next_priority = input.priority.unwrap_or(cur_priority);
+                let next_expires_at = input
+                    .expires_at
+                    .unwrap_or_else(|| cur_expires_at.filter(|ts| *ts > now));
                 let changed = tx.execute(
                     "UPDATE p4_bot_memory_notes \
                      SET rev = rev + 1, title = ?4, body = ?5, body_sha256 = ?6, \
@@ -8338,11 +8404,11 @@ impl DeskDb {
                         title,
                         body,
                         body_sha,
-                        source_ref,
-                        scope_ref,
-                        i64::from(input.pinned),
-                        input.priority,
-                        input.expires_at,
+                        next_source_ref,
+                        next_scope_ref,
+                        next_pinned,
+                        next_priority,
+                        next_expires_at,
                         now
                     ],
                 )?;

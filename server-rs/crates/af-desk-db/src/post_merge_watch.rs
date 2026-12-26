@@ -79,7 +79,7 @@ pub(crate) fn limits_to_store(
             if !writer.is_owner {
                 return Err(DbError::Forbidden {
                     code: "owner_required",
-                    message: "Only the Desk owner can change the watch after a merge.".to_string(),
+                    message: "Only the Nara owner can change the watch after a merge.".to_string(),
                 });
             }
             if let Some(reason) = writer.watch_unavailable.filter(|_| requested_watch.enabled) {

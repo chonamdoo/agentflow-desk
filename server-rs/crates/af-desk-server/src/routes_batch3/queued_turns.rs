@@ -183,6 +183,7 @@ pub(super) async fn send_now(
     let provider_update = Arc::clone(&ctx.state.env.provider_update);
     let taken = run_db(ctx.db, move |db| {
         let session = db.get_session(&sid_db)?;
+        super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_db)?;
         let input = db.queued_owner_input(&sid_db, &tid_db)?;
         let selected = db.turn_subscription_model(&sid_db, &tid_db)?;
         let sent_by = crate::policy_shadow::waiting_message_sender_db(db, &sid_db, &tid_db)
@@ -310,6 +311,7 @@ pub(super) async fn change(
     let sid_db = sid.clone();
     let tid_db = turn_id.to_owned();
     let messages = match run_db(ctx.db, move |db| {
+        super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_db)?;
         let messages = db.change_queued_owner_turn(&sid_db, &tid_db, text.as_deref())?;
         if text.is_none() {
             crate::policy_shadow::take_queued_turn_provenance_db(db, &sid_db, &tid_db);

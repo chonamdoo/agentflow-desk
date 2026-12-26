@@ -116,7 +116,7 @@ for (const multiAccountLogin of [true, false]) {
       const expectedClock = await clockOf(resumeAt);
       const expectedResetClock = await clockOf(resetAt);
       const expectedResume = new RegExp(
-        `AgentFlow를 켜 두면 (오늘|내일) ${expectedClock}에 저절로 이어서 해요\\.`,
+        `Nara를 켜 두면 (오늘|내일) ${expectedClock}에 저절로 이어서 해요\\.`,
       );
       const expectedManual = new RegExp(
         `(오늘|내일) ${expectedResetClock}에 다시 쓸 수 있어요\\. 자동 이어 하기가 꺼져 있어요\\. 직접 다시 보내 주세요\\.`,

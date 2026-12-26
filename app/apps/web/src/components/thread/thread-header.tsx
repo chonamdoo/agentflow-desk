@@ -242,7 +242,7 @@ export function ThreadHeader({
         </div>
       </div>
 
-      {estopActive && !hideProjectMenu && (
+      {estopActive && !(hideProjectMenu && !viewport.phone) && (
         <span
           role="status"
           data-testid="ambient-estop-latched"
@@ -326,7 +326,7 @@ export function ThreadHeader({
               variant="ghost"
               size="icon"
               data-testid={hideProjectMenu ? undefined : "ambient-actions"}
-              data-opens-stop-all={hideProjectMenu ? undefined : ""}
+              data-opens-stop-all={hideProjectMenu && !viewport.phone ? undefined : ""}
               className="size-[var(--sz-control-md)] text-muted-foreground max-md:size-[var(--sz-control-lg)] pointer-coarse:size-[var(--sz-control-lg)]"
               aria-label={t("thread.more")}
             >

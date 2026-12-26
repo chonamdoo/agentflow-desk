@@ -99,7 +99,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "home.suggestion4": "각 프로젝트 요약을 확인하고 다음으로 진행할 작업을 추천해 주세요",
   "home.suggestion4Github": "내 확인을 기다리는 풀 리퀘스트가 어떤 것인가요?",
   "home.addProject": "프로젝트 추가",
-  "pm.start.welcome": "안녕하세요! {name} 프로젝트의 AgentFlow PM이에요.",
+  "pm.start.welcome": "안녕하세요! {name} 프로젝트의 Nara PM이에요.",
   "pm.start.guide": "할 일을 말해 주세요. 예를 들면 이런 걸 도와드려요.",
   "pm.start.status": "프로젝트 상태 확인 (QA, 열린 작업, 실행 중인 런)",
   "pm.start.plan": "새 작업 범위 정하기와 계획 세우기",
@@ -607,9 +607,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "project.modeRoles.manual": "할 일 찾기: 나 · 병합: 나",
   "project.modeRoles.assisted": "할 일 찾기: 나, 프로젝트 담당자, 자동화 · 병합: 나",
   "project.modeRoles.software_factory":
-    "할 일 찾기: 나와 신뢰하는 사람 · 병합: 나 또는 자동 병합을 켠 경우 AgentFlow",
+    "할 일 찾기: 나와 신뢰하는 사람 · 병합: 나 또는 자동 병합을 켠 경우 Nara",
   "project.modeRoles.dark_factory":
-    "할 일 찾기: 정기 점검, 나와 신뢰하는 사람 · 병합: 나 또는 자동 병합을 켠 경우 AgentFlow",
+    "할 일 찾기: 정기 점검, 나와 신뢰하는 사람 · 병합: 나 또는 자동 병합을 켠 경우 Nara",
   "project.modeGitHub": "GitHub 프로젝트",
   "project.modeNoRemote":
     "— 이 폴더는 GitHub에 연결되지 않아 이슈를 가져오거나 풀 리퀘스트를 병합할 수 없어요.",
@@ -733,7 +733,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "af.attach.other": "붙이지 못함",
   "af.attach.otherNext": "다음에 할 일: 컴퓨터에서 이 작업의 상태를 확인해 주세요.",
   "agents.mcp.savedOnly":
-    "여기에 저장한 외부 MCP 서버는 참고용이에요. AgentFlow의 대화와 봇에는 자동으로 연결되지 않아요. 마켓플레이스에서 설치한 서버는 따로 관리해요.",
+    "여기에 저장한 외부 MCP 서버는 참고용이에요. Nara의 대화와 봇에는 자동으로 연결되지 않아요. 마켓플레이스에서 설치한 서버는 따로 관리해요.",
   "agents.mcp.empty": "추가한 서버가 여기에 보여요.",
   "agents.mcp.subtab.marketplace": "마켓플레이스",
   "agents.mcp.subtab.manual": "설치됨 · 수동 설정",
@@ -769,7 +769,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "서버가 알아본 비밀 값은 가려요. 그래도 비밀번호와 토큰은 적지 마세요.",
   "incidents.report.owner": "고칠 저장소",
   "incidents.report.owner.core": "Core",
-  "incidents.report.owner.desk": "Desk",
+  "incidents.report.owner.desk": "Nara",
   "incidents.report.owner.both": "둘 다",
   "incidents.report.sensitive": "민감한 내용",
   "incidents.report.sensitiveHelp": "비공개 목록에 들어가고, 외부로 발행할 수 없어요.",
@@ -979,7 +979,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "project.mergeUnconfirmed": "병합됐는지 확인하지 못했어요",
   "project.gcCacheNote": "빌드 캐시도 함께 지워져요.",
   "project.gcUnsupported":
-    "이 AgentFlow는 run 하나의 워크트리 정리를 지원하지 않아 아무것도 지우지 않았습니다. AgentFlow와 프로젝트 kit을 afdesk/11 지원 판으로 올린 뒤 다시 눌러 주세요.",
+    "이 Nara는 run 하나의 워크트리 정리를 지원하지 않아 아무것도 지우지 않았습니다. Nara와 프로젝트 kit을 afdesk/11 지원 판으로 올린 뒤 다시 눌러 주세요.",
   "project.newSession": "새 작업 시작",
   "project.settingsBtn": "설정",
   "project.schedules": "예약",
@@ -1032,7 +1032,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "addProject.folderTitle": "로컬 폴더",
   "addProject.folderDesc": "이 컴퓨터에 있는 저장소를 선택합니다.",
   "addProject.cloneTitle": "GitHub에서 클론",
-  "addProject.cloneDesc": "저장소 URL을 붙여넣으면 AgentFlow가 클론합니다.",
+  "addProject.cloneDesc": "저장소 URL을 붙여넣으면 Nara가 클론합니다.",
   "addProject.info":
     "프로젝트를 추가해도 실행이 바로 시작되지 않습니다. 저장소만 등록되며 첫 메시지를 보낼 때 작업이 시작됩니다.",
   "addProject.refreshDelayed":
@@ -1059,7 +1059,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "비워 두거나, 점(.)으로 시작하거나, /, \\, .., 줄바꿈을 넣을 수 없고 255바이트까지 쓸 수 있어요.",
   "addProject.error.folderUnavailableTitle": "이 자리에 폴더를 만들 수 없어요",
   "addProject.error.folderUnavailableDesc":
-    "홈 폴더와 AgentFlow 폴더의 상태를 확인한 뒤 다시 시도해 주세요.",
+    "홈 폴더와 Nara 폴더의 상태를 확인한 뒤 다시 시도해 주세요.",
   "addProject.error.folderExistsTitle": "같은 이름의 폴더가 이미 있어요",
   "addProject.error.folderExistsDesc": "다른 이름을 써 주세요.",
   "addProject.error.gitNotFoundTitle": "이 컴퓨터에 Git이 없어요",
@@ -1115,7 +1115,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "composer.placeholder.orchestrator":
     "홈에 프로젝트 진행 상황을 묻거나 다음 작업을 계획해 보세요…",
   "composer.placeholder.orchestratorEmpty":
-    "홈에 작업 계획을 세우거나 AgentFlow 사용법을 물어보세요…",
+    "홈에 작업 계획을 세우거나 Nara 사용법을 물어보세요…",
   "composer.placeholder.pm": "프로젝트 대화에 메시지를 입력하세요…",
   "composer.placeholder.agent": "에이전트에게 메시지를 입력하세요",
   "composer.placeholder.running":
@@ -1216,7 +1216,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "setup.step.tools": "도구 확인",
   "setup.step.extras": "음성 및 알림",
   "setup.step.project": "첫 프로젝트",
-  "setup.welcomeTitle": "AgentFlow에 오신 것을 환영합니다",
+  "setup.welcomeTitle": "Nara에 오신 것을 환영합니다",
   "setup.welcomeSubtitle":
     "Claude Code, Codex, Antigravity (agy) 구독 CLI를 우선 사용합니다. 이 컴퓨터에 이미 로그인되어 있다면 따로 입력할 필요가 없습니다.",
   "setup.addProjectFinish": "프로젝트 추가 및 완료",
@@ -1266,7 +1266,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "limit.plainTitle": "사용 한도가 찼어요",
   "limit.windowTitle": "{account}의 {window} 한도가 찼어요",
   "limit.outlook.resumes":
-    "{when}에 다시 쓸 수 있어요. AgentFlow를 켜 두면 보통 한도가 풀린 뒤 이 대화를 이어서 해요. 이어지지 않으면 직접 다시 보내 주세요.",
+    "{when}에 다시 쓸 수 있어요. Nara를 켜 두면 보통 한도가 풀린 뒤 이 대화를 이어서 해요. 이어지지 않으면 직접 다시 보내 주세요.",
   "limit.outlook.manual":
     "{when}에 다시 쓸 수 있어요. 그 뒤에 직접 다시 보내 주세요. 지금 설정을 켜도 이미 멈춘 대화는 이어지지 않아요.",
   "limit.outlook.unsure":
@@ -1276,7 +1276,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "limit.outlook.unknown": "언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요.",
   "limit.outlook.other":
     "봇이 쓰는 계정의 한도일 수 있어서 언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요.",
-  "limit.resume.scheduled": "AgentFlow를 켜 두면 {when}에 저절로 이어서 해요.",
+  "limit.resume.scheduled": "Nara를 켜 두면 {when}에 저절로 이어서 해요.",
   "limit.resume.usableAt": "{when}에 다시 쓸 수 있어요.",
   "limit.resume.reason.setting_off": "자동 이어 하기가 꺼져 있어요. 직접 다시 보내 주세요.",
   "limit.resume.reason.reset_unknown":
@@ -1319,7 +1319,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "setup.brokenBadge": "설치되어 있지만 깨짐",
   "setup.brokenShadowed": "PATH 앞쪽에서 찾은 깨진 사본 {count}개를 건너뛰었습니다",
   "setup.brokenGuide":
-    "다시 설치하면 설치 관리자가 이 파일을 덮어씁니다. 또는 아래 남은 shim을 직접 지우세요. AgentFlow는 이 파일을 바꾸지 않습니다.",
+    "다시 설치하면 설치 관리자가 이 파일을 덮어씁니다. 또는 아래 남은 shim을 직접 지우세요. Nara는 이 파일을 바꾸지 않습니다.",
   "setup.brokenShadowedGuide":
     "실행 가능한 사본을 쓰고 있습니다. 나중에 가리지 않도록 아래 남은 파일을 지워도 됩니다.",
   "setup.brokenCode.dangling_link": "끊긴 링크",
@@ -1336,12 +1336,12 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "setup.checking": "확인 중…",
   "setup.commandCopied": "명령어를 복사했습니다",
   "setup.noProvidersBefore":
-    "준비된 구독 CLI 프로바이더가 아직 없습니다. AgentFlow를 먼저 열 수는 있지만, 작업을 시작하려면 Claude Code, Codex, Antigravity (agy) 중 하나를 설치해 로그인해야 합니다. 바로 들어가려면 ",
+    "준비된 구독 CLI 프로바이더가 아직 없습니다. Nara를 먼저 열 수는 있지만, 작업을 시작하려면 Claude Code, Codex, Antigravity (agy) 중 하나를 설치해 로그인해야 합니다. 바로 들어가려면 ",
   "setup.noProvidersAfter": "를 누르세요. 나중에 설정에서 언제든 초기 설정으로 돌아올 수 있습니다.",
   "setup.terminalChip": "터미널",
   "setup.copy": "복사",
   "setup.recheckFootnote":
-    "AgentFlow는 이 컴퓨터의 기존 CLI 로그인을 그대로 사용하며 프로바이더나 GitHub 자격 증명을 따로 저장하지 않습니다. Claude Code, Codex, Antigravity (agy) 중 하나가 필요하며 GitHub CLI 연동을 권장합니다.",
+    "Nara는 이 컴퓨터의 기존 CLI 로그인을 그대로 사용하며 프로바이더나 GitHub 자격 증명을 따로 저장하지 않습니다. Claude Code, Codex, Antigravity (agy) 중 하나가 필요하며 GitHub CLI 연동을 권장합니다.",
   "setup.recheck": "다시 확인",
   "setup.fixLoginDesc":
     "프로바이더 공식 CLI 로그인 명령을 실행합니다. 브라우저에서 로그인을 마친 뒤 이 창을 닫으세요.",
@@ -1522,7 +1522,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.routing.err.botNotFound": "봇을 찾을 수 없습니다.",
   "bots.routing.err.keychainUnavailable": "이 컴퓨터에서 OS 키체인을 사용할 수 없습니다.",
   "bots.routing.err.dbUnavailable": "봇 저장소를 일시적으로 사용할 수 없습니다.",
-  "bots.routing.err.network": "AgentFlow 서버에 연결할 수 없습니다.",
+  "bots.routing.err.network": "Nara 서버에 연결할 수 없습니다.",
   "bots.routing.err.saveStepsFailed": "라우트 단계를 저장하지 못했습니다.",
   "bots.gallery.title": "추천 봇 팩 ({count})",
   "bots.gallery.subtitle": "안전 모드로 추가되며 예약 작업은 멈춤 상태로 시작합니다.",
@@ -1978,7 +1978,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.forgotten.restoreNamed": "{title} 되살리기",
   "bots.forgotten.needsApproval": "되살려도 승인해야 써요.",
   "bots.forgotten.expired": "기간이 끝난 기억이라 되살려도 쓰지 않아요.",
-  "bots.forgotten.localOnly": "AgentFlow가 설치된 컴퓨터에서 직접 연 화면에서만 볼 수 있어요.",
+  "bots.forgotten.localOnly": "Nara가 설치된 컴퓨터에서 직접 연 화면에서만 볼 수 있어요.",
   "bots.forgotten.gone": "이미 되살렸거나 백업에 없는 기억이에요.",
   "bots.forgotten.full": "이 봇이 쓰는 기억이 가득 찼어요. 하나를 지운 뒤 다시 해 주세요.",
   "bots.forgotten.secret": "비밀번호 같은 비밀 값이 들어 있어 되살릴 수 없어요.",
@@ -2484,7 +2484,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.queue.attachedImage": "첨부 이미지",
   "thread.queue.nextWaiting": "다음 대기 {ago}",
   "thread.queue.nextWaitTitle": "다음 메시지가 대기열에 들어간 시각: {time}",
-  "attention.waitingTitle": "⏳ 확인 대기 중 · AgentFlow",
+  "attention.waitingTitle": "⏳ 확인 대기 중 · Nara",
   "attention.waitingOnYou": "확인 대기 중",
   "attention.question": "에이전트 질문",
   "attention.waitingResponse": "응답을 기다리고 있어요",
@@ -2496,7 +2496,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "attention.groupAutomation": "자동화 결과 {count}건",
   "attention.groupMixed": "새 확인 항목 {count}건",
   "attention.latest": "최근: {title}",
-  "attention.notifyOffer": "AgentFlow가 뒤에 있을 때도 알림 받기",
+  "attention.notifyOffer": "Nara가 뒤에 있을 때도 알림 받기",
   "attention.turnOn": "켜기",
   "attention.notNow": "나중에",
   "attention.notifyOn": "데스크톱 알림을 켰어요.",
@@ -2575,7 +2575,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "setup.notifications.stillBlocked": "알림이 아직 차단돼 있어요",
   "setup.notifications.reloadHint": "방금 허용했다면 페이지를 새로고침해 주세요.",
   "setup.notifications.insecureHint":
-    "브라우저는 보안 페이지에서만 알림을 허용해요. 지금은 일반 http 주소예요. 알림을 받으려면 AgentFlow를 실행하는 컴퓨터에서 여세요.",
+    "브라우저는 보안 페이지에서만 알림을 허용해요. 지금은 일반 http 주소예요. 알림을 받으려면 Nara를 실행하는 컴퓨터에서 여세요.",
   "setup.notifications.defaultHint":
     "다른 탭을 보고 있을 때도 에이전트가 도움이 필요하면 알려 줘요.",
   "setup.notifications.allowed": "허용됨",
@@ -2584,7 +2584,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "setup.notifications.checkAgain": "다시 확인",
   "setup.notifications.allow": "허용",
   "setup.notifications.blockedNote":
-    "AgentFlow는 브라우저나 OS의 차단을 자동으로 풀 수 없어요. 알림이 꺼져 있어도 확인함 숫자로 알려 줘요.",
+    "Nara는 브라우저나 OS의 차단을 자동으로 풀 수 없어요. 알림이 꺼져 있어도 확인함 숫자로 알려 줘요.",
   "browser.unavailableTitle": "이 서버에서는 브라우저 화면을 쓸 수 없어요",
   "browser.unavailableMissingDep": "Chromium 브라우저가 설치돼 있지 않아요.",
   "browser.unavailableDisabled": "브라우저 기능이 꺼져 있어요.",
@@ -2652,7 +2652,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "checkRun.round": "{max}회 중 {round}회",
   "sessionMenu.delete": "영구 삭제",
   "sessionMenu.deleteTitle": "이 대화를 영구 삭제할까요?",
-  "sessionMenu.deleteBody": "대화와 기록이 AgentFlow에서 완전히 지워져요. 되돌릴 수 없어요.",
+  "sessionMenu.deleteBody": "대화와 기록이 Nara에서 완전히 지워져요. 되돌릴 수 없어요.",
   "sessionMenu.deleteConfirm": "영구 삭제",
   "sessionMenu.deleteDone": "대화를 삭제했어요",
   "sessionMenu.deleteFailed": "대화를 삭제하지 못했어요",

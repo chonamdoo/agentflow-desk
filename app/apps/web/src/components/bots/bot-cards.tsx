@@ -415,7 +415,7 @@ export function BotCardView({
       >
         <p className="mb-2 flex items-center gap-1.5 text-[10px] leading-[13px] font-bold tracking-[0.1em] text-foreground/80 uppercase">
           <StatusGlyph kind="shield" className="size-3.5 shrink-0" />
-          <span>AgentFlow 검증 요약</span>
+          <span>Nara 검증 요약</span>
         </p>
         <div className="mb-2 break-keep text-[13px] leading-[19px] font-medium text-foreground">
           {verifiedSummary}

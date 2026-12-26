@@ -509,11 +509,11 @@ fn build_derived_brief(p: DerivedBriefParams<'_>) -> String {
     let mut head_lines = vec![
         match kind {
             DerivedKind::Handoff => format!(
-                "You are taking over a coding task from another AgentFlow session, \"{}\" ({source_provider_name}{model_suffix}). You don't have its conversation: this brief is what it did.",
+                "You are taking over a coding task from another Nara session, \"{}\" ({source_provider_name}{model_suffix}). You don't have its conversation: this brief is what it did.",
                 one_line(title)
             ),
             DerivedKind::Review => format!(
-                "You are reviewing changes from another AgentFlow session, \"{}\" ({source_provider_name}{model_suffix}), with read-only permissions. You don't have its conversation: this brief is what it did.",
+                "You are reviewing changes from another Nara session, \"{}\" ({source_provider_name}{model_suffix}), with read-only permissions. You don't have its conversation: this brief is what it did.",
                 one_line(title)
             ),
         },

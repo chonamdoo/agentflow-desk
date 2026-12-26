@@ -6200,7 +6200,7 @@ impl DeskDb {
         let now = now_iso();
         let err_json = serde_json::to_string(&json!({
             "code": "estop_active",
-            "message": "Desk emergency stop is active"
+            "message": "Nara emergency stop is active"
         }))?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {

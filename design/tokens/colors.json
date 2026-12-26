@@ -93,6 +93,41 @@
       "dark": { "web": "#66666d", "gpui": "#66666dff", "android": "#66666D", "ios": "#66666d" }
     },
     {
+      "id": "hov",
+      "group": "chrome",
+      "symbols": { "css": "--hov", "rust": "hov", "kotlin": "hov", "swift": "hov" },
+      "light": { "web": "rgba(0, 0, 0, 0.045)", "gpui": "#0000000b", "android": "#0000000B", "ios": "#000000/0.045" },
+      "dark": { "web": "rgba(255, 255, 255, 0.06)", "gpui": "#ffffff0f", "android": "#FFFFFF0F", "ios": "#FFFFFF/0.06" }
+    },
+    {
+      "id": "sel",
+      "group": "chrome",
+      "symbols": { "css": "--sel", "rust": "sel", "kotlin": "sel", "swift": "sel" },
+      "light": { "web": "rgba(0, 0, 0, 0.08)", "gpui": "#00000014", "android": "#00000014", "ios": "#000000/0.08" },
+      "dark": { "web": "rgba(255, 255, 255, 0.1)", "gpui": "#ffffff1a", "android": "#FFFFFF1A", "ios": "#FFFFFF/0.1" }
+    },
+    {
+      "id": "tint",
+      "group": "chrome",
+      "symbols": { "css": "--tint", "rust": "tint", "kotlin": "tint", "swift": "tint" },
+      "light": { "web": "var(--sel)", "gpui": "#00000014", "android": "#00000014", "ios": "#000000/0.08" },
+      "dark": { "web": "var(--sel)", "gpui": "#ffffff1a", "android": "#FFFFFF1A", "ios": "#FFFFFF/0.1" }
+    },
+    {
+      "id": "edge",
+      "group": "chrome",
+      "symbols": { "css": "--edge", "rust": "edge", "kotlin": "edge", "swift": "edge" },
+      "light": { "web": "rgba(0, 0, 0, 0.18)", "gpui": "#0000002e", "android": "#0000002E", "ios": "#000000/0.18" },
+      "dark": { "web": "rgba(255, 255, 255, 0.2)", "gpui": "#ffffff33", "android": "#FFFFFF33", "ios": "#FFFFFF/0.2" }
+    },
+    {
+      "id": "scrim_bg",
+      "group": "chrome",
+      "symbols": { "css": "--scrim", "rust": "scrim", "kotlin": "scrim", "swift": "scrim" },
+      "light": { "web": "rgba(0, 0, 0, 0.32)", "gpui": "#00000052", "android": "#00000052", "ios": "#000000/0.32" },
+      "dark": { "web": "rgba(0, 0, 0, 0.6)", "gpui": "#00000099", "android": "#00000099", "ios": "#000000/0.6" }
+    },
+    {
       "id": "ember",
       "group": "brand_action",
       "symbols": { "css": "--ember", "rust": "ember", "kotlin": "ember", "swift": "ember" },
@@ -124,8 +159,8 @@
       "id": "ring",
       "group": "brand_action",
       "symbols": { "css": "--ring", "rust": "ring", "kotlin": "ring", "swift": "ring" },
-      "light": { "web": "#0b57c9", "gpui": "#0b57c9", "android": "#0B57C9", "ios": "#0b57c9" },
-      "dark": { "web": "#7db4ff", "gpui": "#7db4ff", "android": "#7DB4FF", "ios": "#7db4ff" }
+      "light": { "web": "var(--fg3)", "gpui": "#55555b", "android": "#55555B", "ios": "#55555b" },
+      "dark": { "web": "var(--fg3)", "gpui": "#a2a2a8", "android": "#A2A2A8", "ios": "#a2a2a8" }
     },
     {
       "id": "tile_bg",

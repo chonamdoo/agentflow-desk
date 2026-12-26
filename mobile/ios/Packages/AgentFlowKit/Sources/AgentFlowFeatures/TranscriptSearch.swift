@@ -457,7 +457,7 @@ struct TranscriptSearch: View {
             next = page.nextCursor == key.cursor ? nil : page.nextCursor
         } catch {
             guard key == request, key.session.accepts(connection, error: error) else { return }
-            failure = (error as? DomainError)?.userFacingMessageKo ?? "Desk 연결을 확인하세요."
+            failure = (error as? DomainError)?.userFacingMessageKo ?? "Nara 연결을 확인하세요."
         }
     }
 }

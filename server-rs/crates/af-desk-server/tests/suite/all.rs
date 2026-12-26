@@ -7,10 +7,6 @@ mod account_failover_bot_e2e;
 mod account_failover_session_e2e;
 #[path = "../af_abort_target.rs"]
 mod af_abort_target;
-#[path = "../af_delegation_and_room_reply_target_e2e.rs"]
-mod af_delegation_and_room_reply_target_e2e;
-#[path = "../af_projection_recovery_e2e.rs"]
-mod af_projection_recovery_e2e;
 #[path = "../af_review_q2_e2e.rs"]
 mod af_review_q2_e2e;
 #[path = "../agy_model_discovery.rs"]
@@ -61,8 +57,6 @@ mod bot_templates_g15_e2e;
 mod bot_tool_approval_execute_e2e;
 #[path = "../bot_workflows_g11_g39_e2e.rs"]
 mod bot_workflows_g11_g39_e2e;
-#[path = "../bot_write_scope_e2e.rs"]
-mod bot_write_scope_e2e;
 #[path = "../bots_backup_onboarding_e2e.rs"]
 mod bots_backup_onboarding_e2e;
 #[path = "../bots_fail_closed.rs"]
@@ -93,12 +87,8 @@ mod codeden_678_685_http;
 mod codeden_679_provider_disable;
 #[path = "../codeden_684_project_config_http.rs"]
 mod codeden_684_project_config_http;
-#[path = "../conversation_recall_cr1_e2e.rs"]
-mod conversation_recall_cr1_e2e;
 #[path = "../dark_factory_integration.rs"]
 mod dark_factory_integration;
-#[path = "../dc3_grounding_wiring_e2e.rs"]
-mod dc3_grounding_wiring_e2e;
 #[path = "../dc4_decision_metrics_e2e.rs"]
 mod dc4_decision_metrics_e2e;
 #[path = "../decision_evidence_e2e.rs"]
@@ -143,16 +133,12 @@ mod idle_compaction_e2e;
 mod leader_ro_pm_e2e;
 #[path = "../login_dirs_read_deny_e2e.rs"]
 mod login_dirs_read_deny_e2e;
-#[path = "../lsp_manager_ls4_e2e.rs"]
-mod lsp_manager_ls4_e2e;
 #[path = "../market_research_skill_e2e.rs"]
 mod market_research_skill_e2e;
 #[path = "../mcp_codemode_contract_e2e.rs"]
 mod mcp_codemode_contract_e2e;
 #[path = "../mcp_endpoint_spec.rs"]
 mod mcp_endpoint_spec;
-#[path = "../mcp_filesystem_risk_tier_e2e.rs"]
-mod mcp_filesystem_risk_tier_e2e;
 #[path = "../mcp_p1_runtime_and_diff_e2e.rs"]
 mod mcp_p1_runtime_and_diff_e2e;
 #[path = "../mcp_png_boundary.rs"]
@@ -177,44 +163,18 @@ mod multi_account_session_retention_e2e;
 mod no_comment_policy_e2e;
 #[path = "../oncall_repro_e2e.rs"]
 mod oncall_repro_e2e;
-#[path = "../personal_action_approval.rs"]
-mod personal_action_approval;
-#[path = "../personal_calendar_availability.rs"]
-mod personal_calendar_availability;
-#[path = "../personal_chat_read.rs"]
-mod personal_chat_read;
 #[path = "../personal_connector_read.rs"]
 mod personal_connector_read;
-#[path = "../personal_device_query.rs"]
-mod personal_device_query;
-#[path = "../personal_gmail_read.rs"]
-mod personal_gmail_read;
 #[path = "../personal_host_recovery.rs"]
 mod personal_host_recovery;
 #[path = "../personal_imap_read.rs"]
 mod personal_imap_read;
-#[path = "../personal_management.rs"]
-mod personal_management;
-#[path = "../personal_oauth_lifecycle.rs"]
-mod personal_oauth_lifecycle;
-#[path = "../personal_slack_read.rs"]
-mod personal_slack_read;
-#[path = "../personal_workflow_read.rs"]
-mod personal_workflow_read;
 #[path = "../pinned_af_capability_contract.rs"]
 mod pinned_af_capability_contract;
 #[path = "../pm_session_perf_and_display.rs"]
 mod pm_session_perf_and_display;
 #[path = "../pm_swarm_mcp_e2e.rs"]
 mod pm_swarm_mcp_e2e;
-#[path = "../policy_api_e2e.rs"]
-mod policy_api_e2e;
-#[path = "../policy_autonomy_enforce_e2e.rs"]
-mod policy_autonomy_enforce_e2e;
-#[path = "../policy_provider_model_enforce_e2e.rs"]
-mod policy_provider_model_enforce_e2e;
-#[path = "../policy_stop_enforce_e2e.rs"]
-mod policy_stop_enforce_e2e;
 #[path = "../pr_merge_permissions_e2e.rs"]
 mod pr_merge_permissions_e2e;
 #[path = "../proc_profiles_hardening.rs"]
@@ -225,8 +185,6 @@ mod progress_heartbeats_e2e;
 mod project_add_diagnostic;
 #[path = "../project_brief_mcp_e2e.rs"]
 mod project_brief_mcp_e2e;
-#[path = "../project_materials_e2e.rs"]
-mod project_materials_e2e;
 #[path = "../project_settings_clone_e2e.rs"]
 mod project_settings_clone_e2e;
 #[path = "../projects_create_contract_e2e.rs"]
@@ -249,8 +207,6 @@ mod qa_codemode_mcp_e2e;
 mod qa_commit_sha_and_artifact_g4;
 #[path = "../qa_evidence_strict_contract.rs"]
 mod qa_evidence_strict_contract;
-#[path = "../qa_lease_evidence_session_approver_e2e.rs"]
-mod qa_lease_evidence_session_approver_e2e;
 #[path = "../qa_mobile_local_e2e.rs"]
 mod qa_mobile_local_e2e;
 #[path = "../qa_node_lease_and_room_dedup.rs"]
@@ -273,6 +229,8 @@ mod room_summary_e2e;
 mod s8_bundle_1;
 #[path = "../s8_bundle_2.rs"]
 mod s8_bundle_2;
+#[path = "../s8_bundle_3.rs"]
+mod s8_bundle_3;
 #[path = "../schedule_calendar.rs"]
 mod schedule_calendar;
 #[path = "../security_fs_cors_repairing.rs"]

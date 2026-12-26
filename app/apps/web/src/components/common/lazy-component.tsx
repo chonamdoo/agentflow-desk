@@ -95,7 +95,7 @@ export function ReloadPrompt() {
       className="flex h-full min-h-0 flex-col items-center justify-center gap-2 p-4 text-center text-xs text-muted-foreground"
     >
       <p>
-        This part of AgentFlow didn't load. AgentFlow may have been updated since you opened it.
+        This part of Nara didn't load. Nara may have been updated since you opened it.
       </p>
       <Button variant="outline" size="sm" onClick={() => window.location.reload()}>
         <RefreshCw /> Reload

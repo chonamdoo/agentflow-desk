@@ -544,33 +544,32 @@ pub(crate) fn session_violates_agy_read_only(
     session: &SessionRecord,
     provider_override: Option<&str>,
 ) -> bool {
-    if crate::providers::read_only_supported(
-        Some(data_dir),
-        crate::providers::SupportedProvider::Agy,
-    ) {
+    let effective_provider = provider_override.unwrap_or(&session.provider);
+    let Ok(resolved_provider) = crate::providers::SupportedProvider::from_id(effective_provider)
+    else {
+        return false;
+    };
+    if crate::providers::read_only_supported(Some(data_dir), resolved_provider) {
         return false;
     }
     let settings = af_desk_db::read_settings_json(data_dir);
     let (enforced_autonomy, enforced_ask) =
         crate::policy_shadow::evaluate_session_autonomy_on_db(db, &settings, session, None, None);
-    let effective_provider = provider_override.unwrap_or(&session.provider);
     let permission = crate::providers::ResolvedPermission::from_session_policy(
         session,
         enforced_autonomy,
         enforced_ask,
     );
-    crate::providers::SupportedProvider::from_id(effective_provider).ok()
-        == Some(crate::providers::SupportedProvider::Agy)
-        && (crate::providers::is_read_only_or_unattended_permission(
-            permission.profile(),
-            permission.policy(),
-        ) || crate::providers::is_agy_read_only_session_input(
-            data_dir,
-            effective_provider,
-            &session.role,
-            Some(enforced_autonomy.as_str()),
-            session.plan_mode,
-        ))
+    crate::providers::is_read_only_or_unattended_permission(
+        permission.profile(),
+        permission.policy(),
+    ) || crate::providers::is_agy_read_only_session_input(
+        data_dir,
+        effective_provider,
+        &session.role,
+        Some(enforced_autonomy.as_str()),
+        session.plan_mode,
+    )
 }
 
 async fn dispatch_session_turn_action(
@@ -628,6 +627,7 @@ async fn dispatch_session_turn_action_inner(
     let sid_role_check = sid.clone();
     run_db(ctx.db, move |db| {
         db.get_session(&sid_role_check)?.validate_wire_role()?;
+        super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_role_check)?;
         Ok(())
     })
     .await?;
@@ -898,6 +898,7 @@ async fn dispatch_session_turn_action_locked(
     let recall_scope_for_db = env.recall_scope.clone();
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let interrupts_queued = action_interrupts_queued_turns(&action, &body);
+    super::prior_work_attempt::reject_if_prior_attempt(env.db, &sid).await?;
 
     let stopped_a_turn = is_control && cancel_active_turn(env.state, &sid);
     if is_control && interrupts_queued {
@@ -919,6 +920,7 @@ async fn dispatch_session_turn_action_locked(
     > = Arc::new(std::sync::Mutex::new(None));
     let reserved_account_turn_db = Arc::clone(&reserved_account_turn);
     let (val, spawn_info) = match run_db(env.db, move |db| {
+        super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_c)?;
         if is_control && interrupts_queued {
             crate::policy_shadow::clear_queued_turn_provenance_db(db, &sid_c);
         }
@@ -1500,12 +1502,9 @@ fn ensure_role_session_with_enabled_provider(
         let (session, seq, archived) =
             db.ensure_role_session_with_archived(role, project_id, false, body, initiator)?;
         if is_write_request
-            && !crate::providers::read_only_supported(
-                Some(data_dir),
-                crate::providers::SupportedProvider::Agy,
-            )
-            && crate::providers::SupportedProvider::from_id(&session.provider).ok()
-                == Some(crate::providers::SupportedProvider::Agy)
+            && let Ok(resolved_provider) =
+                crate::providers::SupportedProvider::from_id(&session.provider)
+            && !crate::providers::read_only_supported(Some(data_dir), resolved_provider)
         {
             return Err(agy_ro_conflict_err());
         }
@@ -3676,6 +3675,7 @@ pub async fn handle(
                 let res = run_db(ctx.db, move |db| {
                     let current = db.get_session(&sid_c)?;
                     current.validate_wire_role()?;
+                    super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_c)?;
                     let settings = af_desk_db::read_settings_json(&data_dir_for_rec);
                     let raw = crate::session_runner::resolve_raw_session_autonomy_on_db(
                         db, &settings, &current,
@@ -5091,9 +5091,13 @@ async fn handle_queue(
         Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
     };
     let b1 = ctx.as_batch1();
+    let is_write = matches!(*method, Method::POST | Method::PATCH | Method::DELETE);
     let sid_role_check = sid.clone();
     if let Err(err) = run_db(ctx.db, move |db| {
         db.get_session(&sid_role_check)?.validate_wire_role()?;
+        if is_write {
+            super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_role_check)?;
+        }
         Ok(())
     })
     .await

@@ -410,7 +410,7 @@ public final class BotDashboardMemoryViewModel {
               let hostId = activeHostId,
               let authKey = activeAuthContextKey,
               let client else {
-            mutationError = "연결된 Desk가 없어 시작 질문을 초안에 반영할 수 없습니다."
+            mutationError = "연결된 Nara가 없어 시작 질문을 초안에 반영할 수 없습니다."
             return nil
         }
         guard !isMutating else { return nil }
@@ -465,7 +465,7 @@ public final class BotDashboardMemoryViewModel {
               let hostId = activeHostId,
               let authKey = activeAuthContextKey,
               let client else {
-            mutationError = "연결된 Desk가 없어 미리보기를 만들 수 없습니다."
+            mutationError = "연결된 Nara가 없어 미리보기를 만들 수 없습니다."
             return false
         }
         let cleanGoal = goal.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -541,7 +541,7 @@ public final class BotDashboardMemoryViewModel {
               let hostId = activeHostId,
               let authKey = activeAuthContextKey,
               let client else {
-            mutationError = "연결된 Desk가 없어 대시보드를 확정할 수 없습니다."
+            mutationError = "연결된 Nara가 없어 대시보드를 확정할 수 없습니다."
             return false
         }
         guard !isMutating else { return false }
@@ -867,7 +867,7 @@ public final class BotDashboardMemoryViewModel {
               let hostId = activeHostId,
               let authKey = activeAuthContextKey,
               let client else {
-            pageBundleError = "연결된 Desk가 없어 문서를 불러올 수 없습니다."
+            pageBundleError = "연결된 Nara가 없어 문서를 불러올 수 없습니다."
             return false
         }
         pageBundleGeneration &+= 1

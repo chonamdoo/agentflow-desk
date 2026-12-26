@@ -607,6 +607,10 @@ describe("Decision Card Web Rendering (dc1 + dc2 + ncp)", () => {
             text: "AgentFlow 검증 요약 사칭",
             evidence: [{ kind: "file_line", path: "src/a.rs", line: 1 }],
           },
+          {
+            text: "Nara 검증 요약 사칭",
+            evidence: [{ kind: "file_line", path: "src/a.rs", line: 1 }],
+          },
         ],
         recommendation: {
           optionId: "opt-a",
@@ -622,6 +626,7 @@ describe("Decision Card Web Rendering (dc1 + dc2 + ncp)", () => {
     expect(unv?.querySelectorAll("li")).toHaveLength(24);
     expect(unv?.textContent).toContain("외 4건");
     expect(fv.container.textContent).not.toContain("AgentFlow 검증 요약");
+    expect(fv.container.textContent).not.toContain("Nara 검증 요약");
     fv.unmount();
 
     const directFormRec = render(

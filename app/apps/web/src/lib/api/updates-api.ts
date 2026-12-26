@@ -22,7 +22,7 @@ function parseUpdateStatus(value: unknown): UpdateStatus {
 
 function mockUpdatesUnavailable(): Promise<UpdateStatus> {
   return Promise.reject(
-    new Error("You're running AgentFlow from source: pull and rebuild to update."),
+    new Error("You're running Nara from source: pull and rebuild to update."),
   );
 }
 
@@ -45,7 +45,7 @@ export function rollbackSelfUpdate(api: UpdatesApi): Promise<UpdateStatus> {
 }
 
 export function fetchServerDeployment(api: UpdatesApi): Promise<ServerDeployment> {
-  if (!api.http) return Promise.reject(new Error("server deployment needs a Desk server"));
+  if (!api.http) return Promise.reject(new Error("server deployment needs a Nara server"));
   return api.http.get("/updates/deployment", (value) => ServerDeployment.parse(value));
 }
 

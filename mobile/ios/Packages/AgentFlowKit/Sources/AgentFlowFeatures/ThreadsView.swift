@@ -146,7 +146,7 @@ public struct ThreadsView: View {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     if connection.state.activeProfile == nil {
                         EmptyStateCard(
-                            title: "연결된 Desk가 없습니다",
+                            title: "연결된 Nara가 없습니다",
                             detail: "기기를 연결하면 봇 대화와 그룹 대화가 여기에 표시됩니다.",
                             actionTitle: "기기 연결",
                             action: onPair
@@ -255,7 +255,7 @@ public struct ThreadsView: View {
                         )
                     }
                     if connection.state.activeProfile != nil, state.errorMessage == nil, state.bots.isEmpty && !state.isLoading {
-                        EmptyStateCard(title: "봇이 없습니다", detail: "Desk에 등록된 봇이 생기면 여기에 표시됩니다.")
+                        EmptyStateCard(title: "봇이 없습니다", detail: "Nara에 등록된 봇이 생기면 여기에 표시됩니다.")
                     } else if connection.state.activeProfile != nil, !trimmedQuery.isEmpty, visibleBots.isEmpty && visibleRooms.isEmpty {
                         EmptyStateCard(title: "일치하는 봇이 없습니다", detail: "다른 봇이나 그룹 이름으로 검색해 보세요.")
                     }
@@ -2834,7 +2834,7 @@ public struct BotThreadQaCardView: View {
         self.onOpenDetail = onOpenDetail
     }
 
-    public static let appSourceBadgeText = "AgentFlow가 만든 카드"
+    public static let appSourceBadgeText = "Nara가 만든 카드"
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)

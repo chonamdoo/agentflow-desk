@@ -110,7 +110,7 @@ export function NewSessionHeader({
             </div>
             <p className="text-2xs text-[var(--fg3)]">
               Sessions with the same key are flagged as duplicates before anything starts. Without
-              one, AgentFlow derives it from the task.
+              one, Nara derives it from the task.
             </p>
           </PopoverContent>
         </Popover>

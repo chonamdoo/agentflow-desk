@@ -536,7 +536,7 @@ fn bots_storage_root(ctx: &Batch3Context<'_>) -> Result<PathBuf, Box<Response<Fu
             ctx,
             StatusCode::INTERNAL_SERVER_ERROR,
             "data_dir_unavailable",
-            "Desk data directory unavailable",
+            "Nara data directory unavailable",
         ));
     };
     Ok(data_dir.join("bots"))

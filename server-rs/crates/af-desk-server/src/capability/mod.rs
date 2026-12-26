@@ -26,7 +26,6 @@ use hyper::Response;
 use serde_json::Value;
 
 pub use crate::capability_status::reason_status;
-use crate::qa_browser::QaBrowserManager;
 use crate::routes_wave0::{ErrorBody, ErrorEnvelope, json_response_opts};
 
 fn reason_message(reason: Reason) -> &'static str {
@@ -120,6 +119,10 @@ pub trait ComputerUseHelper {
     fn helper_installed(&self) -> bool;
 }
 
+pub trait QaBrowserProbe {
+    fn has_browser_binary(&self) -> bool;
+}
+
 type PersonalConnectorProbe<'a> = (
     &'a af_desk_db::DeskDb,
     &'a af_desk_db::bot_workflows::personal::WorkflowServer,
@@ -127,18 +130,18 @@ type PersonalConnectorProbe<'a> = (
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DirectApiCapabilityProbe {
-    pub(crate) anthropic_impl_ready: bool,
-    pub(crate) openai_impl_ready: bool,
-    pub(crate) google_impl_ready: bool,
-    pub(crate) anthropic_pricing_ready: bool,
-    pub(crate) openai_pricing_ready: bool,
-    pub(crate) google_pricing_ready: bool,
-    pub(crate) schema_ready: bool,
-    pub(crate) boot_reconciled: bool,
-    pub(crate) vault_accessible: bool,
-    pub(crate) anthropic_approved: bool,
-    pub(crate) openai_approved: bool,
-    pub(crate) google_approved: bool,
+    pub anthropic_impl_ready: bool,
+    pub openai_impl_ready: bool,
+    pub google_impl_ready: bool,
+    pub anthropic_pricing_ready: bool,
+    pub openai_pricing_ready: bool,
+    pub google_pricing_ready: bool,
+    pub schema_ready: bool,
+    pub boot_reconciled: bool,
+    pub vault_accessible: bool,
+    pub anthropic_approved: bool,
+    pub openai_approved: bool,
+    pub google_approved: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -146,7 +149,7 @@ pub struct ProbeCtx<'a> {
     data_dir: Option<&'a std::path::Path>,
     settings: Option<&'a serde_json::Value>,
     computer_use: Option<&'a (dyn ComputerUseHelper + Sync)>,
-    qa_browser: Option<&'a QaBrowserManager>,
+    qa_browser: Option<&'a (dyn QaBrowserProbe + Sync)>,
     live_browser_available: bool,
     lsp_runtime_disabled: Option<bool>,
     personal_reply_style: Option<State>,
@@ -201,7 +204,7 @@ impl<'a> ProbeCtx<'a> {
         }
     }
 
-    pub fn with_qa_browser(self, qa_browser: Option<&'a QaBrowserManager>) -> Self {
+    pub fn with_qa_browser(self, qa_browser: Option<&'a (dyn QaBrowserProbe + Sync)>) -> Self {
         Self { qa_browser, ..self }
     }
 
@@ -329,7 +332,7 @@ fn live_browser_available(probe: &ProbeCtx<'_>) -> State {
 fn qa_headless_browser(probe: &ProbeCtx<'_>) -> State {
     if probe
         .qa_browser
-        .is_some_and(QaBrowserManager::has_browser_binary)
+        .is_some_and(QaBrowserProbe::has_browser_binary)
     {
         State::Available
     } else {
@@ -338,7 +341,7 @@ fn qa_headless_browser(probe: &ProbeCtx<'_>) -> State {
 }
 
 fn qa_mobile_tooling(_: &ProbeCtx<'_>) -> State {
-    if crate::qa_browser::mobile::device_tooling_present() {
+    if crate::qa_tooling::device_tooling_present() {
         State::Available
     } else {
         State::Unavailable(Reason::MissingDependency)
@@ -349,7 +352,7 @@ fn qa_ios_simulator_input(_: &ProbeCtx<'_>) -> State {
     if !cfg!(target_os = "macos") {
         return State::Unavailable(Reason::UnsupportedPlatform);
     }
-    if crate::qa_browser::mobile::ios_input_tooling_present() {
+    if crate::qa_tooling::ios_input_tooling_present() {
         State::Available
     } else {
         State::Unavailable(Reason::MissingDependency)

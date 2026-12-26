@@ -468,7 +468,7 @@ export interface ComputerStreamFrameEvent {
   readonly computerState: "idle" | "bot_control" | "wall_wait" | "human_control";
 }
 
-export const SERVER_UNREACHABLE_MESSAGE = "Failed to reach AgentFlow server";
+export const SERVER_UNREACHABLE_MESSAGE = "Failed to reach Nara server";
 
 function clampAutonomyLevel(level: number): 0 | 1 | 2 | 3 {
   if (level === 1 || level === 2 || level === 3) return level;

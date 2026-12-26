@@ -126,7 +126,7 @@ export function BotCharacter({
       size={size}
       ground={ground}
       showPip={showPip}
-      label={decorative ? undefined : `AgentFlow bot — ${STATE_ARIA_LABELS[state]}`}
+      label={decorative ? undefined : `Nara bot — ${STATE_ARIA_LABELS[state]}`}
       className={className}
       data-testid={testId}
       data-bot-state={state}

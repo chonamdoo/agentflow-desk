@@ -33,6 +33,10 @@ const PWA_FILES: &[&str] = &[
     "/manifest.webmanifest",
     "/favicon.svg",
     "/apple-touch-icon.png",
+    "/favicon-16x16.png",
+    "/favicon-32x32.png",
+    "/favicon-48x48.png",
+    "/favicon-180x180.png",
     "/icons/icon-192.png",
     "/icons/icon-512.png",
     "/icons/maskable-192.png",
@@ -45,7 +49,7 @@ const AUTH_PATHS: &[&str] = &[
     "/api/auth/pair/exchange",
 ];
 
-const UNAUTHORIZED_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>AgentFlow</title>\n<style>body{font-family:system-ui,sans-serif;background:#0b0d10;color:#e6e8eb;display:grid;place-items:center;height:100vh;margin:0}\nmain{max-width:28rem;text-align:center}code{background:#1b1f24;padding:.15rem .4rem;border-radius:.3rem}</style></head>\n<body><main><h1>AgentFlow is locked</h1><p>Open AgentFlow from the desktop app or run <code>npx agentflow</code> to get an authenticated link.</p></main></body></html>";
+const UNAUTHORIZED_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Nara</title>\n<style>body{font-family:system-ui,sans-serif;background:#0b0d10;color:#e6e8eb;display:grid;place-items:center;height:100vh;margin:0}\nmain{max-width:28rem;text-align:center}code{background:#1b1f24;padding:.15rem .4rem;border-radius:.3rem}</style></head>\n<body><main><h1>Nara is locked</h1><p>Open Nara from the desktop app or run <code>npx agentflow</code> to get an authenticated link.</p></main></body></html>";
 
 #[derive(Debug, Clone)]
 pub struct AuthConfig {

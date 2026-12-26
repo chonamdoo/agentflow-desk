@@ -175,7 +175,7 @@ export function FactoryPanel({ project }: { project: Project }) {
               ? "The scout and trusted issues feed the pipelines; "
               : "Trusted GitHub issues feed the pipelines; "}
             {f.limits.autoMerge
-              ? "AgentFlow merges when every check passes."
+              ? "Nara merges when every check passes."
               : "you merge the pull requests."}
           </div>
         </div>

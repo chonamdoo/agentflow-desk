@@ -1347,7 +1347,7 @@ fn prepare_staged_backup_file<T>(
             if has_bots.is_none() || has_flags.is_none() {
                 return Err(DbError::InvalidInput {
                     code: "invalid_backup_schema",
-                    message: "Backup database is missing required Desk tables".to_string(),
+                    message: "Backup database is missing required Nara tables".to_string(),
                 });
             }
         }

@@ -864,6 +864,10 @@ pub struct ThemePalette {
     pub hl2: u32,
     pub line: u32,
     pub line2: u32,
+    pub hov: u32,
+    pub sel: u32,
+    pub tint: u32,
+    pub edge: u32,
     pub border_subtle: u32,
     pub border_strong: u32,
     pub card_border: u32,
@@ -930,6 +934,10 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     hl2: generated_tokens::palette::DARK.hl2,
     line: generated_tokens::palette::DARK.line,
     line2: generated_tokens::palette::DARK.line2,
+    hov: generated_tokens::palette::DARK.hov,
+    sel: generated_tokens::palette::DARK.sel,
+    tint: generated_tokens::palette::DARK.tint,
+    edge: generated_tokens::palette::DARK.edge,
     border_subtle: generated_tokens::palette::DARK.line,
     border_strong: generated_tokens::palette::DARK.line2,
     card_border: generated_tokens::palette::DARK.line,
@@ -938,7 +946,7 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     shadow_lift1: 0x00000047,
     shadow_lift2: 0x00000075,
     shadow_lift3: 0x00000099,
-    scrim: rgba_hex(generated_tokens::palette::DARK.sunk, 0x99),
+    scrim: generated_tokens::palette::DARK.scrim,
     ember: generated_tokens::palette::DARK.ember,
     ember_ink: generated_tokens::palette::DARK.ember_ink,
     brand_amber: generated_tokens::palette::DARK.brand_amber,
@@ -992,6 +1000,10 @@ pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     hl2: generated_tokens::palette::LIGHT.hl2,
     line: generated_tokens::palette::LIGHT.line,
     line2: generated_tokens::palette::LIGHT.line2,
+    hov: generated_tokens::palette::LIGHT.hov,
+    sel: generated_tokens::palette::LIGHT.sel,
+    tint: generated_tokens::palette::LIGHT.tint,
+    edge: generated_tokens::palette::LIGHT.edge,
     border_subtle: generated_tokens::palette::LIGHT.line,
     border_strong: generated_tokens::palette::LIGHT.line2,
     card_border: generated_tokens::palette::LIGHT.line,
@@ -1000,7 +1012,7 @@ pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     shadow_lift1: rgba_hex(generated_tokens::palette::LIGHT.fg, 0x0a),
     shadow_lift2: rgba_hex(generated_tokens::palette::LIGHT.fg, 0x18),
     shadow_lift3: rgba_hex(generated_tokens::palette::LIGHT.fg, 0x3d),
-    scrim: rgba_hex(generated_tokens::palette::DARK.sunk, 0x50),
+    scrim: generated_tokens::palette::LIGHT.scrim,
     ember: generated_tokens::palette::LIGHT.ember,
     ember_ink: generated_tokens::palette::LIGHT.ember_ink,
     brand_amber: generated_tokens::palette::LIGHT.brand_amber,
@@ -2057,7 +2069,7 @@ mod tests {
         for p in [DARK_PALETTE, LIGHT_PALETTE] {
             assert_eq!(p.field_border(true), rgb(p.ring));
             assert_eq!(p.field_border(false), rgba(p.line2));
-            assert_ne!(p.field_border(true), rgb(p.merged));
+            assert_eq!(p.field_border(true), rgb(p.fg3));
             assert_eq!(p.tone_hex(StatusTone::Merged), p.merged);
             let (text, surface, _) = p.chip_colors();
             assert!(contrast_ratio(text, surface) >= 4.5);

@@ -8650,3 +8650,114 @@ async fn scoped_mobile_qa_requests_list_filters_project_and_af_run() {
     srv_task.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn archived_and_deleted_session_events_carry_public_project_id() {
+    let (port, root, data_dir, state, srv_task) =
+        start_test_server("ws-archive-delete-public-id").await;
+    let db = state.db.as_ref().expect("db");
+    let alpha_dir = root.join("work-alpha");
+    fs::create_dir_all(&alpha_dir).expect("mkdir alpha");
+    db.create_project(&json!({
+        "id": "proj-alpha",
+        "name": "Alpha",
+        "path": alpha_dir.to_string_lossy()
+    }))
+    .expect("create alpha");
+    let applied = af_desk_db::ProjectionWriter::for_data_dir(&data_dir)
+        .apply_snapshot_value(&json!({
+            "schema": "af-board/1",
+            "projects": [
+                {
+                    "id": "pub-alpha",
+                    "path": alpha_dir.to_string_lossy(),
+                    "board": { "runs": [] }
+                }
+            ]
+        }))
+        .expect("apply af projection");
+    assert!(applied.is_complete());
+
+    let (session, _) = db
+        .create_session(
+            &json!({
+                "provider": "claude",
+                "projectId": "proj-alpha",
+                "cwd": alpha_dir.to_string_lossy()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create session");
+    assert_eq!(session.project_id.as_deref(), Some("proj-alpha"));
+    assert_eq!(session.scope["projectId"], "proj-alpha");
+    let sid = session.id;
+
+    let mut ws = deletion_socket(port, TEST_TOKEN, false).await;
+
+    let (status, body, raw) = send_json(
+        port,
+        TEST_TOKEN,
+        "POST",
+        &format!("/api/sessions/{sid}/archive"),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "archive {body}: {raw}");
+
+    let (status, body, raw) = send_json(
+        port,
+        TEST_TOKEN,
+        "DELETE",
+        &format!("/api/sessions/{sid}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "delete {body}: {raw}");
+
+    let mut archived_payload = None;
+    let mut deleted_payload = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while archived_payload.is_none() || deleted_payload.is_none() {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            break;
+        }
+        let msg = match tokio::time::timeout(remain, ws.next()).await {
+            Ok(Some(Ok(msg))) => msg,
+            Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+        };
+        let Ok(txt) = msg.to_text() else {
+            continue;
+        };
+        let Ok(frame) = serde_json::from_str::<Value>(txt) else {
+            continue;
+        };
+        if frame["type"] != "events" {
+            continue;
+        }
+        for ev in frame["events"].as_array().into_iter().flatten() {
+            if ev["payload"]["sessionId"].as_str() != Some(sid.as_str()) {
+                continue;
+            }
+            match ev["type"].as_str() {
+                Some("session.archived") => archived_payload = Some(ev["payload"].clone()),
+                Some("session.deleted") => deleted_payload = Some(ev["payload"].clone()),
+                _ => {}
+            }
+        }
+    }
+
+    let archived = archived_payload.expect("session.archived event");
+    assert_eq!(archived["projectId"], "pub-alpha", "{archived}");
+    assert_eq!(archived["session"]["projectId"], "pub-alpha", "{archived}");
+    assert_eq!(
+        archived["session"]["scope"]["projectId"], "pub-alpha",
+        "{archived}"
+    );
+
+    let deleted = deleted_payload.expect("session.deleted event");
+    assert_eq!(deleted["projectId"], "pub-alpha", "{deleted}");
+
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
