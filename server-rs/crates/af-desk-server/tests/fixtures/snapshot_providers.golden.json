@@ -13,6 +13,7 @@
   "providers": [
     {
       "id": "claude",
+      "botBindingHarness": "claude-code",
       "displayName": "Claude",
       "aliases": ["claude-code"],
       "enabled": true,
@@ -43,8 +44,13 @@
         "historyHide": false,
         "hooks": true,
         "skillSwitches": true,
+        "mcpSse": true,
         "visualDecision": "every_model"
       },
+      "skillsDir": ".claude/skills",
+      "projectSkillsDir": ".claude/skills",
+      "subagentDir": ".claude/agents",
+      "subagentFormat": "markdown_frontmatter",
       "cliSyncSupported": true,
       "cliSyncPath": ".claude/CLAUDE.md",
       "configRoot": "claude",
@@ -58,6 +64,7 @@
     },
     {
       "id": "codex",
+      "botBindingHarness": "codex",
       "displayName": "Codex",
       "aliases": [],
       "enabled": true,
@@ -88,8 +95,13 @@
         "historyHide": true,
         "hooks": false,
         "skillSwitches": true,
+        "mcpSse": false,
         "visualDecision": "every_model"
       },
+      "skillsDir": ".codex/skills",
+      "projectSkillsDir": ".agents/skills",
+      "subagentDir": ".codex/agents",
+      "subagentFormat": "toml",
       "cliSyncSupported": true,
       "cliSyncPath": ".codex/AGENTS.md",
       "configRoot": "codex",
@@ -103,6 +115,7 @@
     },
     {
       "id": "agy",
+      "botBindingHarness": "agy",
       "displayName": "Antigravity",
       "aliases": ["antigravity"],
       "enabled": true,
@@ -133,8 +146,13 @@
         "historyHide": false,
         "hooks": false,
         "skillSwitches": false,
+        "mcpSse": false,
         "visualDecision": "listed_models"
       },
+      "skillsDir": ".gemini/antigravity-cli/skills",
+      "projectSkillsDir": ".agents/skills",
+      "subagentDir": null,
+      "subagentFormat": "none",
       "cliSyncSupported": true,
       "cliSyncPath": ".gemini/GEMINI.md",
       "configRoot": null,

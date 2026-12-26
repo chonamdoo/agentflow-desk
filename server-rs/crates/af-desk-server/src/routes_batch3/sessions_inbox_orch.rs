@@ -714,6 +714,7 @@ struct TurnDispatchEnv<'a> {
     realtime: &'a Arc<Batch4State>,
     data_dir: &'a Path,
     actor: &'a str,
+    provenance: crate::policy_shadow::TurnProvenance,
     recall_scope: crate::approved_recall::RecallProjectScope,
 }
 
@@ -728,6 +729,7 @@ impl<'a> TurnDispatchEnv<'a> {
             realtime: ctx.realtime,
             data_dir: ctx.data_dir,
             actor: ctx.actor,
+            provenance: crate::policy_shadow::TurnProvenance::for_actor(ctx.actor),
             recall_scope,
         }
     }
@@ -827,6 +829,7 @@ async fn deliver_host_turn(
         realtime,
         data_dir,
         actor: "bot:pm_runtime",
+        provenance: crate::policy_shadow::TurnProvenance::for_actor("bot:pm_runtime"),
         recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
     };
     let sid = session_id.to_string();
@@ -915,7 +918,7 @@ async fn dispatch_session_turn_action_locked(
     let granted = grant.cloned();
     let metrics_enabled = crate::decision_metrics::is_enabled();
     let host_mode = env.state.current_host_mode();
-    let turn_provenance = crate::policy_shadow::TurnProvenance::for_actor(env.actor);
+    let turn_provenance = env.provenance;
     let provider_update_action = Arc::clone(&env.state.env.provider_update);
     let state_for_concurrency = Arc::clone(env.state);
     let reserved_account_turn: Arc<
@@ -1755,6 +1758,7 @@ impl RoleWakePort for EnvRoleWakePort {
                 realtime: &realtime,
                 data_dir: &data_dir,
                 actor: "system:role_wake",
+                provenance: crate::policy_shadow::TurnProvenance::for_actor("system:role_wake"),
                 recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
             };
             let mut val = dispatch_session_turn_action_locked(
@@ -2962,6 +2966,7 @@ pub async fn handle(
             ) {
                 return Err(agy_ro_conflict_err());
             }
+            crate::session_runner::require_start_folder(db, role, &resolved)?;
             let initial_guard = if has_initial_turn {
                 authorize_session_turn_with_host_mode(db, host_mode_create, role, project_id)?
             } else {
@@ -5145,14 +5150,24 @@ async fn handle_queue(
             }
         };
         let data_dir_for_db = ctx.data_dir.to_path_buf();
+        let sent_by = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
+        let lock = ctx.state.session_lock(&sid);
+        let _guard = lock.lock().await;
         let res = run_db(ctx.db, move |db| {
             let mut pending = saved_attachments;
+            let mut added = false;
             let result = db.enqueue_session_message(
                 &sid,
                 &input,
                 sender.as_deref(),
-                Some(&mut || pending.publish()),
+                Some(&mut || {
+                    added = true;
+                    pending.publish()
+                }),
             )?;
+            if added {
+                crate::policy_shadow::remember_turn_sender_db(db, &sid, &result.0.id, sent_by);
+            }
             let saved_attachments = pending.finish();
             if !saved_attachments.is_empty() {
                 let project_id = db.get_session(&sid).ok().and_then(|s| s.project_id);
@@ -5189,15 +5204,21 @@ async fn handle_queue(
         }
         let lock = ctx.state.session_lock(&sid);
         let _guard = lock.lock().await;
+        if let Some(denied) =
+            super::queued_turns::refuse_unless_owner_or_phone(ctx, &sid, mid, method).await
+        {
+            return Some(denied);
+        }
         let mid_peek = mid.to_string();
         let sid_peek = sid.clone();
         let data_dir_peek = ctx.data_dir.to_path_buf();
         let host_mode_peek = ctx.host_state.current_mode();
-        let send_now_provenance = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
+        let clicked_by = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
         let provider_update_peek = Arc::clone(&ctx.state.env.provider_update);
-        let peeked = match run_db(ctx.db, move |db| {
+        let (peeked, rights) = match run_db(ctx.db, move |db| {
             let current = db.get_session(&sid_peek)?;
             let queued = db.peek_queued_message(&sid_peek, &mid_peek)?;
+            let rights = super::queued_turns::send_now_rights(db, &sid_peek, &mid_peek, clicked_by);
             super::queued_turns::check_send_now(
                 db,
                 &data_dir_peek,
@@ -5207,14 +5228,14 @@ async fn handle_queue(
                 &queued.input,
                 &super::queued_turns::SendNowAs {
                     selected: None,
-                    provenance: send_now_provenance,
+                    provenance: rights,
                 },
             )?;
-            Ok(queued)
+            Ok((queued, rights))
         })
         .await
         {
-            Ok(msg) => msg,
+            Ok(found) => found,
             Err(DbError::Conflict { code, .. })
                 if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
             {
@@ -5271,13 +5292,16 @@ async fn handle_queue(
             }
         };
         let dispatched = match dispatch_session_turn_action_locked(
-            &TurnDispatchEnv::with_scope(ctx, queue_recall_scope),
+            &TurnDispatchEnv {
+                provenance: rights,
+                ..TurnDispatchEnv::with_scope(ctx, queue_recall_scope)
+            },
             sid.clone(),
             "steer".to_string(),
             ingested_body,
             (None, effort_patch),
             saved_attachments,
-            (None, true, TurnOrigin::Owner),
+            (None, rights.attended, TurnOrigin::Owner),
         )
         .await
         {
@@ -5313,6 +5337,14 @@ async fn handle_queue(
             && let Some(turn_id) = af_desk_db::write_sessions::queued_owner_turn_id(msg_part)
         {
             return Some(super::queued_turns::change(ctx, sid, msg_part, turn_id, method).await);
+        }
+        let lock = ctx.state.session_lock(&sid);
+        let _guard = lock.lock().await;
+        if (*method == Method::PATCH || *method == Method::DELETE)
+            && let Some(denied) =
+                super::queued_turns::refuse_unless_owner_or_phone(ctx, &sid, msg_part, method).await
+        {
+            return Some(denied);
         }
         let mid_owned = msg_part.to_string();
         if *method == Method::PATCH {
@@ -6641,6 +6673,7 @@ mod tests {
             realtime: &realtime,
             data_dir: &dir,
             actor: "owner",
+            provenance: crate::policy_shadow::TurnProvenance::for_actor("owner"),
             recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
         };
         super::dispatch_session_turn_action_locked(

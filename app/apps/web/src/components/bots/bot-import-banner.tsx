@@ -45,14 +45,14 @@ export function BotImportBanner({ candidates, onApplyImport }: BotImportBannerPr
     <div
       data-testid="bring-it-over-banner"
       style={toneSurfaceStyle("needs")}
-      className="flex flex-col gap-2 rounded-[12px] px-3 py-2.5 text-xs"
+      className="flex flex-col gap-2 rounded-[var(--r-md)] px-3 py-2.5 text-xs"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-col gap-0.5">
           <span className="font-semibold text-foreground">
             이전 작업 환경의 봇 설정을 찾았습니다
           </span>
-          <span className="text-[11px] text-muted-foreground">
+          <span className="text-[length:var(--t-2xs)] text-muted-foreground">
             API 키와 인증 파일은 제외하고 지침 문서만 안전 모드로 가져옵니다.
           </span>
         </div>
@@ -66,7 +66,7 @@ export function BotImportBanner({ candidates, onApplyImport }: BotImportBannerPr
               onClick={() => {
                 void handleImportClick(candidate);
               }}
-              className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
+              className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[length:var(--t-2xs)]`}
             >
               {busySourceId === candidate.sourceId
                 ? "불러오는 중..."
@@ -76,12 +76,15 @@ export function BotImportBanner({ candidates, onApplyImport }: BotImportBannerPr
         </div>
       </div>
       {resultMsg ? (
-        <p data-testid="bring-it-over-result" className="text-[11px] font-medium text-foreground">
+        <p
+          data-testid="bring-it-over-result"
+          className="text-[length:var(--t-2xs)] font-medium text-foreground"
+        >
           {resultMsg}
         </p>
       ) : null}
       {errorMsg ? (
-        <p role="alert" className="text-[11px] text-[var(--failed,var(--status-failed))]">
+        <p role="alert" className="text-[length:var(--t-2xs)] text-[var(--failed)]">
           {errorMsg}
         </p>
       ) : null}
