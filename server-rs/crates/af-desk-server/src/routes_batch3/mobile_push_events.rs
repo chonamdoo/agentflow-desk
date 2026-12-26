@@ -488,5 +488,37 @@ mod tests {
                 .collect();
             assert_eq!(device_ids, ["conn-allowed"]);
         }
+
+        let both_allowed = HashMap::from([
+            (
+                "conn-allowed".to_string(),
+                RecallProjectScope::from_allowed(Some(vec!["proj-allowed".to_string()])),
+            ),
+            (
+                "conn-allowed-2".to_string(),
+                RecallProjectScope::from_allowed(Some(vec!["proj-allowed".to_string()])),
+            ),
+        ]);
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
+        for (device_id, updated_at) in [("conn-allowed", 1_i64), ("conn-allowed-2", 2_i64)] {
+            db.upsert_mobile_push_token(device_id, "apns", "shared-token")
+                .expect("push token");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE mobile_push_tokens SET updated_at = ?1 WHERE device_id = ?2",
+                    af_desk_db::rusqlite::params![updated_at, device_id],
+                )?;
+                Ok(())
+            })
+            .expect("set updated_at");
+        }
+        let (targets, _) = plan(&db, &event, &both_allowed)
+            .expect("plan")
+            .expect("visible target");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].platform, "apns");
+        assert_eq!(targets[0].token, "shared-token");
+        assert!(["conn-allowed", "conn-allowed-2"].contains(&targets[0].device_id.as_str()));
     }
 }
