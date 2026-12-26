@@ -78,6 +78,43 @@ pub struct TodoPlanApplyOutcome {
     pub active_count: u32,
 }
 
+pub fn is_non_user_started_by(started_by: &serde_json::Value) -> bool {
+    match started_by {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("human")
+                && !trimmed.eq_ignore_ascii_case("user")
+        }
+        serde_json::Value::Object(obj) => {
+            let is_non_user_field = |key: &str| match obj.get(key) {
+                None | Some(serde_json::Value::Null) => false,
+                Some(serde_json::Value::String(s)) => {
+                    let trimmed = s.trim();
+                    !trimmed.is_empty()
+                        && !trimmed.eq_ignore_ascii_case("human")
+                        && !trimmed.eq_ignore_ascii_case("user")
+                }
+                Some(_) => true,
+            };
+            let non_user_kind = is_non_user_field("kind") || is_non_user_field("type");
+            let has_non_user_id = [
+                "botId",
+                "bot_id",
+                "automationId",
+                "automation_id",
+                "roleId",
+                "role_id",
+            ]
+            .iter()
+            .any(|key| obj.get(*key).is_some_and(|v| !v.is_null()));
+            non_user_kind || has_non_user_id
+        }
+        serde_json::Value::Null => false,
+        _ => true,
+    }
+}
+
 pub trait SessionTodosStore {
     fn get_session_todos(&self, session_id: &str) -> Result<Option<SessionTodoState>, DbError>;
 
@@ -439,6 +476,13 @@ fn load_all_rows_map(
     Ok(map)
 }
 
+pub fn get_session_todo_snapshot_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<ActiveTodoPlanSnapshot>, DbError> {
+    Ok(load_session_todo_state_on_conn(conn, session_id)?.map(|state| state.snapshot))
+}
+
 fn load_session_todo_state_on_conn(
     conn: &Connection,
     session_id: &str,
@@ -712,15 +756,12 @@ fn list_history_on_conn(
     Ok(rows)
 }
 
-fn ensure_session_writable_for_todos(
+pub fn is_session_or_project_archived_on_conn(
     conn: &Connection,
     session: &af_desk_db_core::models::SessionRecord,
-) -> Result<(), DbError> {
+) -> Result<bool, DbError> {
     if session.archived_at.is_some() || session.status.eq_ignore_ascii_case("archived") {
-        return Err(DbError::Conflict {
-            code: ERR_TODO_SESSION_ARCHIVED,
-            message: format!("Session '{}' is archived and read-only", session.id),
-        });
+        return Ok(true);
     }
     if let Some(project_id) = session
         .project_id
@@ -728,23 +769,32 @@ fn ensure_session_writable_for_todos(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let project_archived: Option<String> = conn
+        let project_archived = conn
             .query_row(
                 "SELECT archived_at FROM projects WHERE id = ?1 LIMIT 1",
                 [project_id],
-                |r| r.get(0),
+                |r| r.get::<_, Option<String>>(0),
             )
             .optional()?
-            .flatten();
-        if project_archived.is_some() {
-            return Err(DbError::Conflict {
-                code: ERR_TODO_SESSION_ARCHIVED,
-                message: format!(
-                    "Project '{project_id}' for session '{}' is archived and read-only",
-                    session.id
-                ),
-            });
-        }
+            .flatten()
+            .is_some();
+        return Ok(project_archived);
+    }
+    Ok(false)
+}
+
+fn ensure_session_writable_for_todos(
+    conn: &Connection,
+    session: &af_desk_db_core::models::SessionRecord,
+) -> Result<(), DbError> {
+    if is_session_or_project_archived_on_conn(conn, session)? {
+        return Err(DbError::Conflict {
+            code: ERR_TODO_SESSION_ARCHIVED,
+            message: format!(
+                "Session '{}' is archived and disabled for todos",
+                session.id
+            ),
+        });
     }
     Ok(())
 }
