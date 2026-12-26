@@ -375,4 +375,49 @@ class LiveSurfaceRegressionTest {
         assertEquals("", vm.state.value.textInputDraft)
         assertFalse(vm.state.value.textInputOpen)
     }
+
+    @Test
+    fun forbiddenErrorStopsReconnectOutOfOrderFrameIsDroppedAndControlLossClearsDraft() = runVmTest {
+        val repo = FakeLiveSurfaceRepository(listOf(sampleSurface("s-1")))
+        val vm = LiveSurfaceViewModel(repo)
+        vm.attachSession("sess-1", available = true, isReadOnly = false)
+        runCurrent()
+
+        vm.openOverlay("s-1")
+        runCurrent()
+        val listener = requireNotNull(repo.lastListener)
+        listener.onReady("s-1", LiveSurfaceState.LIVE, 1L, 1L, LiveSurfaceControlOwner.USER, true, null)
+        runCurrent()
+
+        listener.onFrame(LiveSurfaceFrame(LiveSurfaceFrameHeader(1L, 10L, 1_000L, 360, 640, 1), byteArrayOf(10)))
+        runCurrent()
+        assertEquals(10L, vm.state.value.latestFrameHeader?.frameSeq)
+        assertEquals(10.toByte(), vm.frameBytes.value?.firstOrNull())
+
+        listener.onFrame(LiveSurfaceFrame(LiveSurfaceFrameHeader(1L, 9L, 900L, 360, 640, 1), byteArrayOf(9)))
+        runCurrent()
+        assertEquals(10L, vm.state.value.latestFrameHeader?.frameSeq)
+        assertEquals(10.toByte(), vm.frameBytes.value?.firstOrNull())
+
+        vm.claimControl()
+        listener.onControlChanged("s-1", 2L, LiveSurfaceControlOwner.USER, null, true)
+        runCurrent()
+        vm.setTextInputOpen(true)
+        vm.editTextDraft("권한 상실 전 초안")
+        runCurrent()
+
+        listener.onControlChanged("s-1", 3L, LiveSurfaceControlOwner.OTHER_CLIENT, "other", true)
+        runCurrent()
+        assertFalse(vm.state.value.holdsLocalControlLease)
+        assertFalse(vm.state.value.textInputOpen)
+        assertEquals("", vm.state.value.textInputDraft)
+
+        listener.onError("forbidden", "접근 권한이 철회됐어요.", retryable = false)
+        listener.onDisconnected("forbidden")
+        advanceTimeBy(LiveSurfaceViewModel.MAX_RECONNECT_DELAY_MS * 2)
+        runCurrent()
+        assertFalse(vm.state.value.isOpen)
+        assertEquals(LiveSurfaceConnectionStatus.IDLE, vm.state.value.connectionStatus)
+        assertEquals(1, repo.openStreamCalls)
+    }
 }

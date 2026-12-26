@@ -193,7 +193,7 @@ class LiveSurfaceViewModel @Inject constructor(
                             activeSurfaceId = nextActiveId,
                             holdsLocalControlLease = keepLease,
                             textInputOpen = if (activeChanged || !keepLease) false else current.textInputOpen,
-                            textInputDraft = if (activeChanged) "" else current.textInputDraft,
+                            textInputDraft = if (activeChanged || !keepLease) "" else current.textInputDraft,
                             loading = false,
                         )
                     }
@@ -659,6 +659,7 @@ class LiveSurfaceViewModel @Inject constructor(
                                         nextAction == PendingControlAction.OpenTextInput -> true
                                         else -> it.textInputOpen
                                     },
+                                    textInputDraft = if (!acquiredLocal) "" else it.textInputDraft,
                                     errorMessage = if (nextAction == PendingControlAction.OpenTextInput) null else it.errorMessage,
                                 )
                             }
@@ -699,6 +700,13 @@ class LiveSurfaceViewModel @Inject constructor(
                     override fun onFrame(frame: LiveSurfaceFrame) {
                         viewModelScope.launch {
                             if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
+                            val currentHeader = _state.value.latestFrameHeader
+                            if (currentHeader != null &&
+                                currentHeader.generation == frame.header.generation &&
+                                frame.header.frameSeq <= currentHeader.frameSeq
+                            ) {
+                                return@launch
+                            }
                             _frameBytes.value = frame.payload
                             val frameTimestamp = Instant.ofEpochMilli(frame.header.timestampMs).toString()
                             _state.update {
@@ -724,11 +732,9 @@ class LiveSurfaceViewModel @Inject constructor(
                                 return@launch
                             }
                             val redacted = code == LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN
-                            val forbidden = code == LiveSurfaceConstants.ERROR_FORBIDDEN
-                            val lostLease = forbidden ||
-                                code == LiveSurfaceConstants.ERROR_STALE_CONTROL_EPOCH ||
+                            val lostLease = code == LiveSurfaceConstants.ERROR_STALE_CONTROL_EPOCH ||
                                 code == LiveSurfaceConstants.ERROR_CONTROL_NOT_HELD
-                            if (redacted || forbidden) {
+                            if (redacted) {
                                 _frameBytes.value = null
                             }
                             if (lostLease) {
@@ -737,10 +743,11 @@ class LiveSurfaceViewModel @Inject constructor(
                             }
                             _state.update {
                                 it.copy(
-                                    latestFrameHeader = if (redacted || forbidden) null else it.latestFrameHeader,
+                                    latestFrameHeader = if (redacted) null else it.latestFrameHeader,
                                     sensitiveRedacted = it.sensitiveRedacted || redacted,
                                     holdsLocalControlLease = if (lostLease) false else it.holdsLocalControlLease,
                                     textInputOpen = if (lostLease) false else it.textInputOpen,
+                                    textInputDraft = if (lostLease) "" else it.textInputDraft,
                                     errorMessage = when (code) {
                                         LiveSurfaceConstants.ERROR_STALE_CONTROL_EPOCH,
                                         LiveSurfaceConstants.ERROR_CONTROL_NOT_HELD,
@@ -777,6 +784,8 @@ class LiveSurfaceViewModel @Inject constructor(
                             _state.update {
                                 it.copy(
                                     holdsLocalControlLease = false,
+                                    textInputOpen = false,
+                                    textInputDraft = "",
                                     latestFrameHeader = null,
                                 )
                             }
@@ -865,6 +874,7 @@ class LiveSurfaceViewModel @Inject constructor(
         streamGeneration += 1L
         connectJob?.cancel()
         connectJob = null
+        activeStream?.close("terminal_error")
         activeStream = null
         reconnectJob?.cancel()
         reconnectJob = null
@@ -914,6 +924,7 @@ class LiveSurfaceViewModel @Inject constructor(
             "live_surface_closed",
             "mobile_single_surface_limit",
             "unauthorized",
+            "forbidden",
             "invalid_live_surface_ticket",
             "not_found",
             "surface_ended",
