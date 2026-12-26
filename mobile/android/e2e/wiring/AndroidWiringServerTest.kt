@@ -572,12 +572,14 @@ class AndroidWiringServerTest : WiringServerCase() {
             assertTrue(archivedSnapshot.knownSessionIds?.contains(sessionId) == true)
             assertTrue(archivedSnapshot.projects.flatMap { it.sessions }.none { it.sessionId == sessionId })
 
-            compose.onNodeWithContentDescription("보내기").performClick()
-            await { !conversation.state.value.isSending && conversation.state.value.errorMessage != null }
+            compose.onNodeWithContentDescription("보내기").assertDoesNotExist()
+            compose.runOnIdle { conversation.sendMessage() }
+            compose.waitForIdle()
+            assertFalse(conversation.state.value.isSending)
             assertEquals("0", sqlite("SELECT COUNT(*) FROM turns WHERE session_id='$sessionId';"))
             assertEquals("보낼 초안", conversation.state.value.inputText)
-            val sendError = formatUserFacingNetworkError(conversation.state.value.errorMessage!!)
-            compose.onNodeWithText(sendError, substring = true).performScrollTo().assertIsDisplayed()
+            val archivedSend = runBlocking { owner.sessions.sendMessage(sessionId, "보낼 초안") }
+            assertTrue(archivedSend.isFailure)
 
             compose.runOnIdle {
                 conversation.closeSession(sessionId)
