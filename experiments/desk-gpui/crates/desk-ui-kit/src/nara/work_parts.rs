@@ -104,46 +104,63 @@ pub struct NaraViewFrame {
 }
 
 pub fn nara_view(view: NaraViewFrame, palette: &ThemePalette) -> Div {
-    let body = match view.state {
+    let quote_label = view.quote_label;
+    let trailing = (!quote_label.trim().is_empty())
+        .then(|| render_action_button(&quote_label, false, false, palette).into_any_element());
+    nara_view_with_slots(
+        view.title, view.state, view.lang, false, trailing, view.body, palette,
+    )
+}
+
+pub fn nara_view_with_slots(
+    title: String,
+    state: PartState,
+    lang: NaraDisplayLang,
+    focused: bool,
+    header_trailing: Option<AnyElement>,
+    body: AnyElement,
+    palette: &ThemePalette,
+) -> Div {
+    let body = match state {
         PartState::Empty => div()
             .p(px(space::S4U))
             .text_size(px(type_scale::UI))
             .line_height(px(type_scale::LH_UI))
             .text_color(rgb(palette.fg3))
-            .child(view.lang.text("볼 것이 없어요.", "Nothing to show."))
+            .child(lang.text("볼 것이 없어요.", "Nothing to show."))
             .into_any_element(),
         PartState::Loading => div()
             .p(px(space::S4U))
             .child(render_skeleton_bar(palette))
             .into_any_element(),
-        _ => view.body,
+        _ => body,
     };
 
-    render_card_shell(palette, false)
+    let mut header = div()
+        .w_full()
+        .min_w(px(nara_layout::ZERO_PX))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2U))
         .child(
             div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(space::S2U))
-                .child(
-                    div()
-                        .min_w(px(nara_layout::ZERO_PX))
-                        .truncate()
-                        .text_size(px(type_scale::UI))
-                        .line_height(px(type_scale::LH_UI))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg))
-                        .child(view.title),
-                )
-                .child(render_action_button(
-                    &view.quote_label,
-                    false,
-                    false,
-                    palette,
-                )),
-        )
+                .flex_1()
+                .min_w(px(nara_layout::ZERO_PX))
+                .truncate()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(title),
+        );
+    if let Some(slot) = header_trailing {
+        header = header.child(div().flex_shrink_0().child(slot));
+    }
+
+    render_card_shell(palette, focused)
+        .child(header)
         .child(body)
 }
 
@@ -522,24 +539,45 @@ pub struct NaraCalItem {
 }
 
 pub fn nara_cal(item: NaraCalItem, palette: &ThemePalette) -> Div {
+    let time_label = item.time_label.clone();
+    nara_cal_with_slots(
+        item,
+        false,
+        Some(render_part_label(&time_label, palette).into_any_element()),
+        palette,
+    )
+}
+
+pub fn nara_cal_with_slots(
+    item: NaraCalItem,
+    focused: bool,
+    trailing_slot: Option<AnyElement>,
+    palette: &ThemePalette,
+) -> Div {
     let dot_color = match item.state {
         PartState::Waiting => rgb(palette.needs),
         PartState::Failed => rgb(palette.failed),
         PartState::Done => rgb(palette.fg4),
         _ => rgb(palette.fg),
     };
-    div()
+    let mut row = div()
         .w_full()
+        .min_w(px(nara_layout::ZERO_PX))
         .px(px(space::S3U))
         .py(px(space::S2U))
         .rounded(px(radius::MD))
         .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line))
+        .border(px(crate::theme::border::FOCUS))
+        .border_color(if focused {
+            rgb(palette.ring)
+        } else {
+            rgba(palette.line)
+        })
         .flex()
         .items_center()
-        .gap(px(space::S3U))
-        .child(
+        .gap(px(space::S3U));
+    if !item.day_label.trim().is_empty() {
+        row = row.child(
             div()
                 .w(px(nara_layout::MEDIA_THUMB_PX))
                 .flex_shrink_0()
@@ -548,7 +586,9 @@ pub fn nara_cal(item: NaraCalItem, palette: &ThemePalette) -> Div {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg2))
                 .child(item.day_label),
-        )
+        );
+    }
+    row = row
         .child(
             div()
                 .size(px(nara_layout::STATUS_DOT_PX))
@@ -569,8 +609,11 @@ pub fn nara_cal(item: NaraCalItem, palette: &ThemePalette) -> Div {
                     rgb(palette.fg)
                 })
                 .child(item.summary),
-        )
-        .child(render_part_label(&item.time_label, palette))
+        );
+    if let Some(slot) = trailing_slot {
+        row = row.child(div().flex_shrink_0().child(slot));
+    }
+    row
 }
 
 pub struct NaraPickMenu {
@@ -777,6 +820,59 @@ pub fn nara_stop(stop: NaraStopControl, palette: &ThemePalette) -> Div {
     wrap
 }
 
+pub fn nara_stop_inline(stop: NaraStopControl, focused: bool, palette: &ThemePalette) -> Div {
+    let dot_color = match stop.state {
+        PartState::Failed => rgb(palette.failed),
+        PartState::Waiting | PartState::Running => rgb(palette.needs),
+        PartState::Done => rgb(palette.done),
+        _ => rgb(palette.fg4),
+    };
+    let mut row = div()
+        .max_w_full()
+        .min_w(px(space::S8U))
+        .px(px(space::S2U))
+        .py(px(space::S1U))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s1))
+        .border(px(crate::theme::border::FOCUS))
+        .border_color(if focused {
+            rgb(palette.ring)
+        } else {
+            rgba(palette.line)
+        })
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(space::S2U))
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .size(px(nara_layout::STATUS_DOT_PX))
+                        .flex_shrink_0()
+                        .rounded(px(radius::PILL))
+                        .bg(dot_color),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .text_color(rgb(palette.fg))
+                        .child(stop.scope_label),
+                ),
+        );
+    if let Some(slot) = stop.actions_slot {
+        row = row.child(slot);
+    }
+    row
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -811,7 +907,7 @@ mod tests {
     }
 
     #[test]
-    fn nara_usage_parts_build_across_modes_without_coercing_missing_num() {
+    fn nara_work_parts_build_across_modes_without_coercing_missing_num() {
         for palette in [&DARK_PALETTE, &LIGHT_PALETTE] {
             let _ = nara_num(
                 NaraNumCard {
@@ -838,6 +934,38 @@ mod tests {
                 },
                 true,
                 None,
+                palette,
+            );
+            let _ = nara_cal_with_slots(
+                NaraCalItem {
+                    day_label: String::new(),
+                    time_label: "09:00".into(),
+                    summary: "예정 작업".into(),
+                    state: PartState::Waiting,
+                },
+                true,
+                None,
+                palette,
+            );
+            let _ = nara_view_with_slots(
+                "src/lib.rs".into(),
+                PartState::Idle,
+                NaraDisplayLang::Ko,
+                true,
+                None,
+                div().child("body").into_any_element(),
+                palette,
+            );
+            let _ = nara_stop_inline(
+                NaraStopControl {
+                    scope_label: "자동 실행 켜짐".into(),
+                    stop_all: false,
+                    outcome_summary: None,
+                    state: PartState::Done,
+                    lang: NaraDisplayLang::Ko,
+                    actions_slot: None,
+                },
+                true,
                 palette,
             );
         }

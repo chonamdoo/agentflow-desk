@@ -292,6 +292,13 @@ fn apply_automation_run_state_update_tx(
     Ok(changed)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpInstallCasSnapshot {
+    pub updated_at: i64,
+    pub spec_without_secrets_json: String,
+    pub vault_refs_json: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct McpInstallUpsertResult {
     pub install: Value,
@@ -1634,6 +1641,38 @@ impl DeskDb {
         self.with_conn(|conn| query_mcp_install_on_conn(conn, install_id))
     }
 
+    pub fn get_mcp_install_with_snapshot(
+        &self,
+        install_id: &str,
+    ) -> Result<(Value, McpInstallCasSnapshot), DbError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT install_id, catalog_id, name, title_ko, publisher, trust_tier, category,
+                        transport, risk_tier, pinned_version, enabled, spec_without_secrets_json,
+                        vault_refs_json, required_secrets_json, target_providers_json,
+                        target_bot_ids_json, tool_manifest_sha256, last_test_ok, last_test_error,
+                        last_tool_count, discovered_tools_json, installed_at, updated_at,
+                        owner_confirmed
+                 FROM mcp_marketplace_installs WHERE install_id = ?1 LIMIT 1",
+                [install_id],
+                |r| {
+                    let snapshot = McpInstallCasSnapshot {
+                        updated_at: r.get::<_, i64>(22)?,
+                        spec_without_secrets_json: r.get::<_, String>(11)?,
+                        vault_refs_json: r.get::<_, String>(12)?,
+                    };
+                    let install = row_to_mcp_install_json(r)?;
+                    Ok((install, snapshot))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound {
+                code: "mcp_install_not_found",
+                message: format!("No MCP install {install_id}"),
+            })
+        })
+    }
+
     pub fn upsert_mcp_install(&self, input: &Value) -> Result<McpInstallUpsertResult, DbError> {
         let install_id = input
             .get("installId")
@@ -1880,17 +1919,20 @@ impl DeskDb {
         error: Option<&str>,
         tool_manifest_sha256: Option<&str>,
         discovered_tools: &[Value],
-    ) -> Result<Value, DbError> {
-        let _ = self.get_mcp_install(install_id)?;
+        expected: &McpInstallCasSnapshot,
+    ) -> Result<Option<Value>, DbError> {
         let now_ms = now_millis();
         let iid = install_id.to_string();
         let err_owned = error.map(ToString::to_string);
         let manifest_owned = tool_manifest_sha256.map(ToString::to_string);
         let tools_json = serde_json::to_string(discovered_tools)?;
         let tool_count = discovered_tools.len() as i64;
+        let expected_updated_at = expected.updated_at;
+        let expected_spec = expected.spec_without_secrets_json.clone();
+        let expected_vault_refs = expected.vault_refs_json.clone();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                tx.execute(
+                let changed = tx.execute(
                     "UPDATE mcp_marketplace_installs
                      SET last_test_ok = ?1,
                          last_test_error = ?2,
@@ -1898,7 +1940,10 @@ impl DeskDb {
                          tool_manifest_sha256 = COALESCE(?4, tool_manifest_sha256),
                          discovered_tools_json = ?5,
                          updated_at = MAX(?6, updated_at + 1)
-                     WHERE install_id = ?7",
+                     WHERE install_id = ?7
+                       AND updated_at = ?8
+                       AND spec_without_secrets_json = ?9
+                       AND vault_refs_json = ?10",
                     params![
                         i64::from(ok),
                         err_owned,
@@ -1907,12 +1952,17 @@ impl DeskDb {
                         tools_json,
                         now_ms,
                         iid,
+                        expected_updated_at,
+                        expected_spec,
+                        expected_vault_refs,
                     ],
                 )?;
-                Ok(())
+                if changed == 0 {
+                    return Ok(None);
+                }
+                query_mcp_install_on_conn(tx, &iid).map(Some)
             })
-        })?;
-        self.get_mcp_install(install_id)
+        })
     }
 
     pub fn update_mcp_install(&self, install_id: &str, patch: &Value) -> Result<Value, DbError> {
@@ -5586,6 +5636,9 @@ mod automation_actor_tests {
             }
         }))
         .expect("upsert b");
+        let (_, cas_a) = db
+            .get_mcp_install_with_snapshot("inst-a")
+            .expect("cas inst-a");
         let tested = db
             .record_mcp_install_test_result(
                 "inst-a",
@@ -5593,8 +5646,10 @@ mod automation_actor_tests {
                 None,
                 Some(&sha),
                 &[json!({ "name": "ping" })],
+                &cas_a,
             )
-            .expect("record test");
+            .expect("record test")
+            .expect("cas match");
         assert_eq!(tested["lastTestOk"], true);
         assert_eq!(tested["toolManifestSha256"], sha);
 
@@ -5638,6 +5693,9 @@ mod automation_actor_tests {
             "ownerConfirmed": false
         });
         db.upsert_mcp_install(&base_false).expect("seed false");
+        let (_, cas_1) = db
+            .get_mcp_install_with_snapshot("owner-only")
+            .expect("cas 1");
         let tested_1 = db
             .record_mcp_install_test_result(
                 "owner-only",
@@ -5645,8 +5703,10 @@ mod automation_actor_tests {
                 Some("warn"),
                 Some(&sha),
                 &[json!({ "name": "ping" })],
+                &cas_1,
             )
-            .expect("record test 1");
+            .expect("record test 1")
+            .expect("cas match 1");
         assert_eq!(tested_1["lastTestOk"], true);
         assert_eq!(tested_1["lastTestError"], "warn");
         assert_eq!(tested_1["lastToolCount"], 1);
@@ -5663,6 +5723,9 @@ mod automation_actor_tests {
         assert_eq!(flipped_true.install["discoveredTools"], json!([]));
         assert!(flipped_true.orphan_vault_keys.is_empty());
 
+        let (_, cas_2) = db
+            .get_mcp_install_with_snapshot("owner-only")
+            .expect("cas 2");
         let tested_2 = db
             .record_mcp_install_test_result(
                 "owner-only",
@@ -5670,8 +5733,10 @@ mod automation_actor_tests {
                 None,
                 Some(&sha),
                 &[json!({ "name": "pong" })],
+                &cas_2,
             )
-            .expect("record test 2");
+            .expect("record test 2")
+            .expect("cas match 2");
         assert_eq!(tested_2["lastTestOk"], true);
         let flipped_false = db.upsert_mcp_install(&base_false).expect("flip false");
         assert_eq!(flipped_false.install["ownerConfirmed"], false);
@@ -5753,6 +5818,9 @@ mod automation_actor_tests {
         })
         .expect("set future");
 
+        let (_, cas_mono) = db
+            .get_mcp_install_with_snapshot("mono-id")
+            .expect("cas mono");
         let after_test = db
             .record_mcp_install_test_result(
                 "mono-id",
@@ -5760,8 +5828,10 @@ mod automation_actor_tests {
                 None,
                 Some(&"c".repeat(64)),
                 &[json!({ "name": "ping" })],
+                &cas_mono,
             )
-            .expect("record test future");
+            .expect("record test future")
+            .expect("cas match");
         assert_eq!(after_test["updatedAt"], future + 1);
 
         let after_enabled = db

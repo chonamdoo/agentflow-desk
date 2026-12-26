@@ -16,7 +16,7 @@ use gpui::{
 use crate::bot_avatars::{render_resolved_bot_avatar, resolve_bot_avatar};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors,
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, border, danger_pill_colors, nara_layout,
     primary_action_style, radius, space, status_pill, type_scale,
 };
 use crate::ui_components::render_block_scroll_viewport;
@@ -589,6 +589,26 @@ impl SchedulePane {
         let (start_ms, end_ms, tz_offset) = self.current_query_window();
         (self.callbacks.on_reload_range)(self.request_gen, start_ms, end_ms, tz_offset);
         cx.notify();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn loaded_window_value(&self) -> Option<(i64, i64, i32)> {
+        self.loaded_window
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn has_load_failed(&self) -> bool {
+        self.load_failed
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn upcoming_count(&self) -> usize {
+        self.upcoming.len()
     }
 
     pub fn apply_calendar_result(
@@ -1815,7 +1835,7 @@ impl SchedulePane {
                         .size(px(space::legacy::PX36))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s2))
-                        .border_1()
+                        .border(px(border::HAIRLINE))
                         .border_color(rgba(palette.line))
                         .flex()
                         .items_center()
@@ -1913,7 +1933,7 @@ impl SchedulePane {
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s2))
                         .hover(|s| s.bg(rgb(palette.s3)))
-                        .border_1()
+                        .border(px(border::HAIRLINE))
                         .border_color(rgba(palette.line))
                         .flex()
                         .flex_col()
@@ -2098,11 +2118,12 @@ impl SchedulePane {
                 .gap(px(space::S1_5U));
 
             for (ix, item) in self.upcoming.iter().enumerate() {
-                let is_running = item.status.trim().eq_ignore_ascii_case("running");
-                let dot_hex = if is_running {
-                    palette.running
-                } else {
-                    palette.ember
+                let normalized_status = item.status.trim().to_ascii_lowercase();
+                let dot_hex = match normalized_status.as_str() {
+                    "failed" | "error" | "missed" => palette.failed,
+                    "running" | "waiting" | "pending" | "upcoming" => palette.needs,
+                    "done" | "completed" | "skipped" | "paused" => palette.fg4,
+                    _ => palette.fg,
                 };
                 let time_ko = format_upcoming_time_ko(
                     item.scheduled_at_ms,
@@ -2142,7 +2163,7 @@ impl SchedulePane {
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s2))
                         .hover(|s| s.bg(rgb(palette.s3)))
-                        .border_1()
+                        .border(px(border::HAIRLINE))
                         .border_color(rgba(palette.line))
                         .flex()
                         .flex_col()
@@ -2163,9 +2184,9 @@ impl SchedulePane {
                                         .child(
                                             div()
                                                 .mt(px(space::legacy::PX5))
-                                                .size(px(space::legacy::PX7))
+                                                .size(px(nara_layout::STATUS_DOT_PX))
                                                 .flex_shrink_0()
-                                                .rounded_full()
+                                                .rounded(px(radius::PILL))
                                                 .bg(rgb(dot_hex)),
                                         )
                                         .child(

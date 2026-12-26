@@ -721,6 +721,7 @@ fn describe_session_meta(
 }
 
 struct JourneyEnv {
+    window: gpui::AnyWindowHandle,
     backend_ctrl: Arc<BackendController>,
     ui_tx: async_channel::Sender<BackendMsg>,
     rt: Arc<tokio::runtime::Runtime>,
@@ -737,6 +738,7 @@ async fn run_connected_journey(
     env: JourneyEnv,
 ) -> Result<(), String> {
     let JourneyEnv {
+        window,
         backend_ctrl,
         ui_tx,
         rt,
@@ -2421,15 +2423,33 @@ async fn run_connected_journey(
         ));
     }
 
-    let usage_query = app
+    let (usage_query, schedule_window) = app
         .update(cx, |a, cx| {
             let reports = a.reports_pane.clone();
-            reports.update(cx, |pane, cx| {
+            let schedule = a.schedule_pane.clone();
+            let automations = a.automations_pane.clone();
+            let factory_stop = a.factory_stop.clone();
+
+            let usage_query = reports.update(cx, |pane, cx| {
                 pane.reload_all(cx);
                 pane.usage_query()
-            })
+            });
+            let schedule_window = schedule.update(cx, |pane, cx| {
+                pane.reload_current_range(cx);
+                pane.current_query_window()
+            });
+            automations.update(cx, |pane, cx| {
+                pane.set_context(Some(client.clone()), None, None, cx);
+            });
+            a.sync_factory_stop(cx);
+            factory_stop.update(cx, |ctrl, cx| {
+                if ctrl.state() == crate::ui_components::factory_stop::StopState::Unknown {
+                    ctrl.refresh(cx);
+                }
+            });
+            (usage_query, schedule_window)
         })
-        .map_err(|e| format!("trigger real-server reload for reports_pane: {e}"))?;
+        .map_err(|e| format!("trigger real-server reloads for tools/usage panes: {e}"))?;
 
     wait_for(
         cx,
@@ -2459,18 +2479,112 @@ async fn run_connected_journey(
     )
     .await?;
 
+    wait_for(
+        cx,
+        "schedule_pane real-server load",
+        Duration::from_secs(10),
+        |cx| {
+            app.read_with(cx, |a, cx| {
+                let s = a.schedule_pane.read(cx);
+                !s.is_loading() && (s.loaded_window_value().is_some() || s.has_load_failed())
+            })
+            .unwrap_or(false)
+        },
+        |cx| {
+            app.read_with(cx, |a, cx| {
+                let s = a.schedule_pane.read(cx);
+                format!(
+                    "loading={}, loaded_window={:?}, load_failed={}",
+                    s.is_loading(),
+                    s.loaded_window_value(),
+                    s.has_load_failed()
+                )
+            })
+            .unwrap_or_else(|e| format!("read error: {e}"))
+        },
+    )
+    .await?;
+
+    wait_for(
+        cx,
+        "automations_pane real-server load",
+        Duration::from_secs(10),
+        |cx| {
+            app.read_with(cx, |a, cx| !a.automations_pane.read(cx).loading)
+                .unwrap_or(false)
+        },
+        |cx| {
+            app.read_with(cx, |a, cx| {
+                let p = a.automations_pane.read(cx);
+                format!("loading={}, error={:?}", p.loading, p.error_message)
+            })
+            .unwrap_or_else(|e| format!("read error: {e}"))
+        },
+    )
+    .await?;
+
+    wait_for(
+        cx,
+        "factory_stop settled from real server",
+        Duration::from_secs(10),
+        |cx| {
+            app.read_with(cx, |a, cx| {
+                matches!(
+                    a.factory_stop.read(cx).state(),
+                    crate::ui_components::factory_stop::StopState::On(_)
+                        | crate::ui_components::factory_stop::StopState::Off
+                )
+            })
+            .unwrap_or(false)
+        },
+        |cx| {
+            app.read_with(cx, |a, cx| {
+                format!("state={:?}", a.factory_stop.read(cx).state())
+            })
+            .unwrap_or_else(|e| format!("read error: {e}"))
+        },
+    )
+    .await?;
+
     let real_usage_report = rt
         .block_on(client.get_usage_report(&usage_query))
         .map_err(|e| format!("GET /api/usage/report: {e}"))?;
     let real_rate_limits = rt
         .block_on(client.get_usage_rate_limits())
         .map_err(|e| format!("GET /api/usage/rate-limits: {e}"))?;
+    let real_schedule_cal = rt
+        .block_on(client.get_schedule_calendar(
+            schedule_window.0,
+            schedule_window.1,
+            schedule_window.2,
+            25,
+        ))
+        .map_err(|e| format!("GET /api/schedules/calendar: {e}"))?;
+    let real_automations = rt
+        .block_on(client.list_automations(None))
+        .map_err(|e| format!("GET /api/automations: {e}"))?;
+    let real_factory_settings = rt
+        .block_on(client.get_factory_settings())
+        .map_err(|e| format!("GET /api/factory/settings: {e}"))?;
 
     let expected_report_summary = (
         real_usage_report.totals.turns,
         real_usage_report.totals.total_tokens,
     );
     let expected_limits_count = real_rate_limits.windows.len();
+    let expected_upcoming_count = real_schedule_cal.upcoming.len();
+    let mut expected_automation_ids: Vec<String> = real_automations
+        .into_iter()
+        .map(|item| {
+            item.automation
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .ok_or_else(|| "automation record missing id".to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    expected_automation_ids.sort();
+    let expected_kill_switch = real_factory_settings.kill_switch;
 
     app.update(cx, |a, cx| {
         let reports = a.reports_pane.read(cx);
@@ -2488,14 +2602,178 @@ async fn run_connected_journey(
                 reports.limits_window_count()
             ));
         }
+
+        let schedule = a.schedule_pane.read(cx);
+        if schedule.has_load_failed() || schedule.loaded_window_value() != Some(schedule_window) {
+            return Err(format!(
+                "schedule_pane window mismatch: expected {:?}, got {:?} (load_failed={})",
+                Some(schedule_window),
+                schedule.loaded_window_value(),
+                schedule.has_load_failed()
+            ));
+        }
+        if schedule.upcoming_count() != expected_upcoming_count {
+            return Err(format!(
+                "schedule_pane upcoming count mismatch: expected {expected_upcoming_count}, got {}",
+                schedule.upcoming_count()
+            ));
+        }
+
+        let automations = a.automations_pane.read(cx);
+        if automations.error_message.is_some() {
+            return Err(format!(
+                "automations_pane reload failed: {:?}",
+                automations.error_message
+            ));
+        }
+        let mut actual_automation_ids = automations.automation_ids();
+        actual_automation_ids.sort();
+        if actual_automation_ids != expected_automation_ids {
+            return Err(format!(
+                "automations_pane ids mismatch: expected {expected_automation_ids:?}, got {actual_automation_ids:?}"
+            ));
+        }
+
+        let stop_state = a.factory_stop.read(cx).state();
+        match (expected_kill_switch, stop_state) {
+            (true, crate::ui_components::factory_stop::StopState::On(_))
+            | (false, crate::ui_components::factory_stop::StopState::Off) => {}
+            other => {
+                return Err(format!(
+                    "factory_stop state mismatch: server kill_switch={expected_kill_switch}, ui={other:?}"
+                ));
+            }
+        }
         cx.notify();
         Ok::<(), String>(())
     })
-    .map_err(|e| format!("verify nara usage real-server wiring: {e}"))??;
+    .map_err(|e| format!("verify nara tools/usage real-server wiring: {e}"))??;
+
+    let diff_probe: crate::bots_pane::LayoutProbe =
+        Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+    let browser_probe: crate::bots_pane::LayoutProbe =
+        Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+    let workbench_probe: crate::ui_components::ChildLayoutProbe =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (diff, browser, workbench) = app
+        .update(cx, |a, cx| {
+            a.center_mode = crate::CenterMode::Home;
+            a.right_panel.close_image_preview();
+            a.right_panel.set_diff_open(true);
+            let diff = a.diff_pane.clone();
+            let (browser, workbench) = diff.update(cx, |pane, cx| {
+                pane.session_id = Some(live_session_sid.clone());
+                pane.layout_probe = Some(Arc::clone(&diff_probe));
+                pane.browser.update(cx, |b, _| {
+                    b.layout_probe = Some(Arc::clone(&browser_probe));
+                });
+                pane.workbench_git.update(cx, |w, _| {
+                    w.layout_probe = Some(std::rc::Rc::clone(&workbench_probe));
+                });
+                (pane.browser.clone(), pane.workbench_git.clone())
+            });
+            cx.notify();
+            (diff, browser, workbench)
+        })
+        .map_err(|e| format!("prepare diff_pane probes: {e}"))?;
+
+    let expected_tabs = [
+        crate::diff_pane::InspectorTab::Files,
+        crate::diff_pane::InspectorTab::Changes,
+        crate::diff_pane::InspectorTab::Browser,
+        crate::diff_pane::InspectorTab::Workbench,
+        crate::diff_pane::InspectorTab::Files,
+    ];
+    for tab in expected_tabs {
+        diff_probe.lock().expect("clear diff probe").clear();
+        browser_probe.lock().expect("clear browser probe").clear();
+        workbench_probe.borrow_mut().clear();
+        app.update(cx, |a, cx| {
+            a.diff_pane.update(cx, |pane, cx| {
+                pane.set_tab(tab, cx);
+            });
+            cx.notify();
+        })
+        .map_err(|e| format!("switch diff_pane tab to {tab:?}: {e}"))?;
+        window
+            .update(cx, |_, win, cx| {
+                win.draw(cx).clear();
+                win.draw(cx).clear();
+            })
+            .map_err(|e| format!("draw window for diff_pane tab {tab:?}: {e}"))?;
+        wait_for(
+            cx,
+            &format!("diff_pane rendered view for tab {tab:?}"),
+            Duration::from_secs(5),
+            |cx| {
+                let active_matches = app
+                    .read_with(cx, |a, cx| a.diff_pane.read(cx).active_tab == tab)
+                    .unwrap_or(false);
+                if !active_matches {
+                    return false;
+                }
+                let dp = diff_probe.lock().expect("lock diff probe");
+                let has_shell = dp.contains_key("diff-header") && dp.contains_key("diff-body");
+                if !has_shell {
+                    return false;
+                }
+                let has_status = dp.contains_key("diff-status-left");
+                let has_changes_bar =
+                    dp.contains_key("diff-toolbar-picker") && dp.contains_key("diff-toolbar-mode");
+                let has_browser = !browser_probe.lock().expect("lock browser probe").is_empty();
+                let has_workbench = !workbench_probe.borrow().is_empty();
+                match tab {
+                    crate::diff_pane::InspectorTab::Files => {
+                        has_status && !has_changes_bar && !has_browser && !has_workbench
+                    }
+                    crate::diff_pane::InspectorTab::Changes => {
+                        has_status && has_changes_bar && !has_browser && !has_workbench
+                    }
+                    crate::diff_pane::InspectorTab::Browser => {
+                        !has_status && !has_changes_bar && has_browser && !has_workbench
+                    }
+                    crate::diff_pane::InspectorTab::Workbench => {
+                        !has_status && !has_changes_bar && !has_browser && has_workbench
+                    }
+                }
+            },
+            |cx| {
+                let active = app
+                    .read_with(cx, |a, cx| a.diff_pane.read(cx).active_tab)
+                    .ok();
+                let diff_keys: Vec<&'static str> = diff_probe
+                    .lock()
+                    .expect("lock diff probe")
+                    .keys()
+                    .copied()
+                    .collect();
+                let browser_keys: Vec<&'static str> = browser_probe
+                    .lock()
+                    .expect("lock browser probe")
+                    .keys()
+                    .copied()
+                    .collect();
+                let wb_keys: Vec<String> = workbench_probe
+                    .borrow()
+                    .iter()
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                format!(
+                    "tab={tab:?}, active={active:?}, diff_keys={diff_keys:?}, browser_keys={browser_keys:?}, workbench_keys={wb_keys:?}"
+                )
+            },
+        )
+        .await?;
+    }
+    let _ = app.update(cx, |_, cx| {
+        diff.update(cx, |p, _| p.layout_probe = None);
+        browser.update(cx, |b, _| b.layout_probe = None);
+        workbench.update(cx, |w, _| w.layout_probe = None);
+    });
 
     rt.block_on(realtime.shutdown());
     println!(
-        "auth_required_real_server_journey: PASSED (connected BackendController, ambiguous 401 auth_check_delayed retryable=true non-expiry, explicit auth_required -> account/provider isolation, stale epoch ignored, real ProbeAccount+ProviderAccountsLoaded recovery, historical ThreadLoaded non-replay, auto-session deferred resolution, real SetupStatusLoaded recovery, probe & setup recovery scoped per provider/account, inbox GET /api/inbox?status=resolved survives GET /api/snapshot, stale gen/seq rejected, sift eligibility/revalidation/defer, live-vs-deleted session verify gating, Sift true -> Sent false question keyboard, real-server usage/limits)"
+        "auth_required_real_server_journey: PASSED (connected BackendController, ambiguous 401 auth_check_delayed retryable=true non-expiry, explicit auth_required -> account/provider isolation, stale epoch ignored, real ProbeAccount+ProviderAccountsLoaded recovery, historical ThreadLoaded non-replay, auto-session deferred resolution, real SetupStatusLoaded recovery, probe & setup recovery scoped per provider/account, inbox GET /api/inbox?status=resolved survives GET /api/snapshot, stale gen/seq rejected, sift eligibility/revalidation/defer, live-vs-deleted session verify gating, Sift true -> Sent false question keyboard, real-server usage/limits/schedule/automations/factory + diff_pane tab switching)"
     );
     Ok(())
 }
@@ -2654,7 +2932,8 @@ pub fn run() {
             let args_win = args.clone();
             let ui_rx_win = ui_rx.clone();
 
-            cx.open_window(
+            let window_handle = cx
+                .open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(platform_titlebar_options()),
@@ -2707,6 +2986,7 @@ pub fn run() {
                     cx,
                     app_entity,
                     JourneyEnv {
+                        window: window_handle.into(),
                         backend_ctrl: backend_flow,
                         ui_tx,
                         rt: rt_flow,

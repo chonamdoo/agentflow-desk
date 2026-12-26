@@ -3539,6 +3539,7 @@ async fn regression_9_settings_provider_accounts_and_mcp_marketplace_wire_contra
             "riskTier": "read_only",
             "pinnedVersion": "2025.3.28",
             "enabled": true,
+            "confirmedByOwner": true,
             "specWithoutSecrets": {
                 "type": "stdio",
                 "command": "npx",

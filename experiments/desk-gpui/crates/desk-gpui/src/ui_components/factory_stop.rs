@@ -1,7 +1,10 @@
 use desk_protocol::KillSwitchResponse;
 use gpui::{Context, Div, FontWeight, IntoElement, Render, Window, div, prelude::*, px, rgb, rgba};
 
-use crate::theme::{ThemeMode, ThemePalette, danger_pill_colors, radius, space, type_scale};
+use crate::theme::{
+    ThemeMode, ThemePalette, border, danger_pill_colors, radius, space, type_scale,
+};
+use crate::ui_components::nara::{NaraDisplayLang, NaraStopControl, PartState, nara_stop_inline};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FactoryCommand {
@@ -162,7 +165,7 @@ impl FactoryStopControl {
         let state = self.session.state;
         let connection = self.session.connection;
         let button = |id: &'static str, label: &'static str, command: FactoryCommand| {
-            let (fg, bg, border) = if command == FactoryCommand::Stop {
+            let (fg, bg, btn_border) = if command == FactoryCommand::Stop {
                 danger_pill_colors(palette)
             } else {
                 (
@@ -179,8 +182,8 @@ impl FactoryStopControl {
                 .px(px(space::S2U))
                 .py(px(space::S1U))
                 .rounded(px(radius::MD))
-                .border_1()
-                .border_color(border)
+                .border(px(border::HAIRLINE))
+                .border_color(btn_border)
                 .bg(bg)
                 .text_color(fg)
                 .font_weight(FontWeight::SEMIBOLD)
@@ -194,21 +197,17 @@ impl FactoryStopControl {
                 })
                 .child(label)
         };
-        div()
-            .max_w_full()
-            .min_w(px(space::S8U))
+        let part_state = match state {
+            StopState::Unknown => PartState::Waiting,
+            StopState::Reading | StopState::Stopping | StopState::Resuming => PartState::Running,
+            StopState::On(_) => PartState::Failed,
+            StopState::Off => PartState::Done,
+        };
+        let actions = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(px(space::S2U))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .text_size(px(type_scale::UI))
-                    .text_color(rgb(palette.text_primary))
-                    .child(state.label()),
-            )
             .child(button(
                 "factory-global-stop",
                 "전체 정지",
@@ -234,6 +233,19 @@ impl FactoryStopControl {
                     ))
                 },
             )
+            .into_any_element();
+        nara_stop_inline(
+            NaraStopControl {
+                scope_label: state.label().to_string(),
+                stop_all: matches!(state, StopState::On(_) | StopState::Stopping),
+                outcome_summary: None,
+                state: part_state,
+                lang: NaraDisplayLang::Ko,
+                actions_slot: Some(actions),
+            },
+            false,
+            palette,
+        )
     }
 }
 

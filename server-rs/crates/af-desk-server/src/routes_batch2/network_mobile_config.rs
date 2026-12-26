@@ -2974,17 +2974,36 @@ async fn handle_mcp_marketplace(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let _install_guard = ctx.state.mcp_install_lock.lock().await;
         let is_intent_install = body
             .get("intentId")
             .and_then(Value::as_str)
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
+        if !is_intent_install
+            && (!matches!(ctx.ingress_mode, IngressMode::Local)
+                || !crate::lsp_manager::install::is_local_desktop_owner_actor(ctx.actor))
+        {
+            return Some(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "local_confirmation_required",
+                "Nara에 직접 추가하는 MCP 서버는 로컬 소유자 세션에서만 등록할 수 있습니다.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        let _install_guard = ctx.state.mcp_install_lock.lock().await;
         let mut sanitized_body = body;
         if let Some(obj) = sanitized_body.as_object_mut() {
             obj.remove("ownerConfirmed");
             obj.remove("vaultRefs");
         }
+        let local_owner_confirmed = !is_intent_install
+            && matches!(ctx.ingress_mode, IngressMode::Local)
+            && crate::lsp_manager::install::is_local_desktop_owner_actor(ctx.actor)
+            && sanitized_body
+                .get("confirmedByOwner")
+                .and_then(Value::as_bool)
+                == Some(true);
         let vault_ref = ctx.server_state.as_ref().map(|s| s.vault.as_ref());
         let (mut upsert_payload, vault_warnings) =
             match crate::mcp_marketplace_runtime::prepare_install_payload(
@@ -3005,8 +3024,12 @@ async fn handle_mcp_marketplace(
                 }
             };
         if let Some(obj) = upsert_payload.as_object_mut() {
-            obj.insert("ownerConfirmed".to_string(), Value::Bool(is_intent_install));
+            obj.insert(
+                "ownerConfirmed".to_string(),
+                Value::Bool(is_intent_install || local_owner_confirmed),
+            );
         }
+        let staged_vault_refs = upsert_payload.get("vaultRefs").cloned();
         let res = run_db(ctx.db, move |db| db.upsert_mcp_install(&upsert_payload)).await;
         return Some(match res {
             Ok(upserted) => {
@@ -3014,20 +3037,13 @@ async fn handle_mcp_marketplace(
                     .install
                     .get("installId")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| crate::mcp_marketplace_runtime::is_valid_mcp_id(s))
                     .map(|s| format!("mcp.{s}."));
-                if let (Some(vault), Some(prefix)) = (vault_ref, owner_prefix.as_deref()) {
-                    for key in &upserted.orphan_vault_keys {
-                        if !key.starts_with(prefix) {
-                            continue;
-                        }
-                        if let Err(err) = vault.delete_secret(key) {
-                            eprintln!(
-                                "warning: failed to delete orphan MCP vault secret '{key}': {err}"
-                            );
-                        }
-                    }
-                }
+                crate::mcp_marketplace_runtime::cleanup_orphan_vault_keys(
+                    owner_prefix.as_deref(),
+                    &upserted.orphan_vault_keys,
+                    vault_ref,
+                );
                 let mut payload = json!({ "install": upserted.install });
                 if !vault_warnings.is_empty()
                     && let Some(obj) = payload.as_object_mut()
@@ -3036,7 +3052,13 @@ async fn handle_mcp_marketplace(
                 }
                 json_response_opts(StatusCode::CREATED, &payload, ctx.csp_host, ctx.skip_csp)
             }
-            Err(err) => db_error_response(err, &b1),
+            Err(err) => {
+                crate::mcp_marketplace_runtime::rollback_vault_refs(
+                    staged_vault_refs.as_ref(),
+                    vault_ref,
+                );
+                db_error_response(err, &b1)
+            }
         });
     }
 
@@ -3070,6 +3092,19 @@ async fn handle_mcp_marketplace(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        let has_custom_spec = body.get("spec").is_some_and(|v| !v.is_null());
+        if has_custom_spec
+            && (!matches!(ctx.ingress_mode, IngressMode::Local)
+                || !crate::lsp_manager::install::is_local_desktop_owner_actor(ctx.actor))
+        {
+            return Some(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "local_confirmation_required",
+                "Nara에 직접 추가하는 MCP 서버는 로컬 소유자 세션에서만 시험할 수 있습니다.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         let catalog = effective_mcp_marketplace_catalog(&ctx.state.mcp_remote_catalog);
         return Some(
             match crate::mcp_marketplace_runtime::run_preview_test(&catalog, &body).await {
@@ -3089,9 +3124,9 @@ async fn handle_mcp_marketplace(
             && *method == Method::POST
         {
             let iid = id.to_string();
-            let res = run_db(ctx.db, move |db| db.get_mcp_install(&iid)).await;
+            let res = run_db(ctx.db, move |db| db.get_mcp_install_with_snapshot(&iid)).await;
             return Some(match res {
-                Ok(install) => {
+                Ok((install, cas_snapshot)) => {
                     let vault_ref = ctx.server_state.as_ref().map(|s| s.vault.as_ref());
                     let outcome =
                         crate::mcp_marketplace_runtime::run_installed_test(&install, vault_ref)
@@ -3101,26 +3136,36 @@ async fn handle_mcp_marketplace(
                     let err_opt = outcome.error.clone();
                     let sha_opt = outcome.tool_manifest_sha256.clone();
                     let tools_vec = outcome.discovered_tools.clone();
-                    let updated_install = run_db(ctx.db, move |db| {
+                    let save_res = run_db(ctx.db, move |db| {
                         db.record_mcp_install_test_result(
                             &iid_save,
                             ok_flag,
                             err_opt.as_deref(),
                             sha_opt.as_deref(),
                             &tools_vec,
+                            &cas_snapshot,
                         )
                     })
-                    .await
-                    .unwrap_or(install);
-                    json_response_opts(
-                        StatusCode::OK,
-                        &json!({
-                            "install": updated_install,
-                            "result": outcome.result_json,
-                        }),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    )
+                    .await;
+                    match save_res {
+                        Ok(Some(updated_install)) => json_response_opts(
+                            StatusCode::OK,
+                            &json!({
+                                "install": updated_install,
+                                "result": outcome.result_json,
+                            }),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ),
+                        Ok(None) => json_error_opts(
+                            StatusCode::CONFLICT,
+                            "mcp_install_changed",
+                            "시험 중 MCP 설정이 바뀌어 이전 시험 결과를 저장하지 않았습니다.",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ),
+                        Err(err) => db_error_response(err, &b1),
+                    }
                 }
                 Err(err) => db_error_response(err, &b1),
             });
