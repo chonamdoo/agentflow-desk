@@ -4,6 +4,8 @@ import com.agentflow.mobile.core.model.BotChecklistSnapshot
 import com.agentflow.mobile.core.model.BotDashboardConfirmReceipt
 import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
 import com.agentflow.mobile.core.model.BotDashboardDecisionItem
+import com.agentflow.mobile.core.model.BotDashboardMetric
+import com.agentflow.mobile.core.model.BotDashboardMetricDraft
 import com.agentflow.mobile.core.model.BotDashboardMilestoneDraft
 import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotMemoryDraft
@@ -59,10 +61,13 @@ import javax.inject.Singleton
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import retrofit2.Response
 
 private class ParityRequestGuard(
@@ -355,6 +360,9 @@ class BotParityRepositoryImpl @Inject constructor(
                                 milestoneId = it.milestoneId.trim(),
                                 title = it.title.trim(),
                                 status = it.status.trim(),
+                                evidenceLinks = it.evidenceLinks
+                                    .map { link -> DashboardEvidenceInputDto(link.kind, link.targetId, link.label) }
+                                    .takeIf { links -> links.isNotEmpty() },
                             )
                         },
                         widgets = widgets,
@@ -400,6 +408,9 @@ class BotParityRepositoryImpl @Inject constructor(
                             milestoneId = it.milestoneId.trim(),
                             title = it.title.trim(),
                             status = it.status.trim(),
+                            evidenceLinks = it.evidenceLinks
+                                .map { link -> DashboardEvidenceInputDto(link.kind, link.targetId, link.label) }
+                                .takeIf { links -> links.isNotEmpty() },
                         )
                     },
                 ),
@@ -444,6 +455,78 @@ class BotParityRepositoryImpl @Inject constructor(
         val rawItems = body.decisionItems
             ?: throw ParityFailureException("invalid_response", "응답에 decisionItems가 없습니다.")
         rawItems.map(AndroidParityMappers::mapDecision)
+    }
+
+    override suspend fun recordDashboardMetrics(
+        host: HostProfile,
+        botId: String,
+        metrics: List<BotDashboardMetricDraft>,
+    ): Result<List<BotDashboardMetric>> = guard.execute(host, write = true) { binding ->
+        val cleanBot = requireCleanId(botId, "봇")
+        if (metrics.isEmpty()) {
+            throw ParityFailureException("invalid_metrics_payload", "저장할 지표를 하나 이상 입력하세요.")
+        }
+        val payload = buildJsonObject {
+            putJsonArray("metrics") {
+                metrics.forEach { draft ->
+                    val metricId = draft.metricId.trim()
+                    if (metricId.isEmpty()) {
+                        throw ParityFailureException("invalid_metric_id", "지표 ID를 입력하세요.")
+                    }
+                    val value = draft.value
+                    if (value != null && !value.isFinite()) {
+                        throw ParityFailureException("invalid_metric_value", "지표 값은 유한한 숫자여야 합니다.")
+                    }
+                    add(
+                        buildJsonObject {
+                            put("metricId", metricId)
+                            put("label", draft.label.trim().ifBlank { metricId })
+                            put("value", value?.let(::JsonPrimitive) ?: JsonNull)
+                            put("unit", draft.unit.trim())
+                        },
+                    )
+                }
+            }
+        }
+        val body = guard.unwrap(
+            api.recordMetrics(binding, cleanBot, payload),
+            "지표를 저장하지 못했습니다",
+        )
+        AndroidParityMappers.mapDashboardMetrics(body, cleanBot)
+    }
+
+    override suspend fun deleteDashboard(
+        host: HostProfile,
+        botId: String,
+    ): Result<BotDashboardSnapshot> = guard.execute(host, write = true) { binding ->
+        val cleanBot = requireCleanId(botId, "봇")
+        val receipt = guard.unwrap(
+            api.deleteDashboard(binding, cleanBot),
+            "대시보드를 삭제하지 못했습니다",
+        )
+        AndroidParityMappers.mapDashboardDeleteReceipt(receipt, cleanBot)
+        val refreshed = guard.unwrap(
+            api.dashboard(binding, cleanBot),
+            "삭제 후 대시보드를 불러오지 못했습니다",
+        )
+        AndroidParityMappers.mapDashboard(refreshed, cleanBot)
+    }
+
+    override suspend fun restoreDashboard(
+        host: HostProfile,
+        botId: String,
+    ): Result<BotDashboardSnapshot> = guard.execute(host, write = true) { binding ->
+        val cleanBot = requireCleanId(botId, "봇")
+        val receipt = guard.unwrap(
+            api.restoreDashboard(binding, cleanBot),
+            "대시보드를 복구하지 못했습니다",
+        )
+        AndroidParityMappers.mapDashboardRestoreReceipt(receipt, cleanBot)
+        val refreshed = guard.unwrap(
+            api.dashboard(binding, cleanBot),
+            "복구 후 대시보드를 불러오지 못했습니다",
+        )
+        AndroidParityMappers.mapDashboard(refreshed, cleanBot)
     }
 
     override suspend fun loadMemory(

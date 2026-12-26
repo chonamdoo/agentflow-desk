@@ -286,6 +286,9 @@ export const SnapshotProviderCapabilities = z.looseObject({
 });
 export type SnapshotProviderCapabilities = z.infer<typeof SnapshotProviderCapabilities>;
 
+export const SubagentFormat = z.enum(["markdown_frontmatter", "toml", "none"]);
+export type SubagentFormat = z.infer<typeof SubagentFormat>;
+
 export const SnapshotProviderDescriptor = z.looseObject({
   id: z.string().min(1),
   botBindingHarness: z.string().optional(),
@@ -300,7 +303,7 @@ export const SnapshotProviderDescriptor = z.looseObject({
   skillsDir: z.string().nullish(),
   projectSkillsDir: z.string().nullish(),
   subagentDir: z.string().nullish(),
-  subagentFormat: z.enum(["markdown_frontmatter", "toml", "none"]).optional(),
+  subagentFormat: SubagentFormat.optional(),
   capabilities: SnapshotProviderCapabilities.optional(),
 });
 export type SnapshotProviderDescriptor = z.infer<typeof SnapshotProviderDescriptor>;

@@ -78,6 +78,7 @@ data class BotDto(
     val provider: String? = null,
     val model: String? = null,
     val writeMode: String? = null,
+    val projectId: String? = null,
 )
 
 @Serializable
@@ -384,6 +385,29 @@ data class SessionDetailResponseDto(
     val turns: List<SessionTurnDto> = emptyList(),
     val queuedMessages: List<QueuedMessageDto> = emptyList(),
     val activeTodoPlan: JsonElement? = null,
+)
+
+@Serializable
+data class SessionFocusedTurnDto(
+    val items: List<SessionItemDto> = emptyList(),
+    val threads: List<SessionThreadDto> = emptyList(),
+    val turns: List<SessionTurnDto> = emptyList(),
+)
+
+@Serializable
+data class SessionWindowResponseDto(
+    val session: SessionDto? = null,
+    val items: List<SessionItemDto> = emptyList(),
+    val threads: List<SessionThreadDto> = emptyList(),
+    val turns: List<SessionTurnDto> = emptyList(),
+    val focused: SessionFocusedTurnDto? = null,
+    val earlierTurns: Int = 0,
+    val hasMoreTurns: Boolean = false,
+)
+
+@Serializable
+data class SessionQueueResponseDto(
+    val messages: List<QueuedMessageDto> = emptyList(),
 )
 
 @Serializable
