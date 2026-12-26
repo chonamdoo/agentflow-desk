@@ -244,7 +244,12 @@ export function AutomationsPanel({
         </div>
       )}
       {data?.errors.map((e) => (
-        <NaraNote key={e.path} tone="failed" title={e.path} reason={e.message} />
+        <NaraNote
+          key={e.path}
+          tone="failed"
+          title={t("automations.loadError")}
+          reason={`${e.path}: ${e.message}`}
+        />
       ))}
     </div>
   );

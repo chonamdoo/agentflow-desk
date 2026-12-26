@@ -21,29 +21,35 @@ function Tile({
 }) {
   return (
     <div className="min-w-0 rounded-[var(--r-lg)] bg-[var(--card)] p-4 shadow-[var(--lift-1)] first:col-span-full sm:first:col-span-1">
-      <div className="flex flex-wrap items-center justify-between gap-1.5">
-        {badge && (
-          <span
-            className="rounded-[var(--r-sm)] bg-[var(--hov)] px-1.5 py-0.5 text-[length:var(--t-3xs)] font-medium text-[var(--fg3)]"
-            title={badge.title}
-          >
-            {badge.text}
-          </span>
-        )}
-        {delta && (
-          <span
-            title="Compared with the previous period of the same length"
-            className={cn(
-              "ml-auto inline-flex items-center text-[length:var(--t-2xs)] font-semibold tabular-nums",
-              delta.up ? "text-[var(--needs)]" : "text-[var(--done)]",
-            )}
-          >
-            {delta.up ? <ArrowUpRight className="size-3" /> : <ArrowDownRight className="size-3" />}
-            {delta.text}
-          </span>
-        )}
-      </div>
-      <div data-testid={testId} className="mt-1">
+      {(badge || delta) && (
+        <div className="mb-1 flex flex-wrap items-center justify-between gap-1.5">
+          {badge && (
+            <span
+              className="rounded-[var(--r-sm)] bg-[var(--hov)] px-1.5 py-0.5 text-[length:var(--t-3xs)] font-medium text-[var(--fg3)]"
+              title={badge.title}
+            >
+              {badge.text}
+            </span>
+          )}
+          {delta && (
+            <span
+              title="Compared with the previous period of the same length"
+              className={cn(
+                "ml-auto inline-flex items-center text-[length:var(--t-2xs)] font-semibold tabular-nums",
+                delta.up ? "text-[var(--needs)]" : "text-[var(--done)]",
+              )}
+            >
+              {delta.up ? (
+                <ArrowUpRight className="size-3" />
+              ) : (
+                <ArrowDownRight className="size-3" />
+              )}
+              {delta.text}
+            </span>
+          )}
+        </div>
+      )}
+      <div data-testid={testId}>
         <NaraNum label={label} value={value} compareLabel={sub} />
       </div>
     </div>

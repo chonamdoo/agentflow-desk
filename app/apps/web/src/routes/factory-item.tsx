@@ -36,7 +36,7 @@ import {
 import { SpecApprovalCard } from "@/components/factory/spec-approval";
 import { SpotCheckSection } from "@/components/factory/spot-check-section";
 import { ItemStageDurationsSection } from "@/components/factory/stage-durations";
-import { NaraFlow, type NaraFlowStep, type NaraFlowStepState } from "@/components/nara";
+import { NaraFlow, type NaraFlowStep, type NaraFlowStepState, NaraNote } from "@/components/nara";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useFactoryItem } from "@/lib/factory";
 import { ago } from "@/lib/format";
@@ -126,36 +126,103 @@ function Verdict({ review, item }: { review: ReviewVerdict; item: FactoryItem })
   );
 }
 
-function buildItemFlowSteps(
-  item: FactoryItem,
+export function buildItemFlowSteps(
+  item: Pick<
+    FactoryItem,
+    | "stage"
+    | "type"
+    | "reason"
+    | "investigation"
+    | "checks"
+    | "review"
+    | "pr"
+    | "specApproval"
+    | "builderProvider"
+    | "reviewerProvider"
+  >,
   step: ReturnType<typeof pipelineStep>,
 ): NaraFlowStep[] {
+  if (
+    item.stage === "ignored" ||
+    item.stage === "failed" ||
+    item.stage === "reverted" ||
+    item.stage === "rejected" ||
+    step === "stopped" ||
+    step === "ignored"
+  ) {
+    return [];
+  }
   const ordered: readonly ReturnType<typeof pipelineStep>[] =
     item.type === "bug"
       ? ["intake", "reproduce", "implement", "review", "merge"]
       : item.type === "docs"
         ? ["intake", "implement", "review", "merge"]
         : ["intake", "analyze", "implement", "review", "merge"];
-  const currentIndex = ordered.indexOf(step);
-  const failed = item.stage === "failed" || item.stage === "reverted" || item.stage === "rejected";
-  const waitingHuman = item.stage === "escalated" || step === "merge";
-  const done = item.stage === "merged";
+  const ownerOf = (node: ReturnType<typeof pipelineStep>) =>
+    node === "merge"
+      ? "Human / Auto"
+      : node === "review"
+        ? (item.reviewerProvider ?? "Reviewer")
+        : node === "intake"
+          ? "Factory"
+          : (item.builderProvider ?? "Builder");
+
+  if (item.stage === "merged" || item.stage === "watching") {
+    return ordered.map((node) => ({
+      id: node,
+      label: stepLabel(node, item.type),
+      owner: ownerOf(node),
+      state: "ok",
+    }));
+  }
+
+  if (item.stage === "backlog" || step === "queued") {
+    return ordered.map((node) => ({
+      id: node,
+      label: stepLabel(node, item.type),
+      owner: ownerOf(node),
+      state: node === "intake" ? "ok" : "pending",
+    }));
+  }
+
+  let activeStep: ReturnType<typeof pipelineStep> = step;
+  let activeState: NaraFlowStepState = "now";
+  if (item.stage === "escalated") {
+    activeState = "mine";
+    const allChecksPassed =
+      item.checks.length > 0 &&
+      item.checks.every((c) => c.state === "pass" || c.state === "skipped");
+    const hasFailedOrHeldCheck =
+      item.reason === "ci_red" ||
+      item.reason === "protected_path" ||
+      item.reason === "too_large" ||
+      item.reason === "diff_incomplete" ||
+      item.reason === "comment_policy" ||
+      item.checks.some((c) => c.state === "fail" || c.escalate === true);
+    if (!item.investigation && item.type === "bug") {
+      activeStep = "reproduce";
+    } else if (!item.investigation && item.type === "feature") {
+      activeStep = "analyze";
+    } else if (!item.pr || item.reason === "item_budget") {
+      activeStep = "implement";
+    } else if (hasFailedOrHeldCheck || !allChecksPassed) {
+      activeStep = "review";
+    } else {
+      activeStep = "merge";
+    }
+  } else if (step === "merge") {
+    activeState = "mine";
+  }
+
+  const currentIndex = ordered.indexOf(activeStep);
   return ordered.map((node, index) => {
     let state: NaraFlowStepState = "pending";
-    if (done || (currentIndex >= 0 && index < currentIndex)) state = "ok";
-    else if (node === step) state = failed ? "bad" : waitingHuman ? "mine" : "now";
-    const owner =
-      node === "merge"
-        ? "Human / Auto"
-        : node === "review"
-          ? (item.reviewerProvider ?? "Reviewer")
-          : node === "intake"
-            ? "Factory"
-            : (item.builderProvider ?? "Builder");
+    if (currentIndex >= 0 && index < currentIndex) state = "ok";
+    else if (node === activeStep) state = activeState;
     return {
       id: node,
       label: stepLabel(node, item.type),
-      owner,
+      owner: ownerOf(node),
       state,
     };
   });
@@ -230,9 +297,30 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
                 </span>
               </div>
             )}
-            <section className="rounded-[var(--r-lg)] bg-[var(--card)] p-3 shadow-[var(--lift-1)]">
-              <NaraFlow steps={buildItemFlowSteps(item, step)} />
-            </section>
+            {(() => {
+              const flowSteps = buildItemFlowSteps(item, step);
+              if (flowSteps.length > 1) {
+                return (
+                  <section className="rounded-[var(--r-lg)] bg-[var(--card)] p-3 shadow-[var(--lift-1)]">
+                    <NaraFlow steps={flowSteps} />
+                  </section>
+                );
+              }
+              if (
+                item.stage === "failed" ||
+                item.stage === "reverted" ||
+                item.stage === "rejected"
+              ) {
+                return (
+                  <NaraNote
+                    tone="failed"
+                    title={stage.label}
+                    reason={stopReasonText(item.stage, item.reason) ?? item.note ?? undefined}
+                  />
+                );
+              }
+              return null;
+            })()}
             <section>
               <SectionLabel className="mb-2">The issue</SectionLabel>
               <p className="text-[13px] leading-relaxed whitespace-pre-wrap text-fg2">

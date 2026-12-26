@@ -123,7 +123,7 @@ export function GitHubPanel({ sessionId }: { sessionId: string }) {
   if (error)
     return (
       <div className="p-4">
-        <NaraNote tone="failed" title={error.message} />
+        <NaraNote tone="failed" title="GitHub" reason={error.message} />
       </div>
     );
   if (data && !data.connection.connected)

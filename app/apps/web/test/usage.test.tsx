@@ -149,6 +149,10 @@ describe("usage components", () => {
     expect(screen.getByText("Expired")).toBeTruthy();
     expect(screen.getByText("Restricted")).toBeTruthy();
     expect(screen.getByText("reset since")).toBeTruthy();
+    expect(screen.queryByText("아직 값이 없어요")).toBeNull();
+    expect(screen.queryByText("42%")).toBeNull();
+    expect(screen.getByText("12%")).toBeTruthy();
+    expect(screen.queryByText("12% used")).toBeNull();
   });
 
   it("distinguishes measured 0% from unmeasured limited, restricted, stale, and expired windows", () => {

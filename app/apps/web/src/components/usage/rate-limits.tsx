@@ -61,39 +61,47 @@ function WindowMeter({ w, warnPercent }: { w: RateLimitWindow; warnPercent: numb
   const used = w.usedPercent;
   const asOf = (used !== null ? w.usedPercentAt : null) ?? w.observedAt;
   const meterValue = used === null ? 0 : tone === "stale" ? 0 : Math.max(used, used > 0 ? 2 : 0);
+  const showMeasuredValue = used !== null && tone !== "stale";
+  const displayValue = showMeasuredValue ? usedText(used) : headline(w, tone);
+  const statusBadge =
+    tone === "limited" && showMeasuredValue
+      ? w.status === "restricted"
+        ? "Restricted"
+        : "Limit reached"
+      : tone === "warning"
+        ? "Close to the limit"
+        : null;
   return (
     <div className="space-y-1.5" data-testid="limit-window" data-tone={tone}>
       <div className="flex items-start justify-between gap-2">
-        <NaraNum
-          label={w.label}
-          value={used !== null ? usedText(used) : STATUS_TEXT[w.status]}
-          compareLabel={
-            w.resetsAt
-              ? tone === "stale"
-                ? t("time.resetDone", { time: ago(w.resetsAt, lang) })
-                : t("time.resetNext", { time: until(w.resetsAt, lang) })
-              : t("time.resetUnknown")
-          }
-          measuredAt={t("time.asOf", { ago: ago(asOf, lang) })}
-          state={tone === "stale" ? "offline" : used === null ? "empty" : "ready"}
-          className="flex-1"
-        />
-        <span
-          className={cn(
-            "inline-flex shrink-0 items-center gap-1 pt-0.5 font-mono text-[length:var(--t-2xs)] tabular-nums",
-            tone === "limited"
-              ? "font-semibold text-[var(--failed)]"
-              : tone === "warning"
-                ? "font-semibold text-[var(--needs)]"
-                : tone === "stale"
-                  ? "text-[var(--fg4)]"
-                  : "text-[var(--fg3)]",
-          )}
-        >
-          {tone === "warning" && <AlertTriangle className="size-3 text-[var(--needs)]" />}
-          {tone === "limited" && <OctagonX className="size-3 text-[var(--failed)]" />}
-          {headline(w, tone)}
-        </span>
+        <div className="min-w-0 flex-1" title={new Date(asOf).toLocaleString()}>
+          <NaraNum
+            label={w.label}
+            value={displayValue}
+            compareLabel={
+              w.resetsAt
+                ? tone === "stale"
+                  ? t("time.resetDone", { time: ago(w.resetsAt, lang) })
+                  : t("time.resetNext", { time: until(w.resetsAt, lang) })
+                : t("time.resetUnknown")
+            }
+            measuredAt={t("time.asOf", { ago: ago(asOf, lang) })}
+            state={tone === "stale" ? "offline" : "ready"}
+            className={tone === "stale" ? "opacity-65" : undefined}
+          />
+        </div>
+        {statusBadge && (
+          <span
+            className={cn(
+              "inline-flex shrink-0 items-center gap-1 pt-0.5 font-mono text-[length:var(--t-2xs)] font-semibold tabular-nums",
+              tone === "limited" ? "text-[var(--failed)]" : "text-[var(--needs)]",
+            )}
+          >
+            {tone === "warning" && <AlertTriangle className="size-3 text-[var(--needs)]" />}
+            {tone === "limited" && <OctagonX className="size-3 text-[var(--failed)]" />}
+            {statusBadge}
+          </span>
+        )}
       </div>
       {used !== null && (
         <Meter

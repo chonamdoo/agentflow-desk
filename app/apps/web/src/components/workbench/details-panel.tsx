@@ -290,6 +290,7 @@ export function DetailsPanel({ session }: { session: Session }) {
                   title={sc.title === "Side chat" ? t("sideChat.ask") : (sc.title ?? sc.purpose)}
                   trailing={ago(sc.updatedAt, lang)}
                   onSelect={() => openSideChat(session.id, sc.id)}
+                  className="pointer-coarse:min-h-[var(--sz-control-lg)]"
                 />
               </li>
             ))}

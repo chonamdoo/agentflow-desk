@@ -43,7 +43,7 @@ function Disclosure({
     <div>
       <button
         type="button"
-        className="nara-row nara-focus-inset group min-h-[var(--sz-control-lg)] font-semibold text-[var(--fg2)] [overflow-wrap:anywhere]"
+        className="nara-row nara-focus-inset group min-h-[var(--sz-control-lg)] font-semibold text-[var(--fg2)] pointer-coarse:min-h-[var(--sz-control-lg)] [overflow-wrap:anywhere]"
         aria-expanded={open}
         aria-controls={id}
         onClick={() => setOpen((v) => !v)}
@@ -98,7 +98,7 @@ function AccountLimits({ account, warnPercent }: { account: Account; warnPercent
                 })
               : t("settings.usage.noReset")
           }
-          state={pct === null ? "empty" : "ready"}
+          state="ready"
         />
         {pct !== null && (
           <Meter
@@ -216,7 +216,7 @@ function SubscriptionUsage() {
 export function UsageSettings() {
   const { t } = useI18n();
   const linkClass =
-    "nara-row nara-focus-inset inline-flex min-h-[var(--sz-control-lg)] w-auto gap-[var(--s1u)] font-semibold text-[var(--fg2)]";
+    "nara-row nara-focus-inset inline-flex min-h-[var(--sz-control-lg)] w-auto gap-[var(--s1u)] font-semibold text-[var(--fg2)] pointer-coarse:min-h-[var(--sz-control-lg)]";
   return (
     <section className="min-w-0" data-testid="settings-usage">
       <h2 className="text-ui font-semibold text-[var(--tile-fg)]">

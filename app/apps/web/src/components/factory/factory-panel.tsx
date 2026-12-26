@@ -47,11 +47,23 @@ function Meter(props: {
   display: string;
   warn?: boolean;
 }) {
-  const { label, value, max, display } = props;
-  const pct = value !== null && max > 0 ? Math.min(100, (value / max) * 100) : undefined;
+  const { label, value, max, display, warn = true } = props;
+  const pct = value !== null && max > 0 ? Math.min(100, (value / max) * 100) : 0;
+  const tone = !warn
+    ? "var(--running)"
+    : pct > 85
+      ? "var(--failed)"
+      : pct > 60
+        ? "var(--needs)"
+        : "var(--done)";
   return (
     <div className="min-w-[9rem] flex-1 rounded-[var(--r-lg)] bg-[var(--card)] px-3 py-2.5 shadow-[var(--lift-1)]">
-      <NaraNum label={label} value={display} limitPercent={pct} />
+      <NaraNum label={label} value={display} />
+      {value !== null && (
+        <div className="meter mt-2">
+          <i style={{ width: `${pct}%`, background: tone }} />
+        </div>
+      )}
     </div>
   );
 }
@@ -333,7 +345,7 @@ export function FactoryPanel({ project }: { project: Project }) {
           {spendUnverified
             ? isKo
               ? `오늘 사용 · ${SPEND_UNVERIFIED}`
-              : `Spend today · ${SPEND_UNVERIFIED}`
+              : "Spend today · unverified"
             : spendTokens !== null && spendUsd === 0 && spendTokens > 0
               ? `${compact(spendTokens)} tokens today`
               : `${usd(spendUsd)} spent today`}{" "}
