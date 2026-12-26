@@ -80,6 +80,12 @@ struct AccountFailoverSectionView: View {
                     onAction: onRetryLoad
                 )
             }
+            if !state.isLoading && state.errorMessage == nil && state.slices.isEmpty {
+                Text("연결된 컴퓨터에 등록된 계정이 없습니다.")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .accessibilityIdentifier("connected-accounts-empty")
+            }
             ForEach(state.slices) { slice in
                 ProviderConnectedAccountsCardView(
                     slice: slice,
@@ -380,6 +386,8 @@ struct AccountFailoverToastHost: View {
         if let toast = store.state.activeFailoverToast {
             FailoverToastBannerView(
                 event: toast,
+                providerDisplayNames: store.state.snapshot.providerDisplayNames,
+                providerAliases: store.state.snapshot.providerAliases,
                 onOpenSettings: { store.send(.dismissFailoverToast); onOpenSettings() },
                 onDismiss: { store.send(.dismissFailoverToast) }
             )
@@ -486,6 +494,8 @@ struct AccountFailoverLimitSheetHost: View {
                 let sheetId = "account-limit-notice-\(notice.id)"
                 LimitReachedNoticeSheet(
                     notice: notice,
+                    providerDisplayNames: store.state.snapshot.providerDisplayNames,
+                    providerAliases: store.state.snapshot.providerAliases,
                     onOpenSettings: {
                         NaraSheetSlotHelper.release(id: sheetId, coordinator: sheetCoordinator)
                         ownedLimitSheetId = nil
@@ -512,10 +522,13 @@ struct AccountFailoverLimitSheetHost: View {
 struct FailoverToastBannerView: View {
     @Environment(\.colorScheme) private var colorScheme
     let event: ProviderFailoverNotification
+    var providerDisplayNames: [AccountFailoverProvider: String] = [:]
+    var providerAliases: [String: AccountFailoverProvider] = [:]
     let onOpenSettings, onDismiss: () -> Void
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let providerName = AccountFailoverProvider(wire: event.fromProvider)?.displayName ?? event.fromProvider
+        let provider = AccountFailoverProvider.resolve(wire: event.fromProvider, aliases: providerAliases)
+        let providerName = provider.flatMap { providerDisplayNames[$0] } ?? provider?.displayName ?? event.fromProvider
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack {
                 Text("\(providerName) 계정 상태 안내").font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
@@ -541,10 +554,13 @@ struct FailoverToastBannerView: View {
 struct LimitReachedNoticeSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     let notice: ProviderLimitReachedNotice
+    var providerDisplayNames: [AccountFailoverProvider: String] = [:]
+    var providerAliases: [String: AccountFailoverProvider] = [:]
     let onOpenSettings, onDismiss: () -> Void
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let providerDisplay = AccountFailoverProvider(wire: notice.provider)?.displayName ?? notice.provider
+        let provider = AccountFailoverProvider.resolve(wire: notice.provider, aliases: providerAliases)
+        let providerDisplay = provider.flatMap { providerDisplayNames[$0] } ?? provider?.displayName ?? notice.provider
         NaraSheet(
             title: "구독 한도 안내",
             onClose: onDismiss,

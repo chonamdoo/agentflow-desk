@@ -27,25 +27,47 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
             try await profileStore.verifyContextActive(context)
             let windows = limitsDto?.windows ?? []
             var providerCapabilities: [AccountFailoverProvider: ProviderAccountCapabilities] = [:]
+            var providerDisplayNames: [AccountFailoverProvider: String] = [:]
+            var providerAliases: [String: AccountFailoverProvider] = [:]
+            if let descriptors = snapshot.providers {
+                for desc in descriptors {
+                    guard let canonical = AccountFailoverProvider(wire: desc.id) else { continue }
+                    providerAliases[canonical.rawValue] = canonical
+                    for alias in desc.aliases ?? [] {
+                        if let normalizedAlias = AccountFailoverProvider(wire: alias)?.rawValue {
+                            providerAliases[normalizedAlias] = canonical
+                        }
+                    }
+                    if let caps = desc.capabilities {
+                        providerCapabilities[canonical] = caps
+                    }
+                    if let trimmed = desc.displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !trimmed.isEmpty {
+                        providerDisplayNames[canonical] = trimmed
+                    }
+                }
+            }
             if let capsMap = accountsDto.providerCapabilities {
                 for (rawKey, caps) in capsMap {
-                    if let provider = AccountFailoverProvider(wire: rawKey) {
+                    if let provider = AccountFailoverProvider.resolve(wire: rawKey, aliases: providerAliases),
+                       providerCapabilities[provider] == nil {
                         providerCapabilities[provider] = caps
                     }
                 }
             }
-            var providerDisplayNames: [AccountFailoverProvider: String] = [:]
             if let nameMap = accountsDto.providerDisplayNames {
                 for (rawKey, name) in nameMap {
                     let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if let provider = AccountFailoverProvider(wire: rawKey), !trimmed.isEmpty {
+                    if let provider = AccountFailoverProvider.resolve(wire: rawKey, aliases: providerAliases),
+                       !trimmed.isEmpty,
+                       providerDisplayNames[provider] == nil {
                         providerDisplayNames[provider] = trimmed
                     }
                 }
             }
             let accounts: [ProviderAccountItem] = (accountsDto.accounts ?? []).compactMap { envelope in
                 guard let detail = envelope.account, detail.archivedAt == nil else { return nil }
-                guard let provider = AccountFailoverProvider(wire: detail.providerKind) else { return nil }
+                guard let provider = AccountFailoverProvider.resolve(wire: detail.providerKind, aliases: providerAliases) else { return nil }
                 let resolvedId = (detail.id?.isEmpty == false ? detail.id : envelope.id) ?? ""
                 guard !resolvedId.isEmpty else { return nil }
                 if let detailCaps = detail.capabilities, providerCapabilities[provider] == nil {
@@ -62,6 +84,7 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
                     usageMeta: envelope.status?.usage,
                     windows: windows,
                     provider: provider,
+                    providerAliases: providerAliases,
                     accountId: resolvedId,
                     authMode: authMode
                 )
@@ -93,7 +116,8 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
                 allowConversationAccountSwitch: settingsDto.mobile?.allowConversationAccountSwitch ?? false,
                 multiAccountLoginAvailable: multiAccountAvailable,
                 providerCapabilities: providerCapabilities,
-                providerDisplayNames: providerDisplayNames
+                providerDisplayNames: providerDisplayNames,
+                providerAliases: providerAliases
             )
         }
     }
@@ -115,6 +139,7 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
         usageMeta: ProviderAccountUsageMetaDTO?,
         windows: [UsageLimitsDTO.Window],
         provider: AccountFailoverProvider,
+        providerAliases: [String: AccountFailoverProvider],
         accountId: String,
         authMode: String
     ) -> (remainingPercent: Int?, isLimited: Bool, resetsAt: String?, windows: [AccountQuotaWindowSummary], usageCheckedAt: String?) {
@@ -124,7 +149,7 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
         let formatter = ISO8601DateFormatter()
         let snapshotWindows = statusSnapshot?.windows ?? []
         let merged = snapshotWindows + windows.filter {
-            AccountFailoverProvider(wire: $0.provider) == provider
+            AccountFailoverProvider.resolve(wire: $0.provider, aliases: providerAliases) == provider
                 && ($0.accountId?.trimmingCharacters(in: .whitespacesAndNewlines) == accountId)
         }
         var seenWindowIds = Set<String>()

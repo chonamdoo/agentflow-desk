@@ -559,4 +559,239 @@ final class AccountFailoverSettingsTests: XCTestCase {
             }
         }
     }
+
+    func testLoadRoundtripDecodesSnapshotProvidersAliasesCapabilitiesAndMatchesUsage() async throws {
+        final class RoundtripURLProtocol: URLProtocol, @unchecked Sendable {
+            nonisolated(unsafe) static var handler: (@Sendable (URLRequest) -> (Int, String))?
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func stopLoading() {}
+            override func startLoading() {
+                guard let handler = Self.handler, let url = request.url else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+                    return
+                }
+                let (status, body) = handler(request)
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: status,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(body.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+        }
+        RoundtripURLProtocol.handler = { req in
+            switch req.url?.path {
+            case "/api/snapshot":
+                return (200, """
+                {
+                  "capabilities": {
+                    "schema": 1,
+                    "items": {
+                      "providers.multi_account_login": { "state": "available" }
+                    }
+                  },
+                  "settings": {
+                    "mobile": { "allowConversationAccountSwitch": true }
+                  },
+                  "providers": [
+                    {
+                      "id": "claude",
+                      "displayName": "Claude",
+                      "aliases": ["claude-code"],
+                      "capabilities": {
+                        "officialLogin": true,
+                        "identityVerification": true,
+                        "isolatedMultiProfile": true,
+                        "individualLogout": true,
+                        "concurrentMultiAccount": true
+                      }
+                    },
+                    {
+                      "id": "agy",
+                      "displayName": "Antigravity",
+                      "aliases": ["antigravity"],
+                      "capabilities": {
+                        "officialLogin": true
+                      }
+                    }
+                  ]
+                }
+                """)
+            case "/api/provider-accounts":
+                return (200, """
+                {
+                  "accounts": [
+                    {
+                      "id": "cc-1",
+                      "account": {
+                        "id": "cc-1",
+                        "providerKind": "claude-code",
+                        "label": "Work",
+                        "authMode": "subscription_cli",
+                        "enabled": true,
+                        "priority": 0,
+                        "defaultDisplayNumber": 1
+                      },
+                      "status": {
+                        "accountId": "cc-1",
+                        "verificationState": "verified",
+                        "isolationStatus": "isolated_verified"
+                      }
+                    },
+                    {
+                      "id": "ag-1",
+                      "account": {
+                        "id": "ag-1",
+                        "providerKind": "antigravity",
+                        "label": "Main",
+                        "authMode": "subscription_cli",
+                        "enabled": true,
+                        "priority": 0,
+                        "defaultDisplayNumber": 1
+                      },
+                      "status": {
+                        "accountId": "ag-1",
+                        "verificationState": "verified"
+                      }
+                    }
+                  ]
+                }
+                """)
+            case "/api/usage/limits":
+                return (200, """
+                {
+                  "windows": [
+                    {
+                      "windowId": "5h",
+                      "provider": "claude-code",
+                      "accountId": "cc-1",
+                      "label": "5h",
+                      "usedPercent": 35.0,
+                      "status": "ok"
+                    },
+                    {
+                      "windowId": "week",
+                      "provider": "antigravity",
+                      "accountId": "ag-1",
+                      "label": "weekly",
+                      "usedPercent": 100.0,
+                      "status": "limited"
+                    }
+                  ]
+                }
+                """)
+            default:
+                return (404, "{}")
+            }
+        }
+        defer { RoundtripURLProtocol.handler = nil }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [RoundtripURLProtocol.self]
+        let backend = SimulatedKeychainBackend()
+        let tokenStore = KeychainTokenStore(service: "app.agentflow.ios.roundtrip", ops: backend.makeOperations())
+        let apiClient = AgentFlowAPIClient(session: URLSession(configuration: config))
+        let profileStore = RemoteProfileStore(tokenStore: tokenStore, apiClient: apiClient)
+        let profile = RemoteHostProfile(
+            id: "host-rt",
+            label: "Roundtrip Desk",
+            baseURL: try XCTUnwrap(URL(string: "https://roundtrip.tail.ts.net")),
+            environmentId: "env-rt",
+            scope: .standard,
+            transport: nil
+        )
+        try await profileStore.saveProfile(profile, bearerToken: "tok-rt")
+        let repo = LiveAccountFailoverRepository(apiClient: apiClient, profileStore: profileStore)
+        let snapshot = try await repo.load()
+
+        XCTAssertEqual(snapshot.providerAliases["claude-code"], .claude)
+        XCTAssertEqual(snapshot.providerAliases["antigravity"], .agy)
+        XCTAssertEqual(snapshot.providerDisplayNames[.claude], "Claude")
+        XCTAssertEqual(snapshot.providerDisplayNames[.agy], "Antigravity")
+        XCTAssertTrue(snapshot.providerCapabilities[.claude]?.supportsMultiAccount == true)
+        XCTAssertFalse(snapshot.providerCapabilities[.agy]?.supportsMultiAccount == true)
+
+        let claudeAccount = try XCTUnwrap(snapshot.accounts.first { $0.id == "cc-1" })
+        XCTAssertEqual(claudeAccount.provider, .claude)
+        XCTAssertEqual(claudeAccount.resolvedProviderName, "Claude")
+        XCTAssertEqual(claudeAccount.remainingPercent, 65)
+        XCTAssertFalse(claudeAccount.isLimited)
+
+        let agyAccount = try XCTUnwrap(snapshot.accounts.first { $0.id == "ag-1" })
+        XCTAssertEqual(agyAccount.provider, .agy)
+        XCTAssertEqual(agyAccount.resolvedProviderName, "Antigravity")
+        XCTAssertEqual(agyAccount.remainingPercent, 0)
+        XCTAssertTrue(agyAccount.isLimited)
+
+        let reducer = AccountFailoverReducer()
+        let load = reducer.reduce(state: AccountFailoverState(), intent: .load)
+        let loaded = reducer.reduce(state: load.state, intent: .loaded(snapshot, generation: load.state.loadGeneration, startEpoch: 0)).state
+        XCTAssertEqual(loaded.settingsSlice.providerAliases["claude-code"], .claude)
+        XCTAssertEqual(loaded.settingsSlice.providerDisplayNames[.agy], "Antigravity")
+
+        let reset = reducer.reduce(state: loaded, intent: .resetForConnectionChange).state
+        XCTAssertTrue(reset.settingsSlice.providerAliases.isEmpty)
+        XCTAssertTrue(reset.settingsSlice.providerDisplayNames.isEmpty)
+
+        XCTAssertEqual(
+            AccountFailoverProvider.resolve(wire: "claude-code", aliases: snapshot.providerAliases),
+            .claude
+        )
+        XCTAssertEqual(
+            AccountFailoverProvider.resolve(wire: "custom-provider", aliases: snapshot.providerAliases)?.rawValue,
+            "custom-provider"
+        )
+    }
+
+    func testStarterIssuesClassifiesAccountConflict409ViaProviderAccountErrorClassifier() {
+        let codes = [
+            "account_identity_unverified",
+            "account_unavailable",
+            "account_login_required",
+            "account_switch_blocked",
+            "account_switch_new_session_required"
+        ]
+        for code in codes {
+            let reason = StarterIssuesDraftPolicy.classifyError(
+                .serverRefused(code: code, message: "raw-\(code)"),
+                forSend: true
+            )
+            XCTAssertEqual(reason, .hostModeBlocked(code: code))
+            let expected = ProviderAccountErrorClassifier.messageKo(statusCode: nil, code: code)
+            XCTAssertNotNil(expected)
+            XCTAssertEqual(reason.userFacingMessageKo, expected)
+            XCTAssertFalse(reason.userFacingMessageKo.contains("raw-\(code)"))
+        }
+    }
+
+    @MainActor
+    func testEmptyAccountsSectionDisplaysNoRegisteredAccountsMessage() {
+        #if os(macOS)
+        let emptySlice = AccountFailoverSettingsSlice(
+            isLoading: false,
+            errorMessage: nil,
+            slices: [],
+            allowConversationAccountSwitch: false,
+            multiAccountLoginAvailable: false,
+            selectedNewChatAccounts: [:]
+        )
+        let screen = HostedScreen(
+            AccountFailoverSectionView(
+                state: emptySlice,
+                hostName: "Mac Studio",
+                canSwitchConversationAccount: false,
+                onRetryLoad: {}
+            ),
+            colorScheme: .light,
+            width: 375,
+            height: 600
+        )
+        defer { screen.close() }
+        XCTAssertTrue(screen.texts().contains { $0.contains("등록된 계정이 없습니다") })
+        #endif
+    }
 }

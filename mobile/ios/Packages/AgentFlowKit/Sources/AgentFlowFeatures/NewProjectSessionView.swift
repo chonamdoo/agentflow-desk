@@ -633,6 +633,7 @@ public struct NewProjectSessionView: View {
     private let customClient: (any NewProjectSessionClient)?
     private let customRecallClient: (any ConversationRecallClientProtocol)?
     private let selectedNewChatAccounts: [AccountFailoverProvider: String]
+    private let providerAliases: [String: AccountFailoverProvider]
     private let onManageMemories: (() -> Void)?
     private let onCreatedSession: (ProjectSessionSummary) -> Void
     private let onOpenExistingSession: (String, String, String, String?) -> Void
@@ -655,6 +656,7 @@ public struct NewProjectSessionView: View {
         client: (any NewProjectSessionClient)? = nil,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
         selectedNewChatAccounts: [AccountFailoverProvider: String] = [:],
+        providerAliases: [String: AccountFailoverProvider] = [:],
         onManageMemories: (() -> Void)? = nil,
         onCreatedSession: @escaping (ProjectSessionSummary) -> Void,
         onOpenExistingSession: @escaping (String, String, String, String?) -> Void
@@ -668,6 +670,7 @@ public struct NewProjectSessionView: View {
         self.customClient = client
         self.customRecallClient = recallClient
         self.selectedNewChatAccounts = selectedNewChatAccounts
+        self.providerAliases = providerAliases
         self.onManageMemories = onManageMemories
         self.onCreatedSession = onCreatedSession
         self.onOpenExistingSession = onOpenExistingSession
@@ -1214,9 +1217,9 @@ public struct NewProjectSessionView: View {
                 guard connection.state.canEditWorkspace else { return (nil, nil) }
                 let project = projectsStore?.state.projects.first { $0.id == startProjectId }
                 if let rawProvider = project?.defaultProvider,
-                   let provider = AccountFailoverProvider(wire: rawProvider),
+                   let provider = AccountFailoverProvider.resolve(wire: rawProvider, aliases: providerAliases),
                    let accountId = selectedNewChatAccounts[provider] {
-                    return (rawProvider, accountId)
+                    return (provider.rawValue, accountId)
                 }
                 if project?.defaultProvider == nil,
                    selectedNewChatAccounts.count == 1,

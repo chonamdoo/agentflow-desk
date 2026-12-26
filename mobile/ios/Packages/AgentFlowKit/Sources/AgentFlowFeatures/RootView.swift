@@ -685,6 +685,7 @@ public struct RootView: View {
                 selectedNewChatAccounts: stores.connection.state.canEditWorkspace && stores.accountFailover.state.settingsSlice.allowConversationAccountSwitch
                     ? stores.accountFailover.state.settingsSlice.selectedNewChatAccounts
                     : [:],
+                providerAliases: stores.accountFailover.state.settingsSlice.providerAliases,
                 onManageMemories: { router.push(.settings) },
                 onCreatedSession: { created in
                     router.recordLastProjectSession(

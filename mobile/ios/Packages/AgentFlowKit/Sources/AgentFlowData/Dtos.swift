@@ -482,11 +482,19 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         public let items: [String: ItemDTO]?
     }
 
+    public struct ProviderDescriptorDTO: Decodable, Sendable {
+        public let id: String
+        public let displayName: String?
+        public let aliases: [String]?
+        public let capabilities: ProviderAccountCapabilities?
+    }
+
     public let projects: [ProjectDTO]?
     public let sessions: [SessionDTO]?
     public let af: AfStateDTO?
     public let settings: DeskSettingsDTO?
     public let capabilities: CapabilitiesEnvelopeDTO?
+    public let providers: [ProviderDescriptorDTO]?
 }
 
 public struct SessionItemDTO: Decodable, Sendable {
