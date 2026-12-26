@@ -390,6 +390,18 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertTrue(QuietHours(startMinute: 13 * 60, endMinute: 14 * 60).contains(at(13, 10), calendar: calendar))
     }
 
+    func testQuietHoursScheduleFormatsHHmmAndPreservesDisabledFlag() {
+        XCTAssertEqual(
+            QuietHours().schedule(timeZoneIdentifier: "Asia/Seoul"),
+            QuietHoursSchedule(enabled: true, start: "22:00", end: "07:00", timezone: "Asia/Seoul")
+        )
+        XCTAssertEqual(
+            QuietHours(isEnabled: false, startMinute: 9 * 60 + 5, endMinute: 18 * 60 + 30)
+                .schedule(timeZoneIdentifier: "America/New_York"),
+            QuietHoursSchedule(enabled: false, start: "09:05", end: "18:30", timezone: "America/New_York")
+        )
+    }
+
     // MARK: - GenUI submit
 
     func testGenUiSubmissionIsAcceptedOnlyWhenServerReturnsApproval() {

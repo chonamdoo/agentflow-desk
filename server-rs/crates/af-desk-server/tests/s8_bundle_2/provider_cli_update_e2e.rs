@@ -332,6 +332,11 @@ LIST_FAIL_FLAG="{list_fail_flag}"
 INSTALL_LOG="{install_log}"
 START_LOG="{start_log}"
 
+if [ "${{1:-}}" = "state-root" ]; then
+  printf '{{"resolved":"{state_root}","source":"env"}}\n'
+  exit 0
+fi
+
 if [ "${{1:-}}" = "host" ] && [ "${{2:-}}" = "id" ]; then
   printf '11111111-1111-4111-8111-111111111111\n'
   exit 0
@@ -365,6 +370,7 @@ exit 0
             list_fail_flag = list_fail_flag.display(),
             install_log = install_log.display(),
             start_log = start_log.display(),
+            state_root = state_dir.display(),
         );
         fs::write(&af_bin, script).expect("write fake af");
         fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake af");

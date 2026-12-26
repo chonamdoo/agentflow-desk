@@ -2073,6 +2073,26 @@ pub fn execute_steps(
     }
 }
 
+fn parse_expected_version(val: Option<&Value>) -> Result<Option<i64>, DbError> {
+    let Some(v) = val.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    v.as_i64()
+        .filter(|&n| n >= 1)
+        .map(Some)
+        .ok_or_else(|| bd("expectedVersion must be a positive integer"))
+}
+
+fn parse_expected_sha256(val: Option<&Value>) -> Result<Option<&str>, DbError> {
+    let Some(v) = val.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    v.as_str()
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .map(Some)
+        .ok_or_else(|| bd("expectedSha256 must be 64 lowercase hex characters"))
+}
+
 fn upsert_def_tx(
     conn: &Connection,
     bot_id: &str,
@@ -2082,6 +2102,14 @@ fn upsert_def_tx(
     invalidate_personal_definition: InvalidatePersonalDefinitionFn,
 ) -> Result<Value, DbError> {
     let obj = val.as_object().ok_or_else(|| bd("Body must be object"))?;
+    let (expected_ver, expected_sha) = if create {
+        (None, None)
+    } else {
+        (
+            parse_expected_version(obj.get("expectedVersion"))?,
+            parse_expected_sha256(obj.get("expectedSha256"))?,
+        )
+    };
     let wf_id = match wf_opt {
         Some(id) => id.to_string(),
         None => match obj.get("workflowId").filter(|v| !v.is_null()) {
@@ -2116,6 +2144,16 @@ fn upsert_def_tx(
                 let existing = get_def_json(tx, &bid, &wf_id)?;
                 let pv = existing["version"].as_i64().unwrap_or(1);
                 let ps = jstr(&existing, "definitionSha256").to_string();
+                if expected_ver.is_some_and(|v| v != pv)
+                    || expected_sha.is_some_and(|s| s != ps.as_str())
+                {
+                    return Err(cf(
+                        "workflow_definition_conflict",
+                        format!(
+                            "Workflow {wf_id} definition changed (currentVersion={pv}, currentSha256={ps}). Reload and try again."
+                        ),
+                    ));
+                }
                 (
                     Some(pv),
                     Some(ps),

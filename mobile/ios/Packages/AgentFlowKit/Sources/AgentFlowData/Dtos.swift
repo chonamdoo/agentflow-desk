@@ -358,9 +358,30 @@ public struct MobileDevicesDTO: Decodable, Sendable {
     public let push: Push?
 }
 
+public struct QuietHoursPayloadDTO: Encodable, Sendable, Equatable {
+    public let enabled: Bool
+    public let start: String
+    public let end: String
+    public let timezone: String
+
+    public init(_ schedule: QuietHoursSchedule) {
+        self.enabled = schedule.enabled
+        self.start = schedule.start
+        self.end = schedule.end
+        self.timezone = schedule.timezone
+    }
+}
+
 public struct PushTokenRequestDTO: Encodable, Sendable {
     public let platform: String
     public let token: String
+    public let quietHours: QuietHoursPayloadDTO?
+
+    public init(platform: String, token: String, quietHours: QuietHoursSchedule? = nil) {
+        self.platform = platform
+        self.token = token
+        self.quietHours = quietHours.map(QuietHoursPayloadDTO.init)
+    }
 }
 
 public struct PushTokenResponseDTO: Decodable, Sendable {

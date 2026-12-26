@@ -1646,8 +1646,8 @@ public struct RoomDetailView: View {
                 voiceButtonIdentifier: "room-composer-voice-mic",
                 onSubmit: {
                     guard canSendNow else { return }
-                    store.send(.sendMessage(now: Date()))
                     composerFocused = false
+                    store.send(.sendMessage(now: Date()))
                 }
             )
             .composerMaterialPicker(isPresented: $choosingMaterial, access: materialAccess)

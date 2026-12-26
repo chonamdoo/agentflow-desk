@@ -245,12 +245,12 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
         }
     }
 
-    public func registerApnsToken(_ tokenHex: String) async throws {
+    public func registerApnsToken(_ tokenHex: String, quietHours: QuietHoursSchedule? = nil) async throws {
         try await profileStore.executeIsolated { context in
             let response: PushTokenResponseDTO = try await apiClient.post(
                 baseURL: context.profile.baseURL,
                 path: "/api/mobile/push-token",
-                body: PushTokenRequestDTO(platform: "apns", token: tokenHex),
+                body: PushTokenRequestDTO(platform: "apns", token: tokenHex, quietHours: quietHours),
                 bearerToken: context.token
             )
             guard response.registered else {
