@@ -33,9 +33,11 @@ import {
 export { snapshotKey };
 
 export function useCachedProviders() {
+  const client = useClient();
+  const queryClient = useQueryClient();
   return useQuery({
-    queryKey: snapshotKey,
-    queryFn: skipToken,
+    ...snapshotQueryOptions(client, queryClient),
+    enabled: false,
     select: (s: Snapshot) => s.providers,
   }).data;
 }
