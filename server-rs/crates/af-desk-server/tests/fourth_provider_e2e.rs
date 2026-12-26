@@ -963,3 +963,153 @@ async fn d20_s3_synthetic_n_accounts_and_fail_closed_login() {
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&install.root);
 }
+
+#[test]
+fn fourth_provider_resolves_per_model_orchestration_through_registry_and_discovery() {
+    use af_desk_server::model_discovery::{
+        resolve_model_orchestration_for_entry, with_model_traits,
+    };
+    use af_desk_server::providers::synthetic::{
+        SYNTHETIC_LOCAL_MODEL_ID, SYNTHETIC_MODEL_ID, SYNTHETIC_SINGLE_MODEL_ID,
+        SYNTHETIC_SUBAGENT_MODEL_ID, SYNTHETIC_SWARM_MODEL_ID, SYNTHETIC_VERIFIED_CLI_VERSION,
+    };
+    use af_desk_server::providers::{
+        ModelOrchestrationQuery, ObservedNativeOrchestrationSignal, OrchestrationTransport,
+    };
+    use af_protocol::pm_delegation::{
+        ModelOrchestrationMode, OrchestrationCapability, OrchestrationEvidenceKind,
+    };
+
+    fn query<'a>(
+        model_id: &'a str,
+        cli_version: Option<&'a str>,
+        transport: OrchestrationTransport,
+        signal: ObservedNativeOrchestrationSignal,
+    ) -> ModelOrchestrationQuery<'a> {
+        ModelOrchestrationQuery {
+            model_id: Some(model_id),
+            resolved_model_id: None,
+            cli_version,
+            fingerprint_matched: true,
+            transport,
+            probe_ok: true,
+            observed_signal: signal,
+        }
+    }
+
+    let single = NEW.resolve_model_orchestration(&query(
+        SYNTHETIC_SINGLE_MODEL_ID,
+        Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+        OrchestrationTransport::StreamJson,
+        ObservedNativeOrchestrationSignal::None,
+    ));
+    assert_eq!(
+        single.mode,
+        ModelOrchestrationMode::SingleAgentHarnessEligible
+    );
+    assert_eq!(
+        single.evidence,
+        OrchestrationEvidenceKind::VerifiedDescriptor
+    );
+    assert!(single.allows_host_exclusive());
+    assert!(!single.allows_native_exclusive());
+
+    let swarm = NEW.resolve_model_orchestration(&query(
+        SYNTHETIC_SWARM_MODEL_ID,
+        Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+        OrchestrationTransport::StreamJson,
+        ObservedNativeOrchestrationSignal::None,
+    ));
+    assert_eq!(swarm.mode, ModelOrchestrationMode::NativeSwarm);
+    assert!(swarm.allows_native_exclusive());
+    assert!(!swarm.allows_host_exclusive());
+
+    let subagents = NEW.resolve_model_orchestration(&query(
+        SYNTHETIC_SUBAGENT_MODEL_ID,
+        Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+        OrchestrationTransport::StreamJson,
+        ObservedNativeOrchestrationSignal::None,
+    ));
+    assert_eq!(subagents.mode, ModelOrchestrationMode::NativeSubagents);
+    assert!(subagents.allows_host_exclusive());
+    assert!(!subagents.allows_native_exclusive());
+
+    for failing in [
+        query(
+            SYNTHETIC_MODEL_ID,
+            Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+            OrchestrationTransport::StreamJson,
+            ObservedNativeOrchestrationSignal::None,
+        ),
+        query(
+            "default",
+            Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+            OrchestrationTransport::StreamJson,
+            ObservedNativeOrchestrationSignal::None,
+        ),
+        query(
+            SYNTHETIC_SINGLE_MODEL_ID,
+            Some("9.9.9"),
+            OrchestrationTransport::StreamJson,
+            ObservedNativeOrchestrationSignal::None,
+        ),
+        query(
+            SYNTHETIC_SINGLE_MODEL_ID,
+            Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+            OrchestrationTransport::AcpStdio,
+            ObservedNativeOrchestrationSignal::None,
+        ),
+        query(
+            SYNTHETIC_SINGLE_MODEL_ID,
+            Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+            OrchestrationTransport::StreamJson,
+            ObservedNativeOrchestrationSignal::NativeSwarmObserved,
+        ),
+        query(
+            SYNTHETIC_SINGLE_MODEL_ID,
+            Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+            OrchestrationTransport::StreamJson,
+            ObservedNativeOrchestrationSignal::ProbeFailed,
+        ),
+    ] {
+        assert_eq!(
+            NEW.resolve_model_orchestration(&failing),
+            OrchestrationCapability::UNKNOWN_FAIL_CLOSED,
+            "{failing:?}"
+        );
+    }
+
+    assert_eq!(
+        SupportedProvider::SyntheticLocal.resolve_model_orchestration(&query(
+            SYNTHETIC_LOCAL_MODEL_ID,
+            Some(SYNTHETIC_VERIFIED_CLI_VERSION),
+            OrchestrationTransport::StreamJson,
+            ObservedNativeOrchestrationSignal::None,
+        )),
+        OrchestrationCapability::UNKNOWN_FAIL_CLOSED
+    );
+
+    let discovered = with_model_traits(
+        NEW,
+        vec![
+            json!({ "id": SYNTHETIC_SINGLE_MODEL_ID, "cliVersion": SYNTHETIC_VERIFIED_CLI_VERSION }),
+            json!({ "id": SYNTHETIC_SWARM_MODEL_ID, "cliVersion": SYNTHETIC_VERIFIED_CLI_VERSION }),
+            json!({ "id": SYNTHETIC_MODEL_ID, "cliVersion": SYNTHETIC_VERIFIED_CLI_VERSION }),
+        ],
+    );
+    let d0: OrchestrationCapability =
+        serde_json::from_value(discovered[0]["orchestration"].clone()).expect("single");
+    let d1: OrchestrationCapability =
+        serde_json::from_value(discovered[1]["orchestration"].clone()).expect("swarm");
+    let d2: OrchestrationCapability =
+        serde_json::from_value(discovered[2]["orchestration"].clone()).expect("unknown");
+    assert_eq!(d0.mode, ModelOrchestrationMode::SingleAgentHarnessEligible);
+    assert_eq!(d1.mode, ModelOrchestrationMode::NativeSwarm);
+    assert_eq!(d2, OrchestrationCapability::UNKNOWN_FAIL_CLOSED);
+
+    let entry_obj = discovered[0].as_object().expect("entry object");
+    assert_eq!(
+        resolve_model_orchestration_for_entry(NEW, entry_obj, false, true),
+        OrchestrationCapability::UNKNOWN_FAIL_CLOSED
+    );
+}

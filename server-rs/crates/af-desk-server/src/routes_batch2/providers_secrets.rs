@@ -2844,6 +2844,7 @@ async fn handle_get_updates(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         "canRollback": false,
         "warning": Value::Null,
         "cliUpdateSummary": cli_update_summary,
+        "checkConfigured": feed_configured,
     });
 
     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
