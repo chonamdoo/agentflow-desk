@@ -157,7 +157,35 @@ pub struct NaraSiftCard {
 }
 
 pub fn nara_sift(sift: NaraSiftCard, palette: &ThemePalette) -> Div {
-    render_card_shell(palette, false)
+    let lang = sift.lang;
+    let offline = sift.state == PartState::Offline;
+    let actions = div()
+        .flex()
+        .items_center()
+        .gap(px(space::S2U))
+        .child(render_action_button(
+            lang.text("확정", "Confirm"),
+            true,
+            offline,
+            palette,
+        ))
+        .child(render_action_button(
+            lang.text("보류", "Hold"),
+            false,
+            false,
+            palette,
+        ))
+        .into_any_element();
+    nara_sift_with_actions(sift, false, Some(actions), palette)
+}
+
+pub fn nara_sift_with_actions(
+    sift: NaraSiftCard,
+    focused: bool,
+    actions_slot: Option<AnyElement>,
+    palette: &ThemePalette,
+) -> Div {
+    let mut card = render_card_shell(palette, focused)
         .child(
             div()
                 .w_full()
@@ -167,6 +195,7 @@ pub fn nara_sift(sift: NaraSiftCard, palette: &ThemePalette) -> Div {
                 .gap(px(space::S2U))
                 .child(
                     div()
+                        .flex_1()
                         .min_w(px(nara_layout::ZERO_PX))
                         .truncate()
                         .text_size(px(type_scale::UI))
@@ -190,25 +219,11 @@ pub fn nara_sift(sift: NaraSiftCard, palette: &ThemePalette) -> Div {
                 } else {
                     sift.reason
                 }),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(space::S2U))
-                .child(render_action_button(
-                    sift.lang.text("확정", "Confirm"),
-                    true,
-                    sift.state == PartState::Offline,
-                    palette,
-                ))
-                .child(render_action_button(
-                    sift.lang.text("보류", "Hold"),
-                    false,
-                    false,
-                    palette,
-                )),
-        )
+        );
+    if let Some(slot) = actions_slot {
+        card = card.child(div().flex().items_center().gap(px(space::S2U)).child(slot));
+    }
+    card
 }
 
 pub struct NaraSentRow {
@@ -220,45 +235,69 @@ pub struct NaraSentRow {
 }
 
 pub fn nara_sent(sent: NaraSentRow, palette: &ThemePalette) -> Div {
-    render_card_shell(palette, false).child(
-        div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(space::S3U))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(nara_layout::ZERO_PX))
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S0_5U))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(type_scale::UI))
-                            .line_height(px(type_scale::LH_UI))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child(format!("{} · {}", sent.recipient, sent.delivery_status)),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(type_scale::XS2))
-                            .line_height(px(type_scale::LH_XS2))
-                            .text_color(rgb(palette.fg3))
-                            .child(sent.summary),
-                    ),
-            )
-            .child(render_action_button(
-                &sent.action_label,
-                false,
-                sent.state == PartState::Offline,
-                palette,
-            )),
-    )
+    let fallback = (!sent.action_label.trim().is_empty()).then(|| {
+        render_action_button(
+            &sent.action_label,
+            false,
+            sent.state == PartState::Offline,
+            palette,
+        )
+        .into_any_element()
+    });
+    nara_sent_with_actions(sent, None, false, fallback, palette)
+}
+
+pub fn nara_sent_with_actions(
+    sent: NaraSentRow,
+    blocked_reason: Option<String>,
+    focused: bool,
+    actions_slot: Option<AnyElement>,
+    palette: &ThemePalette,
+) -> Div {
+    let mut info = div()
+        .flex_1()
+        .min_w(px(nara_layout::ZERO_PX))
+        .flex()
+        .flex_col()
+        .gap(px(space::S0_5U))
+        .child(
+            div()
+                .truncate()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(format!("{} · {}", sent.recipient, sent.delivery_status)),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(sent.summary),
+        );
+    if let Some(reason) = blocked_reason.filter(|s| !s.trim().is_empty()) {
+        info = info.child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg4))
+                .child(reason),
+        );
+    }
+    let mut row = div()
+        .w_full()
+        .min_w(px(nara_layout::ZERO_PX))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S3U))
+        .child(info);
+    if let Some(slot) = actions_slot {
+        row = row.child(div().flex_shrink_0().child(slot));
+    }
+    render_card_shell(palette, focused).child(row)
 }
 
 pub struct NaraHistRow {
