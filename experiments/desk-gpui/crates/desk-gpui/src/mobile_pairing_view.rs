@@ -32,7 +32,7 @@ const QR_QUIET_MODULES: usize = 4;
 const ISSUANCE_QR_SIZE_PX: f32 = dim::legacy::D168;
 const EXPIRY_TICK_INTERVAL: Duration = Duration::from_secs(1);
 const ISSUED_PAIR_SCOPE: MobileScope = MobileScope::MobileStandard;
-const ISSUANCE_READY_BANNER: &str = "휴대폰 연결 QR을 발급했습니다. 제한 시간 안에 AgentFlow Mobile로 스캔하고, 휴대폰에 나온 코드가 대조 코드와 같은지 확인하세요.";
+const ISSUANCE_READY_BANNER: &str = "휴대폰 연결 QR을 발급했습니다. 제한 시간 안에 Nara로 스캔하고, 휴대폰에 나온 코드가 대조 코드와 같은지 확인하세요.";
 const ISSUANCE_EXPIRED_NOTICE: &str =
     "QR 유효 시간이 지났습니다. 'QR 다시 발급'을 눌러 새 QR을 만들어 주세요.";
 
@@ -1156,7 +1156,7 @@ impl IssuanceBuildError {
     fn message_ko(&self) -> String {
         match self {
             Self::MissingPairUri => {
-                "서버가 연결 링크를 보내지 않았습니다. Desk 서버를 최신 버전으로 업데이트한 뒤 QR을 다시 발급해 주세요."
+                "서버가 연결 링크를 보내지 않았습니다. Nara 서버를 최신 버전으로 업데이트한 뒤 QR을 다시 발급해 주세요."
                     .to_string()
             }
             Self::Qr(err) => format!("QR 코드 생성 실패: {err}"),
@@ -2344,7 +2344,9 @@ impl MobilePairingView {
                                 div()
                                     .text_size(px(type_scale::legacy::T11_5))
                                     .text_color(rgb(palette.fg3))
-                                    .child("일회용 페어링 코드를 발급해 AgentFlow Mobile 앱에서 즉시 연결합니다."),
+                                    .child(
+                                        "일회용 페어링 코드를 발급해 Nara 앱에서 즉시 연결합니다.",
+                                    ),
                             ),
                     )
                     .when(!is_remote, |row| {
@@ -2362,23 +2364,25 @@ impl MobilePairingView {
                                 .text_color(action_fg)
                                 .whitespace_nowrap()
                                 .when(!is_busy, |d| {
-                                    d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                                        if ts_enabled {
-                                            let req_gen = this.begin_local_pair_request(cx);
-                                            if let Some(cb) = on_issue_gen.as_ref() {
-                                                cb(ISSUED_PAIR_SCOPE, false, req_gen);
+                                    d.cursor_pointer().on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if ts_enabled {
+                                                let req_gen = this.begin_local_pair_request(cx);
+                                                if let Some(cb) = on_issue_gen.as_ref() {
+                                                    cb(ISSUED_PAIR_SCOPE, false, req_gen);
+                                                } else {
+                                                    on_issue(ISSUED_PAIR_SCOPE);
+                                                }
                                             } else {
-                                                on_issue(ISSUED_PAIR_SCOPE);
+                                                let req_gen = this.begin_tailscale_toggle(true, cx);
+                                                if let Some(cb) = on_toggle_ts_scoped.as_ref() {
+                                                    cb(true, ISSUED_PAIR_SCOPE, req_gen);
+                                                } else {
+                                                    on_toggle_ts(true);
+                                                }
                                             }
-                                        } else {
-                                            let req_gen = this.begin_tailscale_toggle(true, cx);
-                                            if let Some(cb) = on_toggle_ts_scoped.as_ref() {
-                                                cb(true, ISSUED_PAIR_SCOPE, req_gen);
-                                            } else {
-                                                on_toggle_ts(true);
-                                            }
-                                        }
-                                    }))
+                                        },
+                                    ))
                                 })
                                 .child(button_label),
                         )
@@ -3059,7 +3063,7 @@ impl MobilePairingView {
                         } else {
                             StatusTone::Idle
                         },
-                        description: "'Tailscale 켜기'를 누르면 https://*.ts.net 보안 QR 코드가 만들어집니다. 휴대폰의 AgentFlow 앱으로 스캔하세요.",
+                        description: "'Tailscale 켜기'를 누르면 https://*.ts.net 보안 QR 코드가 만들어집니다. 휴대폰의 Nara 앱으로 스캔하세요.",
                         actions: Vec::new(),
                     },
                     palette,
@@ -4162,8 +4166,8 @@ mod tests {
         assert!(not_enabled.contains("휴대폰 연결 켜고 QR 만들기"));
         assert!(!not_enabled.contains("tailscale_not_enabled"));
         assert_eq!(
-            format_pairing_issue_error_ko("Desk 서버에 연결되지 않았습니다."),
-            "Desk 서버에 연결되지 않았습니다."
+            format_pairing_issue_error_ko("Nara 서버에 연결되지 않았습니다."),
+            "Nara 서버에 연결되지 않았습니다."
         );
         let other = "http error 400: {\"error\":{\"code\":\"invalid_scope\",\"message\":\"bad\"}}";
         assert_eq!(format_pairing_issue_error_ko(other), other);

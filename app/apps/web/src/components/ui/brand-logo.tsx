@@ -51,7 +51,7 @@ export function BrandWordmark({
       )}
     >
       <BrandLogo size={size} variant={variant} />
-      <span>AgentFlow</span>
+      <span>Nara</span>
     </span>
   );
 }

@@ -1,5 +1,4 @@
 use crate::agy_sandbox_support::{AgyPmSandboxSupport, AgyPmSandboxUnsupportedReason};
-use crate::direct_api::DirectApiRuntime;
 
 use super::{
     Capability, ProbeCtx, Reason, Row, State, Verb, automations_power_gate, available, disabled,
@@ -521,26 +520,14 @@ pub(super) const ROWS: &[Row] = &[
     },
 ];
 
-fn direct_api_state(probe: &ProbeCtx<'_>, runtime: DirectApiRuntime) -> State {
+fn direct_api_state(
+    probe: &ProbeCtx<'_>,
+    impl_ready: bool,
+    pricing_ready: bool,
+    approved: bool,
+) -> State {
     let Some(data) = probe.direct_api_probe() else {
         return State::Unavailable(Reason::Disabled);
-    };
-    let (impl_ready, pricing_ready, approved) = match runtime {
-        DirectApiRuntime::AnthropicMessages => (
-            data.anthropic_impl_ready,
-            data.anthropic_pricing_ready,
-            data.anthropic_approved,
-        ),
-        DirectApiRuntime::OpenaiResponses => (
-            data.openai_impl_ready,
-            data.openai_pricing_ready,
-            data.openai_approved,
-        ),
-        DirectApiRuntime::GoogleGenerateContent => (
-            data.google_impl_ready,
-            data.google_pricing_ready,
-            data.google_approved,
-        ),
     };
     if !approved || !impl_ready || !pricing_ready {
         return State::Unavailable(Reason::Disabled);
@@ -552,15 +539,39 @@ fn direct_api_state(probe: &ProbeCtx<'_>, runtime: DirectApiRuntime) -> State {
 }
 
 fn anthropic_messages_state(probe: &ProbeCtx<'_>) -> State {
-    direct_api_state(probe, DirectApiRuntime::AnthropicMessages)
+    let Some(data) = probe.direct_api_probe() else {
+        return State::Unavailable(Reason::Disabled);
+    };
+    direct_api_state(
+        probe,
+        data.anthropic_impl_ready,
+        data.anthropic_pricing_ready,
+        data.anthropic_approved,
+    )
 }
 
 fn openai_responses_state(probe: &ProbeCtx<'_>) -> State {
-    direct_api_state(probe, DirectApiRuntime::OpenaiResponses)
+    let Some(data) = probe.direct_api_probe() else {
+        return State::Unavailable(Reason::Disabled);
+    };
+    direct_api_state(
+        probe,
+        data.openai_impl_ready,
+        data.openai_pricing_ready,
+        data.openai_approved,
+    )
 }
 
 fn google_generate_content_state(probe: &ProbeCtx<'_>) -> State {
-    direct_api_state(probe, DirectApiRuntime::GoogleGenerateContent)
+    let Some(data) = probe.direct_api_probe() else {
+        return State::Unavailable(Reason::Disabled);
+    };
+    direct_api_state(
+        probe,
+        data.google_impl_ready,
+        data.google_pricing_ready,
+        data.google_approved,
+    )
 }
 
 pub fn personal_reply_style_state(probe: &ProbeCtx<'_>) -> State {

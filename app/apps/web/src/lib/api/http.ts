@@ -238,7 +238,7 @@ export function createFetcher(
       });
     } catch (err) {
       if (signal?.aborted) throw err;
-      throw new ApiRequestError(0, "network", "Can't reach the AgentFlow server");
+      throw new ApiRequestError(0, "network", "Can't reach the Nara server");
     }
     if (
       !res.ok &&

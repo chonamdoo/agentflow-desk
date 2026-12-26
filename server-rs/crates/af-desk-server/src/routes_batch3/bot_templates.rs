@@ -200,7 +200,7 @@ fn require_local_owner(ctx: &Batch3Context<'_>) -> Result<(), Fail> {
     } else {
         Err(forb(
             "local_confirmation_required",
-            "Local Desk owner session required",
+            "Local Nara owner session required",
         ))
     }
 }

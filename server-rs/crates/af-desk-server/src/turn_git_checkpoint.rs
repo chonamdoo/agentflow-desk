@@ -42,9 +42,9 @@ pub(crate) async fn capture_git_checkpoint_for_turn(
         .ok()?;
     let tree = snapshot_tree(&top, &session.id).await.ok()?;
     let envs = [
-        ("GIT_AUTHOR_NAME", "AgentFlow"),
+        ("GIT_AUTHOR_NAME", "Nara"),
         ("GIT_AUTHOR_EMAIL", "codeden@localhost"),
-        ("GIT_COMMITTER_NAME", "AgentFlow"),
+        ("GIT_COMMITTER_NAME", "Nara"),
         ("GIT_COMMITTER_EMAIL", "codeden@localhost"),
     ];
     let mut chosen = None;
@@ -56,7 +56,7 @@ pub(crate) async fn capture_git_checkpoint_for_turn(
         }
         .or(git_resolve_commit(&top, "HEAD").await);
 
-        let mut msg = format!("AgentFlow checkpoint {index}\n\nSession: {}\n", session.id);
+        let mut msg = format!("Nara checkpoint {index}\n\nSession: {}\n", session.id);
         if let Some(tid) = turn_id {
             msg.push_str(&format!("Turn: {tid}\n"));
         }

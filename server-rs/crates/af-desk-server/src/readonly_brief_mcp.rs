@@ -2059,7 +2059,7 @@ impl ReadOnlyShared {
             },
             "serverInfo": {
                 "name": READONLY_BRIEF_SERVER_NAME,
-                "title": "AgentFlow Desk read-only project brief",
+                "title": "Nara read-only project brief",
                 "version": env!("CARGO_PKG_VERSION"),
             },
         })

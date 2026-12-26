@@ -119,7 +119,7 @@ pub(crate) fn check_estop(c: &Connection) -> Result<(), DbError> {
     if let Some(reason) = af_protocol::policy::stop_decision(&stop) {
         return Err(DbError::Forbidden {
             code: reason.as_str(),
-            message: "Desk E-STOP active".into(),
+            message: "Nara E-STOP active".into(),
         });
     }
     Ok(())

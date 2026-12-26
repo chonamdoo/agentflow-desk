@@ -556,7 +556,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     });
 
     expect(screen.getByTestId("desk-action-summary-card-appr-1").textContent).toContain(
-      "AgentFlow 검증 요약",
+      "Nara 검증 요약",
     );
     expect(screen.getByTestId("desk-action-summary-card-appr-1").textContent).not.toContain("Desk");
 
@@ -826,7 +826,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     expect(onTicketDispatched).toHaveBeenCalled();
   });
 
-  it("reports AgentFlow server unreachable copy without Desk branding when dispatch fails offline", async () => {
+  it("reports Nara server unreachable copy without Desk branding when dispatch fails offline", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
 
     renderWithClient(
@@ -853,7 +853,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     fireEvent.click(screen.getByRole("button", { name: "Take" }));
     await waitFor(() => {
       const errorEl = screen.getByTestId("bots-dispatch-error");
-      expect(errorEl.textContent).toBe("Failed to reach AgentFlow server");
+      expect(errorEl.textContent).toBe("Failed to reach Nara server");
       expect(errorEl.textContent).not.toContain("Desk");
     });
   });

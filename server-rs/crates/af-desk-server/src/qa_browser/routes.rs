@@ -13,7 +13,7 @@ use super::mobile::{
 pub use super::policy::{Viewport, browser_url};
 use super::session::{Assertions, Input, Key, Session};
 use super::{AllowedProjects, QaBrowserManager, QaError, QaResult, SessionHandle};
-use crate::capability_status::{Capability, Reason};
+use af_desk_core::capability_status::{Capability, Reason};
 
 pub async fn handle(
     method: &Method,

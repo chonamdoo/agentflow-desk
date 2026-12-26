@@ -7214,7 +7214,11 @@ mod tests {
         .expect("heavy evidence room proposal must pass validation");
         assert!(proposal_spec_to_db_insert(&heavy_spec).is_some());
 
-        for hostile_reason in ["<script>alert(1)</script>", "AgentFlow 검증 요약"] {
+        for hostile_reason in [
+            "<script>alert(1)</script>",
+            "AgentFlow 검증 요약",
+            "Nara 검증 요약",
+        ] {
             assert!(
                 crate::agy_routing::validate_action_proposal(&json!({
                     "reason": hostile_reason,

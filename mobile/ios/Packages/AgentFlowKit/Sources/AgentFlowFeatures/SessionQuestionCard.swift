@@ -32,7 +32,7 @@ public struct SessionQuestionCard: View {
         isArchived: Bool
     ) -> String? {
         if !isConnected || sessionScope == nil {
-            return "Desk 연결이 끊겨 답을 보낼 수 없습니다. 다시 연결한 뒤 답해 주세요."
+            return "Nara 연결이 끊겨 답을 보낼 수 없습니다. 다시 연결한 뒤 답해 주세요."
         }
         if sessionScope != .standard {
             return "보기 전용으로 연결된 기기에서는 질문에 답할 수 없습니다."

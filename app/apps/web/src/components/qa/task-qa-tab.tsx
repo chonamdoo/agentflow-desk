@@ -778,7 +778,7 @@ export function TaskQaTab({
               <div className="authority" data-testid="qa-draft-authority">
                 <div className="ah">
                   <ShieldCheck className="size-3.5 text-[var(--fg2)]" />
-                  <span>AGENTFLOW 검증 요약 · 승인하면 이 해시가 고정됩니다</span>
+                  <span>NARA 검증 요약 · 승인하면 이 해시가 고정됩니다</span>
                 </div>
                 <dl className="kv">
                   <dt>run</dt>

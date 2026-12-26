@@ -177,7 +177,7 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
     expect(banner.textContent).toContain(
       "원래 컴퓨터를 없애고, 그 컴퓨터의 GitHub 로그인과 Tailscale 연결도 끊으세요",
     );
-    expect(banner.textContent).toContain("AgentFlow 서버를 멈추고");
+    expect(banner.textContent).toContain("Nara 서버를 멈추고");
     expect(
       within(banner)
         .getAllByRole("listitem")
@@ -217,7 +217,7 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
 
     const banner = await screen.findByTestId("host-mode-banner");
     expect(banner.getAttribute("data-mode")).toBe("adopting");
-    expect(banner.textContent).toContain("AgentFlow 서버를 멈춘 채로");
+    expect(banner.textContent).toContain("Nara 서버를 멈춘 채로");
     expect(
       within(banner)
         .getAllByRole("listitem")

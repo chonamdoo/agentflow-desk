@@ -233,7 +233,7 @@ export function IncidentsPage() {
 
           <section className="space-y-2">
             <h2 className="caps px-1 text-3xs font-bold text-fg4">
-              Desk #77 화면 지연 진단 초안 ({overview?.diagnosticDrafts.length ?? 0})
+              Nara #77 화면 지연 진단 초안 ({overview?.diagnosticDrafts.length ?? 0})
             </h2>
             <div className="lst" data-testid="incidents-diagnostic-list">
               {overview?.diagnosticDrafts.length === 0 && (

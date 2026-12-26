@@ -849,8 +849,8 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
         }
         """
         let botDeskUsage = try JSONDecoder().decode(ComposerUsage.self, from: Data(botDeskJson.utf8))
-        XCTAssertEqual(botDeskUsage.compaction?.ownerLabelKo, "Desk 직접 관리")
-        XCTAssertEqual(botDeskUsage.compaction?.sourceLabelKo, "Desk 직접 요약 (최근 20개)")
+        XCTAssertEqual(botDeskUsage.compaction?.ownerLabelKo, "Nara 직접 관리")
+        XCTAssertEqual(botDeskUsage.compaction?.sourceLabelKo, "Nara 직접 요약 (최근 20개)")
         XCTAssertEqual(botDeskUsage.compaction?.deskCompactCount, 2)
         XCTAssertEqual(botDeskUsage.compaction?.providerCompactCount, 1)
         XCTAssertEqual(botDeskUsage.compaction?.countStatus, "exact")

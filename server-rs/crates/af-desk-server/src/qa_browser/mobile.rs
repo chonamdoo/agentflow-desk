@@ -1,6 +1,4 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::env;
-use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Mutex as StdMutex, OnceLock};
@@ -17,7 +15,9 @@ use super::png_diff::{DEFAULT_PIXEL_THRESHOLD, compare_pngs};
 use super::policy::PNG_MAGIC;
 use super::process::PrivateDirectory;
 use super::{QaError, QaResult};
-use crate::capability_status::{Capability, Reason};
+use af_desk_core::capability_status::{Capability, Reason};
+use af_desk_core::qa_tooling::tool_path;
+pub use af_desk_core::qa_tooling::{device_tooling_present, ios_input_tooling_present};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const AXE_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1564,7 +1564,7 @@ async fn boot_ios_simulator(udid: &str) -> QaResult<()> {
 async fn boot_android_avd(avd: &str) -> QaResult<()> {
     let executable = tool_path("emulator");
     let mut cmd = Command::new(executable);
-    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    af_desk_core::publish_credential::strip_publish_credential_env(&mut cmd);
     cmd.args(["-avd", avd])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1800,8 +1800,8 @@ async fn axe_tool_capture(args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<(
         )));
     }
     let mut cmd = Command::new(executable);
-    crate::publish_credential::strip_publish_credential_env(&mut cmd);
-    cmd.env_remove(crate::config::TOKEN_ENV_VAR);
+    af_desk_core::publish_credential::strip_publish_credential_env(&mut cmd);
+    cmd.env_remove(af_desk_core::config::TOKEN_ENV_VAR);
     cmd.args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1857,7 +1857,7 @@ fn now_ms() -> i64 {
 async fn tool_output(program: &str, args: &[&str]) -> QaResult<std::process::Output> {
     let executable = tool_path(program);
     let mut cmd = Command::new(executable);
-    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    af_desk_core::publish_credential::strip_publish_credential_env(&mut cmd);
     tokio::time::timeout(
         COMMAND_TIMEOUT,
         cmd.args(args)
@@ -1886,61 +1886,6 @@ async fn tool(program: &str, args: &[&str]) -> QaResult<Vec<u8>> {
         return Err(QaError::browser("Mobile device command failed"));
     }
     Ok(output.stdout)
-}
-
-pub fn device_tooling_present() -> bool {
-    ["adb", "xcrun"]
-        .into_iter()
-        .any(|program| tool_path(program).is_file())
-}
-
-pub fn ios_input_tooling_present() -> bool {
-    cfg!(target_os = "macos") && tool_path("axe").is_file()
-}
-
-fn tool_path(program: &str) -> PathBuf {
-    let on_path = env::var_os("PATH").and_then(|path| {
-        env::split_paths(&path)
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(program))
-            .find(|path| path.is_file())
-    });
-    if program == "axe" {
-        return on_path
-            .or_else(|| {
-                let disable_host =
-                    env::var_os("AFDESK_DISABLE_HOST_AXE").as_deref() == Some(OsStr::new("1"));
-                if !cfg!(target_os = "macos") || disable_host {
-                    return None;
-                }
-                ["/opt/homebrew/bin/axe", "/usr/local/bin/axe"]
-                    .into_iter()
-                    .map(PathBuf::from)
-                    .find(|path| path.is_file())
-            })
-            .unwrap_or_else(|| PathBuf::from(program));
-    }
-    let sdk_tool = match program {
-        "adb" => "platform-tools/adb",
-        "emulator" => "emulator/emulator",
-        _ => return on_path.unwrap_or_else(|| PathBuf::from(program)),
-    };
-    on_path
-        .or_else(|| {
-            let configured = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
-                .into_iter()
-                .filter_map(env::var_os)
-                .map(PathBuf::from);
-            let defaults = env::home_dir()
-                .into_iter()
-                .flat_map(|home| [home.join("Library/Android/sdk"), home.join("Android/Sdk")]);
-            configured
-                .chain(defaults)
-                .filter(|dir| dir.is_absolute())
-                .map(|dir| dir.join(sdk_tool))
-                .find(|path| path.is_file())
-        })
-        .unwrap_or_else(|| PathBuf::from(program))
 }
 
 #[cfg(test)]

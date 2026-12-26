@@ -255,115 +255,110 @@ exports.chromium = {
           async newPage() {
             let html = ''
             let searchVal = ''
-            let offline = true
-            let receiptCount = 0
-            let draft = '@PR 리뷰 재연결 테스트 결과를 정리해 줘.'
+            let offline = false
+            let messageCount = 0
+            let draft = ''
             const listeners = []
             const timeoutError = name => Object.assign(new Error('Timeout exceeded: ' + name), { name: 'TimeoutError' })
-            const frame = {
-              locator(sel) {
-                if (sel === '.path-send') return {
-                  async waitFor() {},
-                  async isDisabled() { return offline && !html.includes('OFFLINE_GUARD_BROKEN') },
-                  async isEnabled() { return !offline || html.includes('OFFLINE_GUARD_BROKEN') }
-                }
-                if (sel === '.path-notice') return {
-                  getByRole() {
-                    return {
-                      async waitFor() { if (!offline) throw timeoutError('reconnect') },
-                      async click() { if (!offline) throw timeoutError('reconnect'); offline = false }
-                    }
-                  }
-                }
-                if (sel === '.path-notice [data-path="send"]') {
-                  const available = () => !offline && draft.length > 0 && !html.includes('RECONNECT_CONTROL_MISSING')
-                  return {
-                    async waitFor() { if (!available()) throw timeoutError('notice-send') },
-                    async click() { if (!available()) throw timeoutError('notice-send'); receiptCount++; draft = '' }
-                  }
-                }
-                return { async waitFor() {}, async click() {}, async count() { return 0 } }
-              },
-              getByRole(role) {
-                if (role === 'textbox') return {
-                  async waitFor() {},
-                  async press(key) {
-                    if (key === 'Enter') {
-                      if (!offline || html.includes('OFFLINE_GUARD_BROKEN')) {
-                        receiptCount++
-                        draft = ''
-                      } else if (html.includes('OFFLINE_ASYNC_BROKEN')) {
-                        setTimeout(() => { receiptCount++; draft = '' }, 40)
-                      }
-                    }
-                  },
-                  async inputValue() { return draft }
-                }
-                if (role === 'log') return {
-                  getByText() {
-                    return {
-                      async count() { return receiptCount },
-                      first() { return { async waitFor() { if (receiptCount < 1) throw timeoutError('receipt') } } }
-                    }
-                  }
-                }
-                return {}
-              }
-            }
-            return {
+            const page = {
               on(event, fn) { if (event === 'pageerror') listeners.push(fn) },
               async goto(url) {
                 html = fs.readFileSync(fileURLToPath(url.split('?')[0]), 'utf8')
-                offline = true
-                receiptCount = 0
-                draft = '@PR 리뷰 재연결 테스트 결과를 정리해 줘.'
-                if (/\bPAGE_ERROR\b/.test(html)) for (const fn of listeners) fn(new Error('page_boom'))
+                offline = url.includes('cd=off')
+                messageCount = 0
+                draft = ''
+                if (/\\bPAGE_ERROR\\b/.test(html)) for (const fn of listeners) fn(new Error('page_boom'))
               },
               async close() {},
               locator(sel) {
-                if (sel === '#app') return { async isVisible() { return !html.includes('RENDER_BROKEN') } }
-                if (sel === 'h1') return { first() { return { async textContent() { return html.includes('RENDER_BROKEN') ? '' : '홈' } } } }
-                if (sel === '#viewport iframe') return { async count() { return html.includes('RENDER_BROKEN') ? 0 : 1 } }
-                if (sel === '#search') return {
+                if (sel === '#tools') return { async isVisible() { return !html.includes('RENDER_BROKEN') } }
+                if (sel === '#stage .f') return { async isVisible() { return !html.includes('RENDER_BROKEN') } }
+                if (sel === '#stage h1') return { first() { return { async textContent() { return html.includes('RENDER_BROKEN') ? '' : '홈' } } } }
+                if (sel === '#tools [data-t^="tab:"]') return { async count() { return html.includes('RENDER_BROKEN') ? 0 : 7 } }
+                if (sel === '#tools [data-t="tab:fn"]' || sel === '[data-t="tab:fn"]') return {
+                  async waitFor() {},
+                  async click() {}
+                }
+                if (sel === '#stage .offl') return { async waitFor() { if (!offline) throw timeoutError('offl') } }
+                if (sel === '#stage [data-a="send"]') return {
+                  async waitFor() {},
+                  async isDisabled() { return offline && !html.includes('OFFLINE_GUARD_BROKEN') },
+                  async isEnabled() { return !offline || html.includes('OFFLINE_GUARD_BROKEN') },
+                  async click() {
+                    if (offline && !html.includes('OFFLINE_GUARD_BROKEN')) throw timeoutError('send-disabled')
+                    if (!draft.length || html.includes('RECONNECT_CONTROL_MISSING')) throw timeoutError('send-missing')
+                    messageCount++
+                    draft = ''
+                  }
+                }
+                if (sel === '#tools [data-t="cd:"]') return {
+                  async waitFor() { if (!offline) throw timeoutError('reconnect') },
+                  async click() { if (!offline) throw timeoutError('reconnect'); offline = false }
+                }
+                if (sel === '#msg') return {
+                  async waitFor() {},
+                  async fill(v) { draft = v },
+                  async inputValue() { return draft },
+                  async press(key) {
+                    if (key === 'Enter') {
+                      if (!offline || html.includes('OFFLINE_GUARD_BROKEN')) {
+                        messageCount++
+                        draft = ''
+                      } else if (html.includes('OFFLINE_ASYNC_BROKEN')) {
+                        setTimeout(() => { messageCount++; draft = '' }, 40)
+                      }
+                    }
+                  }
+                }
+                if (sel === '#log p.me') return { async count() { return messageCount } }
+                if (sel === '#fq') return {
                   async waitFor() {},
                   async fill(v) {
+                    const prev = searchVal
                     searchVal = v
-                    if (v === 'd-start' && html.includes('SEARCH_INPUT_PAGE_ERROR')) {
+                    if (v === '예약' && html.includes('SEARCH_INPUT_PAGE_ERROR')) {
                       for (const fn of listeners) fn(new Error('search_input_boom'))
+                    }
+                    if (prev === '__qa_nonexistent_screen_2257__' && v === '' && html.includes('SEARCH_CLEAR_PAGE_ERROR')) {
+                      for (const fn of listeners) fn(new Error('search_clear_boom'))
                     }
                   },
                   async inputValue() { return searchVal }
                 }
-                if (sel === '#links [data-go]') return {
-                  first() { return { async waitFor() {} } },
+                if (sel === '#fnd button.lk') return {
                   async count() {
                     if (searchVal === '__qa_nonexistent_screen_2257__') return html.includes('SEARCH_NEGATIVE_BROKEN') ? 1 : 0
                     return 3
                   }
                 }
-                if (sel === '#links [data-go="d-start"]') return {
-                  async waitFor() { if (searchVal !== 'd-start' || html.includes('SEARCH_WRONG_MATCH')) throw timeoutError('d-start') },
-                  async isVisible() { return searchVal === 'd-start' && !html.includes('SEARCH_WRONG_MATCH') },
-                  async click() { if (searchVal !== 'd-start' || html.includes('SEARCH_WRONG_MATCH')) throw timeoutError('d-start') }
+                if (sel === '#fnd b.num') return {
+                  async textContent() {
+                    if (searchVal === '__qa_nonexistent_screen_2257__' && !html.includes('SEARCH_NEGATIVE_BROKEN')) return '0개'
+                    return '3개'
+                  }
                 }
-                if (sel === '#links [data-act="clear"]') {
-                  const visible = () => searchVal === '__qa_nonexistent_screen_2257__' && !html.includes('SEARCH_NEGATIVE_BROKEN')
-                  return {
-                    async waitFor() { if (!visible()) throw timeoutError('clear') },
-                    async isVisible() { return visible() },
-                    async click() {
-                      if (!visible()) throw timeoutError('clear')
-                      searchVal = ''
-                      if (html.includes('SEARCH_CLEAR_PAGE_ERROR')) {
-                        for (const fn of listeners) fn(new Error('search_clear_boom'))
+                if (sel === '#fnd tr') return {
+                  filter({ hasText }) {
+                    return {
+                      locator() {
+                        return {
+                          first() {
+                            const hit = hasText === '예약' && searchVal === '예약' && !html.includes('SEARCH_WRONG_MATCH')
+                            return {
+                              async waitFor() { if (!hit) throw timeoutError('hit') },
+                              async isVisible() { return hit },
+                              async click() { if (!hit) throw timeoutError('hit') }
+                            }
+                          }
+                        }
                       }
                     }
                   }
                 }
                 return { async count() { return 0 }, async isVisible() { return false } }
-              },
-              frameLocator() { return frame }
+              }
             }
+            return page
           }
         }
       },
@@ -550,9 +545,9 @@ process.exit(mode === 'exit1_all_passed' || failed > 0 ? 1 : 0)
 
 test('design preview runs browser input and negative control probes and fails on defects',t=>{
   const {cwd,evidence,commit,run}=setup(t)
-  const setupBase=seedWebBase(commit,{'design/ui/agentflow/index.html':'<html><body>base</body></html>\n'})
+  const setupBase=seedWebBase(commit,{'docs/design/nara/index.html':'<html><body>base</body></html>\n'})
   installFakeWebRuntime(cwd)
-  const head=commit('design/ui/agentflow/index.html','<html><body>ok</body></html>\n')
+  const head=commit('docs/design/nara/index.html','<html><body>ok</body></html>\n')
   const pass=run(head,{base:setupBase})
   assert.equal(pass.status,0,JSON.stringify(pass.result?.reasons))
   assert.deepEqual([pass.result.state,pass.result.selected,pass.result.targets],['passed',['focused','pair'],['design-preview']])
@@ -567,7 +562,7 @@ test('design preview runs browser input and negative control probes and fails on
   }
   const expectedDesignChecks = { render: 1, search_input: 1, search_negative: 1, offline_negative: 1, reconnect_send: 1 }
 
-  const brokenOffline=commit('design/ui/agentflow/index.html','<html><body>OFFLINE_GUARD_BROKEN</body></html>\n')
+  const brokenOffline=commit('docs/design/nara/index.html','<html><body>OFFLINE_GUARD_BROKEN</body></html>\n')
   const failedOffline=run(brokenOffline,{base:setupBase})
   assert.equal(failedOffline.status,1)
   assert.equal(failedOffline.result.state,'held')
@@ -579,7 +574,7 @@ test('design preview runs browser input and negative control probes and fails on
   assert.deepEqual(offlineFocused.failures,[{rule:'offline_negative',kind:'offline_guard_failed'}])
   assert.deepEqual(offlineFocused.reports.normal.checks,expectedDesignChecks)
 
-  const missingReconnect=commit('design/ui/agentflow/index.html','<html><body>RECONNECT_CONTROL_MISSING</body></html>\n')
+  const missingReconnect=commit('docs/design/nara/index.html','<html><body>RECONNECT_CONTROL_MISSING</body></html>\n')
   const failedReconnect=run(missingReconnect,{base:setupBase})
   assert.equal(failedReconnect.status,1)
   assert.equal(failedReconnect.result.state,'held')
@@ -590,14 +585,14 @@ test('design preview runs browser input and negative control probes and fails on
   assert.deepEqual(reconnectFocused.failures,[{rule:'reconnect_send',kind:'reconnect_send_failed'}])
   assert.deepEqual(reconnectFocused.reports.normal.checks,expectedDesignChecks)
 
-  const brokenSearch=commit('design/ui/agentflow/index.html','<html><body>SEARCH_NEGATIVE_BROKEN</body></html>\n')
+  const brokenSearch=commit('docs/design/nara/index.html','<html><body>SEARCH_NEGATIVE_BROKEN</body></html>\n')
   const failedSearch=run(brokenSearch,{base:setupBase})
   assert.equal(failedSearch.status,1)
   assert.equal(failedSearch.result.state,'held')
   assert.ok(failedSearch.result.reasons.includes('failed:focused'))
   assert.ok(failedSearch.result.reasons.includes('failed:pair'))
 
-  const restored=commit('design/ui/agentflow/index.html','<html><body>restored</body></html>\n')
+  const restored=commit('docs/design/nara/index.html','<html><body>restored</body></html>\n')
   const repass=run(restored,{base:setupBase})
   assert.equal(repass.status,0,JSON.stringify(repass.result?.reasons))
   assert.equal(repass.result.state,'passed')
@@ -646,9 +641,9 @@ test('mixed PM composer and unsupported paths run covered probes while staying h
 
 test('wrong revision never executes probes or reuses prior SHA results',t=>{
   const {cwd,evidence,commit,run}=setup(t)
-  const setupBase=seedWebBase(commit,{'design/ui/agentflow/index.html':'<html><body>base</body></html>\n'})
+  const setupBase=seedWebBase(commit,{'docs/design/nara/index.html':'<html><body>base</body></html>\n'})
   installFakeWebRuntime(cwd)
-  const head1=commit('design/ui/agentflow/index.html','<html><body>v1</body></html>\n')
+  const head1=commit('docs/design/nara/index.html','<html><body>v1</body></html>\n')
   commit('README.md','later\n')
   const {status,result}=run(head1,{base:setupBase})
   assert.equal(status,1)
@@ -660,9 +655,9 @@ test('wrong revision never executes probes or reuses prior SHA results',t=>{
 
 test('global selector hold still blocks execution even when another path is covered',t=>{
   const {cwd,evidence,commit,run}=setup(t)
-  const setupBase=seedWebBase(commit,{'design/ui/agentflow/index.html':'<html><body>base</body></html>\n'})
+  const setupBase=seedWebBase(commit,{'docs/design/nara/index.html':'<html><body>base</body></html>\n'})
   installFakeWebRuntime(cwd)
-  commit('design/ui/agentflow/index.html','<html><body>ok</body></html>\n')
+  commit('docs/design/nara/index.html','<html><body>ok</body></html>\n')
   const head=commit('unknown.bin','raw\n')
   const {status,result}=run(head,{base:setupBase})
   assert.equal(status,1)
@@ -842,7 +837,7 @@ test('playwright probe builds fresh isolated dist with CI=1 without touching use
 
 test('design preview catches async offline leak, wrong positive match, and search or clear page errors',t=>{
   const {cwd,evidence,commit,run}=setup(t)
-  const setupBase=seedWebBase(commit,{'design/ui/agentflow/index.html':'<html><body>base</body></html>\n'})
+  const setupBase=seedWebBase(commit,{'docs/design/nara/index.html':'<html><body>base</body></html>\n'})
   installFakeWebRuntime(cwd)
   const readFocusedResult=runResult=>{
     const report=JSON.parse(readFileSync(runResult.report.path,'utf8'))
@@ -850,28 +845,28 @@ test('design preview catches async offline leak, wrong positive match, and searc
     return JSON.parse(readFileSync(join(evidence,focused.artifact.path),'utf8')).results[0]
   }
 
-  const asyncOffline=commit('design/ui/agentflow/index.html','<html><body>OFFLINE_ASYNC_BROKEN</body></html>\n')
+  const asyncOffline=commit('docs/design/nara/index.html','<html><body>OFFLINE_ASYNC_BROKEN</body></html>\n')
   const asyncRes=run(asyncOffline,{base:setupBase})
   assert.equal(asyncRes.status,1)
   assert.equal(asyncRes.result.state,'held')
   assert.ok(asyncRes.result.reasons.includes('failed:focused'))
   assert.deepEqual(readFocusedResult(asyncRes.result).failures,[{rule:'offline_negative',kind:'offline_guard_failed'}])
 
-  const wrongMatch=commit('design/ui/agentflow/index.html','<html><body>SEARCH_WRONG_MATCH</body></html>\n')
+  const wrongMatch=commit('docs/design/nara/index.html','<html><body>SEARCH_WRONG_MATCH</body></html>\n')
   const wrongMatchRes=run(wrongMatch,{base:setupBase})
   assert.equal(wrongMatchRes.status,1)
   assert.equal(wrongMatchRes.result.state,'held')
   assert.ok(wrongMatchRes.result.reasons.includes('failed:pair'))
   assert.ok(wrongMatchRes.result.reasons.includes('failed:focused'))
 
-  const searchInputErr=commit('design/ui/agentflow/index.html','<html><body>SEARCH_INPUT_PAGE_ERROR</body></html>\n')
+  const searchInputErr=commit('docs/design/nara/index.html','<html><body>SEARCH_INPUT_PAGE_ERROR</body></html>\n')
   const searchInputRes=run(searchInputErr,{base:setupBase})
   assert.equal(searchInputRes.status,1)
   assert.equal(searchInputRes.result.state,'held')
   assert.ok(searchInputRes.result.reasons.includes('failed:focused'))
   assert.deepEqual(readFocusedResult(searchInputRes.result).failures,[{rule:'search_input',kind:'search_input_failed'}])
 
-  const searchClearErr=commit('design/ui/agentflow/index.html','<html><body>SEARCH_CLEAR_PAGE_ERROR</body></html>\n')
+  const searchClearErr=commit('docs/design/nara/index.html','<html><body>SEARCH_CLEAR_PAGE_ERROR</body></html>\n')
   const searchClearRes=run(searchClearErr,{base:setupBase})
   assert.equal(searchClearRes.status,1)
   assert.equal(searchClearRes.result.state,'held')
@@ -907,4 +902,20 @@ test('bounded concurrency and same-turn duplicate suppression work on real produ
     const invalid=call([...args(head),'--concurrency',bad])
     assert.deepEqual([invalid.status,invalid.stderr.trim()],[2,'invalid_concurrency'])
   }
+})
+
+test('modifying only docs/design/nara/app.js selects design-preview and runs focused and pair probes',t=>{
+  const {cwd,evidence,commit,run}=setup(t)
+  const setupBase=seedWebBase(commit,{
+    'docs/design/nara/index.html':'<html><body>base</body></html>\n',
+    'docs/design/nara/app.js':'const state = 0\n'
+  })
+  installFakeWebRuntime(cwd)
+  const head=commit('docs/design/nara/app.js','const state = 1\n')
+  const pass=run(head,{base:setupBase})
+  assert.equal(pass.status,0,JSON.stringify(pass.result?.reasons))
+  assert.deepEqual([pass.result.state,pass.result.selected,pass.result.targets],['passed',['focused','pair'],['design-preview']])
+  assert.deepEqual([pass.result.metrics.selected,pass.result.metrics.started,pass.result.metrics.passed,pass.result.metrics.missing],[2,2,2,0])
+  assert.ok(pass.result.metrics.executed>=8)
+  assert.equal(probeFolders(evidence).length,2)
 })

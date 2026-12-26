@@ -70,9 +70,9 @@ version = "0.1.0"
 dependencies = [
  "af-desk-db",
  "af-desk-factory",
+ "af-desk-qa-browser",
  "af-protocol",
  "af-redact",
- "af-skill-bundle",
  "bytes",
  "chrono",
  "chrono-tz",
@@ -82,7 +82,6 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "sha2",
  "tokio",
  "url",
  "uuid",
@@ -94,8 +93,6 @@ version = "0.1.0"
 dependencies = [
  "af-adr-lint",
  "af-desk-db",
- "af-journey-runner",
- "af-policy",
  "af-protocol",
  "af-redact",
  "af-vault",
@@ -111,14 +108,12 @@ dependencies = [
  "icu_properties",
  "libc",
  "mime_guess",
- "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "subtle",
  "thiserror",
  "tokio",
- "tokio-tungstenite",
  "url",
  "uuid",
 ]
@@ -139,6 +134,25 @@ dependencies = [
  "sha2",
  "thiserror",
  "uuid",
+]
+
+[[package]]
+name = "af-desk-direct-api"
+version = "0.1.0"
+dependencies = [
+ "af-desk-core",
+ "af-desk-db",
+ "af-policy",
+ "af-vault",
+ "bytes",
+ "chrono",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -199,6 +213,23 @@ dependencies = [
  "subtle",
  "thiserror",
  "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "af-desk-qa-browser"
+version = "0.1.0"
+dependencies = [
+ "af-desk-core",
+ "af-journey-runner",
+ "af-redact",
+ "futures-util",
+ "hyper",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
  "url",
  "uuid",
 ]
@@ -271,7 +302,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "icu_properties",
- "idna",
  "libc",
  "mime_guess",
  "pty-process",
@@ -292,6 +322,7 @@ name = "af-desk-sessions"
 version = "0.1.0"
 dependencies = [
  "af-desk-db",
+ "af-desk-direct-api",
  "af-desk-providers",
  "af-factory-core",
  "af-journey-runner",
@@ -413,7 +444,6 @@ dependencies = [
  "hyper-util",
  "serde",
  "serde_json",
- "sha2",
  "thiserror",
  "tokio",
  "url",
@@ -424,7 +454,6 @@ dependencies = [
 name = "af-redact"
 version = "0.1.0"
 dependencies = [
- "bytes",
  "http",
  "serde_json",
  "sha2",

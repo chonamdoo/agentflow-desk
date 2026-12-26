@@ -12,12 +12,13 @@ path = "../af-desk-server/src/sessions_root.rs"
 workspace = true
 
 [features]
-test-support = ["af-desk-providers/test-support"]
+test-support = ["af-desk-providers/test-support", "af-desk-direct-api/test-support"]
 synthetic-provider = ["af-desk-db/synthetic-provider", "af-protocol/synthetic-provider", "af-desk-providers/synthetic-provider"]
 skills-sync = ["af-desk-providers/skills-sync"]
 
 [dependencies]
 af-desk-providers = { path = "../af-desk-providers" }
+af-desk-direct-api = { path = "../af-desk-direct-api" }
 af-journey-runner = { path = "../af-journey-runner" }
 af-policy = { path = "../af-policy" }
 af-desk-db = { path = "../af-desk-db" }
@@ -46,5 +47,6 @@ uuid = { version = "1", features = ["v4", "v5"] }
 
 [dev-dependencies]
 af-desk-providers = { path = "../af-desk-providers", features = ["test-support"] }
+af-desk-direct-api = { path = "../af-desk-direct-api", features = ["test-support"] }
 af-desk-db = { path = "../af-desk-db", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }

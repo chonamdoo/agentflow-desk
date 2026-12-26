@@ -122,7 +122,7 @@ internal fun LazyListScope.channelPairingsItems(
     item(key = "channel-pairings-mac-notice") {
         NoticeBox(
             title = "승인과 관리는 Mac에서 진행하세요",
-            body = "이 기기에서는 상태만 확인할 수 있습니다. 페어링 승인, 새 요청, 연결 해제는 연결된 Mac의 AgentFlow에서 직접 처리하세요.",
+            body = "이 기기에서는 상태만 확인할 수 있습니다. 페어링 승인, 새 요청, 연결 해제는 연결된 Mac의 Nara에서 직접 처리하세요.",
             icon = DsIcons.Lock,
             modifier = Modifier.testTag("channel-pairings-mac-notice"),
         )
@@ -166,7 +166,7 @@ internal fun LazyListScope.channelPairingsItems(
                 item(key = "channel-pairings-empty") {
                     NoticeBox(
                         title = "연결되거나 대기 중인 채널이 없습니다",
-                        body = "외부 채널에서 페어링을 요청하면 여기에 표시됩니다. 새 채널 연결과 승인은 연결된 Mac의 AgentFlow에서 진행하세요.",
+                        body = "외부 채널에서 페어링을 요청하면 여기에 표시됩니다. 새 채널 연결과 승인은 연결된 Mac의 Nara에서 진행하세요.",
                         emphasized = false,
                         modifier = Modifier.testTag("channel-pairings-empty"),
                     )
@@ -252,9 +252,9 @@ private fun ChannelPairingCard(
     val statusTone = if (pending) StatusTone.NEEDS else StatusTone.DONE
     val scopePrefix = if (pending) "요청 권한" else "허용 권한"
     val localActionNote = if (pending) {
-        "승인은 연결된 Mac의 AgentFlow에서 확인 코드를 대조해 처리하세요."
+        "승인은 연결된 Mac의 Nara에서 확인 코드를 대조해 처리하세요."
     } else {
-        "권한 변경과 연결 해제는 연결된 Mac의 AgentFlow에서 진행하세요."
+        "권한 변경과 연결 해제는 연결된 Mac의 Nara에서 진행하세요."
     }
 
     DsCard(modifier = modifier) {

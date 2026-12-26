@@ -33,7 +33,6 @@ futures-util = { version = "0.3", features = ["sink", "std"] }
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
 libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }
@@ -47,4 +46,5 @@ uuid = { version = "1", features = ["v4", "v5"] }
 [dev-dependencies]
 af-desk-sessions = { path = "../af-desk-sessions", features = ["test-support"] }
 af-desk-db = { path = "../af-desk-db", features = ["test-support"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
 tokio = { version = "1", features = ["test-util"] }

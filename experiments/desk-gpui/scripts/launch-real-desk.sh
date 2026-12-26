@@ -285,7 +285,7 @@ if [ "$REMOTE_MODE" -eq 1 ]; then
 elif [ "$WORKTREE_MODE" -eq 1 ]; then
   if [ -n "$EFFECTIVE_DATA_DIR" ]; then
     if is_primary_data_dir "$EFFECTIVE_DATA_DIR"; then
-      refuse_unisolated_worktree "--worktree cannot target the primary Desk data directory ($EFFECTIVE_DATA_DIR)"
+      refuse_unisolated_worktree "--worktree cannot target the primary Nara data directory ($EFFECTIVE_DATA_DIR)"
     fi
   else
     EFFECTIVE_DATA_DIR="$(derive_worktree_data_dir "$WORKTREE_NAME" "$REPO_ROOT")"
@@ -301,10 +301,10 @@ elif [ "$WORKTREE_MODE" -eq 1 ]; then
   set -- --data-dir "$EFFECTIVE_DATA_DIR" --port "$EFFECTIVE_PORT" "$@"
 elif [ "$IS_LINKED_WORKTREE" -eq 1 ]; then
   if [ -z "$EFFECTIVE_DATA_DIR" ] || [ -z "$EFFECTIVE_PORT" ]; then
-    refuse_unisolated_worktree "unisolated local Desk launch from linked git worktree ($REPO_ROOT)"
+    refuse_unisolated_worktree "unisolated local Nara launch from linked git worktree ($REPO_ROOT)"
   fi
   if is_primary_data_dir "$EFFECTIVE_DATA_DIR"; then
-    refuse_unisolated_worktree "linked git worktree launch cannot target primary Desk data directory ($EFFECTIVE_DATA_DIR)"
+    refuse_unisolated_worktree "linked git worktree launch cannot target primary Nara data directory ($EFFECTIVE_DATA_DIR)"
   fi
   if ! is_isolated_port "$EFFECTIVE_PORT"; then
     refuse_unisolated_worktree "linked git worktree launch requires an isolated --port (0 or != $PRIMARY_LOCAL_PORT), got '$EFFECTIVE_PORT'"

@@ -150,7 +150,7 @@ public final class SessionWorkItemsViewModel {
             return false
         }
         guard let repository, let hostId, !hostId.isEmpty else {
-            errorMessage = "연결된 Desk가 없어 작업 항목을 저장할 수 없습니다."
+            errorMessage = "연결된 Nara가 없어 작업 항목을 저장할 수 없습니다."
             return false
         }
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -222,7 +222,7 @@ public final class SessionWorkItemsViewModel {
             return false
         }
         guard let repository, let hostId, !hostId.isEmpty else {
-            errorMessage = "연결된 Desk가 없어 작업 항목 상태를 바꿀 수 없습니다."
+            errorMessage = "연결된 Nara가 없어 작업 항목 상태를 바꿀 수 없습니다."
             return false
         }
 

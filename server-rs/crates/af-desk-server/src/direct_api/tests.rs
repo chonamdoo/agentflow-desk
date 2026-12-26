@@ -204,32 +204,37 @@ fn direct_api_production_capabilities_fail_closed_without_probe_and_open_when_re
     .expect("open db");
     let ks: Arc<dyn MasterKeyStore> = Arc::new(InMemoryKeyStore::new());
     let before = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
-    let before_ctx = crate::capability::ProbeCtx::default().with_direct_api(before);
+    let before_ctx = af_desk_core::capability::ProbeCtx::default().with_direct_api(before);
     for runtime in [
         DirectApiRuntime::AnthropicMessages,
         DirectApiRuntime::OpenaiResponses,
         DirectApiRuntime::GoogleGenerateContent,
     ] {
         assert_eq!(
-            crate::capability::capability_state(runtime.capability(), &before_ctx),
-            crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+            af_desk_core::capability::capability_state(runtime.capability(), &before_ctx),
+            af_desk_core::capability::State::Unavailable(
+                af_desk_core::capability::Reason::Disabled
+            )
         );
         state.set_test_runtime_enabled(runtime, true);
     }
     let missing_dep = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
-    let missing_dep_ctx = crate::capability::ProbeCtx::default().with_direct_api(missing_dep);
+    let missing_dep_ctx =
+        af_desk_core::capability::ProbeCtx::default().with_direct_api(missing_dep);
     for runtime in [
         DirectApiRuntime::AnthropicMessages,
         DirectApiRuntime::OpenaiResponses,
         DirectApiRuntime::GoogleGenerateContent,
     ] {
         let expected = if runtime == DirectApiRuntime::AnthropicMessages {
-            crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+            af_desk_core::capability::State::Unavailable(af_desk_core::capability::Reason::Disabled)
         } else {
-            crate::capability::State::Unavailable(crate::capability::Reason::MissingDependency)
+            af_desk_core::capability::State::Unavailable(
+                af_desk_core::capability::Reason::MissingDependency,
+            )
         };
         assert_eq!(
-            crate::capability::capability_state(runtime.capability(), &missing_dep_ctx),
+            af_desk_core::capability::capability_state(runtime.capability(), &missing_dep_ctx),
             expected,
             "{runtime:?}"
         );
@@ -238,91 +243,97 @@ fn direct_api_production_capabilities_fail_closed_without_probe_and_open_when_re
     state.mark_boot_reconciled(true);
     state.refresh_schema_ready(&db);
     let unapproved = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
-    let unapproved_ctx = crate::capability::ProbeCtx::default().with_direct_api(unapproved);
+    let unapproved_ctx = af_desk_core::capability::ProbeCtx::default().with_direct_api(unapproved);
     for runtime in [
         DirectApiRuntime::AnthropicMessages,
         DirectApiRuntime::OpenaiResponses,
         DirectApiRuntime::GoogleGenerateContent,
     ] {
         assert_eq!(
-            crate::capability::capability_state(runtime.capability(), &unapproved_ctx),
-            crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+            af_desk_core::capability::capability_state(runtime.capability(), &unapproved_ctx),
+            af_desk_core::capability::State::Unavailable(
+                af_desk_core::capability::Reason::Disabled
+            )
         );
         state.set_test_runtime_enabled(runtime, true);
     }
     let default_ready = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
-    let default_ready_ctx = crate::capability::ProbeCtx::default().with_direct_api(default_ready);
+    let default_ready_ctx =
+        af_desk_core::capability::ProbeCtx::default().with_direct_api(default_ready);
     assert_eq!(
-        crate::capability::capability_state(
+        af_desk_core::capability::capability_state(
             DirectApiRuntime::AnthropicMessages.capability(),
             &default_ready_ctx
         ),
-        crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+        af_desk_core::capability::State::Unavailable(af_desk_core::capability::Reason::Disabled)
     );
     assert_eq!(
-        crate::capability::capability_state(
+        af_desk_core::capability::capability_state(
             DirectApiRuntime::OpenaiResponses.capability(),
             &default_ready_ctx
         ),
-        crate::capability::State::Available
+        af_desk_core::capability::State::Available
     );
     assert_eq!(
-        crate::capability::capability_state(
+        af_desk_core::capability::capability_state(
             DirectApiRuntime::GoogleGenerateContent.capability(),
             &default_ready_ctx
         ),
-        crate::capability::State::Available
+        af_desk_core::capability::State::Available
     );
     state.set_test_pricing(Arc::new(all_runtimes_catalog()));
     let ready = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
-    let ready_ctx = crate::capability::ProbeCtx::default().with_direct_api(ready);
+    let ready_ctx = af_desk_core::capability::ProbeCtx::default().with_direct_api(ready);
     for runtime in [
         DirectApiRuntime::AnthropicMessages,
         DirectApiRuntime::OpenaiResponses,
         DirectApiRuntime::GoogleGenerateContent,
     ] {
         assert_eq!(
-            crate::capability::capability_state(runtime.capability(), &ready_ctx),
-            crate::capability::State::Available
+            af_desk_core::capability::capability_state(runtime.capability(), &ready_ctx),
+            af_desk_core::capability::State::Available
         );
     }
     state.set_test_pricing(Arc::new(StaticDirectApiPricingCatalog::default()));
     let empty_pricing = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
-    let empty_pricing_ctx = crate::capability::ProbeCtx::default().with_direct_api(empty_pricing);
+    let empty_pricing_ctx =
+        af_desk_core::capability::ProbeCtx::default().with_direct_api(empty_pricing);
     for runtime in [
         DirectApiRuntime::AnthropicMessages,
         DirectApiRuntime::OpenaiResponses,
         DirectApiRuntime::GoogleGenerateContent,
     ] {
         assert_eq!(
-            crate::capability::capability_state(runtime.capability(), &empty_pricing_ctx),
-            crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+            af_desk_core::capability::capability_state(runtime.capability(), &empty_pricing_ctx),
+            af_desk_core::capability::State::Unavailable(
+                af_desk_core::capability::Reason::Disabled
+            )
         );
     }
     state.set_test_pricing(Arc::new(all_runtimes_catalog()));
     state.set_test_runtime_enabled(DirectApiRuntime::OpenaiResponses, false);
     let one_off = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
-    let one_off_ctx = crate::capability::ProbeCtx::default().with_direct_api(one_off);
+    let one_off_ctx = af_desk_core::capability::ProbeCtx::default().with_direct_api(one_off);
     assert_eq!(
-        crate::capability::capability_state(
+        af_desk_core::capability::capability_state(
             DirectApiRuntime::OpenaiResponses.capability(),
             &one_off_ctx
         ),
-        crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+        af_desk_core::capability::State::Unavailable(af_desk_core::capability::Reason::Disabled)
     );
     assert_eq!(
-        crate::capability::capability_state(
+        af_desk_core::capability::capability_state(
             DirectApiRuntime::AnthropicMessages.capability(),
             &one_off_ctx
         ),
-        crate::capability::State::Available
+        af_desk_core::capability::State::Available
     );
     assert_eq!(
-        crate::capability::capability_state(
+        af_desk_core::capability::capability_state(
             DirectApiRuntime::GoogleGenerateContent.capability(),
             &one_off_ctx
         ),
-        crate::capability::State::Available
+        af_desk_core::capability::State::Available
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1581,7 +1592,7 @@ fn backup_restore_sanitization_disables_direct_api_budgets() {
     drop(db);
 
     let epochs = std::collections::BTreeMap::new();
-    let _report = crate::host_adopt::sanitize_and_verify_restored_desk_db(
+    let _report = af_desk_core::host_adopt::sanitize_and_verify_restored_desk_db(
         &db_path,
         &epochs,
         false,
