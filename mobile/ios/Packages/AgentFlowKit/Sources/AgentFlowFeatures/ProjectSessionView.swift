@@ -353,6 +353,17 @@ public struct ProjectSessionView: View {
             VStack(spacing: AgentFlowSpace.u2) {
                 cardDeckSection(state: state, isTurnInFlight: isTurnInFlight, disconnected: disconnected, palette: palette)
                 queuedMessagesSection(state: state, disconnected: disconnected, palette: palette)
+                if !liveSurfaceModel.isShowingOverlay, let notice = liveSurfaceModel.errorMessage, !notice.isEmpty {
+                    NaraNote(
+                        message: notice,
+                        tone: .neutral,
+                        actionTitle: "닫기",
+                        actionIdentifier: "live-surface-session-notice-dismiss",
+                        onAction: { liveSurfaceModel.clearErrorMessage() }
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                    .accessibilityIdentifier("live-surface-session-notice")
+                }
                 if liveSurfaceModel.canDisplayChip {
                     HStack {
                         LiveSurfaceMirrorChip(

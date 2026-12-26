@@ -5,6 +5,53 @@ import AgentFlowDomain
 import Foundation
 import XCTest
 
+private final class CountingLiveSurfaceClient: LiveSurfaceClientProtocol, @unchecked Sendable {
+    private let base: LiveSurfaceClient
+    private let lock = NSLock()
+    private var ticketCalls = 0
+
+    init(base: LiveSurfaceClient) {
+        self.base = base
+    }
+
+    var ticketCount: Int {
+        lock.withLock { ticketCalls }
+    }
+
+    func fetchCapabilities() async throws -> LiveSurfaceCapabilities {
+        try await base.fetchCapabilities()
+    }
+
+    func listSurfaces(sessionId: String) async throws -> LiveSurfaceListResponse {
+        try await base.listSurfaces(sessionId: sessionId)
+    }
+
+    func createSurface(sessionId: String, request: LiveSurfaceCreateRequest) async throws -> LiveSurfaceSummary {
+        try await base.createSurface(sessionId: sessionId, request: request)
+    }
+
+    func fetchSurface(surfaceId: String) async throws -> LiveSurfaceSummary {
+        try await base.fetchSurface(surfaceId: surfaceId)
+    }
+
+    func deleteSurface(surfaceId: String) async throws {
+        try await base.deleteSurface(surfaceId: surfaceId)
+    }
+
+    func issueTicket(surfaceId: String) async throws -> LiveSurfaceTicketResponse {
+        lock.withLock { ticketCalls += 1 }
+        return try await base.issueTicket(surfaceId: surfaceId)
+    }
+
+    func webSocketURL(surfaceId: String, ticket: String) async -> URL? {
+        await base.webSocketURL(surfaceId: surfaceId, ticket: ticket)
+    }
+
+    func makeWebSocket(url: URL) -> any LiveSurfaceWebSocketTask {
+        base.makeWebSocket(url: url)
+    }
+}
+
 @MainActor
 final class LiveSurfaceRealServerTests: XCTestCase {
     private func makeSession(on desk: LiveDesk, suffix: String) async throws -> String {
@@ -181,17 +228,22 @@ final class LiveSurfaceRealServerTests: XCTestCase {
             XCTAssertEqual(vm.surfaces.map(\.surfaceId), [created.surfaceId])
 
             vm.openOverlay(client: client)
-            try await desk.wait("view model ready") {
-                vm.activeSurface?.state == .live || vm.activeSurface?.state == .starting
+            try await desk.wait("server registers active viewer") {
+                (try? await client.fetchSurface(surfaceId: created.surfaceId))?.activeViewers == 1
             }
             vm.closeOverlay(client: client)
-            try await Task.sleep(for: .seconds(3))
-            await vm.refreshSurfaces(client: client)
+            try await desk.wait("server removes idle surface after 2s") {
+                try await client.listSurfaces(sessionId: sessionId).surfaces.isEmpty
+            }
 
-            vm.connect(surface: created, client: client)
-            try await Task.sleep(for: .milliseconds(300))
+            let countingClient = CountingLiveSurfaceClient(base: client)
+            vm.connect(surface: created, client: countingClient)
+            try await Task.sleep(for: .milliseconds(450))
+            XCTAssertEqual(countingClient.ticketCount, 1)
+            XCTAssertFalse(vm.isShowingOverlay)
             XCTAssertFalse(vm.isConnecting)
-            XCTAssertNotEqual(vm.activeSurface?.state, .reconnecting)
+            XCTAssertTrue(vm.surfaces.isEmpty)
+            XCTAssertEqual(vm.errorMessage, "실행 화면이 종료되었어요.")
             vm.disconnect()
         }
     }

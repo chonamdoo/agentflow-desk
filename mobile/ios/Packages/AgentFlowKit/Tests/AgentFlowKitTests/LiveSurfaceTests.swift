@@ -555,10 +555,60 @@ final class LiveSurfaceTests: XCTestCase {
         XCTAssertEqual(formatted?.count, 8)
         XCTAssertEqual(formatted?.filter({ $0 == ":" }).count, 2)
 
+        vm.handleScenePhase(.inactive, client: client)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertFalse(socket.sent.contains { $0.contains("\"type\":\"pause\"") })
+
         vm.handleScenePhase(.background, client: client)
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertTrue(socket.sent.contains { $0.contains("\"type\":\"pause\"") && $0.contains("backgrounded") })
         vm.disconnect()
+    }
+
+    @MainActor
+    func testDoubleToggleControlSendsSingleClaimAndClosed409TerminatesWithKoreanMessage() async {
+        let caps = LiveSurfaceCapabilities(surface: true, android: true, ios: false, chrome: false, remoteControl: true)
+        let surface = LiveSurfaceSummary(
+            surfaceId: "surf-dup",
+            sessionId: "s-1",
+            kind: .android,
+            state: .live,
+            displayName: "Pixel 10",
+            controlEpoch: 1,
+            controlOwner: .none,
+            canControl: true
+        )
+        let socket = MockLiveSurfaceSocket(behavior: .hold)
+        let client = MockLiveSurfaceClient(surface: surface, sockets: [socket])
+        let vm = LiveSurfaceMirrorViewModel(reconnectSleep: { _ in })
+        await vm.load(sessionId: "s-1", scope: .standard, capabilities: caps, client: client)
+        vm.openOverlay(client: client)
+        try? await Task.sleep(for: .milliseconds(40))
+
+        vm.toggleControl()
+        vm.toggleControl()
+        try? await Task.sleep(for: .milliseconds(40))
+        let claims = socket.sent.filter { $0.contains("\"type\":\"control.claim\"") }
+        XCTAssertEqual(claims.count, 1)
+        XCTAssertTrue(vm.isAwaitingControlClaim)
+
+        vm.handleServerEvent(.controlChanged(surfaceId: "surf-dup", controlEpoch: 2, controlOwner: .user, controlOwnerLabel: nil, canControl: true, previousEpoch: 1))
+        XCTAssertFalse(vm.isAwaitingControlClaim)
+        XCTAssertTrue(vm.holdsLocalControlLease)
+        vm.disconnect()
+
+        let closedClient = MockLiveSurfaceClient(
+            surface: surface,
+            sockets: [MockLiveSurfaceSocket(behavior: .hold)],
+            ticketError: DomainError.serverRefused(code: LiveSurfaceContract.errorClosed, message: "Live surface closed after zero active viewers.")
+        )
+        await vm.load(sessionId: "s-1", scope: .standard, capabilities: caps, client: closedClient)
+        closedClient.setListResult(.success([]))
+        vm.openOverlay(client: closedClient)
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(closedClient.ticketCalls, 1)
+        XCTAssertFalse(vm.isShowingOverlay)
+        XCTAssertEqual(vm.errorMessage, "실행 화면이 종료되었어요.")
     }
 
     @MainActor

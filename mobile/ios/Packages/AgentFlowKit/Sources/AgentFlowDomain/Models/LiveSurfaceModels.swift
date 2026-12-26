@@ -35,6 +35,7 @@ public enum LiveSurfaceContract {
     public static let errorViewerLimit = "mobile_single_surface_limit"
     public static let errorSensitiveScreen = "sensitive_screen_redacted"
     public static let errorNotFound = "live_surface_not_found"
+    public static let errorClosed = "live_surface_closed"
     public static let errorSessionNotFound = "session_not_found"
     public static let errorMobileReadonly = "mobile_readonly"
     public static let errorUnauthorized = "unauthorized"

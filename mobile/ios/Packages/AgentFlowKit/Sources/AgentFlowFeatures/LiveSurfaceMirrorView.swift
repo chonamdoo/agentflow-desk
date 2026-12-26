@@ -33,6 +33,9 @@ public final class LiveSurfaceMirrorViewModel {
 
     private static let terminalErrorCodes: Set<String> = [
         LiveSurfaceContract.errorNotFound,
+        LiveSurfaceContract.errorClosed,
+        "surface_closed",
+        "surface_deleted",
         LiveSurfaceContract.errorSessionNotFound,
         LiveSurfaceContract.errorForbidden,
         LiveSurfaceContract.errorMobileReadonly,
@@ -100,6 +103,14 @@ public final class LiveSurfaceMirrorViewModel {
         pendingTextInputId != nil
     }
 
+    public var isAwaitingControlClaim: Bool {
+        pendingControlClaimId != nil
+    }
+
+    public func clearErrorMessage() {
+        errorMessage = nil
+    }
+
     public var canDisplayChip: Bool {
         capabilities.surface && !isAuthRevoked && !surfaces.isEmpty
     }
@@ -161,6 +172,17 @@ public final class LiveSurfaceMirrorViewModel {
             return authRevokedErrorCodes.contains(code.lowercased())
         }
         return false
+    }
+
+    private static func localizedEndedMessage(_ raw: String?) -> String {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return "실행 화면이 종료되었어요."
+        }
+        let hasHangul = trimmed.unicodeScalars.contains { scalar in
+            (0xAC00...0xD7AF).contains(scalar.value)
+        }
+        return hasHangul ? trimmed : "실행 화면이 종료되었어요."
     }
 
     private static func currentISOTimestamp() -> String {
@@ -280,6 +302,9 @@ public final class LiveSurfaceMirrorViewModel {
         } else {
             latestGeometry = nil
             if isShowingOverlay {
+                if errorMessage == nil {
+                    errorMessage = "실행 화면이 종료되었어요."
+                }
                 disconnect()
                 isShowingOverlay = false
             }
@@ -331,12 +356,14 @@ public final class LiveSurfaceMirrorViewModel {
 
     public func handleScenePhase(_ phase: ScenePhase, client: (any LiveSurfaceClientProtocol)?) {
         switch phase {
-        case .background, .inactive:
+        case .background:
             guard isShowingOverlay, webSocketTask != nil, !pausedForBackground else { return }
             pausedForBackground = true
             if let pause = LiveSurfaceClientMessageEncoder.pause(reason: .backgrounded) {
                 sendTextFrame(pause)
             }
+        case .inactive:
+            break
         case .active:
             let wasPaused = pausedForBackground
             pausedForBackground = false
@@ -441,7 +468,7 @@ public final class LiveSurfaceMirrorViewModel {
                                 await self.handleTerminalDisconnect(
                                     surfaceId: surfaceId,
                                     authRevoked: false,
-                                    message: endMessage ?? "실행 화면이 종료됐어요.",
+                                    message: Self.localizedEndedMessage(endMessage),
                                     client: client
                                 )
                                 return
@@ -470,7 +497,7 @@ public final class LiveSurfaceMirrorViewModel {
                     }
                     if Self.isTerminalTicketError(error) {
                         let revoked = Self.isAuthRevokedError(error)
-                        let message = revoked ? "이 실행 화면을 볼 권한이 없어요." : "실행 화면이 종료됐어요."
+                        let message = revoked ? "이 실행 화면을 볼 권한이 없어요." : "실행 화면이 종료되었어요."
                         await self.handleTerminalDisconnect(
                             surfaceId: surfaceId,
                             authRevoked: revoked,
@@ -713,6 +740,7 @@ public final class LiveSurfaceMirrorViewModel {
                 sendTextFrame(text)
             }
         } else {
+            guard pendingControlClaimId == nil else { return }
             let reqId = "req-\(inputCounter)"
             pendingControlClaimId = reqId
             pendingControlClaimPrevEpoch = surface.controlEpoch
@@ -1261,7 +1289,7 @@ public struct LiveSurfaceMirrorView: View {
             message: title,
             reason: detail,
             tone: isDisconnected ? .failed : .neutral,
-            actionTitle: needsReconnect ? "다시 연결" : (showControlAction ? (viewModel.isControllingLocally ? "돌려주기" : "넘겨받기") : nil),
+            actionTitle: needsReconnect ? "다시 연결" : (showControlAction ? (viewModel.isControllingLocally ? "돌려주기" : (viewModel.isAwaitingControlClaim ? "넘겨받는 중" : "넘겨받기")) : nil),
             actionIdentifier: needsReconnect ? "live-surface-reconnect-button" : "live-surface-control-toggle",
             onAction: needsReconnect ? {
                 if let client {
@@ -1269,6 +1297,7 @@ public struct LiveSurfaceMirrorView: View {
                 }
             } : (showControlAction ? { viewModel.toggleControl() } : nil)
         )
+        .disabled(showControlAction && !needsReconnect && !viewModel.isControllingLocally && viewModel.isAwaitingControlClaim)
         .accessibilityIdentifier(needsReconnect ? "live-surface-disconnected-note" : "live-surface-control-footer")
     }
 
