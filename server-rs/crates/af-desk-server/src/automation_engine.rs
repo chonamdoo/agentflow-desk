@@ -1696,19 +1696,15 @@ fn terminal_status_for_event(
 ) -> Option<(&'static str, Option<Value>)> {
     match event_type {
         "agent.turn.completed" | "turn.completed" => {
-            let stop_reason = payload.get("reason").and_then(Value::as_str).filter(|r| {
-                matches!(
-                    *r,
-                    "estop_active" | "host_boot_hold" | "scope_paused" | "project_paused"
-                )
-            });
-            if payload.get("interrupted").and_then(Value::as_bool) == Some(true)
-                && let Some(code) = stop_reason
-            {
+            if payload.get("interrupted").and_then(Value::as_bool) == Some(true) {
+                let stop_reason = jstr(payload, "reason")
+                    .or_else(|| jstr(payload, "stopReason"))
+                    .or_else(|| payload.get("turn").and_then(|t| jstr(t, "stopReason")));
                 let err_val = payload
                     .get("error")
                     .cloned()
-                    .or_else(|| Some(json!({ "code": code })));
+                    .or_else(|| payload.get("turn").and_then(|t| t.get("error").cloned()))
+                    .or_else(|| stop_reason.map(|code| json!({ "code": code })));
                 Some(("cancelled", err_val))
             } else {
                 Some(("completed", None))
@@ -8147,6 +8143,104 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[tokio::test]
+    async fn interrupted_turn_completed_event_settles_as_cancelled_with_stop_reason() {
+        assert_eq!(
+            terminal_status_for_event(
+                "agent.turn.completed",
+                &json!({ "interrupted": true, "reason": "estop_active", "stopReason": "user_stop" })
+            ),
+            Some(("cancelled", Some(json!({ "code": "estop_active" }))))
+        );
+        assert_eq!(
+            terminal_status_for_event(
+                "agent.turn.completed",
+                &json!({ "interrupted": true, "stopReason": "user_stop", "turn": { "stopReason": "fallback" } })
+            ),
+            Some(("cancelled", Some(json!({ "code": "user_stop" }))))
+        );
+        assert_eq!(
+            terminal_status_for_event(
+                "agent.turn.completed",
+                &json!({ "interrupted": true, "turn": { "stopReason": "system_interrupted" } })
+            ),
+            Some(("cancelled", Some(json!({ "code": "system_interrupted" }))))
+        );
+        assert_eq!(
+            terminal_status_for_event(
+                "agent.turn.completed",
+                &json!({ "interrupted": true, "error": { "code": "explicit_err" }, "stopReason": "user_stop" })
+            ),
+            Some(("cancelled", Some(json!({ "code": "explicit_err" }))))
+        );
+        assert_eq!(
+            terminal_status_for_event("agent.turn.completed", &json!({ "interrupted": true })),
+            Some(("cancelled", None))
+        );
+
+        let (root, runtime, pid) = test_db_runtime("watcher-interrupted-event-parity");
+        let (run_id, session_id, turn_id) =
+            setup_running_watched_run(&runtime, &pid, "Interrupted Event Parity");
+        let rx = runtime.realtime.subscribe();
+        let watcher = tokio::spawn(run_automation_run_watcher(WatchRunParams {
+            db: Arc::clone(&runtime.db),
+            rt: Arc::clone(&runtime.realtime),
+            runtime: runtime.clone(),
+            run_id: run_id.clone(),
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            rx,
+            timeout: Duration::from_secs(10),
+            poll_every: Duration::from_secs(5),
+        }));
+
+        runtime.realtime.publish_event(
+            runtime.db.head_seq().expect("head seq") + 1,
+            "agent.turn.completed",
+            None,
+            Some(session_id.clone()),
+            json!({
+                "type": "turn.completed",
+                "sessionId": session_id,
+                "turnId": turn_id,
+                "interrupted": true,
+                "stopReason": "user_stop",
+            }),
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), watcher)
+            .await
+            .expect("watcher timeout")
+            .expect("watcher join");
+
+        let settled = runtime
+            .db
+            .get_automation_run(&run_id)
+            .expect("read settled run");
+        assert_eq!(settled.status, "cancelled");
+        assert_eq!(
+            settled
+                .error
+                .as_ref()
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_str),
+            Some("user_stop")
+        );
+        let adm: String = runtime
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT admission_state FROM automation_runs WHERE id = ?1",
+                    [run_id.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("read admission state");
+        assert_eq!(adm, af_desk_db::AUTOMATION_ADMISSION_RELEASED);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn silently_interrupted_automation_turn_settles_from_own_db_status_not_latest_turn() {
@@ -8207,6 +8301,35 @@ mod tests {
                 Ok(())
             })
             .expect("silently interrupt auto turn");
+        let later_turn_val = runtime
+            .db
+            .append_session_turn_with_model(
+                &sid,
+                "message",
+                &json!({ "text": "later user turn" }),
+                None,
+                &TurnEffortPatch::default(),
+                TurnOrigin::Host,
+            )
+            .expect("append later user turn");
+        let later_turn_id = jstr(&later_turn_val, "turnId")
+            .expect("later turn id")
+            .to_string();
+        assert_ne!(later_turn_id, auto_turn_id);
+        runtime
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE turns SET status = 'completed', completed_at = COALESCE(completed_at, started_at) WHERE id = ?1",
+                    [later_turn_id.as_str()],
+                )?;
+                Ok(())
+            })
+            .expect("complete later user turn");
+        let turns_after = runtime.db.list_turns(&sid).expect("turns after later turn");
+        let last_turn = turns_after.last().expect("last turn");
+        assert_eq!(last_turn.id, later_turn_id);
+        assert_eq!(last_turn.status, "completed");
         runtime.realtime.publish_event(
             runtime.db.head_seq().expect("head seq") + 1,
             "agent.turn.completed",
@@ -8215,7 +8338,7 @@ mod tests {
             json!({
                 "type": "turn.completed",
                 "sessionId": sid,
-                "turnId": "later-user-turn-id",
+                "turnId": later_turn_id,
             }),
         );
 
