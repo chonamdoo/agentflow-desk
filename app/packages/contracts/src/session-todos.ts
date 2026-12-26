@@ -4,7 +4,6 @@ export const SESSION_TODO_CONTRACT_VERSION = 1;
 export const SESSION_TODO_MAX_ENTRIES = 256;
 export const SESSION_TODO_MAX_TEXT_CHARS = 280;
 export const SESSION_TODO_MAX_ENTRY_ID_CHARS = 128;
-export const SESSION_TODO_MAX_CURSOR_CHARS = 128;
 
 export const TodoStepStatus = z
   .string()
@@ -86,12 +85,6 @@ const TodoIdSchema = z
     message: "invalid_entry_id",
   });
 
-const TodoCursorSchema = z
-  .string()
-  .refine((raw) => isValidTodoId(raw, SESSION_TODO_MAX_CURSOR_CHARS), {
-    message: "invalid_cursor",
-  });
-
 const TodoEntryTextSchema = z.string().superRefine((raw, ctx) => {
   if (raw.trim().length === 0) {
     ctx.addIssue({ code: "custom", message: "empty_entry_text" });
@@ -142,7 +135,6 @@ export const ActiveTodoPlanSnapshot = z
     source: TodoPlanSource,
     turnId: TodoIdSchema,
     lastSeq: z.number().int().nonnegative(),
-    sourceCursor: TodoCursorSchema.optional(),
     entries: z.array(TodoPlanEntry).max(SESSION_TODO_MAX_ENTRIES).default([]),
   })
   .superRefine((snapshot, ctx) => {

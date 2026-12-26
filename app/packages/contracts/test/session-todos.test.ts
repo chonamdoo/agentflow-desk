@@ -61,10 +61,9 @@ describe("session-todos wire schemas", () => {
     expect(active?.entries).toHaveLength(2);
   });
 
-  it("allows optional string sourceCursor, rejects null sourceCursor, allows nullable nativeId, and maps done or unknown status", () => {
+  it("allows nullable nativeId/supersedesId, rejects sourceCursor string or null, and maps done or unknown status", () => {
     const parsed = ActiveTodoPlan.safeParse(
       makeSnapshot({
-        sourceCursor: "seq-10",
         entries: [
           makeEntry({ entryId: "e1", nativeId: null, supersedesId: null, status: "done" }),
           makeEntry({ entryId: "e2", position: 1, status: "future_status" }),
@@ -73,15 +72,15 @@ describe("session-todos wire schemas", () => {
     );
     expect(parsed.success).toBe(true);
     if (!parsed.success) return;
-    expect(parsed.data?.sourceCursor).toBe("seq-10");
     expect(parsed.data?.entries[0]?.nativeId).toBeNull();
     expect(parsed.data?.entries[0]?.status).toBe("completed");
     expect(parsed.data?.entries[1]?.status).toBe("pending");
 
+    expect(ActiveTodoPlan.safeParse(makeSnapshot({ sourceCursor: "seq-10" })).success).toBe(false);
     expect(ActiveTodoPlan.safeParse(makeSnapshot({ sourceCursor: null })).success).toBe(false);
   });
 
-  it("maps unknown string status inside fixture 02 activePlan to pending", () => {
+  it("maps unknown string status inside fixture 02 activePlan to pending and rejects sourceCursor", () => {
     const doc = loadFixture<{
       snapshots: {
         activePlan: {
@@ -98,6 +97,9 @@ describe("session-todos wire schemas", () => {
     const parsed = ActiveTodoPlan.parse(mutated);
     expect(parsed?.entries[0]?.status).toBe("pending");
     expect(parsed?.entries[1]?.status).toBe("in_progress");
+    expect(
+      ActiveTodoPlan.safeParse({ ...doc.snapshots.activePlan, sourceCursor: "seq-10" }).success,
+    ).toBe(false);
     expect(
       ActiveTodoPlan.safeParse({ ...doc.snapshots.activePlan, sourceCursor: null }).success,
     ).toBe(false);
@@ -144,20 +146,12 @@ describe("session-todos wire schemas", () => {
     ).toBe(false);
   });
 
-  it("rejects missing, null, or non-string status while falling back unknown string status to pending", () => {
+  it("rejects missing, null, or non-string status", () => {
     const missingStatus = makeEntry();
     delete (missingStatus as { status?: unknown }).status;
 
     for (const bad of [missingStatus, makeEntry({ status: null }), makeEntry({ status: 42 })]) {
       expect(ActiveTodoPlan.safeParse(makeSnapshot({ entries: [bad] })).success).toBe(false);
-    }
-
-    const unknown = ActiveTodoPlan.safeParse(
-      makeSnapshot({ entries: [makeEntry({ status: "future_status" })] }),
-    );
-    expect(unknown.success).toBe(true);
-    if (unknown.success) {
-      expect(unknown.data?.entries[0]?.status).toBe("pending");
     }
   });
 
