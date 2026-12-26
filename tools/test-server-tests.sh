@@ -1228,6 +1228,76 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   lacks "$CALLS" "--bin af-desk-server"
   has "$CALLS" "env other AFDESK=/given/b AF_DESK=/given/b"
 
+  CASE="matching AFDESK_SERVER_BIN and AF_DESK_SERVER_BIN are accepted"
+  reset_fixtures
+  run_ok AFDESK_SERVER_BIN=/given/a AF_DESK_SERVER_BIN=/given/a "${run[@]}" run
+  lacks "$CALLS" "--bin af-desk-server"
+  has "$CALLS" "env other AFDESK=/given/a AF_DESK=/given/a"
+
+  CASE="symlink-equivalent AFDESK_SERVER_BIN and AF_DESK_SERVER_BIN are accepted"
+  reset_fixtures
+  real_srv="$TMP_DIR/real-af-desk-server"
+  link_srv="$TMP_DIR/link-af-desk-server"
+  printf '#!/bin/sh\nexit 0\n' > "$real_srv"
+  chmod +x "$real_srv"
+  ln -sf "$real_srv" "$link_srv"
+  run_ok AFDESK_SERVER_BIN="$real_srv" AF_DESK_SERVER_BIN="$link_srv" "${run[@]}" run
+  lacks "$CALLS" "--bin af-desk-server"
+  has "$CALLS" "env other AFDESK=$real_srv AF_DESK=$real_srv"
+  rm -f "$real_srv" "$link_srv"
+
+  CASE="mismatched AFDESK_SERVER_BIN and AF_DESK_SERVER_BIN fail loudly"
+  reset_fixtures
+  run_blocked AFDESK_SERVER_BIN=/given/a AF_DESK_SERVER_BIN=/given/b "${run[@]}" run
+  has "$OUT" "AFDESK_SERVER_BIN (/given/a) and AF_DESK_SERVER_BIN (/given/b) mismatch"
+  lacks "$CALLS" "nextest run"
+
+  CASE="stale or feature-mismatched sidecar metadata falls back to plain build"
+  reset_fixtures
+  meta_srv="$TMP_DIR/meta-af-desk-server"
+  link_meta_srv="$TMP_DIR/link-meta-af-desk-server"
+  printf '#!/bin/sh\nexit 0\n' > "$meta_srv"
+  chmod +x "$meta_srv"
+  ln -sf "$meta_srv" "$link_meta_srv"
+  rustc_now="$(rustc --version 2>/dev/null | sed -n '1p' || printf '')"
+  jq -cn --arg rustc "$rustc_now" \
+    '{schemaVersion:1,worktreeTree:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",cargoLockSha256:"",rustcVersion:$rustc,profile:"debug",features:["test-support"]}' \
+    > "$meta_srv.meta.json"
+  run_ok AFDESK_SERVER_BIN="$meta_srv" "${run[@]}" run
+  has "$OUT" "메타데이터가 맞지 않아 다시 빌드합니다"
+  has "$CALLS" "--bin af-desk-server"
+  copied="$(sed -n 's/^env other AFDESK=\([^ ]*\) .*/\1/p' "$CALLS")"
+  [ "$copied" != "$meta_srv" ] || fail "must not reuse feature-mismatched server binary"
+  tree_now="$(sed -n 's/^==> \[+[0-9]*s\] 작업 폴더 tree: //p' "$OUT" | head -n 1)"
+  [ -n "$tree_now" ] || fail "missing worktree tree hash in output"
+  reset_fixtures
+  jq -cn --arg tree "$tree_now" --arg rustc "$rustc_now" \
+    '{schemaVersion:1,worktreeTree:$tree,cargoLockSha256:"",rustcVersion:$rustc,profile:"debug",features:["test-support"]}' \
+    > "$meta_srv.meta.json"
+  run_ok AFDESK_SERVER_BIN="$link_meta_srv" "${run[@]}" run
+  has "$OUT" "메타데이터가 맞지 않아 다시 빌드합니다"
+  has "$CALLS" "--bin af-desk-server"
+  copied="$(sed -n 's/^env other AFDESK=\([^ ]*\) .*/\1/p' "$CALLS")"
+  [ "$copied" != "$link_meta_srv" ] || fail "symlink must not bypass real target sidecar metadata"
+  reset_fixtures
+  jq -cn --arg tree "$tree_now" --arg rustc "$rustc_now" \
+    '{schemaVersion:1,worktreeTree:$tree,cargoLockSha256:"",rustcVersion:$rustc,profile:"debug",features:[123]}' \
+    > "$meta_srv.meta.json"
+  run_ok AFDESK_SERVER_BIN="$meta_srv" "${run[@]}" run
+  has "$OUT" "메타데이터가 맞지 않아 다시 빌드합니다"
+  has "$CALLS" "--bin af-desk-server"
+  reset_fixtures
+  feature_fixtures
+  jq -cn --arg tree "$tree_now" --arg rustc "$rustc_now" \
+    '{schemaVersion:1,worktreeTree:$tree,cargoLockSha256:"",rustcVersion:$rustc,profile:"debug",features:[]}' \
+    > "$meta_srv.meta.json"
+  run_ok AFDESK_SERVER_BIN="$meta_srv" "${run[@]}" run
+  lacks "$CALLS" "--bin af-desk-server"
+  has "$CALLS" "env server AFDESK= AF_DESK="
+  has "$CALLS" "env other AFDESK=$meta_srv AF_DESK=$meta_srv"
+  called "featureenv af-desk-server target=$TMP_DIR/target/nested binaries= server="
+  rm -f "$meta_srv" "$meta_srv.meta.json" "$link_meta_srv"
+
   for entry in "${HELPER_BINS[@]}"; do
     read -r pkg binary variable helper <<< "$entry"
     CASE="given $variable is used"
