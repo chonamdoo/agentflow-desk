@@ -176,6 +176,7 @@ pub(super) async fn send_now(
     if delivery_has(ctx, &sid, turn_id) {
         return already_sent(ctx);
     }
+    crate::session_cli_process::refresh_unverified_for_session(ctx.db, &sid).await;
     let (sid_db, tid_db, mid_db) = (sid.clone(), turn_id.to_string(), message_id.to_string());
     let data_dir = ctx.data_dir.to_path_buf();
     let host_mode = ctx.host_state.current_mode();

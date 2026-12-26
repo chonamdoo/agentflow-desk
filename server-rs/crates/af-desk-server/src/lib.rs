@@ -109,6 +109,7 @@ pub use af_desk_routes::self_improvement;
 pub use af_desk_routes::send_execute;
 pub mod server;
 pub use af_desk_routes::server_deployment;
+pub use af_desk_routes::session_cli_process;
 pub use af_desk_routes::session_extensions;
 pub use af_desk_routes::session_genui;
 pub use af_desk_routes::session_pr_feedback;

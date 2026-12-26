@@ -107,6 +107,7 @@ pub use af_desk_sessions::routes_wave0;
 pub use af_desk_sessions::runtime_state;
 pub use af_desk_sessions::self_improvement_learnings;
 pub use af_desk_sessions::server_deployment;
+pub use af_desk_sessions::session_cli_process;
 pub use af_desk_sessions::session_extensions;
 pub use af_desk_sessions::session_genui;
 pub use af_desk_sessions::session_genui_blocks;

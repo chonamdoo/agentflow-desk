@@ -125,6 +125,7 @@ pub mod self_improvement;
 pub use af_desk_bots::self_improvement_learnings;
 pub mod send_execute;
 pub use af_desk_bots::server_deployment;
+pub use af_desk_bots::session_cli_process;
 pub use af_desk_bots::session_extensions;
 pub use af_desk_bots::session_genui;
 pub use af_desk_bots::session_genui_blocks;
