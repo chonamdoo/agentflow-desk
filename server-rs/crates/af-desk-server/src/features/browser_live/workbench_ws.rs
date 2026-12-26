@@ -200,6 +200,15 @@ async fn send_initial_snapshot(
     send_snapshot(ws, slot, viewer, true).await
 }
 
+fn should_restart_screencast(
+    wants_watch: bool,
+    sync_watch: bool,
+    watching: bool,
+    screencast_active: bool,
+) -> bool {
+    wants_watch && (sync_watch || !watching || !screencast_active)
+}
+
 async fn send_snapshot(
     ws: &mut WebSocketStream<TokioIo<Upgraded>>,
     slot: &WorkbenchSessionSlot,
@@ -211,8 +220,17 @@ async fn send_snapshot(
         let dialogs = cdp.list_dialogs().await;
         let vp = cdp.current_viewport().await;
         let owner = slot.current_owner().await;
-        let should_watch = viewer.wants_watch
-            && (sync_watch || !viewer.watching || !cdp.is_screencast_active().await);
+        let screencast_active = if sync_watch || !viewer.watching {
+            false
+        } else {
+            cdp.is_screencast_active().await
+        };
+        let should_watch = should_restart_screencast(
+            viewer.wants_watch,
+            sync_watch,
+            viewer.watching,
+            screencast_active,
+        );
         let initial_frame = if should_watch {
             viewer.watching = true;
             slot.set_watching(
@@ -226,6 +244,8 @@ async fn send_snapshot(
             .await
             .ok()
             .flatten()
+        } else if viewer.wants_watch && viewer.watching {
+            slot.recovery_frame(&cdp).await
         } else {
             None
         };
@@ -541,8 +561,8 @@ async fn handle_broadcast(
     }
 }
 
-async fn send_frame(
-    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+async fn send_frame<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
     frame: &ScreencastFrame,
 ) -> Result<(), ()> {
     let mut payload = json!({
@@ -575,7 +595,10 @@ async fn send_error(
     .await
 }
 
-async fn send_json(ws: &mut WebSocketStream<TokioIo<Upgraded>>, value: &Value) -> Result<(), ()> {
+async fn send_json<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    value: &Value,
+) -> Result<(), ()> {
     ws.send(Message::Text(value.to_string().into()))
         .await
         .map_err(|_| ())
@@ -592,4 +615,65 @@ fn parse_json_u32(raw: Option<&Value>, min: u32, max: u32, default: u32) -> u32 
         .and_then(|v| u32::try_from(v).ok())
         .map(|v| v.clamp(min, max))
         .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::browser_live::cdp::FrameMetadataDto;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    fn sample_frame(data: &str, tab_id: &str) -> ScreencastFrame {
+        ScreencastFrame {
+            media_type: "image/jpeg".to_string(),
+            data: data.to_string(),
+            width: 1280,
+            height: 720,
+            tab_id: Some(tab_id.to_string()),
+            metadata: FrameMetadataDto {
+                timestamp: Some(1.0),
+                device_width: 1280.0,
+                device_height: 720.0,
+                page_scale_factor: 1.0,
+                offset_top: 0.0,
+                scroll_offset_x: 0.0,
+                scroll_offset_y: 0.0,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn lagged_viewer_recovers_latest_frame_without_restarting_active_stream() {
+        assert!(!should_restart_screencast(true, false, true, true));
+        assert!(should_restart_screencast(true, false, true, false));
+        assert!(should_restart_screencast(true, true, true, true));
+        assert!(!should_restart_screencast(false, true, false, false));
+
+        let slot = WorkbenchSessionSlot::new();
+        let mut rx = slot.subscribe();
+        for idx in 1..=70 {
+            slot.publish_frame(sample_frame(&format!("frame-{idx}"), "tab-1"))
+                .await;
+        }
+        assert!(matches!(rx.recv().await, Err(RecvError::Lagged(_))));
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let mut server_ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let mut client_ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+
+        let recovered = slot.latest_frame().await.expect("cached latest frame");
+        send_frame(&mut server_ws, &recovered)
+            .await
+            .expect("send recovered frame");
+
+        let msg = client_ws.next().await.expect("ws msg").expect("ws ok");
+        let text = msg.into_text().expect("text frame");
+        let payload: Value = serde_json::from_str(&text).expect("json frame");
+        assert_eq!(payload["type"], "frame");
+        assert_eq!(payload["data"], "frame-70");
+        assert_eq!(payload["tabId"], "tab-1");
+
+        slot.clear_latest_frame().await;
+        assert!(slot.latest_frame().await.is_none());
+    }
 }
