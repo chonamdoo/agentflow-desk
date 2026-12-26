@@ -164,6 +164,7 @@ internal fun LiveSurfaceMirrorOverlay(
             onSubmitText = onSubmitText,
             onCaptureScreenshot = onCaptureScreenshot,
             onFrameRendered = onFrameRendered,
+            decodeDispatcher = decodeDispatcher,
         )
     }
 }
@@ -234,7 +235,7 @@ internal fun LiveSurfaceMirrorContent(
         }
     }
     val bitmap = decodedFrame?.takeIf {
-        header != null && it.generation == header.generation && it.frameSeq == header.frameSeq
+        header != null && it.generation == header.generation && it.frameSeq <= header.frameSeq
     }?.bitmap
     Surface(
             modifier = Modifier.fillMaxSize().testTag("live-surface-overlay"),

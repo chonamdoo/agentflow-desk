@@ -320,4 +320,59 @@ class LiveSurfaceRegressionTest {
         assertFalse(vm.state.value.isOpen)
         assertEquals(LiveSurfaceConnectionStatus.IDLE, vm.state.value.connectionStatus)
     }
+
+    @Test
+    fun terminalErrorStopsReconnectAndPreReadyDisconnectHonorsMaxAttemptsAndRefreshSwitchClearsDraft() = runVmTest {
+        val repo = FakeLiveSurfaceRepository(listOf(sampleSurface("s-1"), sampleSurface("s-2")))
+        val vm = LiveSurfaceViewModel(repo)
+        vm.attachSession("sess-1", available = true, isReadOnly = false)
+        runCurrent()
+
+        vm.openOverlay("s-1")
+        runCurrent()
+        val firstListener = requireNotNull(repo.lastListener)
+        firstListener.onError("mobile_single_surface_limit", "다른 기기에서 열려 있어요.", retryable = false)
+        firstListener.onDisconnected("limit")
+        advanceTimeBy(LiveSurfaceViewModel.MAX_RECONNECT_DELAY_MS * 2)
+        runCurrent()
+        assertFalse(vm.state.value.isOpen)
+        assertEquals(1, repo.openStreamCalls)
+
+        repo.listed = listOf(sampleSurface("s-1"), sampleSurface("s-2"))
+        vm.refreshSurfaces()
+        runCurrent()
+        vm.openOverlay("s-1")
+        runCurrent()
+        val startCalls = repo.openStreamCalls
+        repeat(LiveSurfaceViewModel.MAX_RECONNECT_ATTEMPTS + 2) {
+            val l = requireNotNull(repo.lastListener)
+            l.onConnected()
+            runCurrent()
+            l.onDisconnected("before_ready")
+            advanceTimeBy(LiveSurfaceViewModel.MAX_RECONNECT_DELAY_MS * 2)
+            runCurrent()
+        }
+        assertEquals(startCalls + LiveSurfaceViewModel.MAX_RECONNECT_ATTEMPTS, repo.openStreamCalls)
+        assertEquals(LiveSurfaceConnectionStatus.DISCONNECTED, vm.state.value.connectionStatus)
+
+        vm.openOverlay("s-1")
+        runCurrent()
+        val activeListener = requireNotNull(repo.lastListener)
+        activeListener.onReady("s-1", LiveSurfaceState.LIVE, 1L, 5L, LiveSurfaceControlOwner.USER, true, null)
+        runCurrent()
+        vm.claimControl()
+        activeListener.onControlChanged("s-1", 6L, LiveSurfaceControlOwner.USER, null, true)
+        runCurrent()
+        vm.setTextInputOpen(true)
+        vm.editTextDraft("남은 초안")
+        runCurrent()
+        assertTrue(vm.state.value.textInputOpen)
+
+        repo.listed = listOf(sampleSurface("s-2", epoch = 9L))
+        vm.refreshSurfaces()
+        runCurrent()
+        assertEquals("s-2", vm.state.value.activeSurfaceId)
+        assertEquals("", vm.state.value.textInputDraft)
+        assertFalse(vm.state.value.textInputOpen)
+    }
 }

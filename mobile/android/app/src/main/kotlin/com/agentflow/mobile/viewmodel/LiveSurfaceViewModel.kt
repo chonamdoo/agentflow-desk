@@ -157,7 +157,9 @@ class LiveSurfaceViewModel @Inject constructor(
                     _state.update { current ->
                         val merged = if (current.connectionStatus == LiveSurfaceConnectionStatus.CONNECTED) {
                             list.map { incoming ->
-                                val existing = current.surfaces.firstOrNull { it.surfaceId == incoming.surfaceId }
+                                val existing = current.surfaces.firstOrNull {
+                                    it.surfaceId == incoming.surfaceId && it.surfaceId == current.activeSurfaceId
+                                }
                                 if (existing != null) {
                                     incoming.copy(
                                         controlEpoch = existing.controlEpoch,
@@ -176,6 +178,7 @@ class LiveSurfaceViewModel @Inject constructor(
                         val nextActiveId = current.activeSurfaceId?.takeIf { id ->
                             merged.any { it.surfaceId == id }
                         } ?: merged.firstOrNull()?.surfaceId
+                        val activeChanged = current.activeSurfaceId != nextActiveId
                         val activeBefore = current.activeSurface
                         val activeAfter = merged.firstOrNull { it.surfaceId == nextActiveId } ?: merged.firstOrNull()
                         val keepLease = current.holdsLocalControlLease &&
@@ -189,6 +192,8 @@ class LiveSurfaceViewModel @Inject constructor(
                             surfaces = merged.toImmutableList(),
                             activeSurfaceId = nextActiveId,
                             holdsLocalControlLease = keepLease,
+                            textInputOpen = if (activeChanged || !keepLease) false else current.textInputOpen,
+                            textInputDraft = if (activeChanged) "" else current.textInputDraft,
                             loading = false,
                         )
                     }
@@ -341,7 +346,7 @@ class LiveSurfaceViewModel @Inject constructor(
         pendingControlClaim = false
         pendingControlAction = null
         if (activeStream?.releaseControl(active.controlEpoch) == true) {
-            _state.update { it.copy(holdsLocalControlLease = false) }
+            _state.update { it.copy(holdsLocalControlLease = false, textInputOpen = false) }
         }
     }
 
@@ -527,7 +532,6 @@ class LiveSurfaceViewModel @Inject constructor(
                     override fun onConnected() {
                         viewModelScope.launch {
                             if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
-                            reconnectAttempt = 0
                             _state.update {
                                 it.copy(
                                     connectionStatus = LiveSurfaceConnectionStatus.CONNECTED,
@@ -650,7 +654,11 @@ class LiveSurfaceViewModel @Inject constructor(
                                 it.copy(
                                     holdsLocalControlLease = acquiredLocal,
                                     noticeMessage = if (gainedLease) "이제 내가 다뤄요" else it.noticeMessage,
-                                    textInputOpen = if (nextAction == PendingControlAction.OpenTextInput) true else it.textInputOpen,
+                                    textInputOpen = when {
+                                        !acquiredLocal -> false
+                                        nextAction == PendingControlAction.OpenTextInput -> true
+                                        else -> it.textInputOpen
+                                    },
                                     errorMessage = if (nextAction == PendingControlAction.OpenTextInput) null else it.errorMessage,
                                 )
                             }
@@ -707,6 +715,14 @@ class LiveSurfaceViewModel @Inject constructor(
                     override fun onError(code: String, message: String, retryable: Boolean) {
                         viewModelScope.launch {
                             if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
+                            val normalizedCode = code.trim().lowercase()
+                            if (normalizedCode in TERMINAL_ERROR_CODES) {
+                                handleTerminalStreamFailure(
+                                    surfaceId = surfaceId,
+                                    message = message.ifBlank { "실행 화면 연결이 종료됐어요." },
+                                )
+                                return@launch
+                            }
                             val redacted = code == LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN
                             val forbidden = code == LiveSurfaceConstants.ERROR_FORBIDDEN
                             val lostLease = forbidden ||
@@ -724,6 +740,7 @@ class LiveSurfaceViewModel @Inject constructor(
                                     latestFrameHeader = if (redacted || forbidden) null else it.latestFrameHeader,
                                     sensitiveRedacted = it.sensitiveRedacted || redacted,
                                     holdsLocalControlLease = if (lostLease) false else it.holdsLocalControlLease,
+                                    textInputOpen = if (lostLease) false else it.textInputOpen,
                                     errorMessage = when (code) {
                                         LiveSurfaceConstants.ERROR_STALE_CONTROL_EPOCH,
                                         LiveSurfaceConstants.ERROR_CONTROL_NOT_HELD,
@@ -892,6 +909,14 @@ class LiveSurfaceViewModel @Inject constructor(
         const val MAX_RECONNECT_DELAY_MS: Long = 15_000L
         const val MAX_RECONNECT_ATTEMPTS: Int = 5
         const val IDLE_DELETE_REFRESH_DELAY_MS: Long = 2_500L
-        private val TERMINAL_TICKET_STATUSES: Set<Int> = setOf(401, 403, 404, 409)
+        private val TERMINAL_TICKET_STATUSES: Set<Int> = setOf(401, 403, 404, 409, 410)
+        private val TERMINAL_ERROR_CODES: Set<String> = setOf(
+            "live_surface_closed",
+            "mobile_single_surface_limit",
+            "unauthorized",
+            "invalid_live_surface_ticket",
+            "not_found",
+            "surface_ended",
+        )
     }
 }
