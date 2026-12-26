@@ -3620,7 +3620,7 @@ impl DeskDb {
         validate_qa_platform(platform)?;
         validate_qa_attempt_number(attempt)?;
         let normalized_verdict = verdict
-            .map(normalize_qa_verdict)
+            .map(af_desk_db_core::normalize_qa_verdict)
             .transpose()?
             .map(str::to_string);
         let now = now_iso();
