@@ -24,7 +24,7 @@ const buttonVariants = cva("", {
       default:
         "h-[var(--sz-control-md)] gap-[var(--s1_5u)] px-[var(--s3_5u)] has-data-[icon=inline-end]:pr-[var(--s2_5u)] has-data-[icon=inline-start]:pl-[var(--s2_5u)]",
       xs: "h-6 gap-[var(--s1u)] rounded-[var(--r-sm)] px-[var(--s2u)] text-2xs in-data-[slot=button-group]:rounded-[var(--r-md)] has-data-[icon=inline-end]:pr-[var(--s1_5u)] has-data-[icon=inline-start]:pl-[var(--s1_5u)] [&_svg:not([class*='size-'])]:size-[var(--sz-icon-sm)]",
-      sm: "h-[var(--sz-control-sm)] gap-[var(--s1u)] rounded-[var(--r-sm)] px-[var(--s2_5u)] text-2xs pointer-coarse:px-[var(--s3u)] in-data-[slot=button-group]:rounded-[var(--r-md)] has-data-[icon=inline-end]:pr-[var(--s2u)] has-data-[icon=inline-start]:pl-[var(--s2u)] [&_svg:not([class*='size-'])]:size-[var(--sz-icon-sm)]",
+      sm: "h-[var(--sz-control-sm)] gap-[var(--s1u)] rounded-[var(--r-sm)] px-[var(--s2_5u)] text-2xs in-data-[slot=button-group]:rounded-[var(--r-md)] has-data-[icon=inline-end]:pr-[var(--s2u)] has-data-[icon=inline-start]:pl-[var(--s2u)] [&_svg:not([class*='size-'])]:size-[var(--sz-icon-sm)]",
       lg: "h-[var(--sz-control-lg)] gap-[var(--s2u)] px-[var(--s5u)] text-[length:var(--t-body)] has-data-[icon=inline-end]:pr-[var(--s3_5u)] has-data-[icon=inline-start]:pl-[var(--s3_5u)]",
       icon: "size-8",
       "icon-xs":

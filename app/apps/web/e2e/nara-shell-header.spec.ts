@@ -193,6 +193,7 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   });
 
   const project = await ensureProject(page);
+  await api(page, "POST", `/orchestration/projects/${project.id}/pm`, {});
   const longTitle = "저장할 때 앱이 죽는 원인을 찾아 줘 — 긴 제목 줄임과 겹침 검증";
   const created = await api<{ sessionId: string }>(page, "POST", "/sessions", {
     projectId: project.id,
@@ -204,8 +205,22 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
 
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project.id}`);
+  await expect(page.getByTestId("project-tabs")).toBeVisible();
+  await expect(page.locator('[data-chat-header="true"]')).toBeVisible();
   await expect(page.getByTestId("ambient-bar")).toHaveCount(1);
+  await expect(page.getByTestId("project-title-menu")).toHaveCount(1);
+  await expect(page.getByTestId("ambient-actions")).toHaveCount(1);
   await expect(page.locator("[data-opens-stop-all]")).toHaveCount(1);
+  const chatTabsBox = await page.getByTestId("project-tabs").boundingBox();
+
+  await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project.id}?tab=work`);
+  await expect(page.getByTestId("project-tabs")).toBeVisible();
+  await expect(page.getByTestId("ambient-bar")).toHaveCount(1);
+  await expect(page.getByTestId("project-title-menu")).toHaveCount(1);
+  await expect(page.getByTestId("ambient-actions")).toHaveCount(1);
+  await expect(page.locator("[data-opens-stop-all]")).toHaveCount(1);
+  const workTabsBox = await page.getByTestId("project-tabs").boundingBox();
+  expect(chatTabsBox?.y).toBe(workTabsBox?.y);
 
   await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/nonexistent-session-id`);
   await expect(page.getByTestId("ambient-bar")).toHaveCount(1);
@@ -219,6 +234,15 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   for (const width of [320, 390, 1024, 1440] as const) {
     await page.setViewportSize({ width, height: 844 });
     await expect(header).toBeVisible();
+    if (width <= 700) {
+      await expect(page.getByTestId("app-sidebar")).toHaveCount(0);
+      await expect(header.getByTestId("mobile-nav-button")).toBeVisible();
+    } else {
+      await expect(header.getByTestId("mobile-nav-button")).toHaveCount(0);
+    }
+    await page.evaluate(
+      () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+    );
     const metrics = await measureHeader(page, longTitle);
 
     expect(metrics.chatHeaderCount, `single header at ${width}px`).toBe(1);

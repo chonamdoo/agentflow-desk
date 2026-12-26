@@ -38,7 +38,6 @@ export function ProjectTitleMenu({
           data-testid="project-title-menu"
           data-touch-target="true"
           title={t("ambient.projectMenuCurrent", { project: project.name })}
-          aria-label={t("ambient.projectMenuCurrent", { project: project.name })}
           className={cn(
             "inline-flex h-[var(--sz-control-md)] max-w-64 shrink-0 items-center gap-[var(--s1u)] rounded-[var(--r-md)] px-[var(--s2u)] font-bold tracking-[-0.02em] text-[var(--fg)] transition-colors hover:bg-[var(--hov)] focus-visible:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] max-md:h-[var(--sz-control-lg)] pointer-coarse:h-[var(--sz-control-lg)]",
             className,

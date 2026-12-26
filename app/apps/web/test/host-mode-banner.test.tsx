@@ -329,5 +329,20 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
       rejectProbe?.();
     });
     expect(screen.getByTestId("host-disconnect-error")).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.getState().setSocket("connecting");
+    });
+    expect(screen.getByTestId("host-disconnect-banner")).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.getState().setSocket("closed");
+    });
+    expect(screen.getByTestId("host-disconnect-banner")).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.getState().setSocket("open");
+    });
+    expect(screen.queryByTestId("host-disconnect-banner")).toBeNull();
   });
 });

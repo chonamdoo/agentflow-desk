@@ -22,8 +22,8 @@ function notifySocketGrace() {
   for (const listener of socketGraceListeners) listener();
 }
 
-function syncSocketGrace(closed: boolean) {
-  if (!closed) {
+function syncSocketGrace(socket: "open" | "connecting" | "closed") {
+  if (socket === "open") {
     if (socketClosedGraceTimer !== null) {
       clearTimeout(socketClosedGraceTimer);
       socketClosedGraceTimer = null;
@@ -34,10 +34,11 @@ function syncSocketGrace(closed: boolean) {
     }
     return;
   }
+  if (socket !== "closed") return;
   if (socketClosedGraceSettled || socketClosedGraceTimer !== null) return;
   socketClosedGraceTimer = setTimeout(() => {
     socketClosedGraceTimer = null;
-    if (useConnectionStore.getState().socket !== "closed") return;
+    if (useConnectionStore.getState().socket === "open") return;
     socketClosedGraceSettled = true;
     notifySocketGrace();
   }, SOCKET_CLOSED_GRACE_MS);
@@ -45,14 +46,14 @@ function syncSocketGrace(closed: boolean) {
 
 function subscribeSocketClosedGrace(listener: () => void) {
   socketGraceListeners.add(listener);
-  syncSocketGrace(useConnectionStore.getState().socket === "closed");
+  syncSocketGrace(useConnectionStore.getState().socket);
   const unsubscribeStore = useConnectionStore.subscribe((state) => {
-    syncSocketGrace(state.socket === "closed");
+    syncSocketGrace(state.socket);
   });
   return () => {
     unsubscribeStore();
     socketGraceListeners.delete(listener);
-    if (socketGraceListeners.size === 0) syncSocketGrace(false);
+    if (socketGraceListeners.size === 0) syncSocketGrace("open");
   };
 }
 
@@ -86,7 +87,6 @@ export function HostDisconnectBanner() {
   const client = useClient();
   const queryClient = useQueryClient();
   const offline = useClientDisconnected();
-  const socket = useConnectionStore((s) => s.socket);
   const disconnectedAt = useConnectionStore((s) => s.disconnectedAt);
   const lastHealthyAt = useConnectionStore((s) => s.lastHealthyAt);
   const [checking, setChecking] = useState(false);
@@ -97,7 +97,7 @@ export function HostDisconnectBanner() {
     () => false,
   );
 
-  if (!offline && !(socket === "closed" && socketClosedSettled)) return null;
+  if (!offline && !socketClosedSettled) return null;
 
   const stamp = formatDisconnectClock(disconnectedAt ?? lastHealthyAt ?? Date.now());
   const onRetry = async () => {

@@ -159,10 +159,10 @@ export function ThreadHeader({
   const fresh = useStartFresh(session, running);
   const registerUnifiedHeader = useRegisterUnifiedThreadHeader();
   useLayoutEffect(() => {
-    if (!registerUnifiedHeader) return;
+    if (hideProjectMenu || !registerUnifiedHeader) return;
     registerUnifiedHeader(1);
     return () => registerUnifiedHeader(-1);
-  }, [registerUnifiedHeader]);
+  }, [hideProjectMenu, registerUnifiedHeader]);
   const openPalette = useUiStore((s) => s.setPaletteOpen);
   const openStopAll = useUiStore((s) => s.setStopAllOpen);
   const { socket, runner, estopActive, confirmCount, runningCount, afHold, limitedGrade } =
@@ -200,7 +200,7 @@ export function ThreadHeader({
 
   return (
     <header
-      data-testid={viewport.phone ? undefined : "ambient-bar"}
+      data-testid={viewport.phone || hideProjectMenu ? undefined : "ambient-bar"}
       data-chat-header="true"
       data-estop={estopActive ? "active" : "idle"}
       className={cn(
@@ -242,7 +242,7 @@ export function ThreadHeader({
         </div>
       </div>
 
-      {estopActive && (
+      {estopActive && !hideProjectMenu && (
         <span
           role="status"
           data-testid="ambient-estop-latched"
@@ -325,8 +325,8 @@ export function ThreadHeader({
               ref={actionsTriggerRef}
               variant="ghost"
               size="icon"
-              data-testid="ambient-actions"
-              data-opens-stop-all=""
+              data-testid={hideProjectMenu ? undefined : "ambient-actions"}
+              data-opens-stop-all={hideProjectMenu ? undefined : ""}
               className="size-[var(--sz-control-md)] text-muted-foreground max-md:size-[var(--sz-control-lg)] pointer-coarse:size-[var(--sz-control-lg)]"
               aria-label={t("thread.more")}
             >
@@ -344,7 +344,7 @@ export function ThreadHeader({
             }}
           >
             <DropdownMenuLabel
-              data-testid="ambient-connection-menu"
+              data-testid={hideProjectMenu ? undefined : "ambient-connection-menu"}
               aria-label={t("ambient.connectionMenu")}
               className="flex flex-col gap-[var(--s1u)] px-[var(--s2u)] py-[var(--s1_5u)] font-normal"
             >
@@ -370,7 +370,7 @@ export function ThreadHeader({
               />
             </div>
             <DropdownMenuItem
-              data-testid="ambient-palette-trigger"
+              data-testid={hideProjectMenu ? undefined : "ambient-palette-trigger"}
               onSelect={() => {
                 openingDialogRef.current = true;
                 openPalette(true, actionsTriggerRef.current);
@@ -583,7 +583,7 @@ export function ThreadHeader({
             )}
             <DropdownMenuSeparator />
             <DropdownMenuItem
-              data-testid="ambient-estop-btn"
+              data-testid={hideProjectMenu ? undefined : "ambient-estop-btn"}
               variant="destructive"
               onSelect={() => {
                 openingDialogRef.current = true;
