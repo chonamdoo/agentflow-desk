@@ -3560,6 +3560,9 @@ class SettingsViewModel @Inject constructor(
     private val reconnectResyncChannel = Channel<Unit>(Channel.CONFLATED)
     val reconnectResyncs: Flow<Unit> = reconnectResyncChannel.receiveAsFlow()
 
+    private val approvalsChangedChannel = Channel<Unit>(Channel.CONFLATED)
+    val approvalsChanges: Flow<Unit> = approvalsChangedChannel.receiveAsFlow()
+
     private var failoverSnapshot = AccountFailoverSnapshot()
     private var providerErrors = emptyMap<ProviderId, String?>()
     private var realtimeJob: Job? = null
@@ -3592,6 +3595,7 @@ class SettingsViewModel @Inject constructor(
                     is DeskRealtimeEvent.ProviderLimitReached -> mutableLimitNotice.value = event
                     is DeskRealtimeEvent.EstopChanged -> estopChannel.trySend(event.active)
                     is DeskRealtimeEvent.Reconnected -> reconnectResyncChannel.trySend(Unit)
+                    is DeskRealtimeEvent.BotApprovalsChanged -> approvalsChangedChannel.trySend(Unit)
                     else -> Unit
                 }
             }

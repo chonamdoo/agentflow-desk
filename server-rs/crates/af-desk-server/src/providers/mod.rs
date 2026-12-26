@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use af_desk_db::SessionRecord;
+pub use af_protocol::ProviderAccountCapabilities;
 use af_protocol::policy::ConfigWriteRoot;
 pub use af_protocol::providers::UsageMode;
 use af_protocol::providers::{LimitScope, ProviderId, UsageTokenOverlap};
@@ -96,15 +97,46 @@ macro_rules! supported_providers {
                 }
             }
 
-            pub const fn multi_account_capabilities(self) -> MultiAccountCapabilities {
+            pub const fn account_capabilities(self) -> ProviderAccountCapabilities {
                 match self {
-                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::MULTI_ACCOUNT_CAPABILITIES),+
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::ACCOUNT_CAPABILITIES),+
                 }
             }
 
+            pub const fn multi_account_capabilities(self) -> ProviderAccountCapabilities {
+                self.account_capabilities()
+            }
+
             pub const fn supports_individual_logout(self) -> bool {
-                matches!(self, SupportedProvider::Claude | SupportedProvider::Codex)
-                    || self.multi_account_capabilities().individual_logout
+                self.account_capabilities().supports_individual_logout()
+            }
+
+            pub const fn resets_bound_identity_on_rebind(self) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::RESET_BOUND_IDENTITY_ON_REBIND),+
+                }
+            }
+
+            pub fn reset_bound_identity_for_rebind(
+                self,
+                data_dir: &Path,
+                account_id: &str,
+                auth_generation: i64,
+            ) {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.reset_bound_identity_for_rebind(data_dir, account_id, auth_generation)),+
+                }
+            }
+
+            pub fn login_command_payload(
+                self,
+                account_id: &str,
+                data_dir: &Path,
+                validated_profile_dir: Option<&Path>,
+            ) -> Option<Value> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.build_login_command_payload(account_id, data_dir, validated_profile_dir)),+
+                }
             }
 
             pub const fn min_usage_fetch_interval_secs(self) -> u64 {
@@ -870,9 +902,7 @@ impl ProviderDescriptor {
         enabled: bool,
         lock: Option<ReadOnlyLockState>,
     ) -> ProviderDescriptorDto {
-        let multi = SupportedProvider::from_id(self.id)
-            .map(SupportedProvider::multi_account_capabilities)
-            .unwrap_or(MultiAccountCapabilities::DEFAULT_DISABLED);
+        let multi = account_capabilities_for_provider_id(self.id);
         ProviderDescriptorDto {
             id: self.id.to_string(),
             display_name: self.display_name.to_string(),
@@ -1370,30 +1400,46 @@ pub enum ModelRefreshDto {
     Manual,
 }
 
-/// Wire capabilities object inside `ProviderDescriptorDto`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MultiAccountCapabilities {
-    pub official_login: bool,
-    pub identity_verification: bool,
-    pub isolated_multi_profile: bool,
-    pub individual_logout: bool,
-    pub concurrent_multi_account: bool,
-    pub per_account_usage_source: bool,
-    pub latest_version_check: bool,
-    pub opt_in_auto_update: bool,
+pub fn account_capabilities_for_provider_id(raw_id: &str) -> ProviderAccountCapabilities {
+    SupportedProvider::from_id(raw_id)
+        .map(SupportedProvider::account_capabilities)
+        .unwrap_or(ProviderAccountCapabilities::DEFAULT_DISABLED)
 }
 
-impl MultiAccountCapabilities {
-    pub const DEFAULT_DISABLED: Self = Self {
-        official_login: false,
-        identity_verification: false,
-        isolated_multi_profile: false,
-        individual_logout: false,
-        concurrent_multi_account: false,
-        per_account_usage_source: false,
-        latest_version_check: false,
-        opt_in_auto_update: false,
+pub fn build_default_login_command_payload(
+    desc: &ProviderDescriptor,
+    account_id: &str,
+    data_dir: &Path,
+    validated_profile_dir: Option<&Path>,
+) -> Option<Value> {
+    let login_command = desc.setup.sign_in_command()?;
+    let mut argv = Vec::with_capacity(1 + desc.setup.login_args.len());
+    argv.push(desc.binary_name);
+    argv.extend_from_slice(desc.setup.login_args);
+    let env_key = desc.account_env.profile_dir.env_var_name();
+    let mut env = BTreeMap::new();
+    let mut env_keys = Vec::new();
+    let dir = if let Some(pdir) = validated_profile_dir {
+        let s = pdir.display().to_string();
+        if !env_key.is_empty() {
+            env.insert(env_key.to_string(), s.clone());
+            env_keys.push(env_key.to_string());
+        }
+        s
+    } else {
+        crate::agy_account::resolve_user_home_dir(data_dir)
+            .display()
+            .to_string()
     };
+    Some(json!({
+        "accountId": account_id,
+        "command": login_command,
+        "argv": argv,
+        "envKeys": env_keys,
+        "env": env,
+        "cwd": dir,
+        "profileDir": dir,
+    }))
 }
 
 pub struct AccountIdentityProbeContext<'a> {
@@ -1414,6 +1460,7 @@ pub struct AccountIdentityProbeOutcome {
     pub identity_org: Option<String>,
     pub failure_class: Option<crate::account_auth_runtime::AccountFailureClass>,
     pub error_message: Option<String>,
+    pub snapshot: Option<crate::provider_secrets_store::AccountProbeSnapshot>,
 }
 
 pub struct AccountLogoutContext<'a> {
@@ -1668,9 +1715,32 @@ pub trait ProviderAdapter:
     PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
 {
     const SKILL_TRANSPORT: SkillTransport = SkillTransport::Host;
-    const MULTI_ACCOUNT_CAPABILITIES: MultiAccountCapabilities =
-        MultiAccountCapabilities::DEFAULT_DISABLED;
+    const ACCOUNT_CAPABILITIES: ProviderAccountCapabilities =
+        ProviderAccountCapabilities::DEFAULT_DISABLED;
+    const RESET_BOUND_IDENTITY_ON_REBIND: bool = false;
     const DESCRIPTOR: ProviderDescriptor;
+
+    fn reset_bound_identity_for_rebind(
+        &self,
+        _data_dir: &Path,
+        _account_id: &str,
+        _auth_generation: i64,
+    ) {
+    }
+
+    fn build_login_command_payload(
+        &self,
+        account_id: &str,
+        data_dir: &Path,
+        validated_profile_dir: Option<&Path>,
+    ) -> Option<Value> {
+        build_default_login_command_payload(
+            &Self::DESCRIPTOR,
+            account_id,
+            data_dir,
+            validated_profile_dir,
+        )
+    }
 
     fn probe_account_identity(
         &self,
@@ -1686,6 +1756,7 @@ pub trait ProviderAdapter:
                 identity_org: None,
                 failure_class: None,
                 error_message: None,
+                snapshot: None,
             }
         }
     }
@@ -2007,6 +2078,17 @@ impl ResolvedPermission {
     }
 
     pub const fn allows_lsp_bridge(self, isolation: IsolationScope) -> bool {
+        match isolation {
+            IsolationScope::AfWorker | IsolationScope::Bot => false,
+            IsolationScope::Session => {
+                !matches!(self.profile, ToolProfile::NoTools)
+                    && !matches!(self.policy, TurnPermissionPolicy::UnattendedReject)
+                    && !self.unattended_non_full
+            }
+        }
+    }
+
+    pub const fn allows_inline_report_mcp(self, isolation: IsolationScope) -> bool {
         match isolation {
             IsolationScope::AfWorker | IsolationScope::Bot => false,
             IsolationScope::Session => {
@@ -2655,6 +2737,7 @@ pub struct TurnRequest<'a> {
     pub readonly_mcp: Option<ReadOnlyMcpAttachment>,
     pub session_work_items_mcp: Option<SessionWorkItemsMcpAttachment>,
     pub lsp_bridge_mcp: Option<crate::lsp_manager::bridge::LspBridgeMcpAttachment>,
+    pub inline_report_mcp: Option<crate::inline_report_mcp::InlineReportMcpAttachment>,
     pub skill_mcp: Option<SkillMcpAttachment>,
     pub external_mcp: Option<ExternalMcpAttachment>,
     pub attachments: &'a [SavedChatAttachment],
@@ -3082,6 +3165,268 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn account_capabilities_match_fixture_and_synthetic_adapters_fail_closed() {
+        let fixture_raw = include_str!(
+            "../../../../../design/fixtures/provider-login/v1/05-capabilities-n-account.json"
+        );
+        let fixture: Value = serde_json::from_str(fixture_raw).expect("fixture json");
+        let profiles = fixture["profiles"].as_array().expect("profiles");
+        let expected_keys: std::collections::BTreeSet<&str> = profiles[0]["capabilities"]
+            .as_object()
+            .expect("caps obj")
+            .keys()
+            .map(String::as_str)
+            .collect();
+
+        for provider in SupportedProvider::ALL {
+            let caps = provider.account_capabilities();
+            let encoded = serde_json::to_value(caps).expect("encode caps");
+            let actual_keys: std::collections::BTreeSet<&str> = encoded
+                .as_object()
+                .expect("encoded obj")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(actual_keys, expected_keys, "keys for {}", provider.id());
+            assert_eq!(
+                account_capabilities_for_provider_id(provider.id()),
+                caps,
+                "lookup for {}",
+                provider.id()
+            );
+            assert_eq!(
+                provider.supports_individual_logout(),
+                caps.supports_individual_logout(),
+                "logout for {}",
+                provider.id()
+            );
+        }
+
+        assert_eq!(
+            account_capabilities_for_provider_id("provider-unconfigured"),
+            ProviderAccountCapabilities::DEFAULT_DISABLED
+        );
+        assert_eq!(
+            account_capabilities_for_provider_id("ollama"),
+            ProviderAccountCapabilities::DEFAULT_DISABLED
+        );
+
+        let claude = SupportedProvider::Claude.account_capabilities();
+        assert!(claude.supports_multi_account());
+        assert!(claude.supports_individual_logout());
+        assert!(claude.supports_concurrent_multi_account());
+        assert!(!claude.per_account_usage_source);
+        assert!(claude.latest_version_check);
+        assert!(!claude.opt_in_auto_update);
+
+        let codex = SupportedProvider::Codex.account_capabilities();
+        assert!(codex.supports_multi_account());
+        assert!(codex.supports_individual_logout());
+        assert!(codex.supports_concurrent_multi_account());
+        assert!(codex.per_account_usage_source);
+        assert!(codex.latest_version_check);
+        assert!(!codex.opt_in_auto_update);
+
+        let agy = SupportedProvider::Agy.account_capabilities();
+        assert!(agy.official_login);
+        assert!(!agy.identity_verification);
+        assert!(!agy.isolated_multi_profile);
+        assert!(!agy.supports_multi_account());
+        assert!(!agy.supports_individual_logout());
+        assert!(!agy.supports_concurrent_multi_account());
+        assert!(!agy.per_account_usage_source);
+        assert!(!agy.latest_version_check);
+        assert!(!agy.opt_in_auto_update);
+        assert_eq!(
+            agy.official_login,
+            crate::agy_account::AGY_MULTI_ACCOUNT_CAPABILITIES.official_login
+        );
+        assert_eq!(
+            agy.identity_verification,
+            crate::agy_account::AGY_MULTI_ACCOUNT_CAPABILITIES.identity_verification
+        );
+        assert_eq!(
+            agy.isolated_multi_profile,
+            crate::agy_account::AGY_MULTI_ACCOUNT_CAPABILITIES.isolated_multi_profile
+        );
+
+        struct FourthDisabledAdapter;
+        impl PermissionMapping for FourthDisabledAdapter {
+            type Plan = ();
+            fn permission_plan(&self, _permission: ResolvedPermission) {}
+        }
+        impl TurnLauncher for FourthDisabledAdapter {
+            fn launch(&self, _request: &TurnRequest<'_>) -> TurnTransport {
+                unreachable!("not launched")
+            }
+        }
+        impl SetupProbe for FourthDisabledAdapter {
+            async fn probe(&self, _env: &SetupProbeEnv) -> SetupCheck {
+                unreachable!("not probed")
+            }
+        }
+        impl ModelDiscoverer for FourthDisabledAdapter {
+            async fn discover(&self, _ctx: &DiscoveryContext<'_>) -> Result<Vec<Value>, String> {
+                Ok(Vec::new())
+            }
+        }
+        impl QuotaProbe for FourthDisabledAdapter {
+            async fn probe_quota(
+                &self,
+                _data_dir: &Path,
+                _home: &Path,
+                _env_path: Option<&str>,
+                _account: Option<&Value>,
+            ) -> Option<Vec<crate::cli_turn_types::CliRateLimitWindow>> {
+                None
+            }
+        }
+        impl ProviderAdapter for FourthDisabledAdapter {
+            const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+                id: "provider-next-disabled",
+                aliases: &[],
+                binary_name: "next-cli",
+                display_name: "Next Disabled",
+                setup: SetupSpec {
+                    label: "Next Disabled",
+                    subtitle: "Synthetic",
+                    install: InstallHint {
+                        command: "next-cli install",
+                        docs_url: None,
+                    },
+                    login_command: "next-cli login",
+                    login_args: &["login"],
+                    login_verification: LoginVerification::DeferredToSession,
+                    legacy_account_aliases: &[],
+                },
+                ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
+            };
+        }
+
+        struct FourthMultiAdapter;
+        impl PermissionMapping for FourthMultiAdapter {
+            type Plan = ();
+            fn permission_plan(&self, _permission: ResolvedPermission) {}
+        }
+        impl TurnLauncher for FourthMultiAdapter {
+            fn launch(&self, _request: &TurnRequest<'_>) -> TurnTransport {
+                unreachable!("not launched")
+            }
+        }
+        impl SetupProbe for FourthMultiAdapter {
+            async fn probe(&self, _env: &SetupProbeEnv) -> SetupCheck {
+                unreachable!("not probed")
+            }
+        }
+        impl ModelDiscoverer for FourthMultiAdapter {
+            async fn discover(&self, _ctx: &DiscoveryContext<'_>) -> Result<Vec<Value>, String> {
+                Ok(Vec::new())
+            }
+        }
+        impl QuotaProbe for FourthMultiAdapter {
+            async fn probe_quota(
+                &self,
+                _data_dir: &Path,
+                _home: &Path,
+                _env_path: Option<&str>,
+                _account: Option<&Value>,
+            ) -> Option<Vec<crate::cli_turn_types::CliRateLimitWindow>> {
+                None
+            }
+        }
+        impl ProviderAdapter for FourthMultiAdapter {
+            const ACCOUNT_CAPABILITIES: ProviderAccountCapabilities = ProviderAccountCapabilities {
+                official_login: true,
+                identity_verification: true,
+                isolated_multi_profile: true,
+                individual_logout: false,
+                concurrent_multi_account: true,
+                per_account_usage_source: false,
+                latest_version_check: false,
+                opt_in_auto_update: false,
+            };
+            const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+                id: "provider-next",
+                aliases: &[],
+                binary_name: "next-cli",
+                display_name: "Next Multi",
+                setup: SetupSpec {
+                    label: "Next Multi",
+                    subtitle: "Synthetic",
+                    install: InstallHint {
+                        command: "next-cli install",
+                        docs_url: None,
+                    },
+                    login_command: "next-cli login",
+                    login_args: &["login"],
+                    login_verification: LoginVerification::DeferredToSession,
+                    legacy_account_aliases: &[],
+                },
+                account_env: AccountEnvSpec {
+                    profile_dir: ProfileDirEnv::Custom("NEXT_HOME"),
+                    subscription_env_removals: &[],
+                    isolated_only_subscription_removals: &[],
+                    subscription_guard: SubscriptionGuard::Off,
+                    api_key: ApiKeyEnv {
+                        api_key_var: "",
+                        base_url_var: None,
+                        clear_vars_without_endpoint: &[],
+                        always_clear_vars: &[],
+                    },
+                },
+                ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
+            };
+        }
+
+        let disabled_caps = <FourthDisabledAdapter as ProviderAdapter>::ACCOUNT_CAPABILITIES;
+        assert_eq!(disabled_caps, ProviderAccountCapabilities::DEFAULT_DISABLED);
+        assert!(!disabled_caps.official_login);
+        assert!(!disabled_caps.supports_multi_account());
+
+        let future_profile = profiles
+            .iter()
+            .find(|p| p["name"] == "future_custom_provider")
+            .expect("future_custom_provider fixture");
+        let fixture_caps: ProviderAccountCapabilities =
+            serde_json::from_value(future_profile["capabilities"].clone()).expect("fixture caps");
+        let multi_caps = <FourthMultiAdapter as ProviderAdapter>::ACCOUNT_CAPABILITIES;
+        assert_eq!(multi_caps, fixture_caps);
+        assert!(multi_caps.supports_multi_account());
+        assert!(multi_caps.supports_concurrent_multi_account());
+        assert!(!multi_caps.supports_individual_logout());
+        assert!(
+            future_profile["sampleAccounts"]
+                .as_array()
+                .expect("sampleAccounts")
+                .len()
+                >= 3
+        );
+
+        let fake_data = std::env::temp_dir().join("af-d20-s2-fourth-login-test");
+        let profile_dir = fake_data.join("profiles/next-03");
+        let payload = FourthMultiAdapter
+            .build_login_command_payload("next-03", &fake_data, Some(&profile_dir))
+            .expect("default login command payload");
+        assert_eq!(payload["accountId"], "next-03");
+        assert_eq!(payload["command"], "next-cli login");
+        assert_eq!(payload["argv"], json!(["next-cli", "login"]));
+        assert_eq!(payload["envKeys"], json!(["NEXT_HOME"]));
+        assert_eq!(
+            payload["env"]["NEXT_HOME"],
+            profile_dir.display().to_string()
+        );
+
+        assert_eq!(
+            crate::account_auth_runtime::AccountFailureClass::parse("cli_auth_expired"),
+            Some(crate::account_auth_runtime::AccountFailureClass::CliAuthExpired)
+        );
+        assert_eq!(
+            crate::account_auth_runtime::AccountFailureClass::parse("unknown_class"),
+            None
+        );
+    }
+
+    #[test]
     fn mcp_attachment_debug_redacts_bearer_token() {
         let secret = "super-secret-bearer-token-9f8e7d6c";
         let wi = SessionWorkItemsMcpAttachment {
@@ -3207,6 +3552,43 @@ pub(crate) mod tests {
         assert!(!no_tools.allows_lsp_bridge(IsolationScope::Session));
         assert!(!unattended_reject.allows_lsp_bridge(IsolationScope::Session));
         assert!(!unattended_non_full.allows_lsp_bridge(IsolationScope::Session));
+    }
+
+    #[test]
+    fn resolved_permission_gates_inline_report_mcp_strictly_to_allowed_sessions() {
+        let writable = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            false,
+        );
+        let readonly = ResolvedPermission::from_parts(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+        let no_tools = ResolvedPermission::from_parts(
+            ToolProfile::NoTools,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+        let unattended_reject = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::UnattendedReject,
+            false,
+        );
+        let unattended_non_full = ResolvedPermission::from_parts(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            true,
+        );
+
+        assert!(writable.allows_inline_report_mcp(IsolationScope::Session));
+        assert!(readonly.allows_inline_report_mcp(IsolationScope::Session));
+        assert!(!writable.allows_inline_report_mcp(IsolationScope::AfWorker));
+        assert!(!writable.allows_inline_report_mcp(IsolationScope::Bot));
+        assert!(!no_tools.allows_inline_report_mcp(IsolationScope::Session));
+        assert!(!unattended_reject.allows_inline_report_mcp(IsolationScope::Session));
+        assert!(!unattended_non_full.allows_inline_report_mcp(IsolationScope::Session));
     }
 
     #[test]

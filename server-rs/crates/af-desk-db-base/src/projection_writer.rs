@@ -315,8 +315,8 @@ impl ProjectionWriter {
             let mut errors = Vec::new();
             for proj in &validated.projects {
                 conn.execute_batch("SAVEPOINT proj_write;")?;
-                match write_project_to_db(&conn, proj, true) {
-                    Ok(()) => {
+                match write_project_to_db(&conn, proj, true, 0) {
+                    Ok(_) => {
                         conn.execute_batch("RELEASE SAVEPOINT proj_write;")?;
                         committed += 1;
                     }
@@ -354,6 +354,7 @@ struct ValidatedProject {
     board_meta_base: Map<String, Value>,
 }
 
+#[derive(PartialEq, Eq)]
 struct ValidatedRun {
     run: String,
     origin: Option<String>,
@@ -362,6 +363,7 @@ struct ValidatedRun {
     row_json: String,
 }
 
+#[derive(PartialEq, Eq)]
 struct ValidatedCard {
     key: String,
     origin: Option<String>,
@@ -762,13 +764,15 @@ fn apply_validated_snapshot(
 
     let mut committed_projects = 0usize;
     let mut write_errors = Vec::new();
+    let mut project_rowid = 0;
     for proj in &snapshot.projects {
         match run_in_immediate_tx(conn, || {
-            write_project_to_db(conn, proj, true)?;
-            Ok(true)
+            write_project_to_db(conn, proj, true, project_rowid)
         }) {
-            Ok(true) => committed_projects += 1,
-            Ok(false) => {}
+            Ok(rowid) => {
+                committed_projects += 1;
+                project_rowid = rowid;
+            }
             Err(err) if is_constraint_db_error(&err) => {
                 write_errors.push(format!("{}: {err}", proj.id));
             }
@@ -795,34 +799,123 @@ fn write_snapshot_meta(
     was_initialized: bool,
     write_errors: &[String],
 ) -> Result<(), DbError> {
-    let mut upsert_meta = conn.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)")?;
     if was_initialized
         || (snapshot.complete_worktrees
             && snapshot.validation_errors.is_empty()
             && snapshot.project_errors.is_empty()
             && write_errors.is_empty())
     {
-        upsert_meta.execute(params!["board_schema", snapshot.schema])?;
+        write_changed_meta(conn, "board_schema", &snapshot.schema)?;
     }
-    upsert_meta.execute(params!["state_root", snapshot.state_root])?;
-    upsert_meta.execute(params!["global_json", snapshot.global_json])?;
-    upsert_meta.execute(params!["self_json", snapshot.self_json])?;
+    write_changed_meta(conn, "state_root", &snapshot.state_root)?;
+    write_changed_meta(conn, "global_json", &snapshot.global_json)?;
+    write_changed_meta(conn, "self_json", &snapshot.self_json)?;
     let order_json = serde_json::to_string(&snapshot.project_order)?;
-    upsert_meta.execute(params!["project_order_json", order_json])?;
+    write_changed_meta(conn, "project_order_json", &order_json)?;
     Ok(())
+}
+
+fn write_changed_meta(conn: &Connection, key: &str, value: &str) -> Result<(), DbError> {
+    let found = conn
+        .query_row(
+            "SELECT 1 FROM meta WHERE k = ?1 AND v = ?2",
+            params![key, value],
+            |_| Ok(()),
+        )
+        .optional()?;
+    if found.is_none() {
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+    }
+    Ok(())
+}
+
+fn read_or_rewrite<T: Default>(
+    conn: &Connection,
+    stored: rusqlite::Result<T>,
+) -> Result<T, DbError> {
+    match stored {
+        Ok(found) => Ok(found),
+        Err(
+            rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..),
+        ) if !conn.is_autocommit() => Ok(T::default()),
+        Err(err) => Err(DbError::Sqlite(err)),
+    }
+}
+
+fn stored_runs_match(conn: &Connection, proj: &ValidatedProject) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(
+        "SELECT rowid, run, origin, card_state, desired, row_json FROM runs WHERE project = ?1",
+    )?;
+    let mut stored = stmt
+        .query_map([&proj.id], |r| {
+            let row = ValidatedRun {
+                run: r.get(1)?,
+                origin: r.get(2)?,
+                card_state: r.get(3)?,
+                desired: r.get(4)?,
+                row_json: r.get(5)?,
+            };
+            Ok((r.get::<_, i64>(0)?, row))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    stored.sort_unstable_by_key(|(rowid, _)| *rowid);
+    Ok(stored.iter().map(|(_, row)| row).eq(&proj.runs))
+}
+
+fn stored_cards_match(conn: &Connection, proj: &ValidatedProject) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(
+        "SELECT rowid, key, origin, title, provider, host, request_id, run, card_state, exec_args_json FROM cards WHERE project = ?1",
+    )?;
+    let mut stored = stmt
+        .query_map([&proj.id], |r| {
+            let row = ValidatedCard {
+                key: r.get(1)?,
+                origin: r.get(2)?,
+                title: r.get(3)?,
+                provider: r.get(4)?,
+                host: r.get(5)?,
+                request_id: r.get(6)?,
+                run: r.get(7)?,
+                card_state: r.get(8)?,
+                exec_args_json: r.get(9)?,
+            };
+            Ok((r.get::<_, i64>(0)?, row))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    stored.sort_unstable_by_key(|(rowid, _)| *rowid);
+    Ok(stored.iter().map(|(_, row)| row).eq(&proj.cards))
 }
 
 fn write_project_to_db(
     conn: &Connection,
     proj: &ValidatedProject,
     snapshot_verified: bool,
-) -> Result<(), DbError> {
-    conn.execute(
-        "INSERT OR REPLACE INTO projects (id, path, kit_json) VALUES (?1, ?2, ?3)",
-        params![proj.id, proj.path, proj.kit_json],
-    )?;
-    conn.execute("DELETE FROM runs WHERE project = ?1", [&proj.id])?;
-    {
+    after_rowid: i64,
+) -> Result<i64, DbError> {
+    let stored_rowid = conn
+        .query_row(
+            "SELECT rowid FROM projects WHERE id = ?1 AND path = ?2 AND kit_json = ?3 AND rowid > ?4",
+            params![proj.id, proj.path, proj.kit_json, after_rowid],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?;
+    let rowid = match stored_rowid {
+        Some(rowid) => rowid,
+        None => {
+            conn.execute(
+                "INSERT OR REPLACE INTO projects (id, path, kit_json) VALUES (?1, ?2, ?3)",
+                params![proj.id, proj.path, proj.kit_json],
+            )?;
+            conn.last_insert_rowid()
+        }
+    };
+    if !read_or_rewrite(conn, stored_runs_match(conn, proj))? {
+        conn.execute("DELETE FROM runs WHERE project = ?1", [&proj.id])?;
         let mut insert_run = conn.prepare(
             "INSERT INTO runs (project, run, origin, card_state, desired, row_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
@@ -837,8 +930,8 @@ fn write_project_to_db(
             ])?;
         }
     }
-    conn.execute("DELETE FROM cards WHERE project = ?1", [&proj.id])?;
-    {
+    if !read_or_rewrite(conn, stored_cards_match(conn, proj))? {
+        conn.execute("DELETE FROM cards WHERE project = ?1", [&proj.id])?;
         let mut insert_card = conn.prepare(
             "INSERT INTO cards (project, key, origin, title, provider, host, request_id, run, card_state, exec_args_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
@@ -863,11 +956,8 @@ fn write_project_to_db(
     }
     let meta_json = serde_json::to_string(&Value::Object(meta_obj))?;
     let meta_key = format!("{PROJECT_BOARD_PREFIX}{}", proj.id);
-    conn.execute(
-        "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
-        params![meta_key, meta_json],
-    )?;
-    Ok(())
+    write_changed_meta(conn, &meta_key, &meta_json)?;
+    Ok(rowid)
 }
 
 fn prune_projects_from_db(
@@ -1235,6 +1325,215 @@ mod tests {
             .expect("rebuild corrupt");
         assert!(report3.rebuilt);
         assert!(reader.is_initialized());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unchanged_snapshot_writes_nothing_and_changed_project_keeps_snapshot_order() {
+        let dir = temp_dir("unchanged");
+        let writer = ProjectionWriter::for_data_dir(&dir);
+        let sha = "4444444444444444444444444444444444444444";
+        let project = |id: &str| {
+            let repo = format!("/tmp/repo-{id}");
+            let mut project = sample_snapshot(id, &repo, "/tmp/wt", sha)["projects"][0].clone();
+            for (list, key, value) in [("runs", "run", "run-0"), ("cards", "key", "card:0")] {
+                let mut second = project["board"][list][0].clone();
+                second[key] = json!(value);
+                project["board"][list]
+                    .as_array_mut()
+                    .expect("list")
+                    .push(second);
+            }
+            project
+        };
+        let mut snap = sample_snapshot("proj-c", "/tmp/repo-c", "/tmp/wt", sha);
+        snap["projects"] = json!([project("proj-c"), project("proj-a"), project("proj-b")]);
+
+        writer.apply_snapshot_value(&snap).expect("first apply");
+        let first = fs::read(writer.db_path()).expect("read after first apply");
+        let report = writer.apply_snapshot_value(&snap).expect("same apply");
+        assert!(!report.rebuilt);
+        assert_eq!(report.committed_projects, 3);
+        assert_eq!(
+            fs::read(writer.db_path()).expect("read after same apply"),
+            first
+        );
+
+        let conn = Connection::open(writer.db_path()).expect("open");
+        let validated = parse_and_validate_snapshot(&snap).expect("validate");
+        apply_validated_snapshot(&conn, &validated).expect("same apply on one connection");
+        let changes: i64 = conn
+            .query_row("SELECT total_changes()", [], |r| r.get(0))
+            .expect("total changes");
+        assert_eq!(changes, 0);
+
+        let rows = |sql: &str| -> Vec<String> {
+            let mut stmt = conn.prepare(sql).expect("prepare");
+            stmt.query_map([], |r| r.get(0))
+                .expect("query")
+                .collect::<Result<_, _>>()
+                .expect("rows")
+        };
+        let others = "SELECT 'run ' || rowid || project || run FROM runs WHERE project <> 'proj-a'
+             UNION ALL SELECT 'card ' || rowid || project || key FROM cards WHERE project <> 'proj-a'";
+        let others_before = rows(others);
+
+        let changed = &mut snap["projects"][1];
+        changed["kit"]["version"] = json!("2.0.0");
+        changed["board"]["runs"]
+            .as_array_mut()
+            .expect("runs")
+            .reverse();
+        changed["board"]["cards"][0]["title"] = json!("T2");
+        changed["board"]["control"] = json!({ "hold": "pause" });
+        writer.apply_snapshot_value(&snap).expect("changed apply");
+
+        assert_eq!(rows(others), others_before);
+        assert_eq!(
+            rows("SELECT id FROM projects ORDER BY rowid"),
+            ["proj-c", "proj-a", "proj-b"]
+        );
+        assert_eq!(
+            rows("SELECT kit_json FROM projects WHERE id = 'proj-a'"),
+            [r#"{"version":"2.0.0"}"#]
+        );
+        assert_eq!(
+            rows("SELECT run FROM runs WHERE project = 'proj-a' ORDER BY rowid"),
+            ["run-0", "run-1"]
+        );
+        assert_eq!(
+            rows("SELECT title FROM cards WHERE project = 'proj-a' ORDER BY rowid"),
+            ["T2", "T1"]
+        );
+        assert!(rows("SELECT v FROM meta WHERE k = 'project_board:proj-a'")[0].contains("pause"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reorder_only_updates_project_order_without_rewriting_runs_or_cards() {
+        let dir = temp_dir("reorder-only");
+        let writer = ProjectionWriter::for_data_dir(&dir);
+        let sha = "5555555555555555555555555555555555555555";
+        let project = |id: &str| {
+            let repo = format!("/tmp/repo-{id}");
+            sample_snapshot(id, &repo, "/tmp/wt", sha)["projects"][0].clone()
+        };
+        let mut snap = sample_snapshot("proj-c", "/tmp/repo-c", "/tmp/wt", sha);
+        let proj_c = project("proj-c");
+        let proj_a = project("proj-a");
+        let proj_b = project("proj-b");
+        snap["projects"] = json!([proj_c.clone(), proj_a.clone(), proj_b.clone()]);
+        writer.apply_snapshot_value(&snap).expect("first apply");
+
+        let conn = Connection::open(writer.db_path()).expect("open");
+        let rows = |sql: &str| -> Vec<String> {
+            let mut stmt = conn.prepare(sql).expect("prepare");
+            stmt.query_map([], |r| r.get(0))
+                .expect("query")
+                .collect::<Result<_, _>>()
+                .expect("rows")
+        };
+        let child_rowids_sql = "SELECT 'run ' || rowid || project || run FROM runs
+             UNION ALL SELECT 'card ' || rowid || project || key FROM cards";
+        let children_before = rows(child_rowids_sql);
+
+        snap["projects"] = json!([proj_b, proj_c, proj_a]);
+        let report = writer.apply_snapshot_value(&snap).expect("reorder apply");
+        assert!(!report.rebuilt);
+        assert_eq!(report.committed_projects, 3);
+        assert_eq!(rows(child_rowids_sql), children_before);
+        assert_eq!(
+            rows("SELECT id FROM projects ORDER BY rowid"),
+            ["proj-b", "proj-c", "proj-a"]
+        );
+        assert_eq!(
+            rows("SELECT v FROM meta WHERE k = 'project_order_json'"),
+            [r#"["proj-b","proj-c","proj-a"]"#]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_stored_column_types_are_rewritten_and_non_decode_errors_propagate() {
+        let dir = temp_dir("decode-fallback");
+        let writer = ProjectionWriter::for_data_dir(&dir);
+        let sha = "6666666666666666666666666666666666666666";
+        let snap = sample_snapshot("proj-fix", "/tmp/repo-fix", "/tmp/wt", sha);
+        writer.apply_snapshot_value(&snap).expect("initial apply");
+
+        let conn = Connection::open(writer.db_path()).expect("open");
+        conn.execute(
+            "UPDATE runs SET row_json = X'0001' WHERE project = 'proj-fix'",
+            [],
+        )
+        .expect("corrupt run row_json type");
+        conn.execute(
+            "UPDATE cards SET title = X'0002' WHERE project = 'proj-fix'",
+            [],
+        )
+        .expect("corrupt card title type");
+        conn.execute(
+            "UPDATE projects SET kit_json = NULL WHERE id = 'proj-fix'",
+            [],
+        )
+        .expect("null kit_json");
+        conn.execute("UPDATE meta SET v = X'0003' WHERE k = 'state_root'", [])
+            .expect("corrupt meta value type");
+
+        let report = writer.apply_snapshot_value(&snap).expect("repair apply");
+        assert!(!report.rebuilt);
+        assert_eq!(report.committed_projects, 1);
+        let row_json: String = conn
+            .query_row(
+                "SELECT row_json FROM runs WHERE project = 'proj-fix'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("repaired row_json");
+        assert!(row_json.contains("run-1"));
+        let title: String = conn
+            .query_row(
+                "SELECT title FROM cards WHERE project = 'proj-fix'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("repaired title");
+        assert_eq!(title, "T1");
+        let kit_json: String = conn
+            .query_row(
+                "SELECT kit_json FROM projects WHERE id = 'proj-fix'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("repaired kit_json");
+        assert_eq!(kit_json, r#"{"version":"1.0.0"}"#);
+        let state_root: String = conn
+            .query_row("SELECT v FROM meta WHERE k = 'state_root'", [], |r| {
+                r.get(0)
+            })
+            .expect("repaired state_root");
+        assert_eq!(state_root, "/tmp/state");
+
+        let decode_err = || {
+            rusqlite::Error::InvalidColumnType(
+                0,
+                "row_json".to_string(),
+                rusqlite::types::Type::Blob,
+            )
+        };
+        assert!(read_or_rewrite::<bool>(&conn, Err(decode_err())).is_err());
+
+        conn.execute_batch("BEGIN IMMEDIATE;").expect("begin tx");
+        assert!(!read_or_rewrite::<bool>(&conn, Err(decode_err())).expect("decode err in tx"));
+        let corrupt_err = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            Some("corrupt".to_string()),
+        );
+        assert!(read_or_rewrite::<bool>(&conn, Err(corrupt_err)).is_err());
+        conn.execute_batch("ROLLBACK;").expect("rollback");
 
         let _ = fs::remove_dir_all(&dir);
     }

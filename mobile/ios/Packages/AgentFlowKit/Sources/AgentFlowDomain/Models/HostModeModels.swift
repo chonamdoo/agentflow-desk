@@ -34,6 +34,8 @@ public struct HostStatus: Codable, Sendable, Equatable, Hashable {
     public let desktopConnected: Bool?
     public let qaNodeOnline: Bool?
     public let activeRunCount: Int?
+    public let hostResources: HostResourcesSnapshot?
+    public let servers: [HostLocalServer]?
 
     public init(
         mode: HostMode,
@@ -42,7 +44,9 @@ public struct HostStatus: Codable, Sendable, Equatable, Hashable {
         instanceId: String,
         desktopConnected: Bool? = nil,
         qaNodeOnline: Bool? = nil,
-        activeRunCount: Int? = nil
+        activeRunCount: Int? = nil,
+        hostResources: HostResourcesSnapshot? = nil,
+        servers: [HostLocalServer]? = nil
     ) {
         self.mode = mode
         self.headlessHost = headlessHost
@@ -51,6 +55,8 @@ public struct HostStatus: Codable, Sendable, Equatable, Hashable {
         self.desktopConnected = desktopConnected
         self.qaNodeOnline = qaNodeOnline
         self.activeRunCount = activeRunCount
+        self.hostResources = hostResources
+        self.servers = servers
     }
 }
 
@@ -203,7 +209,12 @@ public struct HostModeReducer: MviReducer {
                     mode: response.mode,
                     headlessHost: current.headlessHost,
                     canResume: response.mode == .bootHold,
-                    instanceId: current.instanceId
+                    instanceId: current.instanceId,
+                    desktopConnected: current.desktopConnected,
+                    qaNodeOnline: current.qaNodeOnline,
+                    activeRunCount: current.activeRunCount,
+                    hostResources: current.hostResources,
+                    servers: current.servers
                 )
             }
             next.errorMessage = nil

@@ -343,6 +343,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "af-desk-db-core|--lib"
   "af-desk-db-base|--lib"
   "af-desk-db-sessions|--lib"
+  "af-desk-db-bots|--lib"
   "af-desk-db-usage|--lib"
   "af-desk-db-access|--lib"
   "af-desk-db-delivery|--lib"
