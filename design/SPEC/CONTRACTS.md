@@ -3350,6 +3350,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
    - 1:1 봇 대화 결과 카드의 비승인 체크리스트(예: 행사 준비 목록 체크 유지)는 `POST /api/bots/:id/genui/:blockId/submit`(승인 요청 `approvalId` 생성 경로)으로 라우팅하는 것을 금지한다. 체크리스트 토글로 생성되는 `bot_approvals` 행은 **0건**이어야 한다(`C1`).
    - 체크리스트 항목의 일부 또는 전체 체크 완료는 `af` 코딩 실행의 완료 근거가 아니며 `run.done` 진실을 변경하지 않는다(§2.1, §26.1). 모든 조회·수정 응답은 명시적으로 **`"isRunDoneTruth": false`**와 **`"createsApproval": false`**를 싣는다(`C2`).
    - 세션 단위 체크리스트는 기존 `GET/POST/PATCH /api/sessions/:id/work-items`(`isRunDoneTruth: false`, `work_items.rs`)를 그대로 사용한다.
+   - **에이전트의 끝냄 보고(`doneReport`).** 세션 할 일은 선택 칸 `doneReport`를 싣는다. 값은 `null`이거나 `{"evidence","reportedAt"}`다. MCP 도구 `desk.session.work_items.transition`은 `status`가 `in_progress`일 때만 선택 값 `doneEvidence`(빈 글이 아닌 2,000자 이하, 비밀은 가린다)를 받고, 받으면 `doneReport`를 적는다. 상태는 `in_progress` 그대로이고 `verified_done`이 되지 않는다. `user_confirmed`와 프로바이더 할 일 목록은 근거로 받지 않으며 오류 코드는 끝냄 근거와 같다. 사람이 `PATCH`로 끝냄(`verified_done`)을 정할 때는 지금처럼 `evidenceRef`를 보내야 한다. 서버가 `doneReport`를 근거로 저절로 옮기지 않는다. 보고한 뒤 누구든 상태나 제목을 바꾸거나 `doneEvidence` 없이 다시 옮기면 `doneReport`는 `null`이 된다. 보고는 모델 호출, 푸시, 승인을 만들지 않고 `run.done`과 관계가 없다. 바뀌면 `session.work_items.updated`를 지금처럼 1건 보낸다. 누가 읽고 쓸 수 있는지는 바뀌지 않는다.
 2. **전용 엔드포인트·DB 경계 및 기능 표지 (`C3`, `C4`).**
    - 기능 표지(§28): `CapabilityId::BotsResultChecklists`(`"bots.result_checklists"`).
    - 조회: `GET /api/bots/:id/result-checklists/:blockId`
@@ -4861,6 +4862,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ---
 
 ## 변경 기록
+
+### 2026-12-27 · #3360 에이전트의 끝냄 보고 `doneReport`
+
+세션 할 일에 선택 칸 `doneReport`를 더했다. 까닭: 에이전트가 일을 마쳐도 할 일 목록에는 `진행 중`으로만 남아 사람이 알기 어려웠다(`#3360`). 끝냄은 계속 사람만 정한다. 이관 `20261227040000_session_work_item_done_report`가 `session_work_items`에 열 2개(`done_report_evidence`, `done_report_at`)를 더한다. 닿는 패키지는 `af-desk-db-core`, `af-desk-db-sessions`, `af-desk-db`, `af-desk-server`이며 `app/packages/contracts`와 앱 화면은 후속 PR에서 맞춘다.
 
 ### 2026-12-26 · D23 S0 + S1C 프로바이더 무관 자율 Todo 수명주기 계약 (`ADR-0042`)
 

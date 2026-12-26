@@ -67,6 +67,10 @@ public struct BoardView: View {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     chips(state: state)
 
+                    if let warning = state.toolApprovalsWarning {
+                        RefusalNoticeBanner(title: "도구 승인 요청을 불러오지 못했습니다", detail: warning)
+                    }
+
                     if connection.state.activeProfile == nil {
                         NaraNote(
                             message: "연결된 Nara가 없습니다",

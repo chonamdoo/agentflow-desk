@@ -253,7 +253,8 @@ fn writes_projects_settings_accounts_mcp_automations_github_and_qa_transactional
             "transport": "stdio",
             "riskTier": "read_only"
         }))
-        .expect("upsert mcp");
+        .expect("upsert mcp")
+        .install;
     let iid = mcp["installId"].as_str().expect("installId");
     db.update_mcp_install(iid, &json!({ "enabled": false }))
         .expect("update mcp");

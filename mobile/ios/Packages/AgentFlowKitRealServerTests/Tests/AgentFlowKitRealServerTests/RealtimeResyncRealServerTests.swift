@@ -1,6 +1,8 @@
 #if os(macOS)
 @testable import AgentFlowData
 import AgentFlowDomain
+@testable import AgentFlowFeatures
+import Factory
 import Foundation
 import XCTest
 
@@ -105,6 +107,96 @@ final class RealtimeResyncRealServerTests: XCTestCase {
 
             let recovered = try await repo.fetchRoomDetail(roomId: "room-1")
             XCTAssertTrue(recovered.messages.contains { $0.content == "지워진 알림의 말" })
+        }
+    }
+
+    func testWorkspaceStreamReceivesLiveServerMutationAndResyncOnReconnect() async throws {
+        try await LiveDesk.run { desk in
+            let phone = try await desk.pair(.standard)
+            PushTokenCenter.shared.update(deviceToken: Data([0xab, 0xcd]))
+            Container.shared.manager.reset()
+            Scope.singleton.reset()
+            Container.shared.apiClient.register { phone.api }
+            Container.shared.remoteProfileStore.register { phone.profiles }
+            Container.shared.biometricSigner.register { RealServerStubSigner() }
+            defer {
+                Container.shared.manager.reset()
+                Scope.singleton.reset()
+            }
+
+            let stores = AppStores(receivesSystemNotifications: false)
+            stores.connection.send(
+                .loaded(
+                    profiles: [phone.profile],
+                    activeId: phone.profile.id,
+                    vpn: VpnInterfaceStatus(isConnected: true, hasUtunInterface: false, tailscaleIPv4: nil, interfaceNames: [])
+                )
+            )
+            try await desk.wait("연결 프로필 로드 완료") {
+                stores.connection.state.activeProfile != nil
+            }
+
+            let initialToken = stores.realtimeSignals.snapshot.botMemoryRevision
+            let streamTask = Task { @MainActor in
+                for await event in stores.roomRealtimeClient.streamWorkspaceEvents() {
+                    stores.handleWorkspaceRealtimeEvent(event)
+                }
+            }
+            defer { streamTask.cancel() }
+
+            try await desk.wait("초기 resync가 AppStores 실시간 신호를 갱신") {
+                stores.realtimeSignals.snapshot.botMemoryRevision != initialToken
+            }
+
+            let botId = try await desk.makeBot("ws-sync-bot")
+            let memoryClient = LiveBotDashboardMemoryClient(api: phone.api, profileStore: phone.profiles)
+            let memoryVM = BotDashboardMemoryViewModel()
+            await memoryVM.loadAll(
+                botId: botId,
+                hostId: phone.profile.id,
+                authContextKey: "\(phone.profile.id):0:standard:1",
+                canMutate: true,
+                mutationDisabledReason: nil,
+                client: memoryClient
+            )
+            XCTAssertTrue(memoryVM.memoryNotes.isEmpty)
+
+            let memoryBefore = stores.realtimeSignals.snapshot.botMemoryToken(for: botId)
+
+            try await desk.call(
+                "POST",
+                "/api/bots/\(botId)/memory",
+                ["noteId": "n-ws-sync-1", "title": "실시간 기억", "body": "실시간 기억 갱신 테스트"]
+            )
+
+            try await desk.wait("실서버 bot.memory 이벤트가 AppStores 신호를 갱신") {
+                stores.realtimeSignals.snapshot.botMemoryToken(for: botId) != memoryBefore
+            }
+
+            await memoryVM.reloadMemory(client: memoryClient, recallClient: nil)
+            XCTAssertTrue(memoryVM.memoryNotes.contains { $0.title == "실시간 기억" })
+
+            streamTask.cancel()
+            let tokenBeforeReconnect = stores.realtimeSignals.snapshot.botMemoryToken(for: botId)
+            try await desk.call(
+                "POST",
+                "/api/bots/\(botId)/memory",
+                ["noteId": "n-ws-sync-2", "title": "재연결 기억", "body": "재연결 resync 갱신 테스트"]
+            )
+
+            let reconnectTask = Task { @MainActor in
+                for await event in stores.roomRealtimeClient.streamWorkspaceEvents() {
+                    stores.handleWorkspaceRealtimeEvent(event)
+                }
+            }
+            defer { reconnectTask.cancel() }
+
+            try await desk.wait("재연결 resync가 AppStores 신호를 다시 갱신") {
+                stores.realtimeSignals.snapshot.botMemoryToken(for: botId) != tokenBeforeReconnect
+            }
+
+            await memoryVM.reloadMemory(client: memoryClient, recallClient: nil)
+            XCTAssertTrue(memoryVM.memoryNotes.contains { $0.title == "재연결 기억" })
         }
     }
 }

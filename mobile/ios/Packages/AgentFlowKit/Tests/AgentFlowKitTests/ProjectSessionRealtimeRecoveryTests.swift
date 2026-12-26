@@ -440,6 +440,8 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
                 state = reducer.reduce(state: state, intent: .realtimeProgress(turnId: tid, label: label)).state
             case .resync:
                 state = reducer.reduce(state: state, intent: .realtimeResync).state
+            case .deleted(let sid):
+                state = reducer.reduce(state: state, intent: .realtimeDeleted(sessionId: sid)).state
             case .subagentUpdated(let sid, let subagent):
                 state = reducer.reduce(state: state, intent: .realtimeSubagentUpdated(sessionId: sid, subagent: subagent)).state
             case .followupsUpdated(let sid, let followups):
@@ -990,7 +992,7 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
                 dispatch(.subagentStopAccepted(sessionId: sid, itemId: itemId, controlId: controlId, status: .requested))
             case .postQuestionResponse(let sid, let requestId, _):
                 dispatch(.questionSettled(sessionId: sid, requestId: requestId))
-            case .clearRealtimeConnectionId:
+            case .clearRealtimeConnectionId, .cancelPendingStopSubagents:
                 break
             }
         }
@@ -1070,5 +1072,83 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
         follow.snapToLatest()
         XCTAssertTrue(follow.shouldFollow(isInteracting: false))
         XCTAssertFalse(follow.shouldFollow(isInteracting: true))
+    }
+
+    func testRealtimeWorkspaceParsingAndDeletedArchivedDraftProtection() {
+        let frame = """
+        {"type":"events","events":[
+          {"seq":1,"type":"workflow.run.created","payload":{"botId":"bot-1","workflowRunId":"wf-1"}},
+          {"seq":2,"type":"schedule.updated","payload":{"botId":"bot-1","routineId":"r-1"}},
+          {"seq":3,"type":"bot.routine.updated","payload":{"botId":"bot-2","routineId":"r-2"}},
+          {"seq":4,"type":"automation.run.completed","payload":{"botId":"bot-1"}},
+          {"seq":5,"type":"bot.memory.changed","payload":{"botId":"bot-1"}},
+          {"seq":6,"type":"bot.dashboard.confirmed","payload":{"botId":"bot-1"}},
+          {"seq":7,"type":"connector.updated","payload":{"id":"conn-1"}},
+          {"seq":8,"type":"channel_ticket.created","payload":{"actionId":"t-1"}},
+          {"seq":9,"type":"personal_action.updated","payload":{"botId":"bot-1"}},
+          {"seq":10,"type":"session.tool_approval.requested","payload":{"sessionId":"s-1"}},
+          {"seq":11,"type":"session.tool_approval.resolved","payload":{"sessionId":"s-1"}},
+          {"seq":12,"type":"session.deleted","payload":{"sessionId":"s-1","projectId":"p-1"}},
+          {"seq":13,"type":"project.updated","payload":{"projectId":"p-1"}},
+          {"seq":14,"type":"settings.updated","payload":{}},
+          {"seq":15,"type":"providers.updated","payload":{"provider":"custom-provider-x","status":"ok"}}
+        ]}
+        """
+        let parsed = DeskRealtimeFrameParser.parseWorkspaceEvents(from: Data(frame.utf8))
+        XCTAssertEqual(parsed, [
+            .workflow(botId: "bot-1"),
+            .schedule(botId: "bot-1"),
+            .schedule(botId: "bot-2"),
+            .automation(botId: "bot-1"),
+            .botMemory(botId: "bot-1"),
+            .botDashboard(botId: "bot-1"),
+            .connector,
+            .channelTicket,
+            .personalAction,
+            .toolApproval(sessionId: "s-1"),
+            .toolApproval(sessionId: "s-1"),
+            .sessionLifecycle(projectId: "p-1", sessionId: "s-1", deleted: true),
+            .projectUpdated(projectId: "p-1"),
+            .settingsUpdated,
+            .providersUpdated
+        ])
+
+        let deletedFrame = """
+        {"seq":20,"type":"session.deleted","payload":{"sessionId":"\(sessionId)","projectId":"p-1"}}
+        """
+        XCTAssertEqual(
+            DeskRealtimeFrameParser.parseSessionEvents(from: Data(deletedFrame.utf8), sessionId: sessionId),
+            [.deleted(sessionId: sessionId)]
+        )
+
+        let reducer = ProjectSessionReducer()
+        let archivedSession = ProjectSessionSummary(
+            id: sessionId,
+            projectId: "p-1",
+            title: "보관됨",
+            status: "archived",
+            archivedAt: "2026-12-25T00:00:00Z"
+        )
+        var archivedState = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: sessionId, projectName: "P1", cachedSession: archivedSession)
+        ).state
+        archivedState = reducer.reduce(state: archivedState, intent: .updateComposer("초안 유지")).state
+        let blockedArchived = reducer.reduce(state: archivedState, intent: .sendMessage)
+        XCTAssertTrue(blockedArchived.effects.isEmpty)
+        XCTAssertEqual(blockedArchived.state.composerText, "초안 유지")
+        XCTAssertNotNil(blockedArchived.state.errorMessage)
+
+        var deletedState = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: sessionId, projectName: "P1", cachedSession: nil)
+        ).state
+        deletedState = reducer.reduce(state: deletedState, intent: .updateComposer("삭제 전 초안")).state
+        deletedState = reducer.reduce(state: deletedState, intent: .realtimeDeleted(sessionId: sessionId)).state
+        XCTAssertTrue(deletedState.isDeleted)
+        let blockedDeleted = reducer.reduce(state: deletedState, intent: .sendMessage)
+        XCTAssertTrue(blockedDeleted.effects.isEmpty)
+        XCTAssertEqual(blockedDeleted.state.composerText, "삭제 전 초안")
+        XCTAssertNotNil(blockedDeleted.state.errorMessage)
     }
 }

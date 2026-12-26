@@ -13,6 +13,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
     public let linkedCardState: CardState?
     public let archivedAt: String?
     public let createdAt: String?
+    public let isSideChat: Bool
 
     public var isArchived: Bool {
         if archivedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false { return true }
@@ -31,7 +32,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         afRun: String? = nil,
         linkedCardState: CardState? = nil,
         archivedAt: String? = nil,
-        createdAt: String? = nil
+        createdAt: String? = nil,
+        isSideChat: Bool = false
     ) {
         self.id = id
         self.projectId = projectId
@@ -45,6 +47,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         self.linkedCardState = linkedCardState
         self.archivedAt = archivedAt
         self.createdAt = createdAt
+        self.isSideChat = isSideChat
     }
 
     public static func isActiveTurnStatus(_ rawStatus: String?) -> Bool {
@@ -119,7 +122,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             afRun: afRun,
             linkedCardState: linkedCardState,
             archivedAt: archivedAt,
-            createdAt: createdAt
+            createdAt: createdAt,
+            isSideChat: isSideChat
         )
     }
 
@@ -136,7 +140,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             afRun: afRun,
             linkedCardState: linkedCardState,
             archivedAt: archivedAt,
-            createdAt: createdAt
+            createdAt: createdAt,
+            isSideChat: isSideChat
         )
     }
 }
@@ -637,6 +642,14 @@ public struct QueuedSessionMessage: Identifiable, Codable, Sendable, Equatable, 
         self.createdAt = createdAt
         self.editable = editable
         self.attachmentCount = attachmentCount
+    }
+
+    public var isFromPerson: Bool {
+        guard let sender = sender?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !sender.isEmpty else {
+            return false
+        }
+        return sender == "user" || sender == "owner"
     }
 }
 

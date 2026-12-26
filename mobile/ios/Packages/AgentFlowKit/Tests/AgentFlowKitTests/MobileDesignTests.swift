@@ -263,6 +263,7 @@ final class MobileDesignTests: XCTestCase {
         let reducer = EvidenceReducer()
         let run = card("run_1", state: .readyToMerge, kind: .human)
         let opened = reducer.reduce(state: EvidenceState(), intent: .open(run))
+        XCTAssertEqual(opened.state.generation, 1)
         XCTAssertEqual(
             opened.effects,
             [.fetchEvidence(project: "p", run: "run_1", state: .readyToMerge, title: "run_1", generation: 1)]
@@ -274,13 +275,23 @@ final class MobileDesignTests: XCTestCase {
         )
         XCTAssertTrue(reducer.reduce(state: EvidenceState(), intent: .open(approval)).effects.isEmpty)
 
-        func evidence(_ state: CardState) -> RunEvidence {
-            RunEvidence(runId: "run_1", projectId: "p", title: "t", cardState: state, diffFiles: [], visualItems: [], pullRequest: nil, actions: [])
+        func evidence(_ state: CardState, runId: String = "run_1") -> RunEvidence {
+            RunEvidence(runId: runId, projectId: "p", title: "t", cardState: state, diffFiles: [], visualItems: [], pullRequest: nil, actions: [])
         }
         XCTAssertTrue(evidence(.readyToMerge).isRunDoneVerified)
         XCTAssertTrue(evidence(.merged).isRunDoneVerified)
         XCTAssertFalse(evidence(.working).isRunDoneVerified)
         XCTAssertFalse(evidence(.needsYou).isRunDoneVerified)
+
+        let runTwo = card("run_2", state: .working, kind: .human)
+        let switched = reducer.reduce(state: opened.state, intent: .open(runTwo))
+        XCTAssertEqual(switched.state.generation, 2)
+        let staleLoaded = reducer.reduce(state: switched.state, intent: .loaded(evidence(.readyToMerge, runId: "run_1"), generation: 1))
+        XCTAssertEqual(staleLoaded.state, switched.state)
+        let wrongRun = reducer.reduce(state: switched.state, intent: .loaded(evidence(.readyToMerge, runId: "run_1"), generation: 2))
+        XCTAssertEqual(wrongRun.state, switched.state)
+        let staleFailure = reducer.reduce(state: switched.state, intent: .loadFailed("stale", generation: 1))
+        XCTAssertEqual(staleFailure.state, switched.state)
 
         let action = RunAction(index: 0, op: "approve", label: "병합 승인", actionKey: "")
         let loaded = reducer.reduce(state: opened.state, intent: .loaded(evidence(.readyToMerge), generation: 1))
@@ -292,6 +303,12 @@ final class MobileDesignTests: XCTestCase {
         let done = reducer.reduce(state: performing.state, intent: .performed(run: "run_1", ActionResult(exitCode: 3, stderr: "")))
         XCTAssertEqual(done.state.attempt?.phase, .finished)
         XCTAssertEqual(done.state.lastResult?.afExit, .busy)
+
+        let reset = reducer.reduce(state: done.state, intent: .resetForConnectionChange)
+        XCTAssertNil(reset.state.card)
+        XCTAssertNil(reset.state.evidence)
+        XCTAssertEqual(reset.state.generation, 3)
+        XCTAssertEqual(reducer.reduce(state: reset.state, intent: .loadFailed("late", generation: 2)).state, reset.state)
     }
 
     func testPairingComparisonCodeComesFromDesktopSasFormula() throws {

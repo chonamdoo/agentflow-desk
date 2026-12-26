@@ -23,13 +23,13 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
         self.imageGate = imageGate
     }
 
-    private func fetchPinnedPendingApprovals(in context: HostRequestContext) async throws -> [ApprovalRequest] {
+    private func fetchPinnedPendingApprovalsWithWarning(in context: HostRequestContext) async throws -> (approvals: [ApprovalRequest], toolApprovalsWarning: String?) {
         if let live = approvals as? LiveAgentFlowRepository {
-            return try await live.fetchPendingApprovals(in: context)
+            return try await live.fetchPendingApprovalsWithWarning(in: context)
         }
-        let pending = try await approvals.fetchPendingApprovals()
+        let result = try await approvals.fetchPendingApprovalsWithWarning()
         try await profileStore.verifyContextActive(context)
-        return pending
+        return result
     }
 
     public func fetchBoard() async throws -> BoardSnapshot {
@@ -40,8 +40,14 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
                 bearerToken: context.token
             )
             try await profileStore.verifyContextActive(context)
-            let pending = try await fetchPinnedPendingApprovals(in: context)
-            return SurfaceMapper.board(state: state, approvals: pending)
+            let pending = try await fetchPinnedPendingApprovalsWithWarning(in: context)
+            let snapshot = SurfaceMapper.board(state: state, approvals: pending.approvals)
+            return BoardSnapshot(
+                cards: snapshot.cards,
+                pullRequests: snapshot.pullRequests,
+                holdActive: snapshot.holdActive,
+                toolApprovalsWarning: pending.toolApprovalsWarning
+            )
         }
     }
 
@@ -74,6 +80,51 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
             return InboxDismissResult(
                 updated: response.updated ?? 0,
                 skippedAfIds: response.skippedAfIds ?? []
+            )
+        }
+    }
+
+    public func resolveNotification(id: String) async throws {
+        struct ResolveBody: Encodable, Sendable {
+            let status: String
+        }
+        let context = try await profileStore.activeRequestContext()
+        guard context.profile.scope == .standard else {
+            throw DomainError.serverRefused(
+                code: "mobile_readonly",
+                message: "보기 전용으로 연결된 기기에서는 알림을 해결 처리할 수 없습니다."
+            )
+        }
+        guard let encodedId = RemoteHostProfile.encodePathSegment(id) else {
+            throw DomainError.invalidInput("유효한 알림 식별자가 아닙니다.")
+        }
+        try await profileStore.executeIsolated(context: context) { pinned in
+            let _: ResolveInboxResponseDTO = try await apiClient.post(
+                baseURL: pinned.profile.baseURL,
+                path: "/api/inbox/\(encodedId)/resolve",
+                body: ResolveBody(status: "resolved"),
+                bearerToken: pinned.token
+            )
+        }
+    }
+
+    public func retryNotification(id: String) async throws {
+        let context = try await profileStore.activeRequestContext()
+        guard context.profile.scope == .standard else {
+            throw DomainError.serverRefused(
+                code: "mobile_readonly",
+                message: "보기 전용으로 연결된 기기에서는 알림을 다시 시도할 수 없습니다."
+            )
+        }
+        guard let encodedId = RemoteHostProfile.encodePathSegment(id) else {
+            throw DomainError.invalidInput("유효한 알림 식별자가 아닙니다.")
+        }
+        try await profileStore.executeIsolated(context: context) { pinned in
+            let _: ResolveInboxResponseDTO = try await apiClient.post(
+                baseURL: pinned.profile.baseURL,
+                path: "/api/inbox/\(encodedId)/retry",
+                body: EmptyBody(),
+                bearerToken: pinned.token
             )
         }
     }
@@ -159,14 +210,19 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
             try await profileStore.verifyContextActive(context)
             if let sessionId = snapshot.sessions?.first(where: { $0.afRun == run })?.id,
                let encoded = RemoteHostProfile.encodePathSegment(sessionId) {
-                let diff: SessionDiffResponseDTO = try await apiClient.post(
-                    baseURL: context.profile.baseURL,
-                    path: "/api/sessions/\(encoded)/diff",
-                    body: SessionDiffScopeRequestDTO(kind: "session"),
-                    bearerToken: context.token
-                )
-                try await profileStore.verifyContextActive(context)
-                diffFiles = DtoMapper.mapDiffFiles(diff)
+                do {
+                    let diff: SessionDiffResponseDTO = try await apiClient.post(
+                        baseURL: context.profile.baseURL,
+                        path: "/api/sessions/\(encoded)/diff",
+                        body: SessionDiffScopeRequestDTO(kind: "session"),
+                        bearerToken: context.token
+                    )
+                    try await profileStore.verifyContextActive(context)
+                    diffFiles = DtoMapper.mapDiffFiles(diff)
+                } catch DomainError.serverRefused(let code, _) where code == "session_file_evidence_unavailable" {
+                    try await profileStore.verifyContextActive(context)
+                    diffFiles = []
+                }
             }
 
             var visual: [VisualEvidenceItem] = []
@@ -216,7 +272,7 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
             let dto: MobileDevicesDTO = try await apiClient.get(baseURL: context.profile.baseURL, path: "/api/mobile/devices", bearerToken: context.token)
             return DeviceDirectory(
                 devices: dto.devices.map {
-                    PairedDevice(id: $0.id, label: $0.label, lastSeenAt: $0.lastSeenAt?.date, isCurrent: $0.isCurrent, scope: $0.scope, biometricKeyRegistered: $0.biometricKeyRegistered)
+                    PairedDevice(id: $0.id, label: $0.label, lastSeenAt: $0.lastSeenAt?.date, isCurrent: $0.isCurrent, scope: $0.scope, biometricKeyRegistered: $0.biometricKeyRegistered, projectIds: $0.projectIds)
                 },
                 push: ServerPushStatus(apns: dto.push?.apns ?? false, fcm: dto.push?.fcm ?? false)
             )

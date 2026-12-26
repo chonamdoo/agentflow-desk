@@ -313,10 +313,11 @@ pub use work_items::{
     ERR_SESSION_ARCHIVED, ERR_WORK_ITEM_CONSTRAINT_TOO_LONG, ERR_WORK_ITEM_EVIDENCE_TOO_LONG,
     ERR_WORK_ITEM_HUMAN_PROTECTED, ERR_WORK_ITEM_LIMIT_EXCEEDED, ERR_WORK_ITEM_REVISION_CONFLICT,
     ERR_WORK_ITEM_TITLE_TOO_LONG, ERR_WORK_ITEMS_BATCH_EMPTY, MAX_WORK_ITEMS_PER_SESSION,
-    SessionWorkItemProtectionRecord, SessionWorkItemRecord, TransitionSessionWorkItemInput,
-    UpsertSessionWorkItemInput, UpsertSessionWorkItemOutcome, WORK_ITEM_STATUS_BLOCKED,
-    WORK_ITEM_STATUS_DROPPED_BY_USER, WORK_ITEM_STATUS_IN_PROGRESS, WORK_ITEM_STATUS_OPEN,
-    WORK_ITEM_STATUS_VERIFIED_DONE, WORK_ITEM_USER_CONFIRMED_EVIDENCE, WorkItemActor,
+    SessionWorkItemDoneReport, SessionWorkItemProtectionRecord, SessionWorkItemRecord,
+    TransitionSessionWorkItemInput, UpsertSessionWorkItemInput, UpsertSessionWorkItemOutcome,
+    WORK_ITEM_STATUS_BLOCKED, WORK_ITEM_STATUS_DROPPED_BY_USER, WORK_ITEM_STATUS_IN_PROGRESS,
+    WORK_ITEM_STATUS_OPEN, WORK_ITEM_STATUS_VERIFIED_DONE, WORK_ITEM_USER_CONFIRMED_EVIDENCE,
+    WorkItemActor,
 };
 pub use workflow_routine_webhook::{
     BotWorkflowModelHandoffStore, BotWorkflowTriggerDedupStore, ClaimPendingWebhookBotWakesInput,

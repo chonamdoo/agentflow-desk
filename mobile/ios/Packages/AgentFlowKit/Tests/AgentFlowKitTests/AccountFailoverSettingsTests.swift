@@ -284,6 +284,25 @@ final class AccountFailoverSettingsTests: XCTestCase {
         XCTAssertEqual(json["accountId"] as? String, "cx2")
     }
 
+    func testOpenProviderWrapperKeepsUnknownAndDirectApiAccounts() {
+        let directory = ProviderDirectory()
+        let directApi = directory.id(for: "anthropic-messages")
+        let customFourth = directory.id(for: "custom-llm")
+        XCTAssertEqual(directApi?.wire, "anthropic-messages")
+        XCTAssertEqual(directory.name(for: customFourth!), "custom-llm")
+        XCTAssertNil(directory.id(for: "   "))
+
+        let snapshot = AccountFailoverSnapshot(
+            accounts: [
+                ProviderAccountItem(id: "a1", provider: directApi!, label: "API", authMode: "api_key", enabled: true, priority: 0),
+                ProviderAccountItem(id: "c1", provider: customFourth!, label: "Custom", authMode: "subscription_cli", enabled: true, priority: 0)
+            ]
+        )
+        let slices = AccountFailoverProjection.buildSlices(snapshot: snapshot)
+        XCTAssertTrue(slices.contains { $0.provider == directApi && $0.allAccounts.map(\.id) == ["a1"] })
+        XCTAssertTrue(slices.contains { $0.provider == customFourth && $0.allAccounts.map(\.id) == ["c1"] })
+    }
+
     func testProviderAccountCapabilitiesAndMultiAccountSliceProjection() throws {
         let raw = Data("""
         {

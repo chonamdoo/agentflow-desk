@@ -174,6 +174,7 @@ fun ProjectSessionScreen(
     onOpenExistingSession: ((sessionId: String, title: String) -> Unit)? = null,
     compactAction: (@Composable () -> Unit)? = null,
     toolApprovalsSlot: (@Composable () -> Unit)? = null,
+    swarmPlanSlot: (@Composable () -> Unit)? = null,
     parityState: SessionParityUiState = SessionParityUiState(),
     onAnswerQuestion: ((requestId: String, answers: Map<String, List<String>>) -> Unit)? = null,
     focusItemId: String? = null,
@@ -389,6 +390,11 @@ fun ProjectSessionScreen(
                 if (toolApprovalsSlot != null && !showsApprovalsAtEnd && !state.isDeleted) {
                     item(key = "session-tool-approvals") {
                         toolApprovalsSlot()
+                    }
+                }
+                if (swarmPlanSlot != null) {
+                    item(key = "session-swarm-plans") {
+                        swarmPlanSlot()
                     }
                 }
             }
