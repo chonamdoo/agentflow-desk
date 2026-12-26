@@ -19,6 +19,7 @@ pub use af_desk_providers::body_limit;
 pub use af_desk_providers::boot_hold;
 pub mod bot_account_gate;
 pub mod bot_chat_runner;
+pub mod bot_runtime_state;
 pub mod bot_shared;
 pub use af_desk_providers::budget_alerts;
 pub use af_desk_providers::capability;
@@ -33,11 +34,11 @@ pub use af_desk_providers::computer_use;
 pub use af_desk_providers::config;
 pub use af_desk_providers::conversation_grounding;
 pub mod conversation_recall;
+pub use af_desk_direct_api as direct_api;
 pub use af_desk_providers::decision_evidence;
 pub use af_desk_providers::decision_grounding;
 pub use af_desk_providers::decision_grounding_scalars;
 pub use af_desk_providers::decision_metrics;
-pub use af_desk_providers::direct_api;
 pub use af_desk_providers::disk_guard;
 pub use af_desk_providers::durable_json;
 pub use af_desk_providers::event_hub;
@@ -89,7 +90,6 @@ pub use af_desk_providers::providers;
 pub use af_desk_providers::proxy;
 pub use af_desk_providers::pty_registry;
 pub use af_desk_providers::publish_credential;
-pub use af_desk_providers::qa_browser;
 pub mod qa_mcp;
 pub use af_desk_providers::quota_summary;
 pub mod readonly_brief_mcp;
@@ -98,7 +98,12 @@ pub use af_desk_providers::registered_repo;
 pub mod role_turn_types;
 pub use af_desk_providers::root_instruction_fallback;
 pub use af_desk_providers::routes_wave0;
-pub use af_desk_providers::runtime_state;
+pub mod runtime_state {
+    pub use crate::bot_runtime_state::{BotRuntimeState, RoomDeviceRoster, current_room_owner};
+    pub use af_desk_providers::runtime_state::{
+        ActiveBotTurnMap, ActiveRoomRunHandle, ActiveTurnHandle, EstopSweepSignal, ExecEnvState,
+    };
+}
 pub use af_desk_providers::self_improvement_learnings;
 pub use af_desk_providers::server_deployment;
 pub mod session_extensions;

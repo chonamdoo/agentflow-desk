@@ -16,6 +16,8 @@ members = [
     "crates/af-skills-mcp",
     "crates/af-skills-sync",
     "crates/af-desk-core",
+    "crates/af-desk-qa-browser",
+    "crates/af-desk-direct-api",
     "crates/af-desk-providers",
     "crates/af-desk-sessions",
     "crates/af-desk-factory",
@@ -86,6 +88,14 @@ opt-level = "z"
 strip = "symbols"
 
 [profile.dist.package.af-desk-core]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-desk-qa-browser]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-desk-direct-api]
 opt-level = "z"
 strip = "symbols"
 
