@@ -59,6 +59,7 @@ class LiveSurfaceContractAndRepoTest {
             val obj = el.jsonObject
             val name = obj.getValue("name").jsonPrimitive.content
             val headerBytes = hexToBytes(obj.getValue("hex").jsonPrimitive.content)
+            assertNull("$name empty payload", decodeLiveSurfaceFrame(headerBytes))
             val payload = byteArrayOf(0x01, 0x02, 0x03)
             val decoded = requireNotNull(decodeLiveSurfaceFrame(headerBytes + payload)) { name }
             val exp = obj.getValue("header").jsonObject

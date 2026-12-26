@@ -92,7 +92,9 @@ interface LiveSurfaceStreamListener {
 interface LiveSurfaceStreamHandle {
     fun claimControl(expectedEpoch: Long): Boolean
     fun releaseControl(controlEpoch: Long): Boolean
-    fun sendInput(controlEpoch: Long, action: LiveSurfaceInputAction): Boolean
+    fun sendInput(controlEpoch: Long, action: LiveSurfaceInputAction): String?
+    fun pause(reason: String = "backgrounded"): Boolean
+    fun resume(): Boolean
     fun close(reason: String = "user_closed")
 }
 
@@ -121,6 +123,11 @@ class LiveSurfaceWsClient(
                         put("maxFps", 15)
                     }
                     webSocket.send(hello.toString())
+                    val watch = buildJsonObject {
+                        put("type", "watch")
+                        put("surfaceId", ticket.surfaceId)
+                    }
+                    webSocket.send(watch.toString())
                     listener.onOpen()
                 }
 
@@ -181,17 +188,35 @@ class LiveSurfaceWsClient(
                 return socket.send(msg.toString())
             }
 
-            override fun sendInput(controlEpoch: Long, action: LiveSurfaceInputAction): Boolean {
-                if (closed.get() || controlEpoch <= 0L) return false
-                val actionJson = encodeInputAction(action) ?: return false
+            override fun sendInput(controlEpoch: Long, action: LiveSurfaceInputAction): String? {
+                if (closed.get() || controlEpoch <= 0L) return null
+                val actionJson = encodeInputAction(action) ?: return null
+                val inputId = "inp-${UUID.randomUUID()}"
                 val msg = buildJsonObject {
                     put("type", "input")
-                    put("inputId", "inp-${UUID.randomUUID()}")
+                    put("inputId", inputId)
                     put("controlEpoch", controlEpoch)
                     if (action is LiveSurfaceInputAction.Text) {
                         put("isComposing", action.composing)
                     }
                     put("action", actionJson)
+                }
+                return if (socket.send(msg.toString())) inputId else null
+            }
+
+            override fun pause(reason: String): Boolean {
+                if (closed.get()) return false
+                val msg = buildJsonObject {
+                    put("type", "pause")
+                    put("reason", reason)
+                }
+                return socket.send(msg.toString())
+            }
+
+            override fun resume(): Boolean {
+                if (closed.get()) return false
+                val msg = buildJsonObject {
+                    put("type", "resume")
                 }
                 return socket.send(msg.toString())
             }

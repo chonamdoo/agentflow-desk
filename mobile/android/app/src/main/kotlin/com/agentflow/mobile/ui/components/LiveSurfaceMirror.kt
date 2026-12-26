@@ -5,6 +5,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,7 +27,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,12 +35,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -53,8 +57,10 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.LiveSurfaceConstants
 import com.agentflow.mobile.core.model.LiveSurfaceControlOwner
 import com.agentflow.mobile.core.model.LiveSurfaceKey
+import com.agentflow.mobile.core.model.formatLiveSurfaceTime
 import com.agentflow.mobile.viewmodel.LiveSurfaceUiState
 
 @Composable
@@ -116,38 +122,81 @@ internal fun LiveSurfaceMirrorOverlay(
     onClaimControl: () -> Unit,
     onReleaseControl: () -> Unit,
     onTap: (x: Double, y: Double) -> Unit,
+    onSwipe: (startX: Double, startY: Double, endX: Double, endY: Double, durationMs: Int) -> Unit = { _, _, _, _, _ -> },
     onKey: (LiveSurfaceKey) -> Unit,
     onToggleTextInput: (Boolean) -> Unit,
     onEditTextDraft: (String) -> Unit,
-    onSubmitText: () -> Unit,
+    onSubmitText: (isComposing: Boolean) -> Unit,
     onCaptureScreenshot: () -> Unit,
 ) {
-    if (!state.isOpen) return
-    val active = state.activeSurface ?: return
-    val tokens = AgentFlowTokens.colors
-    var switcherOpen by remember(active.surfaceId) { mutableStateOf(false) }
-    var moreOpen by remember(active.surfaceId) { mutableStateOf(false) }
-    val canSwitch = !state.isReadOnly || state.surfaces.size > 1
-    val canControlNow = state.canSendControlInput
-    val showHome = !state.isReadOnly && !state.isDisconnected && !state.isReconnecting
-    val showBack = showHome && active.kind.supportsBackButton
-
-    val bitmap = remember(frameBytes) {
-        frameBytes?.takeIf { it.isNotEmpty() }?.let { bytes ->
-            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
-        }
-    }
-    DisposableEffect(bitmap) {
-        onDispose {
-            bitmap?.recycle()
-        }
-    }
+    if (!state.isOpen || state.activeSurface == null) return
 
     Dialog(
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        Surface(
+        LiveSurfaceMirrorContent(
+            state = state,
+            frameBytes = frameBytes,
+            onClose = onClose,
+            onSwitchSurface = onSwitchSurface,
+            onReconnect = onReconnect,
+            onClaimControl = onClaimControl,
+            onReleaseControl = onReleaseControl,
+            onTap = onTap,
+            onSwipe = onSwipe,
+            onKey = onKey,
+            onToggleTextInput = onToggleTextInput,
+            onEditTextDraft = onEditTextDraft,
+            onSubmitText = onSubmitText,
+            onCaptureScreenshot = onCaptureScreenshot,
+        )
+    }
+}
+
+@Composable
+internal fun LiveSurfaceMirrorContent(
+    state: LiveSurfaceUiState,
+    frameBytes: ByteArray?,
+    onClose: () -> Unit,
+    onSwitchSurface: (String) -> Unit,
+    onReconnect: () -> Unit,
+    onClaimControl: () -> Unit,
+    onReleaseControl: () -> Unit,
+    onTap: (x: Double, y: Double) -> Unit,
+    onSwipe: (startX: Double, startY: Double, endX: Double, endY: Double, durationMs: Int) -> Unit = { _, _, _, _, _ -> },
+    onKey: (LiveSurfaceKey) -> Unit,
+    onToggleTextInput: (Boolean) -> Unit,
+    onEditTextDraft: (String) -> Unit,
+    onSubmitText: (isComposing: Boolean) -> Unit,
+    onCaptureScreenshot: () -> Unit,
+) {
+    val active = state.activeSurface ?: return
+    val tokens = AgentFlowTokens.colors
+    var switcherOpen by remember(active.surfaceId) { mutableStateOf(false) }
+    var moreOpen by remember(active.surfaceId) { mutableStateOf(false) }
+    var textFieldValue by remember(active.surfaceId) {
+        mutableStateOf(TextFieldValue(state.textInputDraft, TextRange(state.textInputDraft.length)))
+    }
+    LaunchedEffect(state.textInputDraft) {
+        if (state.textInputDraft != textFieldValue.text) {
+            textFieldValue = TextFieldValue(state.textInputDraft, TextRange(state.textInputDraft.length))
+        }
+    }
+    val canSwitch = state.surfaces.size > 1
+    val canControlNow = state.canSendControlInput
+    val showHome = !state.isReadOnly && active.canControl && active.actions.home &&
+        !state.isDisconnected && !state.isReconnecting
+    val showBack = !state.isReadOnly && active.canControl && active.actions.back &&
+        !state.isDisconnected && !state.isReconnecting
+    val canCapture = frameBytes != null && frameBytes.isNotEmpty() &&
+        !state.sensitiveRedacted && !state.isDisconnected && !state.isReconnecting
+    val bitmap = remember(frameBytes) {
+        frameBytes?.takeIf { it.isNotEmpty() }?.let { bytes ->
+            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+        }
+    }
+    Surface(
             modifier = Modifier.fillMaxSize().testTag("live-surface-overlay"),
             color = tokens.bg,
         ) {
@@ -226,6 +275,7 @@ internal fun LiveSurfaceMirrorOverlay(
                         NaraHeadIconButton(
                             icon = DsIcons.TabHome,
                             contentDescription = "홈",
+                            enabled = canControlNow,
                             onClick = { onKey(LiveSurfaceKey.HOME) },
                             modifier = Modifier.testTag("live-surface-home"),
                         )
@@ -234,6 +284,7 @@ internal fun LiveSurfaceMirrorOverlay(
                         NaraHeadIconButton(
                             icon = DsIcons.Back,
                             contentDescription = "뒤로",
+                            enabled = canControlNow,
                             onClick = { onKey(LiveSurfaceKey.BACK) },
                             modifier = Modifier.testTag("live-surface-back"),
                         )
@@ -251,12 +302,13 @@ internal fun LiveSurfaceMirrorOverlay(
                         ) {
                             DropdownMenuItem(
                                 text = { Text("화면 캡처") },
+                                enabled = canCapture,
                                 onClick = {
                                     moreOpen = false
                                     onCaptureScreenshot()
                                 },
                             )
-                            if (canControlNow) {
+                            if (canControlNow && active.actions.unicodeText) {
                                 DropdownMenuItem(
                                     text = { Text("글자 입력") },
                                     onClick = {
@@ -286,7 +338,7 @@ internal fun LiveSurfaceMirrorOverlay(
                 }
 
                 if (state.isReconnecting || state.isDisconnected) {
-                    val lastFrameSuffix = state.lastFrameAt?.takeIf { it.isNotBlank() }
+                    val lastFrameSuffix = formatLiveSurfaceTime(state.lastFrameAt)
                         ?.let { " · ${it}까지 받은 화면" }.orEmpty()
                     NaraNote(
                         title = if (state.isReconnecting) "다시 연결하는 중" else "연결이 끊겼어요",
@@ -339,6 +391,40 @@ internal fun LiveSurfaceMirrorOverlay(
                                     }
                                 }
                             }
+                            .pointerInput(canControlNow, active.surfaceId, active.controlEpoch) {
+                                if (canControlNow) {
+                                    var dragStart = Offset.Zero
+                                    var dragEnd = Offset.Zero
+                                    var startedAtMs = 0L
+                                    detectDragGestures(
+                                        onDragStart = { start ->
+                                            dragStart = start
+                                            dragEnd = start
+                                            startedAtMs = System.currentTimeMillis()
+                                        },
+                                        onDrag = { change, _ ->
+                                            dragEnd = change.position
+                                            change.consume()
+                                        },
+                                        onDragEnd = {
+                                            val w = size.width.toDouble()
+                                            val h = size.height.toDouble()
+                                            if (w > 0.0 && h > 0.0) {
+                                                val durationMs = (System.currentTimeMillis() - startedAtMs)
+                                                    .toInt()
+                                                    .coerceIn(1, 5_000)
+                                                onSwipe(
+                                                    (dragStart.x / w).coerceIn(0.0, 1.0),
+                                                    (dragStart.y / h).coerceIn(0.0, 1.0),
+                                                    (dragEnd.x / w).coerceIn(0.0, 1.0),
+                                                    (dragEnd.y / h).coerceIn(0.0, 1.0),
+                                                    durationMs,
+                                                )
+                                            }
+                                        },
+                                    )
+                                }
+                            }
                             .testTag("live-surface-viewport"),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -385,16 +471,20 @@ internal fun LiveSurfaceMirrorOverlay(
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     ) {
                         OutlinedTextField(
-                            value = state.textInputDraft,
-                            onValueChange = onEditTextDraft,
+                            value = textFieldValue,
+                            onValueChange = { next ->
+                                textFieldValue = next
+                                onEditTextDraft(next.text)
+                            },
                             label = { Text("${active.displayName}에 넣을 글") },
                             singleLine = true,
                             modifier = Modifier.weight(1f).testTag("live-surface-text-input"),
                         )
+                        val isComposing = textFieldValue.composition != null
                         PrimaryActionButton(
                             label = "넣기",
-                            onClick = onSubmitText,
-                            enabled = state.textInputDraft.isNotBlank(),
+                            onClick = { onSubmitText(isComposing) },
+                            enabled = !isComposing && textFieldValue.text.isNotBlank(),
                             modifier = Modifier.testTag("live-surface-text-send"),
                         )
                         NaraHeadIconButton(
@@ -403,6 +493,14 @@ internal fun LiveSurfaceMirrorOverlay(
                             onClick = { onToggleTextInput(false) },
                         )
                     }
+                } else if (active.reasonCode == LiveSurfaceConstants.ERROR_DEVICE_LOCKED) {
+                    NaraNote(
+                        title = "기기가 잠겨 있어요",
+                        reason = "잠금을 푼 뒤 다시 조작해 주세요.",
+                        modifier = Modifier
+                            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)
+                            .testTag("live-surface-locked-notice"),
+                    )
                 } else if (state.isReadOnly || !active.canControl) {
                     NaraNote(
                         title = "보기만 할 수 있어요",
@@ -420,23 +518,23 @@ internal fun LiveSurfaceMirrorOverlay(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     ) {
-                        val isUserOwner = active.controlOwner == LiveSurfaceControlOwner.USER
+                        val isLocalOwner = active.controlOwner == LiveSurfaceControlOwner.USER &&
+                            state.holdsLocalControlLease
                         Text(
-                            text = when (active.controlOwner) {
-                                LiveSurfaceControlOwner.USER -> "내가 다루는 중"
-                                LiveSurfaceControlOwner.AGENT ->
+                            text = when {
+                                isLocalOwner -> "내가 다루는 중"
+                                active.controlOwner == LiveSurfaceControlOwner.USER -> "다른 기기에서 다루는 중"
+                                active.controlOwner == LiveSurfaceControlOwner.AGENT ->
                                     "${active.controlOwnerLabel?.takeIf { it.isNotBlank() } ?: "에이전트"}가 다루는 중"
-                                LiveSurfaceControlOwner.NONE,
-                                LiveSurfaceControlOwner.UNKNOWN,
-                                -> "대기 중"
+                                else -> "대기 중"
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = tokens.fg,
                             modifier = Modifier.weight(1f),
                         )
                         SecondaryActionButton(
-                            label = if (isUserOwner) "돌려주기" else "넘겨받기",
-                            onClick = if (isUserOwner) onReleaseControl else onClaimControl,
+                            label = if (isLocalOwner) "돌려주기" else "넘겨받기",
+                            onClick = if (isLocalOwner) onReleaseControl else onClaimControl,
                             enabled = !state.isDisconnected && !state.isReconnecting,
                             modifier = Modifier.testTag("live-surface-control-toggle"),
                         )
@@ -445,7 +543,6 @@ internal fun LiveSurfaceMirrorOverlay(
             }
         }
     }
-}
 
 @Composable
 private fun NaraHeadIconButton(

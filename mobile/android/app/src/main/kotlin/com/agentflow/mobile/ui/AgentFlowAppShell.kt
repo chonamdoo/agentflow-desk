@@ -1002,8 +1002,14 @@ fun AgentFlowAppShell(
                     DisposableEffect(lifecycle, key.sessionId) {
                         val observer = LifecycleEventObserver { _, event ->
                             when (event) {
-                                Lifecycle.Event.ON_START -> projectSessionViewModel.setVisible(key.sessionId, true)
-                                Lifecycle.Event.ON_STOP -> projectSessionViewModel.setVisible(key.sessionId, false)
+                                Lifecycle.Event.ON_START -> {
+                                    projectSessionViewModel.setVisible(key.sessionId, true)
+                                    liveSurfaceViewModel.onAppForegrounded()
+                                }
+                                Lifecycle.Event.ON_STOP -> {
+                                    projectSessionViewModel.setVisible(key.sessionId, false)
+                                    liveSurfaceViewModel.onAppBackgrounded()
+                                }
                                 else -> Unit
                             }
                         }
@@ -1106,6 +1112,7 @@ fun AgentFlowAppShell(
                         },
                         liveSurfaceOverlaySlot = if (liveSurfaceState.sessionId == key.sessionId && liveSurfaceState.isOpen) {
                             {
+                                val captureScope = androidx.compose.runtime.rememberCoroutineScope()
                                 com.agentflow.mobile.ui.components.LiveSurfaceMirrorOverlay(
                                     state = liveSurfaceState,
                                     frameBytes = liveSurfaceFrame,
@@ -1115,17 +1122,30 @@ fun AgentFlowAppShell(
                                     onClaimControl = liveSurfaceViewModel::claimControl,
                                     onReleaseControl = liveSurfaceViewModel::releaseControl,
                                     onTap = liveSurfaceViewModel::sendTap,
+                                    onSwipe = liveSurfaceViewModel::sendSwipe,
                                     onKey = liveSurfaceViewModel::sendKey,
                                     onToggleTextInput = liveSurfaceViewModel::setTextInputOpen,
                                     onEditTextDraft = liveSurfaceViewModel::editTextDraft,
-                                    onSubmitText = { liveSurfaceViewModel.submitTextInput() },
+                                    onSubmitText = { composing -> liveSurfaceViewModel.submitTextInput(composing) },
                                     onCaptureScreenshot = {
                                         val bytes = liveSurfaceFrame
-                                        val saved = bytes != null && bytes.isNotEmpty() && runCatching {
-                                            java.io.File(liveSurfaceContext.cacheDir, "live-surface-capture.png")
-                                                .writeBytes(bytes)
-                                        }.isSuccess
-                                        liveSurfaceViewModel.reportScreenshotResult(saved)
+                                        val extension = if (
+                                            liveSurfaceState.latestFrameHeader?.codec ==
+                                            com.agentflow.mobile.core.model.LiveSurfaceFrameCodec.JPEG
+                                        ) {
+                                            "jpg"
+                                        } else {
+                                            "png"
+                                        }
+                                        captureScope.launch {
+                                            val saved = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                                bytes != null && bytes.isNotEmpty() && runCatching {
+                                                    java.io.File(liveSurfaceContext.cacheDir, "live-surface-capture.$extension")
+                                                        .writeBytes(bytes)
+                                                }.isSuccess
+                                            }
+                                            liveSurfaceViewModel.reportScreenshotResult(saved)
+                                        }
                                     },
                                 )
                             }

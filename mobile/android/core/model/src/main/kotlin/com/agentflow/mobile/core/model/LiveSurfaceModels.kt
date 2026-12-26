@@ -12,6 +12,8 @@ object LiveSurfaceConstants {
     const val CAPABILITY_SURFACE: String = "live.surface"
     const val ERROR_SENSITIVE_SCREEN: String = "sensitive_screen_redacted"
     const val ERROR_STALE_CONTROL_EPOCH: String = "stale_control_epoch"
+    const val ERROR_DEVICE_LOCKED: String = "device_locked"
+    const val ERROR_FORBIDDEN: String = "forbidden"
 }
 
 enum class LiveSurfaceKind(val wire: String) {
@@ -123,8 +125,17 @@ data class LiveSurfaceSummary(
     val reasonCode: String? = null,
     val message: String? = null,
 ) {
-    fun canSendControlInput(isReadOnly: Boolean, isConnected: Boolean): Boolean =
-        !isReadOnly && canControl && controlOwner == LiveSurfaceControlOwner.USER && isConnected && controlEpoch > 0L
+    fun canSendControlInput(
+        isReadOnly: Boolean,
+        isConnected: Boolean,
+        holdsLocalControlLease: Boolean,
+    ): Boolean =
+        !isReadOnly &&
+            canControl &&
+            controlOwner == LiveSurfaceControlOwner.USER &&
+            holdsLocalControlLease &&
+            isConnected &&
+            controlEpoch > 0L
 }
 
 @Immutable
@@ -183,7 +194,7 @@ fun validateLiveSurfaceText(text: String, isComposing: Boolean): String? {
 fun decodeLiveSurfaceFrame(bytes: ByteArray): LiveSurfaceFrame? {
     if (bytes.size < LiveSurfaceConstants.HEADER_LEN) return null
     val payloadSize = bytes.size - LiveSurfaceConstants.HEADER_LEN
-    if (payloadSize > LiveSurfaceConstants.MAX_FRAME_BYTES) return null
+    if (payloadSize <= 0 || payloadSize > LiveSurfaceConstants.MAX_FRAME_BYTES) return null
     if (bytes[0] != 'A'.code.toByte() ||
         bytes[1] != 'F'.code.toByte() ||
         bytes[2] != 'L'.code.toByte() ||
@@ -231,6 +242,16 @@ fun formatLiveSurfaceChipLabel(
         surfaces.size > 1 -> "실행 화면 ${surfaces.size}개 열림"
         else -> "실행 화면 열림 · $label"
     }
+}
+
+fun formatLiveSurfaceTime(raw: String?): String? {
+    val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return runCatching {
+        val instant = java.time.Instant.parse(clean)
+        val formatter = java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss")
+            .withZone(java.time.ZoneId.systemDefault())
+        formatter.format(instant)
+    }.getOrElse { clean }
 }
 
 private fun readUInt16Be(bytes: ByteArray, offset: Int): Int =

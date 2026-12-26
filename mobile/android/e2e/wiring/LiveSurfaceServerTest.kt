@@ -7,6 +7,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.LiveSurfaceControlOwner
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
@@ -15,6 +16,7 @@ import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.realtime.LiveSurfaceWsClient
 import com.agentflow.mobile.data.repository.LiveSurfaceRepositoryImpl
 import com.agentflow.mobile.ui.components.LiveSurfaceChip
+import com.agentflow.mobile.viewmodel.LiveSurfaceConnectionStatus
 import com.agentflow.mobile.viewmodel.LiveSurfaceViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -27,13 +29,10 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
 class LiveSurfaceServerTest : WiringServerCase() {
-    @Test
-    fun listsEmptyLiveSurfacesFromRealServerAndHidesChipWhenNoneOpen() {
-        val sessionId = createSession("실시간 화면")
-        val token = pairedToken(MobileScope.MOBILE_STANDARD)
+    private fun createLiveSurfaceViewModel(token: String, hostId: String): LiveSurfaceViewModel {
         val baseUrl = desks.first().baseUrl
         val host = HostProfile(
-            id = "live-surface-host",
+            id = hostId,
             displayName = "Live Desk",
             baseUrl = baseUrl,
             scope = MobileScope.MOBILE_STANDARD.wire,
@@ -50,7 +49,19 @@ class LiveSurfaceServerTest : WiringServerCase() {
             api = NetworkModule.provideLiveSurfaceApi(retrofit),
             wsClient = LiveSurfaceWsClient(http),
         )
-        val vm = LiveSurfaceViewModel(repo)
+        return LiveSurfaceViewModel(repo)
+    }
+
+    private fun createLiveSurface(sessionId: String): String = call(
+        "POST",
+        "/api/sessions/$sessionId/live-surfaces",
+        """{"kind":"chrome","viewerMode":"mobile_single","maxFps":10}""",
+    ).text("surfaceId")
+
+    @Test
+    fun listsEmptyLiveSurfacesFromRealServerAndHidesChipWhenNoneOpen() {
+        val sessionId = createSession("실시간 화면")
+        val vm = createLiveSurfaceViewModel(pairedToken(MobileScope.MOBILE_STANDARD), "live-surface-host")
 
         compose.setContent {
             val state by vm.state.collectAsState()
@@ -68,5 +79,104 @@ class LiveSurfaceServerTest : WiringServerCase() {
         assertFalse(vm.state.value.isOpen)
         compose.onAllNodesWithTag("live-surface-chip").assertCountEquals(0)
         compose.runOnIdle { vm.detachSession() }
+    }
+
+    @Test
+    fun createOpenCloseAndIdleWaitRemovesSurfaceOnRefresh() {
+        val sessionId = createSession("실시간 화면 수명주기")
+        val surfaceId = createLiveSurface(sessionId)
+        val vm = createLiveSurfaceViewModel(pairedToken(MobileScope.MOBILE_STANDARD), "live-surface-lifecycle")
+
+        compose.setContent {
+            val state by vm.state.collectAsState()
+            AgentFlowTheme {
+                LiveSurfaceChip(state = state, onOpen = {})
+            }
+        }
+        try {
+            compose.runOnIdle {
+                vm.attachSession(sessionId, available = true, isReadOnly = false)
+            }
+            await { !vm.state.value.loading && vm.state.value.surfaces.any { it.surfaceId == surfaceId } }
+            compose.onAllNodesWithTag("live-surface-chip").assertCountEquals(1)
+
+            compose.runOnIdle {
+                vm.openOverlay(surfaceId)
+            }
+            await { vm.state.value.connectionStatus == LiveSurfaceConnectionStatus.CONNECTED }
+
+            compose.runOnIdle {
+                vm.closeOverlay()
+            }
+            assertFalse(vm.state.value.isOpen)
+
+            Thread.sleep(3_000L)
+
+            compose.runOnIdle {
+                vm.refreshSurfaces()
+            }
+            await { !vm.state.value.loading && vm.state.value.surfaces.none { it.surfaceId == surfaceId } }
+            assertEquals(null, vm.state.value.errorMessage)
+            compose.onAllNodesWithTag("live-surface-chip").assertCountEquals(0)
+        } finally {
+            compose.runOnIdle { vm.detachSession() }
+        }
+    }
+
+    @Test
+    fun twoViewersKeepLocalControlLeaseScopedToClaimingViewer() {
+        val sessionId = createSession("실시간 화면 제어권")
+        val surfaceId = createLiveSurface(sessionId)
+        val viewerA = createLiveSurfaceViewModel(pairedToken(MobileScope.MOBILE_STANDARD), "live-viewer-a")
+        val viewerB = createLiveSurfaceViewModel(pairedToken(MobileScope.MOBILE_STANDARD), "live-viewer-b")
+
+        compose.setContent {
+            AgentFlowTheme {}
+        }
+        try {
+            compose.runOnIdle {
+                viewerA.attachSession(sessionId, available = true, isReadOnly = false)
+                viewerB.attachSession(sessionId, available = true, isReadOnly = false)
+            }
+            await {
+                viewerA.state.value.surfaces.any { it.surfaceId == surfaceId } &&
+                    viewerB.state.value.surfaces.any { it.surfaceId == surfaceId }
+            }
+
+            compose.runOnIdle {
+                viewerA.openOverlay(surfaceId)
+                viewerB.openOverlay(surfaceId)
+            }
+            await {
+                viewerA.state.value.connectionStatus == LiveSurfaceConnectionStatus.CONNECTED &&
+                    viewerB.state.value.connectionStatus == LiveSurfaceConnectionStatus.CONNECTED
+            }
+
+            compose.runOnIdle {
+                viewerA.claimControl()
+            }
+            await {
+                viewerA.state.value.holdsLocalControlLease &&
+                    viewerB.state.value.activeSurface?.controlOwner == LiveSurfaceControlOwner.USER
+            }
+            assertTrue(viewerA.state.value.canSendControlInput)
+            assertFalse(viewerB.state.value.holdsLocalControlLease)
+            assertFalse(viewerB.state.value.canSendControlInput)
+
+            compose.runOnIdle {
+                viewerB.claimControl()
+            }
+            await {
+                viewerB.state.value.holdsLocalControlLease &&
+                    !viewerA.state.value.holdsLocalControlLease
+            }
+            assertTrue(viewerB.state.value.canSendControlInput)
+            assertFalse(viewerA.state.value.canSendControlInput)
+        } finally {
+            compose.runOnIdle {
+                viewerA.detachSession()
+                viewerB.detachSession()
+            }
+        }
     }
 }

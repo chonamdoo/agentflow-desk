@@ -19,6 +19,7 @@ import com.agentflow.mobile.core.network.realtime.LiveSurfaceWsClient
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.LiveSurfaceEventListener
+import com.agentflow.mobile.domain.repository.LiveSurfaceHttpException
 import com.agentflow.mobile.domain.repository.LiveSurfaceRepository
 import com.agentflow.mobile.domain.repository.LiveSurfaceStreamSession
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
@@ -39,7 +40,10 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
         if (response.code() == 401) throw UnauthorizedSessionException()
         val body = response.body()
         if (!response.isSuccessful || body == null) {
-            throw IllegalStateException("실행 화면 목록을 불러오지 못했습니다 (HTTP ${response.code()})")
+            throw LiveSurfaceHttpException(
+                statusCode = response.code(),
+                message = "실행 화면 목록을 불러오지 못했습니다 (HTTP ${response.code()})",
+            )
         }
         body.surfaces.map(::mapSummary)
     }
@@ -50,7 +54,10 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
         if (response.code() == 401) throw UnauthorizedSessionException()
         val body = response.body()
         if (!response.isSuccessful || body == null) {
-            throw IllegalStateException("실행 화면 연결 표를 발급하지 못했습니다 (HTTP ${response.code()})")
+            throw LiveSurfaceHttpException(
+                statusCode = response.code(),
+                message = "실행 화면 연결 표를 발급하지 못했습니다 (HTTP ${response.code()})",
+            )
         }
         mapTicket(body, surfaceId)
     }
@@ -97,7 +104,11 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
                             surfaceId = event.surfaceId,
                             geometry = event.geometry,
                         )
-                        is LiveSurfaceServerEvent.InputAck -> Unit
+                        is LiveSurfaceServerEvent.InputAck -> listener.onInputAck(
+                            inputId = event.inputId,
+                            controlEpoch = event.controlEpoch,
+                            accepted = event.accepted,
+                        )
                         is LiveSurfaceServerEvent.ErrorEvent -> listener.onError(
                             code = event.code,
                             message = event.message,
@@ -118,8 +129,10 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
             object : LiveSurfaceStreamSession {
                 override fun claimControl(expectedEpoch: Long): Boolean = handle.claimControl(expectedEpoch)
                 override fun releaseControl(controlEpoch: Long): Boolean = handle.releaseControl(controlEpoch)
-                override fun sendInput(controlEpoch: Long, action: LiveSurfaceInputAction): Boolean =
+                override fun sendInput(controlEpoch: Long, action: LiveSurfaceInputAction): String? =
                     handle.sendInput(controlEpoch, action)
+                override fun pause(reason: String): Boolean = handle.pause(reason)
+                override fun resume(): Boolean = handle.resume()
                 override fun close(reason: String) = handle.close(reason)
             },
         )

@@ -5,10 +5,17 @@ import com.agentflow.mobile.core.model.LiveSurfaceInputAction
 import com.agentflow.mobile.core.model.LiveSurfaceSummary
 import com.agentflow.mobile.core.model.LiveSurfaceTicket
 
+class LiveSurfaceHttpException(
+    val statusCode: Int,
+    override val message: String,
+) : IllegalStateException(message)
+
 interface LiveSurfaceStreamSession {
     fun claimControl(expectedEpoch: Long): Boolean
     fun releaseControl(controlEpoch: Long): Boolean
-    fun sendInput(controlEpoch: Long, action: LiveSurfaceInputAction): Boolean
+    fun sendInput(controlEpoch: Long, action: LiveSurfaceInputAction): String?
+    fun pause(reason: String = "backgrounded"): Boolean
+    fun resume(): Boolean
     fun close(reason: String = "user_closed")
 }
 
@@ -40,6 +47,11 @@ interface LiveSurfaceEventListener {
     fun onGeometryChanged(
         surfaceId: String,
         geometry: com.agentflow.mobile.core.model.LiveSurfaceGeometry,
+    )
+    fun onInputAck(
+        inputId: String,
+        controlEpoch: Long,
+        accepted: Boolean,
     )
     fun onFrame(frame: LiveSurfaceFrame)
     fun onError(code: String, message: String, retryable: Boolean)

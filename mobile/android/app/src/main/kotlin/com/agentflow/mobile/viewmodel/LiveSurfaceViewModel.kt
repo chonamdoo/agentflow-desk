@@ -16,9 +16,12 @@ import com.agentflow.mobile.core.model.formatLiveSurfaceChipLabel
 import com.agentflow.mobile.core.model.validateLiveSurfaceText
 import com.agentflow.mobile.core.model.validateNormalizedPoint
 import com.agentflow.mobile.domain.repository.LiveSurfaceEventListener
+import com.agentflow.mobile.domain.repository.LiveSurfaceHttpException
 import com.agentflow.mobile.domain.repository.LiveSurfaceRepository
 import com.agentflow.mobile.domain.repository.LiveSurfaceStreamSession
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import dagger.hilt.android.lifecycle.HiltViewModel
+import java.time.Instant
 import javax.inject.Inject
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
@@ -54,6 +57,7 @@ data class LiveSurfaceUiState(
     val textInputOpen: Boolean = false,
     val textInputDraft: String = "",
     val sensitiveRedacted: Boolean = false,
+    val holdsLocalControlLease: Boolean = false,
     val errorMessage: String? = null,
     val noticeMessage: String? = null,
     val loading: Boolean = false,
@@ -74,6 +78,7 @@ data class LiveSurfaceUiState(
         get() = activeSurface?.canSendControlInput(
             isReadOnly = isReadOnly,
             isConnected = connectionStatus == LiveSurfaceConnectionStatus.CONNECTED,
+            holdsLocalControlLease = holdsLocalControlLease,
         ) == true
 
     val chipLabel: String
@@ -102,6 +107,8 @@ class LiveSurfaceViewModel @Inject constructor(
     private var reconnectJob: Job? = null
     private var reconnectAttempt: Int = 0
     private var userClosed: Boolean = false
+    private var pendingControlClaim: Boolean = false
+    private var pendingTextInputId: String? = null
 
     fun attachSession(sessionId: String, available: Boolean, isReadOnly: Boolean) {
         val cleanSession = sessionId.trim()
@@ -170,15 +177,19 @@ class LiveSurfaceViewModel @Inject constructor(
             ?: return
         userClosed = false
         reconnectAttempt = 0
+        pendingControlClaim = false
+        pendingTextInputId = null
         _state.update {
             it.copy(
                 activeSurfaceId = targetId,
                 isOpen = true,
                 textInputOpen = false,
+                holdsLocalControlLease = false,
                 errorMessage = null,
                 noticeMessage = null,
             )
         }
+        refreshSurfaces()
         startStream(targetId)
     }
 
@@ -190,12 +201,15 @@ class LiveSurfaceViewModel @Inject constructor(
         _frameBytes.value = null
         reconnectAttempt = 0
         userClosed = false
+        pendingControlClaim = false
+        pendingTextInputId = null
         _state.update {
             it.copy(
                 activeSurfaceId = surfaceId,
                 isOpen = true,
                 latestFrameHeader = null,
                 sensitiveRedacted = false,
+                holdsLocalControlLease = false,
                 textInputOpen = false,
                 errorMessage = null,
                 noticeMessage = null,
@@ -206,6 +220,8 @@ class LiveSurfaceViewModel @Inject constructor(
 
     fun closeOverlay() {
         userClosed = true
+        pendingControlClaim = false
+        pendingTextInputId = null
         closeStreamOnly()
         _frameBytes.value = null
         _state.update {
@@ -215,8 +231,21 @@ class LiveSurfaceViewModel @Inject constructor(
                 textInputOpen = false,
                 latestFrameHeader = null,
                 sensitiveRedacted = false,
+                holdsLocalControlLease = false,
                 errorMessage = null,
             )
+        }
+        refreshSurfaces()
+    }
+
+    fun onAppBackgrounded() {
+        activeStream?.pause("backgrounded")
+    }
+
+    fun onAppForegrounded() {
+        refreshSurfaces()
+        if (_state.value.isOpen && _state.value.connectionStatus == LiveSurfaceConnectionStatus.CONNECTED) {
+            activeStream?.resume()
         }
     }
 
@@ -235,23 +264,28 @@ class LiveSurfaceViewModel @Inject constructor(
         ) {
             return
         }
+        pendingControlClaim = true
         val sent = activeStream?.claimControl(active.controlEpoch) == true
         if (!sent) {
+            pendingControlClaim = false
             _state.update { it.copy(errorMessage = "제어권을 넘겨받지 못했어요.") }
         }
     }
 
     fun releaseControl() {
         val active = _state.value.activeSurface ?: return
-        if (_state.value.isReadOnly || active.controlOwner != LiveSurfaceControlOwner.USER) return
-        activeStream?.releaseControl(active.controlEpoch)
+        if (_state.value.isReadOnly || !_state.value.holdsLocalControlLease) return
+        pendingControlClaim = false
+        if (activeStream?.releaseControl(active.controlEpoch) == true) {
+            _state.update { it.copy(holdsLocalControlLease = false) }
+        }
     }
 
     fun sendTap(x: Double, y: Double) {
         val active = _state.value.activeSurface ?: return
         if (!_state.value.canSendControlInput || !validateNormalizedPoint(x, y)) return
-        val sent = activeStream?.sendInput(active.controlEpoch, LiveSurfaceInputAction.Tap(x, y)) == true
-        if (!sent) {
+        val sentId = activeStream?.sendInput(active.controlEpoch, LiveSurfaceInputAction.Tap(x, y))
+        if (sentId == null) {
             _state.update { it.copy(errorMessage = "화면 터치를 보내지 못했어요.") }
         }
     }
@@ -264,11 +298,11 @@ class LiveSurfaceViewModel @Inject constructor(
         ) {
             return
         }
-        val sent = activeStream?.sendInput(
+        val sentId = activeStream?.sendInput(
             active.controlEpoch,
             LiveSurfaceInputAction.Swipe(startX, startY, endX, endY, durationMs),
-        ) == true
-        if (!sent) {
+        )
+        if (sentId == null) {
             _state.update { it.copy(errorMessage = "화면 밀기를 보내지 못했어요.") }
         }
     }
@@ -276,15 +310,17 @@ class LiveSurfaceViewModel @Inject constructor(
     fun sendKey(key: LiveSurfaceKey) {
         val active = _state.value.activeSurface ?: return
         if (!_state.value.canSendControlInput) return
-        if (key == LiveSurfaceKey.BACK && !active.kind.supportsBackButton) return
-        val sent = activeStream?.sendInput(active.controlEpoch, LiveSurfaceInputAction.Key(key)) == true
-        if (!sent) {
+        if (key == LiveSurfaceKey.HOME && !active.actions.home) return
+        if (key == LiveSurfaceKey.BACK && !active.actions.back) return
+        val sentId = activeStream?.sendInput(active.controlEpoch, LiveSurfaceInputAction.Key(key))
+        if (sentId == null) {
             _state.update { it.copy(errorMessage = "키 입력을 보내지 못했어요.") }
         }
     }
 
     fun setTextInputOpen(open: Boolean) {
-        if (open && !_state.value.canSendControlInput) return
+        val active = _state.value.activeSurface
+        if (open && (!_state.value.canSendControlInput || active?.actions?.unicodeText != true)) return
         _state.update { it.copy(textInputOpen = open, errorMessage = null) }
     }
 
@@ -294,25 +330,20 @@ class LiveSurfaceViewModel @Inject constructor(
 
     fun submitTextInput(isComposing: Boolean = false) {
         val active = _state.value.activeSurface ?: return
-        if (!_state.value.canSendControlInput) return
+        if (!_state.value.canSendControlInput || !active.actions.unicodeText) return
         val text = _state.value.textInputDraft
         val validationError = validateLiveSurfaceText(text, isComposing)
         if (validationError != null) {
             _state.update { it.copy(errorMessage = validationError) }
             return
         }
-        val sent = activeStream?.sendInput(
+        val inputId = activeStream?.sendInput(
             active.controlEpoch,
             LiveSurfaceInputAction.Text(text = text, composing = false),
-        ) == true
-        if (sent) {
-            _state.update {
-                it.copy(
-                    textInputDraft = "",
-                    noticeMessage = "글자를 보냈어요.",
-                    errorMessage = null,
-                )
-            }
+        )
+        if (inputId != null) {
+            pendingTextInputId = inputId
+            _state.update { it.copy(errorMessage = null) }
         } else {
             _state.update { it.copy(errorMessage = "글자를 보내지 못했어요. 다시 시도해 주세요.") }
         }
@@ -321,7 +352,7 @@ class LiveSurfaceViewModel @Inject constructor(
     fun reportScreenshotResult(saved: Boolean) {
         _state.update {
             if (saved) {
-                it.copy(noticeMessage = "화면을 복사했어요.", errorMessage = null)
+                it.copy(noticeMessage = "화면을 저장했어요.", errorMessage = null)
             } else {
                 it.copy(errorMessage = "저장할 화면이 아직 없어요.")
             }
@@ -357,7 +388,21 @@ class LiveSurfaceViewModel @Inject constructor(
         connectJob = viewModelScope.launch {
             val ticket = repository.issueTicket(surfaceId).getOrElse { err ->
                 if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
-                scheduleReconnect(surfaceId, err.message ?: "실행 화면에 연결하지 못했어요.")
+                val terminalStatus = when (err) {
+                    is UnauthorizedSessionException -> 401
+                    is LiveSurfaceHttpException -> err.statusCode.takeIf { it in TERMINAL_TICKET_STATUSES }
+                    else -> null
+                }
+                if (terminalStatus != null) {
+                    handleTerminalStreamFailure(
+                        surfaceId = surfaceId,
+                        clearFrame = terminalStatus == 401 || terminalStatus == 403,
+                        message = err.message ?: "실행 화면을 열 수 없어요.",
+                    )
+                } else {
+                    _frameBytes.value = null
+                    scheduleReconnect(surfaceId, err.message ?: "실행 화면에 연결하지 못했어요.")
+                }
                 return@launch
             }
             if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
@@ -365,13 +410,15 @@ class LiveSurfaceViewModel @Inject constructor(
                 ticket = ticket,
                 listener = object : LiveSurfaceEventListener {
                     override fun onConnected() {
-                        if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return
-                        reconnectAttempt = 0
-                        _state.update {
-                            it.copy(
-                                connectionStatus = LiveSurfaceConnectionStatus.CONNECTED,
-                                errorMessage = null,
-                            )
+                        viewModelScope.launch {
+                            if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
+                            reconnectAttempt = 0
+                            _state.update {
+                                it.copy(
+                                    connectionStatus = LiveSurfaceConnectionStatus.CONNECTED,
+                                    errorMessage = null,
+                                )
+                            }
                         }
                     }
 
@@ -384,24 +431,28 @@ class LiveSurfaceViewModel @Inject constructor(
                         canControl: Boolean,
                         geometry: LiveSurfaceGeometry?,
                     ) {
-                        if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return
-                        reconnectAttempt = 0
-                        updateSurface(surfaceId) { current ->
-                            current.copy(
-                                state = state,
-                                generation = generation,
-                                controlEpoch = controlEpoch,
-                                controlOwner = controlOwner,
-                                canControl = canControl,
-                                geometry = geometry ?: current.geometry,
-                            )
-                        }
-                        _state.update {
-                            it.copy(
-                                connectionStatus = LiveSurfaceConnectionStatus.CONNECTED,
-                                sensitiveRedacted = false,
-                                errorMessage = null,
-                            )
+                        viewModelScope.launch {
+                            if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
+                            reconnectAttempt = 0
+                            pendingControlClaim = false
+                            updateSurface(surfaceId) { current ->
+                                current.copy(
+                                    state = state,
+                                    generation = generation,
+                                    controlEpoch = controlEpoch,
+                                    controlOwner = controlOwner,
+                                    canControl = canControl,
+                                    geometry = geometry ?: current.geometry,
+                                )
+                            }
+                            _state.update {
+                                it.copy(
+                                    connectionStatus = LiveSurfaceConnectionStatus.CONNECTED,
+                                    sensitiveRedacted = false,
+                                    holdsLocalControlLease = false,
+                                    errorMessage = null,
+                                )
+                            }
                         }
                     }
 
@@ -412,22 +463,28 @@ class LiveSurfaceViewModel @Inject constructor(
                         reasonCode: String?,
                         message: String?,
                     ) {
-                        if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return
-                        val redacted = reasonCode == LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN
-                        updateSurface(surfaceId) { current ->
-                            current.copy(
-                                state = state,
-                                lastFrameAt = lastFrameAt ?: current.lastFrameAt,
-                                reasonCode = reasonCode,
-                                message = message,
-                            )
-                        }
-                        _state.update {
-                            it.copy(
-                                lastFrameAt = lastFrameAt ?: it.lastFrameAt,
-                                sensitiveRedacted = redacted,
-                                errorMessage = if (state == LiveSurfaceState.ERROR) message else it.errorMessage,
-                            )
+                        viewModelScope.launch {
+                            if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
+                            val redacted = reasonCode == LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN
+                            if (redacted) {
+                                _frameBytes.value = null
+                            }
+                            updateSurface(surfaceId) { current ->
+                                current.copy(
+                                    state = state,
+                                    lastFrameAt = lastFrameAt ?: current.lastFrameAt,
+                                    reasonCode = reasonCode,
+                                    message = message,
+                                )
+                            }
+                            _state.update {
+                                it.copy(
+                                    lastFrameAt = lastFrameAt ?: it.lastFrameAt,
+                                    latestFrameHeader = if (redacted) null else it.latestFrameHeader,
+                                    sensitiveRedacted = redacted,
+                                    errorMessage = if (state == LiveSurfaceState.ERROR) message else it.errorMessage,
+                                )
+                            }
                         }
                     }
 
@@ -438,66 +495,132 @@ class LiveSurfaceViewModel @Inject constructor(
                         controlOwnerLabel: String?,
                         canControl: Boolean,
                     ) {
-                        if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return
-                        updateSurface(surfaceId) { current ->
-                            current.copy(
-                                controlEpoch = controlEpoch,
-                                controlOwner = controlOwner,
-                                controlOwnerLabel = controlOwnerLabel,
-                                canControl = canControl,
-                            )
+                        viewModelScope.launch {
+                            if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
+                            val previousEpoch = _state.value.surfaces.firstOrNull { it.surfaceId == surfaceId }?.controlEpoch
+                            val acquiredLocal = when {
+                                !canControl || controlOwner != LiveSurfaceControlOwner.USER -> {
+                                    pendingControlClaim = false
+                                    false
+                                }
+                                pendingControlClaim -> {
+                                    pendingControlClaim = false
+                                    true
+                                }
+                                previousEpoch != controlEpoch -> false
+                                else -> _state.value.holdsLocalControlLease
+                            }
+                            updateSurface(surfaceId) { current ->
+                                current.copy(
+                                    controlEpoch = controlEpoch,
+                                    controlOwner = controlOwner,
+                                    controlOwnerLabel = controlOwnerLabel,
+                                    canControl = canControl,
+                                )
+                            }
+                            _state.update { it.copy(holdsLocalControlLease = acquiredLocal) }
                         }
                     }
 
                     override fun onGeometryChanged(surfaceId: String, geometry: LiveSurfaceGeometry) {
-                        if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return
-                        updateSurface(surfaceId) { it.copy(geometry = geometry) }
+                        viewModelScope.launch {
+                            if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
+                            updateSurface(surfaceId) { it.copy(geometry = geometry) }
+                        }
+                    }
+
+                    override fun onInputAck(inputId: String, controlEpoch: Long, accepted: Boolean) {
+                        viewModelScope.launch {
+                            if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
+                            if (inputId != pendingTextInputId) return@launch
+                            pendingTextInputId = null
+                            _state.update {
+                                if (accepted) {
+                                    it.copy(
+                                        textInputDraft = "",
+                                        noticeMessage = "글자를 보냈어요.",
+                                        errorMessage = null,
+                                    )
+                                } else {
+                                    it.copy(errorMessage = "글자를 보내지 못했어요. 다시 시도해 주세요.")
+                                }
+                            }
+                        }
                     }
 
                     override fun onFrame(frame: LiveSurfaceFrame) {
-                        if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return
-                        _frameBytes.value = frame.payload
-                        _state.update {
-                            it.copy(
-                                latestFrameHeader = frame.header,
-                                frameSequence = frame.header.frameSeq,
-                                sensitiveRedacted = false,
-                            )
+                        viewModelScope.launch {
+                            if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
+                            _frameBytes.value = frame.payload
+                            val frameTimestamp = Instant.ofEpochMilli(frame.header.timestampMs).toString()
+                            _state.update {
+                                it.copy(
+                                    latestFrameHeader = frame.header,
+                                    frameSequence = frame.header.frameSeq,
+                                    lastFrameAt = frameTimestamp,
+                                    sensitiveRedacted = false,
+                                )
+                            }
                         }
                     }
 
                     override fun onError(code: String, message: String, retryable: Boolean) {
-                        if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return
-                        _state.update {
-                            it.copy(
-                                sensitiveRedacted = it.sensitiveRedacted ||
-                                    code == LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN,
-                                errorMessage = when (code) {
-                                    LiveSurfaceConstants.ERROR_STALE_CONTROL_EPOCH ->
-                                        "제어권이 바뀌었어요. 다시 넘겨받은 뒤 조작해 주세요."
-                                    LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN ->
-                                        "민감한 화면이라 잠시 가렸어요."
-                                    else -> message.ifBlank { "실행 화면 오류가 발생했어요." }
-                                },
-                            )
+                        viewModelScope.launch {
+                            if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
+                            val redacted = code == LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN
+                            val forbidden = code == LiveSurfaceConstants.ERROR_FORBIDDEN
+                            val lostLease = forbidden || code == LiveSurfaceConstants.ERROR_STALE_CONTROL_EPOCH
+                            if (redacted || forbidden) {
+                                _frameBytes.value = null
+                            }
+                            if (lostLease) {
+                                pendingControlClaim = false
+                            }
+                            _state.update {
+                                it.copy(
+                                    latestFrameHeader = if (redacted || forbidden) null else it.latestFrameHeader,
+                                    sensitiveRedacted = it.sensitiveRedacted || redacted,
+                                    holdsLocalControlLease = if (lostLease) false else it.holdsLocalControlLease,
+                                    errorMessage = when (code) {
+                                        LiveSurfaceConstants.ERROR_STALE_CONTROL_EPOCH ->
+                                            "제어권이 바뀌었어요. 다시 넘겨받은 뒤 조작해 주세요."
+                                        LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN ->
+                                            "민감한 화면이라 잠시 가렸어요."
+                                        LiveSurfaceConstants.ERROR_DEVICE_LOCKED ->
+                                            "기기가 잠겨 있어요."
+                                        else -> message.ifBlank { "실행 화면 오류가 발생했어요." }
+                                    },
+                                )
+                            }
                         }
                     }
 
                     override fun onEnded(reasonCode: String?, message: String?) {
-                        if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return
-                        activeStream = null
-                        _state.update {
-                            it.copy(
-                                connectionStatus = LiveSurfaceConnectionStatus.DISCONNECTED,
-                                errorMessage = message ?: "실행 화면이 종료됐어요.",
+                        viewModelScope.launch {
+                            if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
+                            handleTerminalStreamFailure(
+                                surfaceId = surfaceId,
+                                clearFrame = true,
+                                message = message ?: "실행 화면이 종료됐어요.",
                             )
                         }
                     }
 
                     override fun onDisconnected(reason: String?) {
-                        if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return
-                        activeStream = null
-                        scheduleReconnect(surfaceId, reason ?: "연결이 끊겼어요.")
+                        viewModelScope.launch {
+                            if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
+                            activeStream = null
+                            pendingControlClaim = false
+                            pendingTextInputId = null
+                            _frameBytes.value = null
+                            _state.update {
+                                it.copy(
+                                    holdsLocalControlLease = false,
+                                    latestFrameHeader = null,
+                                )
+                            }
+                            scheduleReconnect(surfaceId, reason ?: "연결이 끊겼어요.")
+                        }
                     }
                 },
             )
@@ -564,12 +687,41 @@ class LiveSurfaceViewModel @Inject constructor(
         }
     }
 
+    private fun handleTerminalStreamFailure(
+        surfaceId: String,
+        clearFrame: Boolean,
+        message: String,
+    ) {
+        activeStream = null
+        reconnectJob?.cancel()
+        reconnectJob = null
+        pendingControlClaim = false
+        pendingTextInputId = null
+        if (clearFrame) {
+            _frameBytes.value = null
+        }
+        _state.update { current ->
+            val remaining = current.surfaces.filterNot { it.surfaceId == surfaceId }.toImmutableList()
+            current.copy(
+                surfaces = remaining,
+                activeSurfaceId = remaining.firstOrNull()?.surfaceId,
+                connectionStatus = LiveSurfaceConnectionStatus.DISCONNECTED,
+                latestFrameHeader = if (clearFrame) null else current.latestFrameHeader,
+                holdsLocalControlLease = false,
+                errorMessage = message,
+            )
+        }
+        refreshSurfaces()
+    }
+
     private fun closeStreamOnly() {
         streamGeneration += 1L
         connectJob?.cancel()
         connectJob = null
         reconnectJob?.cancel()
         reconnectJob = null
+        pendingControlClaim = false
+        pendingTextInputId = null
         activeStream?.close("user_closed")
         activeStream = null
     }
@@ -578,5 +730,6 @@ class LiveSurfaceViewModel @Inject constructor(
         const val BASE_RECONNECT_DELAY_MS: Long = 1_000L
         const val MAX_RECONNECT_DELAY_MS: Long = 15_000L
         const val MAX_RECONNECT_ATTEMPTS: Int = 5
+        private val TERMINAL_TICKET_STATUSES: Set<Int> = setOf(401, 403, 404, 409)
     }
 }
