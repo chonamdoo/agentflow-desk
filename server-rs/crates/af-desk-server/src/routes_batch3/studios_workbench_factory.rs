@@ -1097,150 +1097,6 @@ fn truncate_to_line_boundary(text: &mut String) {
     }
 }
 
-async fn snapshot_compare_tree(top: &Path, session_id: &str) -> Result<(String, bool), String> {
-    let tmp = crate::git_checkpoint::TempIndexDir::create(session_id)?;
-    let idx = tmp.index_file();
-    let idx_s = idx.to_string_lossy().into_owned();
-    let tmp_s = tmp.0.to_string_lossy().into_owned();
-    let envs = [
-        ("GIT_INDEX_FILE", idx_s.as_str()),
-        ("TMPDIR", tmp_s.as_str()),
-    ];
-    let has_head = matches!(
-        run_git_readonly(top, &["rev-parse", "--verify", "HEAD"]).await,
-        Ok(o) if o.status.success()
-    );
-    let real_index = run_git_readonly(top, &["rev-parse", "--git-path", "index"])
-        .await
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(|raw| {
-            let p = PathBuf::from(raw);
-            if p.is_relative() { top.join(p) } else { p }
-        });
-    let copied_real_index = if let Some(ref src) = real_index
-        && std::fs::symlink_metadata(src).is_ok_and(|meta| meta.file_type().is_file())
-    {
-        std::fs::copy(src, &idx).map_err(|e| format!("Failed to copy git index: {e}"))?;
-        true
-    } else {
-        false
-    };
-    if !copied_real_index && has_head {
-        let read =
-            crate::git_checkpoint::run_isolated_git_env(top, &["read-tree", "HEAD"], &envs, None)
-                .await?;
-        if !read.status.success() {
-            return Err(format!(
-                "git read-tree failed: {}",
-                String::from_utf8_lossy(&read.stderr).trim()
-            ));
-        }
-    }
-    if copied_real_index || has_head {
-        let add_tracked = crate::git_checkpoint::run_isolated_git_env(
-            top,
-            &["add", "-u", "--", "."],
-            &envs,
-            None,
-        )
-        .await?;
-        if !add_tracked.status.success() {
-            return Err(format!(
-                "git add -u failed: {}",
-                String::from_utf8_lossy(&add_tracked.stderr).trim()
-            ));
-        }
-    }
-    let ls_out = run_git_readonly_capped(
-        top,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-        &envs,
-        MAX_COMPARE_NUMSTAT_BYTES,
-    )
-    .await?;
-    let mut untracked_truncated = ls_out.truncated;
-    if ls_out.success {
-        let mut raw = ls_out.stdout;
-        if ls_out.truncated {
-            if let Some(pos) = raw.iter().rposition(|b| *b == 0) {
-                raw.truncate(pos + 1);
-            } else {
-                raw.clear();
-            }
-        }
-        let top_owned = top.to_path_buf();
-        let (pathspecs, filtered_truncated) = tokio::task::spawn_blocking(move || {
-            let mut accepted = Vec::new();
-            let mut count = 0usize;
-            let mut truncated = false;
-            for raw_rel in raw.split(|b| *b == 0) {
-                if raw_rel.is_empty() {
-                    continue;
-                }
-                let Ok(rel_path) = std::str::from_utf8(raw_rel) else {
-                    continue;
-                };
-                let full_path = top_owned.join(rel_path);
-                let Ok(meta) = std::fs::symlink_metadata(&full_path) else {
-                    continue;
-                };
-                if !meta.file_type().is_file() {
-                    continue;
-                }
-                if count >= MAX_UNTRACKED_DIFF_FILES
-                    || meta.len() > MAX_UNTRACKED_DIFF_FILE_BYTES as u64
-                {
-                    truncated = true;
-                    continue;
-                }
-                count += 1;
-                accepted.extend_from_slice(raw_rel);
-                accepted.push(0);
-            }
-            (accepted, truncated)
-        })
-        .await
-        .map_err(|e| format!("Failed to scan untracked files: {e}"))?;
-        untracked_truncated |= filtered_truncated;
-        if !pathspecs.is_empty() {
-            let add_envs = [
-                ("GIT_INDEX_FILE", idx_s.as_str()),
-                ("TMPDIR", tmp_s.as_str()),
-                ("GIT_LITERAL_PATHSPECS", "1"),
-            ];
-            let add_untracked = crate::git_checkpoint::run_isolated_git_env(
-                top,
-                &["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
-                &add_envs,
-                Some(&pathspecs),
-            )
-            .await?;
-            if !add_untracked.status.success() {
-                return Err(format!(
-                    "git add untracked failed: {}",
-                    String::from_utf8_lossy(&add_untracked.stderr).trim()
-                ));
-            }
-        }
-    }
-    let write =
-        crate::git_checkpoint::run_isolated_git_env(top, &["write-tree"], &envs, None).await?;
-    if !write.status.success() {
-        return Err(format!(
-            "git write-tree failed: {}",
-            String::from_utf8_lossy(&write.stderr).trim()
-        ));
-    }
-    let tree = String::from_utf8_lossy(&write.stdout).trim().to_string();
-    if tree.is_empty() {
-        return Err("git write-tree returned empty tree sha".to_string());
-    }
-    Ok((tree, untracked_truncated))
-}
-
 async fn run_git_readonly(workdir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
     run_git_with_timeout(workdir, args, true, GIT_COMMAND_TIMEOUT).await
 }
@@ -2574,11 +2430,83 @@ async fn run_git_status_porcelain_z(workdir: &Path) -> Result<(Vec<u8>, bool), S
     Ok((buf, false))
 }
 
-fn strip_diff_header_path(raw: &str) -> String {
-    raw.strip_suffix('\t')
-        .unwrap_or(raw)
-        .trim_matches('"')
-        .to_string()
+fn unescape_git_c_quoted_path(raw: &str) -> String {
+    let trimmed = raw.strip_suffix('\t').unwrap_or(raw);
+    if trimmed.len() < 2 || !trimmed.starts_with('"') || !trimmed.ends_with('"') {
+        return trimmed.to_string();
+    }
+    let bytes = &trimmed.as_bytes()[1..trimmed.len() - 1];
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
+            let next = bytes[idx + 1];
+            let mapped = match next {
+                b'a' => Some(0x07u8),
+                b'b' => Some(0x08u8),
+                b'f' => Some(0x0cu8),
+                b'n' => Some(b'\n'),
+                b'r' => Some(b'\r'),
+                b't' => Some(b'\t'),
+                b'v' => Some(0x0bu8),
+                b'\\' => Some(b'\\'),
+                b'"' => Some(b'"'),
+                _ => None,
+            };
+            if let Some(ch) = mapped {
+                out.push(ch);
+                idx += 2;
+                continue;
+            }
+            if idx + 3 < bytes.len()
+                && (b'0'..=b'7').contains(&bytes[idx + 1])
+                && (b'0'..=b'7').contains(&bytes[idx + 2])
+                && (b'0'..=b'7').contains(&bytes[idx + 3])
+            {
+                let value = ((bytes[idx + 1] - b'0') << 6)
+                    | ((bytes[idx + 2] - b'0') << 3)
+                    | (bytes[idx + 3] - b'0');
+                out.push(value);
+                idx += 4;
+                continue;
+            }
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+fn strip_diff_header_prefix_and_unescape(raw: &str, prefix: &str) -> Option<String> {
+    let trimmed = raw.strip_suffix('\t').unwrap_or(raw);
+    if let Some(rest) = trimmed.strip_prefix(prefix) {
+        return Some(unescape_git_c_quoted_path(rest));
+    }
+    if trimmed.starts_with('"')
+        && trimmed.ends_with('"')
+        && let Some(inner) = unescape_git_c_quoted_path(trimmed).strip_prefix(prefix)
+    {
+        return Some(inner.to_string());
+    }
+    None
+}
+
+fn parse_diff_git_header_b_path(header: &str) -> String {
+    let Some(rest) = header.strip_prefix("diff --git ") else {
+        return String::new();
+    };
+    if let Some((_, quoted_rhs)) = rest.rsplit_once(" \"b/")
+        && quoted_rhs.ends_with('"')
+    {
+        let full_quoted = format!("\"b/{quoted_rhs}");
+        return unescape_git_c_quoted_path(&full_quoted)
+            .strip_prefix("b/")
+            .unwrap_or_default()
+            .to_string();
+    }
+    rest.rsplit_once(" b/")
+        .map(|(_, rhs)| unescape_git_c_quoted_path(rhs))
+        .unwrap_or_default()
 }
 
 fn split_unified_diff_by_file(raw: &str) -> Vec<(String, String, &str)> {
@@ -2595,23 +2523,19 @@ fn split_unified_diff_by_file(raw: &str) -> Vec<(String, String, &str)> {
         let end = starts.get(idx + 1).copied().unwrap_or(raw.len());
         let section = &raw[*start..end];
         let header = section.lines().next().unwrap_or("");
-        let mut path = header
-            .strip_prefix("diff --git ")
-            .and_then(|rest| rest.rsplit_once(" b/"))
-            .map(|(_, rhs)| rhs.trim_matches('"').to_string())
-            .unwrap_or_default();
+        let mut path = parse_diff_git_header_b_path(header);
         for line in section.lines().skip(1).take(6) {
-            if let Some(p) = line.strip_prefix("+++ b/") {
-                path = strip_diff_header_path(p);
+            if let Some(p) = strip_diff_header_prefix_and_unescape(line, "+++ b/") {
+                path = p;
                 break;
             }
-            if let Some(p) = line.strip_prefix("--- a/")
+            if let Some(p) = strip_diff_header_prefix_and_unescape(line, "--- a/")
                 && path.is_empty()
             {
-                path = strip_diff_header_path(p);
+                path = p;
             }
             if let Some(p) = line.strip_prefix("rename to ") {
-                path = p.trim_matches('"').to_string();
+                path = unescape_git_c_quoted_path(p);
                 break;
             }
         }
@@ -2846,21 +2770,22 @@ async fn append_untracked_files_to_diff(
     diff_text: &mut String,
     files: &mut Vec<Value>,
     track_policy_truncation: bool,
+    omit_oversized: bool,
     patch_budget_used: &mut usize,
-) -> bool {
+) -> (bool, bool) {
     let Ok(out) = run_git_readonly(
         workdir,
         &["ls-files", "--others", "--exclude-standard", "-z"],
     )
     .await
     else {
-        return false;
+        return (false, false);
     };
     if !out.status.success() {
-        return false;
+        return (false, false);
     }
     let Ok(root_handle) = workdir_handle.try_clone_cloexec() else {
-        return false;
+        return (false, false);
     };
     let existing_paths: std::collections::HashSet<String> = files
         .iter()
@@ -2873,13 +2798,14 @@ async fn append_untracked_files_to_diff(
     let prefix_owned = repo_prefix.to_string();
     let initial_count = *patch_budget_used;
     let stdout = out.stdout;
-    let Ok((extra_diff, extra_files, untracked_truncated, new_count)) =
+    let Ok((extra_diff, extra_files, policy_truncated, any_truncated, new_count)) =
         tokio::task::spawn_blocking(move || {
             let mut seen = existing_paths;
             let mut patch_buf = String::new();
             let mut added_files = Vec::new();
             let mut added_count = initial_count;
             let mut truncated = false;
+            let mut any_truncated = false;
             for raw_rel in stdout.split(|b| *b == 0) {
                 if raw_rel.is_empty() {
                     continue;
@@ -2892,6 +2818,7 @@ async fn append_untracked_files_to_diff(
                     continue;
                 }
                 if added_count >= MAX_UNTRACKED_DIFF_FILES {
+                    any_truncated = true;
                     if !track_policy_truncation {
                         break;
                     }
@@ -2909,15 +2836,21 @@ async fn append_untracked_files_to_diff(
                 else {
                     continue;
                 };
-                added_count += 1;
-                seen.insert(repo_rel.clone());
-                let (patch, additions, binary) = if meta.len() > MAX_UNTRACKED_DIFF_FILE_BYTES as u64
-                {
+                if meta.len() > MAX_UNTRACKED_DIFF_FILE_BYTES as u64 {
+                    any_truncated = true;
                     if track_policy_truncation
                         && af_adr_lint::lexer::Language::from_path(&repo_rel).is_some()
                     {
                         truncated = true;
                     }
+                    if omit_oversized {
+                        continue;
+                    }
+                }
+                added_count += 1;
+                seen.insert(repo_rel.clone());
+                let (patch, additions, binary) = if meta.len() > MAX_UNTRACKED_DIFF_FILE_BYTES as u64
+                {
                     (
                         format!(
                             "diff --git a/{repo_rel} b/{repo_rel}\nnew file mode 100644\nBinary files /dev/null and b/{repo_rel} differ\n"
@@ -2935,10 +2868,15 @@ async fn append_untracked_files_to_diff(
                         .read_to_end(&mut bytes)
                     {
                         Ok(_) if bytes.len() > MAX_UNTRACKED_DIFF_FILE_BYTES => {
+                            any_truncated = true;
                             if track_policy_truncation
                                 && af_adr_lint::lexer::Language::from_path(&repo_rel).is_some()
                             {
                                 truncated = true;
+                            }
+                            if omit_oversized {
+                                added_count -= 1;
+                                continue;
                             }
                             (
                                 format!(
@@ -2987,11 +2925,11 @@ async fn append_untracked_files_to_diff(
                     "patch": patch,
                 }));
             }
-            (patch_buf, added_files, truncated, added_count)
+            (patch_buf, added_files, truncated, any_truncated, added_count)
         })
         .await
     else {
-        return false;
+        return (false, false);
     };
     *patch_budget_used = new_count;
     if !extra_diff.is_empty() {
@@ -3001,7 +2939,7 @@ async fn append_untracked_files_to_diff(
         diff_text.push_str(&extra_diff);
     }
     files.extend(extra_files);
-    untracked_truncated
+    (policy_truncated, any_truncated)
 }
 
 fn load_diff_turns(
@@ -3421,6 +3359,38 @@ async fn resolve_compare_target_session(
     }
 }
 
+fn verify_pinned_dir_identity(
+    path: &Path,
+    expected: af_skill_bundle::fs_no_follow::DirIdentity,
+) -> bool {
+    let Ok((reopened, _)) = af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(path)
+    else {
+        return false;
+    };
+    reopened.identity().is_ok_and(|current| current == expected)
+}
+
+async fn ensure_pinned_dir_unchanged(
+    ctx: &Batch3Context<'_>,
+    workdir: &Path,
+    expected: af_skill_bundle::fs_no_follow::DirIdentity,
+) -> Result<(), Response<Full<Bytes>>> {
+    let path_owned = workdir.to_path_buf();
+    let unchanged =
+        tokio::task::spawn_blocking(move || verify_pinned_dir_identity(&path_owned, expected))
+            .await
+            .unwrap_or(false);
+    if unchanged {
+        Ok(())
+    } else {
+        Err(ctx.err(
+            StatusCode::FORBIDDEN,
+            "project_forbidden",
+            "Session working directory changed during request.",
+        ))
+    }
+}
+
 async fn resolve_compare_target_commit(
     ctx: &Batch3Context<'_>,
     session: &af_desk_db::models::SessionRecord,
@@ -3473,17 +3443,40 @@ async fn resolve_compare_target_commit(
                         ));
                     }
                 };
+                let other_owned = other_canon.clone();
+                let (other_resolved, other_id) = match tokio::task::spawn_blocking(move || {
+                    let (handle, resolved) =
+                        af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(
+                            &other_owned,
+                        )
+                        .ok()?;
+                    let id = handle.identity().ok()?;
+                    Some((resolved, id))
+                })
+                .await
+                {
+                    Ok(Some(pair)) => pair,
+                    _ => {
+                        return Err(ctx.err(
+                            StatusCode::FORBIDDEN,
+                            "project_forbidden",
+                            "비교할 대화의 작업 폴더를 확인할 수 없습니다.",
+                        ));
+                    }
+                };
                 if let Some(refusal) = refuse_phone_outside_folder(
                     ctx,
                     other.project_id.as_deref().unwrap_or_default(),
-                    &other_canon,
+                    &other_resolved,
                 )
                 .await
                 {
                     return Err(refusal);
                 }
+                ensure_pinned_dir_unchanged(ctx, &other_resolved, other_id).await?;
                 let other_prefix_out =
-                    run_git_readonly(&other_canon, &["rev-parse", "--show-prefix"]).await;
+                    run_git_readonly(&other_resolved, &["rev-parse", "--show-prefix"]).await;
+                ensure_pinned_dir_unchanged(ctx, &other_resolved, other_id).await?;
                 let (other_prefix, _) =
                     match resolve_diff_repo_prefix_from_output(other_prefix_out, true) {
                         Ok(resolved) => resolved,
@@ -3492,13 +3485,14 @@ async fn resolve_compare_target_commit(
                 if let Some(refusal) = refuse_scoped_diff_monorepo_escape(
                     ctx,
                     other.project_id.as_deref().unwrap_or_default(),
-                    &other_canon,
+                    &other_resolved,
                     &other_prefix,
                 )
                 .await
                 {
                     return Err(refusal);
                 }
+                ensure_pinned_dir_unchanged(ctx, &other_resolved, other_id).await?;
             }
         }
     }
@@ -3509,32 +3503,47 @@ async fn resolve_compare_target_commit(
             "비교할 대화에 저장된 체크포인트가 없습니다.",
         ));
     };
-    let resolved_sha = if is_safe_git_ref(&latest_cp.ref_name) {
+    let stored_commit = latest_cp.commit.trim();
+    let ref_sha = if is_safe_git_ref(&latest_cp.ref_name) {
         crate::isolated_git::git_resolve_commit(workdir, &latest_cp.ref_name).await
     } else {
         None
     };
-    let commit_sha = match resolved_sha {
-        Some(sha) => sha,
-        None if is_safe_git_ref(&latest_cp.commit) => {
-            match crate::isolated_git::git_resolve_commit(workdir, &latest_cp.commit).await {
-                Some(sha) => sha,
-                None => {
-                    return Err(ctx.err(
-                        StatusCode::NOT_FOUND,
-                        "checkpoint_not_found",
-                        "비교할 대화의 체크포인트 커밋을 저장소에서 찾을 수 없습니다.",
-                    ));
-                }
-            }
-        }
-        None => {
+    let commit_sha = if !stored_commit.is_empty() {
+        if !is_safe_git_ref(stored_commit) {
             return Err(ctx.err(
                 StatusCode::NOT_FOUND,
                 "checkpoint_not_found",
                 "비교할 대화의 체크포인트 커밋을 저장소에서 찾을 수 없습니다.",
             ));
         }
+        let Some(stored_sha) =
+            crate::isolated_git::git_resolve_commit(workdir, stored_commit).await
+        else {
+            return Err(ctx.err(
+                StatusCode::NOT_FOUND,
+                "checkpoint_not_found",
+                "비교할 대화의 체크포인트 커밋을 저장소에서 찾을 수 없습니다.",
+            ));
+        };
+        if let Some(resolved_ref_sha) = ref_sha
+            && resolved_ref_sha != stored_sha
+        {
+            return Err(ctx.err(
+                StatusCode::CONFLICT,
+                "checkpoint_ref_mismatch",
+                "체크포인트 참조가 저장된 커밋과 일치하지 않습니다.",
+            ));
+        }
+        stored_sha
+    } else if let Some(resolved_ref_sha) = ref_sha {
+        resolved_ref_sha
+    } else {
+        return Err(ctx.err(
+            StatusCode::NOT_FOUND,
+            "checkpoint_not_found",
+            "비교할 대화의 체크포인트 커밋을 저장소에서 찾을 수 없습니다.",
+        ));
     };
     let against = json!({
         "sessionId": other.id,
@@ -3720,15 +3729,30 @@ async fn reconcile_compare_untracked_files(
         return false;
     }
     let mut truncated = false;
+    let mut updates: std::collections::HashMap<String, Option<Value>> =
+        std::collections::HashMap::new();
     if reconcile_entries.len() > MAX_COMPARE_RECONCILE_FILES {
-        if track_policy_truncation
-            && reconcile_entries[MAX_COMPARE_RECONCILE_FILES..]
-                .iter()
-                .any(|(repo_rel, _)| af_adr_lint::lexer::Language::from_path(repo_rel).is_some())
-        {
-            truncated = true;
+        let overflow = reconcile_entries.split_off(MAX_COMPARE_RECONCILE_FILES);
+        for (repo_rel, _) in overflow {
+            if track_policy_truncation
+                && af_adr_lint::lexer::Language::from_path(&repo_rel).is_some()
+            {
+                truncated = true;
+            }
+            updates.insert(
+                repo_rel.clone(),
+                Some(json!({
+                    "path": repo_rel,
+                    "change": "modify",
+                    "additions": 0,
+                    "deletions": 0,
+                    "binary": true,
+                    "patch": format!(
+                        "diff --git a/{repo_rel} b/{repo_rel}\nComparison omitted (compare reconcile limit exceeded)\n"
+                    ),
+                })),
+            );
         }
-        reconcile_entries.truncate(MAX_COMPARE_RECONCILE_FILES);
     }
     let Ok(tree_out) = run_git_readonly(
         workdir,
@@ -3745,14 +3769,14 @@ async fn reconcile_compare_untracked_files(
     )
     .await
     else {
+        apply_compare_updates(diff_text, files, &updates);
         return truncated;
     };
     if !tree_out.status.success() {
+        apply_compare_updates(diff_text, files, &updates);
         return truncated;
     }
     let tree_blobs = parse_ls_tree_blobs_z(&tree_out.stdout);
-    let mut updates: std::collections::HashMap<String, Option<Value>> =
-        std::collections::HashMap::new();
     let tmp_dir = crate::git_checkpoint::TempIndexDir::create("wb-compare").ok();
     for (repo_rel, local_rel) in reconcile_entries {
         let Some((cp_oid, cp_size)) = tree_blobs.get(&repo_rel) else {
@@ -3801,7 +3825,8 @@ async fn reconcile_compare_untracked_files(
                 let patch = if can_build_patch {
                     *patch_budget_used += 1;
                     format!(
-                        "diff --git a/{repo_rel} b/{repo_rel}\nBinary files a/{repo_rel} and b/{repo_rel} differ\n"
+                        "diff --git a/{repo_rel} b/{repo_rel}\nComparison omitted (file exceeds {} byte limit)\n",
+                        MAX_UNTRACKED_DIFF_FILE_BYTES
                     )
                 } else {
                     String::new()
@@ -3837,7 +3862,8 @@ async fn reconcile_compare_untracked_files(
                 let patch = if can_build_patch {
                     *patch_budget_used += 1;
                     format!(
-                        "diff --git a/{repo_rel} b/{repo_rel}\nBinary files a/{repo_rel} and b/{repo_rel} differ\n"
+                        "diff --git a/{repo_rel} b/{repo_rel}\nComparison omitted (file exceeds {} byte limit)\n",
+                        MAX_UNTRACKED_DIFF_FILE_BYTES
                     )
                 } else {
                     String::new()
@@ -3981,8 +4007,17 @@ async fn reconcile_compare_untracked_files(
             }
         }
     }
+    apply_compare_updates(diff_text, files, &updates);
+    truncated
+}
+
+fn apply_compare_updates(
+    diff_text: &mut String,
+    files: &mut Vec<Value>,
+    updates: &std::collections::HashMap<String, Option<Value>>,
+) {
     if updates.is_empty() {
-        return truncated;
+        return;
     }
     let sections = split_unified_diff_by_file(diff_text);
     let mut rebuilt = String::new();
@@ -4011,7 +4046,6 @@ async fn reconcile_compare_untracked_files(
         }
     }
     *files = new_files;
-    truncated
 }
 
 async fn handle_workbench(
@@ -4096,6 +4130,13 @@ async fn handle_workbench(
             "Session working directory does not exist",
         ));
     };
+    let Ok(workdir_id) = workdir_handle.identity() else {
+        return Some(ctx.err(
+            StatusCode::FORBIDDEN,
+            "project_forbidden",
+            "Session working directory could not be verified.",
+        ));
+    };
     if (changes_repository || reads_diff)
         && let Some(refusal) = refuse_phone_outside_folder(
             ctx,
@@ -4106,6 +4147,9 @@ async fn handle_workbench(
     {
         return Some(refusal);
     }
+    if reads_diff && let Err(resp) = ensure_pinned_dir_unchanged(ctx, &workdir, workdir_id).await {
+        return Some(resp);
+    }
     match run_git_readonly(&workdir, &["rev-parse", "--is-inside-work-tree"]).await {
         Ok(out) if out.status.success() => {}
         _ => {
@@ -4115,6 +4159,9 @@ async fn handle_workbench(
                 "Session working directory is not a git repository",
             ));
         }
+    }
+    if reads_diff && let Err(resp) = ensure_pinned_dir_unchanged(ctx, &workdir, workdir_id).await {
+        return Some(resp);
     }
 
     match (method, sub) {
@@ -4208,7 +4255,13 @@ async fn handle_workbench(
             } else {
                 false
             };
+            if let Err(resp) = ensure_pinned_dir_unchanged(ctx, &workdir, workdir_id).await {
+                return Some(resp);
+            }
             let prefix_out = run_git_readonly(&workdir, &["rev-parse", "--show-prefix"]).await;
+            if let Err(resp) = ensure_pinned_dir_unchanged(ctx, &workdir, workdir_id).await {
+                return Some(resp);
+            }
             let (repo_prefix, scope_to_workdir) =
                 match resolve_diff_repo_prefix_from_output(prefix_out, is_scoped_mobile) {
                     Ok(resolved) => resolved,
@@ -4244,10 +4297,17 @@ async fn handle_workbench(
                 diff_args.push("--");
                 diff_args.push(".");
             }
+            if let Err(resp) = ensure_pinned_dir_unchanged(ctx, &workdir, workdir_id).await {
+                return Some(resp);
+            }
             let (mut diff_text, diff_truncated) = if compare_against.is_some() {
-                match run_git_readonly_capped(&workdir, &diff_args, &[], MAX_COMPARE_DIFF_BYTES)
-                    .await
-                {
+                let capped =
+                    run_git_readonly_capped(&workdir, &diff_args, &[], MAX_COMPARE_DIFF_BYTES)
+                        .await;
+                if let Err(resp) = ensure_pinned_dir_unchanged(ctx, &workdir, workdir_id).await {
+                    return Some(resp);
+                }
+                match capped {
                     Ok(o) if o.success => {
                         let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
                         if o.truncated {
@@ -4271,7 +4331,11 @@ async fn handle_workbench(
                     }
                 }
             } else {
-                match run_git_readonly(&workdir, &diff_args).await {
+                let diff_out = run_git_readonly(&workdir, &diff_args).await;
+                if let Err(resp) = ensure_pinned_dir_unchanged(ctx, &workdir, workdir_id).await {
+                    return Some(resp);
+                }
+                match diff_out {
                     Ok(o) if o.status.success() => {
                         (String::from_utf8_lossy(&o.stdout).into_owned(), false)
                     }
@@ -4346,14 +4410,70 @@ async fn handle_workbench(
             .await
             .unwrap_or((false, Vec::new()));
             let mut untracked_patch_count = 0usize;
-            let untracked_truncated = if include_untracked {
-                let append_truncated = append_untracked_files_to_diff(
-                    &workdir,
-                    &workdir_handle,
-                    &repo_prefix,
+            let (untracked_truncated, untracked_any_truncated) = if include_untracked {
+                let (untracked_dir, untracked_handle, untracked_prefix) =
+                    if !scope_to_workdir && !repo_prefix.is_empty() {
+                        match crate::git_checkpoint::git_top_level(&workdir).await {
+                            Ok(top) => {
+                                let top_owned = top.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    let canon = fs::canonicalize(&top_owned).ok()?;
+                                    let (handle, resolved) =
+                                        af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(
+                                            &canon,
+                                        )
+                                        .ok()?;
+                                    Some((resolved, handle))
+                                })
+                                .await
+                                {
+                                    Ok(Some((resolved, handle))) => {
+                                        (resolved, handle, String::new())
+                                    }
+                                    _ => {
+                                        return Some(ctx.err(
+                                            StatusCode::FORBIDDEN,
+                                            "project_forbidden",
+                                            "Session working directory could not be verified.",
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(_) => (
+                                workdir.clone(),
+                                match workdir_handle.try_clone_cloexec() {
+                                    Ok(h) => h,
+                                    Err(_) => {
+                                        return Some(ctx.err(
+                                            StatusCode::FORBIDDEN,
+                                            "project_forbidden",
+                                            "Session working directory could not be verified.",
+                                        ));
+                                    }
+                                },
+                                repo_prefix.clone(),
+                            ),
+                        }
+                    } else {
+                        match workdir_handle.try_clone_cloexec() {
+                            Ok(h) => (workdir.clone(), h, repo_prefix.clone()),
+                            Err(_) => {
+                                return Some(ctx.err(
+                                    StatusCode::FORBIDDEN,
+                                    "project_forbidden",
+                                    "Session working directory could not be verified.",
+                                ));
+                            }
+                        }
+                    };
+                let (append_truncated, append_any_truncated) = append_untracked_files_to_diff(
+                    &untracked_dir,
+                    &untracked_handle,
+                    &untracked_prefix,
                     &mut diff_text,
                     &mut files,
                     no_comment_policy,
+                    compare_against.is_some(),
                     &mut untracked_patch_count,
                 )
                 .await;
@@ -4362,9 +4482,9 @@ async fn handle_workbench(
                 {
                     reconcile_compare_untracked_files(
                         CompareReconcileContext {
-                            workdir: &workdir,
-                            workdir_handle: &workdir_handle,
-                            repo_prefix: &repo_prefix,
+                            workdir: &untracked_dir,
+                            workdir_handle: &untracked_handle,
+                            repo_prefix: &untracked_prefix,
                             target_ref: target,
                             track_policy_truncation: no_comment_policy,
                         },
@@ -4376,9 +4496,12 @@ async fn handle_workbench(
                 } else {
                     false
                 };
-                append_truncated || reconcile_truncated
+                (
+                    append_truncated || reconcile_truncated,
+                    append_any_truncated || reconcile_truncated,
+                )
             } else {
-                false
+                (false, false)
             };
             let comment_policy = if no_comment_policy {
                 crate::comment_policy::check_worktree_diff(
@@ -4390,6 +4513,9 @@ async fn handle_workbench(
             } else {
                 None
             };
+            if let Err(resp) = ensure_pinned_dir_unchanged(ctx, &workdir, workdir_id).await {
+                return Some(resp);
+            }
             let scope_resp = if let Some(ref against) = compare_against {
                 json!({ "kind": "compare", "sessionId": against["sessionId"] })
             } else if body.get("kind").and_then(Value::as_str).is_some() {
@@ -4405,7 +4531,7 @@ async fn handle_workbench(
             });
             if let Some(against) = compare_against {
                 payload["against"] = against;
-                payload["truncated"] = json!(compare_truncated || untracked_truncated);
+                payload["truncated"] = json!(compare_truncated || untracked_any_truncated);
             }
             if let Some(report) = comment_policy
                 && let Ok(val) = serde_json::to_value(&report)
@@ -5683,9 +5809,10 @@ mod workbench_subpath_tests {
     use crate::routes_wave0::HostRuntimeState;
 
     use super::{
-        BlobReadOutcome, MAX_UNTRACKED_DIFF_FILE_BYTES, MAX_UNTRACKED_DIFF_FILES,
-        git_show_blob_bytes, open_regular_under_root_no_follow, parse_ls_tree_blobs_z,
-        parse_numstat_files_z, resolve_diff_repo_prefix_from_output,
+        BlobReadOutcome, MAX_COMPARE_RECONCILE_FILES, MAX_UNTRACKED_DIFF_FILE_BYTES,
+        MAX_UNTRACKED_DIFF_FILES, git_show_blob_bytes, open_regular_under_root_no_follow,
+        parse_ls_tree_blobs_z, parse_numstat_files_z, resolve_diff_repo_prefix_from_output,
+        split_unified_diff_by_file, verify_pinned_dir_identity,
     };
 
     #[tokio::test]
@@ -6346,6 +6473,11 @@ mod workbench_subpath_tests {
             assert_eq!(row["binary"], true, "{row}");
             assert_eq!(row["additions"], 0, "{row}");
             assert_eq!(row["deletions"], 0, "{row}");
+            let patch = row["patch"].as_str().expect("oversized patch str");
+            assert!(
+                patch.contains("Comparison omitted (file exceeds 262144 byte limit)"),
+                "{oversized_name}: {patch}"
+            );
         }
         let patched_count = files
             .iter()
@@ -6905,7 +7037,7 @@ mod workbench_subpath_tests {
 
     #[test]
     fn parse_numstat_files_z_preserves_special_paths_and_renames() {
-        let raw = b"1\t2\tspecial\t\"name\".rs\03\t4\t\0old\tname.rs\0new\tname.rs\0";
+        let raw = b"1\t2\tspecial\t\"name\".rs\x003\t4\t\0old\tname.rs\0new\tname.rs\0";
         let files = parse_numstat_files_z(raw, "");
         assert_eq!(files.len(), 2, "{files:?}");
         assert_eq!(files[0]["path"], "special\t\"name\".rs");
@@ -6914,6 +7046,210 @@ mod workbench_subpath_tests {
         assert_eq!(files[1]["path"], "new\tname.rs");
         assert_eq!(files[1]["previousPath"], "old\tname.rs");
         assert_eq!(files[1]["change"], "rename");
+    }
+
+    #[test]
+    fn split_and_numstat_z_match_git_c_quoted_paths() {
+        let diff_text = concat!(
+            "diff --git \"a/sp\\t\\\"q\\\"\\\\\\355\\225\\234.rs\" \"b/sp\\t\\\"q\\\"\\\\\\355\\225\\234.rs\"\n",
+            "deleted file mode 100644\n",
+            "--- \"a/sp\\t\\\"q\\\"\\\\\\355\\225\\234.rs\"\n",
+            "+++ /dev/null\n",
+            "@@ -1 +0,0 @@\n",
+            "-old\n",
+            "diff --git \"a/line\\ntwo.rs\" \"b/line\\ntwo.rs\"\n",
+            "--- \"a/line\\ntwo.rs\"\n",
+            "+++ \"b/line\\ntwo.rs\"\n",
+            "@@ -1 +1 @@\n",
+            "-a\n",
+            "+b\n",
+        );
+        let chunks = split_unified_diff_by_file(diff_text);
+        let paths: Vec<&str> = chunks.iter().map(|(p, _, _)| p.as_str()).collect();
+        assert_eq!(paths, vec!["sp\t\"q\"\\한.rs", "line\ntwo.rs"]);
+        let raw_numstat = b"0\t1\tsp\t\"q\"\\\xed\x95\x9c.rs\x001\t1\tline\ntwo.rs\x00";
+        let files = parse_numstat_files_z(raw_numstat, diff_text);
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert_eq!(files[0]["path"], "sp\t\"q\"\\한.rs");
+        assert_eq!(files[0]["change"], "delete");
+        assert!(
+            files[0]["patch"]
+                .as_str()
+                .is_some_and(|p| p.contains("-old"))
+        );
+        assert_eq!(files[1]["path"], "line\ntwo.rs");
+        assert_eq!(files[1]["change"], "modify");
+        assert!(files[1]["patch"].as_str().is_some_and(|p| p.contains("+b")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_pinned_dir_identity_rejects_swapped_directory_and_symlink() {
+        let base = std::env::temp_dir().join(format!("af-wb-id-check-{}", new_uuid()));
+        let target = base.join("wt");
+        let moved = base.join("wt-moved");
+        let other = base.join("other");
+        fs::create_dir_all(&target).expect("mkdir target");
+        fs::create_dir_all(&other).expect("mkdir other");
+        let (handle, resolved) =
+            af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(&target)
+                .expect("open target");
+        let expected = handle.identity().expect("identity");
+        assert!(verify_pinned_dir_identity(&resolved, expected));
+
+        fs::rename(&target, &moved).expect("rename target");
+        fs::create_dir_all(&target).expect("recreate target");
+        assert!(!verify_pinned_dir_identity(&resolved, expected));
+
+        fs::remove_dir_all(&target).expect("remove recreated target");
+        std::os::unix::fs::symlink(&other, &target).expect("symlink target");
+        assert!(!verify_pinned_dir_identity(&resolved, expected));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn compare_diff_marks_entries_past_reconcile_cap_as_omitted_not_delete() {
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
+        let base = std::env::temp_dir().join(format!("af-wb-reconcile-cap-{}", new_uuid()));
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        let run_git = |args: &[&str]| {
+            let out = crate::git_env::git_std_command()
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).expect("utf8")
+        };
+        run_git(&["init"]);
+        let total = MAX_COMPARE_RECONCILE_FILES + 1;
+        for i in 0..total {
+            fs::write(
+                repo.join(format!("cap_{i:03}.rs")),
+                format!("fn c{i:03}() {{}}\n"),
+            )
+            .expect("write cp");
+        }
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "cp-many"]);
+        let sha_cp = run_git(&["rev-parse", "HEAD"]).trim().to_string();
+        run_git(&["rm", "-r", "--cached", "."]);
+        run_git(&["commit", "-m", "untrack-many"]);
+        for i in 0..total {
+            fs::write(
+                repo.join(format!("cap_{i:03}.rs")),
+                format!("fn c{i:03}() {{ let _v = {i}; }}\n"),
+            )
+            .expect("write wt");
+        }
+
+        let (proj, _) = db
+            .create_project(&serde_json::json!({
+                "name": "proj-reconcile-cap",
+                "path": repo.display().to_string(),
+                "noCommentPolicy": true
+            }))
+            .expect("create proj");
+        let (s1, _) = db
+            .create_session(
+                &serde_json::json!({
+                    "projectId": proj.id,
+                    "role": "agent",
+                    "cwd": repo.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create s1");
+        let (s2, _) = db
+            .create_session(
+                &serde_json::json!({
+                    "projectId": proj.id,
+                    "role": "agent",
+                    "cwd": repo.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create s2");
+        let s1_cp0 = crate::git_checkpoint::checkpoint_ref(&s1.id, 0);
+        run_git(&["update-ref", &s1_cp0, &sha_cp]);
+        db.insert_session_checkpoint(&s1.id, 0, &s1_cp0, &sha_cp, None, "2026-12-25T00:00:00Z")
+            .expect("insert cp");
+
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "kind": "compare",
+            "sessionId": s1.id
+        }))
+        .expect("json");
+        let ctx = Batch3Context {
+            model_discovery: &model_discovery,
+            db: &db,
+            b2: &b2,
+            state: &b3,
+            realtime: &b4,
+            data_dir: &base,
+            host_state: &host_state,
+            ingress_mode: &ingress,
+            actor: "desktop_owner:local-human",
+            install_token: "tok",
+            version: "0.1.0",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            bearer_token: None,
+            raw_query: None,
+            body: &payload,
+        };
+        let route = format!("/api/sessions/{}/diff", s2.id);
+        let resp = try_handle_batch3(&Method::POST, &route, &ctx)
+            .await
+            .expect("compare cap response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes(),
+        )
+        .expect("json body");
+        let files = body["files"].as_array().expect("files array");
+        let last_name = format!("cap_{MAX_COMPARE_RECONCILE_FILES:03}.rs");
+        let last_row = files
+            .iter()
+            .find(|f| f["path"] == last_name)
+            .expect("overflow row");
+        assert_eq!(last_row["change"], "modify", "{last_row}");
+        assert_eq!(last_row["binary"], true, "{last_row}");
+        assert!(
+            last_row["patch"].as_str().is_some_and(
+                |p| p.contains("Comparison omitted (compare reconcile limit exceeded)")
+            ),
+            "{last_row}"
+        );
+        assert_eq!(body["commentPolicy"]["truncated"], true, "{body}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
