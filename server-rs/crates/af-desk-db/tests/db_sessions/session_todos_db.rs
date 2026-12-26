@@ -1187,13 +1187,10 @@ fn session_todos_emits_matching_events_and_leaves_work_items_untouched() {
     ));
     assert_eq!(todo_events(&db, "s-r2-events").len(), 4);
 
-    let work_item_after = db
-        .get_session_work_item("s-r2-events", "wi-human-1")
+    let (work_item_after, _, work_history_after) = db
+        .get_session_work_item_detail_with_history("s-r2-events", "wi-human-1")
         .expect("work item after");
     assert_eq!(work_item_after, work_item);
-    let work_history_after = db
-        .list_session_work_item_history("s-r2-events", Some("wi-human-1"))
-        .expect("work item history after");
     assert_eq!(work_history_after, work_history_before);
 }
 

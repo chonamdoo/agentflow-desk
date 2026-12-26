@@ -97,6 +97,7 @@ internal enum class ProjectSessionComposerLockReason {
     OFFLINE,
     INACCESSIBLE,
     SYNCING,
+    ARCHIVED,
     READ_ONLY,
 }
 
@@ -108,6 +109,8 @@ internal fun resolveProjectSessionComposerLockReason(
     isOffline: Boolean = false,
     isInaccessible: Boolean = false,
     sessionSynced: Boolean = true,
+    isArchived: Boolean = false,
+    sessionLoaded: Boolean = true,
 ): ProjectSessionComposerLockReason? = when {
     estopActive -> ProjectSessionComposerLockReason.ESTOP
     hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
@@ -115,7 +118,8 @@ internal fun resolveProjectSessionComposerLockReason(
     authExpired -> ProjectSessionComposerLockReason.AUTH_EXPIRED
     isInaccessible -> ProjectSessionComposerLockReason.INACCESSIBLE
     isOffline -> ProjectSessionComposerLockReason.OFFLINE
-    !sessionSynced -> ProjectSessionComposerLockReason.SYNCING
+    !sessionSynced || !sessionLoaded -> ProjectSessionComposerLockReason.SYNCING
+    isArchived -> ProjectSessionComposerLockReason.ARCHIVED
     !MobileScope.isMobileOwner(scope) -> ProjectSessionComposerLockReason.READ_ONLY
     else -> null
 }
@@ -127,6 +131,7 @@ internal fun projectSessionLockNoticeText(reason: ProjectSessionComposerLockReas
     ProjectSessionComposerLockReason.INACCESSIBLE -> "이 대화에는 메시지를 보낼 수 없어요."
     ProjectSessionComposerLockReason.OFFLINE -> "오프라인 상태에서는 메시지를 보낼 수 없습니다. 연결 후 다시 시도해 주세요."
     ProjectSessionComposerLockReason.SYNCING -> "대화 상태를 확인하고 있습니다…"
+    ProjectSessionComposerLockReason.ARCHIVED -> "보관한 대화라 읽기만 할 수 있어요. 이어서 쓰려면 보관을 해제하세요."
     ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 메시지를 보낼 수 없습니다."
 }
 
@@ -186,6 +191,8 @@ fun ProjectSessionScreen(
         isOffline = effectiveOffline,
         isInaccessible = isInaccessible,
         sessionSynced = sessionSynced,
+        isArchived = session?.isArchived == true,
+        sessionLoaded = session != null,
     )
     val canSendRole = lockReason == null
     val isTurnActive = !state.isSending &&
@@ -429,8 +436,8 @@ fun ProjectSessionScreen(
                             userQuestion = userQuestion,
                             disabledReason = when {
                                 lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED -> ""
-                                lockReason != null -> projectSessionLockNoticeText(lockReason)
                                 session?.isArchived == true -> "보관된 대화에서는 답할 수 없습니다."
+                                lockReason != null -> projectSessionLockNoticeText(lockReason)
                                 onAnswerQuestion == null ->
                                     projectSessionLockNoticeText(ProjectSessionComposerLockReason.SYNCING)
                                 else -> null
@@ -477,6 +484,11 @@ fun ProjectSessionScreen(
             if (state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd) {
                 item(key = "session-tool-approvals-waiting") {
                     toolApprovalsSlot()
+                }
+            }
+            state.continuedSessionId?.let { next ->
+                item(key = "continued-conversation") {
+                    ContinuedConversationCard { onOpenExistingSession?.invoke(next, state.projectName) }
                 }
             }
             if (state.isSending) {
@@ -721,7 +733,15 @@ fun ProjectSessionScreen(
                         text = projectSessionLockNoticeText(lockReason),
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.fg3,
-                        modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
+                        modifier = Modifier
+                            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u)
+                            .then(
+                                if (lockReason == ProjectSessionComposerLockReason.ARCHIVED) {
+                                    Modifier.testTag("project-session-archived-notice")
+                                } else {
+                                    Modifier
+                                },
+                            ),
                     )
                 }
             }

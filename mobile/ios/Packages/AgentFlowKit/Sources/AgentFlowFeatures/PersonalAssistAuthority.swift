@@ -154,6 +154,8 @@ final class PersonalAssistAuthority {
         case .disconnected: disconnect()
         case .capabilityChanged: capabilityChanged()
         case .reconnected: reconnect()
+        case .resync:
+            if connected { refresh() }
         case .styleChanged: stylesChanged()
         }
     }

@@ -130,11 +130,13 @@ public struct PersonalDeviceHubView: View {
                 )
                 .equatable()
 
-                PersonalWebHandoffSectionView(
-                    slice: store.webHandoffSlice,
-                    onRefreshStatus: { Task { await store.refreshWebHandoffStatus() } }
-                )
-                .equatable()
+                if store.capabilities.schemaVerified && store.capabilities.webHandoff == .available {
+                    PersonalWebHandoffSectionView(
+                        slice: store.webHandoffSlice,
+                        onRefreshStatus: { Task { await store.refreshWebHandoffStatus() } }
+                    )
+                    .equatable()
+                }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u4)

@@ -82,6 +82,12 @@ class WorkspaceRepository @Inject constructor(
         })
     }
 
+    private fun <T> Response<T>.unarchiveValue(): T {
+        if (isSuccessful) return body() ?: throw Rejected("서버에서 결과를 받지 못했습니다.")
+        if (code() == 401) throw UnauthorizedSessionException()
+        throw Rejected(unarchiveFailureMessage(code(), errorBody()?.use { runCatching { it.string() }.getOrNull() }))
+    }
+
     override suspend fun record(host: HostProfile, project: String, query: ProjectQuery): Result<ProjectRecord> =
         request(host, write = query is ProjectQuery.Note && query.text != null) { binding ->
             fun checkConnection() {
@@ -256,8 +262,11 @@ class WorkspaceRepository @Inject constructor(
             }
             is WorkspaceEdit.Rename -> api.rename(binding, change.session, buildJsonObject { put("title", change.title.trim()) }).value().id
             is WorkspaceEdit.Archive -> {
-                val result = if (change.restore) api.restoreSession(binding, change.session) else api.archiveSession(binding, change.session)
-                result.value().session.id
+                if (change.restore) {
+                    api.restoreSession(binding, change.session).unarchiveValue().session.id
+                } else {
+                    api.archiveSession(binding, change.session).value().session.id
+                }
             }
             is WorkspaceEdit.Account -> api.addAccount(binding, buildJsonObject {
                 put("providerKind", change.provider.wire)
@@ -314,6 +323,20 @@ class WorkspaceRepository @Inject constructor(
                 DAILY_ALERT
             }
         }
+    }
+}
+
+internal fun unarchiveFailureMessage(httpCode: Int, rawErrorBody: String?): String {
+    val detail = rawErrorBody?.let(::parseApiError)
+    val errorCode = detail?.code?.trim()?.lowercase()
+    val serverMessage = detail?.message?.trim()?.takeIf { it.isNotEmpty() }
+    return when {
+        httpCode == 409 && errorCode == "worktree_identity_mismatch" ->
+            "작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요."
+        httpCode == 403 -> serverMessage ?: "이 기기에는 권한이 없습니다."
+        httpCode == 404 -> serverMessage ?: "보관된 대화를 찾을 수 없어요. 목록을 새로 고치세요."
+        httpCode == 409 -> serverMessage ?: "보관을 해제할 수 없어요. 목록을 새로 고치세요."
+        else -> serverMessage ?: "보관을 해제하지 못했어요 (HTTP $httpCode)."
     }
 }
 

@@ -41,15 +41,15 @@ import {
   currentLimit,
   localTzOffsetMinutes,
   money,
-  PROVIDER_NAMES,
   quotaPeriod,
   remainingLimit,
+  resolveProviderDisplayName,
 } from "@/components/usage/format";
 import { useClient } from "@/lib/api";
 import { statusTone, until } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useClientDisconnected } from "@/lib/offline-guard";
-import { useProject, useSession, useSnapshotData } from "@/lib/queries";
+import { useCachedProviders, useProject, useSession, useSnapshotData } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
 import { runnerStatusText } from "@/lib/runner-status";
 import { isWorkSession } from "@/lib/session-filter";
@@ -346,6 +346,7 @@ function summarizeProviderQuotas(
   data: RateLimitsResponse | undefined,
   lang: UiLanguage,
   now: number,
+  providers?: readonly { readonly id: string; readonly displayName?: string }[],
 ): QuotaSummary[] {
   const windows = data?.windows ?? [];
   if (data?.summary) {
@@ -414,7 +415,7 @@ function summarizeProviderQuotas(
   return Array.from(byAccount.entries()).map(([accountKey, w]) => {
     const remainingPercent = remainingLimit(w);
     const usedPercent = remainingPercent === null ? null : 100 - remainingPercent;
-    const providerName = PROVIDER_NAMES[w.provider] ?? w.provider;
+    const providerName = resolveProviderDisplayName(w.provider, providers);
     const hasMultiple = (providerCounts.get(w.provider) ?? 0) > 1;
     const label =
       w.accountLabel && hasMultiple
@@ -677,10 +678,12 @@ export function AmbientStatusFooter({
     enableLiveQuota ?? (import.meta.env.MODE !== "test" || client.kind === "mock");
 
   const rateLimits = useRateLimits(shouldFetchQuota);
+  const providers = useCachedProviders();
 
   const quotas = useMemo(
-    () => (rateLimits.isError ? [] : summarizeProviderQuotas(rateLimits.data, lang, nowMs)),
-    [rateLimits.data, rateLimits.isError, lang, nowMs],
+    () =>
+      rateLimits.isError ? [] : summarizeProviderQuotas(rateLimits.data, lang, nowMs, providers),
+    [rateLimits.data, rateLimits.isError, lang, nowMs, providers],
   );
 
   const openInboxCount = useConfirmCount();
