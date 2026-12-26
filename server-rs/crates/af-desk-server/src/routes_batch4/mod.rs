@@ -206,6 +206,8 @@ pub struct Batch4WsParams<'a> {
     pub live_browser: Option<&'a Arc<LiveBrowserManager>>,
     pub live_surfaces: &'a Arc<crate::live_surface_sessions::LiveSurfaceSessionManager>,
     pub live_surface_ticket: Option<crate::live_surface_sessions::VerifiedLiveSurfaceTicket>,
+    pub live_surface_subscription: Option<crate::auth::SessionSubscription>,
+    pub live_surface_allowed_projects: Option<live_surface_ws::AllowedProjectsResolver>,
     pub data_dir: Option<&'a Path>,
     pub server_version: &'a str,
     pub on_upgrade: Option<OnUpgrade>,
@@ -281,6 +283,8 @@ pub fn try_handle_batch4_ws(
     let live_browser = params.live_browser.map(Arc::clone);
     let live_surfaces = Arc::clone(params.live_surfaces);
     let live_surface_ticket = params.live_surface_ticket;
+    let live_surface_subscription = params.live_surface_subscription;
+    let live_surface_allowed_projects = params.live_surface_allowed_projects;
     let raw_query = params.parts.uri.query().map(ToString::to_string);
     let data_dir = params.data_dir.map(Path::to_path_buf);
     let server_version = params.server_version.to_string();
@@ -296,10 +300,14 @@ pub fn try_handle_batch4_ws(
             if let Some(ticket) = live_surface_ticket {
                 live_surface_ws::serve_live_surface_ws(
                     upgraded,
-                    db,
-                    live_surfaces,
-                    ticket,
-                    project_scope,
+                    live_surface_ws::LiveSurfaceWsContext {
+                        db,
+                        manager: live_surfaces,
+                        ticket,
+                        project_scope,
+                        session_subscription: live_surface_subscription,
+                        allowed_projects: live_surface_allowed_projects,
+                    },
                 )
                 .await;
             }

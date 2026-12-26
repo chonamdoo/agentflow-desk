@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use af_protocol::live_surface::{
@@ -13,17 +14,17 @@ use af_protocol::live_surface::{
     LIVE_SURFACE_FRAME_HEADER_LEN, LIVE_SURFACE_FRAME_VERSION, LIVE_SURFACE_IDLE_CAPTURE_STOP_MS,
     LIVE_SURFACE_MAX_FRAME_BYTES, LIVE_SURFACE_MAX_IN_FLIGHT_FRAMES_PER_VIEWER,
     LIVE_SURFACE_TICKET_SCOPE, LIVE_SURFACE_WS_PATH, LiveSurfaceActionCapabilities,
-    LiveSurfaceControlOwnerKind, LiveSurfaceEndedEvent, LiveSurfaceFrameHeader,
-    LiveSurfaceGeometry, LiveSurfaceGeometryEvent, LiveSurfaceInputAckEvent,
-    LiveSurfaceInputAction, LiveSurfaceKey, LiveSurfaceKind, LiveSurfaceListResponse,
-    LiveSurfacePauseReason, LiveSurfaceReadyEvent, LiveSurfaceServerMessage, LiveSurfaceState,
-    LiveSurfaceSummary, LiveSurfaceTicketResponse, LiveSurfaceViewerMode, SurfaceStateEvent,
+    LiveSurfaceControlOwnerKind, LiveSurfaceFrameHeader, LiveSurfaceGeometry,
+    LiveSurfaceGeometryEvent, LiveSurfaceInputAckEvent, LiveSurfaceInputAction, LiveSurfaceKey,
+    LiveSurfaceKind, LiveSurfaceListResponse, LiveSurfacePauseReason, LiveSurfaceReadyEvent,
+    LiveSurfaceServerMessage, LiveSurfaceState, LiveSurfaceSummary, LiveSurfaceTicketResponse,
+    LiveSurfaceViewerMode, SurfaceStateEvent,
 };
 use chrono::{SecondsFormat, Utc};
 use http::StatusCode;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 pub const LIVE_SURFACE_READONLY_FORBIDDEN_MESSAGE: &str =
@@ -33,7 +34,9 @@ pub const LIVE_SURFACE_DEFAULT_IDLE_STOP: Duration =
     Duration::from_millis(LIVE_SURFACE_IDLE_CAPTURE_STOP_MS);
 pub const LIVE_SURFACE_DEFAULT_TICKET_TTL: Duration =
     Duration::from_secs(LIVE_SURFACE_DEFAULT_TICKET_TTL_SECS);
-const BROADCAST_CAPACITY: usize = 64;
+pub const LIVE_SURFACE_MAX_SURFACES_PER_SESSION: usize = 16;
+pub const LIVE_SURFACE_MAX_SURFACES_TOTAL: usize = 128;
+const CONTROL_BROADCAST_CAPACITY: usize = 64;
 const MAX_STORED_TICKETS: usize = 2048;
 
 pub type LiveSurfaceResult<T> = Result<T, LiveSurfaceError>;
@@ -86,6 +89,14 @@ impl LiveSurfaceError {
         }
     }
 
+    pub fn too_many_requests(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code,
+            message: message.into(),
+        }
+    }
+
     pub fn service_unavailable(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
@@ -95,6 +106,13 @@ impl LiveSurfaceError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TicketBinding {
+    Local,
+    TailscaleServe { bound_host: String },
+    SshAttach { bound_origin: String },
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct VerifiedLiveSurfaceTicket {
     pub surface_id: String,
@@ -102,7 +120,8 @@ pub struct VerifiedLiveSurfaceTicket {
     pub actor: String,
     pub can_control: bool,
     pub mobile_session_id: Option<String>,
-    pub bound_host: Option<String>,
+    pub mobile_bound_host: Option<String>,
+    pub binding: TicketBinding,
     pub expires_at: Instant,
     pub ttl_secs: u64,
 }
@@ -115,7 +134,8 @@ impl fmt::Debug for VerifiedLiveSurfaceTicket {
             .field("actor", &self.actor)
             .field("can_control", &self.can_control)
             .field("mobile_session_id", &self.mobile_session_id)
-            .field("bound_host", &self.bound_host)
+            .field("mobile_bound_host", &self.mobile_bound_host)
+            .field("binding", &self.binding)
             .field("ttl_secs", &self.ttl_secs)
             .finish()
     }
@@ -127,12 +147,14 @@ struct StoredTicket {
 }
 
 #[derive(Debug, Clone)]
+pub struct LiveSurfaceFramePacket {
+    pub header: LiveSurfaceFrameHeader,
+    pub payload: Arc<[u8]>,
+}
+
+#[derive(Debug, Clone)]
 pub enum LiveSurfaceBroadcast {
     Event(LiveSurfaceServerMessage),
-    Frame {
-        header: LiveSurfaceFrameHeader,
-        payload: Arc<[u8]>,
-    },
     ViewerReplaced {
         viewer_id: String,
         surface_id: String,
@@ -143,6 +165,24 @@ pub enum LiveSurfaceBroadcast {
         generation: u64,
         reason_code: String,
         message: String,
+    },
+}
+
+pub enum ResyncSnapshot {
+    Closed {
+        surface_id: String,
+        generation: u64,
+        reason_code: String,
+        message: String,
+    },
+    Evicted {
+        reason: String,
+        control_epoch: u64,
+    },
+    Active {
+        state: SurfaceStateEvent,
+        control: ControlEpochEvent,
+        server_forced_pause: bool,
     },
 }
 
@@ -167,6 +207,7 @@ pub struct LiveSurfaceViewer {
     pub quality: u8,
     pub scale: f64,
     pub paused: bool,
+    pub server_forced_pause: bool,
     pacer: FramePacer,
     pending_frame: Option<(LiveSurfaceFrameHeader, Arc<[u8]>)>,
 }
@@ -178,6 +219,7 @@ impl LiveSurfaceViewer {
         can_control: bool,
         viewer_mode: LiveSurfaceViewerMode,
         max_fps: u8,
+        server_forced_pause: bool,
     ) -> Self {
         Self {
             viewer_id,
@@ -187,7 +229,8 @@ impl LiveSurfaceViewer {
             max_fps,
             quality: 80,
             scale: 1.0,
-            paused: false,
+            paused: server_forced_pause,
+            server_forced_pause,
             pacer: FramePacer::new(),
             pending_frame: None,
         }
@@ -198,7 +241,7 @@ impl LiveSurfaceViewer {
         header: LiveSurfaceFrameHeader,
         payload: Arc<[u8]>,
     ) -> Option<Vec<u8>> {
-        if self.paused {
+        if self.paused || self.server_forced_pause {
             return None;
         }
         let prev_gen = self.pacer.generation();
@@ -216,6 +259,10 @@ impl LiveSurfaceViewer {
     }
 
     pub fn on_ack(&mut self, ack: &FrameAck) -> Option<Vec<u8>> {
+        if self.paused || self.server_forced_pause {
+            self.pending_frame = None;
+            return None;
+        }
         let next_seq = self.pacer.on_ack(ack.generation, ack.frame_seq)?;
         let (header, payload) = self.pending_frame.take()?;
         if header.generation == ack.generation && header.frame_seq == next_seq {
@@ -229,6 +276,20 @@ impl LiveSurfaceViewer {
         self.pending_frame = None;
     }
 
+    pub fn apply_server_forced_pause(&mut self, generation: u64) {
+        self.server_forced_pause = true;
+        self.paused = true;
+        self.reset_generation(generation);
+    }
+
+    pub fn clear_server_forced_pause(&mut self, generation: u64) {
+        if self.server_forced_pause {
+            self.server_forced_pause = false;
+            self.paused = false;
+            self.reset_generation(generation);
+        }
+    }
+
     pub fn dropped_frames(&self) -> u32 {
         self.pacer.dropped_frames()
     }
@@ -236,6 +297,13 @@ impl LiveSurfaceViewer {
     pub fn pacer_generation(&self) -> u64 {
         self.pacer.generation()
     }
+}
+
+pub fn is_server_forced_pause(reason: Option<LiveSurfacePauseReason>) -> bool {
+    matches!(
+        reason,
+        Some(LiveSurfacePauseReason::SensitiveScreen | LiveSurfacePauseReason::DeviceLocked)
+    )
 }
 
 pub fn encode_binary_frame(
@@ -270,11 +338,13 @@ pub struct LiveSurfaceSlot {
     pub default_max_fps: u8,
     inner: RwLock<SurfaceInner>,
     idle_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    broadcast: broadcast::Sender<LiveSurfaceBroadcast>,
+    control_tx: broadcast::Sender<LiveSurfaceBroadcast>,
+    frame_tx: watch::Sender<Option<LiveSurfaceFramePacket>>,
 }
 
 struct SurfaceInner {
     state: LiveSurfaceState,
+    pause_reason: Option<LiveSurfacePauseReason>,
     generation: u64,
     control_epoch: u64,
     control_owner: LiveSurfaceControlOwnerKind,
@@ -287,6 +357,7 @@ struct SurfaceInner {
     viewers: BTreeMap<String, ViewerPresence>,
     mobile_single_owner_key: Option<String>,
     next_frame_seq: u64,
+    idle_gen: u64,
     shutdown_flag: bool,
 }
 
@@ -297,12 +368,25 @@ struct ViewerPresence {
     mobile_lease_key: Option<String>,
 }
 
+fn read_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
+}
+
+fn mutex_lock<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl LiveSurfaceSlot {
     fn new(surface_id: String, session_id: String, req: &CreateLiveSurfaceRequest) -> Self {
         let (display_name, subtitle, actions) = default_surface_metadata(req);
         let viewer_mode = req.viewer_mode.unwrap_or(LiveSurfaceViewerMode::Docked);
         let default_max_fps = req.max_fps.unwrap_or(15);
-        let (broadcast, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (control_tx, _) = broadcast::channel(CONTROL_BROADCAST_CAPACITY);
+        let (frame_tx, _) = watch::channel(None);
         Self {
             surface_id,
             session_id,
@@ -315,6 +399,7 @@ impl LiveSurfaceSlot {
             default_max_fps,
             inner: RwLock::new(SurfaceInner {
                 state: LiveSurfaceState::Live,
+                pause_reason: None,
                 generation: 1,
                 control_epoch: 1,
                 control_owner: LiveSurfaceControlOwnerKind::None,
@@ -327,19 +412,25 @@ impl LiveSurfaceSlot {
                 viewers: BTreeMap::new(),
                 mobile_single_owner_key: None,
                 next_frame_seq: 1,
+                idle_gen: 0,
                 shutdown_flag: false,
             }),
             idle_task: Mutex::new(None),
-            broadcast,
+            control_tx,
+            frame_tx,
         }
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<LiveSurfaceBroadcast> {
-        self.broadcast.subscribe()
+    pub fn subscribe_control(&self) -> broadcast::Receiver<LiveSurfaceBroadcast> {
+        self.control_tx.subscribe()
     }
 
-    pub async fn summary(&self, caller_can_control: bool) -> LiveSurfaceSummary {
-        let inner = self.inner.read().await;
+    pub fn subscribe_frames(&self) -> watch::Receiver<Option<LiveSurfaceFramePacket>> {
+        self.frame_tx.subscribe()
+    }
+
+    pub fn summary(&self, caller_can_control: bool) -> LiveSurfaceSummary {
+        let inner = read_lock(&self.inner);
         LiveSurfaceSummary {
             surface_id: self.surface_id.clone(),
             session_id: self.session_id.clone(),
@@ -361,8 +452,8 @@ impl LiveSurfaceSlot {
         }
     }
 
-    pub async fn ready_event(&self, viewer_can_control: bool) -> LiveSurfaceReadyEvent {
-        let inner = self.inner.read().await;
+    pub fn ready_event(&self, viewer_can_control: bool) -> LiveSurfaceReadyEvent {
+        let inner = read_lock(&self.inner);
         LiveSurfaceReadyEvent {
             surface_id: self.surface_id.clone(),
             kind: self.kind,
@@ -377,73 +468,129 @@ impl LiveSurfaceSlot {
         }
     }
 
-    pub async fn current_generation(&self) -> u64 {
-        self.inner.read().await.generation
+    pub fn resync_snapshot(&self, viewer_id: &str, viewer_can_control: bool) -> ResyncSnapshot {
+        let inner = read_lock(&self.inner);
+        if inner.shutdown_flag || inner.state.is_terminal() {
+            return ResyncSnapshot::Closed {
+                surface_id: self.surface_id.clone(),
+                generation: inner.generation,
+                reason_code: inner
+                    .reason_code
+                    .clone()
+                    .unwrap_or_else(|| "surface_closed".to_owned()),
+                message: inner
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| "Live surface closed.".to_owned()),
+            };
+        }
+        if !inner.viewers.contains_key(viewer_id) {
+            return ResyncSnapshot::Evicted {
+                reason: "Replaced by a newer mobile live surface.".to_owned(),
+                control_epoch: inner.control_epoch,
+            };
+        }
+        let server_forced_pause =
+            inner.state == LiveSurfaceState::Paused && is_server_forced_pause(inner.pause_reason);
+        ResyncSnapshot::Active {
+            state: SurfaceStateEvent {
+                surface_id: self.surface_id.clone(),
+                state: inner.state,
+                generation: inner.generation,
+                last_frame_at: inner.last_frame_at.clone(),
+                pause_reason: inner.pause_reason,
+                reason_code: inner.reason_code.clone(),
+                message: inner.message.clone(),
+            },
+            control: ControlEpochEvent {
+                surface_id: self.surface_id.clone(),
+                control_epoch: inner.control_epoch,
+                control_owner: inner.control_owner,
+                control_owner_label: inner.control_owner_label.clone(),
+                can_control: viewer_can_control && !inner.state.is_terminal(),
+                previous_epoch: None,
+                reason_code: None,
+            },
+            server_forced_pause,
+        }
     }
 
-    pub async fn current_control_epoch(&self) -> u64 {
-        self.inner.read().await.control_epoch
+    pub fn current_generation(&self) -> u64 {
+        read_lock(&self.inner).generation
     }
 
-    pub async fn current_state(&self) -> LiveSurfaceState {
-        self.inner.read().await.state
+    pub fn current_control_epoch(&self) -> u64 {
+        read_lock(&self.inner).control_epoch
     }
 
-    pub async fn active_viewer_count(&self) -> u32 {
-        count_active_viewers(&self.inner.read().await.viewers)
+    pub fn current_state(&self) -> LiveSurfaceState {
+        read_lock(&self.inner).state
     }
 
-    pub async fn cancel_idle_timer(&self) {
-        if let Some(handle) = self.idle_task.lock().await.take() {
+    pub fn current_pause_reason(&self) -> Option<LiveSurfacePauseReason> {
+        read_lock(&self.inner).pause_reason
+    }
+
+    pub fn active_viewer_count(&self) -> u32 {
+        count_active_viewers(&read_lock(&self.inner).viewers)
+    }
+
+    pub fn cancel_idle_timer(&self) {
+        {
+            let mut inner = write_lock(&self.inner);
+            inner.idle_gen = inner.idle_gen.wrapping_add(1);
+        }
+        if let Some(handle) = mutex_lock(&self.idle_task).take() {
             handle.abort();
         }
     }
 
-    async fn set_idle_task(&self, handle: tokio::task::JoinHandle<()>) {
-        if let Some(prev) = self.idle_task.lock().await.replace(handle) {
+    fn set_idle_task(&self, handle: tokio::task::JoinHandle<()>) {
+        if let Some(prev) = mutex_lock(&self.idle_task).replace(handle) {
             prev.abort();
         }
     }
 
-    pub async fn set_seed_control_owner(
+    pub fn set_seed_control_owner(
         &self,
         owner: LiveSurfaceControlOwnerKind,
         label: Option<String>,
         epoch: u64,
     ) {
-        let mut inner = self.inner.write().await;
+        let mut inner = write_lock(&self.inner);
         inner.control_owner = owner;
         inner.control_owner_label = label;
         inner.control_epoch = epoch;
         inner.control_owner_viewer_id = None;
     }
 
-    pub async fn set_geometry(&self, geometry: LiveSurfaceGeometry) -> LiveSurfaceResult<()> {
+    pub fn set_geometry(&self, geometry: LiveSurfaceGeometry) -> LiveSurfaceResult<()> {
         if !geometry.is_valid() {
             return Err(LiveSurfaceError::bad_request(
                 LIVE_SURFACE_ERROR_INVALID_INPUT,
                 "Invalid geometry dimensions or rotation",
             ));
         }
-        let mut inner = self.inner.write().await;
-        if inner.state.is_terminal() {
-            return Err(LiveSurfaceError::conflict(
-                "live_surface_closed",
-                "Live surface is closed",
-            ));
-        }
-        inner.geometry = Some(geometry);
-        let event = LiveSurfaceServerMessage::Geometry(LiveSurfaceGeometryEvent {
-            surface_id: self.surface_id.clone(),
-            generation: inner.generation,
-            geometry,
-        });
-        drop(inner);
-        let _ = self.broadcast.send(LiveSurfaceBroadcast::Event(event));
+        let event = {
+            let mut inner = write_lock(&self.inner);
+            if inner.state.is_terminal() {
+                return Err(LiveSurfaceError::conflict(
+                    "live_surface_closed",
+                    "Live surface is closed",
+                ));
+            }
+            inner.geometry = Some(geometry);
+            LiveSurfaceServerMessage::Geometry(LiveSurfaceGeometryEvent {
+                surface_id: self.surface_id.clone(),
+                generation: inner.generation,
+                geometry,
+            })
+        };
+        let _ = self.control_tx.send(LiveSurfaceBroadcast::Event(event));
         Ok(())
     }
 
-    pub async fn transition_state(
+    pub fn transition_state(
         &self,
         next: LiveSurfaceState,
         pause_reason: Option<LiveSurfacePauseReason>,
@@ -451,43 +598,51 @@ impl LiveSurfaceSlot {
         message: Option<String>,
         bump_generation: bool,
     ) -> LiveSurfaceResult<SurfaceStateEvent> {
-        let mut inner = self.inner.write().await;
-        if inner.state != next && !inner.state.can_transition_to(next) {
-            return Err(LiveSurfaceError::conflict(
-                "invalid_state_transition",
-                format!("Cannot transition from {} to {}", inner.state, next),
-            ));
-        }
-        inner.state = next;
-        if bump_generation {
-            inner.generation = inner.generation.saturating_add(1);
-            inner.next_frame_seq = 1;
-        }
-        inner.reason_code = reason_code.clone();
-        inner.message = message.clone();
-        if next.is_terminal() {
-            inner.control_owner = LiveSurfaceControlOwnerKind::None;
-            inner.control_owner_viewer_id = None;
-            inner.control_owner_label = None;
-            inner.control_epoch = inner.control_epoch.saturating_add(1);
-        }
-        let event = SurfaceStateEvent {
-            surface_id: self.surface_id.clone(),
-            state: inner.state,
-            generation: inner.generation,
-            last_frame_at: inner.last_frame_at.clone(),
-            pause_reason,
-            reason_code,
-            message,
+        let event = {
+            let mut inner = write_lock(&self.inner);
+            if inner.state != next && !inner.state.can_transition_to(next) {
+                return Err(LiveSurfaceError::conflict(
+                    "invalid_state_transition",
+                    format!("Cannot transition from {} to {}", inner.state, next),
+                ));
+            }
+            inner.state = next;
+            if next == LiveSurfaceState::Paused {
+                inner.pause_reason = pause_reason;
+                self.frame_tx.send_replace(None);
+            } else {
+                inner.pause_reason = None;
+            }
+            if bump_generation {
+                inner.generation = inner.generation.saturating_add(1);
+                inner.next_frame_seq = 1;
+            }
+            inner.reason_code = reason_code.clone();
+            inner.message = message.clone();
+            if next.is_terminal() {
+                inner.control_owner = LiveSurfaceControlOwnerKind::None;
+                inner.control_owner_viewer_id = None;
+                inner.control_owner_label = None;
+                inner.control_epoch = inner.control_epoch.saturating_add(1);
+                self.frame_tx.send_replace(None);
+            }
+            SurfaceStateEvent {
+                surface_id: self.surface_id.clone(),
+                state: inner.state,
+                generation: inner.generation,
+                last_frame_at: inner.last_frame_at.clone(),
+                pause_reason: inner.pause_reason,
+                reason_code,
+                message,
+            }
         };
-        drop(inner);
-        let _ = self.broadcast.send(LiveSurfaceBroadcast::Event(
+        let _ = self.control_tx.send(LiveSurfaceBroadcast::Event(
             LiveSurfaceServerMessage::State(event.clone()),
         ));
         Ok(event)
     }
 
-    pub async fn publish_frame(
+    pub fn publish_frame(
         &self,
         mut header: LiveSurfaceFrameHeader,
         payload: Vec<u8>,
@@ -498,105 +653,171 @@ impl LiveSurfaceSlot {
                 "Invalid frame payload size",
             ));
         }
-        let mut inner = self.inner.write().await;
-        if inner.state.is_terminal() || inner.shutdown_flag {
-            return Err(LiveSurfaceError::conflict(
-                "live_surface_closed",
-                "Live surface is closed",
-            ));
-        }
-        if inner.state == LiveSurfaceState::Paused {
-            return Err(LiveSurfaceError::conflict(
-                "live_surface_paused",
-                "Live surface is paused",
-            ));
-        }
-        if header.generation == 0 {
-            header.generation = inner.generation;
-        }
-        if header.generation < inner.generation {
-            return Err(LiveSurfaceError::conflict(
-                "stale_generation",
-                "Frame generation is older than active surface generation",
-            ));
-        }
-        if header.generation > inner.generation {
-            inner.generation = header.generation;
-            inner.next_frame_seq = 1;
-        }
-        if header.frame_seq == 0 {
-            header.frame_seq = inner.next_frame_seq;
-            inner.next_frame_seq = inner.next_frame_seq.saturating_add(1);
-        } else if header.frame_seq >= inner.next_frame_seq {
-            inner.next_frame_seq = header.frame_seq.saturating_add(1);
-        }
-        header
-            .validate()
-            .map_err(|msg| LiveSurfaceError::bad_request(LIVE_SURFACE_ERROR_INVALID_INPUT, msg))?;
-        let new_geom = LiveSurfaceGeometry {
-            width: u32::from(header.width),
-            height: u32::from(header.height),
-            rotation_deg: header.rotation_deg,
+        let geom_event = {
+            let mut inner = write_lock(&self.inner);
+            if inner.state.is_terminal() || inner.shutdown_flag {
+                return Err(LiveSurfaceError::conflict(
+                    "live_surface_closed",
+                    "Live surface is closed",
+                ));
+            }
+            if inner.state == LiveSurfaceState::Paused {
+                return Err(LiveSurfaceError::conflict(
+                    "live_surface_paused",
+                    "Live surface is paused",
+                ));
+            }
+            if header.generation == 0 {
+                header.generation = inner.generation;
+            }
+            if header.generation < inner.generation {
+                return Err(LiveSurfaceError::conflict(
+                    "stale_generation",
+                    "Frame generation is older than active surface generation",
+                ));
+            }
+            if header.generation > inner.generation {
+                inner.generation = header.generation;
+                inner.next_frame_seq = 1;
+            }
+            if header.frame_seq == 0 {
+                header.frame_seq = inner.next_frame_seq;
+                inner.next_frame_seq = inner.next_frame_seq.saturating_add(1);
+            } else if header.frame_seq >= inner.next_frame_seq {
+                inner.next_frame_seq = header.frame_seq.saturating_add(1);
+            }
+            header.validate().map_err(|msg| {
+                LiveSurfaceError::bad_request(LIVE_SURFACE_ERROR_INVALID_INPUT, msg)
+            })?;
+            let new_geom = LiveSurfaceGeometry {
+                width: u32::from(header.width),
+                height: u32::from(header.height),
+                rotation_deg: header.rotation_deg,
+            };
+            let ev = if inner.geometry != Some(new_geom) {
+                inner.geometry = Some(new_geom);
+                Some(LiveSurfaceServerMessage::Geometry(
+                    LiveSurfaceGeometryEvent {
+                        surface_id: self.surface_id.clone(),
+                        generation: header.generation,
+                        geometry: new_geom,
+                    },
+                ))
+            } else {
+                None
+            };
+            inner.last_frame_at = Some(now_iso());
+            if inner.state == LiveSurfaceState::Starting
+                || inner.state == LiveSurfaceState::Reconnecting
+            {
+                inner.state = LiveSurfaceState::Live;
+                inner.pause_reason = None;
+                inner.reason_code = None;
+                inner.message = None;
+            }
+            let shared: Arc<[u8]> = Arc::from(payload);
+            self.frame_tx.send_replace(Some(LiveSurfaceFramePacket {
+                header,
+                payload: shared,
+            }));
+            ev
         };
-        let geom_event = if inner.geometry != Some(new_geom) {
-            inner.geometry = Some(new_geom);
-            Some(LiveSurfaceServerMessage::Geometry(
-                LiveSurfaceGeometryEvent {
-                    surface_id: self.surface_id.clone(),
-                    generation: header.generation,
-                    geometry: new_geom,
-                },
-            ))
-        } else {
-            None
-        };
-        inner.last_frame_at = Some(now_iso());
-        if inner.state == LiveSurfaceState::Starting
-            || inner.state == LiveSurfaceState::Reconnecting
-        {
-            inner.state = LiveSurfaceState::Live;
-            inner.reason_code = None;
-            inner.message = None;
-        }
-        drop(inner);
         if let Some(ev) = geom_event {
-            let _ = self.broadcast.send(LiveSurfaceBroadcast::Event(ev));
+            let _ = self.control_tx.send(LiveSurfaceBroadcast::Event(ev));
         }
-        let shared: Arc<[u8]> = Arc::from(payload);
-        let _ = self.broadcast.send(LiveSurfaceBroadcast::Frame {
-            header,
-            payload: shared,
-        });
         Ok(header)
     }
 
-    pub async fn claim_control(
+    pub fn claim_control(
         &self,
         viewer_id: &str,
         viewer_can_control: bool,
         req: &ControlAcquire,
     ) -> Result<ControlEpochEvent, ErrorEvent> {
-        let mut inner = self.inner.write().await;
-        if !viewer_can_control {
-            return Err(ErrorEvent {
-                code: LIVE_SURFACE_ERROR_FORBIDDEN.to_owned(),
-                message: LIVE_SURFACE_READONLY_FORBIDDEN_MESSAGE.to_owned(),
-                retryable: Some(false),
-                control_epoch: Some(inner.control_epoch),
-                input_id: None,
-            });
-        }
-        if inner.state.is_terminal() {
-            return Err(ErrorEvent {
-                code: LIVE_SURFACE_ERROR_INVALID_INPUT.to_owned(),
-                message: "Live surface is closed.".to_owned(),
-                retryable: Some(false),
-                control_epoch: Some(inner.control_epoch),
-                input_id: None,
-            });
-        }
-        match req.expected_epoch {
-            Some(expected) if expected != inner.control_epoch => {
+        let event = {
+            let mut inner = write_lock(&self.inner);
+            if !viewer_can_control {
+                return Err(ErrorEvent {
+                    code: LIVE_SURFACE_ERROR_FORBIDDEN.to_owned(),
+                    message: LIVE_SURFACE_READONLY_FORBIDDEN_MESSAGE.to_owned(),
+                    retryable: Some(false),
+                    control_epoch: Some(inner.control_epoch),
+                    input_id: None,
+                });
+            }
+            if inner.state.is_terminal() {
+                return Err(ErrorEvent {
+                    code: LIVE_SURFACE_ERROR_INVALID_INPUT.to_owned(),
+                    message: "Live surface is closed.".to_owned(),
+                    retryable: Some(false),
+                    control_epoch: Some(inner.control_epoch),
+                    input_id: None,
+                });
+            }
+            match req.expected_epoch {
+                Some(expected) if expected != inner.control_epoch => {
+                    return Err(ErrorEvent {
+                        code: LIVE_SURFACE_ERROR_STALE_CONTROL_EPOCH.to_owned(),
+                        message: "Control epoch does not match active lease.".to_owned(),
+                        retryable: Some(false),
+                        control_epoch: Some(inner.control_epoch),
+                        input_id: None,
+                    });
+                }
+                None if inner.control_owner == LiveSurfaceControlOwnerKind::User
+                    && inner.control_owner_viewer_id.as_deref() != Some(viewer_id) =>
+                {
+                    return Err(ErrorEvent {
+                        code: LIVE_SURFACE_ERROR_STALE_CONTROL_EPOCH.to_owned(),
+                        message:
+                            "Control lease is held by another viewer; expectedEpoch is required."
+                                .to_owned(),
+                        retryable: Some(false),
+                        control_epoch: Some(inner.control_epoch),
+                        input_id: None,
+                    });
+                }
+                _ => {}
+            }
+            let previous = inner.control_epoch;
+            inner.control_epoch = inner.control_epoch.saturating_add(1);
+            inner.control_owner = LiveSurfaceControlOwnerKind::User;
+            inner.control_owner_viewer_id = Some(viewer_id.to_owned());
+            inner.control_owner_label = Some("You".to_owned());
+            ControlEpochEvent {
+                surface_id: self.surface_id.clone(),
+                control_epoch: inner.control_epoch,
+                control_owner: inner.control_owner,
+                control_owner_label: inner.control_owner_label.clone(),
+                can_control: true,
+                previous_epoch: Some(previous),
+                reason_code: None,
+            }
+        };
+        let _ = self.control_tx.send(LiveSurfaceBroadcast::Event(
+            LiveSurfaceServerMessage::ControlChanged(event.clone()),
+        ));
+        Ok(event)
+    }
+
+    pub fn release_control(
+        &self,
+        viewer_id: &str,
+        viewer_can_control: bool,
+        req: &ControlRelease,
+    ) -> Result<ControlEpochEvent, ErrorEvent> {
+        let event = {
+            let mut inner = write_lock(&self.inner);
+            if !viewer_can_control {
+                return Err(ErrorEvent {
+                    code: LIVE_SURFACE_ERROR_FORBIDDEN.to_owned(),
+                    message: LIVE_SURFACE_READONLY_FORBIDDEN_MESSAGE.to_owned(),
+                    retryable: Some(false),
+                    control_epoch: Some(inner.control_epoch),
+                    input_id: None,
+                });
+            }
+            if req.control_epoch != inner.control_epoch {
                 return Err(ErrorEvent {
                     code: LIVE_SURFACE_ERROR_STALE_CONTROL_EPOCH.to_owned(),
                     message: "Control epoch does not match active lease.".to_owned(),
@@ -605,103 +826,43 @@ impl LiveSurfaceSlot {
                     input_id: None,
                 });
             }
-            None if inner.control_owner == LiveSurfaceControlOwnerKind::User
-                && inner.control_owner_viewer_id.as_deref() != Some(viewer_id) =>
-            {
+            if inner.control_owner_viewer_id.as_deref() != Some(viewer_id) {
                 return Err(ErrorEvent {
-                    code: LIVE_SURFACE_ERROR_STALE_CONTROL_EPOCH.to_owned(),
-                    message: "Control lease is held by another viewer; expectedEpoch is required."
-                        .to_owned(),
+                    code: LIVE_SURFACE_ERROR_CONTROL_NOT_HELD.to_owned(),
+                    message: "Control lease is not held by this viewer.".to_owned(),
                     retryable: Some(false),
                     control_epoch: Some(inner.control_epoch),
                     input_id: None,
                 });
             }
-            _ => {}
-        }
-        let previous = inner.control_epoch;
-        inner.control_epoch = inner.control_epoch.saturating_add(1);
-        inner.control_owner = LiveSurfaceControlOwnerKind::User;
-        inner.control_owner_viewer_id = Some(viewer_id.to_owned());
-        inner.control_owner_label = Some("You".to_owned());
-        let event = ControlEpochEvent {
-            surface_id: self.surface_id.clone(),
-            control_epoch: inner.control_epoch,
-            control_owner: inner.control_owner,
-            control_owner_label: inner.control_owner_label.clone(),
-            can_control: true,
-            previous_epoch: Some(previous),
-            reason_code: None,
+            let previous = inner.control_epoch;
+            inner.control_epoch = inner.control_epoch.saturating_add(1);
+            inner.control_owner = LiveSurfaceControlOwnerKind::None;
+            inner.control_owner_viewer_id = None;
+            inner.control_owner_label = None;
+            ControlEpochEvent {
+                surface_id: self.surface_id.clone(),
+                control_epoch: inner.control_epoch,
+                control_owner: inner.control_owner,
+                control_owner_label: None,
+                can_control: true,
+                previous_epoch: Some(previous),
+                reason_code: None,
+            }
         };
-        drop(inner);
-        let _ = self.broadcast.send(LiveSurfaceBroadcast::Event(
+        let _ = self.control_tx.send(LiveSurfaceBroadcast::Event(
             LiveSurfaceServerMessage::ControlChanged(event.clone()),
         ));
         Ok(event)
     }
 
-    pub async fn release_control(
-        &self,
-        viewer_id: &str,
-        viewer_can_control: bool,
-        req: &ControlRelease,
-    ) -> Result<ControlEpochEvent, ErrorEvent> {
-        let mut inner = self.inner.write().await;
-        if !viewer_can_control {
-            return Err(ErrorEvent {
-                code: LIVE_SURFACE_ERROR_FORBIDDEN.to_owned(),
-                message: LIVE_SURFACE_READONLY_FORBIDDEN_MESSAGE.to_owned(),
-                retryable: Some(false),
-                control_epoch: Some(inner.control_epoch),
-                input_id: None,
-            });
-        }
-        if req.control_epoch != inner.control_epoch {
-            return Err(ErrorEvent {
-                code: LIVE_SURFACE_ERROR_STALE_CONTROL_EPOCH.to_owned(),
-                message: "Control epoch does not match active lease.".to_owned(),
-                retryable: Some(false),
-                control_epoch: Some(inner.control_epoch),
-                input_id: None,
-            });
-        }
-        if inner.control_owner_viewer_id.as_deref() != Some(viewer_id) {
-            return Err(ErrorEvent {
-                code: LIVE_SURFACE_ERROR_CONTROL_NOT_HELD.to_owned(),
-                message: "Control lease is not held by this viewer.".to_owned(),
-                retryable: Some(false),
-                control_epoch: Some(inner.control_epoch),
-                input_id: None,
-            });
-        }
-        let previous = inner.control_epoch;
-        inner.control_epoch = inner.control_epoch.saturating_add(1);
-        inner.control_owner = LiveSurfaceControlOwnerKind::None;
-        inner.control_owner_viewer_id = None;
-        inner.control_owner_label = None;
-        let event = ControlEpochEvent {
-            surface_id: self.surface_id.clone(),
-            control_epoch: inner.control_epoch,
-            control_owner: inner.control_owner,
-            control_owner_label: None,
-            can_control: true,
-            previous_epoch: Some(previous),
-            reason_code: None,
-        };
-        drop(inner);
-        let _ = self.broadcast.send(LiveSurfaceBroadcast::Event(
-            LiveSurfaceServerMessage::ControlChanged(event.clone()),
-        ));
-        Ok(event)
-    }
-
-    pub async fn validate_and_authorize_input(
+    pub fn validate_and_authorize_input(
         &self,
         viewer_id: &str,
         viewer_can_control: bool,
         input: &ControlInput,
     ) -> Result<u64, ErrorEvent> {
-        let inner = self.inner.read().await;
+        let inner = read_lock(&self.inner);
         let active_epoch = inner.control_epoch;
         if !viewer_can_control {
             return Err(ErrorEvent {
@@ -753,10 +914,18 @@ impl LiveSurfaceSlot {
             });
         }
         if inner.state == LiveSurfaceState::Paused {
-            let code = match inner.reason_code.as_deref() {
-                Some(LIVE_SURFACE_ERROR_DEVICE_LOCKED) => LIVE_SURFACE_ERROR_DEVICE_LOCKED,
-                Some(LIVE_SURFACE_ERROR_SENSITIVE_SCREEN) => LIVE_SURFACE_ERROR_SENSITIVE_SCREEN,
-                _ => LIVE_SURFACE_ERROR_INVALID_INPUT,
+            let code = match inner.pause_reason {
+                Some(LiveSurfacePauseReason::DeviceLocked) => LIVE_SURFACE_ERROR_DEVICE_LOCKED,
+                Some(LiveSurfacePauseReason::SensitiveScreen) => {
+                    LIVE_SURFACE_ERROR_SENSITIVE_SCREEN
+                }
+                _ => match inner.reason_code.as_deref() {
+                    Some(LIVE_SURFACE_ERROR_DEVICE_LOCKED) => LIVE_SURFACE_ERROR_DEVICE_LOCKED,
+                    Some(LIVE_SURFACE_ERROR_SENSITIVE_SCREEN) => {
+                        LIVE_SURFACE_ERROR_SENSITIVE_SCREEN
+                    }
+                    _ => LIVE_SURFACE_ERROR_INVALID_INPUT,
+                },
             };
             let message = inner
                 .message
@@ -780,9 +949,8 @@ impl LiveSurfaceSlot {
         input: &ControlInput,
         sink: Option<&Arc<dyn LiveSurfaceInputSink>>,
     ) -> Result<LiveSurfaceInputAckEvent, ErrorEvent> {
-        let active_epoch = self
-            .validate_and_authorize_input(viewer_id, viewer_can_control, input)
-            .await?;
+        let active_epoch =
+            self.validate_and_authorize_input(viewer_id, viewer_can_control, input)?;
         if matches!(
             input.action,
             LiveSurfaceInputAction::Key {
@@ -821,85 +989,128 @@ impl LiveSurfaceSlot {
         })
     }
 
-    async fn release_control_if_owner(&self, viewer_id: &str, reason_code: &str) {
-        let mut inner = self.inner.write().await;
-        if inner.control_owner_viewer_id.as_deref() != Some(viewer_id) {
-            return;
-        }
-        let previous = inner.control_epoch;
-        inner.control_epoch = inner.control_epoch.saturating_add(1);
-        inner.control_owner = LiveSurfaceControlOwnerKind::None;
-        inner.control_owner_viewer_id = None;
-        inner.control_owner_label = None;
-        let event = ControlEpochEvent {
-            surface_id: self.surface_id.clone(),
-            control_epoch: inner.control_epoch,
-            control_owner: LiveSurfaceControlOwnerKind::None,
-            control_owner_label: None,
-            can_control: !inner.state.is_terminal(),
-            previous_epoch: Some(previous),
-            reason_code: Some(reason_code.to_owned()),
+    fn release_control_if_owner(&self, viewer_id: &str, reason_code: &str) {
+        let event = {
+            let mut inner = write_lock(&self.inner);
+            if inner.control_owner_viewer_id.as_deref() != Some(viewer_id) {
+                return;
+            }
+            let previous = inner.control_epoch;
+            inner.control_epoch = inner.control_epoch.saturating_add(1);
+            inner.control_owner = LiveSurfaceControlOwnerKind::None;
+            inner.control_owner_viewer_id = None;
+            inner.control_owner_label = None;
+            ControlEpochEvent {
+                surface_id: self.surface_id.clone(),
+                control_epoch: inner.control_epoch,
+                control_owner: LiveSurfaceControlOwnerKind::None,
+                control_owner_label: None,
+                can_control: !inner.state.is_terminal(),
+                previous_epoch: Some(previous),
+                reason_code: Some(reason_code.to_owned()),
+            }
         };
-        drop(inner);
-        let _ = self.broadcast.send(LiveSurfaceBroadcast::Event(
+        let _ = self.control_tx.send(LiveSurfaceBroadcast::Event(
             LiveSurfaceServerMessage::ControlChanged(event),
         ));
     }
 
-    async fn pause_for_mobile_replacement(&self, replaced_viewer_id: Option<&str>) {
-        if let Some(vid) = replaced_viewer_id {
-            self.release_control_if_owner(vid, LIVE_SURFACE_ERROR_VIEWER_LIMIT)
-                .await;
-            let _ = self.broadcast.send(LiveSurfaceBroadcast::ViewerReplaced {
-                viewer_id: vid.to_owned(),
-                surface_id: self.surface_id.clone(),
-                reason: "Replaced by a newer mobile live surface.".to_owned(),
-            });
-        }
-        let mut inner = self.inner.write().await;
-        if let Some(vid) = replaced_viewer_id {
-            inner.viewers.remove(vid);
-        }
-        let still_active = count_active_viewers(&inner.viewers);
-        if still_active == 0 && inner.state == LiveSurfaceState::Live {
-            inner.state = LiveSurfaceState::Paused;
-            inner.reason_code = Some(LIVE_SURFACE_ERROR_VIEWER_LIMIT.to_owned());
-            inner.message = Some("Paused because another mobile live surface is open.".to_owned());
-            let event = SurfaceStateEvent {
-                surface_id: self.surface_id.clone(),
-                state: inner.state,
-                generation: inner.generation,
-                last_frame_at: inner.last_frame_at.clone(),
-                pause_reason: Some(LiveSurfacePauseReason::Collapsed),
-                reason_code: inner.reason_code.clone(),
-                message: inner.message.clone(),
-            };
-            drop(inner);
-            let _ = self.broadcast.send(LiveSurfaceBroadcast::Event(
+    fn evict_replaced_viewer(&self, replaced_viewer_id: &str, pause_if_empty: bool) {
+        self.release_control_if_owner(replaced_viewer_id, LIVE_SURFACE_ERROR_VIEWER_LIMIT);
+        let _ = self.control_tx.send(LiveSurfaceBroadcast::ViewerReplaced {
+            viewer_id: replaced_viewer_id.to_owned(),
+            surface_id: self.surface_id.clone(),
+            reason: "Replaced by a newer mobile live surface.".to_owned(),
+        });
+        let paused_event = {
+            let mut inner = write_lock(&self.inner);
+            inner.viewers.remove(replaced_viewer_id);
+            if pause_if_empty
+                && count_active_viewers(&inner.viewers) == 0
+                && inner.state == LiveSurfaceState::Live
+            {
+                inner.state = LiveSurfaceState::Paused;
+                inner.pause_reason = Some(LiveSurfacePauseReason::Collapsed);
+                inner.reason_code = Some(LIVE_SURFACE_ERROR_VIEWER_LIMIT.to_owned());
+                inner.message =
+                    Some("Paused because another mobile live surface is open.".to_owned());
+                self.frame_tx.send_replace(None);
+                Some(SurfaceStateEvent {
+                    surface_id: self.surface_id.clone(),
+                    state: inner.state,
+                    generation: inner.generation,
+                    last_frame_at: inner.last_frame_at.clone(),
+                    pause_reason: inner.pause_reason,
+                    reason_code: inner.reason_code.clone(),
+                    message: inner.message.clone(),
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(event) = paused_event {
+            let _ = self.control_tx.send(LiveSurfaceBroadcast::Event(
                 LiveSurfaceServerMessage::State(event),
             ));
         }
     }
 
-    async fn close_and_broadcast(&self, reason_code: &str, message: &str) {
-        self.cancel_idle_timer().await;
-        let mut inner = self.inner.write().await;
-        if inner.shutdown_flag {
+    fn pause_for_mobile_replacement(&self, replaced_viewer_id: Option<&str>) {
+        if let Some(vid) = replaced_viewer_id {
+            self.evict_replaced_viewer(vid, true);
             return;
         }
-        inner.shutdown_flag = true;
-        if !inner.state.is_terminal() {
-            inner.state = LiveSurfaceState::Ended;
+        let paused_event = {
+            let mut inner = write_lock(&self.inner);
+            if count_active_viewers(&inner.viewers) == 0 && inner.state == LiveSurfaceState::Live {
+                inner.state = LiveSurfaceState::Paused;
+                inner.pause_reason = Some(LiveSurfacePauseReason::Collapsed);
+                inner.reason_code = Some(LIVE_SURFACE_ERROR_VIEWER_LIMIT.to_owned());
+                inner.message =
+                    Some("Paused because another mobile live surface is open.".to_owned());
+                self.frame_tx.send_replace(None);
+                Some(SurfaceStateEvent {
+                    surface_id: self.surface_id.clone(),
+                    state: inner.state,
+                    generation: inner.generation,
+                    last_frame_at: inner.last_frame_at.clone(),
+                    pause_reason: inner.pause_reason,
+                    reason_code: inner.reason_code.clone(),
+                    message: inner.message.clone(),
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(event) = paused_event {
+            let _ = self.control_tx.send(LiveSurfaceBroadcast::Event(
+                LiveSurfaceServerMessage::State(event),
+            ));
         }
-        inner.control_owner = LiveSurfaceControlOwnerKind::None;
-        inner.control_owner_viewer_id = None;
-        inner.control_owner_label = None;
-        inner.control_epoch = inner.control_epoch.saturating_add(1);
-        inner.reason_code = Some(reason_code.to_owned());
-        inner.message = Some(message.to_owned());
-        let generation = inner.generation;
-        drop(inner);
-        let _ = self.broadcast.send(LiveSurfaceBroadcast::Shutdown {
+    }
+
+    fn close_and_broadcast(&self, reason_code: &str, message: &str) {
+        self.cancel_idle_timer();
+        let generation = {
+            let mut inner = write_lock(&self.inner);
+            if inner.shutdown_flag {
+                return;
+            }
+            inner.shutdown_flag = true;
+            if !inner.state.is_terminal() {
+                inner.state = LiveSurfaceState::Ended;
+            }
+            inner.pause_reason = None;
+            inner.control_owner = LiveSurfaceControlOwnerKind::None;
+            inner.control_owner_viewer_id = None;
+            inner.control_owner_label = None;
+            inner.control_epoch = inner.control_epoch.saturating_add(1);
+            inner.reason_code = Some(reason_code.to_owned());
+            inner.message = Some(message.to_owned());
+            self.frame_tx.send_replace(None);
+            inner.generation
+        };
+        let _ = self.control_tx.send(LiveSurfaceBroadcast::Shutdown {
             surface_id: self.surface_id.clone(),
             generation,
             reason_code: reason_code.to_owned(),
@@ -913,9 +1124,11 @@ pub struct LiveSurfaceSessionManager {
     tickets: Mutex<Vec<StoredTicket>>,
     mobile_active_leases: Mutex<BTreeMap<String, (String, String)>>,
     input_sink: RwLock<Option<Arc<dyn LiveSurfaceInputSink>>>,
-    shutting_down: RwLock<bool>,
+    shutting_down: AtomicBool,
     idle_stop_timeout: Duration,
     ticket_ttl: Duration,
+    max_per_session: usize,
+    max_total: usize,
 }
 
 impl Default for LiveSurfaceSessionManager {
@@ -931,9 +1144,11 @@ impl LiveSurfaceSessionManager {
             tickets: Mutex::new(Vec::new()),
             mobile_active_leases: Mutex::new(BTreeMap::new()),
             input_sink: RwLock::new(None),
-            shutting_down: RwLock::new(false),
+            shutting_down: AtomicBool::new(false),
             idle_stop_timeout: LIVE_SURFACE_DEFAULT_IDLE_STOP,
             ticket_ttl: LIVE_SURFACE_DEFAULT_TICKET_TTL,
+            max_per_session: LIVE_SURFACE_MAX_SURFACES_PER_SESSION,
+            max_total: LIVE_SURFACE_MAX_SURFACES_TOTAL,
         }
     }
 
@@ -945,21 +1160,27 @@ impl LiveSurfaceSessionManager {
         }
     }
 
-    pub async fn set_input_sink(&self, sink: Option<Arc<dyn LiveSurfaceInputSink>>) {
-        *self.input_sink.write().await = sink;
+    pub fn with_limits(mut self, max_per_session: usize, max_total: usize) -> Self {
+        self.max_per_session = max_per_session.max(1);
+        self.max_total = max_total.max(1);
+        self
     }
 
-    pub async fn input_sink(&self) -> Option<Arc<dyn LiveSurfaceInputSink>> {
-        self.input_sink.read().await.clone()
+    pub fn set_input_sink(&self, sink: Option<Arc<dyn LiveSurfaceInputSink>>) {
+        *write_lock(&self.input_sink) = sink;
     }
 
-    pub async fn create_surface(
+    pub fn input_sink(&self) -> Option<Arc<dyn LiveSurfaceInputSink>> {
+        read_lock(&self.input_sink).clone()
+    }
+
+    pub fn create_surface(
         &self,
         session_id: &str,
         req: CreateLiveSurfaceRequest,
         caller_can_control: bool,
     ) -> LiveSurfaceResult<LiveSurfaceSummary> {
-        if *self.shutting_down.read().await {
+        if self.shutting_down.load(Ordering::Acquire) {
             return Err(LiveSurfaceError::service_unavailable(
                 "server_shutting_down",
                 "Server is shutting down",
@@ -974,7 +1195,23 @@ impl LiveSurfaceSessionManager {
             &req,
         ));
         let to_pause: Vec<Arc<LiveSurfaceSlot>> = {
-            let mut map = self.surfaces.write().await;
+            let mut map = write_lock(&self.surfaces);
+            if map.len() >= self.max_total {
+                return Err(LiveSurfaceError::too_many_requests(
+                    "live_surface_limit_exceeded",
+                    "Maximum live surfaces limit reached.",
+                ));
+            }
+            let session_count = map
+                .values()
+                .filter(|existing| existing.session_id == session_id)
+                .count();
+            if session_count >= self.max_per_session {
+                return Err(LiveSurfaceError::too_many_requests(
+                    "live_surface_limit_exceeded",
+                    "Maximum live surfaces for this session reached.",
+                ));
+            }
             let previous_mobile = if req.viewer_mode == Some(LiveSurfaceViewerMode::MobileSingle) {
                 map.values()
                     .filter(|existing| {
@@ -990,68 +1227,61 @@ impl LiveSurfaceSessionManager {
             previous_mobile
         };
         for prev in to_pause {
-            prev.pause_for_mobile_replacement(None).await;
+            prev.pause_for_mobile_replacement(None);
         }
-        Ok(slot.summary(caller_can_control).await)
+        Ok(slot.summary(caller_can_control))
     }
 
-    pub async fn list_surfaces(
+    pub fn list_surfaces(
         &self,
         session_id: &str,
         caller_can_control: bool,
     ) -> LiveSurfaceListResponse {
-        let slots: Vec<Arc<LiveSurfaceSlot>> = self
-            .surfaces
-            .read()
-            .await
+        let slots: Vec<Arc<LiveSurfaceSlot>> = read_lock(&self.surfaces)
             .values()
             .filter(|slot| slot.session_id == session_id)
             .cloned()
             .collect();
-        let mut surfaces = Vec::with_capacity(slots.len());
-        for slot in slots {
-            surfaces.push(slot.summary(caller_can_control).await);
-        }
+        let surfaces = slots
+            .into_iter()
+            .map(|slot| slot.summary(caller_can_control))
+            .collect();
         LiveSurfaceListResponse {
             surfaces,
             mobile_single_surface_enforced: true,
         }
     }
 
-    pub async fn get_slot(&self, surface_id: &str) -> Option<Arc<LiveSurfaceSlot>> {
-        self.surfaces.read().await.get(surface_id).cloned()
+    pub fn get_slot(&self, surface_id: &str) -> Option<Arc<LiveSurfaceSlot>> {
+        read_lock(&self.surfaces).get(surface_id).cloned()
     }
 
-    pub async fn get_surface(
+    pub fn get_surface(
         &self,
         surface_id: &str,
         caller_can_control: bool,
     ) -> Option<LiveSurfaceSummary> {
-        let slot = self.get_slot(surface_id).await?;
-        Some(slot.summary(caller_can_control).await)
+        self.get_slot(surface_id)
+            .map(|slot| slot.summary(caller_can_control))
     }
 
-    pub async fn delete_surface(&self, surface_id: &str) -> LiveSurfaceResult<()> {
-        let slot = self
-            .surfaces
-            .write()
-            .await
+    pub fn delete_surface(&self, surface_id: &str) -> LiveSurfaceResult<()> {
+        let slot = write_lock(&self.surfaces)
             .remove(surface_id)
             .ok_or_else(|| {
                 LiveSurfaceError::not_found("live_surface_not_found", "Live surface not found")
             })?;
-        self.revoke_tickets_for_surface(surface_id).await;
-        slot.close_and_broadcast("surface_deleted", "Live surface closed.")
-            .await;
+        self.revoke_tickets_for_surface(surface_id);
+        slot.close_and_broadcast("surface_deleted", "Live surface closed.");
         Ok(())
     }
 
-    pub async fn redact_sensitive_screen(
+    pub fn redact_sensitive_screen(
         &self,
         surface_id: &str,
         message: &str,
     ) -> LiveSurfaceResult<SurfaceStateEvent> {
-        let slot = self.get_slot(surface_id).await.ok_or_else(|| {
+        let slot = self.get_slot(surface_id).ok_or_else(|| {
             LiveSurfaceError::not_found("live_surface_not_found", "Live surface not found")
         })?;
         slot.transition_state(
@@ -1061,27 +1291,54 @@ impl LiveSurfaceSessionManager {
             Some(message.to_owned()),
             true,
         )
-        .await
     }
 
-    pub async fn issue_ticket(
+    pub fn pause_for_device_lock(
+        &self,
+        surface_id: &str,
+        message: &str,
+    ) -> LiveSurfaceResult<SurfaceStateEvent> {
+        let slot = self.get_slot(surface_id).ok_or_else(|| {
+            LiveSurfaceError::not_found("live_surface_not_found", "Live surface not found")
+        })?;
+        slot.transition_state(
+            LiveSurfaceState::Paused,
+            Some(LiveSurfacePauseReason::DeviceLocked),
+            Some(LIVE_SURFACE_ERROR_DEVICE_LOCKED.to_owned()),
+            Some(message.to_owned()),
+            true,
+        )
+    }
+
+    pub fn clear_server_forced_pause(
+        &self,
+        surface_id: &str,
+    ) -> LiveSurfaceResult<SurfaceStateEvent> {
+        let slot = self.get_slot(surface_id).ok_or_else(|| {
+            LiveSurfaceError::not_found("live_surface_not_found", "Live surface not found")
+        })?;
+        slot.transition_state(LiveSurfaceState::Live, None, None, None, true)
+    }
+
+    pub fn issue_ticket(
         &self,
         surface_id: &str,
         actor: &str,
         requested_can_control: bool,
         mobile_session_id: Option<String>,
-        bound_host: Option<String>,
+        mobile_bound_host: Option<String>,
+        binding: TicketBinding,
     ) -> LiveSurfaceResult<LiveSurfaceTicketResponse> {
-        if *self.shutting_down.read().await {
+        if self.shutting_down.load(Ordering::Acquire) {
             return Err(LiveSurfaceError::service_unavailable(
                 "server_shutting_down",
                 "Server is shutting down",
             ));
         }
-        let slot = self.get_slot(surface_id).await.ok_or_else(|| {
+        let slot = self.get_slot(surface_id).ok_or_else(|| {
             LiveSurfaceError::not_found("live_surface_not_found", "Live surface not found")
         })?;
-        if slot.current_state().await.is_terminal() {
+        if slot.current_state().is_terminal() {
             return Err(LiveSurfaceError::conflict(
                 "live_surface_closed",
                 "Live surface is closed",
@@ -1100,11 +1357,12 @@ impl LiveSurfaceSessionManager {
             actor: actor.to_owned(),
             can_control,
             mobile_session_id,
-            bound_host,
+            mobile_bound_host,
+            binding,
             expires_at: now + self.ticket_ttl,
             ttl_secs,
         };
-        let mut tickets = self.tickets.lock().await;
+        let mut tickets = mutex_lock(&self.tickets);
         tickets.retain(|entry| entry.verified.expires_at > now);
         if tickets.len() >= MAX_STORED_TICKETS {
             let drain_count = tickets.len() + 1 - MAX_STORED_TICKETS;
@@ -1122,13 +1380,15 @@ impl LiveSurfaceSessionManager {
         })
     }
 
-    pub async fn take_ticket(
+    pub fn take_ticket_for_ingress(
         &self,
         raw_ticket: &str,
         expected_surface_id: &str,
+        expected_ingress: &TicketBinding,
         request_host: Option<&str>,
+        session_valid: impl FnOnce(&VerifiedLiveSurfaceTicket) -> bool,
     ) -> Option<VerifiedLiveSurfaceTicket> {
-        if *self.shutting_down.read().await {
+        if self.shutting_down.load(Ordering::Acquire) {
             return None;
         }
         let trimmed = raw_ticket.trim();
@@ -1137,7 +1397,8 @@ impl LiveSurfaceSessionManager {
         }
         let candidate = sha256_bytes(trimmed.as_bytes());
         let now = Instant::now();
-        let mut tickets = self.tickets.lock().await;
+        let surfaces = read_lock(&self.surfaces);
+        let mut tickets = mutex_lock(&self.tickets);
         tickets.retain(|entry| entry.verified.expires_at > now);
         let match_idx = tickets
             .iter()
@@ -1146,307 +1407,343 @@ impl LiveSurfaceSessionManager {
         if entry.verified.surface_id != expected_surface_id {
             return None;
         }
-        if let Some(bound) = entry.verified.bound_host.as_deref() {
-            let req_host = request_host?;
-            if !tailnet_hosts_match(bound, req_host) {
-                return None;
+        if !ticket_binding_matches(&entry.verified, expected_ingress, request_host) {
+            return None;
+        }
+        let slot = surfaces.get(&entry.verified.surface_id)?;
+        if read_lock(&slot.inner).state.is_terminal() {
+            return None;
+        }
+        if !session_valid(&entry.verified) {
+            return None;
+        }
+        Some(tickets.remove(match_idx).verified)
+    }
+
+    pub fn revoke_tickets_for_surface(&self, surface_id: &str) {
+        mutex_lock(&self.tickets).retain(|entry| entry.verified.surface_id != surface_id);
+    }
+
+    pub fn revoke_tickets_for_mobile_session(&self, mobile_session_id: Option<&str>) {
+        let mut tickets = mutex_lock(&self.tickets);
+        match mobile_session_id {
+            Some(sid) => {
+                tickets.retain(|entry| entry.verified.mobile_session_id.as_deref() != Some(sid));
+            }
+            None => {
+                tickets.retain(|entry| entry.verified.mobile_session_id.is_none());
             }
         }
-        let taken = tickets.remove(match_idx);
-        drop(tickets);
-        let slot = self.get_slot(&taken.verified.surface_id).await?;
-        if slot.current_state().await.is_terminal() {
-            return None;
-        }
-        Some(taken.verified)
     }
 
-    pub fn take_ticket_sync(
-        &self,
-        raw_ticket: &str,
-        expected_surface_id: &str,
-        request_host: Option<&str>,
-    ) -> Option<VerifiedLiveSurfaceTicket> {
-        if *self.shutting_down.try_read().ok()? {
-            return None;
-        }
-        let trimmed = raw_ticket.trim();
-        if !trimmed.starts_with(LIVE_SURFACE_TICKET_PREFIX) || trimmed.len() <= 8 {
-            return None;
-        }
-        let candidate = sha256_bytes(trimmed.as_bytes());
-        let now = Instant::now();
-        let mut tickets = self.tickets.try_lock().ok()?;
-        tickets.retain(|entry| entry.verified.expires_at > now);
-        let match_idx = tickets
-            .iter()
-            .position(|entry| bool::from(entry.digest.ct_eq(&candidate)))?;
-        let entry = &tickets[match_idx];
-        if entry.verified.surface_id != expected_surface_id {
-            return None;
-        }
-        if let Some(bound) = entry.verified.bound_host.as_deref() {
-            let req_host = request_host?;
-            if !tailnet_hosts_match(bound, req_host) {
-                return None;
-            }
-        }
-        let taken = tickets.remove(match_idx);
-        drop(tickets);
-        let slot = self
-            .surfaces
-            .try_read()
-            .ok()?
-            .get(&taken.verified.surface_id)
-            .cloned()?;
-        let is_terminal = slot.inner.try_read().ok()?.state.is_terminal();
-        if is_terminal {
-            return None;
-        }
-        Some(taken.verified)
-    }
-
-    pub async fn revoke_tickets_for_surface(&self, surface_id: &str) {
-        self.tickets
-            .lock()
-            .await
-            .retain(|entry| entry.verified.surface_id != surface_id);
-    }
-
-    pub async fn revoke_tickets_for_mobile_session(&self, mobile_session_id: &str) {
-        self.tickets
-            .lock()
-            .await
-            .retain(|entry| entry.verified.mobile_session_id.as_deref() != Some(mobile_session_id));
-    }
-
-    pub async fn register_viewer(
+    pub fn register_viewer(
         self: &Arc<Self>,
         slot: &Arc<LiveSurfaceSlot>,
         actor: &str,
         can_control: bool,
-        viewer_mode: LiveSurfaceViewerMode,
+        requested_mode: LiveSurfaceViewerMode,
         max_fps: Option<u8>,
-        mobile_lease_key: Option<String>,
+        mobile_session_id: Option<String>,
     ) -> LiveSurfaceResult<LiveSurfaceViewer> {
-        let viewer_id = format!("lsv-{}", Uuid::new_v4().simple());
-        let resolved_fps = max_fps.unwrap_or(slot.default_max_fps).clamp(1, 30);
-        let replaced = if viewer_mode == LiveSurfaceViewerMode::MobileSingle
-            && let Some(key) = mobile_lease_key.as_ref()
-        {
-            let mut leases = self.mobile_active_leases.lock().await;
-            let prev = leases.insert(key.clone(), (slot.surface_id.clone(), viewer_id.clone()));
-            drop(leases);
-            prev
+        let is_mobile = actor.starts_with("mobile:");
+        let effective_mode = if is_mobile {
+            LiveSurfaceViewerMode::MobileSingle
+        } else {
+            requested_mode
+        };
+        let mobile_lease_key = if is_mobile {
+            let sid = mobile_session_id.ok_or_else(|| {
+                LiveSurfaceError::unauthorized(
+                    LIVE_SURFACE_ERROR_TICKET_INVALID,
+                    "Mobile live surface ticket is missing session identity.",
+                )
+            })?;
+            Some(sid)
+        } else if effective_mode == LiveSurfaceViewerMode::MobileSingle {
+            mobile_session_id
         } else {
             None
         };
-        if let Some((prev_surface_id, prev_viewer_id)) = replaced
-            && let Some(prev_slot) = self.get_slot(&prev_surface_id).await
+        let viewer_id = format!("lsv-{}", Uuid::new_v4().simple());
+        let resolved_fps = max_fps.unwrap_or(slot.default_max_fps).clamp(1, 30);
+        let replaced = if effective_mode == LiveSurfaceViewerMode::MobileSingle
+            && let Some(key) = mobile_lease_key.as_ref()
         {
-            prev_slot
-                .pause_for_mobile_replacement(Some(&prev_viewer_id))
-                .await;
-        }
-        slot.cancel_idle_timer().await;
-        let mut inner = slot.inner.write().await;
-        if inner.state.is_terminal() || inner.shutdown_flag {
-            if viewer_mode == LiveSurfaceViewerMode::MobileSingle
-                && let Some(key) = mobile_lease_key.as_ref()
-            {
-                let mut leases = self.mobile_active_leases.lock().await;
-                if leases.get(key).map(|(_, vid)| vid.as_str()) == Some(viewer_id.as_str()) {
-                    leases.remove(key);
-                }
+            let mut leases = mutex_lock(&self.mobile_active_leases);
+            leases.insert(key.clone(), (slot.surface_id.clone(), viewer_id.clone()))
+        } else {
+            None
+        };
+        if let Some((prev_surface_id, prev_viewer_id)) = replaced {
+            if prev_surface_id == slot.surface_id {
+                slot.evict_replaced_viewer(&prev_viewer_id, false);
+            } else if let Some(prev_slot) = self.get_slot(&prev_surface_id) {
+                prev_slot.pause_for_mobile_replacement(Some(&prev_viewer_id));
             }
-            return Err(LiveSurfaceError::conflict(
-                "live_surface_closed",
-                "Live surface is closed",
+        }
+        slot.cancel_idle_timer();
+        let (current_gen, server_forced_pause, resumed_event) = {
+            let mut inner = write_lock(&slot.inner);
+            if inner.state.is_terminal() || inner.shutdown_flag {
+                if effective_mode == LiveSurfaceViewerMode::MobileSingle
+                    && let Some(key) = mobile_lease_key.as_ref()
+                {
+                    let mut leases = mutex_lock(&self.mobile_active_leases);
+                    if leases.get(key).map(|(_, vid)| vid.as_str()) == Some(viewer_id.as_str()) {
+                        leases.remove(key);
+                    }
+                }
+                return Err(LiveSurfaceError::conflict(
+                    "live_surface_closed",
+                    "Live surface is closed",
+                ));
+            }
+            let forced_pause = inner.state == LiveSurfaceState::Paused
+                && is_server_forced_pause(inner.pause_reason);
+            let resumed = if inner.state == LiveSurfaceState::Paused && !forced_pause {
+                inner.state = LiveSurfaceState::Live;
+                inner.pause_reason = None;
+                inner.reason_code = None;
+                inner.message = None;
+                inner.generation = inner.generation.saturating_add(1);
+                inner.next_frame_seq = 1;
+                Some(SurfaceStateEvent {
+                    surface_id: slot.surface_id.clone(),
+                    state: inner.state,
+                    generation: inner.generation,
+                    last_frame_at: inner.last_frame_at.clone(),
+                    pause_reason: None,
+                    reason_code: None,
+                    message: None,
+                })
+            } else {
+                None
+            };
+            if effective_mode == LiveSurfaceViewerMode::MobileSingle {
+                inner.mobile_single_owner_key = mobile_lease_key.clone();
+            }
+            inner.viewers.insert(
+                viewer_id.clone(),
+                ViewerPresence {
+                    viewer_mode: effective_mode,
+                    paused: forced_pause,
+                    mobile_lease_key,
+                },
+            );
+            (inner.generation, forced_pause, resumed)
+        };
+        if let Some(ev) = resumed_event {
+            let _ = slot.control_tx.send(LiveSurfaceBroadcast::Event(
+                LiveSurfaceServerMessage::State(ev),
             ));
         }
-        if viewer_mode == LiveSurfaceViewerMode::MobileSingle {
-            inner.mobile_single_owner_key = mobile_lease_key.clone();
-        }
-        inner.viewers.insert(
-            viewer_id.clone(),
-            ViewerPresence {
-                viewer_mode,
-                paused: false,
-                mobile_lease_key,
-            },
-        );
-        let current_gen = inner.generation;
-        drop(inner);
         let mut viewer = LiveSurfaceViewer::new(
             viewer_id,
             actor.to_owned(),
             can_control,
-            viewer_mode,
+            effective_mode,
             resolved_fps,
+            server_forced_pause,
         );
         viewer.reset_generation(current_gen);
         Ok(viewer)
     }
 
-    pub async fn update_viewer_mode(
+    pub fn update_viewer_mode(
         self: &Arc<Self>,
         slot: &Arc<LiveSurfaceSlot>,
         viewer: &mut LiveSurfaceViewer,
-        viewer_mode: LiveSurfaceViewerMode,
-        mobile_lease_key: Option<String>,
+        requested_mode: LiveSurfaceViewerMode,
+        mobile_session_id: Option<String>,
     ) {
-        if viewer.viewer_mode == viewer_mode {
+        let is_mobile = viewer.actor.starts_with("mobile:");
+        let effective_mode = if is_mobile {
+            LiveSurfaceViewerMode::MobileSingle
+        } else {
+            requested_mode
+        };
+        if viewer.viewer_mode == effective_mode {
             return;
         }
-        let replaced = if viewer_mode == LiveSurfaceViewerMode::MobileSingle
+        let mobile_lease_key = if effective_mode == LiveSurfaceViewerMode::MobileSingle {
+            mobile_session_id
+        } else {
+            None
+        };
+        let replaced = if effective_mode == LiveSurfaceViewerMode::MobileSingle
             && let Some(key) = mobile_lease_key.as_ref()
         {
-            let mut leases = self.mobile_active_leases.lock().await;
+            let mut leases = mutex_lock(&self.mobile_active_leases);
             let prev = leases.insert(
                 key.clone(),
                 (slot.surface_id.clone(), viewer.viewer_id.clone()),
             );
-            drop(leases);
             prev.filter(|(sid, vid)| sid != &slot.surface_id || vid != &viewer.viewer_id)
         } else {
             None
         };
-        if let Some((prev_surface_id, prev_viewer_id)) = replaced
-            && let Some(prev_slot) = self.get_slot(&prev_surface_id).await
-        {
-            prev_slot
-                .pause_for_mobile_replacement(Some(&prev_viewer_id))
-                .await;
+        if let Some((prev_surface_id, prev_viewer_id)) = replaced {
+            if prev_surface_id == slot.surface_id {
+                slot.evict_replaced_viewer(&prev_viewer_id, false);
+            } else if let Some(prev_slot) = self.get_slot(&prev_surface_id) {
+                prev_slot.pause_for_mobile_replacement(Some(&prev_viewer_id));
+            }
         }
-        let mut inner = slot.inner.write().await;
+        let mut inner = write_lock(&slot.inner);
         if let Some(entry) = inner.viewers.get_mut(&viewer.viewer_id) {
-            entry.viewer_mode = viewer_mode;
-            if viewer_mode == LiveSurfaceViewerMode::MobileSingle {
+            entry.viewer_mode = effective_mode;
+            if effective_mode == LiveSurfaceViewerMode::MobileSingle {
                 entry.mobile_lease_key = mobile_lease_key;
             }
         }
-        viewer.viewer_mode = viewer_mode;
+        viewer.viewer_mode = effective_mode;
     }
 
-    pub async fn set_viewer_paused(
+    pub fn set_viewer_paused(
         self: &Arc<Self>,
         slot: &Arc<LiveSurfaceSlot>,
         viewer: &mut LiveSurfaceViewer,
         paused: bool,
         pause_reason: Option<LiveSurfacePauseReason>,
-    ) {
+    ) -> Result<(), ErrorEvent> {
+        if !paused {
+            let inner = read_lock(&slot.inner);
+            if inner.state == LiveSurfaceState::Paused && is_server_forced_pause(inner.pause_reason)
+            {
+                let code = match inner.pause_reason {
+                    Some(LiveSurfacePauseReason::DeviceLocked) => LIVE_SURFACE_ERROR_DEVICE_LOCKED,
+                    _ => LIVE_SURFACE_ERROR_SENSITIVE_SCREEN,
+                };
+                let message = inner
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| "Live surface is paused by server policy.".to_owned());
+                let generation = inner.generation;
+                let control_epoch = inner.control_epoch;
+                drop(inner);
+                viewer.apply_server_forced_pause(generation);
+                return Err(ErrorEvent {
+                    code: code.to_owned(),
+                    message,
+                    retryable: Some(false),
+                    control_epoch: Some(control_epoch),
+                    input_id: None,
+                });
+            }
+        }
         viewer.paused = paused;
         if paused {
             viewer.pending_frame = None;
         } else {
-            viewer.reset_generation(slot.current_generation().await);
+            viewer.reset_generation(slot.current_generation());
         }
         let (should_pause, should_resume) = {
-            let mut inner = slot.inner.write().await;
+            let mut inner = write_lock(&slot.inner);
             if let Some(entry) = inner.viewers.get_mut(&viewer.viewer_id) {
                 entry.paused = paused;
             }
             let active = count_active_viewers(&inner.viewers);
+            let forced_pause = inner.state == LiveSurfaceState::Paused
+                && is_server_forced_pause(inner.pause_reason);
             (
                 paused && active == 0 && inner.state == LiveSurfaceState::Live,
-                !paused && active > 0 && inner.state == LiveSurfaceState::Paused,
+                !paused && !forced_pause && active > 0 && inner.state == LiveSurfaceState::Paused,
             )
         };
         if should_pause {
-            let _ = slot
-                .transition_state(
-                    LiveSurfaceState::Paused,
-                    pause_reason.or(Some(LiveSurfacePauseReason::ClientRequested)),
-                    Some("paused_by_viewer".to_owned()),
-                    None,
-                    false,
-                )
-                .await;
-            self.arm_idle_stop_if_zero(slot).await;
+            let _ = slot.transition_state(
+                LiveSurfaceState::Paused,
+                pause_reason.or(Some(LiveSurfacePauseReason::ClientRequested)),
+                Some("paused_by_viewer".to_owned()),
+                None,
+                false,
+            );
+            self.arm_idle_stop_if_zero(slot);
         } else if should_resume {
-            slot.cancel_idle_timer().await;
-            let _ = slot
-                .transition_state(LiveSurfaceState::Live, None, None, None, true)
-                .await;
+            slot.cancel_idle_timer();
+            let _ = slot.transition_state(LiveSurfaceState::Live, None, None, None, true);
         }
+        Ok(())
     }
 
-    pub async fn unregister_viewer(self: &Arc<Self>, slot: &Arc<LiveSurfaceSlot>, viewer_id: &str) {
-        let removed = slot.inner.write().await.viewers.remove(viewer_id);
+    pub fn unregister_viewer(self: &Arc<Self>, slot: &Arc<LiveSurfaceSlot>, viewer_id: &str) {
+        let removed = write_lock(&slot.inner).viewers.remove(viewer_id);
         if let Some(entry) = removed
             && entry.viewer_mode == LiveSurfaceViewerMode::MobileSingle
             && let Some(key) = entry.mobile_lease_key.as_deref()
         {
-            let mut leases = self.mobile_active_leases.lock().await;
+            let mut leases = mutex_lock(&self.mobile_active_leases);
             if leases.get(key).map(|(_, vid)| vid.as_str()) == Some(viewer_id) {
                 leases.remove(key);
             }
         }
-        slot.release_control_if_owner(viewer_id, "viewer_disconnected")
-            .await;
-        self.arm_idle_stop_if_zero(slot).await;
+        slot.release_control_if_owner(viewer_id, "viewer_disconnected");
+        self.arm_idle_stop_if_zero(slot);
     }
 
-    async fn arm_idle_stop_if_zero(self: &Arc<Self>, slot: &Arc<LiveSurfaceSlot>) {
-        let active = slot.active_viewer_count().await;
-        if active > 0 {
-            return;
-        }
-        let state = slot.current_state().await;
-        if state.is_terminal() {
-            return;
-        }
+    fn arm_idle_stop_if_zero(self: &Arc<Self>, slot: &Arc<LiveSurfaceSlot>) {
+        let expected_gen = {
+            let mut inner = write_lock(&slot.inner);
+            if count_active_viewers(&inner.viewers) > 0
+                || inner.state.is_terminal()
+                || inner.shutdown_flag
+            {
+                return;
+            }
+            inner.idle_gen = inner.idle_gen.wrapping_add(1);
+            inner.idle_gen
+        };
         let manager = Arc::clone(self);
         let target_slot = Arc::clone(slot);
         let timeout = self.idle_stop_timeout;
         let handle = tokio::spawn(async move {
             tokio::time::sleep(timeout).await;
-            if *manager.shutting_down.read().await {
+            if manager.shutting_down.load(Ordering::Acquire) {
                 return;
             }
-            if target_slot.active_viewer_count().await == 0
-                && !target_slot.current_state().await.is_terminal()
-            {
-                let mut inner = target_slot.inner.write().await;
-                if count_active_viewers(&inner.viewers) == 0 && !inner.state.is_terminal() {
-                    inner.state = LiveSurfaceState::Ended;
-                    inner.control_owner = LiveSurfaceControlOwnerKind::None;
-                    inner.control_owner_viewer_id = None;
-                    inner.control_owner_label = None;
-                    inner.control_epoch = inner.control_epoch.saturating_add(1);
-                    inner.reason_code = Some("idle_timeout".to_owned());
-                    inner.message =
-                        Some("Live surface closed after zero active viewers.".to_owned());
-                    let ended = LiveSurfaceServerMessage::Ended(LiveSurfaceEndedEvent {
-                        surface_id: target_slot.surface_id.clone(),
-                        generation: inner.generation,
-                        reason_code: inner.reason_code.clone(),
-                        message: inner.message.clone(),
-                    });
-                    drop(inner);
-                    manager
-                        .revoke_tickets_for_surface(&target_slot.surface_id)
-                        .await;
-                    let _ = target_slot
-                        .broadcast
-                        .send(LiveSurfaceBroadcast::Event(ended));
+            let shutdown_gen = {
+                let mut surfaces = write_lock(&manager.surfaces);
+                let mut inner = write_lock(&target_slot.inner);
+                if inner.idle_gen != expected_gen
+                    || count_active_viewers(&inner.viewers) > 0
+                    || inner.state.is_terminal()
+                    || inner.shutdown_flag
+                {
+                    return;
                 }
-            }
+                inner.shutdown_flag = true;
+                inner.state = LiveSurfaceState::Ended;
+                inner.pause_reason = None;
+                inner.control_owner = LiveSurfaceControlOwnerKind::None;
+                inner.control_owner_viewer_id = None;
+                inner.control_owner_label = None;
+                inner.control_epoch = inner.control_epoch.saturating_add(1);
+                inner.reason_code = Some("idle_timeout".to_owned());
+                inner.message = Some("Live surface closed after zero active viewers.".to_owned());
+                target_slot.frame_tx.send_replace(None);
+                surfaces.remove(&target_slot.surface_id);
+                inner.generation
+            };
+            manager.revoke_tickets_for_surface(&target_slot.surface_id);
+            let _ = target_slot.control_tx.send(LiveSurfaceBroadcast::Shutdown {
+                surface_id: target_slot.surface_id.clone(),
+                generation: shutdown_gen,
+                reason_code: "idle_timeout".to_owned(),
+                message: "Live surface closed after zero active viewers.".to_owned(),
+            });
         });
-        slot.set_idle_task(handle).await;
+        slot.set_idle_task(handle);
     }
 
     pub async fn shutdown(&self) {
-        *self.shutting_down.write().await = true;
-        self.tickets.lock().await.clear();
-        self.mobile_active_leases.lock().await.clear();
-        let slots: Vec<Arc<LiveSurfaceSlot>> = {
-            let mut map = self.surfaces.write().await;
-            map.drain_filter_compat()
-        };
+        self.shutting_down.store(true, Ordering::Release);
+        mutex_lock(&self.tickets).clear();
+        mutex_lock(&self.mobile_active_leases).clear();
+        let slots: Vec<Arc<LiveSurfaceSlot>> = std::mem::take(&mut *write_lock(&self.surfaces))
+            .into_values()
+            .collect();
         for slot in slots {
-            slot.close_and_broadcast("server_shutdown", "Server is shutting down.")
-                .await;
+            slot.close_and_broadcast("server_shutdown", "Server is shutting down.");
         }
     }
 
@@ -1455,13 +1752,37 @@ impl LiveSurfaceSessionManager {
     }
 }
 
-trait DrainAll<V> {
-    fn drain_filter_compat(&mut self) -> Vec<V>;
-}
-
-impl<K: Ord, V> DrainAll<V> for BTreeMap<K, V> {
-    fn drain_filter_compat(&mut self) -> Vec<V> {
-        std::mem::take(self).into_values().collect()
+fn ticket_binding_matches(
+    verified: &VerifiedLiveSurfaceTicket,
+    expected_ingress: &TicketBinding,
+    request_host: Option<&str>,
+) -> bool {
+    match (&verified.binding, expected_ingress) {
+        (TicketBinding::Local, TicketBinding::Local) => match verified.mobile_bound_host.as_deref()
+        {
+            Some(bound) => request_host.is_some_and(|req| tailnet_hosts_match(bound, req)),
+            None => true,
+        },
+        (
+            TicketBinding::TailscaleServe { bound_host },
+            TicketBinding::TailscaleServe {
+                bound_host: expected_host,
+            },
+        ) => {
+            tailnet_hosts_match(bound_host, expected_host)
+                && request_host.is_some_and(|req| tailnet_hosts_match(bound_host, req))
+                && verified
+                    .mobile_bound_host
+                    .as_deref()
+                    .is_none_or(|mobile_host| tailnet_hosts_match(mobile_host, expected_host))
+        }
+        (
+            TicketBinding::SshAttach { bound_origin },
+            TicketBinding::SshAttach {
+                bound_origin: expected_origin,
+            },
+        ) => !expected_origin.is_empty() && bound_origin == expected_origin,
+        _ => false,
     }
 }
 
@@ -1569,8 +1890,8 @@ mod tests {
         LiveSurfaceFrameCodec, LiveSurfaceNormalizedPoint, decode_live_surface_frame,
     };
 
-    #[tokio::test]
-    async fn ticket_is_single_use_surface_bound_host_bound_and_never_exposes_raw_value_in_debug() {
+    #[test]
+    fn ticket_is_single_use_ingress_bound_and_never_consumed_on_failed_session_check() {
         let mgr = Arc::new(LiveSurfaceSessionManager::new());
         let created = mgr
             .create_surface(
@@ -1584,8 +1905,10 @@ mod tests {
                 },
                 true,
             )
-            .await
             .expect("create");
+        let ts_binding = TicketBinding::TailscaleServe {
+            bound_host: "host.tailnet.ts.net".to_owned(),
+        };
         let issued = mgr
             .issue_ticket(
                 &created.surface_id,
@@ -1593,8 +1916,8 @@ mod tests {
                 true,
                 Some("mob-1".to_owned()),
                 Some("host.tailnet.ts.net".to_owned()),
+                ts_binding.clone(),
             )
-            .await
             .expect("issue");
         assert!(issued.has_dedicated_scope());
         assert_eq!(issued.ticket_scope, LIVE_SURFACE_TICKET_SCOPE);
@@ -1602,37 +1925,76 @@ mod tests {
         assert!(!issued.can_control);
         assert!(issued.ticket.starts_with(LIVE_SURFACE_TICKET_PREFIX));
         assert!(
-            mgr.take_ticket(&issued.ticket, "surf-wrong", Some("host.tailnet.ts.net"))
-                .await
-                .is_none()
-        );
-        assert!(
-            mgr.take_ticket(&issued.ticket, &created.surface_id, Some("evil.ts.net"))
-                .await
-                .is_none()
-        );
-        assert!(
-            mgr.take_ticket("general-ws-ticket", &created.surface_id, None)
-                .await
-                .is_none()
-        );
-        let verified = mgr
-            .take_ticket(
+            mgr.take_ticket_for_ingress(
                 &issued.ticket,
                 &created.surface_id,
-                Some("host.tailnet.ts.net"),
+                &TicketBinding::Local,
+                None,
+                |_| true,
             )
-            .await
-            .expect("valid ticket");
+            .is_none()
+        );
+        assert!(
+            mgr.take_ticket_for_ingress(
+                &issued.ticket,
+                &created.surface_id,
+                &TicketBinding::SshAttach {
+                    bound_origin: "http://127.0.0.1:4311".to_owned(),
+                },
+                None,
+                |_| true,
+            )
+            .is_none()
+        );
+        assert!(
+            mgr.take_ticket_for_ingress(
+                &issued.ticket,
+                "surf-wrong",
+                &ts_binding,
+                Some("host.tailnet.ts.net"),
+                |_| true,
+            )
+            .is_none()
+        );
+        assert!(
+            mgr.take_ticket_for_ingress(
+                &issued.ticket,
+                &created.surface_id,
+                &ts_binding,
+                Some("evil.ts.net"),
+                |_| true,
+            )
+            .is_none()
+        );
+        assert!(
+            mgr.take_ticket_for_ingress(
+                &issued.ticket,
+                &created.surface_id,
+                &ts_binding,
+                Some("host.tailnet.ts.net"),
+                |_| false,
+            )
+            .is_none()
+        );
+        let verified = mgr
+            .take_ticket_for_ingress(
+                &issued.ticket,
+                &created.surface_id,
+                &ts_binding,
+                Some("host.tailnet.ts.net"),
+                |_| true,
+            )
+            .expect("valid ticket not consumed by prior failed checks");
         assert!(!verified.can_control);
         assert!(!format!("{verified:?}").contains(&issued.ticket));
         assert!(
-            mgr.take_ticket(
+            mgr.take_ticket_for_ingress(
                 &issued.ticket,
                 &created.surface_id,
+                &ts_binding,
                 Some("host.tailnet.ts.net"),
+                |_| true,
             )
-            .await
             .is_none()
         );
     }
@@ -1652,9 +2014,8 @@ mod tests {
                 },
                 true,
             )
-            .await
             .expect("create");
-        let slot = mgr.get_slot(&created.surface_id).await.expect("slot");
+        let slot = mgr.get_slot(&created.surface_id).expect("slot");
         let mut viewer_a = mgr
             .register_viewer(
                 &slot,
@@ -1662,9 +2023,8 @@ mod tests {
                 true,
                 LiveSurfaceViewerMode::Docked,
                 Some(15),
-                None,
+                Some("mob-std".to_owned()),
             )
-            .await
             .expect("viewer a");
         let viewer_ro = mgr
             .register_viewer(
@@ -1673,9 +2033,8 @@ mod tests {
                 false,
                 LiveSurfaceViewerMode::Docked,
                 Some(15),
-                None,
+                Some("mob-ro".to_owned()),
             )
-            .await
             .expect("viewer ro");
 
         let ro_claim = slot
@@ -1687,7 +2046,6 @@ mod tests {
                     expected_epoch: Some(1),
                 },
             )
-            .await
             .expect_err("readonly denied");
         assert_eq!(ro_claim.code, LIVE_SURFACE_ERROR_FORBIDDEN);
 
@@ -1700,7 +2058,6 @@ mod tests {
                     expected_epoch: Some(1),
                 },
             )
-            .await
             .expect("claim ok");
         assert_eq!(claimed.control_epoch, 2);
 
@@ -1786,5 +2143,28 @@ mod tests {
             .expect("flushes latest frame 3");
         let (h3, _) = decode_live_surface_frame(&flushed).expect("decode f3");
         assert_eq!(h3.frame_seq, 3);
+    }
+
+    #[test]
+    fn surface_limits_enforce_per_session_and_total_caps() {
+        let mgr = LiveSurfaceSessionManager::new().with_limits(2, 3);
+        let req = CreateLiveSurfaceRequest {
+            kind: LiveSurfaceKind::Chrome,
+            target_id: None,
+            viewer_mode: Some(LiveSurfaceViewerMode::Pip),
+            max_fps: Some(10),
+            url: None,
+        };
+        assert!(mgr.create_surface("s1", req.clone(), true).is_ok());
+        assert!(mgr.create_surface("s1", req.clone(), true).is_ok());
+        let session_cap_err = mgr
+            .create_surface("s1", req.clone(), true)
+            .expect_err("per session limit");
+        assert_eq!(session_cap_err.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(mgr.create_surface("s2", req.clone(), true).is_ok());
+        let total_cap_err = mgr
+            .create_surface("s2", req, true)
+            .expect_err("total limit");
+        assert_eq!(total_cap_err.status, StatusCode::TOO_MANY_REQUESTS);
     }
 }

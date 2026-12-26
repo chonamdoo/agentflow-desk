@@ -147,14 +147,32 @@ pub struct VerifiedAttachSession {
     pub expires_at: Instant,
 }
 
+#[derive(Clone)]
 pub struct SessionSubscription {
     active: watch::Receiver<bool>,
+    scope_version: Option<watch::Receiver<u64>>,
     expires_at: Instant,
 }
 
 impl SessionSubscription {
     pub fn new(active: watch::Receiver<bool>, expires_at: Instant) -> Self {
-        Self { active, expires_at }
+        Self {
+            active,
+            scope_version: None,
+            expires_at,
+        }
+    }
+
+    pub fn with_scope_version(mut self, scope_version: watch::Receiver<u64>) -> Self {
+        self.scope_version = Some(scope_version);
+        self
+    }
+
+    pub async fn wait_scope_changed(&mut self) -> bool {
+        match self.scope_version.as_mut() {
+            Some(rx) => rx.changed().await.is_ok(),
+            None => std::future::pending().await,
+        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -336,7 +354,8 @@ pub fn joined_host_header(headers: &HeaderMap) -> Option<String> {
 }
 
 pub type WsTicketVerifier<'a> = &'a dyn Fn(&str) -> bool;
-pub type LiveSurfaceTicketVerifier<'a> = &'a dyn Fn(&str, &str, Option<&str>) -> Option<String>;
+pub type LiveSurfaceTicketVerifier<'a> =
+    &'a dyn Fn(&str, &str, Option<&str>, Option<&str>) -> Option<String>;
 pub type CdsBearerVerifier<'a> = &'a dyn Fn(&str, &str) -> Option<String>;
 pub type AttachCookieVerifier<'a> = &'a dyn Fn(&str) -> Option<VerifiedAttachSession>;
 
@@ -571,12 +590,13 @@ pub fn authorize_request_with_verifiers_and_mode(
         let surface_id = extract_query_param(parts.uri.query(), "surfaceId");
         let request_host = match standard_ingress {
             StandardIngress::TailscaleServe { .. } => Some(normalized_host.as_str()),
-            StandardIngress::Local => None,
+            StandardIngress::Local => raw_host_header,
         };
+        let request_origin = origin_values.first().copied();
         if let (Some(ticket), Some(surface_id)) = (ticket, surface_id)
             && let Some(actor) = verifiers
                 .live_surface_ticket
-                .and_then(|verify| verify(&ticket, &surface_id, request_host))
+                .and_then(|verify| verify(&ticket, &surface_id, request_host, request_origin))
         {
             return AuthDecision::Allow {
                 set_cookie: None,
@@ -988,9 +1008,16 @@ fn authorize_ssh_attach_request(
     }
 
     if decoded_path == "/ws/live-surface" {
-        if let Some(ref orig) = origin
-            && !crate::ssh_attach::is_valid_ssh_attach_origin(orig)
-        {
+        let Some(ref orig) = origin else {
+            return AuthDecision::Respond(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden_origin",
+                "Origin is required for ssh-attach live surface WebSocket.",
+                raw_host_header,
+                skip_csp,
+            ));
+        };
+        if !crate::ssh_attach::is_valid_ssh_attach_origin(orig) {
             return AuthDecision::Respond(json_error_opts(
                 StatusCode::FORBIDDEN,
                 "forbidden_origin",
@@ -1004,7 +1031,7 @@ fn authorize_ssh_attach_request(
         if let (Some(ticket), Some(surface_id)) = (ticket, surface_id)
             && let Some(actor) = verifiers
                 .live_surface_ticket
-                .and_then(|verify| verify(&ticket, &surface_id, None))
+                .and_then(|verify| verify(&ticket, &surface_id, None, Some(orig.as_str())))
         {
             return AuthDecision::Allow {
                 set_cookie: None,
@@ -2595,17 +2622,17 @@ mod cds_denied_path_tests {
             .method(Method::GET)
             .uri("/ws/live-surface?surfaceId=surf-1&ticket=lst_test")
             .header(HOST, "127.0.0.1:4311")
-            .header(ORIGIN, "https://evil.example")
+            .header(super::ORIGIN, "https://evil.example")
             .body(())
             .expect("request")
             .into_parts();
-        let bad_origin_decision = authorize_request_with_verifiers_and_mode(
+        let bad_origin_decision = super::authorize_request_with_verifiers_and_mode(
             &bad_origin_parts,
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             &AuthConfig::new("owner-token".to_string(), 4310, &[]),
             false,
-            AuthVerifiers::default(),
-            &IngressMode::SshAttach { attach_port: 4311 },
+            super::AuthVerifiers::default(),
+            &super::IngressMode::SshAttach { attach_port: 4311 },
         );
         match bad_origin_decision {
             AuthDecision::Respond(resp) => {

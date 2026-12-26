@@ -1382,7 +1382,7 @@ pub async fn try_handle_batch3_with_headers(
     }
     if ((trimmed.starts_with("/sessions/") && trimmed.ends_with("/live-surfaces"))
         || trimmed.starts_with("/live-surfaces/"))
-        && let Some(resp) = live_surface::handle(method, trimmed, ctx).await
+        && let Some(resp) = live_surface::handle(method, trimmed, headers, ctx).await
     {
         return Some(resp);
     }

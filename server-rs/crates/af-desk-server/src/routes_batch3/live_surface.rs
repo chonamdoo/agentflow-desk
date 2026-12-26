@@ -3,7 +3,8 @@ use af_protocol::live_surface::{
     CreateLiveSurfaceRequest, LIVE_SURFACE_ERROR_FORBIDDEN, LIVE_SURFACE_ERROR_INVALID_INPUT,
 };
 use bytes::Bytes;
-use http::{Method, Response, StatusCode};
+use http::header::ORIGIN;
+use http::{HeaderMap, Method, Response, StatusCode};
 use http_body_util::Full;
 use serde_json::json;
 
@@ -11,7 +12,9 @@ use crate::auth::IngressMode;
 use crate::batch1_context::db_error_response;
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::run_db;
-use crate::live_surface_sessions::{LIVE_SURFACE_READONLY_FORBIDDEN_MESSAGE, LiveSurfaceError};
+use crate::live_surface_sessions::{
+    LIVE_SURFACE_READONLY_FORBIDDEN_MESSAGE, LiveSurfaceError, TicketBinding,
+};
 use crate::mobile_project_scope::session_in_scope;
 use crate::routes_batch3::{Batch3Context, request_read_scope};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
@@ -19,6 +22,7 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 pub async fn handle(
     method: &Method,
     trimmed_path: &str,
+    headers: Option<&HeaderMap>,
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     if let Some(rest) = trimmed_path.strip_prefix("/sessions/")
@@ -36,7 +40,7 @@ pub async fn handle(
     let rest = trimmed_path.strip_prefix("/live-surfaces/")?;
     if let Some(surface_id) = rest.strip_suffix("/ticket") {
         if !surface_id.is_empty() && !surface_id.contains('/') && *method == Method::POST {
-            return Some(handle_issue_ticket(surface_id, ctx).await);
+            return Some(handle_issue_ticket(surface_id, headers, ctx).await);
         }
         return None;
     }
@@ -144,8 +148,7 @@ async fn handle_list(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Full
     let list = ctx
         .state
         .live_surfaces
-        .list_surfaces(session_id, caller_can_control(ctx.actor))
-        .await;
+        .list_surfaces(session_id, caller_can_control(ctx.actor));
     json_response_opts(StatusCode::OK, &list, ctx.csp_host, ctx.skip_csp)
 }
 
@@ -185,7 +188,6 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
         .state
         .live_surfaces
         .create_surface(session_id, req, true)
-        .await
     {
         Ok(summary) => {
             json_response_opts(StatusCode::CREATED, &summary, ctx.csp_host, ctx.skip_csp)
@@ -202,7 +204,7 @@ async fn handle_get(surface_id: &str, ctx: &Batch3Context<'_>) -> Response<Full<
             "Invalid surface identifier",
         );
     }
-    let Some(slot) = ctx.state.live_surfaces.get_slot(surface_id).await else {
+    let Some(slot) = ctx.state.live_surfaces.get_slot(surface_id) else {
         return ctx.err(
             StatusCode::NOT_FOUND,
             "live_surface_not_found",
@@ -216,7 +218,7 @@ async fn handle_get(surface_id: &str, ctx: &Batch3Context<'_>) -> Response<Full<
             "Live surface not found",
         );
     }
-    let summary = slot.summary(caller_can_control(ctx.actor)).await;
+    let summary = slot.summary(caller_can_control(ctx.actor));
     json_response_opts(StatusCode::OK, &summary, ctx.csp_host, ctx.skip_csp)
 }
 
@@ -231,7 +233,7 @@ async fn handle_delete(surface_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
             "Invalid surface identifier",
         );
     }
-    let Some(slot) = ctx.state.live_surfaces.get_slot(surface_id).await else {
+    let Some(slot) = ctx.state.live_surfaces.get_slot(surface_id) else {
         return ctx.err(
             StatusCode::NOT_FOUND,
             "live_surface_not_found",
@@ -245,7 +247,7 @@ async fn handle_delete(surface_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
             "Live surface not found",
         );
     }
-    match ctx.state.live_surfaces.delete_surface(surface_id).await {
+    match ctx.state.live_surfaces.delete_surface(surface_id) {
         Ok(()) => json_response_opts(
             StatusCode::OK,
             &json!({ "deleted": true, "surfaceId": surface_id }),
@@ -256,7 +258,11 @@ async fn handle_delete(surface_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
     }
 }
 
-async fn handle_issue_ticket(surface_id: &str, ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+async fn handle_issue_ticket(
+    surface_id: &str,
+    headers: Option<&HeaderMap>,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
     if !is_valid_id(surface_id) {
         return ctx.err(
             StatusCode::BAD_REQUEST,
@@ -264,7 +270,7 @@ async fn handle_issue_ticket(surface_id: &str, ctx: &Batch3Context<'_>) -> Respo
             "Invalid surface identifier",
         );
     }
-    let Some(slot) = ctx.state.live_surfaces.get_slot(surface_id).await else {
+    let Some(slot) = ctx.state.live_surfaces.get_slot(surface_id) else {
         return ctx.err(
             StatusCode::NOT_FOUND,
             "live_surface_not_found",
@@ -278,7 +284,7 @@ async fn handle_issue_ticket(surface_id: &str, ctx: &Batch3Context<'_>) -> Respo
             "Live surface not found",
         );
     }
-    let mobile_session_id = if ctx.actor.starts_with("mobile:") {
+    let (mobile_session_id, mobile_bound_host) = if ctx.actor.starts_with("mobile:") {
         let Some(verified) = ctx
             .bearer_token
             .and_then(|token| ctx.b2.verify_cds_token(token))
@@ -289,27 +295,42 @@ async fn handle_issue_ticket(surface_id: &str, ctx: &Batch3Context<'_>) -> Respo
                 "Mobile session required.",
             );
         };
-        Some(verified.session_id)
+        (Some(verified.session_id), Some(verified.bound_host))
     } else {
-        None
+        (None, None)
     };
-    let bound_host = match ctx.ingress_mode {
-        IngressMode::TailscaleServe { host } => Some(host.clone()),
-        _ => None,
+    let binding = match ctx.ingress_mode {
+        IngressMode::TailscaleServe { host } => TicketBinding::TailscaleServe {
+            bound_host: host.clone(),
+        },
+        IngressMode::SshAttach { .. } => {
+            let Some(origin) = headers
+                .and_then(|h| h.get(ORIGIN))
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return ctx.err(
+                    StatusCode::FORBIDDEN,
+                    "forbidden_origin",
+                    "Origin is required for ssh-attach live surface ticket issuance.",
+                );
+            };
+            TicketBinding::SshAttach {
+                bound_origin: origin.to_owned(),
+            }
+        }
+        IngressMode::Local => TicketBinding::Local,
     };
     let can_control = caller_can_control(ctx.actor);
-    match ctx
-        .state
-        .live_surfaces
-        .issue_ticket(
-            surface_id,
-            ctx.actor,
-            can_control,
-            mobile_session_id,
-            bound_host,
-        )
-        .await
-    {
+    match ctx.state.live_surfaces.issue_ticket(
+        surface_id,
+        ctx.actor,
+        can_control,
+        mobile_session_id,
+        mobile_bound_host,
+        binding,
+    ) {
         Ok(ticket) => json_response_opts(StatusCode::OK, &ticket, ctx.csp_host, ctx.skip_csp),
         Err(err) => live_surface_error_response(err, ctx),
     }

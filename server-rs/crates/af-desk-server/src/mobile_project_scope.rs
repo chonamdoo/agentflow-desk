@@ -511,7 +511,7 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/live-surfaces/*",
         "/api/live-surfaces/surf-1",
-        MobileReadScopePolicy::ProjectScopedFilter,
+        MobileReadScopePolicy::ProjectScopedResource,
     ),
     route_policy(
         "/api/decision-metrics/summary",
