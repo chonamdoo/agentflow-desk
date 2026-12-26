@@ -100,7 +100,7 @@ internal fun SessionTodoSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "작업",
+                    text = "할 일",
                     style = MaterialTheme.typography.titleMedium,
                     color = tokens.fg,
                     modifier = Modifier.weight(1f).semantics { heading() },
@@ -110,7 +110,7 @@ internal fun SessionTodoSheet(
                         .size(AgentFlowSpacing.s8u)
                         .clip(RoundedCornerShape(AgentFlowRadius.md))
                         .clickable(role = Role.Button, onClick = dismissAction)
-                        .semantics { contentDescription = "작업 창 닫기" }
+                        .semantics { contentDescription = "할 일 창 닫기" }
                         .testTag("session_todo_close"),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -175,7 +175,7 @@ private fun SessionTodoContent(
     val liveCount = state.items.count { it.status != SessionWorkItemStatus.DROPPED_BY_USER }
     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(
-            text = "할 일 $doneCount/$liveCount",
+            text = "$doneCount/$liveCount",
             style = MaterialTheme.typography.titleSmall,
             color = tokens.fg,
             modifier = Modifier.weight(1f).semantics { heading() },
@@ -452,6 +452,13 @@ private fun SessionTodoDetail(
                     modifier = Modifier.weight(1f).testTag("session_todo_drop_${item.id}"),
                 )
             }
+        } else if (canEdit) {
+            SecondaryActionButton(
+                label = "다시 열기",
+                onClick = { onTransition(SessionWorkItemStatus.OPEN, null) },
+                enabled = !isMutating,
+                modifier = Modifier.fillMaxWidth().testTag("session_todo_reopen_${item.id}"),
+            )
         }
         TodoLinkButton(
             label = "이 항목 기록",

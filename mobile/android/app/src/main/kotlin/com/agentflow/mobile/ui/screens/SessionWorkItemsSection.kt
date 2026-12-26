@@ -90,7 +90,7 @@ internal fun SessionWorkItemsSection(
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
                 Text(
-                    text = "세션 작업 체크리스트",
+                    text = "할 일",
                     style = MaterialTheme.typography.titleSmall,
                     color = tokens.fg,
                 )
@@ -419,6 +419,13 @@ private fun SessionWorkItemRow(
                 }
             }
         } else {
+            if (canEdit) {
+                SecondaryActionButton(
+                    label = "다시 열기",
+                    onClick = { onTransition(SessionWorkItemStatus.OPEN, null) },
+                    modifier = Modifier.fillMaxWidth().testTag("work_item_reopen_${item.id}"),
+                )
+            }
             SecondaryActionButton(
                 label = "항목 이력",
                 onClick = onShowHistory,
