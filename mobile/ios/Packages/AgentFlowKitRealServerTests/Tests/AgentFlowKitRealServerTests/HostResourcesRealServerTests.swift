@@ -1,6 +1,7 @@
 #if os(macOS)
 @testable import AgentFlowData
 import AgentFlowDomain
+import AgentFlowFeatures
 import Darwin
 import Foundation
 import XCTest
@@ -78,6 +79,54 @@ final class HostResourcesRealServerTests: XCTestCase {
                 matchedServer,
                 "Expected temporary project server on port \(port) for project \(projectId); lastServers=\(lastServers)"
             )
+        }
+    }
+
+    func testRevokedDeviceTriggers401WhilePreservingDraftScopeAndWorkItemEvidenceDraft() async throws {
+        try await LiveDesk.run { desk in
+            let phone = try await desk.pair(.standard)
+            let workItemsRepo = WorkspaceClient(api: phone.api, profiles: phone.profiles).workItemsRepository()
+            let devicesRepo = LiveSurfaceRepository(
+                apiClient: phone.api,
+                profileStore: phone.profiles,
+                approvals: phone.repository()
+            )
+            let directory = try await devicesRepo.fetchDevices()
+            let currentDevice = try XCTUnwrap(directory.devices.first(where: \.isCurrent))
+
+            var conn = ConnectionState(activeProfile: phone.profile, pairedGeneration: 1)
+            let scopeBefore = HostDraftScope(conn)
+
+            let item = SessionWorkItem(
+                id: "wi-live-1",
+                sessionId: "sess-live-1",
+                title: "검증 항목",
+                assignee: "ops",
+                constraint: nil,
+                status: .open,
+                evidenceText: nil,
+                revision: 1,
+                createdAt: nil,
+                updatedAt: nil
+            )
+            let vm = SessionWorkItemsViewModel()
+            await vm.load(sessionId: "sess-live-1", hostId: phone.profile.id, authContextKey: "\(phone.profile.id):1:standard:1", preserveDrafts: false, repository: nil)
+            vm.items = [item]
+            vm.setEvidenceDraft("만료 직전 작성 초안", for: item.id)
+
+            _ = try await desk.call("DELETE", "/api/mobile/devices/\(currentDevice.id)")
+            do {
+                _ = try await workItemsRepo.fetchWorkItems(sessionId: "sess-live-1")
+                XCTFail("Expected 401 unauthorized after revoking mobile device")
+            } catch DomainError.unauthorized {
+                conn.requiresRepair = true
+            }
+
+            XCTAssertEqual(HostDraftScope(conn), scopeBefore)
+            XCTAssertFalse(SessionWorkItemsSectionView.canSubmitSheetAction(canMutate: true, isExpired: conn.requiresRepair, isMutating: false))
+            await vm.load(sessionId: "sess-live-1", hostId: phone.profile.id, authContextKey: "\(phone.profile.id):1:standard:0", preserveDrafts: conn.requiresRepair, repository: nil)
+            XCTAssertEqual(vm.items.count, 1)
+            XCTAssertEqual(vm.evidenceDraft(for: item), "만료 직전 작성 초안")
         }
     }
 

@@ -41,6 +41,8 @@ extension SearchHitHost {
                     hostId: connection.activeProfile?.id,
                     projectId: target.projectId,
                     workItemsAuthContextKey: "\(connection.activeProfile?.id ?? "offline"):\(connection.pairedGeneration):\(connection.activeProfile?.scope.rawValue ?? "none"):\(connection.shouldPollInForeground ? "1" : "0")",
+                    workItemsSheetScopeKey: HostDraftScope(connection).storageKey,
+                    workItemsIsExpired: connection.requiresRepair,
                     workItemsRepository: connection.workspace?.workItemsRepository(),
                     projectsStore: stores.projects,
                     connectionStore: stores.connection,

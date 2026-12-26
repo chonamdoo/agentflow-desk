@@ -289,7 +289,7 @@ public struct ProjectSessionView: View {
                     }
                 }
 
-                if workItemsRepository != nil {
+                if workItemsRepository != nil || workItemsIsExpired {
                     SessionWorkItemsSectionView(
                         sessionId: sessionId,
                         hostId: hostId,

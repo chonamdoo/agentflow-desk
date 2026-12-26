@@ -81,6 +81,7 @@ public final class SessionWorkItemsViewModel {
         sessionId: String,
         hostId: String?,
         authContextKey: String? = nil,
+        preserveDrafts: Bool = false,
         repository: (any SessionWorkItemsRepository)?
     ) async {
         let resolvedAuthKey = authContextKey ?? hostId ?? "offline"
@@ -90,9 +91,8 @@ public final class SessionWorkItemsViewModel {
         }
         loadGeneration &+= 1
         let gen = loadGeneration
-        let switchedContext = activeSessionId != sessionId
-            || activeHostId != hostId
-            || activeAuthContextKey != resolvedAuthKey
+        let switchedSessionOrHost = activeSessionId != sessionId || activeHostId != hostId
+        let switchedContext = switchedSessionOrHost || activeAuthContextKey != resolvedAuthKey
         activeSessionId = sessionId
         activeHostId = hostId
         activeAuthContextKey = resolvedAuthKey
@@ -100,13 +100,15 @@ public final class SessionWorkItemsViewModel {
             historyGeneration &+= 1
             mutationGeneration &+= 1
             needsReloadAfterMutation = false
-            items = []
-            historyEntries = []
             conflictNotice = nil
             isMutating = false
             pendingCreateFingerprint = nil
             pendingCreateIdempotencyKey = nil
-            evidenceDraftsByItemId = [:]
+            if switchedSessionOrHost || !preserveDrafts {
+                items = []
+                historyEntries = []
+                evidenceDraftsByItemId = [:]
+            }
         }
         errorMessage = nil
 
@@ -489,7 +491,7 @@ public struct SessionWorkItemsSectionView: View {
         self.sessionId = sessionId
         self.hostId = hostId
         self.authContextKey = nil
-        self.sheetScopeKey = ""
+        self.sheetScopeKey = nil
         self.isExpired = false
         self.canMutate = canMutate
         self.refreshTrigger = 0
@@ -622,6 +624,7 @@ public struct SessionWorkItemsSectionView: View {
                 sessionId: sessionId,
                 hostId: hostId,
                 authContextKey: resolvedAuthContextKey,
+                preserveDrafts: isExpired,
                 repository: repository
             )
         }

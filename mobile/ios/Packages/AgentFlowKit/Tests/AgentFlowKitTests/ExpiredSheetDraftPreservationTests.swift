@@ -191,5 +191,34 @@ final class ExpiredSheetDraftPreservationTests: XCTestCase {
         XCTAssertNil(router.projectDetailId)
         screen.close()
     }
+
+    @MainActor
+    func testWorkItemsViewModelPreservesItemsAndEvidenceDraftsOnAuthExpiryAndClearsOnHostSwitch() async {
+        let item = SessionWorkItem(
+            id: "wi-1",
+            sessionId: "sess-1",
+            title: "배포 점검",
+            assignee: "ops",
+            constraint: nil,
+            status: .open,
+            evidenceText: nil,
+            revision: 1,
+            createdAt: nil,
+            updatedAt: nil
+        )
+        let vm = SessionWorkItemsViewModel()
+        vm.items = [item]
+        await vm.load(sessionId: "sess-1", hostId: "h1", authContextKey: "h1:1:standard:1", preserveDrafts: false, repository: nil)
+        vm.items = [item]
+        vm.setEvidenceDraft("실측 로그 초안", for: "wi-1")
+
+        await vm.load(sessionId: "sess-1", hostId: "h1", authContextKey: "h1:1:standard:0", preserveDrafts: true, repository: nil)
+        XCTAssertEqual(vm.items.count, 1)
+        XCTAssertEqual(vm.evidenceDraft(for: item), "실측 로그 초안")
+
+        await vm.load(sessionId: "sess-1", hostId: "h2", authContextKey: "h2:2:standard:1", preserveDrafts: true, repository: nil)
+        XCTAssertTrue(vm.items.isEmpty)
+        XCTAssertEqual(vm.evidenceDraft(for: item), "")
+    }
     #endif
 }
