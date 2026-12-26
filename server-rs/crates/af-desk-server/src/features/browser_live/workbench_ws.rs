@@ -5,7 +5,7 @@ use futures_util::{SinkExt, StreamExt};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
@@ -178,6 +178,9 @@ pub async fn serve_workbench_browser_ws(
                         }
                     }
                     Err(RecvError::Lagged(_)) => {
+                        if !drain_lagged_broadcast(&mut rx) {
+                            break;
+                        }
                         if send_snapshot(ws, &slot, &mut viewer, false).await.is_err() {
                             break;
                         }
@@ -198,6 +201,16 @@ async fn send_initial_snapshot(
     viewer: &mut ViewerLoopState,
 ) -> Result<(), ()> {
     send_snapshot(ws, slot, viewer, true).await
+}
+
+fn drain_lagged_broadcast(rx: &mut tokio::sync::broadcast::Receiver<WorkbenchBroadcast>) -> bool {
+    loop {
+        match rx.try_recv() {
+            Ok(_) | Err(TryRecvError::Lagged(_)) => continue,
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Closed) => return false,
+        }
+    }
 }
 
 fn should_restart_screencast(
@@ -245,7 +258,12 @@ async fn send_snapshot(
             .ok()
             .flatten()
         } else if viewer.wants_watch && viewer.watching {
-            slot.recovery_frame(&cdp).await
+            if tabs.is_empty() {
+                slot.clear_latest_frame().await;
+                None
+            } else {
+                slot.recovery_frame(&cdp).await
+            }
         } else {
             None
         };
@@ -656,6 +674,8 @@ mod tests {
                 .await;
         }
         assert!(matches!(rx.recv().await, Err(RecvError::Lagged(_))));
+        assert!(drain_lagged_broadcast(&mut rx));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
 
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
         let mut server_ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
@@ -672,6 +692,16 @@ mod tests {
         assert_eq!(payload["type"], "frame");
         assert_eq!(payload["data"], "frame-70");
         assert_eq!(payload["tabId"], "tab-1");
+
+        slot.publish_frame(sample_frame("frame-71", "tab-1")).await;
+        match rx.recv().await.expect("next broadcast after recovery") {
+            WorkbenchBroadcast::Frame(next_frame) => {
+                assert_eq!(next_frame.data, "frame-71");
+                assert_eq!(next_frame.tab_id.as_deref(), Some("tab-1"));
+            }
+            other => panic!("expected frame-71, got {other:?}"),
+        }
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
 
         slot.clear_latest_frame().await;
         assert!(slot.latest_frame().await.is_none());

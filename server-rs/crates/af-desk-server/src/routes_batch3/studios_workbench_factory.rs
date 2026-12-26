@@ -1013,25 +1013,19 @@ async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-struct AbortHandleOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
-
-impl<T> Drop for AbortHandleOnDrop<T> {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
-}
-
 async fn run_git_readonly_capped(
     workdir: &Path,
     args: &[&str],
+    envs: &[(&str, &str)],
     max_stdout_bytes: usize,
 ) -> Result<CappedGitOutput, String> {
     let mut cmd = crate::git_env::git_tokio_command();
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
-    cmd.env("GIT_OPTIONAL_LOCKS", "0")
-        .args(args)
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.args(args)
         .current_dir(workdir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1045,7 +1039,7 @@ async fn run_git_readonly_capped(
     let child_pid = child.id();
     let mut stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let mut stderr_guard = AbortHandleOnDrop(Some(tokio::spawn(async move {
+    let mut stderr_guard = AbortOnDrop(Some(tokio::spawn(async move {
         if let Some(mut pipe) = stderr {
             read_pipe_capped(&mut pipe, MAX_GIT_STDERR_BYTES)
                 .await
@@ -1062,26 +1056,25 @@ async fn run_git_readonly_capped(
             (Vec::new(), false)
         };
         drop(stdout.take());
-        if stdout_truncated {
+        let success = if stdout_truncated {
             reap_git_child_on_timeout(&mut child, child_pid).await;
-            return Ok::<(bool, Vec<u8>, bool), std::io::Error>((true, out_buf, true));
-        }
-        let status = child.wait().await?;
-        Ok((status.success(), out_buf, false))
+            true
+        } else {
+            child.wait().await?.success()
+        };
+        let err_buf = match stderr_guard.0.take() {
+            Some(handle) => handle.await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        Ok::<CappedGitOutput, std::io::Error>(CappedGitOutput {
+            success,
+            stdout: out_buf,
+            stderr: err_buf,
+            truncated: stdout_truncated,
+        })
     };
     match tokio::time::timeout(GIT_COMMAND_TIMEOUT, wait_and_read).await {
-        Ok(Ok((success, out_buf, truncated))) => {
-            let err_buf = match stderr_guard.0.take() {
-                Some(handle) => handle.await.unwrap_or_default(),
-                None => Vec::new(),
-            };
-            Ok(CappedGitOutput {
-                success,
-                stdout: out_buf,
-                stderr: err_buf,
-                truncated,
-            })
-        }
+        Ok(Ok(output)) => Ok(output),
         Ok(Err(e)) => {
             drop(stderr_guard);
             Err(format!("Failed running git: {e}"))
@@ -1117,7 +1110,25 @@ async fn snapshot_compare_tree(top: &Path, session_id: &str) -> Result<(String, 
         run_git_readonly(top, &["rev-parse", "--verify", "HEAD"]).await,
         Ok(o) if o.status.success()
     );
-    if has_head {
+    let real_index = run_git_readonly(top, &["rev-parse", "--git-path", "index"])
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let p = PathBuf::from(raw);
+            if p.is_relative() { top.join(p) } else { p }
+        });
+    let copied_real_index = if let Some(ref src) = real_index
+        && std::fs::symlink_metadata(src).is_ok_and(|meta| meta.file_type().is_file())
+    {
+        std::fs::copy(src, &idx).map_err(|e| format!("Failed to copy git index: {e}"))?;
+        true
+    } else {
+        false
+    };
+    if !copied_real_index && has_head {
         let read =
             crate::git_checkpoint::run_isolated_git_env(top, &["read-tree", "HEAD"], &envs, None)
                 .await?;
@@ -1127,6 +1138,8 @@ async fn snapshot_compare_tree(top: &Path, session_id: &str) -> Result<(String, 
                 String::from_utf8_lossy(&read.stderr).trim()
             ));
         }
+    }
+    if copied_real_index || has_head {
         let add_tracked = crate::git_checkpoint::run_isolated_git_env(
             top,
             &["add", "-u", "--", "."],
@@ -1144,6 +1157,7 @@ async fn snapshot_compare_tree(top: &Path, session_id: &str) -> Result<(String, 
     let ls_out = run_git_readonly_capped(
         top,
         &["ls-files", "--others", "--exclude-standard", "-z"],
+        &envs,
         MAX_COMPARE_NUMSTAT_BYTES,
     )
     .await?;
@@ -3338,6 +3352,7 @@ async fn handle_workbench(
                                 tree,
                                 "--",
                             ],
+                            &[],
                             MAX_COMPARE_DIFF_BYTES,
                         )
                         .await
@@ -3453,6 +3468,7 @@ async fn handle_workbench(
                             tree,
                             "--",
                         ],
+                        &[],
                         MAX_COMPARE_NUMSTAT_BYTES,
                     )
                     .await
@@ -3563,9 +3579,9 @@ async fn handle_workbench(
     }
 }
 
-struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
 
-impl Drop for AbortOnDrop {
+impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         if let Some(handle) = self.0.take() {
             handle.abort();
@@ -6304,7 +6320,8 @@ mod workbench_conflict_commit_tests {
         };
         run_git(&["init"]);
         fs::write(repo.join("tracked.txt"), "seed\n").expect("write tracked");
-        run_git(&["add", "tracked.txt"]);
+        fs::write(repo.join("old_mv.txt"), "rename-body\n").expect("write old_mv");
+        run_git(&["add", "tracked.txt", "old_mv.txt"]);
         run_git(&["commit", "-m", "seed"]);
         let sha_s1 = run_git(&["rev-parse", "HEAD"]).trim().to_string();
         run_git(&["update-ref", "refs/codeden/checkpoints/s1/0", &sha_s1]);
@@ -6312,7 +6329,8 @@ mod workbench_conflict_commit_tests {
         let (proj, _) = db
             .create_project(&serde_json::json!({
                 "name": "proj-cap",
-                "path": repo.display().to_string()
+                "path": repo.display().to_string(),
+                "noCommentPolicy": true
             }))
             .expect("create proj");
         let (s1, _) = db
@@ -6382,6 +6400,13 @@ mod workbench_conflict_commit_tests {
         for idx in 0..(MAX_UNTRACKED_DIFF_FILES + 5) {
             fs::write(repo.join(format!("u_{idx:02}.txt")), "small\n").expect("write small");
         }
+        fs::write(
+            repo.join("staged_new.rs"),
+            "// staged comment\nfn staged() {}\n",
+        )
+        .expect("write staged_new");
+        run_git(&["add", "staged_new.rs"]);
+        run_git(&["mv", "old_mv.txt", "new_mv.txt"]);
         let resp = try_handle_batch3(&Method::POST, &route, &ctx)
             .await
             .expect("compare untracked cap");
@@ -6398,7 +6423,34 @@ mod workbench_conflict_commit_tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["truncated"], true, "{body}");
         let files = body["files"].as_array().expect("files array");
-        assert!(files.len() <= MAX_UNTRACKED_DIFF_FILES, "{}", files.len());
+        assert!(
+            files
+                .iter()
+                .any(|f| f["path"] == "staged_new.rs" && f["change"] == "add"),
+            "{files:?}"
+        );
+        assert!(
+            files
+                .iter()
+                .any(|f| f["path"] == "new_mv.txt" && f["change"] == "rename"),
+            "{files:?}"
+        );
+        assert_eq!(body["commentPolicy"]["checked"], true, "{body}");
+        let violations = body["commentPolicy"]["violations"]
+            .as_array()
+            .expect("violations array");
+        assert!(
+            violations.iter().any(|v| v["file"] == "staged_new.rs"),
+            "{violations:?}"
+        );
+        let untracked_count = files
+            .iter()
+            .filter(|f| f["path"].as_str().is_some_and(|p| p.starts_with("u_")))
+            .count();
+        assert!(
+            untracked_count <= MAX_UNTRACKED_DIFF_FILES,
+            "{untracked_count}"
+        );
         assert!(
             !files.iter().any(|f| f["path"] == "oversized.txt"),
             "{files:?}"

@@ -1137,6 +1137,9 @@ impl LiveBrowserManager {
                         let _ = tx.send(WorkbenchBroadcast::Dialogs { dialogs, closed });
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !drain_lagged_cdp(&mut rx) {
+                            break;
+                        }
                         if let Some(cdp) = relay_cdp.upgrade() {
                             let tabs = cdp.list_tabs().await;
                             let dialogs = cdp.list_dialogs().await;
@@ -1172,13 +1175,13 @@ impl LiveBrowserManager {
                 process.stop().await;
                 return Ok(existing_tabs);
             }
+            slot.clear_latest_frame().await;
             *running = Some(WorkbenchSessionInner {
                 process,
                 cdp,
                 relay_task,
             });
         }
-        slot.clear_latest_frame().await;
         let _ = slot.broadcast.send(WorkbenchBroadcast::State {
             open: true,
             tabs: tabs.clone(),
@@ -1436,6 +1439,16 @@ pub(crate) fn is_safe_browser_id(raw: &str) -> bool {
         && raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn drain_lagged_cdp(rx: &mut broadcast::Receiver<CdpEvent>) -> bool {
+    loop {
+        match rx.try_recv() {
+            Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(broadcast::error::TryRecvError::Empty) => return true,
+            Err(broadcast::error::TryRecvError::Closed) => return false,
+        }
+    }
 }
 
 fn has_url_scheme(raw: &str) -> bool {
