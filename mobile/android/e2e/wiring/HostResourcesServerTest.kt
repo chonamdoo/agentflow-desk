@@ -7,6 +7,9 @@ import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import com.agentflow.mobile.data.repository.HostResourcesStore
+import com.agentflow.mobile.data.repository.PushRegistrationRepositoryImpl
+import com.agentflow.mobile.domain.repository.PushQuietHours
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import java.io.File
 import java.net.ServerSocket
 import java.net.Socket
@@ -98,5 +101,54 @@ class HostResourcesServerTest : WiringServerCase() {
             serverProcess.destroyForcibly()
             serverProcess.waitFor()
         }
+    }
+
+    @Test
+    fun pushTokenRoundTripsQuietHoursAndUnauthenticatedReturns401() {
+        val paired = exchange(MobileScope.MOBILE_STANDARD)
+        val deviceId = paired.text("sessionId")
+        val token = paired.text("sessionToken")
+        val device = Device(token, MobileScope.MOBILE_STANDARD.wire)
+        val hosts = InMemoryHostRepository(listOf(device.host), token)
+        val registry = ActiveHostRegistry().apply {
+            update(device.host.baseUrl, token, device.host.id, device.host.pairedAtEpochMs)
+        }
+        val http = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+        val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(http, json))
+        val repo = PushRegistrationRepositoryImpl(hosts, api, registry)
+
+        val first = runBlocking {
+            repo.registerFcmToken(
+                token = "fcm-real-server-token-1",
+                quietHours = PushQuietHours(
+                    enabled = true,
+                    start = "23:15",
+                    end = "06:45",
+                    timezone = "Asia/Seoul",
+                ),
+            )
+        }
+        assertTrue(first.isSuccess)
+
+        val second = runBlocking {
+            repo.registerFcmToken(
+                token = "fcm-real-server-token-1",
+                quietHours = PushQuietHours(
+                    enabled = false,
+                    start = "22:00",
+                    end = "07:00",
+                    timezone = "America/New_York",
+                ),
+            )
+        }
+        assertTrue(second.isSuccess)
+
+        val removed = runBlocking { repo.remove() }
+        assertTrue(removed.isSuccess)
+
+        call("DELETE", "/api/mobile/devices/$deviceId")
+        val unauth = runBlocking { repo.registerFcmToken("fcm-real-server-token-1") }
+        assertTrue(unauth.isFailure)
+        assertTrue(unauth.exceptionOrNull() is UnauthorizedSessionException)
     }
 }

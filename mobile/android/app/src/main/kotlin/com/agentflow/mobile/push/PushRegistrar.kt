@@ -81,12 +81,10 @@ class PushRegistrar internal constructor(
     suspend fun unregister(): Result<Unit>? {
         if (!enabled) return null
         return syncMutex.withLock {
+            lastSyncedKey = null
             val result = repository.remove()
             val failure = result.exceptionOrNull()
             if (failure is CancellationException) throw failure
-            if (result.isSuccess) {
-                lastSyncedKey = null
-            }
             result
         }
     }
@@ -115,6 +113,7 @@ class PushRegistrar internal constructor(
             quietHours.timezone,
         )
         if (lastSyncedKey == syncKey) return null
+        lastSyncedKey = null
         val result = repository.registerFcmToken(token = token, quietHours = quietHours)
         val failure = result.exceptionOrNull()
         if (failure is CancellationException) throw failure

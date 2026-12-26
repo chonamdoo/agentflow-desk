@@ -523,10 +523,13 @@ interface AgentFlowApiService {
     @POST("/api/mobile/push-token")
     suspend fun registerPushToken(
         @Body request: PushTokenRequestDto,
+        @Tag binding: HostBinding? = null,
     ): Response<PushTokenResponseDto>
 
     @DELETE("/api/mobile/push-token")
-    suspend fun removePushToken(): Response<PushTokenRemovedDto>
+    suspend fun removePushToken(
+        @Tag binding: HostBinding? = null,
+    ): Response<PushTokenRemovedDto>
 
     /** Bytes of the first image artifact (or `artifactId`); the server checks size and sha256 before sending. */
     @GET("/api/qa-evidence/{evidenceId}/image")

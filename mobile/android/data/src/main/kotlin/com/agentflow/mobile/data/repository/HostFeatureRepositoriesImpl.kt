@@ -315,13 +315,25 @@ class DeviceRepositoryImpl @Inject constructor(
 class PushRegistrationRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val api: AgentFlowApiService,
+    private val registry: ActiveHostRegistry?,
 ) : PushRegistrationRepository {
+    constructor(hostRepository: HostConnectionRepository, api: AgentFlowApiService) :
+        this(hostRepository, api, null)
+
+    private fun requireBinding(): HostBinding? {
+        val host = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        val reg = registry ?: return null
+        val endpoint = reg.snapshot()?.takeIf {
+            it.hostId == host.id && it.baseUrl == host.baseUrl && it.pairedAtEpochMs == host.pairedAtEpochMs
+        }
+        return endpoint?.binding ?: throw HostNotConnectedException()
+    }
 
     override suspend fun registerFcmToken(
         token: String,
         quietHours: PushQuietHours?,
     ): Result<Boolean> = runCatching {
-        hostRepository.requireActiveHost()
+        val binding = requireBinding()
         val response = api.registerPushToken(
             PushTokenRequestDto(
                 platform = "fcm",
@@ -335,7 +347,9 @@ class PushRegistrationRepositoryImpl @Inject constructor(
                     )
                 },
             ),
+            binding,
         )
+        if (response.code() == 401) throw UnauthorizedSessionException()
         val body = response.body()
         if (!response.isSuccessful || body?.registered != true) {
             throw IllegalStateException("푸시 토큰 등록 실패 (HTTP ${response.code()})")
@@ -344,8 +358,9 @@ class PushRegistrationRepositoryImpl @Inject constructor(
     }
 
     override suspend fun remove(): Result<Unit> = runCatching {
-        hostRepository.requireActiveHost()
-        val response = api.removePushToken()
+        val binding = requireBinding()
+        val response = api.removePushToken(binding)
+        if (response.code() == 401) throw UnauthorizedSessionException()
         if (!response.isSuccessful) throw IllegalStateException("푸시 토큰 삭제 실패 (HTTP ${response.code()})")
     }
 }

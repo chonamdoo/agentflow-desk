@@ -864,7 +864,7 @@ class HostFeatureRepositoriesTest {
     fun pushRegistrationSendsAnFcmTokenAndReportsWhetherTheServerCanPush() = runTest {
         var sent: PushTokenRequestDto? = null
         val api = object : StubApiService() {
-            override suspend fun registerPushToken(request: PushTokenRequestDto): Response<PushTokenResponseDto> {
+            override suspend fun registerPushToken(request: PushTokenRequestDto, binding: HostBinding?): Response<PushTokenResponseDto> {
                 sent = request
                 return Response.success(PushTokenResponseDto(registered = true, platform = "fcm", serverPushEnabled = false))
             }
