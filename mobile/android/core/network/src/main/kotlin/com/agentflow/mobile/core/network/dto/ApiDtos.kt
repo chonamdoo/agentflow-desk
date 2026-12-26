@@ -383,6 +383,7 @@ data class SessionDetailResponseDto(
     val threads: List<SessionThreadDto> = emptyList(),
     val turns: List<SessionTurnDto> = emptyList(),
     val queuedMessages: List<QueuedMessageDto> = emptyList(),
+    val activeTodoPlan: JsonElement? = null,
 )
 
 @Serializable
@@ -569,12 +570,19 @@ data class CompactionSettingsDto(
 )
 
 @Serializable
+data class FollowupsSettingsDto(
+    val enabled: Boolean = true,
+    val sendOnClick: Boolean = false,
+)
+
+@Serializable
 data class DeskSettingsDto(
     val providers: ProvidersSettingsDto = ProvidersSettingsDto(),
     val mobile: MobileSettingsDto = MobileSettingsDto(),
     val responseStyle: ResponseStyleSettingsDto? = null,
     val compaction: CompactionSettingsDto? = null,
     val autoCompactThresholdPercent: Int? = null,
+    val followups: FollowupsSettingsDto = FollowupsSettingsDto(),
 )
 
 @Serializable

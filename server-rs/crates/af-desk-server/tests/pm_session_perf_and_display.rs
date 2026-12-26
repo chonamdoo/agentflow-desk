@@ -1697,3 +1697,44 @@ async fn schedules_parse_and_calendar_deep_drill_http_contract() {
     );
     assert!(patched["routine"]["daysOfWeek"].is_null());
 }
+
+#[tokio::test]
+async fn schedules_parse_reads_day_lists_and_refuses_what_cannot_repeat() {
+    let harness = TestHarness::start("schedule-parse-cycle", "#!/bin/sh\nexit 0\n").await;
+
+    let (status, parsed) = harness
+        .req(
+            Method::POST,
+            "/api/schedules/parse",
+            Some(json!({ "text": "매주 월수금 7시 운동", "tzOffsetMinutes": 540 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{parsed}");
+    assert_eq!(parsed["scheduleMode"].as_str(), Some("weekly"), "{parsed}");
+    assert_eq!(parsed["cron"].as_str(), Some("0 7 * * 1,3,5"), "{parsed}");
+
+    for (text, reason) in [
+        ("내일 오후 3시에 회의 준비", "한 번만"),
+        ("격주 월요일 10시 정리", "격주"),
+    ] {
+        let (status, body) = harness
+            .req(
+                Method::POST,
+                "/api/schedules/parse",
+                Some(json!({ "text": text, "tzOffsetMinutes": 540 })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}: {body}");
+        assert_eq!(
+            body["error"]["code"].as_str(),
+            Some("invalid_schedule_text"),
+            "{text}: {body}"
+        );
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(reason)),
+            "{text}: {body}"
+        );
+    }
+}

@@ -698,6 +698,87 @@ fn resolve_strict_dir_under(
     }
 }
 
+fn merge_legacy_board_snapshot(
+    mut snapshot: Value,
+    bots: Vec<Value>,
+    approvals: Vec<Value>,
+    global_estop: bool,
+) -> Value {
+    let summaries: HashMap<String, Value> = snapshot
+        .get("bots")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let bot_id = entry.get("botId").and_then(Value::as_str)?;
+            Some((bot_id.to_string(), entry.clone()))
+        })
+        .collect();
+    let merged_bots: Vec<Value> = bots
+        .into_iter()
+        .map(|mut bot| {
+            if let Some(obj) = bot.as_object_mut() {
+                let bot_id = obj
+                    .get("botId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let summary = summaries.get(&bot_id);
+                let display_name = obj
+                    .get("displayName")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        summary
+                            .and_then(|s| s.get("displayName"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_else(|| bot_id.clone());
+                obj.insert("displayName".to_string(), Value::String(display_name));
+                obj.insert(
+                    "workingCount".to_string(),
+                    summary
+                        .and_then(|s| s.get("workingCount"))
+                        .cloned()
+                        .unwrap_or_else(|| json!(0)),
+                );
+                obj.insert(
+                    "needsYouCount".to_string(),
+                    summary
+                        .and_then(|s| s.get("needsYouCount"))
+                        .cloned()
+                        .unwrap_or_else(|| json!(0)),
+                );
+                obj.insert(
+                    "activeRing".to_string(),
+                    summary
+                        .and_then(|s| s.get("activeRing"))
+                        .cloned()
+                        .unwrap_or(Value::Bool(false)),
+                );
+                let bot_estopped = obj.get("state").and_then(Value::as_str) == Some("estopped");
+                obj.insert(
+                    "estopped".to_string(),
+                    summary
+                        .and_then(|s| s.get("estopped"))
+                        .cloned()
+                        .unwrap_or(Value::Bool(global_estop || bot_estopped)),
+                );
+            }
+            bot
+        })
+        .collect();
+    if let Some(obj) = snapshot.as_object_mut() {
+        obj.insert("items".to_string(), Value::Array(merged_bots.clone()));
+        obj.insert("bots".to_string(), Value::Array(merged_bots));
+        obj.insert("approvals".to_string(), Value::Array(approvals));
+    }
+    snapshot
+}
+
 fn json_strings_clean(val: &Value) -> bool {
     match val {
         Value::String(s) => af_redact::inspect_text_clean(s).is_ok(),
@@ -4891,9 +4972,35 @@ pub async fn handle(
             });
         }
         (&Method::GET, "/board") => {
+            let strict_snapshot = match q.get("view") {
+                None => false,
+                Some(view) if view == "snapshot" => true,
+                Some(_) => {
+                    return Some(ctx.err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_view",
+                        "view must be 'snapshot'",
+                    ));
+                }
+            };
+            let query = match af_desk_db::work_board::WorkBoardQuery::from_params(&q) {
+                Ok(query) => query,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
             let direct_api = Arc::clone(&ctx.state.bot.direct_api);
             let scope = crate::routes_batch3::request_read_scope(ctx);
+            let state = Arc::clone(ctx.state);
             let res = run_db(ctx.db, move |db| {
+                let aliases = scope.aliases_in(db)?;
+                let snapshot = db.work_board_snapshot(
+                    &query,
+                    state.work_board_epoch,
+                    &state.work_board_seq,
+                    |project_id| scope.allows_or_projectless(Some(project_id), &aliases),
+                )?;
+                if strict_snapshot {
+                    return Ok(snapshot);
+                }
                 let mut bots = db.list_bots()?;
                 crate::mobile_project_scope::retain_rows_in_scope(db, &scope, &mut bots)?;
                 let bots =
@@ -4903,7 +5010,13 @@ pub async fn handle(
                     &scope,
                     db.list_bot_approvals_in_projects(None, scope.allowed_in(db)?.as_deref())?,
                 )?;
-                Ok(json!({ "items": bots, "bots": bots, "approvals": approvals }))
+                let global_estop = db.get_estop()?.0;
+                Ok(merge_legacy_board_snapshot(
+                    snapshot,
+                    bots,
+                    approvals,
+                    global_estop,
+                ))
             })
             .await;
             return Some(match res {
@@ -9262,5 +9375,37 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn merge_legacy_board_snapshot_preserves_estop_fallback_when_summary_missing() {
+        let snapshot = json!({
+            "kind": "snapshot",
+            "bots": [{
+                "botId": "existing",
+                "displayName": "Existing",
+                "workingCount": 1,
+                "needsYouCount": 0,
+                "activeRing": true,
+                "estopped": true
+            }]
+        });
+        let bots = vec![
+            json!({ "botId": "existing", "displayName": "Existing", "state": "active" }),
+            json!({ "botId": "new-active", "displayName": "New Active", "state": "active" }),
+            json!({ "botId": "new-estopped", "displayName": "New Estopped", "state": "estopped" }),
+        ];
+
+        let global_on = merge_legacy_board_snapshot(snapshot.clone(), bots.clone(), vec![], true);
+        let on_bots = global_on["bots"].as_array().expect("bots");
+        assert_eq!(on_bots[0]["estopped"], true);
+        assert_eq!(on_bots[1]["estopped"], true);
+        assert_eq!(on_bots[2]["estopped"], true);
+
+        let global_off = merge_legacy_board_snapshot(snapshot, bots, vec![], false);
+        let off_bots = global_off["bots"].as_array().expect("bots");
+        assert_eq!(off_bots[0]["estopped"], true);
+        assert_eq!(off_bots[1]["estopped"], false);
+        assert_eq!(off_bots[2]["estopped"], true);
     }
 }
