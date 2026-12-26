@@ -178,6 +178,7 @@ pub struct Batch2State {
     pub secrets_lock: Mutex<()>,
     pub direct_api_lock: Arc<tokio::sync::Mutex<()>>,
     pub direct_api: Arc<crate::direct_api::DirectApiRuntimeState>,
+    pub mcp_install_lock: Arc<tokio::sync::Mutex<()>>,
     pub mcp_install_intents: crate::mcp_marketplace_runtime::McpInstallIntentStore,
     pub mcp_remote_catalog: crate::mcp_marketplace_runtime::McpRemoteCatalogCache,
     pub claude_sdk: Mutex<ClaudeSdkRuntimeState>,
