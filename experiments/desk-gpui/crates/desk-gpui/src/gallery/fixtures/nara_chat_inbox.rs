@@ -11,8 +11,9 @@ use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::theme::{ThemePalette, border, nara_layout, radius, space, type_scale};
 use crate::ui_components::nara::{
     NaraAskCard, NaraAutonomyLevel, NaraDisplayLang, NaraHead, NaraInputBar, NaraMessage, NaraNote,
-    NaraRunLine, NaraStalledReason, PartState, humanize_stalled_reason, nara_action_button,
-    nara_ask, nara_head, nara_input, nara_msg, nara_note_with_actions, nara_run,
+    NaraRunLine, NaraSentItem, NaraSentRow, NaraSentStatus, NaraSiftCard, NaraStalledReason,
+    PartState, humanize_stalled_reason, nara_action_button, nara_ask, nara_head, nara_input,
+    nara_msg, nara_note_with_actions, nara_run, nara_sent_with_actions, nara_sift_with_actions,
 };
 use crate::working_card::{
     AUTH_REQUIRED_ERROR_CODE, WorkingCardCallbacks, WorkingCardData, WorkingDetails,
@@ -25,6 +26,7 @@ const CHAT_SOURCES: &[&str] = &[
     "thread_pane.rs",
     "working_card.rs",
 ];
+const INBOX_SOURCES: &[&str] = &["desk-ui-kit/src/nara/work_parts.rs", "inbox_pane.rs"];
 const LONG_TITLE: &str =
     "긴대화제목-변경파일검토와권한안내및이전오류사유표시를확인하는테스트항목입니다";
 
@@ -35,6 +37,15 @@ pub const CHAT_ENTRIES: &[GalleryEntry] = gallery_entries!(NaraChat, CHAT_SOURCE
     "long-text", LongText, chat_long_text, || sv(&[LONG_TITLE, "전체 허용"]), None;
     "blocked", Blocked, chat_blocked, || sv(&["프로바이더 로그인이 만료되었습니다.", "다시 로그인", "멈춘 이유: 진행이 없어서 멈췄어요. 다음에 할 일: 컴퓨터에서 작업을 확인한 뒤 다시 붙이기를 눌러 주세요.", "닫기"]), None;
     "busy", Busy, chat_busy, || sv(&["멈추기", "Nara · 테스트 실행 중"]), None;
+);
+
+pub const INBOX_ENTRIES: &[GalleryEntry] = gallery_entries!(NaraInbox, INBOX_SOURCES;
+    "typical", Typical, inbox_typical, || sv(&["모아 정하기", "남은 3", "보낸 것", "거둬들이기"]), None;
+    "empty", Empty, inbox_empty, || sv(&["정할 항목이 없어요.", "아직 보낸 것이 없어요."]), None;
+    "dense", Dense, inbox_dense, || sv(&["추측 · 유사한 승인 요청 3건을 묶었습니다.", "먼저 확인", "다시 보내기", "기획 팀 · 14:00 · 거둬들임"]), None;
+    "long-text", LongText, inbox_long_text, || sv(&[LONG_TITLE, "모아 정하기"]), None;
+    "blocked", Blocked, inbox_blocked, || sv(&["추측 · 진행이 없어서 멈췄어요. 다음에 할 일: 컴퓨터에서 작업을 확인한 뒤 다시 붙이기를 눌러 주세요.", "전송 결과를 알 수 없어 다시 보내기를 숨겼습니다."]), None;
+    "busy", Busy, inbox_busy, || sv(&["배포 채널 · 방금 · 보내는 중", "모아 정하기"]), None;
 );
 
 fn render_autonomy_strip(palette: &ThemePalette) -> gpui::Div {
@@ -396,4 +407,202 @@ fn chat_blocked(fx: &mut FixtureCx) -> GalleryView {
 
 fn chat_busy(fx: &mut FixtureCx) -> GalleryView {
     build_chat_view(fx, PartState::Running, "실행 중", false, false, false)
+}
+
+fn sample_sent_items() -> Vec<NaraSentItem> {
+    vec![
+        NaraSentItem {
+            id: "sent-1".into(),
+            recipient: "운영 채널".into(),
+            summary: "배포 전 점검 요약 전달".into(),
+            sent_at: "14:10".into(),
+            status: NaraSentStatus::Sent,
+            blocked_reason: None,
+        },
+        NaraSentItem {
+            id: "sent-2".into(),
+            recipient: "리뷰 팀".into(),
+            summary: "수정 내역 확인 요청".into(),
+            sent_at: "14:12".into(),
+            status: NaraSentStatus::Failed,
+            blocked_reason: None,
+        },
+        NaraSentItem {
+            id: "sent-3".into(),
+            recipient: "알림 채널".into(),
+            summary: "상태 보고서 전송".into(),
+            sent_at: "14:14".into(),
+            status: NaraSentStatus::Unknown,
+            blocked_reason: Some("전송 결과를 알 수 없어 다시 보내기를 숨겼습니다.".into()),
+        },
+        NaraSentItem {
+            id: "sent-4".into(),
+            recipient: "기획 팀".into(),
+            summary: "초안 링크 공유".into(),
+            sent_at: "14:00".into(),
+            status: NaraSentStatus::Recalled,
+            blocked_reason: Some("이미 거둬들인 항목입니다.".into()),
+        },
+    ]
+}
+
+fn build_inbox_view(
+    fx: &mut FixtureCx,
+    state: PartState,
+    title: &'static str,
+    dense: bool,
+    blocked: bool,
+) -> GalleryView {
+    let palette = ThemePalette::for_mode(fx.theme);
+    let theme = fx.theme;
+    let scroll = ScrollHandle::new();
+    Box::new(move || {
+        let mut root = card_panel(palette, "확인함").gap(px(space::S3U));
+        root = root.child(nara_head(
+            NaraHead {
+                title: "모아 정하기".into(),
+                actions: vec!["보낸 것".into()],
+                has_more: false,
+                state,
+                show_brand: false,
+                left_inset_px: nara_layout::ZERO_PX,
+            },
+            palette,
+        ));
+
+        if state == PartState::Empty {
+            root = root
+                .child(
+                    div()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .text_color(rgb(palette.fg3))
+                        .child("정할 항목이 없어요."),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .text_color(rgb(palette.fg3))
+                        .child("아직 보낸 것이 없어요."),
+                );
+            return centered_scroll("gallery-nara-inbox", &scroll, theme, root);
+        }
+
+        let sift_reason = if blocked {
+            humanize_stalled_reason("attach_stalled", NaraDisplayLang::Ko)
+        } else {
+            "유사한 승인 요청 3건을 묶었습니다.".to_string()
+        };
+        let sift_actions = (!blocked).then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::S2U))
+                .child(
+                    nara_action_button("gallery-sift-confirm", "승인", true, false, palette)
+                        .cursor_pointer()
+                        .on_click(|_, window, _| {
+                            window.refresh();
+                        }),
+                )
+                .child(
+                    nara_action_button("gallery-sift-hold", "보류", false, false, palette)
+                        .cursor_pointer()
+                        .on_click(|_, window, _| {
+                            window.refresh();
+                        }),
+                )
+                .into_any_element()
+        });
+        root = root.child(nara_sift_with_actions(
+            NaraSiftCard {
+                title: title.into(),
+                reason: sift_reason,
+                remaining: 3,
+                ai_guess: dense,
+                state,
+                lang: NaraDisplayLang::Ko,
+            },
+            false,
+            sift_actions,
+            palette,
+        ));
+
+        let sent_section = div().w_full().flex().flex_col().gap(px(space::S2U)).child(
+            div()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg2))
+                .child("보낸 것"),
+        );
+
+        let mut sent_col = sent_section;
+        let items: Vec<NaraSentItem> = if state == PartState::Running {
+            vec![NaraSentItem {
+                id: "sent-busy".into(),
+                recipient: "배포 채널".into(),
+                summary: "변경 내역 전송 중".into(),
+                sent_at: "방금".into(),
+                status: NaraSentStatus::Sending,
+                blocked_reason: None,
+            }]
+        } else if dense || blocked {
+            sample_sent_items()
+        } else {
+            sample_sent_items().into_iter().take(1).collect()
+        };
+
+        for (ix, item) in items.into_iter().enumerate() {
+            let action = item.status.action_label(NaraDisplayLang::Ko).map(|label| {
+                nara_action_button(("gallery-sent-act", ix), label, false, false, palette)
+                    .cursor_pointer()
+                    .on_click(|_, window, _| {
+                        window.refresh();
+                    })
+                    .into_any_element()
+            });
+            sent_col = sent_col.child(nara_sent_with_actions(
+                NaraSentRow {
+                    recipient: format!("{} · {}", item.recipient, item.sent_at),
+                    summary: item.summary,
+                    delivery_status: item.status.label(NaraDisplayLang::Ko).into(),
+                    action_label: String::new(),
+                    state,
+                },
+                item.blocked_reason,
+                false,
+                action,
+                palette,
+            ));
+        }
+
+        root = root.child(sent_col);
+        centered_scroll("gallery-nara-inbox", &scroll, theme, root)
+    })
+}
+
+fn inbox_typical(fx: &mut FixtureCx) -> GalleryView {
+    build_inbox_view(fx, PartState::Waiting, "변경 사항 승인", false, false)
+}
+
+fn inbox_empty(fx: &mut FixtureCx) -> GalleryView {
+    build_inbox_view(fx, PartState::Empty, "비어 있음", false, false)
+}
+
+fn inbox_dense(fx: &mut FixtureCx) -> GalleryView {
+    build_inbox_view(fx, PartState::Waiting, "일괄 검토", true, false)
+}
+
+fn inbox_long_text(fx: &mut FixtureCx) -> GalleryView {
+    build_inbox_view(fx, PartState::Waiting, LONG_TITLE, false, false)
+}
+
+fn inbox_blocked(fx: &mut FixtureCx) -> GalleryView {
+    build_inbox_view(fx, PartState::Offline, "연결 멈춤", true, true)
+}
+
+fn inbox_busy(fx: &mut FixtureCx) -> GalleryView {
+    build_inbox_view(fx, PartState::Running, "전송 확인 중", false, false)
 }

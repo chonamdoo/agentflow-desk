@@ -446,6 +446,12 @@ screens! {
         frame: Center,
         required: [Typical, Empty, Dense, LongText, Blocked, Busy],
     },
+    NaraInbox => {
+        key: "nara.inbox",
+        entries: fixtures::nara_chat_inbox::INBOX_ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText, Blocked, Busy],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

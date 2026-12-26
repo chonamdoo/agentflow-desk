@@ -36,7 +36,8 @@ pub use shell_parts::{
 pub use work_parts::{
     NaraCalItem, NaraFormRow, NaraHistRow, NaraNumCard, NaraPickMenu, NaraRow, NaraSentRow,
     NaraSiftCard, NaraStopControl, NaraViewFrame, nara_cal, nara_form, nara_hist, nara_num,
-    nara_pick, nara_row, nara_sent, nara_sift, nara_stop, nara_view,
+    nara_pick, nara_row, nara_sent, nara_sent_with_actions, nara_sift, nara_sift_with_actions,
+    nara_stop, nara_view,
 };
 
 pub use crate::theme::nara_layout::{

@@ -2110,6 +2110,57 @@ async fn run_connected_journey(
         ));
     }
 
+    app.update(cx, |a, cx| {
+        {
+            let pane = a.inbox_pane.read(cx);
+            for item in &pane.open_items {
+                if item.is_question() && pane.is_sift_eligible(item) {
+                    return Err(format!(
+                        "question item {} should not be sift-eligible",
+                        item.id
+                    ));
+                }
+            }
+            for (item_id, sid) in &pane.sent_sessions {
+                if !pane.sent_items.iter().any(|it| &it.id == item_id) {
+                    return Err(format!("orphan sent_sessions key: {item_id}"));
+                }
+                if sid.trim().is_empty() {
+                    return Err(format!("blank sent session id for {item_id}"));
+                }
+            }
+            for sent in &pane.sent_items {
+                let label = crate::inbox_pane::sent_item_verify_label(
+                    sent.status,
+                    pane.sent_sessions.get(&sent.id).map(String::as_str),
+                    pane.gate_blocked,
+                    true,
+                );
+                if !pane.sent_sessions.contains_key(&sent.id) && label.is_some() {
+                    return Err(format!(
+                        "sent item {} without session_id exposed active verify label {label:?}",
+                        sent.id
+                    ));
+                }
+            }
+            let expected_label = crate::inbox_pane::sent_tab_label_for(pane.sent_items.len());
+            if pane.sent_tab_label() != expected_label {
+                return Err(format!(
+                    "sent tab label mismatch: got {}, expected {expected_label}",
+                    pane.sent_tab_label()
+                ));
+            }
+        }
+        a.inbox_pane.update(cx, |pane, cx| {
+            pane.view_mode = crate::inbox_pane::InboxViewMode::Sent;
+            cx.notify();
+            pane.view_mode = crate::inbox_pane::InboxViewMode::Sift;
+            cx.notify();
+        });
+        Ok::<(), String>(())
+    })
+    .map_err(|e| format!("verify inbox sift/sent invariants: {e}"))??;
+
     rt.block_on(realtime.shutdown());
     println!(
         "auth_required_real_server_journey: PASSED (connected BackendController, ambiguous 401 auth_check_delayed retryable=true non-expiry, explicit auth_required -> account/provider isolation, stale epoch ignored, real ProbeAccount+ProviderAccountsLoaded recovery, historical ThreadLoaded non-replay, auto-session deferred resolution, real SetupStatusLoaded recovery, probe & setup recovery scoped per provider/account)"

@@ -4177,8 +4177,9 @@ impl DeskApp {
         let inbox_dismiss_tx = backend.ui_tx.clone();
         let inbox_bot_decide_tx = backend.ui_tx.clone();
         let inbox_bot_answer_tx = backend.ui_tx.clone();
+        let inbox_verify_tx = backend.ui_tx.clone();
         let inbox_pane = cx.new(|cx| {
-            InboxPane::new(
+            let mut pane = InboxPane::new(
                 cx,
                 Arc::new(move |item, approve| {
                     if !item.is_af_managed() {
@@ -4222,7 +4223,11 @@ impl DeskApp {
             }))
             .with_attach_retry_handler(Arc::new(move |item_id, target| {
                 backend_for_attach_retry.retry_af_attach(item_id, target);
-            }))
+            }));
+            pane.set_on_verify_sent(Some(Arc::new(move |sid| {
+                let _ = inbox_verify_tx.try_send(BackendMsg::SelectSession(sid));
+            })));
+            pane
         });
 
         let backend_for_bot_run = backend.clone();
@@ -16609,11 +16614,13 @@ impl DeskApp {
                 Some((item.id.clone(), target))
             })
             .collect();
+        let (sent_items, sent_session_map) = inbox_pane::build_sent_items_from_inbox(&state.inbox);
         let actionable_confirm_count = self.inbox_pane.update(cx, |pane, cx| {
             pane.set_items(inbox_views);
             pane.set_question_metas(question_metas);
             pane.set_malformed_question_ids(malformed_question_ids);
             pane.set_attach_retry_targets(attach_retry_targets);
+            pane.set_sent_items(sent_items, sent_session_map);
             cx.notify();
             pane.actionable_count()
         });
