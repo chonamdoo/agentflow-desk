@@ -729,4 +729,34 @@ describe("archived sessions", () => {
     expect(useUiStore.getState().worktreeRemovalSessionId).toBe("s-deps");
     useUiStore.getState().setWorktreeRemovalSessionId(null);
   });
+
+  it("localizes archived list copy and shows Open on every row and Unarchive on archived PM rows", async () => {
+    useLocaleStore.getState().setLanguage("ko");
+    try {
+      const client = createMockClient();
+      const base = archived[0];
+      if (!base) throw new Error("archived fixture expected");
+      const pmRow: Session = { ...base, id: "s-pm-arch", role: "pm", title: "PM 지난 대화" };
+      const orchRow: Session = {
+        ...base,
+        id: "s-orch-arch",
+        role: "orchestrator",
+        title: "메인 지난 대화",
+      };
+      vi.spyOn(client, "listArchivedSessions").mockResolvedValue({
+        sessions: [pmRow, orchRow],
+        nextCursor: null,
+      });
+      renderWithClient(<ArchivedSessionsList projectId="p-storefront" />, client, {
+        withRouter: true,
+      });
+      expect(await screen.findByRole("link", { name: "열기 PM 지난 대화" })).toBeTruthy();
+      expect(screen.getByRole("link", { name: "열기 메인 지난 대화" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "보관 해제 PM 지난 대화" })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "보관 해제 메인 지난 대화" })).toBeNull();
+      expect(screen.getByText("읽기 전용")).toBeTruthy();
+    } finally {
+      useLocaleStore.getState().setLanguage("en");
+    }
+  });
 });

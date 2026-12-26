@@ -93,7 +93,9 @@ test("archive a session from the sidebar, find it under archived, unarchive it, 
   });
 
   await test.step("unarchive brings it back to the sidebar", async () => {
-    await page.getByRole("button", { name: `Unarchive ${title}` }).click();
+    await page
+      .getByRole("button", { name: new RegExp(`^(?:Unarchive|보관 해제) ${title}$`) })
+      .click();
     await expect(page.getByText("Session restored to the sidebar")).toBeVisible();
     await expect(row).toBeVisible();
     await expect(page.locator("main").getByText(title)).toHaveCount(0);
