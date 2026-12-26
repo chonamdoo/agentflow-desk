@@ -323,12 +323,13 @@ public struct BotBrowserCardView: View {
 
                 HStack(spacing: AgentFlowSpace.u2) {
                     Button {
-                        onResolveWall?("abort", wall.runId, wall.at)
+                        guard let runId = wall.runId else { return }
+                        onResolveWall?("abort", runId, wall.at)
                     } label: {
                         Text(wallLabel("abort", request, idle: "그만두기", sending: "그만두는 중…", accepted: "그만뒀어요")).frame(maxWidth: .infinity)
                     }
                     .buttonStyle(SurfaceSecondaryButtonStyle())
-                    .disabled(locked)
+                    .disabled(locked || wall.runId == nil)
                     .accessibilityIdentifier("bot-browser-wall-abort")
 
                     Button {

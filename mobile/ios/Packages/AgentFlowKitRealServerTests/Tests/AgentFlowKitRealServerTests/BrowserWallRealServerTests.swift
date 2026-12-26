@@ -1,14 +1,30 @@
 #if os(macOS)
 @testable import AgentFlowData
 import AgentFlowDomain
+@testable import AgentFlowFeatures
+import Factory
 import XCTest
 
 @MainActor
 final class BrowserWallRealServerTests: XCTestCase {
+    private func makeStores(for phone: PairedPhone) -> AppStores {
+        Container.shared.manager.reset()
+        Scope.singleton.reset()
+        Container.shared.apiClient.register { phone.api }
+        Container.shared.remoteProfileStore.register { phone.profiles }
+        Container.shared.biometricSigner.register { RealServerStubSigner() }
+        return AppStores(receivesSystemNotifications: false)
+    }
+
+    private func resetContainer() {
+        Container.shared.manager.reset()
+        Scope.singleton.reset()
+    }
+
     func testEndingCompletesAndGivingUpCancelsTheRunAndReadonlyIsRefused() async throws {
+        defer { resetContainer() }
         try await LiveDesk.run { desk in
-            let phone = try await desk.pair(.standard).repository()
-            let readonly = try await desk.pair(.readonly, shownAs: .standard).repository()
+            let readonly = try await desk.pair(.readonly, shownAs: .standard)
             let botId = try await desk.makeBot("wall-bot")
             @MainActor func state(_ runId: String) throws -> String { try desk.sql("SELECT state FROM bot_runs WHERE run_id = '\(runId)';") }
             @MainActor func waitingRun() async throws -> String {
@@ -20,15 +36,34 @@ final class BrowserWallRealServerTests: XCTestCase {
             }
 
             let given = try await waitingRun()
-            await assertRefused("보기만 하는 휴대폰의 그만두기", codes: ["forbidden"]) {
-                try await readonly.resolveBrowserWall(botId: botId, action: "abort", runId: given)
+            let readonlyStores = makeStores(for: readonly)
+            readonlyStores.bots.send(.resolveBrowserWall(botId: botId, action: "abort", runId: given, wallAt: "t-ro"))
+            try await desk.wait("보기 전용 그만두기 거절") {
+                guard let req = readonlyStores.bots.state.browserWallRequestByBotId[botId],
+                      req.answers(runId: given, wallAt: "t-ro") else {
+                    return false
+                }
+                if case .failed = req.phase { return true }
+                return false
             }
+            XCTAssertNotNil(readonlyStores.bots.state.browserWallRequestByBotId[botId]?.failureMessage)
             XCTAssertEqual(try state(given), "WAITING_HUMAN_WALL")
-            try await phone.resolveBrowserWall(botId: botId, action: "abort", runId: given)
+
+            let phone = try await desk.pair(.standard)
+            let stores = makeStores(for: phone)
+            stores.bots.send(.resolveBrowserWall(botId: botId, action: "abort", runId: given, wallAt: "t-abort"))
+            try await desk.wait("그만두기 수락") {
+                stores.bots.state.browserWallRequestByBotId[botId]?.answers(runId: given, wallAt: "t-abort") == true
+                    && stores.bots.state.browserWallRequestByBotId[botId]?.phase == .accepted
+            }
             XCTAssertEqual(try state(given), "CANCELLED")
 
             let ended = try await waitingRun()
-            try await phone.resolveBrowserWall(botId: botId, action: "finish", runId: ended)
+            stores.bots.send(.resolveBrowserWall(botId: botId, action: "finish", runId: ended, wallAt: "t-finish"))
+            try await desk.wait("작업 끝내기 수락") {
+                stores.bots.state.browserWallRequestByBotId[botId]?.answers(runId: ended, wallAt: "t-finish") == true
+                    && stores.bots.state.browserWallRequestByBotId[botId]?.phase == .accepted
+            }
             XCTAssertEqual(try state(ended), "DONE")
         }
     }

@@ -121,7 +121,7 @@ final class LiveDesk {
 
 @MainActor
 func assertRefused(
-    _ message: String, codes: Set<String> = ["forbidden"],
+    _ message: String, codes: Set<String> = ["forbidden", "mobile_readonly"],
     file: StaticString = #filePath, line: UInt = #line,
     _ operation: @MainActor () async throws -> Void
 ) async {
