@@ -82,6 +82,8 @@ TOOLCHAINS = {
 
 VOLATILE_ENV = {"PWD", "OLDPWD", "SHLVL", "_", "COLUMNS", "LINES", "WINDOWID", "AF_DESK_CHECK_ACTIVE",
                 "CARGO_INCREMENTAL", "CARGO_BUILD_JOBS", "CARGO_TARGET_DIR",
+                "CARGO_PROFILE_DEV_CODEGEN_UNITS", "CARGO_PROFILE_TEST_CODEGEN_UNITS",
+                "CARGO_PROFILE_DEV_INCREMENTAL", "CARGO_PROFILE_TEST_INCREMENTAL",
                 "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "CLAUDE_CODE_MESSAGING_SOCKET",
                 "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SESSION_ID",
                 "SCCACHE_DIR", "SCCACHE_CACHE_SIZE", "SCCACHE_IDLE_TIMEOUT",
@@ -93,6 +95,12 @@ _DIRECT_GIT_UNSET = object()
 _DIRECT_GIT = _DIRECT_GIT_UNSET
 
 SCCACHE_TASKS = ("server", "server-check", "gpui", "build")
+LEAF_INCREMENTAL_TASKS = ("server", "server-check", "gpui")
+LEAF_PACKAGE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+NIGHTLY_TASKS = ("server", "server-check", "gpui")
+NIGHTLY_THREADS_CAP = 8
+NIGHTLY_TOOLCHAIN_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+NIGHTLY_DATE_SUFFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:-|$)")
 CLASS_B_ENV = "AFDESK_B_OFF"
 CLASS_B_ALT_ENV = "AF_B_OFF"
 UNSHIP_TRIGGER = (
@@ -378,14 +386,158 @@ def class_b_disabled(env, flag):
 
 
 def configure_sccache(task, env):
-    if task not in SCCACHE_TASKS or class_b_disabled(env, "AF_SCCACHE_OFF") or "RUSTC_WRAPPER" in env:
+    if task not in SCCACHE_TASKS:
+        return False
+    if class_b_disabled(env, "AF_SCCACHE_OFF"):
+        if env.get("RUSTC_WRAPPER") != "":
+            env["RUSTC_WRAPPER"] = ""
+        return False
+    if "RUSTC_WRAPPER" in env:
         return False
     wrapper = shutil.which("sccache", path=env.get("PATH"))
     if not wrapper:
         return False
     env["RUSTC_WRAPPER"] = wrapper
-    env.setdefault("SCCACHE_ALLOW_INCREMENTAL", "1")
+    env.setdefault("CARGO_PROFILE_DEV_INCREMENTAL", "false")
+    env.setdefault("CARGO_PROFILE_TEST_INCREMENTAL", "false")
+    env.setdefault("CARGO_PROFILE_DEV_CODEGEN_UNITS", "256")
+    env.setdefault("CARGO_PROFILE_TEST_CODEGEN_UNITS", "256")
     return True
+
+
+def extract_leaf_packages(args):
+    flags = args[:args.index("--")] if "--" in args else args
+    skip_values = {
+        "--exclude", "--manifest-path", "--bin", "--example", "--bench",
+        "--test", "--features", "--target", "--profile", "--config",
+    }
+    packages = []
+    seen = set()
+    it = iter(flags)
+    for flag in it:
+        raw = None
+        if flag in ("-p", "--package"):
+            raw = next(it, "")
+        elif flag.startswith("--package="):
+            raw = flag.split("=", 1)[1]
+        elif flag.startswith("-p") and len(flag) > 2:
+            raw = flag[2:]
+        elif flag in skip_values:
+            next(it, None)
+            continue
+        if raw is None or "://" in raw:
+            continue
+        name = raw.split("@", 1)[0]
+        if LEAF_PACKAGE_RE.fullmatch(name) and name not in seen:
+            seen.add(name)
+            packages.append(name)
+    return packages
+
+
+def leaf_incremental_args(task, args, env):
+    if task not in LEAF_INCREMENTAL_TASKS or env.get("AF_LEAF_INCREMENTAL") != "1":
+        return []
+    packages = extract_leaf_packages(args)
+    if not packages:
+        return []
+    env.pop("CARGO_INCREMENTAL", None)
+    env["CARGO_PROFILE_DEV_INCREMENTAL"] = "false"
+    env["CARGO_PROFILE_TEST_INCREMENTAL"] = "false"
+    extra = []
+    for pkg in packages:
+        extra.extend([
+            "--config", f'profile.dev.package."{pkg}".incremental=true',
+            "--config", f'profile.test.package."{pkg}".incremental=true',
+        ])
+    return extra
+
+
+def release_profile_requested(args):
+    flags = args[:args.index("--")] if "--" in args else args
+    it = iter(flags)
+    for flag in it:
+        if flag == "--release":
+            return True
+        if flag == "--profile":
+            if next(it, "") in ("release", "dist"):
+                return True
+        elif flag.startswith("--profile=") and flag.split("=", 1)[1] in ("release", "dist"):
+            return True
+    return False
+
+
+def has_explicit_toolchain(command, args):
+    flags = args[:args.index("--")] if "--" in args else args
+    return (len(command) > 1 and command[1].startswith("+")) or any(arg.startswith("+") for arg in flags)
+
+
+def rustc_host(env):
+    try:
+        done = subprocess.run(
+            ["rustc", "-vV"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, env=env, text=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    for line in done.stdout.splitlines():
+        if line.startswith("host:"):
+            return line.split(":", 1)[1].strip() or None
+    return None
+
+
+def nightly_toolchain_available(tc, env):
+    try:
+        done = subprocess.run(
+            ["rustup", "toolchain", "list"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL, env=env, text=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if done.returncode != 0:
+        return False
+    host = rustc_host(env)
+    installed = [line.split()[0] for line in done.stdout.splitlines() if line.strip()]
+    for name in installed:
+        if name == tc:
+            return True
+        if not name.startswith(tc + "-"):
+            continue
+        suffix = name[len(tc) + 1:]
+        if NIGHTLY_DATE_SUFFIX_RE.match(suffix):
+            continue
+        if host is None or suffix == host:
+            return True
+    return False
+
+
+def configure_nightly(task, command, args, env):
+    if task not in NIGHTLY_TASKS or env.get("AF_RUST_NIGHTLY") != "1" or release_profile_requested(args):
+        return list(command)
+    if has_explicit_toolchain(command, args):
+        raise ValueError("AF_RUST_NIGHTLY=1 cannot be combined with explicit +toolchain")
+    if env.get("RUSTUP_TOOLCHAIN"):
+        raise ValueError("AF_RUST_NIGHTLY=1 cannot be combined with RUSTUP_TOOLCHAIN")
+    tc = env.get("AF_RUST_NIGHTLY_TOOLCHAIN", "").strip() or "nightly"
+    if not NIGHTLY_TOOLCHAIN_RE.fullmatch(tc):
+        raise ValueError(f"invalid AF_RUST_NIGHTLY_TOOLCHAIN: {tc}")
+    if not nightly_toolchain_available(tc, env):
+        raise ValueError(
+            f"AF_RUST_NIGHTLY=1 requires rustup toolchain '{tc}'; "
+            f"install it with: rustup toolchain install {tc}"
+        )
+    jobs = env.get("CARGO_BUILD_JOBS", "")
+    try:
+        parsed_jobs = int(jobs)
+    except ValueError:
+        parsed_jobs = 1
+    threads = max(1, min(parsed_jobs, NIGHTLY_THREADS_CAP))
+    thread_flag = f"-Zthreads={threads}"
+    existing_flags = env.get("RUSTFLAGS", "").strip()
+    if thread_flag not in existing_flags.split():
+        env["RUSTFLAGS"] = f"{existing_flags} {thread_flag}".strip()
+    return [command[0], f"+{tc}", *command[1:]]
 
 
 def linked_worktrees():
@@ -1687,10 +1839,13 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
     lane, directory, command = TASKS[task]
     env = dict(os.environ, AF_DESK_CHECK_ACTIVE=lane)
     sccache_enabled = False
+    leaf_args = []
     if lane == "rust":
         env.setdefault("CARGO_BUILD_JOBS", cargo_build_jobs(parallel))
         env.pop("CARGO_INCREMENTAL", None)
         sccache_enabled = configure_sccache(task, env)
+        leaf_args = leaf_incremental_args(task, args, env)
+        command = configure_nightly(task, command, args, env)
     start = time.monotonic()
     tools = toolchain(task) if cacheable(task, args) else None
     with ExitStack() as stack:
@@ -1720,7 +1875,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
         if record and fingerprint(task, args, tools, require_passed=require_passed) != key:
             record = None
         extra = gpui_observe_args(observe_dest, env) if observe_dest is not None else server_test_features(task, args)
-        code, rss, cpu, out = execute(command + extra + args, ROOT / directory if directory else None, env,
+        code, rss, cpu, out = execute(command + extra + leaf_args + args, ROOT / directory if directory else None, env,
                                       capture_stdout=require_passed)
         if require_passed and code == 0:
             missing = missing_passed_filters(out, args)

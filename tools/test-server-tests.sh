@@ -204,7 +204,7 @@ case "$command" in
             case "$args" in *"--features af-desk-server/test-support"*) group=server ;; esac
             echo "nextest build $group $args" >> "$FAKE_DIR/calls"
             echo "buildenv nextest-$group builddir=${CARGO_BUILD_BUILD_DIR:-}" >> "$FAKE_DIR/calls"
-            echo "sccache nextest-$group wrapper=${RUSTC_WRAPPER+set}:${RUSTC_WRAPPER:-} inc=${SCCACHE_ALLOW_INCREMENTAL:-} ioerr=${SCCACHE_IGNORE_SERVER_IO_ERROR:-}" >> "$FAKE_DIR/calls"
+            echo "sccache nextest-$group wrapper=${RUSTC_WRAPPER+set}:${RUSTC_WRAPPER:-} devinc=${CARGO_PROFILE_DEV_INCREMENTAL:-} testinc=${CARGO_PROFILE_TEST_INCREMENTAL:-} devcgu=${CARGO_PROFILE_DEV_CODEGEN_UNITS:-} testcgu=${CARGO_PROFILE_TEST_CODEGEN_UNITS:-} inc=${SCCACHE_ALLOW_INCREMENTAL:-} ioerr=${SCCACHE_IGNORE_SERVER_IO_ERROR:-}" >> "$FAKE_DIR/calls"
             step "build-$group"
             [ "${FAKE_FAIL_BUILD_GROUP:-}" != "$group" ] || exit 101
             if [ "${FAKE_EMPTY_LIST:-}" != "$group" ]; then
@@ -683,6 +683,7 @@ RUNNER_ENV=(env -u AFDESK_SERVER_BIN -u AF_DESK_SERVER_BIN
   -u SERVER_TESTS_STOP_SECONDS -u AFDESK_TEST_BINARIES -u AFDESK_TEST_BINARIES_TREE
   -u SERVER_TESTS_MEMORY_DISK_GB -u CARGO_BUILD_BUILD_DIR
   -u AF_SCCACHE_OFF -u AFDESK_B_OFF -u AF_B_OFF -u RUSTC_WRAPPER -u CARGO_BUILD_RUSTC_WRAPPER -u SCCACHE_ALLOW_INCREMENTAL -u SCCACHE_IGNORE_SERVER_IO_ERROR
+  -u CARGO_PROFILE_DEV_INCREMENTAL -u CARGO_PROFILE_TEST_INCREMENTAL -u CARGO_PROFILE_DEV_CODEGEN_UNITS -u CARGO_PROFILE_TEST_CODEGEN_UNITS
   FAKE_ROOT="$TMP_DIR" FAKE_XCRUN_GIT="$DIRECT_GIT"
   PATH="$FAKE_BIN:$PATH" FAKE_DIR="$FAKE_DIR" CARGO_TARGET_DIR="$TMP_DIR/target" TMPDIR="$TMP_DIR/scratch")
 
@@ -2081,36 +2082,36 @@ af-skills-sync sync_matrix matrix_test'
   chmod +x "$sc_bin/sccache"
   reset_fixtures
   run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" "${run[@]}" run
-  called "sccache nextest-server wrapper=set:sccache inc=1 ioerr=1"
+  called "sccache nextest-server wrapper=set:sccache devinc=false testinc=false devcgu=256 testcgu=256 inc= ioerr=1"
   for group in server other nested; do
     called "sccache run-$group wrapper=:"
   done
   reset_fixtures
-  run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" SCCACHE_ALLOW_INCREMENTAL=cache SCCACHE_IGNORE_SERVER_IO_ERROR=0 "${run[@]}" run
-  called "sccache nextest-server wrapper=set:sccache inc=cache ioerr=0"
+  run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" CARGO_PROFILE_DEV_INCREMENTAL=true CARGO_PROFILE_TEST_CODEGEN_UNITS=16 SCCACHE_IGNORE_SERVER_IO_ERROR=0 "${run[@]}" run
+  called "sccache nextest-server wrapper=set:sccache devinc=true testinc=false devcgu=256 testcgu=16 inc= ioerr=0"
   for off in AF_SCCACHE_OFF=1 AFDESK_B_OFF=1 AF_B_OFF=1; do
     reset_fixtures
     run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" "$off" "${run[@]}" run
-    called "sccache nextest-server wrapper=: inc= ioerr="
+    called "sccache nextest-server wrapper=set: devinc= testinc= devcgu= testcgu= inc= ioerr="
   done
   reset_fixtures
   run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" RUSTC_WRAPPER=custom "${run[@]}" run
-  called "sccache nextest-server wrapper=set:custom inc= ioerr="
+  called "sccache nextest-server wrapper=set:custom devinc= testinc= devcgu= testcgu= inc= ioerr="
   for group in server other nested; do
     called "sccache run-$group wrapper=set:custom"
   done
   reset_fixtures
   run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" RUSTC_WRAPPER= "${run[@]}" run
-  called "sccache nextest-server wrapper=set: inc= ioerr="
+  called "sccache nextest-server wrapper=set: devinc= testinc= devcgu= testcgu= inc= ioerr="
   reset_fixtures
   run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" CARGO_BUILD_RUSTC_WRAPPER=custom "${run[@]}" run
-  called "sccache nextest-server wrapper=: inc= ioerr="
+  called "sccache nextest-server wrapper=: devinc= testinc= devcgu= testcgu= inc= ioerr="
   reset_fixtures
   run_ok PATH="$sc_bin:$FAKE_BIN:$PATH" CARGO_BUILD_RUSTC_WRAPPER= "${run[@]}" run
-  called "sccache nextest-server wrapper=: inc= ioerr="
+  called "sccache nextest-server wrapper=: devinc= testinc= devcgu= testcgu= inc= ioerr="
   reset_fixtures
   run_ok PATH="$FAKE_BIN:/usr/bin:/bin" "${run[@]}" run
-  called "sccache nextest-server wrapper=: inc= ioerr="
+  called "sccache nextest-server wrapper=: devinc= testinc= devcgu= testcgu= inc= ioerr="
   rm -rf "$sc_bin"
 
   CASE="other starts while the feature build is still running and nested waits for it"
