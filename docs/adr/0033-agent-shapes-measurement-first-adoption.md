@@ -142,7 +142,7 @@
 |---|---|
 | 턴당 입력 토큰 | `inputTokens + cacheReadTokens + cacheWriteTokens`의 중앙값과 90분위. 보간하지 않는 순위법으로 낸다. 값 n개를 오름차순으로 놓고 ⌈p×n⌉번째 값을 고른다(1부터 세고, p는 0.5와 0.9) |
 | 캐시 적중 비율 | `cacheReadTokens`의 합 ÷ 위 세 열의 합. 분모가 0이면 값 없음으로 낸다 |
-| 컴팩션 횟수 | `turnKind`가 `compaction`인 줄의 수. 기본값은 `normal`이다(`af-desk-db/src/write_usage.rs:484-485`). 지금은 0으로 나올 것이다(아래) |
+| 컴팩션 횟수 | `turnKind`가 `compaction`인 줄의 수. 기본값은 `normal`이다(`af-desk-db-usage/src/write_usage.rs:620-621`). 지금은 0으로 나올 것이다(아래) |
 | 문맥 급감 횟수 | `lastContextTokens`가 0인 줄은 미측정으로 보고 뺀다. 남은 줄에서 이웃한 두 값을 앞과 뒤라 할 때, 앞이 10,000 이상이고 뒤 × 100 ≤ 앞 × 65이면 급감 하나다. 문턱은 호스트가 CLI 자동 컴팩션을 알아챌 때 쓰는 함수와 같다(`af-desk-server/src/work_items.rs:37,39,356-361`, 시험 `:1640`, ADR-0022 `docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md:122`). 같은 것은 문턱뿐이고 호스트의 감지 전체와 같지는 않다(표 아래 문단). 남은 줄이 없는 스레드는 "문맥 미측정"으로 따로 세고 급감을 내지 않는다 |
 | 프리픽스 교체 횟수 | `prefixSha256`이 빈 줄을 뺀 뒤, 이웃한 두 줄에서 값이 바뀐 횟수 |
 | 문맥 정점 | `peakContextTokens`의 최댓값. 모든 줄이 비어 있으면 값 없음으로 낸다 |
@@ -152,7 +152,7 @@
 
 문맥 급감 횟수가 호스트의 컴팩션 감지와 같은 범위는 좁다. 호스트는 신호 셋을 차례로 본다: `compact_boundary`, 직전 턴 대비 급감, 한 턴 안의 정점 대비 급감이다(`af-desk-server/src/work_items.rs:579-591`). 이 지표는 둘째 하나만 센다. 그래서 여러 단계를 도는 긴 턴 안에서 일어난 컴팩션과 `compact_boundary`로만 드러난 컴팩션은 이 수에 들지 않는다. 0을 다루는 법도 다르다. 호스트의 함수는 넘겨받은 직전 값이 10,000보다 작으면(0 포함) 급감으로 보지 않는다(`:356-361`). 이 지표는 0인 줄을 건너뛰고 그 앞의 측정된 값과 견준다. `[후속]` 후보: 같은 줄의 `peakContextTokens`와 `lastContextTokens`를 같은 문턱으로 견준 "턴 안 급감 횟수"를 둘째 열로 더한다. 두 값이 줄마다 CSV에 있어 새 입력은 필요 없다. 첫 판에는 넣지 않는다. 승인된 집계기(구현 계획 WP-8)는 이웃 줄 급감만 센다.
 
-미측정이 0으로 적힌다. 값을 받지 못한 턴은 `lastContextTokens`가 0으로 저장되고(`af-desk-db/src/write_usage.rs:487`) CSV에도 0으로 나간다(`af-desk-db/src/read.rs:1901`). 이 값을 채우는 곳은 Claude와 Codex의 사용량 파서 둘뿐이라(`providers/claude.rs:1609`, `providers/codex.rs:1060`) AGY 줄은 늘 0이다. ADR-0022도 Codex 5행이 전부 0이었다고 적는다(`:169`). 0을 값으로 읽으면 0으로 내려간 줄이 전부 급감으로 세진다. 그래서 위 표가 0인 줄을 뺀다.
+미측정이 0으로 적힌다. 값을 받지 못한 턴은 `lastContextTokens`가 0으로 저장되고(`af-desk-db-usage/src/write_usage.rs:623`) CSV에도 0으로 나간다(`af-desk-db/src/read.rs:1901`). 이 값을 채우는 곳은 Claude와 Codex의 사용량 파서 둘뿐이라(`providers/claude.rs:1609`, `providers/codex.rs:1060`) AGY 줄은 늘 0이다. ADR-0022도 Codex 5행이 전부 0이었다고 적는다(`:169`). 0을 값으로 읽으면 0으로 내려간 줄이 전부 급감으로 세진다. 그래서 위 표가 0인 줄을 뺀다.
 
 `turnKind`에 `compaction`을 적는 운영 코드는 찾지 못했다. `af-desk-server/src`에서 이 칸을 채우는 곳은 한 군데이고 값이 `None`이라 `normal`로 적힌다(`session_runner.rs:5982`). `compaction`은 시험 자료에만 있다(`af-desk-db/tests/usage_cache_metrics.rs:181`). 호스트는 턴 안에서 컴팩션 경계를 직접 알아채지만(`providers/claude.rs:1716`, `providers/codex.rs:1116`) 그 값은 `turnKind`로 저장되지 않는다. 맞다면 지금 자료에서 컴팩션 횟수는 0으로 나오고, 컴팩션은 문맥 급감 횟수로만 보인다 `[추정]`.
 

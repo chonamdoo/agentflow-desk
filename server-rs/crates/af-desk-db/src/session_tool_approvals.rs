@@ -297,7 +297,7 @@ impl DeskDb {
             });
         }
         let tool_input_json = serde_json::to_string(&canonicalize_json(input.tool_input))?;
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let estop_raw: Option<String> = tx
@@ -427,7 +427,7 @@ impl DeskDb {
             });
         }
         let approval_id = input.approval_id.trim();
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(existing) = select_by_id(&tx, approval_id)? else {
@@ -519,7 +519,7 @@ impl DeskDb {
         now_rfc3339: &str,
     ) -> Result<Option<SessionToolApprovalRecord>, DbError> {
         let approval_id = approval_id.trim();
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
@@ -552,7 +552,7 @@ impl DeskDb {
         now_rfc3339: &str,
     ) -> Result<Option<SessionToolApprovalRecord>, DbError> {
         let approval_id = approval_id.trim();
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
@@ -586,7 +586,7 @@ impl DeskDb {
         reason: &str,
         now_rfc3339: &str,
     ) -> Result<Vec<SessionToolApprovalRecord>, DbError> {
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut ids = Vec::new();
@@ -732,7 +732,7 @@ impl DeskDb {
         reason: &str,
         now_rfc3339: &str,
     ) -> Result<Vec<SessionToolApprovalRecord>, DbError> {
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let expired =
@@ -749,7 +749,7 @@ impl DeskDb {
         if !is_valid_hex_64(&normalized_hash) {
             return Ok(false);
         }
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(existing) = select_by_id(&tx, input.approval_id.trim())? else {

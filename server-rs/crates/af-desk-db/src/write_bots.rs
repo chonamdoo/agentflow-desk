@@ -104,23 +104,7 @@ pub fn compute_bot_run_event_sha256(
     sha256_lower_hex(canonical.as_bytes())
 }
 
-fn check_secret_verdict(verdict: SecretVerdict) -> Result<(), DbError> {
-    match verdict {
-        SecretVerdict::Clean => Ok(()),
-        SecretVerdict::Sensitive { reason } => Err(DbError::InvalidInput {
-            code: "secret_detected",
-            message: format!("Persistence rejected: {reason}"),
-        }),
-        SecretVerdict::Indeterminate { reason } => Err(DbError::InvalidInput {
-            code: "secret_inspection_indeterminate",
-            message: format!("Persistence inspection indeterminate: {reason}"),
-        }),
-    }
-}
-
-pub(crate) fn inspect_text_clean(text: &str) -> Result<(), DbError> {
-    check_secret_verdict(inspect_text_for_persistence(text))
-}
+pub use af_desk_db_core::{check_secret_verdict, estop_epoch_on_conn, inspect_text_clean};
 
 fn inspect_opt_text_clean(opt: Option<&str>) -> Result<(), DbError> {
     if let Some(s) = opt {
@@ -231,20 +215,6 @@ fn append_schedule_updated_on_conn(
             "estop": ev.estop,
         }),
     )
-}
-
-pub(crate) fn estop_epoch_on_conn(conn: &Connection) -> Result<i64, DbError> {
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT value FROM desk_flags WHERE key = 'estop_epoch' LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(raw
-        .as_deref()
-        .and_then(|s| s.trim().parse::<i64>().ok())
-        .unwrap_or(0))
 }
 
 pub fn is_estop_on_conn(conn: &Connection) -> Result<bool, DbError> {
