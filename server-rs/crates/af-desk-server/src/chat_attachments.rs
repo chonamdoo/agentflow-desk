@@ -562,7 +562,8 @@ fn sanitized_attachment_json(att: &SavedChatAttachment) -> Value {
     })
 }
 
-pub fn ingest_chat_attachments(
+#[cfg(test)]
+fn ingest_chat_attachments(
     data_dir: &Path,
     scope_kind: &str,
     scope_id: &str,
@@ -2001,6 +2002,7 @@ fn storage_error(err: std::io::Error) -> AttachmentError {
     )
 }
 
+#[cfg(test)]
 fn ingest_chat_attachments_segments(
     data_dir: &Path,
     scope_segments: &[&str],

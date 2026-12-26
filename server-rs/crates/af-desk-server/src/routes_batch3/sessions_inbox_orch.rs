@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use crate::auth::try_decode_uri_component;
 use crate::batch1_context::db_error_response;
 use crate::chat_attachments::{
-    AttachmentError, PendingUploads, SavedChatAttachment, ingest_chat_attachments,
+    AttachmentError, PendingUploads, SavedChatAttachment,
     register_saved_attachments_as_artifacts_on_db, rehydrate_saved_attachments,
     rehydrate_saved_attachments_from_body, stage_session_uploads, validate_chat_attachments,
 };
