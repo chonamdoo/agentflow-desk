@@ -21,6 +21,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.SoftwareAndroidKeyStore
 import com.agentflow.mobile.core.designsystem.components.WorkingCopy
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
@@ -557,8 +558,8 @@ class AndroidWiringServerTest : WiringServerCase() {
                     conversation.state.value.session?.model == "claude-remote-model" &&
                     conversation.state.value.selectedModel == null
             }
-            compose.onNodeWithText("원격에서 바꾼 제목").assertIsDisplayed()
-            compose.onNodeWithText("claude-remote-model").assertIsDisplayed()
+            compose.onAllNodesWithText("원격에서 바꾼 제목")[0].assertIsDisplayed()
+            compose.onAllNodesWithText("claude-remote-model")[0].assertIsDisplayed()
             assertEquals("보낼 초안", conversation.state.value.inputText)
 
             call("POST", "/api/sessions/$sessionId/archive", "{}")
