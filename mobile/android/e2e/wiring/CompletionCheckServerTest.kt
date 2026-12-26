@@ -19,6 +19,7 @@ import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import java.io.File
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.jsonObject
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -66,8 +67,17 @@ class CompletionCheckServerTest : WiringServerCase() {
                 "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"끝났어요\",\"session_id\":\"cl-cc\"}'",
             ).joinToString("\n", postfix = "\n"),
         )
-        val sessionId = createSession("완료 검사 실서버 대화")
-        val projectId = call("GET", "/api/sessions/$sessionId").jsonObject.text("projectId")
+        val workDir = File(root, "work")
+        val projectId = call(
+            "POST",
+            "/api/projects",
+            """{"name":"완료검사","source":{"type":"local","path":"${workDir.absolutePath}"}}""",
+        ).getValue("project").jsonObject.text("id")
+        val sessionId = call(
+            "POST",
+            "/api/sessions",
+            """{"provider":"claude","role":"worker","autonomy":"supervised","projectId":"$projectId","cwd":"${workDir.absolutePath}","title":"완료 검사 실서버 대화"}""",
+        ).text("sessionId")
         val standardToken = pairedToken(MobileScope.MOBILE_STANDARD)
         val readonlyToken = pairedToken(MobileScope.MOBILE_READONLY)
         val standard = Client(standardToken, MobileScope.MOBILE_STANDARD)
