@@ -1829,6 +1829,105 @@ async fn run_connected_journey(
         );
     }
 
+    let mut test_proj_autonomies = std::collections::HashMap::new();
+    test_proj_autonomies.insert(
+        "proj-override".to_string(),
+        crate::ui_components::nara::NaraAutonomyLevel::ReadOnly,
+    );
+    if crate::resolve_session_autonomy(
+        Some("proj-override"),
+        &test_proj_autonomies,
+        Some(crate::ui_components::nara::NaraAutonomyLevel::Full),
+    ) != Some(crate::ui_components::nara::NaraAutonomyLevel::ReadOnly)
+    {
+        return Err(
+            "resolve_session_autonomy must prefer project override over global".to_string(),
+        );
+    }
+    if crate::resolve_session_autonomy(
+        Some("proj-default"),
+        &test_proj_autonomies,
+        Some(crate::ui_components::nara::NaraAutonomyLevel::Auto),
+    ) != Some(crate::ui_components::nara::NaraAutonomyLevel::Auto)
+    {
+        return Err("resolve_session_autonomy must fall back to global default".to_string());
+    }
+
+    let captured_relogin = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured_relogin_cb = Arc::clone(&captured_relogin);
+    let callbacks = app
+        .update(cx, |a, cx| {
+            let pane_entity = a.thread_pane.clone();
+            let captured = a.thread_pane.update(cx, |pane, _| {
+                pane.on_connect_provider = Some(Arc::new(move |pid| {
+                    captured_relogin_cb.lock().expect("relogin log").push(pid);
+                }));
+                pane.set_session_provider(Some("claude".to_string()));
+                pane.set_session_autonomy(Some(
+                    crate::ui_components::nara::NaraAutonomyLevel::Supervised,
+                ));
+                pane.session_status = "stopped".to_string();
+                pane.set_items(
+                    setup_claude_sid.clone(),
+                    vec![crate::thread_pane::ThreadItemView {
+                        id: "journey-stop-err".to_string(),
+                        badge: "오류".to_string(),
+                        role_kind: crate::thread_pane::ThreadRoleKind::Error,
+                        body: "attach_stalled|HTTP: 503".to_string(),
+                        meta: None,
+                        error_summary: None,
+                        file_evidence: None,
+                        genui_blocks: None,
+                    }],
+                );
+                let card = pane
+                    .build_working_card_data(std::time::Instant::now())
+                    .ok_or_else(|| {
+                        "stopped journey thread must produce working card".to_string()
+                    })?;
+                if card.visual_state != crate::working_card::WorkingVisualState::Stopped {
+                    return Err("stopped journey thread must use Stopped visual state".to_string());
+                }
+                let body = card
+                    .note
+                    .as_ref()
+                    .map(|n| n.body.as_str())
+                    .unwrap_or_default();
+                if !body.contains("진행이 없어서 멈췄어요.")
+                    || !body.contains("HTTP: 503")
+                    || body.contains("attach_stalled")
+                {
+                    return Err(format!("unexpected stopped card note body: {body}"));
+                }
+                Ok::<Option<String>, String>(pane.relogin_provider_id())
+            })?;
+            Ok::<_, String>(
+                crate::thread_pane::ThreadPane::build_working_card_callbacks_for_provider(
+                    pane_entity,
+                    captured,
+                ),
+            )
+        })
+        .map_err(|e| format!("verify live thread pane behavior: {e}"))??;
+    app.update(cx, |a, cx| {
+        a.thread_pane.update(cx, |pane, _| {
+            pane.set_session_provider(Some("codex".to_string()));
+        });
+        if let Some(on_relogin) = callbacks.on_relogin.as_ref() {
+            on_relogin(cx);
+        }
+        if let Some(on_dismiss) = callbacks.on_dismiss.as_ref() {
+            on_dismiss(cx);
+        }
+    })
+    .map_err(|e| format!("invoke working card callbacks: {e}"))?;
+    if captured_relogin.lock().expect("relogin log").as_slice() != ["claude"] {
+        return Err(format!(
+            "expected captured relogin provider [claude], got {:?}",
+            captured_relogin.lock().expect("relogin log")
+        ));
+    }
+
     rt.block_on(realtime.shutdown());
     println!(
         "auth_required_real_server_journey: PASSED (connected BackendController, ambiguous 401 auth_check_delayed retryable=true non-expiry, explicit auth_required -> account/provider isolation, stale epoch ignored, real ProbeAccount+ProviderAccountsLoaded recovery, historical ThreadLoaded non-replay, auto-session deferred resolution, real SetupStatusLoaded recovery, probe & setup recovery scoped per provider/account)"
