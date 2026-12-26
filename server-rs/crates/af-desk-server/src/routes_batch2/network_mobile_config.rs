@@ -2974,10 +2974,21 @@ async fn handle_mcp_marketplace(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        let _install_guard = ctx.state.mcp_install_lock.lock().await;
+        let is_intent_install = body
+            .get("intentId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let mut sanitized_body = body;
+        if let Some(obj) = sanitized_body.as_object_mut() {
+            obj.remove("ownerConfirmed");
+            obj.remove("vaultRefs");
+        }
         let vault_ref = ctx.server_state.as_ref().map(|s| s.vault.as_ref());
-        let (upsert_payload, vault_warnings) =
+        let (mut upsert_payload, vault_warnings) =
             match crate::mcp_marketplace_runtime::prepare_install_payload(
-                &body,
+                &sanitized_body,
                 &ctx.state.mcp_install_intents,
                 vault_ref,
             ) {
@@ -2993,11 +3004,23 @@ async fn handle_mcp_marketplace(
                     ));
                 }
             };
+        if let Some(obj) = upsert_payload.as_object_mut() {
+            obj.insert("ownerConfirmed".to_string(), Value::Bool(is_intent_install));
+        }
         let res = run_db(ctx.db, move |db| db.upsert_mcp_install(&upsert_payload)).await;
         return Some(match res {
             Ok(upserted) => {
-                if let Some(vault) = vault_ref {
+                let owner_prefix = upserted
+                    .install
+                    .get("installId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("mcp.{s}."));
+                if let (Some(vault), Some(prefix)) = (vault_ref, owner_prefix.as_deref()) {
                     for key in &upserted.orphan_vault_keys {
+                        if !key.starts_with(prefix) {
+                            continue;
+                        }
                         if let Err(err) = vault.delete_secret(key) {
                             eprintln!(
                                 "warning: failed to delete orphan MCP vault secret '{key}': {err}"

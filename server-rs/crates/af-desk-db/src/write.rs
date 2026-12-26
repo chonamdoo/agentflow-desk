@@ -1844,6 +1844,7 @@ impl DeskDb {
                 )?;
                 let mut orphan_vault_keys = Vec::new();
                 if !prev_keys.is_empty() {
+                    let owner_prefix = (!iid.is_empty()).then(|| format!("mcp.{iid}."));
                     let mut referenced_keys = std::collections::BTreeSet::new();
                     let mut stmt =
                         tx.prepare("SELECT vault_refs_json FROM mcp_marketplace_installs")?;
@@ -1854,7 +1855,12 @@ impl DeskDb {
                     }
                     orphan_vault_keys = prev_keys
                         .into_iter()
-                        .filter(|k| !referenced_keys.contains(k))
+                        .filter(|k| {
+                            owner_prefix
+                                .as_deref()
+                                .is_some_and(|prefix| k.starts_with(prefix))
+                                && !referenced_keys.contains(k)
+                        })
                         .collect();
                 }
                 let install = query_mcp_install_on_conn(tx, &iid)?;
@@ -1891,7 +1897,7 @@ impl DeskDb {
                          last_tool_count = ?3,
                          tool_manifest_sha256 = COALESCE(?4, tool_manifest_sha256),
                          discovered_tools_json = ?5,
-                         updated_at = ?6
+                         updated_at = MAX(?6, updated_at + 1)
                      WHERE install_id = ?7",
                     params![
                         i64::from(ok),
@@ -5469,8 +5475,10 @@ mod automation_actor_tests {
             "riskTier": "read_only",
             "ownerConfirmed": false,
             "vaultRefs": {
-                "EXCLUSIVE": "vault:mcp.exclusive",
-                "SHARED": "vault:mcp.shared"
+                "EXCLUSIVE": "vault:mcp.inst-a.exclusive",
+                "SHARED": "vault:mcp.inst-a.shared",
+                "FOREIGN_PERSONAL": "vault:personal.victim",
+                "OTHER_MCP": "vault:mcp.inst-b.other"
             }
         }))
         .expect("upsert a");
@@ -5480,7 +5488,7 @@ mod automation_actor_tests {
             "transport": "stdio",
             "riskTier": "read_only",
             "vaultRefs": {
-                "SHARED": "vault:mcp.shared"
+                "SHARED": "vault:mcp.inst-a.shared"
             }
         }))
         .expect("upsert b");
@@ -5512,10 +5520,72 @@ mod automation_actor_tests {
         assert!(updated.install["lastToolCount"].is_null());
         assert!(updated.install["toolManifestSha256"].is_null());
         assert_eq!(updated.install["discoveredTools"], json!([]));
-        assert_eq!(updated.orphan_vault_keys, vec!["mcp.exclusive".to_string()]);
+        assert_eq!(
+            updated.orphan_vault_keys,
+            vec!["mcp.inst-a.exclusive".to_string()]
+        );
         assert!(
             updated.install["updatedAt"].as_i64().unwrap() > tested["updatedAt"].as_i64().unwrap()
         );
+    }
+
+    #[test]
+    fn mcp_upsert_resets_test_state_on_owner_confirmed_only_change() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+            .expect("open in-memory db");
+        let sha = "b".repeat(64);
+        let base_false = json!({
+            "installId": "owner-only",
+            "catalogId": "custom",
+            "transport": "stdio",
+            "riskTier": "read_only",
+            "specWithoutSecrets": { "type": "stdio", "command": "echo", "args": [] },
+            "vaultRefs": {},
+            "ownerConfirmed": false
+        });
+        db.upsert_mcp_install(&base_false).expect("seed false");
+        let tested_1 = db
+            .record_mcp_install_test_result(
+                "owner-only",
+                true,
+                Some("warn"),
+                Some(&sha),
+                &[json!({ "name": "ping" })],
+            )
+            .expect("record test 1");
+        assert_eq!(tested_1["lastTestOk"], true);
+        assert_eq!(tested_1["lastTestError"], "warn");
+        assert_eq!(tested_1["lastToolCount"], 1);
+        assert_eq!(tested_1["toolManifestSha256"], sha);
+
+        let mut base_true = base_false.clone();
+        base_true["ownerConfirmed"] = json!(true);
+        let flipped_true = db.upsert_mcp_install(&base_true).expect("flip true");
+        assert_eq!(flipped_true.install["ownerConfirmed"], true);
+        assert!(flipped_true.install["lastTestOk"].is_null());
+        assert!(flipped_true.install["lastTestError"].is_null());
+        assert!(flipped_true.install["lastToolCount"].is_null());
+        assert!(flipped_true.install["toolManifestSha256"].is_null());
+        assert_eq!(flipped_true.install["discoveredTools"], json!([]));
+        assert!(flipped_true.orphan_vault_keys.is_empty());
+
+        let tested_2 = db
+            .record_mcp_install_test_result(
+                "owner-only",
+                true,
+                None,
+                Some(&sha),
+                &[json!({ "name": "pong" })],
+            )
+            .expect("record test 2");
+        assert_eq!(tested_2["lastTestOk"], true);
+        let flipped_false = db.upsert_mcp_install(&base_false).expect("flip false");
+        assert_eq!(flipped_false.install["ownerConfirmed"], false);
+        assert!(flipped_false.install["lastTestOk"].is_null());
+        assert!(flipped_false.install["lastTestError"].is_null());
+        assert!(flipped_false.install["lastToolCount"].is_null());
+        assert!(flipped_false.install["toolManifestSha256"].is_null());
+        assert_eq!(flipped_false.install["discoveredTools"], json!([]));
     }
 
     #[test]
@@ -5589,19 +5659,30 @@ mod automation_actor_tests {
         })
         .expect("set future");
 
+        let after_test = db
+            .record_mcp_install_test_result(
+                "mono-id",
+                true,
+                None,
+                Some(&"c".repeat(64)),
+                &[json!({ "name": "ping" })],
+            )
+            .expect("record test future");
+        assert_eq!(after_test["updatedAt"], future + 1);
+
         let after_enabled = db
             .update_mcp_install("mono-id", &json!({ "enabled": false }))
             .expect("patch enabled");
-        assert_eq!(after_enabled["updatedAt"], future + 1);
+        assert_eq!(after_enabled["updatedAt"], future + 2);
 
         let after_providers = db
             .update_mcp_install("mono-id", &json!({ "targetProviders": ["claude"] }))
             .expect("patch providers");
-        assert_eq!(after_providers["updatedAt"], future + 2);
+        assert_eq!(after_providers["updatedAt"], future + 3);
 
         let after_bots = db
             .update_mcp_install("mono-id", &json!({ "targetBotIds": ["bot-1"] }))
             .expect("patch bots");
-        assert_eq!(after_bots["updatedAt"], future + 3);
+        assert_eq!(after_bots["updatedAt"], future + 4);
     }
 }
