@@ -63,6 +63,7 @@ pub use af_desk_factory::host_resources;
 pub use af_desk_factory::http_primitives;
 pub use af_desk_factory::http1;
 pub use af_desk_factory::incident_store;
+pub use af_desk_factory::inline_report_mcp;
 pub use af_desk_factory::isolated_git;
 pub use af_desk_factory::limit_resume;
 pub use af_desk_factory::lock;

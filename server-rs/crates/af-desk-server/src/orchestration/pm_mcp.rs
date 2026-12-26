@@ -557,8 +557,33 @@ fn tool_descriptor(
     })
 }
 
+pub(crate) fn coding_provider_ids() -> Vec<&'static str> {
+    crate::providers::SupportedProvider::ALL
+        .into_iter()
+        .filter(|provider| provider.descriptor().capabilities.af_coding_delegation)
+        .map(crate::providers::SupportedProvider::id)
+        .collect()
+}
+
+pub(crate) fn coding_providers_label() -> String {
+    coding_provider_ids().join(", ")
+}
+
+fn coding_provider_schema() -> Value {
+    let ids = coding_provider_ids();
+    let label = ids.join(", ");
+    json!({
+        "type": "string",
+        "description": format!("Worker provider: {label}."),
+        "minLength": 1,
+        "maxLength": 32,
+        "enum": ids,
+    })
+}
+
 /// Returns the canonical `tools/list` definitions for the `afdesk_pm` server.
 pub fn pm_tool_definitions() -> Vec<Value> {
+    let providers_label = coding_providers_label();
     let status = tool_descriptor(
         PM_TOOL_GET_PROJECT_STATUS,
         "Read the bounded, paged status rows of this PM's project (cards, runs, slices).",
@@ -595,12 +620,14 @@ pub fn pm_tool_definitions() -> Vec<Value> {
     );
     let start = tool_descriptor(
         PM_TOOL_START_SESSION,
-        "Start one coding worker (af run) for this project; only claude or codex, at most one start per user turn.",
+        &format!(
+            "Start one coding worker (af run) for this project; only {providers_label}, at most one start per user turn."
+        ),
         ToolAnnotations::local_write(false),
         object_schema(
             json!({
                 "requestId": string_schema("Caller-chosen unique request id.", MAX_ID_LEN),
-                "provider": string_schema("Worker provider: claude or codex.", 32),
+                "provider": coding_provider_schema(),
                 "model": string_schema("Pinned worker model.", MAX_ID_LEN),
                 "effort": string_schema("Optional pinned reasoning effort.", 32),
                 "composition": string_schema("Optional workflow: the `id` of a `ready` row from `get_project_status` with filter `workflow`. Omit it to start as usual.", MAX_ID_LEN),
@@ -665,7 +692,7 @@ pub fn pm_tool_definitions() -> Vec<Value> {
                             "ownedPaths": string_array_schema("Paths the slice owns.", MAX_OWNED_PATHS, 512),
                             "task": string_schema("Self-contained instructions delivered verbatim to the worker. Include its path scope and acceptance command.", MAX_PROMPT_LEN),
                             "acceptanceCommand": string_schema("Acceptance command for the slice.", 512),
-                            "provider": string_schema("Worker provider: claude or codex.", 32),
+                            "provider": coding_provider_schema(),
                             "model": string_schema("Pinned worker model.", MAX_ID_LEN),
                             "effort": string_schema("Optional pinned reasoning effort.", 32),
                             "composition": string_schema("Optional workflow: the `id` of a `ready` row from `get_project_status` with filter `workflow`. The person who approves the plan sees it.", MAX_ID_LEN),
@@ -989,7 +1016,10 @@ fn require_supported_provider(provider: &str) -> Result<String, PmToolError> {
         }
         _ => Err(PmToolError::new(
             "unsupported_af_coding_provider",
-            "af coding workers support only claude or codex; the pinned provider is never substituted",
+            format!(
+                "af coding workers support only {}; the pinned provider is never substituted",
+                coding_providers_label()
+            ),
         )),
     }
 }
@@ -3070,6 +3100,42 @@ mod tests {
             start["inputSchema"]["properties"]["ownedPaths"]["minItems"],
             1
         );
+    }
+
+    #[test]
+    fn tool_schema_and_validation_derive_coding_providers_from_registry() {
+        let expected: Vec<Value> = coding_provider_ids().into_iter().map(Value::from).collect();
+        let defs = pm_tool_definitions();
+        let start = defs
+            .iter()
+            .find(|d| d["name"] == PM_TOOL_START_SESSION)
+            .unwrap();
+        assert_eq!(
+            start["inputSchema"]["properties"]["provider"]["enum"],
+            Value::Array(expected.clone())
+        );
+        let plan = defs
+            .iter()
+            .find(|d| d["name"] == PM_TOOL_PLAN_SLICES)
+            .unwrap();
+        assert_eq!(
+            plan["inputSchema"]["properties"]["slices"]["items"]["properties"]["provider"]["enum"],
+            Value::Array(expected)
+        );
+        for provider in crate::providers::SupportedProvider::ALL {
+            let res = require_supported_provider(provider.id());
+            if provider.descriptor().capabilities.af_coding_delegation {
+                assert_eq!(res.as_deref(), Ok(provider.id()));
+            } else {
+                let err = res.expect_err("non-delegating provider must fail");
+                assert_eq!(err.code, "unsupported_af_coding_provider");
+                assert!(err.message.contains(&coding_providers_label()));
+            }
+        }
+        for bad in ["", " ", "../evil", "never-registered"] {
+            let err = require_supported_provider(bad).expect_err("invalid provider must fail");
+            assert_eq!(err.code, "unsupported_af_coding_provider");
+        }
     }
 
     fn decided(f: &Fixture) -> Vec<Value> {

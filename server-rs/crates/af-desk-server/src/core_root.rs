@@ -40,6 +40,7 @@ pub mod host_resources;
 pub mod http1;
 pub mod http_primitives;
 pub mod incident_store;
+pub mod inline_report_mcp;
 pub mod isolated_git;
 pub mod lock;
 pub mod mcp_caller;

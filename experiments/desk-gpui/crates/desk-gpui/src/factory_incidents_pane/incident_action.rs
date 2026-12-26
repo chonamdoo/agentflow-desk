@@ -229,6 +229,9 @@ impl FactoryIncidentsPane {
         let Some(id) = self.selected_incident_id.clone() else {
             return;
         };
+        if self.draft_detail_loading && self.draft_detail_id.as_ref() == Some(&id) {
+            return;
+        }
         let same = self.draft_detail_id.as_ref() == Some(&id);
         let shown = self.selected_draft_detail.take().filter(|_| same);
         self.load_incident_draft_detail(id, cx);

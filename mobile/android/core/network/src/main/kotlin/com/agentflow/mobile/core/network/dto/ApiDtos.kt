@@ -123,6 +123,22 @@ data class ApprovalSummaryDto(
 )
 
 @Serializable
+data class SkillScriptFileDto(
+    val relPath: String = "",
+    val sha256: String = "",
+    val bytes: Long = 0L,
+)
+
+@Serializable
+data class SkillScriptApprovalDto(
+    val skillId: String = "",
+    val skillName: String = "",
+    val treeSha256: String = "",
+    val files: List<SkillScriptFileDto> = emptyList(),
+    val keptUntil: String = "",
+)
+
+@Serializable
 data class BotApprovalDto(
     val approvalId: String,
     val cardId: String = "",
@@ -141,7 +157,9 @@ data class BotApprovalDto(
     val expiresAt: JsonPrimitive? = null,
     val expiresAtMs: Long = 0L,
     val summary: ApprovalSummaryDto? = null,
+    @Serializable(with = OutboundSendPreviewWireSerializer::class)
     val sendPreview: OutboundSendPreviewDto? = null,
+    val skillScript: SkillScriptApprovalDto? = null,
     val botExplanation: String = "",
 )
 
@@ -163,8 +181,18 @@ data class NeedsYouCardDto(
     val payloadSha256: String = "",
     val policyEpoch: Int = 1,
     val summary: ApprovalSummaryDto? = null,
+    @Serializable(with = OutboundSendPreviewWireSerializer::class)
     val sendPreview: OutboundSendPreviewDto? = null,
+    val skillScript: SkillScriptApprovalDto? = null,
     val botExplanation: String = "",
+    val source: String = "",
+    val status: String = "",
+    val actionId: String = "",
+    val actionClass: String = "write_external",
+    val reversible: Boolean = true,
+    val tainted: Boolean = false,
+    val createdAt: JsonPrimitive? = null,
+    val expiresAt: JsonPrimitive? = null,
 )
 
 @Serializable
@@ -342,10 +370,18 @@ data class QueuedMessageDto(
 )
 
 @Serializable
+data class SessionTurnDto(
+    val id: String = "",
+    val status: String = "",
+    val stopReason: String? = null,
+)
+
+@Serializable
 data class SessionDetailResponseDto(
     val session: SessionDto? = null,
     val items: List<SessionItemDto> = emptyList(),
     val threads: List<SessionThreadDto> = emptyList(),
+    val turns: List<SessionTurnDto> = emptyList(),
     val queuedMessages: List<QueuedMessageDto> = emptyList(),
 )
 
@@ -623,6 +659,7 @@ data class ProviderDescriptorDto(
     val displayName: String = "",
     val aliases: List<String> = emptyList(),
     val loginCommand: String? = null,
+    val capabilities: ProviderAccountCapabilitiesDto = ProviderAccountCapabilitiesDto(),
 )
 
 @Serializable
@@ -1488,6 +1525,8 @@ data class OutboundSendPreviewDto(
     val attachmentSha256s: List<String> = emptyList(),
     val threadId: String? = null,
     val payloadSha256: String = "",
+    @SerialName(OUTBOUND_SEND_PREVIEW_WIRE_KEY)
+    val wire: JsonObject? = null,
 )
 
 @Serializable

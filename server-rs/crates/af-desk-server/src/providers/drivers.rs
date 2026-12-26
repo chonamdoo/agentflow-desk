@@ -3319,6 +3319,7 @@ where
                                 stdin_alive_guard.mark_dead();
                             }
                         }
+                        let is_first_output = !saw_output;
                         saw_output = true;
                         startup_deadline = None;
                         if exit_status.is_none() && !cancelled {
@@ -3326,7 +3327,11 @@ where
                         }
                         if exit_status.is_some() {
                             post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
-                        } else if !cancelled && (tracker.take_activity_changed() || last_progress.elapsed() >= stdout_throttle) {
+                        } else if !cancelled
+                            && (is_first_output
+                                || tracker.take_activity_changed()
+                                || last_progress.elapsed() >= stdout_throttle)
+                        {
                             on_progress(CliProgressSignal {
                                 heartbeat: false,
                                 has_output: true,
@@ -4762,5 +4767,72 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             .expect("sink must preserve assistant usage");
         assert_eq!(sink_usage.input_tokens, 4400);
         assert_eq!(sink_usage.output_tokens, 20);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn first_output_bypasses_stdout_throttle_window() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("af-first-output-bypass-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bin = dir.join("fake-fast-output");
+        let script = r#"#!/bin/sh
+sleep 0.02
+printf '%s\n' '{"type":"thread.started","thread_id":"th-fast-1"}'
+sleep 0.25
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'
+"#;
+        std::fs::write(&bin, script).expect("write fake cli");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake cli");
+
+        let cli = test_cli_for_script(bin, dir.clone());
+        let spec = empty_process_spec();
+        let started = std::time::Instant::now();
+        let mut first_output_at: Option<std::time::Duration> = None;
+        let mut signals = Vec::new();
+        let res = run_one_shot_with_evidence_and_approval(
+            &cli,
+            &spec,
+            StreamDialect::CodexJsonl,
+            StartupTimeout::Standard,
+            TurnHandles {
+                provider_label: "codex",
+                heartbeat_interval: Duration::from_secs(5),
+                usage_sink: None,
+                file_sink: None,
+                activity_sink: None,
+                launch_gate: None,
+                cancel_rx: None,
+            },
+            OneShotControlOptions {
+                evidence_sink: None,
+                interactive_control: None,
+                tool_approval: None,
+                live_progress: None,
+                subagent_control: None,
+                cli_process_tracker: None,
+            },
+            |signal| {
+                signals.push(signal);
+                if signal.has_output && first_output_at.is_none() {
+                    first_output_at = Some(started.elapsed());
+                }
+            },
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        if let Err(err) = res {
+            panic!("unexpected error: {} ({})", err.code, err.message);
+        }
+        assert!(signals.iter().any(|s| s.has_output && !s.heartbeat));
+        let first_elapsed = first_output_at.expect("first output signal must fire");
+        assert!(
+            first_elapsed < Duration::from_millis(500),
+            "expected immediate first output inside throttle window, got {first_elapsed:?}"
+        );
     }
 }

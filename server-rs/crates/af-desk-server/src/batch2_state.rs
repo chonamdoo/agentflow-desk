@@ -152,6 +152,7 @@ pub struct Batch2State {
     pub setup_recovery_scope: Option<String>,
     pub setup_status_cache: Arc<crate::setup_status::SetupStatusCache>,
     pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
+    pub provider_login_sessions: Arc<crate::provider_login_sessions::ProviderLoginSessionManager>,
     pub auth_checks: Arc<crate::account_auth_runtime::AuthCheckCoordinator>,
     pub usage_cache: Arc<crate::account_auth_runtime::UsageQueryCache>,
     pub active_account_turns: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
@@ -239,6 +240,15 @@ impl Batch2State {
         keystore: Arc<dyn af_vault::keystore::MasterKeyStore>,
     ) {
         self.direct_api.set_keystore(keystore);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_provider_login_sessions(
+        mut self,
+        manager: Arc<crate::provider_login_sessions::ProviderLoginSessionManager>,
+    ) -> Self {
+        self.provider_login_sessions = manager;
+        self
     }
 
     pub fn issue_remote_image_grant(&self, url: String) -> (String, String) {

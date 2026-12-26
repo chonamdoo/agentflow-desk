@@ -1062,6 +1062,18 @@ const REGISTRATION: &ProviderRegistration = ProviderId::Claude.registration();
 
 impl ProviderAdapter for ClaudeAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::StdioConfig;
+    const ACCOUNT_CAPABILITIES: af_protocol::ProviderAccountCapabilities =
+        af_protocol::ProviderAccountCapabilities {
+            official_login: true,
+            identity_verification: true,
+            isolated_multi_profile: true,
+            individual_logout: true,
+            concurrent_multi_account: true,
+            per_account_usage_source: false,
+            latest_version_check: true,
+            opt_in_auto_update: false,
+        };
+    const RESET_BOUND_IDENTITY_ON_REBIND: bool = true;
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         id: REGISTRATION.id,
         aliases: REGISTRATION.aliases,
@@ -1171,6 +1183,116 @@ impl ProviderAdapter for ClaudeAdapter {
             install_methods: crate::provider_update::CLAUDE_INSTALL_METHODS,
         },
     };
+
+    fn reset_bound_identity_for_rebind(
+        &self,
+        data_dir: &Path,
+        account_id: &str,
+        auth_generation: i64,
+    ) {
+        let _ = super::claude_auth::reset_claude_bound_identity_for_rebind(
+            data_dir,
+            account_id,
+            Some(auth_generation),
+        );
+    }
+
+    fn build_login_command_payload(
+        &self,
+        account_id: &str,
+        data_dir: &Path,
+        validated_profile_dir: Option<&Path>,
+    ) -> Option<Value> {
+        let home_dir = crate::agy_account::resolve_user_home_dir(data_dir);
+        super::claude_auth::build_claude_login_command_payload(
+            account_id,
+            validated_profile_dir,
+            &home_dir,
+        )
+    }
+
+    async fn probe_account_identity(
+        &self,
+        ctx: &super::AccountIdentityProbeContext<'_>,
+    ) -> super::AccountIdentityProbeOutcome {
+        let desc = &Self::DESCRIPTOR;
+        if crate::setup_status::find_executable(desc.binary_name, ctx.probe_env).is_none() {
+            let snap = crate::provider_secrets_store::AccountProbeSnapshot::not_connected(Some(
+                format!("{} CLI가 설치되지 않았습니다", desc.display_name),
+            ));
+            return super::AccountIdentityProbeOutcome {
+                verification_state:
+                    crate::account_auth_runtime::AccountVerificationState::Unverified,
+                isolation_status: crate::account_auth_runtime::AccountIsolationStatus::Unverified,
+                identity_source: crate::account_auth_runtime::AccountIdentitySource::None,
+                identity_subject: None,
+                identity_org: None,
+                failure_class: snap
+                    .failure_class
+                    .as_deref()
+                    .and_then(crate::account_auth_runtime::AccountFailureClass::parse),
+                error_message: snap.error_message.clone(),
+                snapshot: Some(snap),
+            };
+        }
+        let res = super::claude_auth::probe_claude_subscription_account(
+            ctx.account,
+            ctx.data_dir,
+            ctx.probe_env,
+        )
+        .await;
+        let mut snap = res.snapshot;
+        snap.verification_state = Some(res.record.verification_state.as_str().to_string());
+        snap.isolation_status = Some(res.record.isolation_status.as_str().to_string());
+        let (identity_source, identity_source_str) = match res.record.identity_source {
+            super::claude_auth::ClaudeIdentitySource::CliStatus => (
+                crate::account_auth_runtime::AccountIdentitySource::CliStatus,
+                "official_cli",
+            ),
+            super::claude_auth::ClaudeIdentitySource::None => (
+                crate::account_auth_runtime::AccountIdentitySource::None,
+                "none",
+            ),
+        };
+        snap.identity_source = Some(identity_source_str.to_string());
+        snap.identity_subject = res
+            .record
+            .identity_subject_hash
+            .clone()
+            .or_else(|| snap.account_email.clone());
+        snap.identity_org = res.record.identity_org_id.clone();
+        snap.failure_class = res.record.failure_class.map(|c| c.as_str().to_string());
+        if res.record.auth_generation > 0 {
+            snap.auth_generation = Some(res.record.auth_generation as i64);
+        }
+        let verification_state = match res.record.verification_state.as_str() {
+            "verified" => crate::account_auth_runtime::AccountVerificationState::Verified,
+            "needs_login" => crate::account_auth_runtime::AccountVerificationState::NeedsLogin,
+            "unsupported" => crate::account_auth_runtime::AccountVerificationState::Unsupported,
+            _ => crate::account_auth_runtime::AccountVerificationState::Unverified,
+        };
+        let isolation_status = match res.record.isolation_status.as_str() {
+            "isolated_verified" => {
+                crate::account_auth_runtime::AccountIsolationStatus::IsolatedVerified
+            }
+            "host_shared" => crate::account_auth_runtime::AccountIsolationStatus::HostShared,
+            "unsupported" => crate::account_auth_runtime::AccountIsolationStatus::Unsupported,
+            _ => crate::account_auth_runtime::AccountIsolationStatus::Unverified,
+        };
+        super::AccountIdentityProbeOutcome {
+            verification_state,
+            isolation_status,
+            identity_source,
+            identity_subject: snap.identity_subject.clone(),
+            identity_org: snap.identity_org.clone(),
+            failure_class: snap
+                .failure_class
+                .as_deref()
+                .and_then(crate::account_auth_runtime::AccountFailureClass::parse),
+            error_message: snap.error_message.clone(),
+            snapshot: Some(snap),
+        }
+    }
 }
 
 const CLAUDE_AUTO_MEMORY_OFF_ENV: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
@@ -1704,6 +1826,19 @@ impl ClaudeAdapter {
                         config_path,
                         &lsp.server_name,
                         &lsp.allowed_tool_names,
+                    );
+                }
+                if request
+                    .permission
+                    .allows_inline_report_mcp(IsolationScope::Session)
+                    && let Some(ir) = &request.inline_report_mcp
+                    && let Some(config_path) = &ir.mcp_config_path
+                {
+                    append_claude_mcp_attachment(
+                        &mut args,
+                        config_path,
+                        &ir.server_name,
+                        &ir.allowed_tool_names,
                     );
                 }
                 if let Some(ro) = &request.readonly_mcp
@@ -3208,6 +3343,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -3248,6 +3384,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -3339,6 +3476,7 @@ mod tests {
                     readonly_mcp: None,
                     session_work_items_mcp: None,
                     lsp_bridge_mcp: None,
+                    inline_report_mcp: None,
                     skill_mcp: None,
                     external_mcp: None,
                     attachments: &[],
@@ -3422,6 +3560,7 @@ mod tests {
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -3613,6 +3752,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -3698,6 +3838,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -3751,6 +3892,7 @@ mod tests {
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],

@@ -1,3 +1,6 @@
+#[path = "gates_model/d22_gates.rs"]
+mod d22_gates;
+
 use std::process::ExitCode;
 
 use af_design_model::{Outcome, Step, StepKind, explore, report};
@@ -2000,6 +2003,8 @@ fn main() -> ExitCode {
         },
     );
 
+    ok &= d22_gates::check(tr);
+    println!();
     println!(
         "결과: {}",
         if ok {

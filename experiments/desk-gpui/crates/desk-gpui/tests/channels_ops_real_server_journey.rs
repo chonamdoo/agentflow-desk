@@ -422,7 +422,10 @@ pub fn run() {
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
     let seeded = seed_real_pairings_and_verify_501(&runtime, &base_url, token);
     let client_for_revoke = seeded.client.clone();
+    let client_for_perf = seeded.client.clone();
     let client_slot = Arc::new(Mutex::new(Some(seeded.client)));
+    let slot_for_switch = Arc::clone(&client_slot);
+    let base_url_for_switch = base_url.clone();
     let confirmed_id = seeded.confirmed_id;
     let pending_id = seeded.pending_id;
 
@@ -557,6 +560,58 @@ pub fn run() {
                     ));
                 })
                 .expect("assert second reload_all state");
+
+            ops_view
+                .update(cx, |view, cx| {
+                    view.reload_if_stale(cx);
+                    assert!(
+                        !view.loading,
+                        "fresh ChannelsOpsView cache should skip duplicate reload on tab switch"
+                    );
+                    assert_eq!(view.pairings().len(), 1);
+                })
+                .expect("assert reload_if_stale skips fresh cache");
+
+            runtime_revoke.block_on(async {
+                let doc = client_for_perf
+                    .get_settings_document()
+                    .await
+                    .expect("GET /api/settings document round-trip");
+                assert!(!doc.self_improvement.proposal_mode.is_empty() || !doc.self_improvement.enabled);
+
+                let (network_res, _tailscale_res, _probe_res) = tokio::join!(
+                    client_for_perf.get_network_status(),
+                    client_for_perf.get_tailscale_status(),
+                    client_for_perf.probe_tailscale_vpn(),
+                );
+                assert!(
+                    network_res.is_ok(),
+                    "network status must succeed independently of tailscale/probe: {network_res:?}"
+                );
+            });
+
+            let replacement_client = DeskClient::new(
+                DeskConfig::new(
+                    base_url_for_switch,
+                    "replaced-connection-token-0123456789abcdef".to_string(),
+                )
+                .expect("replacement DeskConfig"),
+            )
+            .expect("replacement DeskClient");
+            *slot_for_switch.lock().expect("lock client slot") = Some(replacement_client);
+            ops_view
+                .update(cx, |view, cx| {
+                    view.reload_if_stale(cx);
+                    assert!(
+                        view.pairings().is_empty(),
+                        "switching DeskConfig must immediately clear prior pairings"
+                    );
+                    assert!(
+                        view.pending_pairings().is_empty(),
+                        "switching DeskConfig must immediately clear prior pending pairings"
+                    );
+                })
+                .expect("assert config switch clears stale cache");
 
             if let Ok(mut guard) = server_guard_exit.lock() {
                 drop(guard.take());

@@ -57,6 +57,27 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
         }
     }
 
+    public func dismissNotifications(ids: [String]) async throws -> InboxDismissResult {
+        try await profileStore.executeIsolated { context in
+            guard context.profile.scope != .readonly else {
+                throw DomainError.serverRefused(
+                    code: "mobile_readonly",
+                    message: "보기 전용으로 연결된 기기에서는 알림을 치울 수 없습니다."
+                )
+            }
+            let response: DismissInboxResponseDTO = try await apiClient.post(
+                baseURL: context.profile.baseURL,
+                path: "/api/inbox/dismiss",
+                body: DismissInboxRequestDTO(ids: ids),
+                bearerToken: context.token
+            )
+            return InboxDismissResult(
+                updated: response.updated ?? 0,
+                skippedAfIds: response.skippedAfIds ?? []
+            )
+        }
+    }
+
     public func fetchUsage(now: Date) async throws -> UsageOverview {
         try await profileStore.executeIsolated { context in
             let formatter = DateFormatter()

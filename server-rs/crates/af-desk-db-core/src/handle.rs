@@ -1,11 +1,12 @@
 use std::collections::HashSet;
+use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use af_protocol::providers::{KNOWN_PROVIDER_IDS, canonical_provider_id};
 use af_redact::{SecretVerdict, inspect_text_for_persistence};
-use chrono::Utc;
+use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,6 +18,9 @@ use crate::models::{ProjectExecution, ProjectRecord};
 
 pub const BOT_TURN_LOGIN_PREFIX: &str = "bot_turn_login:";
 pub const SKILL_SCRIPT_ACTION_PREFIX: &str = "skill_script:";
+pub type ProtectedLoginDirs = fn(&Path, Option<&str>) -> Vec<String>;
+pub const MAINTENANCE_BATCH_ROWS: usize = 50;
+pub const BUDGET_ALERT_SQL: &str = "inbox_items.id LIKE 'budget:%'";
 pub const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at, no_comment_policy, default_accounts_json FROM projects";
 
 pub struct QaArtifactInput<'a> {
@@ -120,6 +124,26 @@ pub fn now_iso() -> String {
 
 pub fn now_millis() -> i64 {
     Utc::now().timestamp_millis()
+}
+
+pub fn millis_to_iso_utc(ms: i64) -> String {
+    DateTime::from_timestamp_millis(ms)
+        .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true))
+        .unwrap_or_default()
+}
+
+pub fn set_policy_flag_on_tx(
+    tx: &Connection,
+    key: &str,
+    value: &str,
+    now_ms: i64,
+) -> Result<(), DbError> {
+    tx.execute(
+        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![key, value, now_ms],
+    )?;
+    Ok(())
 }
 
 pub fn new_uuid() -> String {
@@ -588,6 +612,65 @@ pub fn resolve_default_bot_conversation_id_on_conn(
         }
         generation = generation.saturating_add(1);
     }
+}
+
+pub fn ct_eq_hex_64(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if ab.len() != 64 || bb.len() != 64 {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for idx in 0..64 {
+        diff |= black_box(ab[idx]) ^ black_box(bb[idx]);
+    }
+    black_box(diff) == 0
+}
+
+pub fn allowed_projects_param(allowed_project_ids: Option<&[String]>) -> Option<String> {
+    allowed_project_ids.map(|ids| json!(ids).to_string())
+}
+
+pub fn listed_in_param(project_expr: &str, param: usize) -> String {
+    format!("(?{param} IS NULL OR {project_expr} IN (SELECT value FROM json_each(?{param})))")
+}
+
+pub fn in_allowed_projects(project_expr: &str, param: usize) -> String {
+    listed_in_param(&format!("COALESCE(TRIM({project_expr}), '')"), param)
+}
+
+pub fn row_or_session_project(table: &str) -> String {
+    format!(
+        "COALESCE(NULLIF(TRIM({table}.project_id), ''), \
+         (SELECT project_id FROM sessions WHERE sessions.id = {table}.session_id))"
+    )
+}
+
+pub fn row_or_session_in_allowed_projects(table: &str, param: usize) -> String {
+    in_allowed_projects(&row_or_session_project(table), param)
+}
+
+pub fn inbox_in_allowed_projects(param: usize) -> String {
+    format!(
+        "{} AND (?{param} IS NULL OR NOT ({BUDGET_ALERT_SQL}) \
+         OR COALESCE(TRIM(inbox_items.project_id), '') != '')",
+        row_or_session_in_allowed_projects("inbox_items", param)
+    )
+}
+
+pub fn bot_in_allowed_projects(bot_expr: &str, param: usize) -> String {
+    in_allowed_projects(
+        &format!("(SELECT value FROM desk_flags WHERE key = 'bot_project_id:' || {bot_expr})"),
+        param,
+    )
+}
+
+pub fn session_in_allowed_projects(session_expr: &str, param: usize) -> String {
+    listed_in_param(
+        &format!(
+            "(SELECT COALESCE(TRIM(project_id), '') FROM sessions WHERE sessions.id = {session_expr})"
+        ),
+        param,
+    )
 }
 
 #[cfg(test)]

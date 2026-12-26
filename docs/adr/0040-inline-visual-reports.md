@@ -24,7 +24,7 @@
 | Express 컴파일러(`compile_express_source_surface`)와 세션 인라인 블록 빌더(`build_session_genui_blocks`)가 존재한다 | `server-rs/crates/af-desk-server/src/session_genui.rs:602`, `server-rs/crates/af-desk-server/src/session_genui.rs:817` |
 | DB 저장 시 `stamp_genui_block_ids`가 `{item_id}:{fence_index}`로 `blockId`·`surfaceId`를 찍고 `agent.item.completed` 이벤트를 발행한다 | `server-rs/crates/af-desk-db/src/write_sessions.rs:460`, `server-rs/crates/af-desk-db/src/write_sessions.rs:4492`, `server-rs/crates/af-desk-db/src/write_sessions.rs:4531` |
 | 메시지당 GenUI 블록 상한은 8개·총 256 KiB다 | `server-rs/crates/af-desk-server/src/decision_grounding_scalars.rs:9-10` |
-| 봇 GenUI 제출 경로는 `bot_approvals`에 승인 요청을 기록하고 `approvalId`를 돌려주므로 읽기 전용 보고서에 재사용할 수 없다 | `server-rs/crates/af-desk-server/src/routes_batch3/bot_genui_skills.rs:507`, `server-rs/crates/af-desk-db/src/bot_genui.rs:405` |
+| 봇 GenUI 제출 경로는 `bot_approvals`에 승인 요청을 기록하고 `approvalId`를 돌려주므로 읽기 전용 보고서에 재사용할 수 없다 | `server-rs/crates/af-desk-server/src/routes_batch3/bot_genui_skills.rs:507`, `server-rs/crates/af-desk-db-bots/src/bot_genui.rs:406` |
 | 로컬 MCP HTTP 처리기(`handle_mcp_request`)가 단일 루프백 `Host`, `Origin` 거절, bearer 토큰 인증을 강제한다 | `server-rs/crates/af-desk-server/src/mcp_http.rs:200`, `server-rs/crates/af-desk-server/src/mcp_http.rs:248` |
 | 공통 MCP 응답 봉투(`envelope_output_schema`, `ok_envelope`, `err_envelope`)가 이미 존재한다 | `server-rs/crates/af-desk-server/src/mcp_contract.rs:109-145` |
 | 일반 세션의 `TurnRequest`는 `routing: None`이며 `TurnRequest`에는 아직 보고서 MCP 첨부 필드가 없다 | `server-rs/crates/af-desk-server/src/session_runner.rs:9269`, `server-rs/crates/af-desk-server/src/providers/mod.rs:2643-2662` |
@@ -68,7 +68,7 @@
 
 S0(이 ADR·계약·`PARTS.md`·공용 fixture) 확정 후 아래 순서로 파일 중복 없이 진행한다.
 
-- **서버·Mac 트랙**: S1(`af-protocol` 스키마·컴파일) → S2(`report_mcp.rs`·어댑터) · S4(`capabilities`·생성 타입) → S3(`session_runner`·저장 통합), 병행 M1 → M2(Mac GPUI).
+- **서버·Mac 트랙**: S1(`af-protocol` 스키마·컴파일) → S2(`inline_report_mcp.rs`·어댑터) · S4(`capabilities`·생성 타입) → S3(`session_runner`·저장 통합), 병행 M1 → M2(Mac GPUI).
 - **Web·모바일 트랙**: W1 → W2 → W3(Web), A1 → A2(Android), I1 → I2(iOS).
 - **게이트**: 4개 앱을 같은 실제 서버에 연결해 통합 검증을 통과한 뒤에만 `sessions.inline_reports`를 연다.
 

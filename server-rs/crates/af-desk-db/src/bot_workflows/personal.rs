@@ -17,7 +17,7 @@ pub fn device(def: &Value) -> String {
     format!("local:{}:{}", def["version"], jstr(def, "definitionSha256"))
 }
 
-pub(super) fn invalidate_definition(
+pub(crate) fn invalidate_definition(
     tx: &Connection,
     bot: &str,
     wf: &str,
