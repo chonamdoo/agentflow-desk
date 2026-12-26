@@ -384,23 +384,26 @@ struct AccountFailoverLimitSheetHost: View {
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     let store: AccountFailoverStore
     let onOpenSettings: () -> Void
+    @State private var ownedLimitSheetId: String?
 
     private var presentedNotice: Binding<ProviderLimitReachedNotice?> {
         Binding(
             get: {
                 guard let notice = store.state.activeLimitNotice else { return nil }
-                if let sheetCoordinator,
-                   let activeId = sheetCoordinator.activeSheetId,
-                   activeId != "account-limit-notice-\(notice.id)" {
-                    return nil
+                let sheetId = "account-limit-notice-\(notice.id)"
+                if let sheetCoordinator {
+                    guard sheetCoordinator.activeSheetId == sheetId else { return nil }
+                } else {
+                    guard ownedLimitSheetId == sheetId else { return nil }
                 }
                 return notice
             },
             set: { next in
                 if next == nil {
-                    if let current = store.state.activeLimitNotice {
-                        NaraSheetSlotHelper.release(id: "account-limit-notice-\(current.id)", coordinator: sheetCoordinator)
+                    if let ownedLimitSheetId {
+                        NaraSheetSlotHelper.release(id: ownedLimitSheetId, coordinator: sheetCoordinator)
                     }
+                    ownedLimitSheetId = nil
                     store.send(.dismissLimitNotice)
                 }
             }
@@ -409,28 +412,49 @@ struct AccountFailoverLimitSheetHost: View {
 
     var body: some View {
         Color.clear.frame(width: 0, height: 0)
-            .onChange(of: store.state.activeLimitNotice?.id) { _, nextId in
+            .onChange(of: store.state.activeLimitNotice?.id, initial: true) { oldId, nextId in
+                if let oldId, oldId != nextId {
+                    NaraSheetSlotHelper.release(id: "account-limit-notice-\(oldId)", coordinator: sheetCoordinator)
+                    if ownedLimitSheetId == "account-limit-notice-\(oldId)" {
+                        ownedLimitSheetId = nil
+                    }
+                }
                 guard let nextId else { return }
-                if !NaraSheetSlotHelper.acquire(id: "account-limit-notice-\(nextId)", coordinator: sheetCoordinator) {
-                    return
+                let sheetId = "account-limit-notice-\(nextId)"
+                if NaraSheetSlotHelper.acquire(id: sheetId, coordinator: sheetCoordinator) {
+                    ownedLimitSheetId = sheetId
+                } else if sheetCoordinator?.activeSheetId == sheetId {
+                    ownedLimitSheetId = sheetId
                 }
             }
+            .onDisappear {
+                if let ownedLimitSheetId {
+                    NaraSheetSlotHelper.release(id: ownedLimitSheetId, coordinator: sheetCoordinator)
+                }
+                ownedLimitSheetId = nil
+            }
             .sheet(item: presentedNotice) { notice in
+                let sheetId = "account-limit-notice-\(notice.id)"
                 LimitReachedNoticeSheet(
                     notice: notice,
                     onOpenSettings: {
-                        NaraSheetSlotHelper.release(id: "account-limit-notice-\(notice.id)", coordinator: sheetCoordinator)
+                        NaraSheetSlotHelper.release(id: sheetId, coordinator: sheetCoordinator)
+                        ownedLimitSheetId = nil
                         store.send(.dismissLimitNotice)
                         onOpenSettings()
                     },
                     onDismiss: {
-                        NaraSheetSlotHelper.release(id: "account-limit-notice-\(notice.id)", coordinator: sheetCoordinator)
+                        NaraSheetSlotHelper.release(id: sheetId, coordinator: sheetCoordinator)
+                        ownedLimitSheetId = nil
                         store.send(.dismissLimitNotice)
                     }
                 )
                 .id(notice.id)
                 .onDisappear {
-                    NaraSheetSlotHelper.release(id: "account-limit-notice-\(notice.id)", coordinator: sheetCoordinator)
+                    NaraSheetSlotHelper.release(id: sheetId, coordinator: sheetCoordinator)
+                    if ownedLimitSheetId == sheetId {
+                        ownedLimitSheetId = nil
+                    }
                 }
             }
     }

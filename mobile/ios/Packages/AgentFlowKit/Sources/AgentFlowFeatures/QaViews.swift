@@ -387,7 +387,6 @@ public struct QaApprovalSheetView: View {
                 }
             }
         }
-        .interactiveDismissDisabled(state.isSubmitting)
     }
 }
 
@@ -884,11 +883,13 @@ private struct QaArtifactCardView: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let frameShape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
         let frameStroke = isFailureFrame ? palette.failed.opacity(0.52) : palette.line2
+        let thumbWidth = AgentFlowComponentSize.controlLg * 2
+        let thumbHeight = AgentFlowComponentSize.controlLg * 3.5
         VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
             Group {
                 switch phase {
                 case .loading:
-                    ProgressView().frame(width: 92, height: 164)
+                    ProgressView().frame(width: thumbWidth, height: thumbHeight)
                 case .image(let image):
                     Button {
                         onTapImage(image)
@@ -896,7 +897,7 @@ private struct QaArtifactCardView: View {
                         image
                             .resizable()
                             .scaledToFit()
-                            .frame(width: 92, height: 164)
+                            .frame(width: thumbWidth, height: thumbHeight)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("\(artifact.artifactId) 크게 보기")
@@ -906,7 +907,7 @@ private struct QaArtifactCardView: View {
                         .foregroundStyle(palette.fg2)
                         .lineLimit(7)
                         .padding(AgentFlowSpace.u1_5)
-                        .frame(width: 92, height: 164, alignment: .topLeading)
+                        .frame(width: thumbWidth, height: thumbHeight, alignment: .topLeading)
                 case .failed(let message):
                     VStack(spacing: AgentFlowSpace.u1) {
                         Image(systemName: "exclamationmark.triangle").foregroundStyle(palette.failed)
@@ -916,7 +917,7 @@ private struct QaArtifactCardView: View {
                             .multilineTextAlignment(.center)
                     }
                     .padding(AgentFlowSpace.u1_5)
-                    .frame(width: 92, height: 164)
+                    .frame(width: thumbWidth, height: thumbHeight)
                 }
             }
             .background(frameShape.fill(palette.sunk))
@@ -927,7 +928,7 @@ private struct QaArtifactCardView: View {
                 .font(AgentFlowFont.monoXxs)
                 .foregroundStyle(palette.fg3)
                 .lineLimit(1)
-                .frame(maxWidth: 92, alignment: .leading)
+                .frame(maxWidth: thumbWidth, alignment: .leading)
             Text(artifact.shaPrefix)
                 .font(AgentFlowFont.monoXxs)
                 .foregroundStyle(palette.fg4)

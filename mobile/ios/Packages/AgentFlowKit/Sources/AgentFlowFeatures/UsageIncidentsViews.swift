@@ -198,14 +198,15 @@ public struct UsageView: View {
 
     private func chart(_ usage: UsageOverview, palette: AgentFlowPalette) -> some View {
         let maxValue = max(usage.dailyUsd.max() ?? 0, 0.0001)
+        let maxBarHeight = AgentFlowComponentSize.controlLg * 2
         return HStack(alignment: .bottom, spacing: AgentFlowSpace.u1) {
             ForEach(Array(usage.dailyUsd.enumerated()), id: \.offset) { _, value in
                 RoundedRectangle(cornerRadius: AgentFlowRadius.sm)
                     .fill(palette.fg2)
-                    .frame(height: max(2, 100 * value / maxValue))
+                    .frame(height: max(AgentFlowSpace.u0_5, maxBarHeight * value / maxValue))
             }
         }
-        .frame(height: AgentFlowComponentSize.controlLg * 2, alignment: .bottom)
+        .frame(height: maxBarHeight, alignment: .bottom)
         .accessibilityHidden(true)
     }
 

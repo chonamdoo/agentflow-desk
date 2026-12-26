@@ -65,19 +65,33 @@ struct NaraSingleSlotAlertPresenter: ViewModifier {
         return model
     }
 
+    static func sync(
+        oldValue: NaraAlertModel?,
+        newValue: NaraAlertModel?,
+        coordinator: NaraSheetCoordinator,
+        onRejected: () -> Void
+    ) {
+        if let oldValue, oldValue.id != newValue?.id, coordinator.activeAlert?.id == oldValue.id {
+            coordinator.dismissAlert()
+        }
+        guard let newValue else { return }
+        if coordinator.activeAlert?.id == newValue.id {
+            return
+        }
+        if !coordinator.presentAlert(newValue) {
+            onRejected()
+        }
+    }
+
     func body(content: Content) -> some View {
         content
             .onChange(of: model, initial: true) { oldValue, newValue in
-                if let oldValue, oldValue.id != newValue?.id {
-                    if coordinator.activeAlert?.id == oldValue.id {
-                        coordinator.dismissAlert()
-                    }
-                }
-                if let newValue {
-                    if coordinator.activeAlert == nil {
-                        _ = coordinator.presentAlert(newValue)
-                    }
-                }
+                Self.sync(
+                    oldValue: oldValue,
+                    newValue: newValue,
+                    coordinator: coordinator,
+                    onRejected: onSecondary
+                )
             }
             .onDisappear {
                 if let model, coordinator.activeAlert?.id == model.id {

@@ -102,6 +102,46 @@ final class NaraToolsUsageSettingsTests: XCTestCase {
     }
 
     @MainActor
+    func testAlertPresenterResetsCallerTriggerOnSlotRejectionAndAllowsRetryAfterDismiss() {
+        let coordinator = NaraSheetCoordinator()
+        let first = NaraAlertModel(
+            id: "first-alert",
+            title: "기존 알럿",
+            message: "슬롯 점유 중",
+            primaryLabel: "확인"
+        )
+        let second = NaraAlertModel(
+            id: "settings-disconnect-confirm",
+            title: "연결 해제",
+            message: "재시도 대상",
+            primaryLabel: "해제",
+            secondaryLabel: "취소",
+            isDestructive: true
+        )
+        XCTAssertTrue(coordinator.presentAlert(first))
+        var callerTrigger = true
+        NaraSingleSlotAlertPresenter.sync(
+            oldValue: nil,
+            newValue: second,
+            coordinator: coordinator,
+            onRejected: { callerTrigger = false }
+        )
+        XCTAssertFalse(callerTrigger)
+        XCTAssertEqual(coordinator.activeAlert?.id, first.id)
+
+        coordinator.dismissAlert()
+        callerTrigger = true
+        NaraSingleSlotAlertPresenter.sync(
+            oldValue: nil,
+            newValue: second,
+            coordinator: coordinator,
+            onRejected: { callerTrigger = false }
+        )
+        XCTAssertTrue(callerTrigger)
+        XCTAssertEqual(coordinator.activeAlert?.id, second.id)
+    }
+
+    @MainActor
     func testSingleSlotSheetCoordinatorRejectsNestedSheetInToolsAndSettings() {
         let coordinator = NaraSheetCoordinator()
         XCTAssertTrue(NaraSheetSlotHelper.acquire(id: "settings-quiet-hours", coordinator: coordinator))

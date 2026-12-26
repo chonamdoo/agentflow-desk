@@ -58,6 +58,27 @@ enum DeskPreference: String, CaseIterable, Identifiable {
         }
     }
 
+    var symbolName: String {
+        switch self {
+        case .general: "slider.horizontal.3"
+        case .notifications: "bell"
+        case .shortcuts: "keyboard"
+        case .accounts: "person.crop.circle"
+        case .codeReview: "chevron.left.forwardslash.chevron.right"
+        case .approvedMemory: "brain"
+        case .personalDevice: "iphone"
+        case .images: "photo"
+        case .permissions: "lock.shield"
+        case .bots: "person.2"
+        case .connectors: "link"
+        case .flow: "arrow.triangle.branch"
+        case .usage: "chart.bar"
+        case .device: "desktopcomputer"
+        case .diagnostics: "wrench.and.screwdriver"
+        case .about: "info.circle"
+        }
+    }
+
     func title(utilityModelAvailable: Bool) -> String {
         self == .images && utilityModelAvailable ? "이미지와 보조 모델" : rawValue
     }
@@ -217,9 +238,9 @@ struct SettingsHub: View {
                                     subtitle: item.detail,
                                     action: { select(item) }
                                 ) {
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
-                                        .foregroundStyle(palette.fg4)
+                                    Image(systemName: item.symbolName)
+                                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                                        .foregroundStyle(palette.fg2)
                                 }
                                 if item != rows.last { Divider().overlay(palette.line) }
                             }
