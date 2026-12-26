@@ -321,6 +321,25 @@ data class ProjectDto(
 )
 
 @Serializable
+data class SessionForkedFromDto(
+    val sessionId: String = "",
+    val kind: String = "",
+)
+
+@Serializable
+data class SideChatRequestDto(
+    val question: String,
+    val turnId: String? = null,
+)
+
+@Serializable
+data class SideChatResponseDto(
+    val sessionId: String = "",
+    val session: SessionDto? = null,
+    val seq: Long = 0L,
+)
+
+@Serializable
 data class SessionDto(
     val id: String,
     val projectId: String? = null,
@@ -336,6 +355,7 @@ data class SessionDto(
     @SerialName("af_run") val afRun: String? = null,
     @SerialName("afRun") val afRunCamel: String? = null,
     val effort: String? = null,
+    val forkedFrom: SessionForkedFromDto? = null,
 )
 
 @Serializable
