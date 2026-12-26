@@ -31,56 +31,75 @@ impl AcpTodoReader {
     }
 
     pub(crate) fn observe(&mut self, update: &Value) {
-        let _ = self.observe_with_plan_change(update);
+        let _ = self.observe_inner(update, false);
     }
 
+    #[cfg(test)]
     pub(crate) fn observe_with_plan_change(
         &mut self,
         update: &Value,
     ) -> Option<NormalizedTodoPlanChange> {
+        self.observe_inner(update, true)
+    }
+
+    fn observe_inner(
+        &mut self,
+        update: &Value,
+        capture_plan_change: bool,
+    ) -> Option<NormalizedTodoPlanChange> {
         if is_replay_update(update) {
             return None;
         }
-        let (batch, source_cursor, filter_skipped) =
-            match update.get("sessionUpdate").and_then(Value::as_str) {
-                Some("plan") => (
-                    update
-                        .get("entries")
-                        .and_then(|v| read_steps_with_completeness(v, false))?,
-                    extract_todo_source_cursor(update),
-                    false,
-                ),
-                Some("tool_call" | "tool_call_update") => {
-                    let (batch, cursor) = self.steps_of_succeeded_call(update)?;
-                    (batch, cursor, true)
-                }
-                _ => return None,
-            };
+        let (batch, source_cursor) = match update.get("sessionUpdate").and_then(Value::as_str) {
+            Some("plan") => (
+                update
+                    .get("entries")
+                    .and_then(|v| read_steps_with_completeness(v, true))?,
+                capture_plan_change
+                    .then(|| extract_todo_source_cursor(update))
+                    .flatten(),
+            ),
+            Some("tool_call" | "tool_call_update") => {
+                self.steps_of_succeeded_call(update, capture_plan_change)?
+            }
+            _ => return None,
+        };
         let emit_legacy = batch.explicit_empty
             || !batch.todos.is_empty()
-            || (filter_skipped
-                && batch.skipped_count > 0
+            || (batch.skipped_count > 0
                 && batch.malformed_count == 0
                 && batch.truncated_count == 0);
-        if emit_legacy {
-            let _ = self.tx.send(NormalizedProgressEvent::TodoList {
-                provider_item_id: None,
-                status: NormalizedItemStatus::InProgress,
-                todos: batch.todos.clone(),
-            });
+        if capture_plan_change {
+            if emit_legacy {
+                let _ = self.tx.send(NormalizedProgressEvent::TodoList {
+                    provider_item_id: None,
+                    status: NormalizedItemStatus::InProgress,
+                    todos: batch.todos.clone(),
+                });
+            }
+            Some(NormalizedTodoPlanChange::from_snapshot_batch(
+                None,
+                NormalizedItemStatus::InProgress,
+                batch,
+                true,
+                source_cursor,
+            ))
+        } else {
+            if emit_legacy {
+                let _ = self.tx.send(NormalizedProgressEvent::TodoList {
+                    provider_item_id: None,
+                    status: NormalizedItemStatus::InProgress,
+                    todos: batch.todos,
+                });
+            }
+            None
         }
-        Some(NormalizedTodoPlanChange::from_snapshot_batch(
-            None,
-            NormalizedItemStatus::InProgress,
-            batch,
-            true,
-            source_cursor,
-        ))
     }
 
     fn steps_of_succeeded_call(
         &mut self,
         update: &Value,
+        capture_source_cursor: bool,
     ) -> Option<(ParsedTodoBatch, Option<String>)> {
         let call = update.get("toolCallId").and_then(value_to_id)?;
         if !self.open_calls.contains_key(&call)
@@ -98,7 +117,7 @@ impl AcpTodoReader {
         {
             open.batch = Some(read);
         }
-        if let Some(cursor) = extract_todo_source_cursor(update) {
+        if capture_source_cursor && let Some(cursor) = extract_todo_source_cursor(update) {
             open.source_cursor = Some(cursor);
         }
         let status = update.get("status").and_then(Value::as_str);
@@ -531,5 +550,101 @@ mod tests {
             received += 1;
         }
         assert_eq!(received, 4);
+    }
+
+    #[test]
+    fn acp_plan_filters_skipped_entries_and_marks_snapshot_incomplete() {
+        use super::super::live_progress::{
+            NormalizedTodoChangeSemantics, TodoEnvelopeContext, TodoEnvelopeError,
+        };
+        use af_protocol::session_todos::TodoPlanSource;
+
+        let ctx = TodoEnvelopeContext {
+            session_id: "sess-acp-skip",
+            root_thread_id: "thr-acp-skip",
+            turn_id: "turn-acp-skip",
+            attempt_id: "att-acp-skip",
+            generation: 1,
+            plan_id: "plan-acp-skip",
+            source: TodoPlanSource::NativeTool,
+            operation_id: "op-acp-skip",
+            base_revision: 0,
+            correlation_id: "corr-acp-skip",
+        };
+        let (tx, mut rx) = unbounded_channel();
+        let mut reader = AcpTodoReader::new(tx);
+
+        let mixed = reader
+            .observe_with_plan_change(&json!({
+                "sessionUpdate": "plan",
+                "entries": [
+                    { "content": "Inspect", "status": "completed" },
+                    { "content": "Optional", "status": "skipped" },
+                ],
+            }))
+            .expect("mixed plan change");
+        assert!(!mixed.complete_input);
+        assert!(!mixed.explicit_empty);
+        assert_eq!(mixed.skipped_count, 1);
+        assert_eq!(mixed.entries.len(), 1);
+        assert_eq!(mixed.entries[0].text, "Inspect");
+        assert_eq!(
+            mixed.semantics,
+            NormalizedTodoChangeSemantics::IncompleteSnapshot
+        );
+        assert_eq!(
+            mixed.to_envelope(&ctx),
+            Err(TodoEnvelopeError::IncompleteSnapshot)
+        );
+        match rx.try_recv().expect("legacy mixed todo list") {
+            NormalizedProgressEvent::TodoList { todos, .. } => {
+                assert_eq!(todos.len(), 1);
+                assert_eq!(todos[0].text, "Inspect");
+            }
+            NormalizedProgressEvent::Subagent { .. } | NormalizedProgressEvent::ToolCall(_) => {
+                panic!("expected todo list")
+            }
+        }
+
+        let only_skipped = reader
+            .observe_with_plan_change(&json!({
+                "sessionUpdate": "plan",
+                "entries": [{ "content": "Optional", "status": " SKIPPED " }],
+            }))
+            .expect("only-skipped plan change");
+        assert!(!only_skipped.complete_input);
+        assert!(!only_skipped.explicit_empty);
+        assert_eq!(only_skipped.skipped_count, 1);
+        assert!(only_skipped.entries.is_empty());
+        assert_eq!(
+            only_skipped.semantics,
+            NormalizedTodoChangeSemantics::IncompleteSnapshot
+        );
+        assert_eq!(
+            only_skipped.to_envelope(&ctx),
+            Err(TodoEnvelopeError::IncompleteSnapshot)
+        );
+        match rx.try_recv().expect("legacy empty filtered todo list") {
+            NormalizedProgressEvent::TodoList { todos, .. } => {
+                assert!(todos.is_empty());
+            }
+            NormalizedProgressEvent::Subagent { .. } | NormalizedProgressEvent::ToolCall(_) => {
+                panic!("expected todo list")
+            }
+        }
+
+        reader.observe(&json!({
+            "sessionUpdate": "plan",
+            "entries": [{ "content": "Live only", "status": "pending" }],
+        }));
+        match rx.try_recv().expect("legacy observe todo list") {
+            NormalizedProgressEvent::TodoList { todos, .. } => {
+                assert_eq!(todos.len(), 1);
+                assert_eq!(todos[0].text, "Live only");
+            }
+            NormalizedProgressEvent::Subagent { .. } | NormalizedProgressEvent::ToolCall(_) => {
+                panic!("expected todo list")
+            }
+        }
     }
 }
