@@ -237,6 +237,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let q = parse_query_map(ctx.raw_query);
             let data_dir = ctx.data_dir.to_path_buf();
             let subagent_control = ctx.subagent_control.clone();
+            let actor = ctx.actor.to_string();
             let res = run_db(ctx.db, move |db| {
                 let invalid = || DbError::InvalidInput {
                     code: "invalid_query",
@@ -268,6 +269,22 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         count_earlier: count,
                     }),
                 )?;
+                if !crate::session_todos::session_allows_todo_reads(
+                    db,
+                    &data_dir,
+                    &actor,
+                    &snapshot.session,
+                ) {
+                    snapshot.active_todo_plan = None;
+                    snapshot.items.retain(|rec| {
+                        rec.item.get("kind").and_then(Value::as_str) != Some("todo_list")
+                    });
+                    if let Some(focused) = snapshot.focused.as_mut() {
+                        focused.items.retain(|rec| {
+                            rec.item.get("kind").and_then(Value::as_str) != Some("todo_list")
+                        });
+                    }
+                }
                 let raw_project_id = snapshot.session.project_id.clone();
                 let aliases = Registry::aliases(db)?;
                 for rec in &mut snapshot.items {

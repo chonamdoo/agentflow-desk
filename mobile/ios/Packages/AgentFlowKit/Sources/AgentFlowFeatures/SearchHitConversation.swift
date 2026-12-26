@@ -41,11 +41,14 @@ extension SearchHitHost {
                     hostId: connection.activeProfile?.id,
                     projectId: target.projectId,
                     workItemsAuthContextKey: "\(connection.activeProfile?.id ?? "offline"):\(connection.pairedGeneration):\(connection.activeProfile?.scope.rawValue ?? "none"):\(connection.shouldPollInForeground ? "1" : "0")",
+                    workItemsSheetScopeKey: "\(target.projectId)|\(target.sessionId)|\(connection.activeProfile?.id ?? "offline")|\(connection.pairedGeneration)",
+                    workItemsIsExpired: connection.requiresRepair,
                     workItemsRepository: connection.workspace?.workItemsRepository(),
                     projectsStore: stores.projects,
                     connectionStore: stores.connection,
                     recallClient: connection.workspace?.conversationRecallClient(),
-                    hostResourcesStore: stores.hostResources
+                    hostResourcesStore: stores.hostResources,
+                    hasPendingApproval: stores.inbox.state.approvals.contains { $0.source == .sessionTool && $0.botId == target.sessionId }
                 )
             }
         )

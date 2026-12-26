@@ -715,6 +715,10 @@ struct ProjectChooser: View {
                     WorkspaceSearchField(text: $query, prompt: "프로젝트 검색") {
                         if matches.count == 1 { select(matches.first) }
                     }
+                    if connection.state.requiresRepair {
+                        NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
+                            .accessibilityIdentifier("project-chooser-expired-note")
+                    }
                     HStack {
                         Text("\(searching ? "검색 결과" : "프로젝트") \(matches.count)개")
                             .font(AgentFlowFont.xxs.weight(.semibold))
@@ -899,7 +903,10 @@ struct AddProjectForm: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: scheme)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
-            if !connection.state.canEditWorkspace {
+            if connection.state.requiresRepair {
+                NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
+                    .accessibilityIdentifier("add-project-expired-note")
+            } else if !connection.state.canEditWorkspace {
                 InlineNotice(
                     tone: .needs,
                     icon: "exclamationmark.triangle",

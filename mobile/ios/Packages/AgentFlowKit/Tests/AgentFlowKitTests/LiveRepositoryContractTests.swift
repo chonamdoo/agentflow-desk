@@ -1070,6 +1070,228 @@ final class LiveRepositoryContractTests: XCTestCase {
         }
     }
 
+    func testApnsTokenRegistrationSendsQuietHoursAndHandlesDisabledState() async throws {
+        let surface = try await makeSurface()
+        let realServerResponse = Data(#"{"ok":true,"registered":true,"platform":"apns","serverPushEnabled":true}"#.utf8)
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.path, "/api/mobile/push-token")
+            XCTAssertEqual(request.httpMethod, "POST")
+            return (try self.response(url), realServerResponse)
+        }
+
+        let overnight = QuietHours(isEnabled: true, startMinute: 22 * 60, endMinute: 7 * 60)
+            .schedule(timeZoneIdentifier: "Asia/Seoul")
+        try await surface.registerApnsToken("abcdef0123456789", quietHours: overnight)
+
+        let disabled = QuietHours(isEnabled: false, startMinute: 9 * 60 + 5, endMinute: 18 * 60 + 30)
+            .schedule(timeZoneIdentifier: "America/New_York")
+        try await surface.registerApnsToken("abcdef0123456789", quietHours: disabled)
+
+        try await surface.registerApnsToken("abcdef0123456789", quietHours: nil)
+
+        let requests = MockDeskURLProtocol.recordedRequests()
+        XCTAssertEqual(requests.count, 3)
+
+        let firstBody = try jsonBody(requests[0])
+        XCTAssertEqual(firstBody["platform"] as? String, "apns")
+        XCTAssertEqual(firstBody["token"] as? String, "abcdef0123456789")
+        let firstQuiet = try XCTUnwrap(firstBody["quietHours"] as? [String: Any])
+        XCTAssertEqual(firstQuiet["enabled"] as? Bool, true)
+        XCTAssertEqual(firstQuiet["start"] as? String, "22:00")
+        XCTAssertEqual(firstQuiet["end"] as? String, "07:00")
+        XCTAssertEqual(firstQuiet["timezone"] as? String, "Asia/Seoul")
+
+        let secondBody = try jsonBody(requests[1])
+        let secondQuiet = try XCTUnwrap(secondBody["quietHours"] as? [String: Any])
+        XCTAssertEqual(secondQuiet["enabled"] as? Bool, false)
+        XCTAssertEqual(secondQuiet["start"] as? String, "09:05")
+        XCTAssertEqual(secondQuiet["end"] as? String, "18:30")
+        XCTAssertEqual(secondQuiet["timezone"] as? String, "America/New_York")
+
+        let thirdBody = try jsonBody(requests[2])
+        XCTAssertNil(thirdBody["quietHours"])
+    }
+
+    @MainActor
+    func testPushRegistrationCoordinatorDedupesResendsOnChangeAndRetriesAfterFailure() async throws {
+        final class RecordingPushRepo: PushRegistrationRepository, @unchecked Sendable {
+            struct Call: Sendable, Equatable {
+                let token: String
+                let quietHours: QuietHoursSchedule?
+            }
+
+            private let lock = NSLock()
+            private var _calls: [Call] = []
+            private var _results: [Result<Void, Error>] = []
+
+            func enqueue(_ result: Result<Void, Error>) {
+                lock.lock()
+                _results.append(result)
+                lock.unlock()
+            }
+
+            func calls() -> [Call] {
+                lock.lock()
+                defer { lock.unlock() }
+                return _calls
+            }
+
+            func registerApnsToken(_ token: String, quietHours: QuietHoursSchedule?) async throws {
+                let next: Result<Void, Error> = lock.withLock {
+                    _calls.append(Call(token: token, quietHours: quietHours))
+                    return _results.isEmpty ? .success(()) : _results.removeFirst()
+                }
+                try next.get()
+            }
+        }
+
+        final class TimeZoneBox {
+            var id = "Asia/Seoul"
+        }
+
+        let suiteName = "agentflow.test.push.quiet.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let repo = RecordingPushRepo()
+        let timeZone = TimeZoneBox()
+        let coordinator = PushRegistrationCoordinator(
+            pushRepo: repo,
+            defaults: defaults,
+            tokenProvider: { "abcdef0123456789" },
+            timeZoneProvider: { timeZone.id }
+        )
+        let profile = RemoteHostProfile(
+            id: "https://desk.tail.ts.net",
+            label: "Desk",
+            baseURL: try XCTUnwrap(URL(string: "https://desk.tail.ts.net")),
+            environmentId: "env-1"
+        )
+        let state = ConnectionState(profiles: [profile], activeProfileId: profile.id)
+
+        let firstExp = expectation(description: "first sync")
+        coordinator.sync(
+            connectionState: state,
+            onRegistered: { firstExp.fulfill() },
+            onUnauthorized: { XCTFail("unexpected unauthorized") },
+            onFailed: { XCTFail("unexpected failure: \($0)") }
+        )
+        await fulfillment(of: [firstExp], timeout: 2.0)
+
+        coordinator.sync(
+            connectionState: state,
+            onRegistered: { XCTFail("duplicate sync should not re-register") },
+            onUnauthorized: { XCTFail("unexpected unauthorized") },
+            onFailed: { XCTFail("unexpected failure: \($0)") }
+        )
+        await Task.yield()
+        XCTAssertEqual(repo.calls().count, 1)
+        XCTAssertEqual(
+            repo.calls()[0].quietHours,
+            QuietHoursSchedule(enabled: true, start: "22:00", end: "07:00", timezone: "Asia/Seoul")
+        )
+
+        timeZone.id = "America/New_York"
+        let tzExp = expectation(description: "timezone change sync")
+        coordinator.sync(
+            connectionState: state,
+            onRegistered: { tzExp.fulfill() },
+            onUnauthorized: { XCTFail("unexpected unauthorized") },
+            onFailed: { XCTFail("unexpected failure: \($0)") }
+        )
+        await fulfillment(of: [tzExp], timeout: 2.0)
+        XCTAssertEqual(repo.calls().count, 2)
+        XCTAssertEqual(repo.calls()[1].quietHours?.timezone, "America/New_York")
+
+        defaults.set(false, forKey: DevicePreferences.quietEnabledKey)
+        repo.enqueue(.failure(DomainError.networkFailure("offline")))
+        let failExp = expectation(description: "failed sync")
+        var recordedFailure: String?
+        coordinator.sync(
+            connectionState: state,
+            onRegistered: { XCTFail("failed sync must not report registered") },
+            onUnauthorized: { XCTFail("unexpected unauthorized") },
+            onFailed: { message in
+                recordedFailure = message
+                failExp.fulfill()
+            }
+        )
+        await fulfillment(of: [failExp], timeout: 2.0)
+        XCTAssertEqual(recordedFailure, UserFacingCopy.errorMessageKo(DomainError.networkFailure("offline")))
+        XCTAssertEqual(defaults.object(forKey: DevicePreferences.quietEnabledKey) as? Bool, false)
+        XCTAssertNil(coordinator.lastSentKey)
+
+        let retryExp = expectation(description: "retry sync")
+        coordinator.sync(
+            connectionState: state,
+            onRegistered: { retryExp.fulfill() },
+            onUnauthorized: { XCTFail("unexpected unauthorized") },
+            onFailed: { XCTFail("unexpected failure: \($0)") }
+        )
+        await fulfillment(of: [retryExp], timeout: 2.0)
+        XCTAssertEqual(repo.calls().count, 4)
+        XCTAssertEqual(
+            repo.calls()[3].quietHours,
+            QuietHoursSchedule(enabled: false, start: "22:00", end: "07:00", timezone: "America/New_York")
+        )
+        XCTAssertEqual(coordinator.lastSentKey?.quietHours.enabled, false)
+
+        coordinator.sync(
+            connectionState: state,
+            onRegistered: { XCTFail("duplicate retry should not re-register") },
+            onUnauthorized: { XCTFail("unexpected unauthorized") },
+            onFailed: { XCTFail("unexpected failure: \($0)") }
+        )
+        await Task.yield()
+        XCTAssertEqual(repo.calls().count, 4)
+
+        let hostB = RemoteHostProfile(
+            id: "host-b",
+            label: "Mac-B",
+            baseURL: URL(string: "https://desk-b.ts.net")!,
+            environmentId: "env-2",
+            scope: .standard
+        )
+        var stateB = ConnectionState(profiles: [hostB], activeProfileId: hostB.id)
+        stateB = ConnectionReducer().reduce(state: stateB, intent: .pairingSucceeded(hostB, attemptId: stateB.pairingAttemptId)).state
+        let hostBExp = expectation(description: "host switch sync")
+        coordinator.sync(
+            connectionState: stateB,
+            onRegistered: { hostBExp.fulfill() },
+            onUnauthorized: { XCTFail("unexpected unauthorized") },
+            onFailed: { XCTFail("unexpected failure: \($0)") }
+        )
+        await fulfillment(of: [hostBExp], timeout: 2.0)
+        XCTAssertEqual(repo.calls().count, 5)
+        XCTAssertEqual(coordinator.lastSentKey?.profileId, "host-b")
+
+        stateB = ConnectionReducer().reduce(state: stateB, intent: .pairingSucceeded(hostB, attemptId: stateB.pairingAttemptId)).state
+        let repairExp = expectation(description: "re-pair generation bump sync")
+        coordinator.sync(
+            connectionState: stateB,
+            onRegistered: { repairExp.fulfill() },
+            onUnauthorized: { XCTFail("unexpected unauthorized") },
+            onFailed: { XCTFail("unexpected failure: \($0)") }
+        )
+        await fulfillment(of: [repairExp], timeout: 2.0)
+        XCTAssertEqual(repo.calls().count, 6)
+        XCTAssertEqual(coordinator.lastSentKey?.pairedGeneration, 2)
+
+        coordinator.reset()
+        XCTAssertNil(coordinator.lastSentKey)
+        repo.enqueue(.failure(DomainError.unauthorized))
+        let unauthExp = expectation(description: "401 triggers onUnauthorized and resets")
+        coordinator.sync(
+            connectionState: stateB,
+            onRegistered: { XCTFail("401 must not register") },
+            onUnauthorized: { unauthExp.fulfill() },
+            onFailed: { XCTFail("401 must call onUnauthorized not onFailed: \($0)") }
+        )
+        await fulfillment(of: [unauthExp], timeout: 2.0)
+        XCTAssertNil(coordinator.lastSentKey)
+    }
+
     func testEvidenceImageIsShownOnlyWhenBytesMatchRecordedSha256() async throws {
         let surface = try await makeSurface()
         let bytes = Data("png-bytes".utf8)
@@ -2160,7 +2382,7 @@ extension LiveRepositoryContractTests {
         }
 
         struct NoopPushRepo: PushRegistrationRepository {
-            func registerApnsToken(_ token: String) async throws {}
+            func registerApnsToken(_ token: String, quietHours: QuietHoursSchedule?) async throws {}
         }
 
         let existing = RemoteHostProfile(

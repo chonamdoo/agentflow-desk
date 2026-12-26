@@ -430,6 +430,7 @@ async fn agy_read_only_and_unattended_paths_fail_closed_with_zero_spawn_and_zero
             &legacy_q_sess.id,
             &json!({ "text": "queued check" }),
             None,
+            &[],
             None,
         )
         .expect("enqueue message");

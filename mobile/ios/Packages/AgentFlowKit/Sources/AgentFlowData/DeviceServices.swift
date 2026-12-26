@@ -28,6 +28,15 @@ public enum DevicePreferences {
             endMinute: defaults.object(forKey: quietEndKey) as? Int ?? QuietHours.defaultEndMinute
         )
     }
+
+    public static func quietHoursSchedule(
+        _ defaults: UserDefaults = .standard,
+        timeZoneIdentifier: String = TimeZone.autoupdatingCurrent.identifier
+    ) -> QuietHoursSchedule {
+        let trimmed = timeZoneIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved = trimmed.isEmpty ? TimeZone.current.identifier : trimmed
+        return quietHours(defaults).schedule(timeZoneIdentifier: resolved)
+    }
 }
 
 #if canImport(AVFoundation)

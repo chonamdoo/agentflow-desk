@@ -86,6 +86,10 @@ struct TranscriptSearch: View {
         return "내가 직접 보낸 지시만 찾습니다."
     }
 
+    nonisolated static func canRunQuery(requiresRepair: Bool) -> Bool {
+        !requiresRepair
+    }
+
     private var activeRecallClient: (any ConversationRecallClientProtocol)? {
         recallClientOverride ?? connection.state.workspace?.conversationRecallClient()
     }
@@ -132,6 +136,11 @@ struct TranscriptSearch: View {
                 )
                 .padding(.horizontal, AgentFlowSpace.u4)
                 .padding(.top, AgentFlowSpace.u2)
+                if connection.state.requiresRepair {
+                    NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .accessibilityIdentifier("transcript-search-expired-note")
+                }
                 filterBar(selectedProjectName: selectedProjectName, providers: providers, palette: palette)
                 if ownerOnly {
                     ownerResultsList(
@@ -452,6 +461,10 @@ struct TranscriptSearch: View {
         guard !key.query.isEmpty else {
             loading = false
             ownerViewModel.clearResults()
+            return
+        }
+        guard Self.canRunQuery(requiresRepair: connection.state.requiresRepair) else {
+            loading = false
             return
         }
         if key.ownerOnly {

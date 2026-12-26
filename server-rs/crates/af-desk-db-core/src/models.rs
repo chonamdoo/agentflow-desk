@@ -352,6 +352,8 @@ pub struct SessionSnapshotResponse {
     pub items: Vec<ItemRecord>,
     #[serde(default)]
     pub work_items: Vec<crate::work_item_record::SessionWorkItemRecord>,
+    #[serde(default)]
+    pub active_todo_plan: Option<af_protocol::session_todos::ActiveTodoPlanSnapshot>,
     pub earlier_turns: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub has_more_turns: Option<bool>,
