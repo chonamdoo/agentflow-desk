@@ -4931,9 +4931,10 @@ fn apply_settings_patch_on_conn_with_reply_style(
 pub use af_desk_db_base::write::{
     FILESYSTEM_MCP_ACTION_CLASSES, FILESYSTEM_MCP_EXPECTED_TOOLS,
     MAX_MCP_CATALOG_DEFAULT_ACTION_CLASSES, MAX_MCP_CATALOG_EXPECTED_TOOLS_PREVIEW,
-    append_personal_reply_style_event_on_conn, effective_mcp_install_risk_tier,
-    ensure_policy_actor_tracking_since_on_conn, is_mutating_filesystem_mcp_package_name,
-    is_mutating_filesystem_mcp_spec, merge_settings_value,
+    POLICY_ACTOR_TRACKING_SINCE_KEY, append_personal_reply_style_event_on_conn,
+    effective_mcp_install_risk_tier, ensure_policy_actor_tracking_since_on_conn,
+    is_mutating_filesystem_mcp_catalog_entry, is_mutating_filesystem_mcp_install,
+    is_mutating_filesystem_mcp_package_name, is_mutating_filesystem_mcp_spec, merge_settings_value,
     migrate_legacy_filesystem_mcp_risk_tier_on_conn, normalize_mcp_catalog_entry_effective_surface,
     persist_settings_on_conn, persist_settings_on_conn_with_reply_style,
     prefix_exclusive_upper_bound, prune_orphaned_home_bound_turns_on_conn,

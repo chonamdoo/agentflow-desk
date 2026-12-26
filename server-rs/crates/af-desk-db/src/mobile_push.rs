@@ -1,5 +1,7 @@
 use af_desk_db_base::BaseDb;
-pub use af_desk_db_base::mobile_push::{ApprovalPushSummary, MobilePushTokenRecord};
+pub use af_desk_db_base::mobile_push::{
+    ApprovalPushSummary, MAX_MOBILE_PUSH_TOKEN_LEN, MobilePushTokenRecord,
+};
 
 use crate::migrate::{DbError, DeskDb};
 

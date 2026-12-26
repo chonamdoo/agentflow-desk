@@ -198,7 +198,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 | 리뷰 패널 | `features/af_cli/review.rs:25-26`이 `afdesk/6`·`afdesk/8`을 요구, 실제 `af`는 §6.3 참조 | 숨김 — 코어가 능력을 줄 때까지 |
 | 노력 수준 `max` | 코어 `crates/af-cli/src/start.rs:2191`이 거부 | 숨김 (선택지) |
 | `agy` 비용을 다른 프로바이더 단가로 계산 | `af-desk-db/src/read.rs:4041-4060` | 연결 — 단가를 모르면 빈 값으로 표시 |
-| `prFeedback` 설정 | `af-desk-db-base/src/settings.rs:679-705`, `af-desk-server/src/session_pr_feedback.rs` 연결 | 연결 (#2363) — `sessions.pr_feedback` 활성화, 직접 시작한 세션 PR의 체크 실패·신뢰된 수정 요청·충돌을 확인 항목과 `session.pr_feedback` 이벤트로 전달 |
+| `prFeedback` 설정 | `af-desk-db-base/src/settings.rs:1377-1391`, `af-desk-server/src/session_pr_feedback.rs` 연결 | 연결 (#2363) — `sessions.pr_feedback` 활성화, 직접 시작한 세션 PR의 체크 실패·신뢰된 수정 요청·충돌을 확인 항목과 `session.pr_feedback` 이벤트로 전달 |
 | 보조 모델 설정(`utilityModel`) | `af-desk-server/src/utility_model.rs` 연결 | 연결 (#2363) — `settings.utility_model` 활성화, `text_only_one_shot` 능력 검증 후 비동기 보조 작업(제목·후속 제안·알림 요약·인수인계 요약)에 사용 |
 | 외부 MCP가 자동·전체 권한에서 승인 없이 붙음 | `providers/mod.rs:1194-1206`, `providers/claude.rs:1270-1278` | 연결 (P6) |
 | 설정 파일 쓰기 API의 `.git` | X05 | 연결 (P8) |
@@ -293,7 +293,7 @@ GitHub의 `ubuntu-latest`는 고정 바이너리를 설치하지 않는다. 기�
 | 역할 턴의 전체 정지 확인 삭제 | `session_runner.rs:6215` | 0 | 생존 |
 | 모바일 권한 범위 거부 목록 전체 무력화 | `auth.rs:1012` `is_cds_denied_path` | 0 | 생존 |
 | 설정 파일 쓰기의 금지 디렉터리 목록 비움 | `features/read_api/system_fs.rs:53` | 0 | 생존 |
-| 프로바이더 끄기 판정을 항상 "켜짐"으로 | `af-desk-db-base/src/settings.rs:1152` `is_provider_disabled` | 0 | 생존 |
+| 프로바이더 끄기 판정을 항상 "켜짐"으로 | `af-desk-db-base/src/settings.rs:1924` `is_provider_disabled` | 0 | 생존 |
 | 그룹 방 시작 시 전체 정지 확인 삭제 | `room_runner.rs:3113` | 0 | 생존 |
 | 전체 정지 해제를 누구나 가능하게 | `routes_batch3/mobile_parity.rs`의 소유자 확인 2곳 | 0 | 생존 |
 | 무인 거부 권한을 전체 우회 인자로 바꿈 | `providers/claude.rs:926-928` | 0 | 생존 |

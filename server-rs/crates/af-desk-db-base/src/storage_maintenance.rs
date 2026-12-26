@@ -749,10 +749,14 @@ fn hide_purged_history_on_conn(
     hide_deleted_session: Option<HideDeletedSessionFn>,
 ) -> Result<(), DbError> {
     if kind == "session" {
-        if let Some(hide_fn) = hide_deleted_session {
-            return hide_fn(conn, owner_id, now);
-        }
-        return Ok(());
+        let Some(hide_fn) = hide_deleted_session else {
+            return Err(DbError::Conflict {
+                code: "session_hide_hook_missing",
+                message: "Cannot hide purged session history without a session hide hook"
+                    .to_string(),
+            });
+        };
+        return hide_fn(conn, owner_id, now);
     }
     if kind == "room" {
         conn.execute(
