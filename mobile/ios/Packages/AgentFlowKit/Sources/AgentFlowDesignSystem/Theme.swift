@@ -53,6 +53,11 @@ public struct AgentFlowPalette: Sendable {
     public let hl2: Color
     public let line: Color
     public let line2: Color
+    public let hov: Color
+    public let sel: Color
+    public let tint: Color
+    public let edge: Color
+    public let scrim: Color
 
     public let ember: Color
     public let emberInk: Color
@@ -109,7 +114,7 @@ public struct AgentFlowPalette: Sendable {
     }
 
     public func selectionMark(selected: Bool) -> Color {
-        selected ? ring : fg4
+        selected ? accent : fg4
     }
 
     public func agentColor(index: Int) -> Color {
@@ -149,11 +154,16 @@ public struct AgentFlowPalette: Sendable {
         hl2: GeneratedAgentFlowDarkColors.hl2,
         line: GeneratedAgentFlowDarkColors.line,
         line2: GeneratedAgentFlowDarkColors.line2,
+        hov: GeneratedAgentFlowDarkColors.hov,
+        sel: GeneratedAgentFlowDarkColors.sel,
+        tint: GeneratedAgentFlowDarkColors.tint,
+        edge: GeneratedAgentFlowDarkColors.edge,
+        scrim: GeneratedAgentFlowDarkColors.scrim,
         ember: GeneratedAgentFlowDarkColors.ember,
         emberInk: GeneratedAgentFlowDarkColors.emberInk,
         tileBg: GeneratedAgentFlowDarkColors.tileBg,
         tileFg: GeneratedAgentFlowDarkColors.tileFg,
-        accent: GeneratedAgentFlowDarkColors.ring,
+        accent: GeneratedAgentFlowDarkColors.needs,
         accentTint: GeneratedAgentFlowDarkColors.tileBg,
         accentTintInk: GeneratedAgentFlowDarkColors.tileFg,
         action: GeneratedAgentFlowDarkColors.action,
@@ -205,11 +215,16 @@ public struct AgentFlowPalette: Sendable {
         hl2: GeneratedAgentFlowLightColors.hl2,
         line: GeneratedAgentFlowLightColors.line,
         line2: GeneratedAgentFlowLightColors.line2,
+        hov: GeneratedAgentFlowLightColors.hov,
+        sel: GeneratedAgentFlowLightColors.sel,
+        tint: GeneratedAgentFlowLightColors.tint,
+        edge: GeneratedAgentFlowLightColors.edge,
+        scrim: GeneratedAgentFlowLightColors.scrim,
         ember: GeneratedAgentFlowLightColors.ember,
         emberInk: GeneratedAgentFlowLightColors.emberInk,
         tileBg: GeneratedAgentFlowLightColors.tileBg,
         tileFg: GeneratedAgentFlowLightColors.tileFg,
-        accent: GeneratedAgentFlowLightColors.ring,
+        accent: GeneratedAgentFlowLightColors.needs,
         accentTint: GeneratedAgentFlowLightColors.tileBg,
         accentTintInk: GeneratedAgentFlowLightColors.tileFg,
         action: GeneratedAgentFlowLightColors.action,

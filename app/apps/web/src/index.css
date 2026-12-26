@@ -221,10 +221,6 @@
   --glow: color-mix(in oklch, var(--ember) 16%, transparent);
   --message: var(--s2);
   --surface: var(--s1);
-  --hov: rgba(0, 0, 0, 0.045);
-  --sel: rgba(0, 0, 0, 0.08);
-  --tint: var(--sel);
-  --edge: rgba(0, 0, 0, 0.18);
   --sheet-scrim: rgba(0, 0, 0, 0.32);
   --modal-scrim: rgba(0, 0, 0, 0.32);
 }
@@ -242,10 +238,6 @@
   --muted: var(--s2);
   --accent: var(--s3);
   --glow: color-mix(in oklch, var(--ember) 12%, transparent);
-  --hov: rgba(255, 255, 255, 0.06);
-  --sel: rgba(255, 255, 255, 0.1);
-  --tint: var(--sel);
-  --edge: rgba(255, 255, 255, 0.2);
   --sheet-scrim: rgba(0, 0, 0, 0.6);
   --modal-scrim: rgba(0, 0, 0, 0.6);
 }
