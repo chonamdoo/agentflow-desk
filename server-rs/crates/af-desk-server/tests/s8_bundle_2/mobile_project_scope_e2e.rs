@@ -652,6 +652,8 @@ const DYNAMIC_EVENT_SITES: &[(&str, &str)] = &[
 ];
 
 const DYNAMIC_FRAME_SITES: &[(&str, &str)] = &[
+    ("af-desk-server/src/features/browser_live/mod.rs", "frame"),
+    ("af-desk-server/src/features/browser_live/mod.rs", "frame"),
     (
         "af-desk-server/src/orchestration/pm_work.rs",
         "updated_frame(snapshot, revision, now)",
