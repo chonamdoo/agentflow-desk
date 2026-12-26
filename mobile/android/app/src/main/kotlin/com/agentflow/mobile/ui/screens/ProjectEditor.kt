@@ -150,7 +150,9 @@ internal fun ProjectEditor(
         modifier = Modifier.imePadding(),
     ) {
         Column(
-            modifier = Modifier.verticalScroll(rememberScrollState()),
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
         ) {
             if (form != ProjectForm.ADD) Text(project?.name.orEmpty())

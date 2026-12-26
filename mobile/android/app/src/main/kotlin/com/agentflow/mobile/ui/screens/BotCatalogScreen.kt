@@ -54,6 +54,7 @@ import com.agentflow.mobile.core.model.BotTemplateCategory
 import com.agentflow.mobile.core.model.BotTemplateSummary
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.viewmodel.BotCatalogUiState
 import kotlinx.collections.immutable.ImmutableList
@@ -135,7 +136,7 @@ fun BotCatalogScreen(
                 ) {
                     NaraRow(
                         title = bot.displayName,
-                        subtitle = bot.cardState.labelKo,
+                        subtitle = PrimaryUiLabels.botRoleLabelKo(bot.role),
                         leading = {
                             NaraBotFace(
                                 seed = bot.identitySeed,

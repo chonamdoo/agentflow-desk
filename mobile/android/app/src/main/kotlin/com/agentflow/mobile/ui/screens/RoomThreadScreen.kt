@@ -1757,6 +1757,7 @@ fun CreateRoomSheet(
                     selectedBotIds + botId
                 }
             },
+            modifier = Modifier.weight(1f, fill = false),
         )
     }
 }
@@ -1815,6 +1816,7 @@ private fun RoomMembersEditSheet(
                     selectedBotIds + botId
                 }
             },
+            modifier = Modifier.weight(1f, fill = false),
         )
     }
 }
@@ -1831,12 +1833,13 @@ private fun RoomEditorSheetBody(
     showRecommendedPresets: Boolean = false,
     onApplyPreset: (RecommendedRoomPreset) -> Unit = {},
     onToggleBot: (String) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
     val inputShape = RoundedCornerShape(AgentFlowRadius.lg)
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .sheetScrollBarrier()
             .verticalScroll(rememberScrollState())

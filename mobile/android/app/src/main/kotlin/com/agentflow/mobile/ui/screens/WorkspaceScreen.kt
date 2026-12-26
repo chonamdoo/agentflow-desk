@@ -99,7 +99,7 @@ internal fun WorkspaceScreen(
     onAllWork: () -> Unit,
     selectedNewChatAccounts: Map<ProviderId, String> = emptyMap(),
     onAddProjectAf: (suspend (String) -> Result<String>)? = null,
-    lastReadEpochMs: Long = 0L,
+    lastReadEpochMs: Long,
 ) {
     val tokens = AgentFlowTokens.colors
     val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
@@ -257,7 +257,7 @@ internal fun WorkspaceScreen(
                                 modifier = Modifier.testTag("priority-need-${item.session.sessionId}"),
                             )
                         }
-                        if (hiddenCount > 0 || expandNeedsYou) {
+                        if (projection.needsYou.size > PRIORITY_GROUP_LIMIT) {
                             item(key = "group-needs-you-more") {
                                 TextButton(
                                     onClick = { expandNeedsYou = !expandNeedsYou },
@@ -288,7 +288,7 @@ internal fun WorkspaceScreen(
                                 modifier = Modifier.testTag("priority-run-${item.session.sessionId}"),
                             )
                         }
-                        if (hiddenCount > 0 || expandRunning) {
+                        if (projection.running.size > PRIORITY_GROUP_LIMIT) {
                             item(key = "group-running-more") {
                                 TextButton(
                                     onClick = { expandRunning = !expandRunning },
@@ -542,7 +542,19 @@ internal fun WorkspaceScreen(
                                         .joinToString(" · ")
                                         .ifBlank { "기본값" },
                                 )
-                                NaraRow(title = "실행 권한", subtitle = project.autonomy ?: "기본값")
+                                NaraRow(
+                                    title = "실행 권한",
+                                    subtitle = project.autonomy ?: "기본값",
+                                    trailing = "잠김",
+                                    leading = {
+                                        Icon(
+                                            imageVector = DsIcons.Lock,
+                                            contentDescription = "잠김",
+                                            tint = tokens.fg3,
+                                        )
+                                    },
+                                    modifier = Modifier.semantics { stateDescription = "데스크톱에서만 변경" },
+                                )
                                 TextButton({ show(ProjectForm.ENV) }, enabled = writable && !busy) { Text("환경 편집") }
                             }
                             ProjectTab.GIT -> item {

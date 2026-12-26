@@ -1,8 +1,13 @@
 package com.agentflow.mobile
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -14,13 +19,14 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
-import com.agentflow.mobile.core.designsystem.components.nara.NaraPhoneLock
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.ActionDescriptor
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotIdentity
 import com.agentflow.mobile.core.model.BotSilhouette
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
@@ -45,13 +51,13 @@ import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.ConversationFilter
+import com.agentflow.mobile.ui.screens.ProjectDrawer
 import com.agentflow.mobile.ui.screens.ProjectListFilter
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.ui.screens.naraBotHueSlot
 import com.agentflow.mobile.ui.screens.naraBotSilhouette
 import com.agentflow.mobile.ui.screens.projectWorkspaceSessions
-import com.agentflow.mobile.ui.screens.resolveProjectNavigationDepth
 import com.agentflow.mobile.viewmodel.BotCatalogUiState
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.collections.immutable.persistentListOf
@@ -103,7 +109,7 @@ class NaraProjectsAndBotsTest {
     )
 
     @Test
-    fun priorityGroupingSeparatesNeedsYouAndRunningAndExcludesClosedOrInfoNotifications() {
+    fun priorityGroupingSeparatesNeedsYouAndRunningSearchesApprovalTitleAndExcludesClosedOrInfo() {
         val projects = listOf(
             RegisteredProject(
                 projectId = "p1",
@@ -146,7 +152,7 @@ class NaraProjectsAndBotsTest {
         assertEquals(listOf("s-run"), projected.running.map { it.session.sessionId })
         assertFalse(projected.needsYou.any { it.session.sessionId == "s-closed" || it.session.sessionId == "s-info" })
 
-        val searched = projectWorkspaceSessions(
+        val searchedNoti = projectWorkspaceSessions(
             projects = projects,
             notifications = notifications,
             approvals = approvals,
@@ -156,12 +162,24 @@ class NaraProjectsAndBotsTest {
             pins = emptySet(),
             lastReadEpochMs = 100L,
         )
-        assertEquals(listOf("s-need-noti"), searched.needsYou.map { it.session.sessionId })
-        assertTrue(searched.running.isEmpty())
+        assertEquals(listOf("s-need-noti"), searchedNoti.needsYou.map { it.session.sessionId })
+        assertTrue(searchedNoti.running.isEmpty())
+
+        val searchedApproval = projectWorkspaceSessions(
+            projects = projects,
+            notifications = notifications,
+            approvals = approvals,
+            query = "프로덕션 반영",
+            conversationFilter = ConversationFilter.ALL,
+            projectFilter = ProjectListFilter.ALL,
+            pins = emptySet(),
+            lastReadEpochMs = 100L,
+        )
+        assertEquals(listOf("s-need-approval"), searchedApproval.needsYou.map { it.session.sessionId })
     }
 
     @Test
-    fun fourFilterCapsulesGroupByFiveExpandSearchAndResetFromEmptyState() {
+    fun workspaceHeaderCapsulesExpansionCollapseAndDrawerTagWorkAcrossRealFlow() {
         val sessions = (1..7).map { idx ->
             ProjectSessionSummary(
                 sessionId = "need-$idx",
@@ -186,14 +204,16 @@ class NaraProjectsAndBotsTest {
         )
         val workspace = WorkspaceViewModel(StubWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
         val opened = mutableListOf<Pair<String, String>>()
+        val drawers = mutableListOf<ProjectDrawer>()
+        var selected by mutableStateOf<String?>(null)
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
                 WorkspaceScreen(
                     host = host,
                     snapshot = snapshot,
                     splitProjects = false,
-                    selected = null,
-                    onSelectProject = {},
+                    selected = selected,
+                    onSelectProject = { selected = it },
                     online = true,
                     scope = host.scope,
                     workspace = workspace,
@@ -204,12 +224,15 @@ class NaraProjectsAndBotsTest {
                     onEvidence = {},
                     onModels = { Result.success(emptyList()) },
                     onBack = {},
-                    onOpenDrawer = {},
+                    onOpenDrawer = { drawers += it },
                     onAllWork = {},
+                    lastReadEpochMs = 0L,
                 )
             }
         }
 
+        compose.onNodeWithTag("project-drawer-button").assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(listOf(ProjectDrawer.MENU), drawers) }
         compose.onNodeWithTag("project-filter-all").assertIsDisplayed()
         compose.onNodeWithTag("project-filter-running").assertIsDisplayed()
         compose.onNodeWithTag("project-filter-waiting").assertIsDisplayed()
@@ -221,25 +244,76 @@ class NaraProjectsAndBotsTest {
         compose.onNodeWithTag("priority-need-need-7").performClick()
         compose.runOnIdle { assertEquals(listOf("need-7" to "정산 앱"), opened) }
 
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasSetTextAction())
+        compose.onNode(hasSetTextAction()).performTextInput("승인 대화 3")
+        compose.onNodeWithText("확인 필요 1").assertIsDisplayed()
+        compose.onNodeWithTag("project-group-needs-you-toggle").assertDoesNotExist()
+
         compose.onNodeWithTag("project-filter-running").performClick()
         compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("맞는 대화가 없어요."))
         compose.onNodeWithText("맞는 대화가 없어요.").assertIsDisplayed()
         compose.onNodeWithText("전체 보기").performClick()
-        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("확인 필요 7"))
-        compose.onNodeWithText("확인 필요 7").assertIsDisplayed()
-
-        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasSetTextAction())
-        compose.onNode(hasSetTextAction()).performTextInput("승인 대화 3")
         compose.onNodeWithText("확인 필요 1").assertIsDisplayed()
+
+        compose.onNodeWithTag("project-p1").performClick()
+        compose.onNodeWithContentDescription("프로젝트 목록").assertIsDisplayed()
+        compose.onNodeWithContentDescription("뒤로").assertDoesNotExist()
+        compose.onNodeWithContentDescription("프로젝트 도구").performClick()
+        compose.onNodeWithText("전체 대화 검색").assertIsDisplayed()
+        compose.onNodeWithText("전체 작업 · PR").assertIsDisplayed()
     }
 
     @Test
-    fun navigationDepthStaysWithinThreeLevelsAndBotFacesUseOnlyFourNaraSilhouettes() {
-        assertEquals(1, resolveProjectNavigationDepth(selectedProjectId = null))
-        assertEquals(2, resolveProjectNavigationDepth(selectedProjectId = "p1"))
-        assertEquals(3, resolveProjectNavigationDepth(selectedProjectId = "p1", hasSubView = true))
-        assertTrue(resolveProjectNavigationDepth("p1", hasSubView = true) <= NaraPhoneLock.MAX_PHONE_DEPTH)
+    fun projectVisionSheetKeepsPrimarySaveButtonVisibleWithLongContent() {
+        val longVision = (1..30).joinToString("\n") { "긴 비전 문장 $it: 프로젝트 목표와 기준을 기록합니다." }
+        val snapshot = DeskSnapshot(
+            serverVersion = "1",
+            generatedAt = "",
+            estop = EstopState(false),
+            bots = emptyList(),
+            approvals = emptyList(),
+            rooms = emptyList(),
+            boardCards = emptyList(),
+            notifications = emptyList(),
+            evidence = emptyList(),
+            orchestratorSessionId = null,
+            projects = listOf(RegisteredProject("p1", "정산 앱")),
+        )
+        val workspace = WorkspaceViewModel(StubWorkspace(longVision), DevicePrefs(RuntimeEnvironment.getApplication()))
+        compose.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                WorkspaceScreen(
+                    host = host,
+                    snapshot = snapshot,
+                    splitProjects = false,
+                    selected = "p1",
+                    onSelectProject = {},
+                    online = true,
+                    scope = host.scope,
+                    workspace = workspace,
+                    onRefresh = {},
+                    onSearch = {},
+                    onRequest = {},
+                    onSession = { _, _ -> },
+                    onEvidence = {},
+                    onModels = { Result.success(emptyList()) },
+                    onBack = {},
+                    onOpenDrawer = {},
+                    onAllWork = {},
+                    lastReadEpochMs = 0L,
+                )
+            }
+        }
+        compose.onNodeWithTag("project-manage-toggle").performClick()
+        compose.onNodeWithText("프로젝트 비전").performClick()
+        compose.waitForIdle()
+        val bounds = compose.onNode(hasText("저장") and hasClickAction()).assertIsDisplayed().getUnclippedBoundsInRoot()
+        val height = bounds.bottom - bounds.top
+        assertTrue("Expected save button >= 44.dp tall, got $height", height >= 44.dp)
+    }
 
+    @Test
+    fun botFacesMapSharedBotIdentityIntoOnlyFourNaraSilhouettesAndHues() {
         val allowedSilhouettes = setOf(
             BotSilhouette.CIRCLE,
             BotSilhouette.DROP,
@@ -257,14 +331,24 @@ class NaraProjectsAndBotsTest {
         val seenHues = seeds.map(::naraBotHueSlot).toSet()
         assertEquals(allowedSilhouettes, seenSilhouettes)
         assertTrue(allowedHues.containsAll(seenHues))
+        seeds.forEach { seed ->
+            val expectedBase = BotIdentity.of(seed).silhouette
+            val actual = naraBotSilhouette(seed)
+            when (expectedBase) {
+                BotSilhouette.CIRCLE, BotSilhouette.HEX -> assertEquals(BotSilhouette.CIRCLE, actual)
+                BotSilhouette.DROP, BotSilhouette.EGG -> assertEquals(BotSilhouette.DROP, actual)
+                BotSilhouette.TRI, BotSilhouette.SHIELD -> assertEquals(BotSilhouette.TRI, actual)
+                BotSilhouette.CLOUD -> assertEquals(BotSilhouette.CLOUD, actual)
+            }
+        }
     }
 
     @Test
-    fun botCatalogShowsUnifiedListWithNaraHeadAndDisablesActionsDuringEstop() {
+    fun botCatalogShowsRoleWithoutDuplicateStateTextAndDisablesActionsDuringEstop() {
         val bot = BotSummary(
             botId = "b1",
             slug = "helper",
-            displayName = "정산 봇",
+            displayName = "정산 도우미",
             role = "finance",
             cardState = CardState.IDLE,
             characterState = BotCharacterState.IDLE,
@@ -289,6 +373,8 @@ class NaraProjectsAndBotsTest {
         }
 
         compose.onNodeWithTag("nara-part-head").assertIsDisplayed()
+        compose.onNodeWithText("정산 봇").assertIsDisplayed()
+        compose.onAllNodesWithText(CardState.IDLE.labelKo).assertCountEquals(1)
         compose.onNodeWithText("전체 봇 멈춤이 켜져 있습니다").assertIsDisplayed()
         compose.onNodeWithText("이 봇 멈추기").assertIsNotEnabled()
         compose.onNodeWithText("삭제").assertIsNotEnabled()
@@ -296,21 +382,20 @@ class NaraProjectsAndBotsTest {
     }
 
     @Test
-    fun roomThreadDeduplicatesHeaderTitleAndOpensSingleMemberEditSheet() {
-        val bots = persistentListOf(
-            BotSummary("b1", "a", "편집 봇", "worker", CardState.IDLE, BotCharacterState.IDLE, AgentHueSlot.SLOT_1, 1),
-            BotSummary("b2", "b", "검토 봇", "worker", CardState.IDLE, BotCharacterState.IDLE, AgentHueSlot.SLOT_3, 1),
-        )
+    fun roomThreadDeduplicatesHeaderAndKeepsSubmitButtonTallWithTwelveBots() {
+        val bots = (1..12).map { i ->
+            BotSummary("b$i", "bot-$i", "협업 봇 $i", "worker", CardState.IDLE, BotCharacterState.IDLE, AgentHueSlot.SLOT_1, 1)
+        }.toImmutableList()
         val room = RoomSummary(
             roomId = "r1",
             name = "영상 편집 방",
             mode = "pipeline",
-            memberCount = 2,
+            memberCount = 12,
             turnSeq = 1,
             maxHops = 4,
             chainStatus = "idle",
             state = "IDLE",
-            members = listOf("b1", "b2"),
+            members = bots.map { it.botId },
         )
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
@@ -338,10 +423,12 @@ class NaraProjectsAndBotsTest {
         compose.onNodeWithContentDescription("멤버 편집").performClick()
         compose.onNodeWithTag("nara-part-sheet").assertIsDisplayed()
         compose.onNodeWithText("그룹 멤버 편집").assertIsDisplayed()
-        compose.onNodeWithText("변경 사항 저장").assertIsDisplayed()
+        val bounds = compose.onNode(hasText("변경 사항 저장") and hasClickAction()).assertIsDisplayed().getUnclippedBoundsInRoot()
+        val height = bounds.bottom - bounds.top
+        assertTrue("Expected submit button >= 44.dp tall, got $height", height >= 44.dp)
     }
 
-    private class StubWorkspace : Workspace {
+    private class StubWorkspace(private val visionText: String = "") : Workspace {
         override suspend fun record(host: HostProfile, project: String, query: ProjectQuery): Result<ProjectRecord> =
             Result.success(ProjectRecord.Note(""))
         override suspend fun catalog(host: HostProfile) = Result.success(emptyList<com.agentflow.mobile.domain.repository.CatalogTool>())
@@ -355,7 +442,7 @@ class NaraProjectsAndBotsTest {
             Result.success(WorkspacePage(emptyList(), null))
         override suspend fun archive(host: HostProfile, project: String, cursor: String?): Result<WorkspacePage<ProjectSessionSummary>> =
             Result.success(WorkspacePage(emptyList(), null))
-        override suspend fun vision(host: HostProfile, project: String): Result<String> = Result.success("")
+        override suspend fun vision(host: HostProfile, project: String): Result<String> = Result.success(visionText)
         override suspend fun edit(host: HostProfile, change: WorkspaceEdit): Result<String> = Result.success("ok")
     }
 }

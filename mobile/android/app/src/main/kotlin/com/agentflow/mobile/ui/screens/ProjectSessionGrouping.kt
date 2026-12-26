@@ -26,7 +26,6 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import com.agentflow.mobile.core.designsystem.components.nara.NaraPhoneLock
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.nara.naraFocusBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
@@ -87,18 +86,6 @@ internal data class ProjectWorkspaceProjection(
 
 private val WAITING_SESSION_STATUSES = setOf("waiting", "needs_you", "waiting_approval")
 
-internal fun resolveProjectNavigationDepth(
-    selectedProjectId: String?,
-    hasSubView: Boolean = false,
-): Int {
-    val raw = when {
-        selectedProjectId == null -> 1
-        hasSubView -> 3
-        else -> 2
-    }
-    return NaraPhoneLock.clampDepth(raw)
-}
-
 internal fun projectWorkspaceSessions(
     projects: List<RegisteredProject>,
     notifications: List<NotificationEntry>,
@@ -124,7 +111,12 @@ internal fun projectWorkspaceSessions(
     val projectScoped = projects.map { p -> p to p.activeProjectSessions() }.filter { (p, sessions) ->
         term.isEmpty() || p.name.contains(term, true) || sessions.any { s ->
             val needTitle = openNeedBySession[s.sessionId]?.firstOrNull()?.title.orEmpty()
-            s.title.contains(term, true) || needTitle.contains(term, true)
+            val runApproval = s.afRun?.let { approvalByRun[it] }
+            val approvalTitle = runApproval?.summary?.target?.takeIf { it.isNotBlank() }
+                ?: runApproval?.descriptor?.target.orEmpty()
+            s.title.contains(term, true) ||
+                needTitle.contains(term, true) ||
+                approvalTitle.contains(term, true)
         }
     }
     val orderedByProjectFilter = when (projectFilter) {
@@ -141,10 +133,13 @@ internal fun projectWorkspaceSessions(
         sessions.mapNotNull { session ->
             val needEntry = openNeedBySession[session.sessionId]?.firstOrNull()
             val runApproval = session.afRun?.let { approvalByRun[it] }
+            val approvalTitle = runApproval?.summary?.target?.takeIf { it.isNotBlank() }
+                ?: runApproval?.descriptor?.target?.takeIf { it.isNotBlank() }
             val matchesTerm = term.isEmpty() ||
                 project.name.contains(term, true) ||
                 session.title.contains(term, true) ||
-                needEntry?.title?.contains(term, true) == true
+                needEntry?.title?.contains(term, true) == true ||
+                approvalTitle?.contains(term, true) == true
             if (!matchesTerm) return@mapNotNull null
             val needsYou = needEntry != null ||
                 runApproval != null ||
@@ -153,8 +148,7 @@ internal fun projectWorkspaceSessions(
             val isRunning = session.isActiveTurn
             val isUnread = session.sessionId in unreadSessionIds
             val requestTitle = needEntry?.title?.takeIf { it.isNotBlank() }
-                ?: runApproval?.summary?.target?.takeIf { it.isNotBlank() }
-                ?: runApproval?.descriptor?.target?.takeIf { it.isNotBlank() }
+                ?: approvalTitle
             PrioritizedSessionItem(
                 project = project,
                 session = session,

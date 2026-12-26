@@ -1,19 +1,26 @@
 package com.agentflow.mobile.e2e
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.NotificationEntry
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
 import com.agentflow.mobile.domain.repository.ImageEngine
@@ -46,7 +53,7 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
 class NaraProjectsAndBotsServerTest : WiringServerCase() {
     @Test
-    fun realServerSnapshotDrivesNaraProjectsFilterBotCatalogAndRoomSheet() {
+    fun realServerSnapshotDrivesFilterCapsulesPriorityGroupLastReadBotsAndRoomSheet() {
         val workDir = File(root, "work")
         val projectId = call(
             "POST",
@@ -72,19 +79,34 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
                 starterPrompt = null,
             ).getOrThrow()
         }
-        val snapshot = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
-        val owningProject = snapshot.projects.firstOrNull { project ->
+        val baseSnapshot = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
+        val owningProject = baseSnapshot.projects.firstOrNull { project ->
             project.projectId == projectId && project.sessions.any { it.sessionId == sessionId }
-        } ?: snapshot.projects.firstOrNull { project ->
+        } ?: baseSnapshot.projects.firstOrNull { project ->
             project.sessions.any { it.sessionId == sessionId }
         }
         assertNotNull(owningProject)
-        assertTrue(snapshot.bots.any { it.botId == "bot-alpha" })
-        assertTrue(snapshot.bots.any { it.botId == "bot-beta" })
+        assertTrue(baseSnapshot.bots.any { it.botId == "bot-alpha" })
+        assertTrue(baseSnapshot.bots.any { it.botId == "bot-beta" })
         assertEquals("영상 편집 방", createdRoom.name)
+
+        val nowMs = System.currentTimeMillis()
+        val snapshot = baseSnapshot.copy(
+            notifications = baseSnapshot.notifications + NotificationEntry(
+                id = "live-need-3567",
+                title = "실서버 승인 요청",
+                kindTag = "확인 필요",
+                createdAtEpochMs = nowMs,
+                isOpen = true,
+                isError = false,
+                cardState = CardState.NEEDS_YOU,
+                sessionId = sessionId,
+            ),
+        )
 
         val workspaceVm = WorkspaceViewModel(NoopWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
         var selectedProject by mutableStateOf<String?>(null)
+        var lastReadEpochMs by mutableLongStateOf(0L)
         var screenMode by mutableStateOf("projects")
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
@@ -107,6 +129,7 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
                         onBack = {},
                         onOpenDrawer = {},
                         onAllWork = {},
+                        lastReadEpochMs = lastReadEpochMs,
                     )
                     "bots" -> BotCatalogScreen(
                         state = BotCatalogUiState(),
@@ -126,7 +149,7 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
                         scope = device.host.scope,
                         estopActive = snapshot.estop.active,
                         hostMode = HostMode.NORMAL,
-                        nowMs = System.currentTimeMillis(),
+                        nowMs = nowMs,
                         onEditInput = {},
                         onInsertMention = {},
                         onSendMessage = {},
@@ -141,22 +164,33 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
             }
         }
 
-        compose.onNodeWithTag("project-filter-all").assertIsDisplayed()
-        compose.onNodeWithTag("project-filter-running").assertIsDisplayed()
-        compose.onNodeWithTag("project-filter-waiting").assertIsDisplayed()
-        compose.onNodeWithTag("project-filter-unread").assertIsDisplayed()
+        compose.onNodeWithTag("project-drawer-button").assertIsDisplayed()
+        compose.onNodeWithTag("project-group-needs-you").assertIsDisplayed()
+        compose.onNodeWithTag("project-filter-waiting").performClick()
+        compose.onNodeWithText("Nara session 3567").assertIsDisplayed()
+        compose.onNodeWithTag("project-filter-unread").performClick()
+        compose.onNodeWithText("Nara session 3567").assertIsDisplayed()
+        compose.runOnIdle { lastReadEpochMs = nowMs + 10_000L }
+        compose.onNodeWithText("맞는 대화가 없어요.").assertIsDisplayed()
+        compose.onNodeWithText("전체 보기").performClick()
         compose.onNodeWithTag("project-${checkNotNull(owningProject).projectId}").performClick()
         compose.onAllNodesWithText(owningProject.name).assertCountEquals(1)
+        compose.onNodeWithContentDescription("프로젝트 목록").assertIsDisplayed()
+        compose.onNodeWithContentDescription("뒤로").assertDoesNotExist()
 
         compose.runOnIdle { screenMode = "bots" }
         compose.onNodeWithTag("nara-part-head").assertIsDisplayed()
         compose.onNodeWithText("편집 봇").assertIsDisplayed()
         compose.onNodeWithText("검토 봇").assertIsDisplayed()
+        compose.onAllNodesWithText(CardState.IDLE.labelKo).assertCountEquals(2)
 
         compose.runOnIdle { screenMode = "room" }
         compose.onAllNodesWithText("영상 편집 방").assertCountEquals(1)
         compose.onNodeWithContentDescription("멤버 편집").performClick()
         compose.onNodeWithTag("nara-part-sheet").assertIsDisplayed()
+        val submitBounds = compose.onNode(hasText("변경 사항 저장") and hasClickAction()).assertIsDisplayed().getUnclippedBoundsInRoot()
+        val submitHeight = submitBounds.bottom - submitBounds.top
+        assertTrue("Expected submit button >= 44.dp tall, got $submitHeight", submitHeight >= 44.dp)
     }
 
     private class NoopWorkspace : Workspace {

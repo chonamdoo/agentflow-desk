@@ -9,8 +9,8 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotIdentity
 import com.agentflow.mobile.core.model.BotSilhouette
-import kotlin.math.abs
 
 internal val NARA_BOT_SILHOUETTES: List<BotSilhouette> = listOf(
     BotSilhouette.CIRCLE,
@@ -19,23 +19,20 @@ internal val NARA_BOT_SILHOUETTES: List<BotSilhouette> = listOf(
     BotSilhouette.CLOUD,
 )
 
-private val NARA_BOT_HUE_SLOTS: List<AgentHueSlot> = listOf(
-    AgentHueSlot.SLOT_1,
-    AgentHueSlot.SLOT_3,
-    AgentHueSlot.SLOT_4,
-    AgentHueSlot.SLOT_5,
-)
-
 internal fun naraBotSilhouette(seed: String): BotSilhouette =
-    NARA_BOT_SILHOUETTES[abs(seed.hashCode()) % NARA_BOT_SILHOUETTES.size]
+    when (BotIdentity.of(seed).silhouette) {
+        BotSilhouette.CIRCLE, BotSilhouette.HEX -> BotSilhouette.CIRCLE
+        BotSilhouette.DROP, BotSilhouette.EGG -> BotSilhouette.DROP
+        BotSilhouette.TRI, BotSilhouette.SHIELD -> BotSilhouette.TRI
+        BotSilhouette.CLOUD -> BotSilhouette.CLOUD
+    }
 
 internal fun naraBotHueSlot(seed: String): AgentHueSlot =
-    when (naraBotSilhouette(seed)) {
-        BotSilhouette.CIRCLE -> if (abs(seed.hashCode()) % 2 == 0) AgentHueSlot.SLOT_1 else AgentHueSlot.SLOT_5
-        BotSilhouette.DROP -> AgentHueSlot.SLOT_3
-        BotSilhouette.TRI -> AgentHueSlot.SLOT_4
-        BotSilhouette.CLOUD -> AgentHueSlot.SLOT_5
-        else -> NARA_BOT_HUE_SLOTS[abs(seed.hashCode()) % NARA_BOT_HUE_SLOTS.size]
+    when (BotIdentity.of(seed).hue) {
+        AgentHueSlot.SLOT_1, AgentHueSlot.SLOT_2 -> AgentHueSlot.SLOT_1
+        AgentHueSlot.SLOT_3 -> AgentHueSlot.SLOT_3
+        AgentHueSlot.SLOT_4, AgentHueSlot.SLOT_6 -> AgentHueSlot.SLOT_4
+        AgentHueSlot.SLOT_5, AgentHueSlot.SLOT_7 -> AgentHueSlot.SLOT_5
     }
 
 @Composable
@@ -46,6 +43,7 @@ internal fun NaraBotFace(
     size: Dp = AgentFlowComponentSize.avatarSm,
     ground: Color = AgentFlowTokens.colors.s1,
 ) {
+    val identity = BotIdentity.of(seed)
     BotCharacter(
         state = state,
         silhouette = naraBotSilhouette(seed),
@@ -53,7 +51,7 @@ internal fun NaraBotFace(
         groundColor = ground,
         size = size,
         showStatusPip = false,
-        preset = null,
+        preset = identity.preset,
         modifier = modifier,
     )
 }
