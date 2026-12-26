@@ -1094,19 +1094,48 @@ fn normalize_match_text(text: &str) -> String {
         .join(" ")
 }
 
+fn is_negated_authority_prefix(normalized: &str, pos: usize) -> bool {
+    let before = &normalized[..pos];
+    before.ends_with('비')
+        || before.ends_with("un")
+        || before.ends_with("non-")
+        || before.ends_with("non ")
+}
+
+fn contains_unnegated_phrase(normalized: &str, phrase: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = normalized[start..].find(phrase) {
+        let pos = start + rel;
+        let negated = (phrase.starts_with("공식") || phrase.starts_with("official"))
+            && is_negated_authority_prefix(normalized, pos);
+        if !negated {
+            return true;
+        }
+        start = pos + phrase.len();
+    }
+    false
+}
+
 fn has_official_ko_metering_span(normalized: &str) -> bool {
-    let chars: Vec<char> = normalized.chars().collect();
-    let needle: Vec<char> = "공식".chars().collect();
-    for start in 0..chars.len() {
-        if chars[start..].starts_with(&needle) {
-            let tail: String = chars[start + needle.len()..].iter().take(12).collect();
+    let mut start = 0usize;
+    while let Some(rel) = normalized[start..].find("공식") {
+        let pos = start + rel;
+        let negated = is_negated_authority_prefix(normalized, pos);
+        let after = pos + "공식".len();
+        if !negated {
+            let clause: String = normalized[after..]
+                .chars()
+                .take(16)
+                .take_while(|c| !matches!(c, ',' | ';' | '/' | '.'))
+                .collect();
             if OFFICIAL_KO_METERING_TERMS
                 .iter()
-                .any(|term| tail.contains(term))
+                .any(|term| clause.contains(term))
             {
                 return true;
             }
         }
+        start = after;
     }
     false
 }
@@ -1118,7 +1147,7 @@ fn has_title_authority_mimicry(title: &str) -> bool {
     let normalized = normalize_match_text(title);
     FORBIDDEN_TITLE_AUTHORITY_PHRASES
         .iter()
-        .any(|phrase| normalized.contains(phrase))
+        .any(|phrase| contains_unnegated_phrase(&normalized, phrase))
         || has_official_ko_metering_span(&normalized)
 }
 
@@ -1624,5 +1653,32 @@ mod tests {
             parse_inline_report_entry(&benign),
             Some(ParsedInlineReportEntry::Report(_))
         ));
+    }
+
+    #[test]
+    fn negated_official_prefixes_match_server_allowlist() {
+        for allowed in [
+            "비공식 비용 추정",
+            "unofficial cost estimate",
+            "non-official metering note",
+        ] {
+            let mut blk = base_v1_table_block();
+            blk.a2ui.as_mut().unwrap()["dataModel"]["report"]["source"] = json!(allowed);
+            assert!(
+                matches!(
+                    parse_inline_report_entry(&blk),
+                    Some(ParsedInlineReportEntry::Report(_))
+                ),
+                "expected negated source allowed: {allowed}"
+            );
+        }
+        for rejected in ["공식 비용 추정", "official cost estimate"] {
+            let mut blk = base_v1_table_block();
+            blk.a2ui.as_mut().unwrap()["dataModel"]["report"]["source"] = json!(rejected);
+            assert!(
+                parse_inline_report_entry(&blk).is_none(),
+                "expected official metering source rejected: {rejected}"
+            );
+        }
     }
 }
