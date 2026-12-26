@@ -243,6 +243,7 @@ function makeSampleCards(): BotCardItem[] {
 
 afterEach(() => {
   cleanup();
+  window.sessionStorage.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   FakeEventSource.instances = [];
@@ -273,6 +274,7 @@ describe("work board search on /bots", () => {
       });
       expect(searches).toEqual(["stays"]);
       open.unmount();
+      window.sessionStorage.clear();
       vi.useRealTimers();
 
       const closed = await typeSearch("leaves");

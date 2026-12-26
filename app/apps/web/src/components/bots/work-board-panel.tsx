@@ -518,6 +518,40 @@ const WORK_BOARD_PAGE_SIZE = 50;
 const WORK_BOARD_MAX_LIMIT = 200;
 const WORK_BOARD_TIMEOUT_MS = 20_000;
 const WORK_BOARD_SEARCH_DELAY_MS = 300;
+const WORK_BOARD_FILTER_STORAGE_KEY = "af.workBoard.filter.v1";
+
+function readStoredWorkBoardFilter(): WorkBoardFilter {
+  if (typeof window === "undefined") return WORK_BOARD_NO_FILTER;
+  try {
+    const raw = window.sessionStorage.getItem(WORK_BOARD_FILTER_STORAGE_KEY);
+    if (!raw) return WORK_BOARD_NO_FILTER;
+    const parsed = JSON.parse(raw) as { bucket?: unknown; search?: unknown };
+    const bucket =
+      typeof parsed.bucket === "string" && BUCKETS.includes(parsed.bucket as WorkBoardBucket)
+        ? (parsed.bucket as WorkBoardBucket)
+        : null;
+    const search = typeof parsed.search === "string" ? parsed.search : "";
+    return { bucket, search };
+  } catch {
+    return WORK_BOARD_NO_FILTER;
+  }
+}
+
+function writeStoredWorkBoardFilter(next: WorkBoardFilter) {
+  if (typeof window === "undefined") return;
+  try {
+    if (next.bucket === null && next.search.trim().length === 0) {
+      window.sessionStorage.removeItem(WORK_BOARD_FILTER_STORAGE_KEY);
+      return;
+    }
+    window.sessionStorage.setItem(
+      WORK_BOARD_FILTER_STORAGE_KEY,
+      JSON.stringify({ bucket: next.bucket, search: next.search }),
+    );
+  } catch (err) {
+    console.warn("work-board filter storage unavailable", err);
+  }
+}
 const WORK_BOARD_ERROR_KEYS: Readonly<Record<string, MessageKey>> = {
   unauthorized: "bots.board.error.signIn",
   sign_in_required: "bots.board.error.signIn",
@@ -565,15 +599,20 @@ function isSameFilter(a: WorkBoardFilter, b: WorkBoardFilter): boolean {
 
 export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
   const { t } = useI18n();
+  const initialFilterRef = useRef<WorkBoardFilter | null>(null);
+  if (initialFilterRef.current === null) {
+    initialFilterRef.current = readStoredWorkBoardFilter();
+  }
+  const initialFilter = initialFilterRef.current;
   const [projection, setProjection] = useState<WorkBoardProjectionState>(() =>
     createEmptyWorkBoardProjection(),
   );
-  const [filter, setFilter] = useState(WORK_BOARD_NO_FILTER);
-  const [loadedFilter, setLoadedFilter] = useState(WORK_BOARD_NO_FILTER);
+  const [filter, setFilter] = useState<WorkBoardFilter>(initialFilter);
+  const [loadedFilter, setLoadedFilter] = useState<WorkBoardFilter>(initialFilter);
   const [requesting, setRequesting] = useState(true);
   const [failure, setFailure] = useState<{ readonly cause: unknown } | null>(null);
   const queueRef = useRef({
-    filter: WORK_BOARD_NO_FILTER,
+    filter: initialFilter,
     searchTimer: undefined as ReturnType<typeof setTimeout> | undefined,
     running: false,
     refresh: false,
@@ -588,7 +627,7 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
     if (queue.running) return;
     queue.running = true;
     const growLimit = () => {
-      queue.rowLimit = Math.min(WORK_BOARD_MAX_LIMIT, queue.rowLimit + WORK_BOARD_PAGE_SIZE);
+      queue.rowLimit += WORK_BOARD_PAGE_SIZE;
     };
     while (queue.refresh || queue.more) {
       const requested = queue.filter;
@@ -596,16 +635,28 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
       queue.more = false;
       if (!cursor) queue.refresh = false;
       try {
-        const snap = await fetchWorkBoardSnapshot({
-          ...(cursor ? { cursor } : {}),
-          ...(requested.bucket ? { bucket: requested.bucket } : {}),
-          ...(requested.search ? { search: requested.search } : {}),
-          limit: cursor ? WORK_BOARD_PAGE_SIZE : queue.rowLimit,
-          signal: AbortSignal.timeout(WORK_BOARD_TIMEOUT_MS),
-        });
-        queue.projection = applyWorkBoardSnapshot(queue.projection, snap, {
-          merge: cursor !== null,
-        });
+        let pageTarget = cursor ? WORK_BOARD_PAGE_SIZE : queue.rowLimit;
+        let merged = queue.projection;
+        let nextCursor = cursor;
+        let firstPage = true;
+        while (pageTarget > 0) {
+          const chunkLimit = Math.min(WORK_BOARD_MAX_LIMIT, pageTarget);
+          const snap = await fetchWorkBoardSnapshot({
+            ...(nextCursor ? { cursor: nextCursor } : {}),
+            ...(requested.bucket ? { bucket: requested.bucket } : {}),
+            ...(requested.search ? { search: requested.search } : {}),
+            limit: chunkLimit,
+            signal: AbortSignal.timeout(WORK_BOARD_TIMEOUT_MS),
+          });
+          merged = applyWorkBoardSnapshot(merged, snap, {
+            merge: !firstPage || cursor !== null,
+          });
+          firstPage = false;
+          pageTarget -= chunkLimit;
+          nextCursor = snap.nextCursor;
+          if (!nextCursor || pageTarget <= 0 || cursor !== null) break;
+        }
+        queue.projection = merged;
         if (cursor) growLimit();
         queue.moreFailed = false;
         setProjection(queue.projection);
@@ -613,6 +664,15 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
         setFailure(null);
       } catch (err) {
         if (queue.filter !== requested) continue;
+        if (err instanceof BotApiError && err.status === 401) {
+          queue.projection = createEmptyWorkBoardProjection();
+          queue.rowLimit = WORK_BOARD_PAGE_SIZE;
+          queue.more = false;
+          queue.moreFailed = false;
+          setProjection(queue.projection);
+          setFailure({ cause: err });
+          continue;
+        }
         if (cursor && err instanceof BotApiError && err.code === "cursor_stale") {
           growLimit();
           queue.refresh = true;
@@ -636,6 +696,7 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
     (next: WorkBoardFilter) => {
       const queue = queueRef.current;
       setFilter(next);
+      writeStoredWorkBoardFilter(next);
       clearTimeout(queue.searchTimer);
       if (isSameFilter(next, queue.filter)) return;
       const search = next.search.trim();

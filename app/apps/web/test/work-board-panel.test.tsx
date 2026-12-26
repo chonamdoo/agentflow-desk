@@ -91,6 +91,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  window.sessionStorage.clear();
   vi.restoreAllMocks();
 });
 
@@ -642,6 +643,9 @@ describe("work board projection merge and panel", () => {
   });
 
   describe("request queue", () => {
+    afterEach(() => {
+      window.sessionStorage.clear();
+    });
     const allRows = Array.from({ length: 60 }, (_, index) =>
       makeBotRow({ rowId: `bot:r-${index}`, runId: `r-${index}`, updatedAt: 1000 - index }),
     );
@@ -806,6 +810,94 @@ describe("work board projection merge and panel", () => {
       await waitFor(() => expect(requests).toHaveLength(4));
       expect(requests[2]?.query.has("cursor")).toBe(true);
       expect(requests[3]?.query.get("limit")).toBe("50");
+    });
+
+    it("clears cached rows and cursor when the server returns HTTP 401", async () => {
+      const requests = stubBoard();
+      render(<HookHarness />);
+      await answer(requests, 0);
+      await waitFor(() => expect(row(49)).toBeTruthy());
+      expect(screen.getByTestId("work-board-load-more")).toBeTruthy();
+
+      click("trigger-refresh");
+      await answer(requests, 1, refusal(401, "unauthorized"));
+      await waitFor(() => expect(screen.getByTestId("work-board-error")).toBeTruthy());
+      expect(row(49)).toBeNull();
+      expect(screen.queryByTestId("work-board-load-more")).toBeNull();
+    });
+
+    it("persists bucket filter and search query in sessionStorage across remounts", async () => {
+      const requests = stubBoard();
+      const { unmount } = render(<HookHarness />);
+      await answer(requests, 0, page(1, allRows.slice(0, 50)));
+      await waitFor(() => expect(row(49)).toBeTruthy());
+
+      click("work-board-tab-needs_you");
+      await answer(requests, 1, page(2, [waitingRow]));
+      const input = screen.getByLabelText("작업 검색");
+      fireEvent.change(input, { target: { value: "승인" } });
+      await waitFor(() => expect(requests).toHaveLength(3));
+      await answer(requests, 2, page(3, [waitingRow]));
+      unmount();
+
+      render(<HookHarness />);
+      await waitFor(() => expect(requests).toHaveLength(4));
+      expect(requests[3]?.query.get("bucket")).toBe("needs_you");
+      expect(requests[3]?.query.get("search")).toBe("승인");
+      expect((screen.getByLabelText("작업 검색") as HTMLInputElement).value).toBe("승인");
+    });
+
+    it("preserves more than 200 loaded rows across refresh using multi-page chunks", async () => {
+      const manyRows = Array.from({ length: 260 }, (_, index) =>
+        makeBotRow({ rowId: `bot:m-${index}`, runId: `m-${index}`, updatedAt: 5000 - index }),
+      );
+      const requests: Reply[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(
+        (input) =>
+          new Promise<Response>((send) => {
+            requests.push({ query: new URL(String(input), "http://localhost").searchParams, send });
+          }),
+      );
+      const replyMany = async (index: number) => {
+        await waitFor(() => expect(requests.length).toBeGreaterThan(index));
+        const { query, send } = requests[index] as Reply;
+        const limit = Number(query.get("limit"));
+        const rawCursor = query.get("cursor");
+        const start = rawCursor ? Number(rawCursor) : 0;
+        const slice = manyRows.slice(start, start + limit);
+        const next = start + slice.length;
+        send(
+          Response.json(
+            makeSnapshot({
+              seq: index + 1,
+              rows: slice,
+              nextCursor: next < manyRows.length ? String(next) : null,
+            }),
+          ),
+        );
+      };
+
+      render(<HookHarness />);
+      await replyMany(0);
+      await waitFor(() => expect(screen.getByTestId("work-board-row-bot:m-49")).toBeTruthy());
+      for (let pageIdx = 1; pageIdx <= 4; pageIdx += 1) {
+        const loadMoreBtn = await screen.findByTestId("work-board-load-more");
+        fireEvent.click(loadMoreBtn);
+        await replyMany(pageIdx);
+        await waitFor(() =>
+          expect(screen.getByTestId(`work-board-row-bot:m-${pageIdx * 50 + 49}`)).toBeTruthy(),
+        );
+      }
+      await waitFor(() => expect(screen.getByTestId("work-board-row-bot:m-249")).toBeTruthy());
+
+      click("trigger-refresh");
+      await replyMany(5);
+      await replyMany(6);
+      expect(requests[5]?.query.get("limit")).toBe("200");
+      expect(requests[5]?.query.has("cursor")).toBe(false);
+      expect(requests[6]?.query.get("limit")).toBe("50");
+      expect(requests[6]?.query.get("cursor")).toBe("200");
+      await waitFor(() => expect(screen.getByTestId("work-board-row-bot:m-249")).toBeTruthy());
     });
   });
 });
