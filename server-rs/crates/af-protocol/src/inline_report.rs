@@ -1208,24 +1208,42 @@ fn has_html_tag_like(text: &str) -> bool {
 }
 
 fn has_forbidden_data_uri(lowered: &str) -> bool {
-    let normalized: String = lowered
-        .chars()
-        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
-        .collect();
-    let bytes = normalized.as_bytes();
+    let orig_bytes = lowered.as_bytes();
+    let mut normalized = Vec::with_capacity(orig_bytes.len());
+    let mut orig_offsets = Vec::with_capacity(orig_bytes.len());
+    for (idx, &b) in orig_bytes.iter().enumerate() {
+        if !matches!(b, b'\t' | b'\n' | b'\r') {
+            normalized.push(b);
+            orig_offsets.push(idx);
+        }
+    }
     let needle = b"data";
     let mut start = 0usize;
-    while let Some(rel) = normalized[start..].find("data") {
+    while start + needle.len() <= normalized.len() {
+        let Some(rel) = normalized[start..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+        else {
+            break;
+        };
         let pos = start + rel;
-        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let orig_pos = orig_offsets[pos];
+        let before_ok = orig_pos == 0 || !orig_bytes[orig_pos - 1].is_ascii_alphanumeric();
         let after = pos + needle.len();
-        if before_ok && after < bytes.len() {
-            let tail = normalized[after..].trim_start_matches(|c: char| c.is_ascii_whitespace());
-            if let Some(after_colon) = tail.strip_prefix(':') {
-                let mime = after_colon.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if before_ok && after < normalized.len() {
+            let mut cur = after;
+            while cur < normalized.len() && normalized[cur].is_ascii_whitespace() {
+                cur += 1;
+            }
+            if normalized.get(cur) == Some(&b':') {
+                cur += 1;
+                while cur < normalized.len() && normalized[cur].is_ascii_whitespace() {
+                    cur += 1;
+                }
+                let mime = &normalized[cur..];
                 if FORBIDDEN_DATA_URI_TYPES
                     .iter()
-                    .any(|ty| mime.starts_with(ty))
+                    .any(|ty| mime.starts_with(ty.as_bytes()))
                 {
                     return true;
                 }
@@ -3192,6 +3210,12 @@ mod tests {
             "data:ima\nge/svg+xml,abc",
             "data:image\t/svg+xml;base64,AAAA",
             "da\tta:text/html;base64,AAAA",
+            "x\ndata:image/svg+xml;base64,AAAA",
+            "note\ndata:image/svg+xml;base64,AAAA",
+            "see\tdata:text/html;base64,AAAA",
+            "note\ndata: text/html;base64,PHNjcmlwdD4=",
+            "see\r\ndata:image/png;base64,AAAA",
+            "x\nda\tta:image/png,A",
         ];
         for payload in html_bypasses {
             let raw = serde_json::json!({
