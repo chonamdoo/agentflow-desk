@@ -1,0 +1,604 @@
+use gpui::{AnyElement, Div, FontWeight, Hsla, ParentElement, Styled, div, px, rgb, rgba};
+
+use crate::icons::{IconName, icon_svg};
+use crate::theme::{ThemePalette, component_size, nara_layout, radius, space, type_scale};
+
+use super::{
+    NaraDisplayLang, PartState, is_executable_filename, provider_initial_glyph,
+    render_action_button, render_card_shell, render_skeleton_bar,
+};
+
+pub struct NaraMessage {
+    pub author: String,
+    pub body: String,
+    pub is_user: bool,
+    pub is_queued: bool,
+    pub verification: Option<String>,
+    pub state: PartState,
+    pub lang: NaraDisplayLang,
+    pub queued_actions_slot: Option<AnyElement>,
+}
+
+pub fn nara_msg(msg: NaraMessage, palette: &ThemePalette) -> Div {
+    let mut wrap = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(space::S1U))
+        .items_start();
+    if msg.is_user {
+        wrap = wrap.items_end();
+    }
+
+    if msg.state == PartState::Loading {
+        return wrap.child(
+            div()
+                .w_full()
+                .max_w(px(nara_layout::DOCK_WIDTH_PX))
+                .child(render_skeleton_bar(palette)),
+        );
+    }
+
+    let header = div()
+        .flex()
+        .items_center()
+        .gap(px(space::S1_5U))
+        .child(
+            div()
+                .size(px(component_size::AVATAR_SM))
+                .flex_shrink_0()
+                .rounded(px(radius::PILL))
+                .bg(rgb(palette.s2))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg2))
+                .child(provider_initial_glyph(&msg.author)),
+        )
+        .child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg3))
+                .child(msg.author),
+        )
+        .children(msg.verification.map(|tag| {
+            div()
+                .px(px(space::S1_5U))
+                .py(px(space::S0_5U))
+                .rounded(px(radius::PILL))
+                .bg(rgba(palette.hov))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg2))
+                .child(tag)
+        }));
+
+    let mut body = div()
+        .text_size(px(type_scale::BODY))
+        .line_height(px(type_scale::LH_BODY))
+        .text_color(if msg.is_queued {
+            rgb(palette.fg3)
+        } else {
+            rgb(palette.fg)
+        })
+        .child(msg.body);
+
+    if msg.is_user {
+        body = body
+            .px(px(space::S3U))
+            .py(px(space::S2U))
+            .rounded(px(radius::LG))
+            .bg(if msg.is_queued {
+                rgba(palette.hov)
+            } else {
+                rgb(palette.s2)
+            });
+    }
+
+    wrap = wrap.child(header).child(body);
+    if msg.is_queued {
+        let lang = msg.lang;
+        let actions = match msg.queued_actions_slot {
+            Some(slot) => div()
+                .flex()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(slot),
+            None => div()
+                .flex()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(render_action_button(
+                    lang.text("지금 보내기", "Send now"),
+                    false,
+                    msg.state == PartState::Offline,
+                    palette,
+                ))
+                .child(render_action_button(
+                    lang.text("끝난 뒤", "After turn"),
+                    false,
+                    msg.state == PartState::Offline,
+                    palette,
+                ))
+                .child(render_action_button(
+                    lang.text("취소", "Cancel"),
+                    false,
+                    msg.state == PartState::Offline,
+                    palette,
+                )),
+        };
+        wrap = wrap.child(actions).child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg4))
+                .child(lang.text(
+                    "지금 보내면 하던 답을 멈춰요",
+                    "Sending now stops the current reply",
+                )),
+        );
+    }
+    wrap
+}
+
+pub struct NaraInputBar {
+    pub placeholder: String,
+    pub value: String,
+    pub recipient: String,
+    pub model: String,
+    pub suggestion: Option<String>,
+    pub state: PartState,
+    pub lang: NaraDisplayLang,
+    pub editor_slot: Option<AnyElement>,
+    pub actions_slot: Option<AnyElement>,
+}
+
+pub fn nara_input(input: NaraInputBar, palette: &ThemePalette) -> Div {
+    let locked = input.state == PartState::Offline;
+    let running = input.state == PartState::Running;
+    let lang = input.lang;
+    let editor = match input.editor_slot {
+        Some(slot) => div().w_full().child(slot),
+        None => {
+            let display = if !input.value.is_empty() {
+                input.value.clone()
+            } else if let Some(hint) = input.suggestion {
+                hint
+            } else {
+                input.placeholder
+            };
+            let text_color = if !input.value.is_empty() {
+                rgb(palette.fg)
+            } else if display.is_empty() {
+                rgb(palette.fg4)
+            } else {
+                rgb(palette.fg3)
+            };
+            div()
+                .w_full()
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
+                .text_color(text_color)
+                .child(display)
+        }
+    };
+    let send_action = match input.actions_slot {
+        Some(slot) => div()
+            .flex()
+            .items_center()
+            .gap(px(space::S1_5U))
+            .child(slot),
+        None => div().child(render_action_button(
+            if running {
+                lang.text("멈추기", "Stop")
+            } else {
+                lang.text("보내기", "Send")
+            },
+            true,
+            locked,
+            palette,
+        )),
+    };
+
+    div()
+        .w_full()
+        .max_w(px(component_size::COMPOSER_MAX_WIDTH))
+        .min_h(px(component_size::COMPOSER_MIN_HEIGHT))
+        .p(px(space::S3U))
+        .rounded(px(component_size::COMPOSER_RADIUS))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .justify_between()
+        .gap(px(space::S2U))
+        .child(editor)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S1_5U))
+                        .child(render_action_button("+", false, locked, palette))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(input.recipient),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(input.model),
+                        ),
+                )
+                .child(send_action),
+        )
+}
+
+pub struct NaraAskCard {
+    pub question: String,
+    pub body: String,
+    pub progress: Option<String>,
+    pub primary_label: String,
+    pub secondary_label: String,
+    pub state: PartState,
+    pub summary_when_done: Option<String>,
+    pub body_slot: Option<AnyElement>,
+    pub actions_slot: Option<AnyElement>,
+}
+
+pub fn nara_ask(ask: NaraAskCard, palette: &ThemePalette) -> Div {
+    if ask.state == PartState::Done
+        && let Some(summary) = ask.summary_when_done
+    {
+        return render_card_shell(palette, false).child(
+            div()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .text_color(rgb(palette.fg3))
+                .child(summary),
+        );
+    }
+
+    let locked = matches!(ask.state, PartState::Running | PartState::Offline);
+    let mut header = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2U))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(nara_layout::ZERO_PX))
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(ask.question),
+        );
+    if let Some(progress) = ask.progress {
+        header = header.child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(progress),
+        );
+    }
+
+    let body_node = match ask.body_slot {
+        Some(slot) => div().w_full().child(slot),
+        None => div()
+            .text_size(px(type_scale::UI))
+            .line_height(px(type_scale::LH_UI))
+            .text_color(rgb(palette.fg2))
+            .child(ask.body),
+    };
+    let actions_node = match ask.actions_slot {
+        Some(slot) => div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(space::S2U))
+            .child(slot),
+        None => div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(space::S2U))
+            .child(render_action_button(
+                &ask.secondary_label,
+                false,
+                locked,
+                palette,
+            ))
+            .child(render_action_button(
+                &ask.primary_label,
+                true,
+                locked,
+                palette,
+            )),
+    };
+
+    render_card_shell(palette, false)
+        .child(header)
+        .child(body_node)
+        .child(actions_node)
+}
+
+pub struct NaraRunLine {
+    pub actor: String,
+    pub summary: String,
+    pub timestamp: String,
+    pub state: PartState,
+}
+
+pub fn nara_run(run: NaraRunLine, palette: &ThemePalette) -> Div {
+    let icon = match run.state {
+        PartState::Done => IconName::Check,
+        PartState::Failed => IconName::Alert,
+        PartState::Running => IconName::Refresh,
+        _ => IconName::Sessions,
+    };
+    let icon_color = match run.state {
+        PartState::Failed => Hsla::from(rgb(palette.failed)),
+        PartState::Waiting => Hsla::from(rgb(palette.needs)),
+        _ => Hsla::from(rgb(palette.fg3)),
+    };
+
+    div()
+        .w_full()
+        .min_h(px(nara_layout::FILTER_CAPSULE_HEIGHT_PX))
+        .px(px(space::S2U))
+        .py(px(space::S1U))
+        .rounded(px(radius::SM))
+        .flex()
+        .items_center()
+        .gap(px(space::S2U))
+        .child(icon_svg(icon, component_size::ICON_MD, icon_color))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(nara_layout::ZERO_PX))
+                .truncate()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .text_color(rgb(palette.fg2))
+                .child(format!("{} · {}", run.actor, run.summary)),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg4))
+                .child(run.timestamp),
+        )
+}
+
+pub struct NaraFlowStep {
+    pub label: String,
+    pub owner: String,
+    pub state: PartState,
+}
+
+pub fn nara_flow(steps: &[NaraFlowStep], palette: &ThemePalette) -> Div {
+    if steps.len() <= 1 {
+        return div();
+    }
+    let mut row = div().w_full().flex().items_center().gap(px(space::S2U));
+    for (idx, step) in steps.iter().enumerate() {
+        let dot_color = match step.state {
+            PartState::Waiting => rgb(palette.needs),
+            PartState::Failed => rgb(palette.failed),
+            PartState::Done | PartState::Running => rgb(palette.fg),
+            _ => rgb(palette.s3),
+        };
+        if idx > 0 {
+            row = row.child(
+                div()
+                    .flex_1()
+                    .h(px(nara_layout::FLOW_LINE_HEIGHT_PX))
+                    .bg(rgba(palette.line)),
+            );
+        }
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(space::S1U))
+                .child(
+                    div()
+                        .size(px(nara_layout::FLOW_DOT_SIZE_PX))
+                        .rounded(px(radius::PILL))
+                        .bg(dot_color),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child(step.label.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg4))
+                        .child(step.owner.clone()),
+                ),
+        );
+    }
+    row
+}
+
+pub struct NaraOutputTile {
+    pub name: String,
+    pub creator: String,
+    pub size_label: String,
+    pub status_tag: Option<String>,
+    pub state: PartState,
+}
+
+pub fn nara_out(out: NaraOutputTile, palette: &ThemePalette) -> Div {
+    if out.state == PartState::Empty {
+        return div();
+    }
+    let executable = is_executable_filename(&out.name);
+    let icon = if executable {
+        IconName::Shield
+    } else {
+        IconName::File
+    };
+    let meta = if executable {
+        format!("{} · 실행 주의", out.size_label)
+    } else {
+        format!("{} · {}", out.creator, out.size_label)
+    };
+
+    render_card_shell(palette, false).child(
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(space::S3U))
+            .child(
+                div()
+                    .size(px(nara_layout::MEDIA_THUMB_PX))
+                    .flex_shrink_0()
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon_svg(
+                        icon,
+                        component_size::ICON_LG,
+                        Hsla::from(rgb(palette.fg2)),
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(nara_layout::ZERO_PX))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S0_5U))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(type_scale::UI))
+                            .line_height(px(type_scale::LH_UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(out.name),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(meta),
+                    ),
+            )
+            .children(out.status_tag.map(|tag| {
+                div()
+                    .flex_shrink_0()
+                    .px(px(space::S2U))
+                    .py(px(space::S0_5U))
+                    .rounded(px(radius::PILL))
+                    .bg(rgba(palette.hov))
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.fg2))
+                    .child(tag)
+            })),
+    )
+}
+
+pub struct NaraNote {
+    pub title: String,
+    pub reason: String,
+    pub action_label: String,
+    pub state: PartState,
+}
+
+pub fn nara_note(note: NaraNote, palette: &ThemePalette) -> Div {
+    let icon_color = match note.state {
+        PartState::Failed => Hsla::from(rgb(palette.failed)),
+        _ => Hsla::from(rgb(palette.fg3)),
+    };
+    div()
+        .w_full()
+        .p(px(space::S3U))
+        .rounded(px(radius::MD))
+        .bg(rgba(palette.hov))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S3U))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(nara_layout::ZERO_PX))
+                .flex()
+                .items_start()
+                .gap(px(space::S2U))
+                .child(icon_svg(
+                    IconName::Alert,
+                    component_size::ICON_MD,
+                    icon_color,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(nara_layout::ZERO_PX))
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S0_5U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::UI))
+                                .line_height(px(type_scale::LH_UI))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(note.title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(note.reason),
+                        ),
+                ),
+        )
+        .child(render_action_button(
+            &note.action_label,
+            false,
+            false,
+            palette,
+        ))
+}

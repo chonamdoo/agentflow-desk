@@ -2696,6 +2696,8 @@ pub struct DeskApp {
     show_sidebar: bool,
     narrow_start_rail_expanded: bool,
     right_panel: RightPanelSlotState,
+    last_viewport_height: f32,
+    display_lang: ui_components::nara::NaraDisplayLang,
     diff_manual_override: Option<bool>,
     diff_file_count: usize,
     theme_mode: ThemeMode,
@@ -5725,6 +5727,8 @@ impl DeskApp {
             show_sidebar: true,
             narrow_start_rail_expanded: false,
             right_panel: RightPanelSlotState::new(initial_show_diff),
+            last_viewport_height: dim::legacy::D800,
+            display_lang: ui_components::nara::NaraDisplayLang::Ko,
             diff_manual_override: None,
             diff_file_count: 0,
             theme_mode: ThemeMode::Dark,
@@ -5764,6 +5768,11 @@ impl DeskApp {
         ];
 
         cx.observe(&app.task_pane, |_, _, cx| cx.notify()).detach();
+        cx.observe(&app.settings_pane, |this, _, cx| {
+            this.sync_display_lang(cx);
+        })
+        .detach();
+        app.sync_display_lang(cx);
         let mut viewing_pages = false;
         cx.observe(&app.bots_pane, move |this, pane, cx| {
             this.sync_bot_usage(cx);
@@ -15972,6 +15981,7 @@ impl DeskApp {
                     title,
                     status: format!("{:?}", s.status).to_lowercase(),
                     project_id: s.project_id.clone(),
+                    updated_at: s.updated_at.clone(),
                 });
             }
 
@@ -16727,12 +16737,12 @@ impl DeskApp {
             pane.confirm_count = actionable_confirm_count;
             pane.projects = sidebar_projects;
             pane.runs = runs;
-            pane.sessions = sessions;
+            pane.display_lang = self.display_lang;
+            pane.sync_sessions(sessions, self.active_session_id.clone());
             pane.seq = seq;
             pane.ws_state = ws_label;
             pane.resync_count = resync_count;
             pane.error_message = last_error;
-            pane.active_session_id = self.active_session_id.clone();
             pane.active_draft_project_id = active_draft_pid;
             pane.clamp_selection();
             cx.notify();
@@ -17707,41 +17717,62 @@ impl DeskApp {
             .filter(|title| is_human_readable_title(title, Some(sid)))
     }
 
-    fn workspace_rail_width(&self, viewport: f32) -> f32 {
-        use crate::theme::project_home_layout::{DESKTOP_RAIL_MIN, rail_width};
+    fn sync_display_lang(&mut self, cx: &mut Context<Self>) {
+        let resolved = ui_components::nara::NaraDisplayLang::from_code(Some(
+            self.settings_pane.read(cx).settings.effective_language(),
+        ));
+        if self.display_lang != resolved {
+            self.display_lang = resolved;
+            self.task_pane.update(cx, |pane, cx| {
+                pane.display_lang = resolved;
+                cx.notify();
+            });
+            cx.notify();
+        }
+    }
+
+    fn workspace_rail_width_for_viewport(&self, viewport_width: f32, viewport_height: f32) -> f32 {
+        use theme::nara_layout::{
+            ShellBreakpoint, resolve_shell_breakpoint, sidebar_width_for_viewport,
+        };
         if self.center_mode == CenterMode::Settings {
             settings_rail_width(
-                viewport,
+                viewport_width,
                 self.show_sidebar,
                 self.settings_single_column,
                 self.settings_detail_open,
             )
-        } else if matches!(self.center_mode, CenterMode::Home | CenterMode::Project) {
-            let visible = if viewport < DESKTOP_RAIL_MIN {
-                self.narrow_start_rail_expanded
-            } else {
-                self.show_sidebar
-            };
-            if !visible { 0. } else { rail_width(viewport) }
-        } else if self.show_sidebar
-            && self.center_mode == CenterMode::Bots
-            && viewport >= DESKTOP_RAIL_MIN
+        } else if resolve_shell_breakpoint(viewport_width, viewport_height)
+            == ShellBreakpoint::Phone
         {
-            theme::SHELL_METRICS.sidebar.max_width
+            if self.narrow_start_rail_expanded {
+                sidebar_width_for_viewport(
+                    theme::nara_layout::BREAKPOINT_NARROW_MAX_PX,
+                    theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX + theme::nara_layout::ONE_PX,
+                )
+            } else {
+                theme::nara_layout::ZERO_PX
+            }
         } else if self.show_sidebar {
-            SIDEBAR_WIDTH_PX
+            sidebar_width_for_viewport(viewport_width, viewport_height)
         } else {
-            0.
+            theme::nara_layout::ZERO_PX
         }
     }
 
+    fn workspace_rail_width(&self, viewport: f32) -> f32 {
+        self.workspace_rail_width_for_viewport(viewport, self.last_viewport_height)
+    }
+
     fn toggle_workspace_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let viewport = window.viewport_size();
         if self.center_mode == CenterMode::Settings && self.settings_single_column {
             self.settings_detail_open = !self.settings_detail_open;
             self.pending_settings_focus = true;
-        } else if matches!(self.center_mode, CenterMode::Home | CenterMode::Project)
-            && f32::from(window.viewport_size().width)
-                < crate::theme::project_home_layout::DESKTOP_RAIL_MIN
+        } else if theme::nara_layout::resolve_shell_breakpoint(
+            f32::from(viewport.width),
+            f32::from(viewport.height),
+        ) == theme::nara_layout::ShellBreakpoint::Phone
         {
             self.narrow_start_rail_expanded = !self.narrow_start_rail_expanded;
         } else {
@@ -17802,11 +17833,14 @@ impl DeskApp {
         } else {
             crate::theme::TRAFFIC_LIGHT_INSET_PX + space::S1U
         };
+        let header_height = if self.center_mode == CenterMode::Settings {
+            crate::theme::SHELL_METRICS.top_bar_height(viewport_width)
+        } else {
+            theme::nara_layout::HEADER_HEIGHT_PX
+        };
         let header = div()
             .id("workspace-top-header")
-            .h(px(
-                crate::theme::SHELL_METRICS.top_bar_height(viewport_width)
-            ))
+            .h(px(header_height))
             .w_full()
             .flex_shrink_0()
             .flex()
@@ -23835,6 +23869,7 @@ impl Render for DeskApp {
         let confirm_count = self.inbox_pane.read(cx).actionable_count();
         let viewport_width: f32 = window.viewport_size().width.into();
         let viewport_height: f32 = window.viewport_size().height.into();
+        self.last_viewport_height = viewport_height;
         self.settings_single_column =
             viewport_width <= dim::legacy::D720 || viewport_height <= dim::legacy::D540;
 
@@ -24107,6 +24142,12 @@ impl Render for DeskApp {
         let mut root = div()
             .id("desk-app-root")
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let composing = this.task_pane.read(cx).filter_composer.is_composing()
+                    || this.thread_pane.read(cx).is_any_composer_composing()
+                    || this.bots_pane.read(cx).is_any_composer_composing();
+                if ime::should_guard_ime_key(composing, event.keystroke.key.as_str(), None) {
+                    return;
+                }
                 if event.keystroke.key == "escape" && this.dismiss_subscription(window) {
                     cx.stop_propagation();
                     cx.notify();
