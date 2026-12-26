@@ -725,6 +725,7 @@ public struct RootView: View {
                 projectId: projectId.isEmpty ? nil : projectId,
                 workItemsAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none"):\(stores.connection.state.shouldPollInForeground ? "1" : "0")",
                 workItemsRepository: stores.connection.state.workspace?.workItemsRepository(),
+                swarmBatchRepository: stores.connection.state.workspace?.swarmBatchRepository(),
                 projectsStore: stores.projects,
                 connectionStore: stores.connection,
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
@@ -809,6 +810,7 @@ public struct RootView: View {
                 botSummary: bot,
                 activeConversationId: stores.bots.state.chatConversationIdByBotId[botId],
                 chatMessages: stores.bots.state.chatMessagesByBotId[botId] ?? [],
+                chatLoads: stores.bots.state.chatLoadsByBotId[botId] ?? 0,
                 chatMessagesError: stores.bots.state.chatMessagesErrorByBotId[botId],
                 isFetchingChatMessages: stores.bots.state.fetchingChatBotIds.contains(botId),
                 checkActiveChatMessageIds: {

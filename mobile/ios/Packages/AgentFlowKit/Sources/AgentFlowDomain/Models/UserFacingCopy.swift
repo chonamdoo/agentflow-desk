@@ -238,6 +238,8 @@ public enum UserFacingCopy {
             return "확인한 요청 내용이 바뀌었습니다. 최신 QA 요청을 다시 확인해 주세요."
         case "host_boot_hold":
             return "호스트가 재개 대기 상태입니다. 먼저 호스트를 재개한 뒤 다시 시도해 주세요."
+        case "needs_you_run_not_found":
+            return "이미 취소됐거나 끝난 실행입니다"
         case "host_resume_forbidden":
             return "격리 또는 복원 진행 중인 호스트는 모바일에서 재개할 수 없습니다."
         case "remote_unreachable":

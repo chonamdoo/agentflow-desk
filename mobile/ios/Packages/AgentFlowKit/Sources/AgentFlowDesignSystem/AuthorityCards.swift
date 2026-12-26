@@ -123,6 +123,7 @@ public struct BotProseCard: View {
                     .font(AgentFlowFont.xxxs.weight(.bold))
                     .tracking(0.6)
                     .foregroundStyle(palette.fg4)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     CopyTextButton(text: text)

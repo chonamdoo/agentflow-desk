@@ -292,6 +292,7 @@ object AndroidParityMappers {
         val starterQuestions = requireValue(dto.starterQuestions, "starterQuestions").map(::mapStarter)
         val confirmedVersion = requireValue(dto.confirmedVersion, "confirmedVersion")
         val codingComplete = requireValue(dto.codingComplete, "codingComplete")
+        val decisionsVersion = dto.decisionsVersion?.trim()?.takeIf { it.isNotEmpty() }
         if (state == BotDashboardStateKind.DELETED) {
             val canRestore = requireValue(dto.canRestore, "canRestore")
             return BotDashboardSnapshot.Deleted(
@@ -301,6 +302,7 @@ object AndroidParityMappers {
                 codingComplete = codingComplete,
                 deletedAt = requireValue(dto.deletedAt, "deletedAt"),
                 canRestore = canRestore,
+                decisionsVersion = decisionsVersion,
             )
         }
         val freshness = BotDashboardFreshness.fromWire(dto.freshness)
