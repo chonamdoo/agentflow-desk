@@ -1069,6 +1069,7 @@ fn legacy_single_pk_rebuild_and_protection_backfill_run_atomically() {
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  session_id TEXT NOT NULL,
                  work_item_id TEXT NOT NULL,
+                 revision INTEGER NOT NULL DEFAULT 1,
                  actor TEXT NOT NULL
              );",
         )?;
@@ -1078,8 +1079,22 @@ fn legacy_single_pk_rebuild_and_protection_backfill_run_atomically() {
              VALUES ('wi-rb', ?1, NULL, 1, 'Rollback check', NULL, 'open', NULL, '2026-12-01T00:00:00Z', '2026-12-01T01:00:00Z')",
             [&sid1],
         )?;
-        let failed = ensure_work_items_schema(conn);
-        assert!(failed.is_err(), "broken history schema must fail backfill");
+        conn.execute(
+            "INSERT INTO session_work_item_history (session_id, work_item_id, revision, actor)
+             VALUES (?1, 'wi-rb', 1, 'user_host')",
+            [&sid1],
+        )?;
+        let failed = ensure_work_items_schema(conn)
+            .expect_err("history missing created_at must fail during backfill SQL");
+        assert!(
+            failed.to_string().contains("created_at"),
+            "expected failure inside WORK_ITEMS_PROTECTION_BACKFILL_SQL, got: {failed}"
+        );
+        assert!(
+            conn.is_autocommit(),
+            "outer transaction must be rolled back after failure"
+        );
+        conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")?;
 
         let after_cols: Vec<(String, i64)> = conn
             .prepare("PRAGMA table_info(session_work_items)")?
@@ -1106,4 +1121,101 @@ fn legacy_single_pk_rebuild_and_protection_backfill_run_atomically() {
         Ok(())
     })
     .expect("verify atomic rollback");
+}
+
+#[test]
+fn ensure_work_items_schema_leaves_connection_clean_after_lock_and_nested_failure() {
+    let dir = std::env::temp_dir().join(format!("af-wi-tx-lock-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let db_path = dir.join("desk.db");
+    let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+    let sid = seed_session(&db);
+    db.close().expect("close initial db");
+
+    let conn1 = rusqlite::Connection::open(&db_path).expect("open conn1");
+    conn1
+        .busy_timeout(std::time::Duration::from_millis(0))
+        .expect("zero busy timeout");
+    let conn2 = rusqlite::Connection::open(&db_path).expect("open conn2");
+    conn2
+        .busy_timeout(std::time::Duration::from_millis(0))
+        .expect("zero busy timeout");
+
+    conn2
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("conn2 holds write lock");
+    conn2
+        .execute(
+            "INSERT INTO session_work_items
+             (id, session_id, project_id, origin_turn_seq, title, verbatim_constraint, status, evidence_ref, created_at, updated_at)
+             VALUES ('wi-lock', ?1, NULL, 1, 'Lock holder', NULL, 'open', NULL, '2026-12-01T00:00:00Z', '2026-12-01T01:00:00Z')",
+            [&sid],
+        )
+        .expect("conn2 insert");
+    let lock_err = ensure_work_items_schema(&conn1).expect_err("conn1 must fail while locked");
+    assert!(
+        lock_err.to_string().to_ascii_lowercase().contains("locked")
+            || lock_err.to_string().to_ascii_lowercase().contains("busy"),
+        "unexpected lock error: {lock_err}"
+    );
+    assert!(
+        conn1.is_autocommit(),
+        "conn1 must remain in autocommit after lock failure"
+    );
+    conn2.execute_batch("ROLLBACK;").expect("conn2 rollback");
+    conn1
+        .execute_batch("BEGIN IMMEDIATE; COMMIT;")
+        .expect("conn1 must start a fresh transaction after lock release");
+
+    conn1
+        .execute_batch(
+            "DROP TABLE session_work_items;
+             CREATE TABLE session_work_items (
+                 id TEXT PRIMARY KEY,
+                 session_id TEXT NOT NULL,
+                 project_id TEXT,
+                 origin_turn_seq INTEGER NOT NULL,
+                 title TEXT NOT NULL,
+                 verbatim_constraint TEXT,
+                 status TEXT NOT NULL,
+                 evidence_ref TEXT,
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
+             );
+             DROP TABLE session_work_item_history;
+             CREATE TABLE session_work_item_history (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id TEXT NOT NULL,
+                 work_item_id TEXT NOT NULL,
+                 revision INTEGER NOT NULL DEFAULT 1,
+                 actor TEXT NOT NULL
+             );
+             BEGIN IMMEDIATE;",
+        )
+        .expect("start outer tx on conn1");
+    let nested_err =
+        ensure_work_items_schema(&conn1).expect_err("nested schema failure must propagate");
+    assert!(nested_err.to_string().contains("created_at"));
+    assert!(
+        !conn1.is_autocommit(),
+        "nested savepoint failure must preserve outer transaction"
+    );
+    let savepoint_still_open = conn1
+        .execute_batch("RELEASE SAVEPOINT work_items_protection_migration;")
+        .is_ok();
+    assert!(
+        !savepoint_still_open,
+        "nested savepoint must be released on error"
+    );
+    conn1
+        .execute_batch("ROLLBACK;")
+        .expect("outer transaction must roll back cleanly");
+    assert!(conn1.is_autocommit());
+    conn1
+        .execute_batch("BEGIN IMMEDIATE; COMMIT;")
+        .expect("fresh transaction after outer rollback");
+
+    drop(conn1);
+    drop(conn2);
+    let _ = std::fs::remove_dir_all(&dir);
 }

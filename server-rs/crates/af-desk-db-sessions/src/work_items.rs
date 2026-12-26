@@ -435,22 +435,33 @@ WHERE last_human_edit_at IS NULL AND ai_edit_allowed = 0;";
 struct SavepointGuard<'a> {
     conn: &'a Connection,
     name: &'static str,
+    owns_outer_tx: bool,
     committed: bool,
 }
 
 impl<'a> SavepointGuard<'a> {
     fn start(conn: &'a Connection, name: &'static str) -> Result<Self, DbError> {
-        conn.execute_batch(&format!("SAVEPOINT {name};"))?;
+        let owns_outer_tx = conn.is_autocommit();
+        if owns_outer_tx {
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+        } else {
+            conn.execute_batch(&format!("SAVEPOINT {name};"))?;
+        }
         Ok(Self {
             conn,
             name,
+            owns_outer_tx,
             committed: false,
         })
     }
 
     fn commit(mut self) -> Result<(), DbError> {
-        self.conn
-            .execute_batch(&format!("RELEASE SAVEPOINT {};", self.name))?;
+        if self.owns_outer_tx {
+            self.conn.execute_batch("COMMIT;")?;
+        } else {
+            self.conn
+                .execute_batch(&format!("RELEASE SAVEPOINT {};", self.name))?;
+        }
         self.committed = true;
         Ok(())
     }
@@ -459,10 +470,14 @@ impl<'a> SavepointGuard<'a> {
 impl Drop for SavepointGuard<'_> {
     fn drop(&mut self) {
         if !self.committed {
-            let _ = self.conn.execute_batch(&format!(
-                "ROLLBACK TO SAVEPOINT {0}; RELEASE SAVEPOINT {0};",
-                self.name
-            ));
+            if self.owns_outer_tx {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+            } else {
+                let _ = self.conn.execute_batch(&format!(
+                    "ROLLBACK TO SAVEPOINT {0}; RELEASE SAVEPOINT {0};",
+                    self.name
+                ));
+            }
         }
     }
 }
