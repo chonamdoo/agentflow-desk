@@ -2264,6 +2264,7 @@ mod cds_denied_path_tests {
             (Method::PATCH, "/api/network"),
             (Method::DELETE, "/api/network"),
             (Method::POST, "/api/network/password"),
+            (Method::DELETE, "/api/network/password"),
             (Method::DELETE, "/api/network/devices"),
             (Method::DELETE, "/api/network/devices/dev-1"),
         ] {
@@ -2284,6 +2285,7 @@ mod cds_denied_path_tests {
                 (Method::POST, "/api/network/tailscale/disable"),
                 (Method::POST, "/api/network/tailscale/pair"),
                 (Method::POST, "/api/network/password"),
+                (Method::DELETE, "/api/network/password"),
                 (Method::DELETE, "/api/network/devices"),
             ] {
                 assert!(
