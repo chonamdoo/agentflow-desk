@@ -123,12 +123,18 @@ fn decide_publish_servers(
     }
 }
 
+#[derive(Debug, Clone)]
+struct SampledHostResources {
+    bundle: HostResourcesBundle,
+    probed_servers: Option<Vec<HostLocalServer>>,
+}
+
 pub struct HostResourcesMonitor {
     disk_guard: Arc<DiskGuard>,
     data_dir: Mutex<Option<PathBuf>>,
     own_port: AtomicU16,
     cache_generation: AtomicU64,
-    cache: Mutex<Option<(Instant, HostResourcesBundle)>>,
+    cache: Mutex<Option<(Instant, SampledHostResources)>>,
     last_good_servers: Mutex<Option<Vec<HostLocalServer>>>,
     last_emitted: Mutex<Option<MaterialFingerprint>>,
     refresh_lock: tokio::sync::Mutex<()>,
@@ -201,20 +207,24 @@ impl HostResourcesMonitor {
         Arc::clone(&self.notify)
     }
 
-    fn cached_fresh(&self) -> Option<HostResourcesBundle> {
+    fn cached_fresh(&self) -> Option<SampledHostResources> {
         let guard = self.cache.lock().ok()?;
-        let (captured_at, bundle) = guard.as_ref()?;
-        (captured_at.elapsed() < CACHE_TTL).then(|| bundle.clone())
+        let (captured_at, sampled) = guard.as_ref()?;
+        (captured_at.elapsed() < CACHE_TTL).then(|| sampled.clone())
     }
 
     pub async fn sample(&self, db: Option<&Arc<DeskDb>>) -> HostResourcesBundle {
-        if let Some(bundle) = self.cached_fresh() {
-            return bundle;
+        self.sample_internal(db).await.bundle
+    }
+
+    async fn sample_internal(&self, db: Option<&Arc<DeskDb>>) -> SampledHostResources {
+        if let Some(sampled) = self.cached_fresh() {
+            return sampled;
         }
 
         let _flight = self.refresh_lock.lock().await;
-        if let Some(bundle) = self.cached_fresh() {
-            return bundle;
+        if let Some(sampled) = self.cached_fresh() {
+            return sampled;
         }
 
         let generation = self.cache_generation.load(Ordering::Acquire);
@@ -258,13 +268,16 @@ impl HostResourcesMonitor {
             _ => (0, Vec::new()),
         };
 
-        let bundle = if let (Some(snapshot), Some(mut servers)) =
+        let sampled = if let (Some(snapshot), Some(mut servers)) =
             (snap_override.clone(), servers_override.clone())
         {
             sort_servers(&mut servers);
-            HostResourcesBundle {
-                host_resources: snapshot,
-                servers: Some(servers),
+            SampledHostResources {
+                bundle: HostResourcesBundle {
+                    host_resources: snapshot,
+                    servers: Some(servers.clone()),
+                },
+                probed_servers: Some(servers),
             }
         } else {
             let disk_guard = Arc::clone(&self.disk_guard);
@@ -292,29 +305,32 @@ impl HostResourcesMonitor {
             .await
             .unwrap_or_else(|_| (fallback_snapshot(waiting_tasks_count), None));
 
-            let servers = match probed_servers {
+            let servers = match probed_servers.as_ref() {
                 Some(list) => {
                     if generation == self.cache_generation.load(Ordering::Acquire)
                         && let Ok(mut last) = self.last_good_servers.lock()
                     {
                         *last = Some(list.clone());
                     }
-                    Some(list)
+                    Some(list.clone())
                 }
                 None => self.last_good_servers.lock().ok().and_then(|g| g.clone()),
             };
-            HostResourcesBundle {
-                host_resources,
-                servers,
+            SampledHostResources {
+                bundle: HostResourcesBundle {
+                    host_resources,
+                    servers,
+                },
+                probed_servers,
             }
         };
 
         if generation == self.cache_generation.load(Ordering::Acquire)
             && let Ok(mut guard) = self.cache.lock()
         {
-            *guard = Some((Instant::now(), bundle.clone()));
+            *guard = Some((Instant::now(), sampled.clone()));
         }
-        bundle
+        sampled
     }
 
     pub async fn sample_for_scope(
@@ -347,14 +363,14 @@ impl HostResourcesMonitor {
         db: Option<&Arc<DeskDb>>,
         realtime: &Batch4State,
     ) -> bool {
-        let bundle = self.sample(db).await;
+        let sampled = self.sample_internal(db).await;
         let last_good = self.last_good_servers.lock().ok().and_then(|g| g.clone());
         let servers_to_emit = match self.last_emitted.lock() {
             Ok(mut guard) => {
                 let decision = decide_publish_servers(
                     guard.as_ref(),
-                    &bundle.host_resources,
-                    bundle.servers.as_deref(),
+                    &sampled.bundle.host_resources,
+                    sampled.probed_servers.as_deref(),
                     last_good.as_deref(),
                 );
                 let Some((next_fp, emit_servers)) = decision else {
@@ -366,7 +382,7 @@ impl HostResourcesMonitor {
             Err(_) => return false,
         };
         let payload = HostResourcesChangedPayload {
-            host_resources: bundle.host_resources,
+            host_resources: sampled.bundle.host_resources,
             servers: servers_to_emit,
         };
         let value = serde_json::to_value(&payload).unwrap_or_else(|_| json!({}));
@@ -1000,14 +1016,25 @@ pub fn parse_proc_exe_basename(path: &Path) -> Option<String> {
     (!without_deleted.is_empty()).then(|| without_deleted.to_string())
 }
 
+fn is_known_server_binary(raw: &str) -> bool {
+    let lower = normalize_process_name(raw).to_ascii_lowercase();
+    is_known_host_binary(&lower) || is_agent_binary(&lower)
+}
+
 pub fn resolve_pid_identity(proc_exe: Option<&Path>, ucomm: Option<&str>) -> Option<String> {
-    if let Some(exe) = proc_exe.and_then(parse_proc_exe_basename) {
-        return Some(exe);
+    let exe_name = proc_exe.and_then(parse_proc_exe_basename);
+    if let Some(ref exe) = exe_name
+        && is_known_server_binary(exe)
+    {
+        return Some(exe.clone());
     }
-    ucomm
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    let ucomm_norm = ucomm.map(normalize_process_name).filter(|s| !s.is_empty());
+    if let Some(comm) = ucomm_norm
+        && is_known_server_binary(comm)
+    {
+        return Some(comm.to_string());
+    }
+    exe_name.or_else(|| ucomm_norm.map(str::to_string))
 }
 
 fn probe_pid_commands(pids: &[u32]) -> Option<HashMap<u32, (String, String)>> {
@@ -1029,30 +1056,36 @@ fn probe_pid_commands(pids: &[u32]) -> Option<HashMap<u32, (String, String)>> {
     }
     #[cfg(target_os = "linux")]
     {
+        let mut exe_paths: HashMap<u32, Option<PathBuf>> = HashMap::new();
         let mut identities = HashMap::new();
-        let mut missing_pids = Vec::new();
+        let mut need_ucomm_pids = Vec::new();
         for &pid in pids {
             let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
-            match resolve_pid_identity(exe.as_deref(), None) {
-                Some(name) => {
+            let exe_name = exe.as_deref().and_then(parse_proc_exe_basename);
+            match exe_name {
+                Some(name) if is_known_server_binary(&name) => {
                     identities.insert(pid, name);
                 }
-                None => missing_pids.push(pid),
+                _ => {
+                    exe_paths.insert(pid, exe);
+                    need_ucomm_pids.push(pid);
+                }
             }
         }
-        if !missing_pids.is_empty() {
-            let missing_joined = missing_pids
+        if !need_ucomm_pids.is_empty() {
+            let ucomm_joined = need_ucomm_pids
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
-            if let Some(ucomm_out) =
-                run_scrubbed_output("ps", &["-o", "pid=,ucomm=", "-p", &missing_joined])
-            {
-                for (pid, ucomm) in parse_ps_comms(&ucomm_out) {
-                    if let Some(identity) = resolve_pid_identity(None, Some(&ucomm)) {
-                        identities.entry(pid).or_insert(identity);
-                    }
+            let ucomms = run_scrubbed_output("ps", &["-o", "pid=,ucomm=", "-p", &ucomm_joined])
+                .map(|out| parse_ps_comms(&out))
+                .unwrap_or_default();
+            for pid in need_ucomm_pids {
+                let exe = exe_paths.get(&pid).and_then(Option::as_deref);
+                let ucomm = ucomms.get(&pid).map(String::as_str);
+                if let Some(identity) = resolve_pid_identity(exe, ucomm) {
+                    identities.insert(pid, identity);
                 }
             }
         }
@@ -1061,12 +1094,8 @@ fn probe_pid_commands(pids: &[u32]) -> Option<HashMap<u32, (String, String)>> {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        let args = run_scrubbed_output("ps", &["-o", "pid=,args=", "-p", &joined])
-            .map(|out| parse_ps_args(&out))
-            .unwrap_or_default();
-        if identities.is_empty() && args.is_empty() {
-            return None;
-        }
+        let args_out = run_scrubbed_output("ps", &["-o", "pid=,args=", "-p", &joined])?;
+        let args = parse_ps_args(&args_out);
         Some(merge_ps_maps(&identities, &args))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -1280,7 +1309,10 @@ fn is_known_host_binary(lower_base: &str) -> bool {
 }
 
 fn arg_script_hint(args: &str) -> Option<&'static str> {
-    for token in args.split_whitespace() {
+    for (idx, token) in args.split_whitespace().enumerate() {
+        if idx == 0 && token.starts_with('/') {
+            continue;
+        }
         let lower = executable_basename(token).to_ascii_lowercase();
         match lower.as_str() {
             "vite" | "vite.js" => return Some("Vite"),
@@ -1609,6 +1641,10 @@ mod tests {
             "311 node\n",
             "312 mysqld\n",
             "313 MainThread\n",
+            "314 redis-server\n",
+            "315 ruby\n",
+            "316 ruby\n",
+            "317 node\n",
         );
         let ps_args_out = concat!(
             "301 /opt/homebrew/opt/redis/bin/redis-server 127.0.0.1:6379\n",
@@ -1624,12 +1660,20 @@ mod tests {
             "311 /Users/u/Library/Application Support/nvm/bin/node server.js\n",
             "312 /Users/u/Library/Application Support/mysql/bin/mysqld\n",
             "313 /Users/u/Projects (old)/bin/node server.js\n",
+            "314 redis-server 127.0.0.1:6379\n",
+            "315 ruby bin/rails server\n",
+            "316 ruby server.rb\n",
+            "317 /Users/u/next (old)/bin/node server.js\n",
         );
         let ucomms = parse_ps_comms(ps_ucomms_out);
         let proc_exes: HashMap<u32, &str> = HashMap::from([
             (305, "/usr/bin/node"),
             (306, "/usr/bin/node"),
             (313, "/Users/u/Projects (old)/bin/node"),
+            (314, "/usr/bin/redis-check-rdb"),
+            (315, "/usr/bin/ruby3.3"),
+            (316, "/usr/bin/ruby3.3"),
+            (317, "/Users/u/next (old)/bin/node"),
         ]);
         let mut identities = HashMap::new();
         for (&pid, ucomm) in &ucomms {
@@ -1665,6 +1709,10 @@ mod tests {
             (311, 3011, Some((HostServerSource::Host, "Node"))),
             (312, 3306, Some((HostServerSource::Host, "MySQL"))),
             (313, 3013, Some((HostServerSource::Host, "Node"))),
+            (314, 6381, Some((HostServerSource::Host, "Redis"))),
+            (315, 3015, Some((HostServerSource::Host, "Rails"))),
+            (316, 3016, Some((HostServerSource::Host, "ruby"))),
+            (317, 3017, Some((HostServerSource::Host, "Node"))),
         ];
         for (pid, port, expected) in expected_cases {
             let actual = classify_pid(pid, port).map(|s| (s.source, s.label));
