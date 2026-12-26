@@ -813,7 +813,9 @@ pub fn authorize_request_with_verifiers_and_mode(
 
     if is_cds_bearer {
         if has_upstream {
-            if matches_path_prefix(&decoded_path, "/ws/pty") {
+            if matches_path_prefix(&decoded_path, "/ws/pty")
+                || is_session_todos_request_denied(parts.uri.path(), &decoded_path)
+            {
                 return AuthDecision::Respond(json_error_opts(
                     StatusCode::FORBIDDEN,
                     "forbidden",
@@ -2824,6 +2826,9 @@ mod cds_denied_path_tests {
             (Method::GET, "/ws/x/../pty"),
             (Method::GET, "/ws/pty/attach"),
             (Method::GET, "/ws/pty?ticket=any"),
+            (Method::GET, "/api/sessions/s1/%74odos"),
+            (Method::PUT, "/api/sessions/s1/todos/.."),
+            (Method::GET, "/api/sessions/s1%2F..%2Fs2/todos"),
         ] {
             let AuthDecision::Respond(response) = decide(method.clone(), uri, "cds_phone") else {
                 panic!("{method} {uri} must be answered locally");
@@ -2832,6 +2837,18 @@ mod cds_denied_path_tests {
         }
         assert!(matches!(
             decide(Method::GET, "/ws", "cds_phone"),
+            AuthDecision::ProxyOnly { .. }
+        ));
+        assert!(matches!(
+            decide(Method::GET, "/api/sessions/s1/todos", "cds_phone"),
+            AuthDecision::ProxyOnly { .. }
+        ));
+        assert!(matches!(
+            decide(
+                Method::PATCH,
+                "/api/sessions/s1/work-items/todos",
+                "cds_phone"
+            ),
             AuthDecision::ProxyOnly { .. }
         ));
         assert!(matches!(
