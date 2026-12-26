@@ -1082,6 +1082,7 @@ impl SessionsDb<'_> {
     pub fn create_pm_work_plan(
         &self,
         input: &PmWorkPlanInput<'_>,
+        validate_provider: fn(&str) -> Result<(), DbError>,
     ) -> Result<Vec<PmSwarmSlice>, DbError> {
         self.with_write_tx(|conn| {
             check_parent_on_conn(conn, input.project_id, input.parent_session_id, false)?;
@@ -1092,6 +1093,7 @@ impl SessionsDb<'_> {
                 input.plan_sha,
                 input.body_json,
                 &input.slices(),
+                validate_provider,
             )?;
             write_plan_columns(conn, input.parent_session_id, input.tasks)?;
             Ok(created)
@@ -1102,17 +1104,21 @@ impl SessionsDb<'_> {
         &self,
         input: &PmWorkPlanInput<'_>,
         expected_plan_sha: Option<&str>,
+        validate_provider: fn(&str) -> Result<(), DbError>,
     ) -> Result<(PmSwarmPlan, Vec<PmSwarmSlice>), DbError> {
         self.with_write_tx(|conn| {
             check_parent_on_conn(conn, input.project_id, input.parent_session_id, false)?;
             let revised = revise_plan_on_conn(
                 conn,
-                input.project_id,
-                input.plan_id,
-                expected_plan_sha,
-                input.plan_sha,
-                input.body_json,
-                input.slices(),
+                PmRevisePlanArgs {
+                    project_id: input.project_id,
+                    plan_id: input.plan_id,
+                    expected_plan_sha,
+                    new_plan_sha: input.plan_sha,
+                    body_json: input.body_json,
+                    slices: input.slices(),
+                },
+                validate_provider,
             )?;
             write_plan_columns(conn, input.parent_session_id, input.tasks)?;
             Ok(revised)

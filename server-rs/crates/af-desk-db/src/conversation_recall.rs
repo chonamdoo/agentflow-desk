@@ -95,7 +95,7 @@ impl DeskDb {
     }
 
     pub fn list_recall_audit(&self, limit: usize) -> Result<Vec<RecallAuditEntry>, DbError> {
-        SessionsDb(&self.handle).list_recall_audit(limit)
+        self.list_recall_audit_in_projects(None, limit)
     }
 
     pub fn list_recall_audit_in_projects(

@@ -533,40 +533,6 @@ pub fn resolve_one_shot_quotes_for_session_on_conn(
 }
 
 impl SessionsDb<'_> {
-    pub fn search_owner_transcripts(
-        &self,
-        query: &str,
-        scope: OwnerTranscriptSearchScope<'_>,
-        limit: usize,
-        cursor: Option<i64>,
-    ) -> Result<OwnerTranscriptSearchResponse, DbError> {
-        self.search_owner_transcripts_scoped(query, scope, limit, cursor, |_| true)
-    }
-
-    pub fn search_owner_transcripts_scoped(
-        &self,
-        query: &str,
-        scope: OwnerTranscriptSearchScope<'_>,
-        limit: usize,
-        cursor: Option<i64>,
-        project_visible: impl FnMut(Option<&str>) -> bool,
-    ) -> Result<OwnerTranscriptSearchResponse, DbError> {
-        let q = query.trim().to_string();
-        let clamped = clamp_page_limit(limit);
-        let matcher = SearchQueryMatcher::new(&q);
-        if matcher.is_empty() {
-            return Ok(OwnerTranscriptSearchResponse {
-                query: q,
-                hits: Vec::new(),
-                next_cursor: None,
-            });
-        }
-
-        self.with_conn(|conn| {
-            self.search_owner_transcripts_on_conn(conn, &q, scope, clamped, cursor, project_visible)
-        })
-    }
-
     pub fn search_owner_transcripts_on_conn(
         &self,
         conn: &Connection,
@@ -792,10 +758,6 @@ impl SessionsDb<'_> {
                 Ok(())
             })
         })
-    }
-
-    pub fn list_recall_audit(&self, limit: usize) -> Result<Vec<RecallAuditEntry>, DbError> {
-        self.list_recall_audit_in_projects(None, limit)
     }
 
     pub fn list_recall_audit_in_projects(

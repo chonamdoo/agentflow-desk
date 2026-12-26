@@ -1480,24 +1480,6 @@ impl SessionsDb<'_> {
         })
     }
 
-    pub fn claim_worktree_retirement(
-        &self,
-        session_id: &str,
-        worktree_path: &str,
-        stale_cutoff: Option<&str>,
-        find_peers: impl FnOnce(&str, &str) -> Result<Vec<String>, DbError>,
-    ) -> Result<Option<WorktreeRetirementClaim>, DbError> {
-        let intent = match stale_cutoff {
-            Some(cutoff) => RetirementIntent::Ttl { cutoff },
-            None => RetirementIntent::Archive,
-        };
-        match self.claim_worktree_retirement_for(session_id, worktree_path, intent, find_peers) {
-            Ok(claim) => Ok(Some(claim)),
-            Err(DbError::Conflict { .. } | DbError::NotFound { .. }) => Ok(None),
-            Err(err) => Err(err),
-        }
-    }
-
     pub fn recheck_worktree_retirement(
         &self,
         claim: &WorktreeRetirementClaim,

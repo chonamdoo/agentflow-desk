@@ -377,7 +377,28 @@ fn insert_plan_on_conn(
     require_plan(conn, plan_id)
 }
 
-fn validate_new_slice(input: &NewPmSwarmSlice) -> Result<(), DbError> {
+pub struct PmRevisePlanArgs<'a> {
+    pub project_id: &'a str,
+    pub plan_id: &'a str,
+    pub expected_plan_sha: Option<&'a str>,
+    pub new_plan_sha: &'a str,
+    pub body_json: &'a str,
+    pub slices: Vec<NewPmSwarmSlice>,
+}
+
+pub struct PmBatchRetryArgs<'a> {
+    pub project_id: &'a str,
+    pub plan_id: &'a str,
+    pub plan_sha: &'a str,
+    pub expected_latest_by_ref: &'a [(String, String)],
+    pub new_slices: Vec<NewPmSwarmSlice>,
+}
+
+fn validate_new_slice(
+    input: &NewPmSwarmSlice,
+    validate_provider: fn(&str) -> Result<(), DbError>,
+) -> Result<(), DbError> {
+    validate_provider(&input.pinned_provider)?;
     if serde_json::from_str::<serde_json::Value>(&input.declared_owned_paths_json).is_err() {
         return Err(DbError::InvalidInput {
             code: "invalid_declared_owned_paths",
@@ -735,9 +756,10 @@ fn create_plan_on_conn(
     plan_sha: &str,
     body_json: &str,
     slices: &[NewPmSwarmSlice],
+    validate_provider: fn(&str) -> Result<(), DbError>,
 ) -> Result<Vec<PmSwarmSlice>, DbError> {
     for slice in slices {
-        validate_new_slice(slice)?;
+        validate_new_slice(slice, validate_provider)?;
     }
     insert_plan_on_conn(conn, project_id, plan_id, plan_sha, body_json)?;
     let mut out = Vec::with_capacity(slices.len());
@@ -755,13 +777,17 @@ fn create_plan_on_conn(
 
 fn revise_plan_on_conn(
     conn: &Connection,
-    project_id: &str,
-    plan_id: &str,
-    expected_plan_sha: Option<&str>,
-    new_plan_sha: &str,
-    body_json: &str,
-    slices: Vec<NewPmSwarmSlice>,
+    args: PmRevisePlanArgs<'_>,
+    validate_provider: fn(&str) -> Result<(), DbError>,
 ) -> Result<(PmSwarmPlan, Vec<PmSwarmSlice>), DbError> {
+    let PmRevisePlanArgs {
+        project_id,
+        plan_id,
+        expected_plan_sha,
+        new_plan_sha,
+        body_json,
+        slices,
+    } = args;
     if slices.len() < 2 {
         return Err(conflict(
             "batch_not_proposed",
@@ -769,7 +795,7 @@ fn revise_plan_on_conn(
         ));
     }
     for slice in &slices {
-        validate_new_slice(slice)?;
+        validate_new_slice(slice, validate_provider)?;
         if slice.project_id != project_id
             || slice.mode != SliceMode::Plan
             || slice.plan_id.as_deref() != Some(plan_id)
@@ -1345,24 +1371,10 @@ impl SessionsDb<'_> {
 
     pub fn revise_pm_plan_with_scoped_slices(
         &self,
-        project_id: &str,
-        plan_id: &str,
-        expected_plan_sha: Option<&str>,
-        new_plan_sha: &str,
-        body_json: &str,
-        slices: Vec<NewPmSwarmSlice>,
+        args: PmRevisePlanArgs<'_>,
+        validate_provider: fn(&str) -> Result<(), DbError>,
     ) -> Result<(PmSwarmPlan, Vec<PmSwarmSlice>), DbError> {
-        self.with_write_tx(|conn| {
-            revise_plan_on_conn(
-                conn,
-                project_id,
-                plan_id,
-                expected_plan_sha,
-                new_plan_sha,
-                body_json,
-                slices,
-            )
-        })
+        self.with_write_tx(|conn| revise_plan_on_conn(conn, args, validate_provider))
     }
 
     pub fn decide_pm_batch(
@@ -1527,13 +1539,17 @@ impl SessionsDb<'_> {
 
     pub fn prepare_pm_batch_retry(
         &self,
-        project_id: &str,
-        plan_id: &str,
-        plan_sha: &str,
-        expected_latest_by_ref: &[(String, String)],
-        new_slices: Vec<NewPmSwarmSlice>,
+        args: PmBatchRetryArgs<'_>,
+        validate_provider: fn(&str) -> Result<(), DbError>,
         validate: impl FnOnce(&[PmSwarmSlice], bool) -> Result<(), DbError>,
     ) -> Result<Vec<PmSwarmSlice>, DbError> {
+        let PmBatchRetryArgs {
+            project_id,
+            plan_id,
+            plan_sha,
+            expected_latest_by_ref,
+            new_slices,
+        } = args;
         if new_slices.is_empty() {
             return Err(conflict(
                 "nothing_to_retry",
@@ -1541,7 +1557,7 @@ impl SessionsDb<'_> {
             ));
         }
         for slice in &new_slices {
-            validate_new_slice(slice)?;
+            validate_new_slice(slice, validate_provider)?;
             if slice.project_id != project_id
                 || slice.mode != SliceMode::Plan
                 || slice.plan_id.as_deref() != Some(plan_id)
@@ -1637,8 +1653,12 @@ impl SessionsDb<'_> {
         })
     }
 
-    pub fn create_pm_swarm_slice(&self, input: NewPmSwarmSlice) -> Result<PmSwarmSlice, DbError> {
-        validate_new_slice(&input)?;
+    pub fn create_pm_swarm_slice(
+        &self,
+        input: NewPmSwarmSlice,
+        validate_provider: fn(&str) -> Result<(), DbError>,
+    ) -> Result<PmSwarmSlice, DbError> {
+        validate_new_slice(&input, validate_provider)?;
         self.with_write_tx(|conn| insert_slice_on_conn(conn, &input))
     }
 
@@ -1650,9 +1670,18 @@ impl SessionsDb<'_> {
         plan_sha: &str,
         body_json: &str,
         slices: Vec<NewPmSwarmSlice>,
+        validate_provider: fn(&str) -> Result<(), DbError>,
     ) -> Result<Vec<PmSwarmSlice>, DbError> {
         self.with_write_tx(|conn| {
-            create_plan_on_conn(conn, project_id, plan_id, plan_sha, body_json, &slices)
+            create_plan_on_conn(
+                conn,
+                project_id,
+                plan_id,
+                plan_sha,
+                body_json,
+                &slices,
+                validate_provider,
+            )
         })
     }
 

@@ -12,7 +12,7 @@ impl DeskDb {
         &self,
         input: &PmWorkPlanInput<'_>,
     ) -> Result<Vec<PmSwarmSlice>, DbError> {
-        SessionsDb(&self.handle).create_pm_work_plan(input)
+        SessionsDb(&self.handle).create_pm_work_plan(input, super::validate_pinned_provider)
     }
 
     pub fn revise_pm_work_plan(
@@ -20,7 +20,11 @@ impl DeskDb {
         input: &PmWorkPlanInput<'_>,
         expected_plan_sha: Option<&str>,
     ) -> Result<(PmSwarmPlan, Vec<PmSwarmSlice>), DbError> {
-        SessionsDb(&self.handle).revise_pm_work_plan(input, expected_plan_sha)
+        SessionsDb(&self.handle).revise_pm_work_plan(
+            input,
+            expected_plan_sha,
+            super::validate_pinned_provider,
+        )
     }
 
     pub fn list_pm_work_tasks(&self, parent_session_id: &str) -> Result<Vec<PmWorkTask>, DbError> {

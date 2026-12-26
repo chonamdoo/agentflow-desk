@@ -5,22 +5,11 @@ use af_desk_db_core::DbError;
 use af_desk_db_core::models::ProjectRecord;
 use af_desk_db_sessions::SessionsDb;
 
-fn validate_pinned_provider(provider: &str) -> Result<(), DbError> {
+pub(super) fn validate_pinned_provider(provider: &str) -> Result<(), DbError> {
     if !matches!(provider, "claude" | "codex") {
         return Err(DbError::InvalidInput {
             code: "invalid_pinned_provider",
             message: "pinned provider must be claude or codex".to_string(),
-        });
-    }
-    Ok(())
-}
-
-fn validate_new_slice_input(input: &NewPmSwarmSlice) -> Result<(), DbError> {
-    validate_pinned_provider(&input.pinned_provider)?;
-    if serde_json::from_str::<serde_json::Value>(&input.declared_owned_paths_json).is_err() {
-        return Err(DbError::InvalidInput {
-            code: "invalid_declared_owned_paths",
-            message: "declared owned paths must be valid JSON".to_string(),
         });
     }
     Ok(())
@@ -138,18 +127,16 @@ impl DeskDb {
         body_json: &str,
         slices: Vec<NewPmSwarmSlice>,
     ) -> Result<(PmSwarmPlan, Vec<PmSwarmSlice>), DbError> {
-        if slices.len() >= 2 {
-            for slice in &slices {
-                validate_new_slice_input(slice)?;
-            }
-        }
         SessionsDb(&self.handle).revise_pm_plan_with_scoped_slices(
-            project_id,
-            plan_id,
-            expected_plan_sha,
-            new_plan_sha,
-            body_json,
-            slices,
+            PmRevisePlanArgs {
+                project_id,
+                plan_id,
+                expected_plan_sha,
+                new_plan_sha,
+                body_json,
+                slices,
+            },
+            validate_pinned_provider,
         )
     }
 
@@ -197,22 +184,21 @@ impl DeskDb {
         new_slices: Vec<NewPmSwarmSlice>,
         validate: impl FnOnce(&[PmSwarmSlice], bool) -> Result<(), DbError>,
     ) -> Result<Vec<PmSwarmSlice>, DbError> {
-        for slice in &new_slices {
-            validate_new_slice_input(slice)?;
-        }
         SessionsDb(&self.handle).prepare_pm_batch_retry(
-            project_id,
-            plan_id,
-            plan_sha,
-            expected_latest_by_ref,
-            new_slices,
+            PmBatchRetryArgs {
+                project_id,
+                plan_id,
+                plan_sha,
+                expected_latest_by_ref,
+                new_slices,
+            },
+            validate_pinned_provider,
             validate,
         )
     }
 
     pub fn create_pm_swarm_slice(&self, input: NewPmSwarmSlice) -> Result<PmSwarmSlice, DbError> {
-        validate_new_slice_input(&input)?;
-        SessionsDb(&self.handle).create_pm_swarm_slice(input)
+        SessionsDb(&self.handle).create_pm_swarm_slice(input, validate_pinned_provider)
     }
 
     pub fn create_pm_plan_with_scoped_slices(
@@ -223,11 +209,14 @@ impl DeskDb {
         body_json: &str,
         slices: Vec<NewPmSwarmSlice>,
     ) -> Result<Vec<PmSwarmSlice>, DbError> {
-        for slice in &slices {
-            validate_new_slice_input(slice)?;
-        }
-        SessionsDb(&self.handle)
-            .create_pm_plan_with_scoped_slices(project_id, plan_id, plan_sha, body_json, slices)
+        SessionsDb(&self.handle).create_pm_plan_with_scoped_slices(
+            project_id,
+            plan_id,
+            plan_sha,
+            body_json,
+            slices,
+            validate_pinned_provider,
+        )
     }
 
     pub fn transition_pm_swarm_slice(

@@ -89,12 +89,15 @@ impl DeskDb {
         worktree_path: &str,
         stale_cutoff: Option<&str>,
     ) -> Result<Option<WorktreeRetirementClaim>, DbError> {
-        SessionsDb(&self.handle).claim_worktree_retirement(
-            session_id,
-            worktree_path,
-            stale_cutoff,
-            |sid, wt| self.find_sessions_referencing_worktree(sid, wt),
-        )
+        let intent = match stale_cutoff {
+            Some(cutoff) => RetirementIntent::Ttl { cutoff },
+            None => RetirementIntent::Archive,
+        };
+        match self.claim_worktree_retirement_for(session_id, worktree_path, intent) {
+            Ok(claim) => Ok(Some(claim)),
+            Err(DbError::Conflict { .. } | DbError::NotFound { .. }) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     pub fn recheck_worktree_retirement(
