@@ -9,9 +9,9 @@ import { Meter } from "@/components/ui/card";
 import { useRateLimits, useRefreshHostRateLimits } from "@/components/usage/api";
 import {
   isFiveHourWindow,
-  PROVIDER_NAMES,
   quotaPeriod,
   remainingLimit,
+  resolveProviderDisplayName,
 } from "@/components/usage/format";
 import {
   type Account,
@@ -20,7 +20,7 @@ import {
   summaryServices,
 } from "@/components/usage/summary-services";
 import { useI18n } from "@/lib/i18n";
-import { useSnapshotData } from "@/lib/queries";
+import { useCachedProviders, useSnapshotData } from "@/lib/queries";
 
 declare module "@tanstack/react-router" {
   interface HistoryState {
@@ -121,6 +121,7 @@ function AccountLimits({ account, warnPercent }: { account: Account; warnPercent
 
 function SubscriptionUsage() {
   const { t } = useI18n();
+  const providers = useCachedProviders();
   const sessionId = useLocation({ select: (l) => l.state.settingsSessionId });
   const session = useSnapshotData(
     (s) => s.sessions.find((row) => row.id === sessionId && !row.archivedAt),
@@ -143,7 +144,9 @@ function SubscriptionUsage() {
   if (!services.length) return <p>{t("settings.usage.unavailable")}</p>;
   const refreshableHosts = refreshableHostServices(services);
   const refreshHostLabel = refreshableHosts
-    .map((service) => service.displayName ?? PROVIDER_NAMES[service.provider] ?? service.provider)
+    .map(
+      (service) => service.displayName ?? resolveProviderDisplayName(service.provider, providers),
+    )
     .join(", ");
   const current = services.find(
     (s) => s.provider === session?.provider && s.accounts.some((a) => a.active),
@@ -183,7 +186,7 @@ function SubscriptionUsage() {
             label={
               <>
                 <ProviderMark provider={provider} />
-                <span>{displayName ?? PROVIDER_NAMES[provider] ?? provider}</span>
+                <span>{displayName ?? resolveProviderDisplayName(provider, providers)}</span>
                 <span>{t("settings.usage.accounts", { count: accounts.length })}</span>
               </>
             }

@@ -88,6 +88,16 @@ public struct RootView: View {
         #endif
         .environment(projectNotes)
         .environment(\.naraSheetCoordinator, router.sheetCoordinator)
+        .environment(
+            \.projectWorkspaceContext,
+            ProjectWorkspaceContext(
+                notifications: stores.notifications.state.items,
+                readNotificationIds: stores.notifications.state.readIds,
+                lastReadAt: stores.notifications.state.lastReadAt,
+                approvals: stores.inbox.state.approvals,
+                estopActive: stores.halt.state.estop.active
+            )
+        )
         .providerDirectory(from: stores.connection)
         .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
             if previous != scope, !DirectoryScope.isInitialInstanceFill(from: previous, to: scope) {
@@ -515,15 +525,16 @@ public struct RootView: View {
                 return
             }
             stores.hostResources.send(.syncActiveHost(hostId: hostId))
+            var sawInitialHostResync = false
             for await event in stores.roomRealtimeClient.streamHostResourcesEvents() {
-                switch event {
-                case .changed(let payload):
-                    stores.hostResources.send(.realtimeChanged(hostId: hostId, payload: payload))
-                case .reconnected:
-                    stores.hostResources.send(.reconnected)
-                case .disconnected:
-                    stores.hostResources.send(.setOffline(true))
-                }
+                Self.handleHostResourcesEvent(
+                    event,
+                    hostId: hostId,
+                    sawInitialHostResync: &sawInitialHostResync,
+                    sendHostResources: { stores.hostResources.send($0) },
+                    shouldPoll: stores.shouldPoll,
+                    refreshData: { stores.refreshData() }
+                )
             }
         }
         .onChange(of: stores.networkReachability.isOnline, initial: true) { _, isOnline in
@@ -1077,7 +1088,6 @@ public struct RootView: View {
                 router: router,
                 initialPage: route.initialPreference
             )
-                .onAppear { stores.bots.send(.loadConnectors) }
         case .personalDevice:
             SettingsPersonalDeviceGate(
                 connection: stores.connection,
@@ -1114,6 +1124,28 @@ public struct RootView: View {
             CapabilitiesView()
         case .resultCodes:
             ResultCodesView()
+        }
+    }
+
+    static func handleHostResourcesEvent(
+        _ event: HostResourcesRealtimeEvent,
+        hostId: String,
+        sawInitialHostResync: inout Bool,
+        sendHostResources: (HostResourcesIntent) -> Void,
+        shouldPoll: Bool,
+        refreshData: () -> Void
+    ) {
+        switch event {
+        case .changed(let payload):
+            sendHostResources(.realtimeChanged(hostId: hostId, payload: payload))
+        case .reconnected:
+            sendHostResources(.reconnected)
+            if sawInitialHostResync, shouldPoll {
+                refreshData()
+            }
+            sawInitialHostResync = true
+        case .disconnected:
+            sendHostResources(.setOffline(true))
         }
     }
 }

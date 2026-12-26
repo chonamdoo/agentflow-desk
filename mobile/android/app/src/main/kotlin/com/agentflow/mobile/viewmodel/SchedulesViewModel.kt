@@ -17,6 +17,8 @@ import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableSet
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -53,15 +55,20 @@ class SchedulesViewModel @Inject constructor(
 
     private val effectChannel = Channel<String>(Channel.BUFFERED)
     val effects: Flow<String> = effectChannel.receiveAsFlow()
+    private var refreshJob: Job? = null
+    private var refreshGeneration: Long = 0L
 
     private fun localTzOffsetMinutes(): Int =
         TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000
 
     fun refresh() {
+        val generation = ++refreshGeneration
+        refreshJob?.cancel()
         mutableState.value = mutableState.value.copy(isLoading = true, errorMessage = null)
-        viewModelScope.launch {
+        refreshJob = viewModelScope.launch {
             botOperations.loadScheduleCalendar(localTzOffsetMinutes())
                 .onSuccess { snapshot ->
+                    if (generation != refreshGeneration) return@onSuccess
                     mutableState.value = mutableState.value.copy(
                         isLoading = false,
                         errorMessage = null,
@@ -71,6 +78,8 @@ class SchedulesViewModel @Inject constructor(
                     )
                 }
                 .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    if (generation != refreshGeneration) return@onFailure
                     mutableState.value = mutableState.value.copy(
                         isLoading = false,
                         errorMessage = err.message ?: "스케줄을 불러오지 못했습니다",

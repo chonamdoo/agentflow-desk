@@ -1304,6 +1304,9 @@ final class LiveRepositoryContractTests: XCTestCase {
                 let input = try XCTUnwrap(decoded["input"] as? [String: Any])
                 XCTAssertEqual(input["text"] as? String, "이어서 진행해줘")
                 XCTAssertEqual(decoded["whenBusy"] as? String, "queue")
+                let clientMessageId = decoded["clientMessageId"] as? String
+                XCTAssertFalse((clientMessageId ?? "").isEmpty)
+                XCTAssertLessThanOrEqual((clientMessageId ?? "").utf8.count, 256)
                 return (try self.response(url), Data(#"{"ok":true,"status":"running"}"#.utf8))
             }
             XCTFail("Unexpected endpoint \(request.httpMethod ?? "") \(url.path)")

@@ -121,6 +121,7 @@ pub enum AllowlistEnrollment {
 pub struct ProviderRegistration {
     pub id: &'static str,
     pub aliases: &'static [&'static str],
+    pub legacy_account_aliases: &'static [&'static str],
     pub bot_binding_harness: &'static str,
     pub display_name: &'static str,
     pub allowlist_enrollment: AllowlistEnrollment,
@@ -146,6 +147,11 @@ impl ProviderRegistration {
             .iter()
             .any(|alias| alias.eq_ignore_ascii_case(key))
     }
+
+    pub fn matches_legacy_account_alias(&self, raw: &str) -> bool {
+        let key = raw.trim();
+        self.legacy_account_aliases.contains(&key)
+    }
 }
 
 macro_rules! provider_registry {
@@ -170,6 +176,7 @@ provider_registry! {
     Claude => ProviderRegistration {
         id: "claude",
         aliases: &["claude-code"],
+        legacy_account_aliases: &[],
         bot_binding_harness: "claude-code",
         display_name: "Claude",
         allowlist_enrollment: AllowlistEnrollment::PredatesSeedRecord,
@@ -213,6 +220,7 @@ provider_registry! {
     Codex => ProviderRegistration {
         id: "codex",
         aliases: &[],
+        legacy_account_aliases: &[],
         bot_binding_harness: "codex",
         display_name: "Codex",
         allowlist_enrollment: AllowlistEnrollment::PredatesSeedRecord,
@@ -231,6 +239,7 @@ provider_registry! {
     Agy => ProviderRegistration {
         id: "agy",
         aliases: &["antigravity"],
+        legacy_account_aliases: &["default:agy", "legacy:agy"],
         bot_binding_harness: "agy",
         display_name: "Antigravity",
         allowlist_enrollment: AllowlistEnrollment::PredatesSeedRecord,
@@ -250,6 +259,7 @@ provider_registry! {
     Synthetic => ProviderRegistration {
         id: "synthetic",
         aliases: &["synthetic-cli"],
+        legacy_account_aliases: &[],
         bot_binding_harness: "synthetic",
         display_name: "Synthetic",
         allowlist_enrollment: AllowlistEnrollment::FillOnce,
@@ -269,6 +279,7 @@ provider_registry! {
     SyntheticLocal => ProviderRegistration {
         id: "synthetic-local",
         aliases: &[],
+        legacy_account_aliases: &[],
         bot_binding_harness: "synthetic-local",
         display_name: "Synthetic Local",
         allowlist_enrollment: AllowlistEnrollment::FillOnce,

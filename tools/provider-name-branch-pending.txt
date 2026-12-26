@@ -1,7 +1,3 @@
-app/apps/web/src/components/af/af-provider-policy.ts 28
-app/apps/web/src/components/af/af-start-dialog.tsx 10
-app/apps/web/src/components/af/af-workflow-codec.ts 1
-app/apps/web/src/components/af/af-workflow-dialog.tsx 12
 app/apps/web/src/components/agents/agent-config-labels.ts 3
 app/apps/web/src/components/agents/config-templates.ts 5
 app/apps/web/src/components/agents/mcp-server-dialog.tsx 7
@@ -15,9 +11,7 @@ app/apps/web/src/components/settings/add-account-dialog.tsx 4
 app/apps/web/src/components/settings/provider-diagnostics.tsx 4
 app/apps/web/src/components/settings/skill-evaluation.tsx 3
 app/apps/web/src/components/setup/checklist.tsx 1
-app/apps/web/src/components/usage/format.ts 3
 app/apps/web/src/components/usage/mock-data.ts 15
-app/apps/web/src/components/usage/palette.ts 3
 app/apps/web/src/components/usage/prices-dialog.tsx 1
 app/apps/web/src/components/workbench/browser/visual-decision-panel.tsx 2
 app/apps/web/src/components/workbench/browser/visual-decision.ts 5
@@ -37,7 +31,7 @@ app/apps/web/src/routes/setup.tsx 1
 app/packages/contracts/src/agent-config.ts 6
 app/packages/contracts/src/api.ts 2
 app/packages/contracts/src/harness-progress.ts 7
-app/packages/contracts/src/settings.ts 3
+app/packages/contracts/src/settings.ts 1
 app/packages/contracts/src/skill-evaluation.ts 3
 app/packages/contracts/src/usage.ts 5
 app/packages/contracts/src/ws.ts 5

@@ -42,6 +42,7 @@ import com.agentflow.mobile.core.network.dto.WorkflowRunDto
 import com.agentflow.mobile.core.network.dto.WorkflowRunStepsResponseDto
 import com.agentflow.mobile.core.network.dto.WorkflowRunsResponseDto
 import com.agentflow.mobile.data.mapper.DeskMappers
+import java.io.IOException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import okhttp3.MediaType.Companion.toMediaType
@@ -50,6 +51,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.Response
@@ -515,5 +517,90 @@ class BotParityMappersAndReposTest {
             "bot-1",
         )
         assertFalse(explicitOff.deepDrill)
+    }
+
+    @Test
+    fun loadBotDetailKeepsSurvivingRunsAndMetadataWhenOneParallelStepFails() = runTest {
+        val hostRepo = FakeHostRepository()
+        val api = object : StubApiService() {
+            override suspend fun getBotDetail(botId: String): Response<BotDetailResponseDto> =
+                Response.success(
+                    BotDetailResponseDto(
+                        bot = BotDto(botId = botId, slug = botId, displayName = "리서치 봇", state = "active"),
+                        capabilities = listOf(BotCapabilityDto(botId = botId, capability = "browser.read")),
+                        routines = listOf(
+                            BotRoutineDto(
+                                routineId = "rt-1",
+                                title = "아침 브리핑",
+                                cron = "0 8 * * 1-5",
+                                state = "enabled",
+                                nextRunAtMs = 1_764_210_000_000L,
+                            ),
+                        ),
+                    ),
+                )
+
+            override suspend fun getBotWorkflowDefinitions(botId: String): Response<WorkflowDefinitionsResponseDto> =
+                throw IOException("definitions unavailable")
+
+            override suspend fun getWorkflowRuns(
+                botId: String?,
+                status: String?,
+                limit: Int?,
+                includeDelegation: Int,
+            ): Response<WorkflowRunsResponseDto> = Response.success(
+                WorkflowRunsResponseDto(
+                    workflows = listOf(
+                        WorkflowRunDto(
+                            workflowRunId = "wfr-fail",
+                            workflowId = "wf-brief",
+                            botId = botId ?: "bot-1",
+                            status = "WAITING_HANDOFF",
+                            stepCount = 2,
+                            completedSteps = 1,
+                            currentStepIndex = 1,
+                        ),
+                        WorkflowRunDto(
+                            workflowRunId = "wfr-ok",
+                            workflowId = "wf-brief",
+                            botId = botId ?: "bot-1",
+                            status = "WAITING_HANDOFF",
+                            stepCount = 2,
+                            completedSteps = 1,
+                            currentStepIndex = 1,
+                        ),
+                    ),
+                ),
+            )
+
+            override suspend fun getWorkflowRunSteps(
+                runId: String,
+                includeDelegation: Int,
+            ): Response<WorkflowRunStepsResponseDto> {
+                if (runId == "wfr-fail") {
+                    throw IOException("steps unavailable")
+                }
+                return Response.success(
+                    WorkflowRunStepsResponseDto(
+                        handoffs = listOf(
+                            WorkflowHandoffDto(
+                                handoffId = "ho-ok",
+                                workflowRunId = runId,
+                                stepIndex = 1,
+                                kind = "ask_owner",
+                                goalJson = """{"question":"계속 진행할까요?"}""",
+                                state = "dispatched",
+                            ),
+                        ),
+                    ),
+                )
+            }
+        }
+
+        val detail = BotOperationsRepositoryImpl(hostRepo, api).loadBotDetail("bot-1").getOrThrow()
+        assertEquals(1, detail.routines.size)
+        assertEquals(2, detail.workflows.size)
+        assertNull(detail.workflows.first { it.workflowRunId == "wfr-fail" }.pendingHandoff)
+        assertEquals("ho-ok", detail.workflows.first { it.workflowRunId == "wfr-ok" }.pendingHandoff?.handoffId)
     }
 }

@@ -41,6 +41,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -223,9 +224,11 @@ class PersonalAssistantViewModel @Inject constructor(
         }
     }
 
-    fun onScreenVisible() {
+    fun onScreenVisible(triggerRefresh: Boolean = true) {
         screenVisible = true
-        refreshAll()
+        if (triggerRefresh) {
+            refreshAll()
+        }
         startForegroundPolling()
     }
 
@@ -477,39 +480,46 @@ class PersonalAssistantViewModel @Inject constructor(
                             },
                         )
                     }
-                    if (canShare) {
-                        sendPresenceSerialized(
-                            online = true,
-                            supportedKinds = supportedKindsNow(),
-                        )
-                        if (!isCurrentGeneration(gen)) return@launch
-                        when (val pendingRes = repository.fetchPendingDeviceQueries()) {
-                            is PersonalAssistResult.Success -> {
-                                if (!isCurrentGeneration(gen)) return@launch
-                                val fresh = pendingRes.value.filterNot { isRequestExpired(it.expiresAtIso) }
-                                _state.update { it.copy(pendingDeviceQueries = fresh) }
+                    supervisorScope {
+                        if (canShare) {
+                            launch {
+                                sendPresenceSerialized(
+                                    online = true,
+                                    supportedKinds = supportedKindsNow(),
+                                )
+                                if (isCurrentGeneration(gen) && screenVisible) {
+                                    startForegroundPolling()
+                                }
                             }
-                            else -> Unit
-                        }
-                        if (screenVisible) {
-                            startForegroundPolling()
-                        }
-                    } else {
-                        _state.update { it.copy(pendingDeviceQueries = emptyList(), consentPreview = null) }
-                    }
-                    if (MobileScope.isMobileOwner(overview.activeScope) &&
-                        overview.capabilities.verified &&
-                        overview.capabilities.action
-                    ) {
-                        when (val actionsRes = repository.listPersonalActions()) {
-                            is PersonalAssistResult.Success -> {
-                                if (!isCurrentGeneration(gen)) return@launch
-                                _state.update { it.copy(actions = actionsRes.value) }
+                            launch {
+                                when (val pendingRes = repository.fetchPendingDeviceQueries()) {
+                                    is PersonalAssistResult.Success -> {
+                                        if (!isCurrentGeneration(gen)) return@launch
+                                        val fresh = pendingRes.value.filterNot { isRequestExpired(it.expiresAtIso) }
+                                        _state.update { it.copy(pendingDeviceQueries = fresh) }
+                                    }
+                                    else -> Unit
+                                }
                             }
-                            else -> Unit
+                        } else {
+                            _state.update { it.copy(pendingDeviceQueries = emptyList(), consentPreview = null) }
                         }
-                    } else {
-                        _state.update { it.copy(actions = emptyList()) }
+                        if (MobileScope.isMobileOwner(overview.activeScope) &&
+                            overview.capabilities.verified &&
+                            overview.capabilities.action
+                        ) {
+                            launch {
+                                when (val actionsRes = repository.listPersonalActions()) {
+                                    is PersonalAssistResult.Success -> {
+                                        if (!isCurrentGeneration(gen)) return@launch
+                                        _state.update { it.copy(actions = actionsRes.value) }
+                                    }
+                                    else -> Unit
+                                }
+                            }
+                        } else {
+                            _state.update { it.copy(actions = emptyList()) }
+                        }
                     }
                 }
                 is PersonalAssistResult.Offline -> {
