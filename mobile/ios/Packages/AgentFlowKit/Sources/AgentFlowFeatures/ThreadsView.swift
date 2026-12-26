@@ -768,6 +768,7 @@ public struct BotLiveRunView: View {
     @State private var workspaceSheetPresentation: WorkspaceSheetPresentation?
     @State private var evidencePageSummary: BotPageSummary?
     @State private var evidenceDetailNotice: BotDashboardEvidenceLink?
+    @Environment(\.scrollToEndTrackerOverride) private var scrollToEndOverride
     @State private var scrollToEnd = ScrollToEndTracker()
     @FocusState private var composerFocused: Bool
 
@@ -1312,10 +1313,13 @@ public struct BotLiveRunView: View {
                             if isSending {
                                 InlineNotice(tone: .needs, icon: "hourglass", title: "보내는 중", detail: "호스트의 답을 기다립니다.")
                             } else if let approvalId {
-                                InlineNotice(tone: .done, icon: "checkmark", title: "확인 요청이 생성되었습니다", detail: "확인이 끝나기 전에는 아무것도 실행되지 않습니다.")
-                                Button("확인하러 가기") { onOpenApproval(approvalId) }
-                                    .buttonStyle(SurfaceSecondaryButtonStyle())
-                                    .accessibilityIdentifier("genui-open-approval")
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                                    InlineNotice(tone: .done, icon: "checkmark", title: "확인 요청이 생성되었습니다", detail: "확인이 끝나기 전에는 아무것도 실행되지 않습니다.")
+                                    Button("확인하러 가기") { onOpenApproval(approvalId) }
+                                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                                        .accessibilityIdentifier("genui-open-approval")
+                                }
+                                .hidesScrollToEndPill(id: "approval-\(block.id)-\(approvalId)", while: true)
                             } else if block.isSubmitted {
                                 InlineNotice(tone: .done, icon: "checkmark", title: "이미 보냈습니다", detail: "이 화면은 한 번만 보낼 수 있습니다.")
                             } else {
@@ -1378,6 +1382,7 @@ public struct BotLiveRunView: View {
                 if hasPendingApproval {
                     Button("대기 중인 확인 보기", action: onOpenApprovals)
                         .buttonStyle(SurfaceSecondaryButtonStyle())
+                        .hidesScrollToEndPill(id: "pending-approval", while: hasPendingApproval)
                 }
 
                 botRoutinesSection(palette: palette)
@@ -1489,12 +1494,12 @@ public struct BotLiveRunView: View {
                         streamCount: state.messages.count,
                         isRunning: state.isRunning
                     ),
-                    tracker: scrollToEnd
+                    tracker: scrollToEndOverride ?? scrollToEnd
                 )
             )
             #endif
         }
-        .scrollToEndPill(scrollToEnd, gap: 0)
+        .scrollToEndPill(scrollToEndOverride ?? scrollToEnd, gap: 0)
         .task(id: viewModel.cardQuery) {
             await viewModel.refreshSavedCards()
         }
@@ -2154,8 +2159,9 @@ public struct BotLiveRunView: View {
     nonisolated static func connection(_ status: AgUiStreamConnectionStatus) -> ConversationConnection {
         switch status {
         case .connected: return .connected
-        case .disconnected, .connecting: return .connecting
+        case .connecting: return .connecting
         case .reconnecting: return .reconnecting
+        case .disconnected: return .disconnected(reason: nil)
         case .failed(let message):
             return .disconnected(
                 reason: UserFacingCopy.sanitizeRawMessageKo(message, defaultMessage: "서버가 이 대화를 열지 않았습니다.")

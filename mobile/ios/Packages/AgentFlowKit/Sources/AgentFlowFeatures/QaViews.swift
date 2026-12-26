@@ -884,11 +884,19 @@ private struct QaArtifactCardView: View {
             .clipShape(frameShape)
             .overlay(frameShape.strokeBorder(frameStroke, lineWidth: AgentFlowBorder.hairline))
 
-            Text(artifact.artifactId)
-                .font(AgentFlowFont.monoXxs)
-                .foregroundStyle(palette.fg3)
-                .lineLimit(1)
-                .frame(maxWidth: thumbWidth, alignment: .leading)
+            HStack(spacing: AgentFlowSpace.u1) {
+                if isFailureFrame {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                        .foregroundStyle(palette.failed)
+                        .accessibilityLabel("실패")
+                }
+                Text(artifact.artifactId)
+                    .font(AgentFlowFont.monoXxs)
+                    .foregroundStyle(palette.fg3)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: thumbWidth, alignment: .leading)
             Text(artifact.shaPrefix)
                 .font(AgentFlowFont.monoXxs)
                 .foregroundStyle(palette.fg4)

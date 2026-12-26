@@ -10,6 +10,7 @@ final class ScrollToEndTracker {
 
     private(set) var isShown = false
     @ObservationIgnored var jump: (@MainActor () -> Void)?
+    @ObservationIgnored private var isEnabled = true
     @ObservationIgnored private var isAwayFromEnd = false
     @ObservationIgnored private var viewportHeight: CGFloat = 0
     @ObservationIgnored private var pillFrame = CGRect.null
@@ -35,8 +36,24 @@ final class ScrollToEndTracker {
         refresh()
     }
 
+    func setEnabled(_ enabled: Bool) {
+        isEnabled = enabled
+        if !enabled {
+            reset()
+        } else {
+            refresh()
+        }
+    }
+
+    func reset() {
+        isAwayFromEnd = false
+        viewportHeight = 0
+        refresh()
+    }
+
     private func refresh() {
-        let next = isAwayFromEnd
+        let next = isEnabled
+            && isAwayFromEnd
             && viewportHeight >= Self.minimumViewportHeight
             && !decisionFrames.values.contains { $0.intersects(pillFrame) }
         if next != isShown { isShown = next }
@@ -116,13 +133,31 @@ private struct DecisionFrameReporter: ViewModifier {
     }
 }
 
+private struct ScrollToEndTrackerOverrideKey: EnvironmentKey {
+    static let defaultValue: ScrollToEndTracker? = nil
+}
+
+extension EnvironmentValues {
+    var scrollToEndTrackerOverride: ScrollToEndTracker? {
+        get { self[ScrollToEndTrackerOverrideKey.self] }
+        set { self[ScrollToEndTrackerOverrideKey.self] = newValue }
+    }
+}
+
 extension View {
-    func scrollToEndPill(_ tracker: ScrollToEndTracker, gap: CGFloat = AgentFlowSpace.u2) -> some View {
+    func scrollToEndPill(
+        _ tracker: ScrollToEndTracker,
+        isEnabled: Bool = true,
+        gap: CGFloat = AgentFlowSpace.u2
+    ) -> some View {
         let touchOverhang = (AgentFlowLayout.controlMinHeight - ScrollToEndPill.height) / 2
         return overlay(alignment: .bottom) {
             ScrollToEndPill(tracker: tracker)
                 .padding(.bottom, gap)
                 .offset(y: touchOverhang)
+        }
+        .onChange(of: isEnabled, initial: true) { _, enabled in
+            tracker.setEnabled(enabled)
         }
         .environment(tracker)
     }

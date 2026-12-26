@@ -45,6 +45,7 @@ public struct BriefingView: View {
     }
 
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
+    @Environment(\.scrollToEndTrackerOverride) private var scrollToEndOverride
     @FocusState private var composerFocused: Bool
     @State private var scrollToEnd = ScrollToEndTracker()
     @AccessibilityFocusState private var targetButtonFocused: Bool
@@ -149,6 +150,8 @@ public struct BriefingView: View {
             isUnreachable: isUnreachable
         )
 
+        let activeScrollToEnd = scrollToEndOverride ?? scrollToEnd
+
         GeometryReader { proxy in
             ScrollView {
                 if isConnected && state.isLoading && state.messages.isEmpty {
@@ -170,11 +173,11 @@ public struct BriefingView: View {
                         isConnected: isConnected
                     )
                     #if os(iOS)
-                    .background(ChatBottomAnchor(tracker: scrollToEnd))
+                    .background(ChatBottomAnchor(tracker: activeScrollToEnd))
                     #endif
                 }
             }
-            .scrollToEndPill(scrollToEnd)
+            .scrollToEndPill(activeScrollToEnd, isEnabled: !state.messages.isEmpty)
             .scrollDismissesKeyboard(.interactively)
             .refreshable {
                 board.send(.load)
@@ -638,6 +641,7 @@ public struct BriefingView: View {
                     } else {
                         HomeAssistantProse(
                             text: message.text,
+                            messageId: message.id,
                             genuiBlocksJson: message.genuiBlocksJson,
                             canChoose: isLatestAssistant && !choiceBlocked,
                             submittedBlockIds: orchestratorState.submittedChoiceBlockIds,

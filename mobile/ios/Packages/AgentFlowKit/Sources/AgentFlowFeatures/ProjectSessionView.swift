@@ -15,6 +15,7 @@ public struct ProjectSessionView: View {
     @Environment(\.composerUsageSource) private var usageSource
     @Environment(\.providerDirectory) private var providers
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
+    @Environment(\.scrollToEndTrackerOverride) private var scrollToEndOverride
     @State private var checkUsage = CompletionCheckUsageReading()
     private let sessionId: String
     private let projectName: String
@@ -559,7 +560,7 @@ public struct ProjectSessionView: View {
                         .accessibilityIdentifier("session-queue-notice")
                 }
 
-                if (state.isLoading || state.sessionId != sessionId) && state.messages.isEmpty {
+                if (state.isLoading || state.isFetching || state.sessionId != sessionId) && state.messages.isEmpty {
                     ConversationLoadingSkeleton()
                 } else if state.messages.isEmpty && state.userQuestions.isEmpty && state.errorMessage == nil && !state.accessState.isUnavailable {
                     EmptyStateCard(
@@ -596,11 +597,11 @@ public struct ProjectSessionView: View {
             .background(ChatBottomAnchor(
                 snapToBottomToken: state.nextSendToken,
                 isEnabled: focus?.followsLatest(sendToken: state.nextSendToken) ?? true,
-                tracker: scrollToEnd
+                tracker: scrollToEndOverride ?? scrollToEnd
             ))
             #endif
         }
-        .scrollToEndPill(scrollToEnd)
+        .scrollToEndPill(scrollToEndOverride ?? scrollToEnd, isEnabled: !state.messages.isEmpty)
         .refreshable {
             store.send(.forceRefresh)
             checkUsage.retryIfFailed()
@@ -906,10 +907,6 @@ public struct ProjectSessionView: View {
             || state.isSendBusy
             || state.isAwaitingReply
         let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
-        let pendingDecisionId = Self.hasActiveDecisionCard(
-            messages: state.messages,
-            submittedChoiceBlockIds: submittedChoiceBlockIds
-        ) ? lastAssistantOffset.map { state.messages[$0].id } : nil
         let usageRequest = checkUsageRequest
         let completionChecks = CompletionCheckPlacement(
             checks: checkUsage.applied(to: state.completionChecks, for: usageRequest),
@@ -930,7 +927,6 @@ public struct ProjectSessionView: View {
                 isDisconnected: disconnected
             )
             .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
-            .hidesScrollToEndPill(id: "message-\(message.id)", while: message.id == pendingDecisionId)
             CompletionCheckList(entries: completionChecks.after(message.id))
             questionCards(after: message.id, state: state, isConnected: !disconnected)
         }
@@ -1326,6 +1322,7 @@ public struct ProjectSessionView: View {
                 sessionInput: !core.block.isSubmitted
             )
             .id(messageId + ":" + core.block.id)
+            .hidesScrollToEndPill(id: "decision-\(messageId)-\(core.block.id)", while: enabled)
         }
     }
 

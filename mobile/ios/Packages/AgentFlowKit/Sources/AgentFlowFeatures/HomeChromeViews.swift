@@ -556,6 +556,7 @@ struct HomeUserBubble: View {
 struct HomeAssistantProse: View {
     @Environment(\.colorScheme) private var colorScheme
     let text: String
+    var messageId: String? = nil
     var genuiBlocksJson: String? = nil
     var canChoose: Bool = false
     var submittedBlockIds: Set<String> = []
@@ -619,6 +620,8 @@ struct HomeAssistantProse: View {
     @ViewBuilder
     private func genUiCard(for core: CoreGenUiBlock) -> some View {
         let isSubmitted = submittedBlockIds.contains(core.block.id) || !core.isSelectable
+        let isPending = core.isSelectable && canChoose && !isSubmitted && !isSendingChoice
+        let decisionId = messageId.map { "home-\($0)-\(core.block.id)" } ?? "home-\(core.block.id)"
         GenUiFrameView(
             block: core.block,
             isSubmitted: isSubmitted,
@@ -628,6 +631,7 @@ struct HomeAssistantProse: View {
                 onSelectChoice?(core.block, optionId)
             } : nil
         )
+        .hidesScrollToEndPill(id: decisionId, while: isPending)
     }
 }
 

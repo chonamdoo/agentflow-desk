@@ -91,10 +91,21 @@ struct ChatBottomAnchor: UIViewRepresentable {
                 parent = view.superview
             }
             let next = window == nil ? nil : parent as? UIScrollView
-            guard next !== scroll else { return }
+            guard next !== scroll else {
+                if next == nil {
+                    tracker?.jump = nil
+                    tracker?.reset()
+                }
+                return
+            }
             observations.removeAll()
             scroll = next
-            guard let next else { return }
+            guard let next else {
+                tracker?.jump = nil
+                tracker?.reset()
+                return
+            }
+            tracker?.jump = { [weak self] in self?.scrollToEnd() }
             observations = [
                 next.observe(\.contentSize, options: [.new]) { [weak self] _, _ in
                     MainActor.assumeIsolated {
@@ -115,6 +126,7 @@ struct ChatBottomAnchor: UIViewRepresentable {
                 }
             ]
             adjustAfterLayout()
+            reportPosition()
         }
 
         private func bottom(_ scroll: UIScrollView) -> CGFloat {
