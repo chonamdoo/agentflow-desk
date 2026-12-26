@@ -677,7 +677,8 @@ public struct RootView: View {
                     evidence: stores.evidence,
                     card: card,
                     authenticate: { await stores.authenticate(reason: "\(card.title) 변경 내용과 검증 결과를 엽니다") },
-                    loadImage: { try await stores.loadEvidenceImage($0) }
+                    loadImage: { try await stores.loadEvidenceImage($0) },
+                    runActionsBlocked: RunActionGate.blockedReason(scope: stores.connection.state.activeProfile?.scope)
                 )
             } else {
                 EmptyStateCard(title: "작업을 찾을 수 없습니다", detail: "목록에서 사라진 작업입니다.")

@@ -1363,22 +1363,7 @@ public final class AppStores {
             }
         }
 
-        self.evidence = EvidenceStore(initialState: EvidenceState(), reducer: EvidenceReducer()) { effect, send in
-            let dispatch = HostScope(currentHost).limit(send)
-            Task {
-                switch effect {
-                case .fetchEvidence(let project, let run, let state, let title):
-                    let prs = await MainActor.run { board.state.pullRequests }
-                    do {
-                        dispatch(.loaded(try await evidenceRepo.fetchEvidence(project: project, run: run, state: state, title: title, pullRequests: prs)))
-                    } catch {
-                        dispatch(.loadFailed(Self.errorMessage(error)))
-                    }
-                case .runAction(let project, let run, let action):
-                    do { dispatch(.performed(try await evidenceRepo.performAction(project: project, run: run, action: action))) } catch { dispatch(.performFailed(Self.errorMessage(error))) }
-                }
-            }
-        }
+        self.evidence = makeEvidenceStore(repository: evidenceRepo, currentHost: currentHost) { board.state.pullRequests }
 
         let hostResources = Self.makeHostResourcesStore(
             hostModeRepo: hostModeRepo,

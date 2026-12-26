@@ -963,7 +963,7 @@ public protocol IncidentRepository: Sendable {
 
 public protocol EvidenceRepository: Sendable {
     func fetchEvidence(project: String, run: String, state: CardState, title: String, pullRequests: [RunPullRequest]) async throws -> RunEvidence
-    func performAction(project: String, run: String, action: RunAction) async throws -> ActionResult
+    func performAction(project: String, run: String, action: RunAction, answer: RunActionAnswer) async throws -> ActionResult
     /// Image bytes for one visual artifact, already checked against the recorded SHA-256.
     func fetchEvidenceImage(_ item: VisualEvidenceItem) async throws -> Data
 }
