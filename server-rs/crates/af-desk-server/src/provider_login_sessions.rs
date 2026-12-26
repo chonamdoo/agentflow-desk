@@ -24,7 +24,9 @@ pub const PROVIDER_LOGIN_DEFAULT_POLL_INTERVAL_MS: u64 = 1_500;
 pub const PROVIDER_LOGIN_DEFAULT_REAP_GRACE: Duration = Duration::from_millis(500);
 pub const PROVIDER_LOGIN_MAX_DEVICE_CODE_LEN: usize = 64;
 pub const PROVIDER_LOGIN_MAX_MESSAGE_LEN: usize = 240;
+const PROVIDER_LOGIN_MAX_OUTPUT_BYTES: usize = 16 * 1024;
 pub const PROVIDER_LOGIN_MAX_TERMINAL_RECORDS: usize = 256;
+const PROVIDER_LOGIN_OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(250);
 pub const PROVIDER_LOGIN_FORBIDDEN_MESSAGE: &str =
     "Provider login must be started on the host machine.";
 
@@ -71,10 +73,15 @@ pub type BeforeNewSpawnHook = Box<
     dyn FnOnce() -> Pin<Box<dyn Future<Output = Result<u64, ProviderLoginError>> + Send>> + Send,
 >;
 
+pub type VerifyAfterExitHook = Box<
+    dyn FnOnce() -> Pin<Box<dyn Future<Output = ProviderLoginVerificationResult> + Send>> + Send,
+>;
+
 #[derive(Default)]
 pub struct ProviderLoginStartOptions {
     pub generation_reader: Option<AuthGenerationReader>,
     pub before_new_spawn: Option<BeforeNewSpawnHook>,
+    pub verify_after_exit: Option<VerifyAfterExitHook>,
 }
 
 pub trait ProviderLoginRunner: Send + Sync {
@@ -161,8 +168,8 @@ impl ProviderLoginRunner for ProcessLoginRunner {
         cmd.args(&ctx.spec.login_args)
             .current_dir(&ctx.spec.cwd)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         for key in &ctx.spec.env_remove {
             cmd.env_remove(key);
         }
@@ -277,6 +284,398 @@ fn sanitize_message(raw: &str) -> Option<String> {
         None
     } else {
         Some(trimmed.to_owned())
+    }
+}
+
+fn strip_ansi_escape_sequences(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    let mut prev_esc = false;
+                    for next in chars.by_ref() {
+                        if next == '\x07' || (prev_esc && next == '\\') {
+                            break;
+                        }
+                        prev_esc = next == '\x1b';
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch.is_control() && !matches!(ch, '\n' | '\r' | '\t') {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn strip_urls_from_diagnostic(raw: &str) -> String {
+    let mut parts = Vec::new();
+    for token in raw.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if lower.contains("http://") || lower.contains("https://") {
+            parts.push("[url-omitted]");
+        } else {
+            parts.push(token);
+        }
+    }
+    parts.join(" ")
+}
+
+fn sanitize_login_diagnostic_message(raw: &str) -> Option<String> {
+    let no_ansi = strip_ansi_escape_sequences(raw);
+    let no_urls = strip_urls_from_diagnostic(&no_ansi);
+    let redacted = af_redact::redact_sensitive_text(&no_urls);
+    sanitize_message(&redacted)
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    if url.contains('\\') {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+fn slice_http_url_candidate(text: &str) -> &str {
+    let end = text
+        .find(|c: char| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';' | '`')
+        })
+        .unwrap_or(text.len());
+    text[..end].trim_end_matches('.')
+}
+
+fn detect_untrusted_http_url(cleaned: &str) -> bool {
+    let lower = cleaned.to_ascii_lowercase();
+    for (idx, _) in lower.match_indices("http://") {
+        let candidate = slice_http_url_candidate(&cleaned[idx..]);
+        if !is_loopback_http_url(candidate) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_diagnostic_code_prefix(lower_before: &str) -> bool {
+    if let Some(prev_ch) = lower_before.chars().next_back()
+        && !prev_ch.is_whitespace()
+    {
+        return true;
+    }
+    let trimmed = lower_before.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let prev_word = trimmed
+        .rsplit(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | '[' | '{' | ':' | '|'))
+        .next()
+        .unwrap_or("");
+    matches!(
+        prev_word,
+        "error"
+            | "exit"
+            | "status"
+            | "reason"
+            | "return"
+            | "err"
+            | "http"
+            | "response"
+            | "result"
+            | "failure"
+            | "fault"
+    )
+}
+
+fn extract_device_user_code_from_line(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("http://") || lower.contains("https://") {
+        return None;
+    }
+    if af_redact::contains_known_plaintext_secret_prefix(line) {
+        return None;
+    }
+    let explicit_prefixes = [
+        "user code:",
+        "device code:",
+        "one-time code:",
+        "enter code:",
+    ];
+    let rest = explicit_prefixes
+        .iter()
+        .find_map(|prefix| {
+            let pos = lower.find(prefix)?;
+            Some(line[pos + prefix.len()..].trim())
+        })
+        .or_else(|| {
+            lower.match_indices("code:").find_map(|(pos, _)| {
+                if has_diagnostic_code_prefix(&lower[..pos]) {
+                    None
+                } else {
+                    Some(line[pos + "code:".len()..].trim())
+                }
+            })
+        })?;
+    let candidate = rest
+        .split_whitespace()
+        .next()?
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '.' | ',' | ';' | ')' | ']'));
+    if !(4..=32).contains(&candidate.len()) {
+        return None;
+    }
+    if !candidate
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    if !candidate.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    if af_redact::contains_known_plaintext_secret_prefix(candidate) {
+        return None;
+    }
+    sanitize_device_user_code(candidate)
+}
+
+const LOGIN_SCAN_LINE_CAP: usize = 1024;
+const LOGIN_SCAN_OVERLAP_BYTES: usize = 512;
+
+fn tail_from_char_boundary(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut start = text.len() - max_bytes;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_owned()
+}
+
+struct OutputScanState {
+    buf: Vec<u8>,
+    truncated: bool,
+    pending_line: String,
+    line_overflowed: bool,
+    untrusted_url_detected: bool,
+}
+
+impl OutputScanState {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            truncated: false,
+            pending_line: String::new(),
+            line_overflowed: false,
+            untrusted_url_detected: false,
+        }
+    }
+
+    fn push_bytes(&mut self, chunk: &[u8]) -> (Option<String>, bool) {
+        if self.buf.len() < PROVIDER_LOGIN_MAX_OUTPUT_BYTES {
+            let room = PROVIDER_LOGIN_MAX_OUTPUT_BYTES - self.buf.len();
+            let take = chunk.len().min(room);
+            self.buf.extend_from_slice(&chunk[..take]);
+            if take < chunk.len() {
+                self.truncated = true;
+            }
+        } else {
+            self.truncated = true;
+        }
+        let text = String::from_utf8_lossy(chunk);
+        let mut device_code = None;
+        for ch in text.chars() {
+            if matches!(ch, '\n' | '\r') {
+                let (code, bad_url) = self.flush_line();
+                if device_code.is_none() {
+                    device_code = code;
+                }
+                if bad_url {
+                    self.untrusted_url_detected = true;
+                }
+            } else {
+                self.pending_line.push(ch);
+                if self.pending_line.len() >= LOGIN_SCAN_LINE_CAP {
+                    let cleaned = strip_ansi_escape_sequences(&self.pending_line);
+                    if detect_untrusted_http_url(&cleaned) {
+                        self.untrusted_url_detected = true;
+                    }
+                    self.line_overflowed = true;
+                    self.pending_line =
+                        tail_from_char_boundary(&self.pending_line, LOGIN_SCAN_OVERLAP_BYTES);
+                }
+            }
+        }
+        (device_code, self.untrusted_url_detected)
+    }
+
+    fn finish(&mut self) -> (Option<String>, bool, String) {
+        let (code, bad_url) = self.flush_line();
+        if bad_url {
+            self.untrusted_url_detected = true;
+        }
+        let captured = String::from_utf8_lossy(&self.buf).into_owned();
+        (code, self.untrusted_url_detected, captured)
+    }
+
+    fn flush_line(&mut self) -> (Option<String>, bool) {
+        let overflowed = std::mem::take(&mut self.line_overflowed);
+        if self.pending_line.is_empty() {
+            return (None, false);
+        }
+        let raw = std::mem::take(&mut self.pending_line);
+        let cleaned = strip_ansi_escape_sequences(&raw);
+        let bad_url = detect_untrusted_http_url(&cleaned);
+        let code = if bad_url || overflowed {
+            None
+        } else {
+            extract_device_user_code_from_line(&cleaned)
+        };
+        (code, bad_url)
+    }
+}
+
+fn spawn_bounded_output_reader<R>(
+    mut reader: R,
+    inner: Arc<Mutex<ManagerInner>>,
+    attempt_id: String,
+    untrusted_tx: watch::Sender<bool>,
+) -> tokio::task::JoinHandle<String>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    use tokio::io::AsyncReadExt;
+
+    tokio::spawn(async move {
+        let mut chunk = [0_u8; 2048];
+        let mut scanner = OutputScanState::new();
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let (maybe_code, bad_url) = scanner.push_bytes(&chunk[..n]);
+                    if bad_url {
+                        untrusted_tx.send_replace(true);
+                    } else if let Some(code) = maybe_code {
+                        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(rec) = guard.attempts.get_mut(&attempt_id)
+                            && !rec.state.is_terminal()
+                            && rec.state == ProviderLoginAttemptState::AwaitingUser
+                            && rec.device_user_code.is_none()
+                        {
+                            rec.interaction = ProviderLoginInteraction::DeviceCode;
+                            rec.device_user_code = Some(code);
+                        }
+                    }
+                }
+            }
+        }
+        let (maybe_code, bad_url, captured) = scanner.finish();
+        if bad_url {
+            untrusted_tx.send_replace(true);
+        } else if let Some(code) = maybe_code {
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rec) = guard.attempts.get_mut(&attempt_id)
+                && !rec.state.is_terminal()
+                && rec.state == ProviderLoginAttemptState::AwaitingUser
+                && rec.device_user_code.is_none()
+            {
+                rec.interaction = ProviderLoginInteraction::DeviceCode;
+                rec.device_user_code = Some(code);
+            }
+        }
+        captured
+    })
+}
+
+async fn wait_for_untrusted_output(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+fn abort_output_readers(
+    stdout_task: &mut Option<tokio::task::JoinHandle<String>>,
+    stderr_task: &mut Option<tokio::task::JoinHandle<String>>,
+) {
+    if let Some(task) = stdout_task.take() {
+        task.abort();
+    }
+    if let Some(task) = stderr_task.take() {
+        task.abort();
+    }
+}
+
+async fn collect_output_readers(
+    stdout_task: &mut Option<tokio::task::JoinHandle<String>>,
+    stderr_task: &mut Option<tokio::task::JoinHandle<String>>,
+    grace: Duration,
+) -> (String, String) {
+    let deadline = tokio::time::Instant::now() + grace;
+    let take_one = |task: Option<tokio::task::JoinHandle<String>>| async move {
+        let Some(mut handle) = task else {
+            return String::new();
+        };
+        match tokio::time::timeout_at(deadline, &mut handle).await {
+            Ok(Ok(text)) => text,
+            Ok(Err(_)) => String::new(),
+            Err(_) => {
+                handle.abort();
+                String::new()
+            }
+        }
+    };
+    tokio::join!(take_one(stdout_task.take()), take_one(stderr_task.take()))
+}
+
+async fn reap_login_child(
+    child: &mut Option<tokio::process::Child>,
+    pgid: Option<u32>,
+    reap_grace: Duration,
+) {
+    if let (Some(mut c), Some(pgid)) = (child.take(), pgid) {
+        reap_held_process_group(&mut c, pgid, reap_grace).await;
+    } else if let Some(mut c) = child.take() {
+        let _ = c.kill().await;
+        let _ = c.wait().await;
+    } else if let Some(pgid) = pgid {
+        reap_child_process_group(Some(pgid), reap_grace).await;
     }
 }
 
@@ -577,6 +976,7 @@ impl ProviderLoginSessionManager {
             ProviderLoginStartOptions {
                 generation_reader,
                 before_new_spawn: None,
+                verify_after_exit: None,
             },
         )
         .await
@@ -591,6 +991,7 @@ impl ProviderLoginSessionManager {
         let ProviderLoginStartOptions {
             generation_reader,
             before_new_spawn,
+            verify_after_exit,
         } = options;
         let now = Instant::now();
         let (expired_reaps, stale_reap, placeholder_or_done) = {
@@ -820,6 +1221,7 @@ impl ProviderLoginSessionManager {
         let watch_args = WatchAttemptArgs {
             inner: Arc::clone(&self.inner),
             runner: Arc::clone(&self.runner),
+            verify_after_exit,
             attempt_id,
             ctx,
             child,
@@ -1030,6 +1432,7 @@ impl ProviderLoginSessionManager {
         let WatchAttemptArgs {
             inner,
             runner,
+            verify_after_exit,
             attempt_id,
             ctx,
             mut child,
@@ -1041,8 +1444,28 @@ impl ProviderLoginSessionManager {
         } = args;
         let _done_guard = DoneSignalGuard { done_tx };
 
+        let (untrusted_tx, mut untrusted_rx) = watch::channel(false);
+        let mut stdout_task = child.as_mut().and_then(|c| c.stdout.take()).map(|out| {
+            spawn_bounded_output_reader(
+                out,
+                Arc::clone(&inner),
+                attempt_id.clone(),
+                untrusted_tx.clone(),
+            )
+        });
+        let mut stderr_task = child.as_mut().and_then(|c| c.stderr.take()).map(|err| {
+            spawn_bounded_output_reader(
+                err,
+                Arc::clone(&inner),
+                attempt_id.clone(),
+                untrusted_tx.clone(),
+            )
+        });
+        drop(untrusted_tx);
+
         enum WaitOutcome {
             Exited(bool),
+            UntrustedOutput,
             Cancelled,
             Expired,
         }
@@ -1052,6 +1475,7 @@ impl ProviderLoginSessionManager {
                 status = c.wait() => {
                     WaitOutcome::Exited(status.is_ok_and(|s| s.success()))
                 }
+                () = wait_for_untrusted_output(&mut untrusted_rx) => WaitOutcome::UntrustedOutput,
                 () = wait_for_cancel(&mut cancel_rx) => WaitOutcome::Cancelled,
                 () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
                     WaitOutcome::Expired
@@ -1067,15 +1491,35 @@ impl ProviderLoginSessionManager {
         };
 
         match outcome {
-            WaitOutcome::Cancelled => {
-                if let (Some(mut c), Some(pgid)) = (child.take(), pgid) {
-                    reap_held_process_group(&mut c, pgid, reap_grace).await;
-                } else if let Some(mut c) = child.take() {
-                    let _ = c.kill().await;
-                    let _ = c.wait().await;
-                } else if let Some(pgid) = pgid {
-                    reap_child_process_group(Some(pgid), reap_grace).await;
+            WaitOutcome::UntrustedOutput => {
+                {
+                    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(rec) = guard.attempts.get_mut(&attempt_id)
+                        && !rec.state.is_terminal()
+                    {
+                        rec.device_user_code = None;
+                    }
                 }
+                reap_login_child(&mut child, pgid, reap_grace).await;
+                abort_output_readers(&mut stdout_task, &mut stderr_task);
+                let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = guard.attempts.get_mut(&attempt_id) {
+                    rec.pgid = None;
+                }
+                let _ = guard.mark_terminal(
+                    &attempt_id,
+                    ProviderLoginAttemptState::Failed,
+                    Some("unrecognized_login_output".to_owned()),
+                    Some(
+                        "Official CLI emitted unrecognized output. Use the host terminal login command."
+                            .to_owned(),
+                    ),
+                    Some(true),
+                );
+            }
+            WaitOutcome::Cancelled => {
+                reap_login_child(&mut child, pgid, reap_grace).await;
+                abort_output_readers(&mut stdout_task, &mut stderr_task);
                 let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(rec) = guard.attempts.get_mut(&attempt_id) {
                     rec.pgid = None;
@@ -1084,32 +1528,53 @@ impl ProviderLoginSessionManager {
             WaitOutcome::Expired => {
                 {
                     let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = guard.mark_terminal(
-                        &attempt_id,
-                        ProviderLoginAttemptState::Expired,
-                        Some("login_expired".to_owned()),
-                        Some(
-                            "Login session expired. Recheck account status before retrying."
-                                .to_owned(),
-                        ),
-                        Some(true),
-                    );
+                    if let Some(rec) = guard.attempts.get_mut(&attempt_id)
+                        && !rec.state.is_terminal()
+                    {
+                        rec.device_user_code = None;
+                    }
                 }
-                if let (Some(mut c), Some(pgid)) = (child.take(), pgid) {
-                    reap_held_process_group(&mut c, pgid, reap_grace).await;
-                } else if let Some(mut c) = child.take() {
-                    let _ = c.kill().await;
-                    let _ = c.wait().await;
-                } else if let Some(pgid) = pgid {
-                    reap_child_process_group(Some(pgid), reap_grace).await;
-                }
+                reap_login_child(&mut child, pgid, reap_grace).await;
+                abort_output_readers(&mut stdout_task, &mut stderr_task);
                 let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(rec) = guard.attempts.get_mut(&attempt_id) {
                     rec.pgid = None;
                 }
+                let _ = guard.mark_terminal(
+                    &attempt_id,
+                    ProviderLoginAttemptState::Expired,
+                    Some("login_expired".to_owned()),
+                    Some(
+                        "Login session expired. Recheck account status before retrying.".to_owned(),
+                    ),
+                    Some(true),
+                );
             }
             WaitOutcome::Exited(exit_ok) => {
                 child = None;
+                let (stdout_text, stderr_text) = collect_output_readers(
+                    &mut stdout_task,
+                    &mut stderr_task,
+                    PROVIDER_LOGIN_OUTPUT_DRAIN_GRACE,
+                )
+                .await;
+                if *untrusted_rx.borrow() {
+                    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(rec) = guard.attempts.get_mut(&attempt_id) {
+                        rec.pgid = None;
+                    }
+                    let _ = guard.mark_terminal(
+                        &attempt_id,
+                        ProviderLoginAttemptState::Failed,
+                        Some("unrecognized_login_output".to_owned()),
+                        Some(
+                            "Official CLI emitted unrecognized output. Use the host terminal login command."
+                                .to_owned(),
+                        ),
+                        Some(true),
+                    );
+                    return;
+                }
                 let (expected_gen, generation_reader) = {
                     let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(rec) = guard.attempts.get_mut(&attempt_id) else {
@@ -1146,11 +1611,17 @@ impl ProviderLoginSessionManager {
                         return;
                     }
                     if !exit_ok {
+                        let diagnostic = if !stderr_text.trim().is_empty() {
+                            sanitize_login_diagnostic_message(&stderr_text)
+                        } else {
+                            sanitize_login_diagnostic_message(&stdout_text)
+                        }
+                        .unwrap_or_else(|| "Official CLI login did not complete.".to_owned());
                         let _ = guard.mark_terminal(
                             &attempt_id,
                             ProviderLoginAttemptState::Failed,
                             Some("cli_exit_nonzero".to_owned()),
-                            Some("Official CLI login did not complete.".to_owned()),
+                            Some(diagnostic),
                             Some(true),
                         );
                         return;
@@ -1161,8 +1632,15 @@ impl ProviderLoginSessionManager {
                     rec.device_user_code = None;
                 }
 
+                let verification_fut: Pin<
+                    Box<dyn Future<Output = ProviderLoginVerificationResult> + Send + '_>,
+                > = match verify_after_exit {
+                    Some(hook) => Box::pin(hook()),
+                    None => runner.verify_after_exit(&ctx),
+                };
+
                 let verification = tokio::select! {
-                    result = runner.verify_after_exit(&ctx) => Some(result),
+                    result = verification_fut => Some(result),
                     () = wait_for_cancel(&mut cancel_rx) => None,
                     () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
                         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1217,7 +1695,10 @@ impl ProviderLoginSessionManager {
                             &attempt_id,
                             ProviderLoginAttemptState::Succeeded,
                             result.reason_code,
-                            result.message.as_deref().and_then(sanitize_message),
+                            result
+                                .message
+                                .as_deref()
+                                .and_then(sanitize_login_diagnostic_message),
                             Some(false),
                         );
                         return;
@@ -1233,12 +1714,13 @@ impl ProviderLoginSessionManager {
                     result
                         .message
                         .as_deref()
-                        .and_then(sanitize_message)
+                        .and_then(sanitize_login_diagnostic_message)
                         .or_else(|| Some("Account verification did not confirm login.".to_owned())),
                     Some(true),
                 );
             }
         }
+        abort_output_readers(&mut stdout_task, &mut stderr_task);
         drop(child);
     }
 }
@@ -1252,6 +1734,7 @@ impl Drop for ProviderLoginSessionManager {
 struct WatchAttemptArgs {
     inner: Arc<Mutex<ManagerInner>>,
     runner: Arc<dyn ProviderLoginRunner>,
+    verify_after_exit: Option<VerifyAfterExitHook>,
     attempt_id: String,
     ctx: ProviderLoginStartContext,
     child: Option<tokio::process::Child>,
@@ -1825,6 +2308,7 @@ mod tests {
                 ProviderLoginStartOptions {
                     generation_reader: None,
                     before_new_spawn: Some(make_hook(Arc::clone(&bumps), 2)),
+                    verify_after_exit: None,
                 },
             )
             .await
@@ -1839,6 +2323,7 @@ mod tests {
                 ProviderLoginStartOptions {
                     generation_reader: None,
                     before_new_spawn: Some(make_hook(Arc::clone(&bumps), 3)),
+                    verify_after_exit: None,
                 },
             )
             .await
@@ -1855,6 +2340,7 @@ mod tests {
                 ProviderLoginStartOptions {
                     generation_reader: None,
                     before_new_spawn: Some(make_hook(Arc::clone(&bumps), 4)),
+                    verify_after_exit: None,
                 },
             )
             .await
@@ -2174,5 +2660,259 @@ mod tests {
                 .expect("cancel");
             assert_eq!(cancelled.state, ProviderLoginAttemptState::Cancelled);
         }
+    }
+
+    #[test]
+    fn diagnostic_sanitizer_strips_ansi_urls_and_redacts_secrets() {
+        let raw = "\x1b[31mLogin error\x1b[0m at https://auth.example.test/authorize?code=SECRET-Q at token sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+        let cleaned = sanitize_login_diagnostic_message(raw).expect("sanitized");
+        assert!(!cleaned.contains('\x1b'));
+        assert!(!cleaned.contains("https://"));
+        assert!(!cleaned.contains("SECRET-Q"));
+        assert!(!cleaned.contains("sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"));
+        assert!(cleaned.contains("[url-omitted]"));
+        for bad in [
+            "Visit http://evil.example.test/login",
+            "Visit http://evil.com\\@127.0.0.1/login",
+            "Visit http://[::1]evil.com/login",
+            "cb=http://127.0.0.1/ok,next=http://evil.com/login",
+            "Visit http://127.0.0.1:8080@evil.com/login",
+            "Visit http://user@127.0.0.1/login",
+            "Visit http://127.0.0.1.evil.com/login",
+            "Visit http://127.0.0.1/cb?next=http://evil.com/login",
+        ] {
+            assert!(detect_untrusted_http_url(bad), "should reject: {bad}");
+        }
+        for ok in [
+            "Callback http://127.0.0.1:43210/cb",
+            "Callback http://localhost:8080/cb",
+            "Callback http://[::1]:43210/cb",
+            "Open https://auth.example.test/device",
+            "Callback (http://127.0.0.1:3000/callback).",
+        ] {
+            assert!(!detect_untrusted_http_url(ok), "should allow: {ok}");
+        }
+        let mut long_scan = OutputScanState::new();
+        let long_payload = format!("{} http://evil.com/login", "a".repeat(1200));
+        let (_, bad_during) = long_scan.push_bytes(long_payload.as_bytes());
+        let (_, bad_after, _) = long_scan.finish();
+        assert!(bad_during || bad_after, "long line bypass not caught");
+
+        let mut split_scan = OutputScanState::new();
+        let split_payload = format!("{} http://evil.com/login\n", "b".repeat(1018));
+        let (_, bad_split) = split_scan.push_bytes(split_payload.as_bytes());
+        assert!(bad_split, "boundary-spanning untrusted URL not caught");
+
+        assert_eq!(
+            extract_device_user_code_from_line("User code: ABCD-1234"),
+            Some("ABCD-1234".to_owned())
+        );
+        assert_eq!(
+            extract_device_user_code_from_line("code: ABCD-1234"),
+            Some("ABCD-1234".to_owned())
+        );
+        for diag in [
+            "code: https://example.test/?code=ABCD",
+            "code: sk-ant-api03-abcdefghijkl",
+            "error code: E1234",
+            "exit code: 1234",
+            "status code: 4010",
+            "reason code: auth_err",
+            "return code: 2001",
+            "opcode: ABCD-1234",
+        ] {
+            assert_eq!(
+                extract_device_user_code_from_line(diag),
+                None,
+                "false positive on: {diag}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_runner_captures_device_code_redacts_failures_and_reaps_untrusted_url() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-login-proc-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let secret = "sk-ant-api03-unitsecretvalue0123456789012345";
+
+        let script_ok = dir.join("fake-ok.sh");
+        std::fs::write(
+            &script_ok,
+            format!(
+                "#!/bin/sh\necho 'Open https://auth.example.test/device?tok={secret}'\necho 'User code: WXYZ-5678'\nsleep 0.3\nexit 0\n"
+            ),
+        )
+        .expect("write ok");
+        std::fs::set_permissions(&script_ok, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        let mgr = ProviderLoginSessionManager::new(
+            Arc::new(ProcessLoginRunner),
+            Duration::from_secs(10),
+            Duration::from_millis(200),
+            1_000,
+        );
+
+        let mut ctx = make_ctx("acc-proc-ok", "desktop_owner:local-human", 1, true);
+        ctx.spec.binary_name = script_ok.display().to_string();
+        ctx.spec.login_args.clear();
+        ctx.spec.cwd = dir.clone();
+
+        let started = mgr
+            .start_with_options(
+                ctx,
+                "req-proc-ok".to_owned(),
+                ProviderLoginStartOptions {
+                    generation_reader: None,
+                    before_new_spawn: None,
+                    verify_after_exit: Some(Box::new(|| {
+                        Box::pin(async {
+                            ProviderLoginVerificationResult {
+                                verified: true,
+                                verification_state: ProviderLoginVerificationState::Verified,
+                                reason_code: None,
+                                message: None,
+                            }
+                        })
+                    })),
+                },
+            )
+            .await
+            .expect("start ok");
+
+        let mut saw_code = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let final_ok = loop {
+            let st = mgr
+                .status(
+                    "acc-proc-ok",
+                    &started.attempt_id,
+                    "desktop_owner:local-human",
+                    1,
+                )
+                .await
+                .expect("status");
+            if st.device_user_code.as_deref() == Some("WXYZ-5678") {
+                saw_code = true;
+            }
+            let encoded = serde_json::to_string(&st).expect("encode");
+            assert!(!encoded.contains(secret));
+            assert!(!encoded.contains("https://auth.example.test"));
+            if st.state.is_terminal() {
+                break st;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for ok");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(saw_code);
+        assert_eq!(final_ok.state, ProviderLoginAttemptState::Succeeded);
+        assert_eq!(
+            final_ok.verification_state,
+            ProviderLoginVerificationState::Verified
+        );
+
+        let script_fail = dir.join("fake-fail.sh");
+        std::fs::write(
+            &script_fail,
+            format!("#!/bin/sh\necho 'auth failed token={secret}' >&2\nexit 1\n"),
+        )
+        .expect("write fail");
+        std::fs::set_permissions(&script_fail, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        let mut fail_ctx = make_ctx("acc-proc-fail", "desktop_owner:local-human", 1, true);
+        fail_ctx.spec.binary_name = script_fail.display().to_string();
+        fail_ctx.spec.login_args.clear();
+        fail_ctx.spec.cwd = dir.clone();
+
+        let started_fail = mgr
+            .start(fail_ctx, "req-proc-fail".to_owned(), None)
+            .await
+            .expect("start fail");
+        let final_fail = loop {
+            let st = mgr
+                .status(
+                    "acc-proc-fail",
+                    &started_fail.attempt_id,
+                    "desktop_owner:local-human",
+                    1,
+                )
+                .await
+                .expect("status");
+            if st.state.is_terminal() {
+                break st;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(final_fail.state, ProviderLoginAttemptState::Failed);
+        assert_eq!(final_fail.reason_code.as_deref(), Some("cli_exit_nonzero"));
+        let fail_msg = final_fail.message.unwrap_or_default();
+        assert!(!fail_msg.contains(secret), "leaked secret: {fail_msg}");
+
+        let pid_file = dir.join("bad.pid");
+        let script_bad_url = dir.join("fake-bad-url.sh");
+        std::fs::write(
+            &script_bad_url,
+            format!(
+                "#!/bin/sh\nsleep 30 &\nprintf '%s %s\\n' \"$$\" \"$!\" > '{}'\necho 'Visit http://insecure.example.test/login'\nwait\n",
+                pid_file.display()
+            ),
+        )
+        .expect("write bad url");
+        std::fs::set_permissions(&script_bad_url, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        let mut bad_ctx = make_ctx("acc-proc-bad", "desktop_owner:local-human", 1, true);
+        bad_ctx.spec.binary_name = script_bad_url.display().to_string();
+        bad_ctx.spec.login_args.clear();
+        bad_ctx.spec.cwd = dir.clone();
+
+        let started_bad = mgr
+            .start(bad_ctx, "req-proc-bad".to_owned(), None)
+            .await
+            .expect("start bad");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let final_bad = loop {
+            let st = mgr
+                .status(
+                    "acc-proc-bad",
+                    &started_bad.attempt_id,
+                    "desktop_owner:local-human",
+                    1,
+                )
+                .await
+                .expect("status");
+            if st.state.is_terminal() {
+                break st;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for bad url");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(final_bad.state, ProviderLoginAttemptState::Failed);
+        assert_eq!(
+            final_bad.reason_code.as_deref(),
+            Some("unrecognized_login_output")
+        );
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
+            let mut parts = raw_pid.split_whitespace();
+            if let (Some(pg), Some(sp)) = (
+                parts.next().and_then(|s| s.parse::<u32>().ok()),
+                parts.next().and_then(|s| s.parse::<u32>().ok()),
+            ) {
+                let reap_deadline = Instant::now() + Duration::from_secs(2);
+                while (crate::process_group::is_process_group_alive(pg)
+                    || crate::process_group::signal_process(sp, "0"))
+                    && Instant::now() < reap_deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                assert!(!crate::process_group::is_process_group_alive(pg));
+                assert!(!crate::process_group::signal_process(sp, "0"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
