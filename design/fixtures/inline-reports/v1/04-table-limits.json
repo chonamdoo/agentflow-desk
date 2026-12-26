@@ -1,0 +1,858 @@
+{
+  "fixtureId": "inline-report-04-table-limits",
+  "description": "최대 6열×12행, 96자 한글 셀 상한을 만족하며 A2UI 컴포넌트 예산(128)과 입력·컴파일 바이트 상한 안에 들어오는 표",
+  "input": {
+    "version": 1,
+    "title": "최대 크기 표 경계 검증",
+    "source": "6열×12행 한글 셀 상한 테스트 데이터",
+    "asOf": "2026-12-26T10:10:00+09:00",
+    "table": {
+      "columns": [
+        "구분명",
+        "대상영역",
+        "이전수치",
+        "현재수치",
+        "변화요약",
+        "비고설명"
+      ],
+      "rows": [
+        [
+          "항목01",
+          "영역01",
+          "100 ms",
+          "80 ms",
+          "-20 ms",
+          "한글긴문자열검증용샘플데이터입니다좁은화면에서표내부스크롤과행배치가정상작동하는지확인하는문장으로정확히구십육글자에맞추어길이상한경계를검증하도록작성한예시텍스트입니다다람쥐헌쳇바퀴타고파가나"
+        ],
+        [
+          "항목02",
+          "영역02",
+          "110 ms",
+          "88 ms",
+          "-22 ms",
+          "세부 설명 02: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+        ],
+        [
+          "항목03",
+          "영역03",
+          "120 ms",
+          "96 ms",
+          "-24 ms",
+          "세부 설명 03: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+        ],
+        [
+          "항목04",
+          "영역04",
+          "130 ms",
+          "104 ms",
+          "-26 ms",
+          "세부 설명 04: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+        ],
+        [
+          "항목05",
+          "영역05",
+          "140 ms",
+          "112 ms",
+          "-28 ms",
+          "세부 설명 05: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+        ],
+        [
+          "항목06",
+          "영역06",
+          "150 ms",
+          "120 ms",
+          "-30 ms",
+          "세부 설명 06: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+        ],
+        [
+          "항목07",
+          "영역07",
+          "160 ms",
+          "128 ms",
+          "-32 ms",
+          "세부 설명 07: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+        ],
+        [
+          "항목08",
+          "영역08",
+          "170 ms",
+          "136 ms",
+          "-34 ms",
+          "세부 설명 08: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+        ],
+        [
+          "항목09",
+          "영역09",
+          "180 ms",
+          "144 ms",
+          "-36 ms",
+          "세부 설명 09: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+        ],
+        [
+          "항목10",
+          "영역10",
+          "190 ms",
+          "152 ms",
+          "-38 ms",
+          "세부 설명 10: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+        ],
+        [
+          "항목11",
+          "영역11",
+          "200 ms",
+          "160 ms",
+          "-40 ms",
+          "세부 설명 11: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+        ],
+        [
+          "항목12",
+          "영역12",
+          "210 ms",
+          "168 ms",
+          "-42 ms",
+          "세부 설명 12: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+        ]
+      ]
+    }
+  },
+  "mcpResponse": {
+    "schema": "afdesk.inline-report/1",
+    "ok": true,
+    "error": null,
+    "data": {
+      "state": "staged",
+      "sectionCount": 1
+    }
+  },
+  "wire": {
+    "kind": "assistant_message",
+    "itemId": "item-rep-004",
+    "text": "최대 6열 12행 표와 96자 한글 셀이 본문 가로 넘침 없이 표시되는지 검증합니다.",
+    "genuiBlocks": [
+      {
+        "blockId": "item-rep-004:0",
+        "fenceIndex": 0,
+        "presentation": "report.v1",
+        "block": {
+          "kind": "table",
+          "title": "최대 크기 표 경계 검증",
+          "columns": [
+            "구분명",
+            "대상영역",
+            "이전수치",
+            "현재수치",
+            "변화요약",
+            "비고설명"
+          ],
+          "rows": [
+            [
+              "항목01",
+              "영역01",
+              "100 ms",
+              "80 ms",
+              "-20 ms",
+              "한글긴문자열검증용샘플데이터입니다좁은화면에서표내부스크롤과행배치가정상작동하는지확인하는문장으로정확히구십육글자에맞추어길이상한경계를검증하도록작성한예시텍스트입니다다람쥐헌쳇바퀴타고파가나"
+            ],
+            [
+              "항목02",
+              "영역02",
+              "110 ms",
+              "88 ms",
+              "-22 ms",
+              "세부 설명 02: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            ],
+            [
+              "항목03",
+              "영역03",
+              "120 ms",
+              "96 ms",
+              "-24 ms",
+              "세부 설명 03: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            ],
+            [
+              "항목04",
+              "영역04",
+              "130 ms",
+              "104 ms",
+              "-26 ms",
+              "세부 설명 04: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            ],
+            [
+              "항목05",
+              "영역05",
+              "140 ms",
+              "112 ms",
+              "-28 ms",
+              "세부 설명 05: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            ],
+            [
+              "항목06",
+              "영역06",
+              "150 ms",
+              "120 ms",
+              "-30 ms",
+              "세부 설명 06: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            ],
+            [
+              "항목07",
+              "영역07",
+              "160 ms",
+              "128 ms",
+              "-32 ms",
+              "세부 설명 07: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            ],
+            [
+              "항목08",
+              "영역08",
+              "170 ms",
+              "136 ms",
+              "-34 ms",
+              "세부 설명 08: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            ],
+            [
+              "항목09",
+              "영역09",
+              "180 ms",
+              "144 ms",
+              "-36 ms",
+              "세부 설명 09: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            ],
+            [
+              "항목10",
+              "영역10",
+              "190 ms",
+              "152 ms",
+              "-38 ms",
+              "세부 설명 10: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            ],
+            [
+              "항목11",
+              "영역11",
+              "200 ms",
+              "160 ms",
+              "-40 ms",
+              "세부 설명 11: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            ],
+            [
+              "항목12",
+              "영역12",
+              "210 ms",
+              "168 ms",
+              "-42 ms",
+              "세부 설명 12: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            ]
+          ]
+        },
+        "a2ui": {
+          "version": "1.0",
+          "surfaceId": "item-rep-004:0",
+          "catalogId": "agentflow.a2ui.v1",
+          "root": "root",
+          "components": [
+            {
+              "id": "root",
+              "component": "Card",
+              "child": "af_table_col"
+            },
+            {
+              "id": "af_table_col",
+              "component": "Column",
+              "children": [
+                "af_table_title",
+                "af_header_row",
+                "af_table_sep",
+                "af_data_row_0",
+                "af_data_row_1",
+                "af_data_row_2",
+                "af_data_row_3",
+                "af_data_row_4",
+                "af_data_row_5",
+                "af_data_row_6",
+                "af_data_row_7",
+                "af_data_row_8",
+                "af_data_row_9",
+                "af_data_row_10",
+                "af_data_row_11"
+              ]
+            },
+            {
+              "id": "af_table_title",
+              "component": "Text",
+              "text": {
+                "@path": "/title"
+              }
+            },
+            {
+              "id": "af_hdr_0",
+              "component": "Text",
+              "text": "구분명"
+            },
+            {
+              "id": "af_hdr_1",
+              "component": "Text",
+              "text": "대상영역"
+            },
+            {
+              "id": "af_hdr_2",
+              "component": "Text",
+              "text": "이전수치"
+            },
+            {
+              "id": "af_hdr_3",
+              "component": "Text",
+              "text": "현재수치"
+            },
+            {
+              "id": "af_hdr_4",
+              "component": "Text",
+              "text": "변화요약"
+            },
+            {
+              "id": "af_hdr_5",
+              "component": "Text",
+              "text": "비고설명"
+            },
+            {
+              "id": "af_header_row",
+              "component": "Row",
+              "children": [
+                "af_hdr_0",
+                "af_hdr_1",
+                "af_hdr_2",
+                "af_hdr_3",
+                "af_hdr_4",
+                "af_hdr_5"
+              ]
+            },
+            {
+              "id": "af_table_sep",
+              "component": "Divider"
+            },
+            {
+              "id": "af_cell_0_0",
+              "component": "Text",
+              "text": "항목01"
+            },
+            {
+              "id": "af_cell_0_1",
+              "component": "Text",
+              "text": "영역01"
+            },
+            {
+              "id": "af_cell_0_2",
+              "component": "Text",
+              "text": "100 ms"
+            },
+            {
+              "id": "af_cell_0_3",
+              "component": "Text",
+              "text": "80 ms"
+            },
+            {
+              "id": "af_cell_0_4",
+              "component": "Text",
+              "text": "-20 ms"
+            },
+            {
+              "id": "af_cell_0_5",
+              "component": "Text",
+              "text": "한글긴문자열검증용샘플데이터입니다좁은화면에서표내부스크롤과행배치가정상작동하는지확인하는문장으로정확히구십육글자에맞추어길이상한경계를검증하도록작성한예시텍스트입니다다람쥐헌쳇바퀴타고파가나"
+            },
+            {
+              "id": "af_data_row_0",
+              "component": "Row",
+              "children": [
+                "af_cell_0_0",
+                "af_cell_0_1",
+                "af_cell_0_2",
+                "af_cell_0_3",
+                "af_cell_0_4",
+                "af_cell_0_5"
+              ]
+            },
+            {
+              "id": "af_cell_1_0",
+              "component": "Text",
+              "text": "항목02"
+            },
+            {
+              "id": "af_cell_1_1",
+              "component": "Text",
+              "text": "영역02"
+            },
+            {
+              "id": "af_cell_1_2",
+              "component": "Text",
+              "text": "110 ms"
+            },
+            {
+              "id": "af_cell_1_3",
+              "component": "Text",
+              "text": "88 ms"
+            },
+            {
+              "id": "af_cell_1_4",
+              "component": "Text",
+              "text": "-22 ms"
+            },
+            {
+              "id": "af_cell_1_5",
+              "component": "Text",
+              "text": "세부 설명 02: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            },
+            {
+              "id": "af_data_row_1",
+              "component": "Row",
+              "children": [
+                "af_cell_1_0",
+                "af_cell_1_1",
+                "af_cell_1_2",
+                "af_cell_1_3",
+                "af_cell_1_4",
+                "af_cell_1_5"
+              ]
+            },
+            {
+              "id": "af_cell_2_0",
+              "component": "Text",
+              "text": "항목03"
+            },
+            {
+              "id": "af_cell_2_1",
+              "component": "Text",
+              "text": "영역03"
+            },
+            {
+              "id": "af_cell_2_2",
+              "component": "Text",
+              "text": "120 ms"
+            },
+            {
+              "id": "af_cell_2_3",
+              "component": "Text",
+              "text": "96 ms"
+            },
+            {
+              "id": "af_cell_2_4",
+              "component": "Text",
+              "text": "-24 ms"
+            },
+            {
+              "id": "af_cell_2_5",
+              "component": "Text",
+              "text": "세부 설명 03: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            },
+            {
+              "id": "af_data_row_2",
+              "component": "Row",
+              "children": [
+                "af_cell_2_0",
+                "af_cell_2_1",
+                "af_cell_2_2",
+                "af_cell_2_3",
+                "af_cell_2_4",
+                "af_cell_2_5"
+              ]
+            },
+            {
+              "id": "af_cell_3_0",
+              "component": "Text",
+              "text": "항목04"
+            },
+            {
+              "id": "af_cell_3_1",
+              "component": "Text",
+              "text": "영역04"
+            },
+            {
+              "id": "af_cell_3_2",
+              "component": "Text",
+              "text": "130 ms"
+            },
+            {
+              "id": "af_cell_3_3",
+              "component": "Text",
+              "text": "104 ms"
+            },
+            {
+              "id": "af_cell_3_4",
+              "component": "Text",
+              "text": "-26 ms"
+            },
+            {
+              "id": "af_cell_3_5",
+              "component": "Text",
+              "text": "세부 설명 04: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            },
+            {
+              "id": "af_data_row_3",
+              "component": "Row",
+              "children": [
+                "af_cell_3_0",
+                "af_cell_3_1",
+                "af_cell_3_2",
+                "af_cell_3_3",
+                "af_cell_3_4",
+                "af_cell_3_5"
+              ]
+            },
+            {
+              "id": "af_cell_4_0",
+              "component": "Text",
+              "text": "항목05"
+            },
+            {
+              "id": "af_cell_4_1",
+              "component": "Text",
+              "text": "영역05"
+            },
+            {
+              "id": "af_cell_4_2",
+              "component": "Text",
+              "text": "140 ms"
+            },
+            {
+              "id": "af_cell_4_3",
+              "component": "Text",
+              "text": "112 ms"
+            },
+            {
+              "id": "af_cell_4_4",
+              "component": "Text",
+              "text": "-28 ms"
+            },
+            {
+              "id": "af_cell_4_5",
+              "component": "Text",
+              "text": "세부 설명 05: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            },
+            {
+              "id": "af_data_row_4",
+              "component": "Row",
+              "children": [
+                "af_cell_4_0",
+                "af_cell_4_1",
+                "af_cell_4_2",
+                "af_cell_4_3",
+                "af_cell_4_4",
+                "af_cell_4_5"
+              ]
+            },
+            {
+              "id": "af_cell_5_0",
+              "component": "Text",
+              "text": "항목06"
+            },
+            {
+              "id": "af_cell_5_1",
+              "component": "Text",
+              "text": "영역06"
+            },
+            {
+              "id": "af_cell_5_2",
+              "component": "Text",
+              "text": "150 ms"
+            },
+            {
+              "id": "af_cell_5_3",
+              "component": "Text",
+              "text": "120 ms"
+            },
+            {
+              "id": "af_cell_5_4",
+              "component": "Text",
+              "text": "-30 ms"
+            },
+            {
+              "id": "af_cell_5_5",
+              "component": "Text",
+              "text": "세부 설명 06: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            },
+            {
+              "id": "af_data_row_5",
+              "component": "Row",
+              "children": [
+                "af_cell_5_0",
+                "af_cell_5_1",
+                "af_cell_5_2",
+                "af_cell_5_3",
+                "af_cell_5_4",
+                "af_cell_5_5"
+              ]
+            },
+            {
+              "id": "af_cell_6_0",
+              "component": "Text",
+              "text": "항목07"
+            },
+            {
+              "id": "af_cell_6_1",
+              "component": "Text",
+              "text": "영역07"
+            },
+            {
+              "id": "af_cell_6_2",
+              "component": "Text",
+              "text": "160 ms"
+            },
+            {
+              "id": "af_cell_6_3",
+              "component": "Text",
+              "text": "128 ms"
+            },
+            {
+              "id": "af_cell_6_4",
+              "component": "Text",
+              "text": "-32 ms"
+            },
+            {
+              "id": "af_cell_6_5",
+              "component": "Text",
+              "text": "세부 설명 07: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            },
+            {
+              "id": "af_data_row_6",
+              "component": "Row",
+              "children": [
+                "af_cell_6_0",
+                "af_cell_6_1",
+                "af_cell_6_2",
+                "af_cell_6_3",
+                "af_cell_6_4",
+                "af_cell_6_5"
+              ]
+            },
+            {
+              "id": "af_cell_7_0",
+              "component": "Text",
+              "text": "항목08"
+            },
+            {
+              "id": "af_cell_7_1",
+              "component": "Text",
+              "text": "영역08"
+            },
+            {
+              "id": "af_cell_7_2",
+              "component": "Text",
+              "text": "170 ms"
+            },
+            {
+              "id": "af_cell_7_3",
+              "component": "Text",
+              "text": "136 ms"
+            },
+            {
+              "id": "af_cell_7_4",
+              "component": "Text",
+              "text": "-34 ms"
+            },
+            {
+              "id": "af_cell_7_5",
+              "component": "Text",
+              "text": "세부 설명 08: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            },
+            {
+              "id": "af_data_row_7",
+              "component": "Row",
+              "children": [
+                "af_cell_7_0",
+                "af_cell_7_1",
+                "af_cell_7_2",
+                "af_cell_7_3",
+                "af_cell_7_4",
+                "af_cell_7_5"
+              ]
+            },
+            {
+              "id": "af_cell_8_0",
+              "component": "Text",
+              "text": "항목09"
+            },
+            {
+              "id": "af_cell_8_1",
+              "component": "Text",
+              "text": "영역09"
+            },
+            {
+              "id": "af_cell_8_2",
+              "component": "Text",
+              "text": "180 ms"
+            },
+            {
+              "id": "af_cell_8_3",
+              "component": "Text",
+              "text": "144 ms"
+            },
+            {
+              "id": "af_cell_8_4",
+              "component": "Text",
+              "text": "-36 ms"
+            },
+            {
+              "id": "af_cell_8_5",
+              "component": "Text",
+              "text": "세부 설명 09: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            },
+            {
+              "id": "af_data_row_8",
+              "component": "Row",
+              "children": [
+                "af_cell_8_0",
+                "af_cell_8_1",
+                "af_cell_8_2",
+                "af_cell_8_3",
+                "af_cell_8_4",
+                "af_cell_8_5"
+              ]
+            },
+            {
+              "id": "af_cell_9_0",
+              "component": "Text",
+              "text": "항목10"
+            },
+            {
+              "id": "af_cell_9_1",
+              "component": "Text",
+              "text": "영역10"
+            },
+            {
+              "id": "af_cell_9_2",
+              "component": "Text",
+              "text": "190 ms"
+            },
+            {
+              "id": "af_cell_9_3",
+              "component": "Text",
+              "text": "152 ms"
+            },
+            {
+              "id": "af_cell_9_4",
+              "component": "Text",
+              "text": "-38 ms"
+            },
+            {
+              "id": "af_cell_9_5",
+              "component": "Text",
+              "text": "세부 설명 10: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            },
+            {
+              "id": "af_data_row_9",
+              "component": "Row",
+              "children": [
+                "af_cell_9_0",
+                "af_cell_9_1",
+                "af_cell_9_2",
+                "af_cell_9_3",
+                "af_cell_9_4",
+                "af_cell_9_5"
+              ]
+            },
+            {
+              "id": "af_cell_10_0",
+              "component": "Text",
+              "text": "항목11"
+            },
+            {
+              "id": "af_cell_10_1",
+              "component": "Text",
+              "text": "영역11"
+            },
+            {
+              "id": "af_cell_10_2",
+              "component": "Text",
+              "text": "200 ms"
+            },
+            {
+              "id": "af_cell_10_3",
+              "component": "Text",
+              "text": "160 ms"
+            },
+            {
+              "id": "af_cell_10_4",
+              "component": "Text",
+              "text": "-40 ms"
+            },
+            {
+              "id": "af_cell_10_5",
+              "component": "Text",
+              "text": "세부 설명 11: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            },
+            {
+              "id": "af_data_row_10",
+              "component": "Row",
+              "children": [
+                "af_cell_10_0",
+                "af_cell_10_1",
+                "af_cell_10_2",
+                "af_cell_10_3",
+                "af_cell_10_4",
+                "af_cell_10_5"
+              ]
+            },
+            {
+              "id": "af_cell_11_0",
+              "component": "Text",
+              "text": "항목12"
+            },
+            {
+              "id": "af_cell_11_1",
+              "component": "Text",
+              "text": "영역12"
+            },
+            {
+              "id": "af_cell_11_2",
+              "component": "Text",
+              "text": "210 ms"
+            },
+            {
+              "id": "af_cell_11_3",
+              "component": "Text",
+              "text": "168 ms"
+            },
+            {
+              "id": "af_cell_11_4",
+              "component": "Text",
+              "text": "-42 ms"
+            },
+            {
+              "id": "af_cell_11_5",
+              "component": "Text",
+              "text": "세부 설명 12: 좁은 폭(320~390px)에서 줄바꿈과 표 내부 스크롤 동작을 검증하는 한글 문구"
+            },
+            {
+              "id": "af_data_row_11",
+              "component": "Row",
+              "children": [
+                "af_cell_11_0",
+                "af_cell_11_1",
+                "af_cell_11_2",
+                "af_cell_11_3",
+                "af_cell_11_4",
+                "af_cell_11_5"
+              ]
+            }
+          ],
+          "dataModel": {
+            "title": "최대 크기 표 경계 검증",
+            "report": {
+              "role": "table",
+              "source": "6열×12행 한글 셀 상한 테스트 데이터",
+              "asOf": "2026-12-26T10:10:00+09:00"
+            }
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "columnCount": 6,
+    "rowCount": 12,
+    "maxCellChars": 96,
+    "componentCount": 95,
+    "inputBytes": 2566,
+    "compiledBytes": 11694,
+    "narrowViewportScrollOrReflow": true,
+    "bodyHorizontalOverflow": false
+  }
+}

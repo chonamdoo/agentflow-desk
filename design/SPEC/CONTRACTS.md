@@ -693,6 +693,8 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 - **저절로 나가는 줄 선 말의 권한 (`#3409`).** 저절로 나가는 줄 선 말은 그 말의 대기 권한 기록으로만 돈다. 기록이 없으면(멈추기·긴급 정지·정책 중단 등으로 지워진 뒤) 따로 남긴 보낸 사람 기록을 쓰지 않고 가장 좁은 권한으로 돈다(`ElevationGrant::Absent`, 지켜보는 사람 없음). 승인을 묻는 대화에서도 승인 요청 없이 거절될 수 있다. `지금 보내기`는 보낸 쪽과 누른 쪽 가운데 좁은 쪽 권한으로 돈다.
 
+- **인라인 시각 보고서(`report.v1`, D17 S0, §37 제5~6항).** `render_report` MCP 도구가 검증·컴파일한 보고서는 열린 턴의 임시 저장소에 보관되는 `assistant_message` 부속 `genuiBlocks[]`(`presentation: "report.v1"`)다. 턴이 성공하면 최종 본문과 같은 트랜잭션에 원자적으로 저장하고 `agent.item.completed`로 전달한다. 턴이 취소·실패·재시도되거나 계정이 바뀌면 해당 시도의 임시 보고서를 즉시 폐기한다. 도구 성공 응답(`state: "staged"`)은 검증과 임시 보관 성공만 뜻하며 DB 저장 완료나 화면 표시를 보장하지 않는다.
+
 ---
 
 ### 7.5 같은 동작 — "Codex 앱과 Codex CLI처럼" (요구 2의 정의)
@@ -724,6 +726,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 | `desk-skills` (옵트인 `--listen-local`) | 루프백 IP 리터럴의 `<포트>`만(비루프백 거절) | Desk 동기화기(`af-skills-sync`) | bearer 토큰: 서버는 `DESK_SKILLS_TOKEN`, 동기화기는 `<home>/skills-sync.json`의 `tokenEnv`가 가리키는 환경 변수. `Host` 루프백, `Origin` 거절, `MCP-Protocol-Version: 2026-07-28`·`Mcp-Method`·`Mcp-Name` 대조 | `server/discover`, `skills/list`, `skills/get`, `resources/read`, `resources/list`, `ping`(읽기 전용) | QA 조회·실행, 게시·삭제, Desk DB, 봇 토큰, 그 밖의 모든 메서드 |
 | `af_skills` (`af skill mcp --pin-manifest`, stdio) | 자식 프로세스 stdio 전용(네트워크 바인딩 0) | Desk 대화형 세션(`Session`)·봇(`Bot`) 프로바이더(`claude`, `codex`, `agy`) | `tools.lock.json`/`AF_BIN` 잠금 `af` + 턴별 `0600` 핀 매니페스트 SHA-256 검증(`O_NOFOLLOW`). `AF_B_OFF=1`·`AfWorker`·`NoTools`·`UnattendedReject`·`af` 부재/구버전/변조 시 미첨부 및 전체 본문 폴백; `AFDESK_B_OFF=1` 시 미첨부 및 세션 선제 자동 스킬 덤프(`#352 F2`) 함께 비활성화(`0 B`, 봇 기존 지시문은 유지) | `skills_list`, `skills_get` (읽기 전용; 필수 스킬은 프롬프트 전체 인라인 유지) | 원장/파일 쓰기, 네트워크, 호스트 스킬 폴더 접근, `AfWorker` 런 번들 우회 |
 | `afdesk_lsp` (외부 LSP 읽기 전용 브리지, §36, `#1015`) | 자식 프로세스 stdio 또는 턴 결속 루프백 전용(외부 네트워크 바인딩 0; `ssh-attach`·모바일 비노출) | Desk 단일 에이전트 세션 프로바이더(`claude`, `codex`, `agy`); 1차 `AfWorker` 미첨부 | 세션 `(project_id, canonical_worktree_root)` 강제 결속, 보호 경로(`.git`/`.agent-flow`/자격증명)·심볼릭 탈출 차단. `AFDESK_B_OFF=1`·`AFDESK_LSP_OFF=1`·`NoTools`·`UnattendedReject`·`estop=1` 시 미첨부·즉시 거절 | 읽기 전용 LSP 질의(정의·참조·호버·진단·심볼 조회) | 파일 쓰기(`workspace/applyEdit`·rename)·명령 실행·무인 설치·원격 노출·`af` 원장 간섭·모델 출력 카드 기반 설치 |
+| `afdesk_report` (턴 결속 인라인 보고서 MCP, §37 제5~6항, D17 S0) | 턴 결속 루프백(`127.0.0.1:<포트>`) 전용(외부 네트워크·`ssh-attach`·모바일 비노출) | 사용자가 직접 시작한 일반·프로젝트 세션의 프로바이더(`claude`, `codex`, `agy`). `NoTools`·`UnattendedReject`·`AfWorker`·자동화 턴은 미첨부 | 기존 `mcp_http` 규칙: 단일 루프백 `Host`, `Origin` 거절, 턴별 bearer 토큰, 열린 턴 `(session_id, turn_id, attempt_id)` 서버 결속 | `render_report` (`version: 1`, `local_write(true)`, 턴당 성공 1회·검증 실패 후 수정 1회; 임시 보고서 보관) | 외부 네트워크, 파일 읽기·쓰기, 다른 세션 지정, `bot_approvals` 생성, `af` 원장·실행 상태 변경 |
 
 - **개인 OAuth 복귀(#2031).** 로컬 설치 소유자가 개인 연결 로그인을 시작한 동안에만 별도 `127.0.0.1:0` 수신기를 연다. 서버가 정한 포트와 경로에 도착한 GET에서 정확한 Host, 단 하나의 상태값과 코드, 유효 기한을 확인한다. Host와 상태값을 모두 확인한 오류·취소, 기한 만료, 첫 유효 응답 뒤에만 닫는다. 잘못된 오류·취소는 거절하고 계속 기다린다. 쿠키, 설치 토큰, API, 정적 파일은 제공하지 않는다. 코드를 화면·로그·URL 재전송에 남기지 않는다. 기존 Desk 리스너와 원격 세션에는 인증 예외를 추가하지 않는다. 복귀 수신만으로 계정을 연결하지 않는다.
 - **개인 계정(#1999).** §26.10의 기기 조회는 연결된 소유자와 `mobile:standard`의 명시적 동의 범위로 제한한다. 이 절의 기존 거절 경로와 설치 토큰 경계를 유지한다. 모바일과 원격 브라우저에는 인증 화면의 제어권을 넘기지 않는다.
@@ -1653,6 +1656,7 @@ gates:
 - **샌드박스·저장소 비접촉 경계.** Desk 봇 런타임과 봇 샌드박스(Tier 1/2)는 `.agent-flow/`에 쓰기 파일 디스크립터를 열지 않으며, `af`가 관리하는 저장소 작업 트리를 봇 워크스페이스(`<home>/bots/<bot_id>/workspace`)에 쓰기 가능으로 마운트하지 않는다. 봇 샌드박스 안에서는 `af`/`afx` 실행 파일 호출을 금지한다.
 - **비코딩 봇 산출물 영수증(`deliverable.sealed` / `SEALED`).** 리서치·브라우저·스튜디오·인박스·캘린더·재무·운영 등 비코딩 봇 작업(`bot_runs.domain`, 코딩 값 금지)은 서버 DB(`<home>/agentflow.db`, 레거시 명칭 `desk.db`)의 `bot_runs`·`bot_run_events`·`bot_run_steps`·`bot_deliverables`에 기록된다. `bot_run_events`의 신규 정본 기록은 `<home>/agentflow.db` 전용 `bot.*`/`deliverable.*` 이름 공간을 쓰며(`af` 원장 `run.*`과 섞이지 않음), 해시 체인의 정본 계산식은 5-튜플 `SHA-256(UTF-8(JSON.stringify([prevSha256, seq, type, payloadJson, at])))`다. 컷오버 이전 과거 행인 TS `run.state_changed`(TS 5-튜플 해시)와 Rust `run.started`(`server-rs` `write_bots.rs`가 기록한 `seq=1`·`prev_sha256=GENESIS_EVENT_SHA256` payload-only `SHA-256(UTF-8(payloadJson))` 해시)는 기존 행을 재작성하지 않고 **읽기 전용 하위 호환**으로 검증·조회한다. 비코딩 산출물의 완료 영수증 정본 이벤트는 **`deliverable.sealed`**(영수증 상태 **`SEALED`**; 초기 초안의 `receipt.sealed`와 동일 개념이며 정본 명칭을 `deliverable.sealed`로 통일한다)뿐이며, 모델의 완료 문장은 상태 전이 입력이 아니다.
 - **비교차 투영 금지.** `deliverable.sealed` / `SEALED` 및 `bot_runs.state = 'DONE'`은 비코딩 Desk 도메인 전용 영수증이며, 결코 `af` 게이트 입력·`af` 원장 레코드·코딩 카드의 `DONE`/`READY_TO_MERGE`로 투영될 수 없다.
+- **인라인 시각 보고서 비간섭 (`report.v1`, D17 S0, §37 제5~6항).** `render_report`가 만든 보고서의 수치·비교 막대·진행률(`100%` 포함)은 참고용 표시 정보다. 보고서 값은 실행 상태, `af` 원장, `run.done` 완료 판정, 병합 가능 상태(`READY_TO_MERGE`), 승인 상태를 바꾸지 않는다.
 - **지속 대화 메시지·L0 행동 단위 게이팅·다중 프로젝트 봇 경계 (`ADR-0005` `DC1`–`DC3`).**
   - **대화 vs 산출물(`DC1`):** 평문 응답은 `<home>/agentflow.db`의 지속 대화 메시지로 종결하며 `bot_run`, 산출물 행, `deliverable.sealed`를 생성하지 않는다(`required = 0` 가짜 보고서도 금지). 기존 세션 기록은 참조로 재사용하고 코딩 상태·승인 답·완료의 사본을 두지 않는다.
   - **L0 행동 단위 게이팅(`DC2`):** L0는 모델 호출 전체를 차단하지 않는다. 활성 봇의 일반 대화와 허용된 읽기는 가능하며, 호스트는 제안된 도구 호출마다 닫힌 `ActionClass`와 현재 정책을 적용한다. 팩 설치 불변식(`L0`, 미바인딩, 활성 기능 0, 루틴 일시정지, `scriptsInert: true`, 내장 검증 스킬 한정 자동 핀, 스타터 자동 제출 금지)은 보존한다.
@@ -2031,6 +2035,8 @@ gates:
 
 세부(정규화 순서, 승인된 §5 상한 표, 렌더링, 시험, 삼각검증 트리거·Unship 조건)는 `design/SPEC/notes/evidence-decision-cards.md`에 있다.
 
+- **인라인 시각 보고서 독립성 (`report.v1`, D17 S0, §37 제5~6항).** `presentation: "report.v1"` 블록은 읽기 전용 표시물이다. 결정 카드 근거 검증(`file_line`, `conversation_ref`, `triangulation`, `decision_card_metrics`)의 대상이 아니며, `bot_approvals` 생성이나 `af` 상태 변경을 일으키지 않는다. MVP에서는 같은 답변에 결정 카드와 섞지 않는다.
+
 ### 26.9 방 메시지 발신자와 소유자 자동 실행 (#1743)
 
 [발신자 모델](../model/room_sender.md)의 `Normalize`를 적용한다. 구형 앱의 발신자 표시가 잘못돼도 권한 있는 작성자의 정상 메시지는 보존한다.
@@ -2272,6 +2278,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **고객 프로젝트 완료 검사 표지 (`#2525`, `ADR-0038`, §51.8, `NotBuilt == 0` 래칫 준수).** `sessions.completion_checks`(`CapabilityId::SessionsCompletionChecks`)를 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 정적 라우트 게이트는 `GET`/`PUT /api/projects/*/completion-checks`다(`DELETE /api/projects/*/completion-checks`는 표지가 `disabled`일 때도 소유자가 기존 승인을 철회할 수 있도록 게이트 예외다). `#2526` 서버 구현과 네 앱(`#2547`–`#2550`) 결과 표시 검증이 끝날 때까지 `disabled`를 유지한다. `capabilities.schema`는 `1`을 유지한다.
 - **배포 뒤 감시 표지 (`#2566`, §52.5, `NotBuilt == 0` 래칫 준수).** `factory.regression_watch`(`CapabilityId::FactoryRegressionWatch`)를 `#2568`이 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다. 새 라우트가 없으므로 정적 라우트 게이트는 없다. `limits`를 저장하는 두 경로의 핸들러가 `postMergeWatch.enabled: true`일 때만 이 표지를 본다. 여는 조건은 §52.5를 따른다. `capabilities.schema`는 `1`을 유지한다.
 - **PM 작업 세션 표지 (`#2631`, §54.8, `NotBuilt == 0` 래칫 준수).** `sessions.pm_work_tasks`(`CapabilityId::SessionsPmWorkTasks`)를 등록한다. 설정 `sessions.pmWorkTasks`(§50.1)가 `true`일 때만 `available`이다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다. 정적 라우트 게이트는 `/api/sessions/*/work-tasks`와 그 아래다. 꺼져 있으면 `plan_slices`의 새 필드를 거절하고 작업 세션의 새 턴은 0회다. 화면 네 곳의 연결을 확인하기 전에는 기본값을 바꾸지 않는다. `capabilities.schema`는 `1`을 유지한다.
+- **인라인 시각 보고서 표지 (D17 S0, §37 제5~6항, `NotBuilt == 0` 래칫 준수).** `sessions.inline_reports`(`CapabilityId::SessionsInlineReports`)를 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 새 HTTP 라우트가 없으므로 `routes: []`다. `afdesk_report` MCP 연결과 `render_report` 호출만 이 표지로 게이트한다. 꺼져 있어도 이미 DB에 저장된 `report.v1` 기록의 읽기 전용 표시와 재생은 막지 않는다. 같은 실제 서버로 Web·Mac GPUI·Android·iOS 4앱 통합 검증을 통과한 뒤에만 `available`로 연다. `capabilities.schema`는 `1`을 유지한다.
 
 ### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].models[]`, ADR-0013 §2.2)
 
@@ -2880,6 +2887,33 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
    - `surfaceTrust: "host_trusted"` 같은 페이로드 데이터 필드만 보고 신뢰·권한을 판정하지 않는다.
    - `#1018`(LS3 설치 제안) 등 권한·설치·기억 변경 동작이 연결된 카드는 ① **서버 내부의 실제 발급 주체(호스트 고정 Express 템플릿 경로 vs 모델 출력 경로 분리)**와 ② **서버 DB에 보관된 독립 승인 상태(소유자·호스트·루트·정책 세대·배포물 SHA-256·만료형 일회 CAS)**를 별도로 대조해 판정한다.
    - 모델 출력, 위조 페이로드, `mobile:readonly`는 설치·승인·권한 변경 **0건**(부작용 0건)으로 차단한다.
+5. **인라인 시각 보고서(`render_report` · `report.v1`) 스키마·컴파일·표시 계약 (D17 S0).**
+   - **MCP 도구와 수명 주기.** 로컬 루프백 서버 `afdesk_report`(§7.6)는 도구 `render_report` 1개만 제공한다. 입력 버전은 `version: 1`, 출력 스키마 ID는 `afdesk.inline-report/1`, MCP annotation은 `local_write(true)`다. 세션·턴·실행 시도는 서버가 현재 턴에 결속한다. 턴 상태는 `Pending → Open → Staged → Committed | Discarded`이며 `Open` 상태에서만 호출을 받는다. 성공 1회와 검증 실패 후 수정 1회만 허용한다. 같은 입력 재호출은 기존 성공 응답을 반환하고, 다른 입력 재호출은 `report_already_staged`로 거절한다. 취소·실패·계정 전환·재시도 시 임시 보고서를 폐기한다.
+   - **공통 응답 봉투.** `structuredContent`와 `content[0].text`에 동일한 `{schema, ok, error, data}` JSON을 반환한다. 성공은 `{"schema":"afdesk.inline-report/1","ok":true,"error":null,"data":{"state":"staged","sectionCount":N}}`, 실패는 `{"schema":"afdesk.inline-report/1","ok":false,"error":{"code":"...","message":"..."},"data":null}`이다. 오류 메시지에는 원본 비밀정보나 전체 입력을 넣지 않는다.
+   - **입력 상한(`additionalProperties: false`).** 내부 MCP 계약의 제한된 JSON Schema 키워드만 쓰고 교차 필드·날짜 검증은 Rust에서 수행한다(`oneOf`, `$ref`, `pattern`, `format` 비의존).
+     - `version`: 정수 `1` 고정.
+     - `title`: 필수 문자열, 1~80자.
+     - `source`: 필수 문자열, 1~120자. 에이전트가 제공한 일반 텍스트 설명이며 서버 검증 배지를 붙이지 않는다.
+     - `asOf`: 선택 문자열, RFC 3339, 최대 35자(변동 수치는 필수). 앱이 원본을 보존한 채 현지화해 표시한다.
+     - `kpis`: 선택 배열, 1~4개. 각 항목 `label`(1~40자), `value`(유한수, 절댓값 1조 이하), `unit`(1~16자), 선택 `baseline`(`value`와 동일 범위).
+     - `comparison`: 선택 객체. `title`(1~80자), `unit`(1~16자, 단일 단위), `items`(2~8개; `label` 1~40자 중복 금지, `value` 0~1조).
+     - `progress`: 선택 배열, 1~6개. 각 항목 `label`(1~40자), `current`(정수 0~10억), `total`(정수 1~10억).
+     - `table`: 선택 객체. `columns`(1~6열, 열 이름 1~24자 중복 금지), `rows`(1~12행, 셀당 최대 96자).
+     - 크기 상한: 전체 입력 UTF-8 JSON 최대 16 KiB, 컴파일된 보고서 전체 최대 96 KiB.
+   - **교차 필드 불변식.** ① `kpis`, `comparison`, `progress`, `table` 중 하나 이상 필수. ② 중복 JSON 키·`NaN`·무한대·범위 초과 숫자 거절. ③ 진행률은 `current <= total`. ④ 표의 모든 행 길이는 `columns.length`와 정확히 일치. ⑤ 누락 수치를 `0`으로 대체하지 않는다. ⑥ 비교값이 모두 `0`이면 모든 `barBps`는 `0`. ⑦ 음수 비교값은 MVP에서 거절하고 표 사용을 안내한다. ⑧ 기준값(`baseline`)이 `0`이거나 없으면 증감률을 계산하지 않는다.
+   - **서버 계산 규칙.** 모든 표시 비율과 `barBps`(0~10000 정수, 10000=전체 폭)는 서버가 계산한다. 앱은 표 문자열을 숫자로 다시 추측하지 않는다.
+     - 비교 막대 폭: `maxValue == 0`이면 `0`, 아니면 `round(value / maxValue × 10000)`.
+     - 진행률 폭: `current == total`일 때만 `barBps = 10000`과 `100%`를 부여한다. `current < total`이면 반올림으로 조기 `100%`가 나오지 않도록 `barBps`를 `9999` 이하(내림 기준)로 제한하고 표시 퍼센트도 `100%` 미만으로 표시한다(`999/1000` → `barBps: 9990`, `99.9%` 또는 `99%`).
+     - KPI 차이: `baseline`이 있으면 `value - baseline`. 증감률(`deltaPct`)은 양수 `baseline > 0`일 때만 계산한다.
+     - 표시 문구: 원래 값·단위를 막대 폭과 별도로 항상 표시한다. 진행률은 `6/8 · 75%` 형식을 쓴다.
+   - **고정 Express 컴파일과 와이어 계약.** 공통 컴포넌트 17종·기본 종류 6종·`catalogId: "agentflow.a2ui.v1"`·`version: "1.0"`을 그대로 유지한다(새 최상위 `kind`나 새 컴포넌트 추가 없음). 서버는 정규화된 단일 데이터에서 `block.kind: "table"`(읽기 전용 대체 표)과 `Card`/`Column`/`Row`/`Text`/`Divider`로 구성된 고정 A2UI Express 표 템플릿을 컴파일하고, `a2ui.dataModel.report`에 표시 정보(`role: "kpi" | "comparison" | "progress" | "table"`, `unit`, `barBps`, `source`, `asOf` 등)를 싣는다. `presentation: "report.v1"`은 서버만 부여하며 `blockId`/`surfaceId`는 기존 DB 경로(`{item_id}:{fence_index}`)를 유지한다. `barBps` 길이는 데이터 행 수 및 `role`과 일치해야 한다.
+   - **표시 순서·묶기·혼합 금지·구버전 대체.** `report.v1` 블록은 답변 본문 **위**에 표시한다. 도구 호출 1회가 만든 1~4개 블록은 화면에서 하나의 보고서 묶음으로 보여 준다. MVP에서는 한 답변에 보고서와 결정 카드를 섞지 않으며, 보고서 전용 턴은 `fenceIndex`를 0부터 연속 발급하고 본문 펜스 제거 대상에서 제외한다(모델이 같은 답변에 별도 A2UI 결정 블록을 작성하면 기존 결정 경로를 우선한다). 알 수 없는 `presentation`(예: `report.v2`)이나 알 수 없는 `role`을 받은 앱은 메시지를 버리거나 크래시하지 않고 `block.kind: "table"` 일반 표와 본문 문장으로 안전하게 대체한다.
+6. **인라인 시각 보고서 보안·오류 코드·재생·Class A/B 경계 (D17 S0).**
+   - **허용 금지 요소.** 실행 가능한 HTML·CSS·JS, 모델이 지정한 외부 URL·이미지·파일 경로, 보고서 내부 버튼·입력·이벤트·제출 콜백을 허용하지 않는다(각 0건). 위조 필드(`surfaceTrust`, `trustLevel`, `approvalId`, `approvalToken`, `action`, `status` 등), 승인·병합·설치·권한 화면 모방, 공식 비용·토큰 계량 모방은 즉시 차단한다.
+   - **일반 데이터 셀 오탐 방지.** `authority_mimicry` 검사는 제목·권한 표시·동작 모방과 일반 데이터 문구를 구분한다. 일반 표 셀이나 라벨의 평범한 `"확인"` 같은 단어만으로 정상 보고서를 일괄 차단하지 않는다.
+   - **오류 코드(11종, 닫힌 집합).** `invalid_report`(필수 필드 누락·알 수 없는 필드·빈 보고서·중복 키·형식 위반), `invalid_progress`(분모 0·`current > total`·범위 초과), `invalid_comparison`(음수·중복 라벨·유효하지 않은 숫자·항목 수 위반), `invalid_table`(열 개수 불일치·중복 열 이름·크기/개수 위반), `report_too_large`(입력 16 KiB 또는 컴파일 결과 96 KiB 초과), `authority_mimicry`(위조 권한 필드·권한 화면/동작 모방), `sensitive_content`(비밀정보·자격증명 포함), `report_compile_failed`(Express 컴파일·카탈로그 검증 실패 시 일반 본문 유지), `report_already_staged`(다른 내용으로 중복 생성 거절), `turn_closed`(취소·종료된 턴 호출 거절), `capability_unavailable`(`sessions.inline_reports` 비활성 시 본문 유지).
+   - **재생 멱등성과 빈 본문 대체.** 과거 대화 재열기·중복 `agent.item.completed` 이벤트 재생은 읽기 전용으로 같은 보고서를 정확히 1회만 그리며, 도구 재호출·`bot_approvals` 생성·`af` 상태 변경은 0건이다. 어시스턴트 본문(`text`)이 비어 있으면 서버가 검증된 보고서 데이터에서 짧은 대체 결론 문장을 생성해 모바일(Android·iOS)의 빈 메시지 폐기를 막는다.
+   - **Class A / Class B 분리 및 Unship 조건 (`ADR-0002` §2.3).** 영구 코어(Class A)는 구조화 데이터 계약, 수치·크기·필드 검증, 권한 위조·비밀정보 차단, Express 컴파일·카탈로그, 저장·재생·식별자, 4앱 기본 UI다. 삭제 가능 보완(Class B)은 자율 호출 유도 문장(도구 설명·짧은 턴 지침), 호출 예시·선택 스킬, 프로바이더별 MCP 연결 보완, 호출 실패 시 수정 유도, 선택적 의도 탐지, 모델별 임시 호환 처리다. Class B는 `AFDESK_B_OFF=1`로 끌 수 있으며, 꺼져도 기존 저장 보고서의 검증·표시는 유지한다. 프로바이더가 같은 데이터 계약을 기본 출력으로 안정적으로 생성하고 4앱 회귀 시험을 통과하면 Class B를 삭제(Unship)한다.
 
 ---
 
@@ -4705,6 +4739,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ---
 
 ## 변경 기록
+
+### 2026-12-26 · D17 S0 인라인 시각 보고서 계약 확정 (`render_report` · `report.v1` · `ADR-0040`)
+
+4개 앱(Web·Mac GPUI·Android·iOS)이 동일한 구조화 데이터로 KPI·비교 막대·진행률·표를 네이티브 UI로 그리도록 B안 계약을 고정했다. `§7.4`(턴 임시 보관·성공 시 원자적 저장·실패/취소 시 폐기), `§7.6`(`afdesk_report` 턴 결속 루프백 MCP 접근표 행), `§26.1`(보고서 수치와 `run.done`·병합 판정 분리), `§26.8`(결정 카드 근거 검증·`bot_approvals` 독립), `§28`(`sessions.inline_reports` 기본 `disabled`), `§37` 제5항(`render_report` 스키마·상한·`barBps` 계산·고정 Express 컴파일·본문 위 표시·구버전 대체) 및 제6항(11개 오류 코드·보안 불변식·재생 멱등성·빈 본문 대체·Class A/B 분리)을 신설했다. 세부 결정과 대안 비교는 `docs/adr/0040-inline-visual-reports.md`, 화면 규칙은 `docs/design/nara/PARTS.md`, 공용 fixture 9종은 `design/fixtures/inline-reports/v1/`에 둔다. 이 변경은 문서·계약·fixture만 다루며 `server-rs/`·`app/`·`mobile/`·`experiments/desk-gpui/` 코드는 수정하지 않는다.
 
 ### 2026-12-26 · #46-exec 실행 가능 파일 표시 메타 (`isExecutable`)
 

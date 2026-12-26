@@ -1,0 +1,143 @@
+{
+  "fixtureId": "inline-report-09-unknown-version",
+  "description": "미래 presentation(report.v2)과 알 수 없는 role을 받은 앱의 안전한 일반 표·본문 대체 표시",
+  "wire": {
+    "kind": "assistant_message",
+    "itemId": "item-rep-009",
+    "text": "지연은 45 ms이고 처리량은 900 건/초입니다.",
+    "genuiBlocks": [
+      {
+        "blockId": "item-rep-009:0",
+        "fenceIndex": 0,
+        "presentation": "report.v2",
+        "block": {
+          "kind": "table",
+          "title": "미래 버전 지표",
+          "columns": [
+            "지표",
+            "값"
+          ],
+          "rows": [
+            [
+              "지연",
+              "45 ms"
+            ],
+            [
+              "처리량",
+              "900 건/초"
+            ]
+          ]
+        },
+        "a2ui": {
+          "version": "1.0",
+          "surfaceId": "item-rep-009:0",
+          "catalogId": "agentflow.a2ui.v1",
+          "root": "root",
+          "components": [
+            {
+              "id": "root",
+              "component": "Card",
+              "child": "af_table_col"
+            },
+            {
+              "id": "af_table_col",
+              "component": "Column",
+              "children": [
+                "af_table_title",
+                "af_header_row",
+                "af_table_sep",
+                "af_data_row_0",
+                "af_data_row_1"
+              ]
+            },
+            {
+              "id": "af_table_title",
+              "component": "Text",
+              "text": {
+                "@path": "/title"
+              }
+            },
+            {
+              "id": "af_hdr_0",
+              "component": "Text",
+              "text": "지표"
+            },
+            {
+              "id": "af_hdr_1",
+              "component": "Text",
+              "text": "값"
+            },
+            {
+              "id": "af_header_row",
+              "component": "Row",
+              "children": [
+                "af_hdr_0",
+                "af_hdr_1"
+              ]
+            },
+            {
+              "id": "af_table_sep",
+              "component": "Divider"
+            },
+            {
+              "id": "af_cell_0_0",
+              "component": "Text",
+              "text": "지연"
+            },
+            {
+              "id": "af_cell_0_1",
+              "component": "Text",
+              "text": "45 ms"
+            },
+            {
+              "id": "af_data_row_0",
+              "component": "Row",
+              "children": [
+                "af_cell_0_0",
+                "af_cell_0_1"
+              ]
+            },
+            {
+              "id": "af_cell_1_0",
+              "component": "Text",
+              "text": "처리량"
+            },
+            {
+              "id": "af_cell_1_1",
+              "component": "Text",
+              "text": "900 건/초"
+            },
+            {
+              "id": "af_data_row_1",
+              "component": "Row",
+              "children": [
+                "af_cell_1_0",
+                "af_cell_1_1"
+              ]
+            }
+          ],
+          "dataModel": {
+            "title": "미래 버전 지표",
+            "report": {
+              "role": "future_sparkline",
+              "unit": "ms",
+              "source": "미래 스키마 예시"
+            }
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "mustNotCrash": true,
+    "mustNotDropMessage": true,
+    "fallbackTarget": "block.kind:table",
+    "showProse": true,
+    "showCompletionBadge": false,
+    "sideEffects": {
+      "botApprovals": 0,
+      "afMutations": 0,
+      "toolReinvocations": 0
+    }
+  }
+}

@@ -1,0 +1,269 @@
+{
+  "fixtureId": "inline-report-03-progress-boundaries",
+  "description": "0%, 100%, 999/1000, 99999/100000 경계. current < total이면 반올림으로 100%나 barBps 10000을 반환하지 않는다",
+  "input": {
+    "version": 1,
+    "title": "진행률 경계 점검",
+    "source": "경계값 시뮬레이션(설계 예시)",
+    "asOf": "2026-12-26T10:05:00+09:00",
+    "progress": [
+      {
+        "label": "미착수",
+        "current": 0,
+        "total": 10
+      },
+      {
+        "label": "전량 완료",
+        "current": 10,
+        "total": 10
+      },
+      {
+        "label": "완료 직전 천단위",
+        "current": 999,
+        "total": 1000
+      },
+      {
+        "label": "완료 직전 만단위 초과",
+        "current": 99999,
+        "total": 100000
+      }
+    ]
+  },
+  "mcpResponse": {
+    "schema": "afdesk.inline-report/1",
+    "ok": true,
+    "error": null,
+    "data": {
+      "state": "staged",
+      "sectionCount": 1
+    }
+  },
+  "wire": {
+    "kind": "assistant_message",
+    "itemId": "item-rep-003",
+    "text": "전량 완료(10/10)만 100%로 표시하며 999/1000과 99999/100000은 100% 미만으로 표시합니다.",
+    "genuiBlocks": [
+      {
+        "blockId": "item-rep-003:0",
+        "fenceIndex": 0,
+        "presentation": "report.v1",
+        "block": {
+          "kind": "table",
+          "title": "진행률 경계 점검",
+          "columns": [
+            "항목",
+            "진행"
+          ],
+          "rows": [
+            [
+              "미착수",
+              "0/10 · 0%"
+            ],
+            [
+              "전량 완료",
+              "10/10 · 100%"
+            ],
+            [
+              "완료 직전 천단위",
+              "999/1000 · 99.9%"
+            ],
+            [
+              "완료 직전 만단위 초과",
+              "99999/100000 · 99.99%"
+            ]
+          ]
+        },
+        "a2ui": {
+          "version": "1.0",
+          "surfaceId": "item-rep-003:0",
+          "catalogId": "agentflow.a2ui.v1",
+          "root": "root",
+          "components": [
+            {
+              "id": "root",
+              "component": "Card",
+              "child": "af_table_col"
+            },
+            {
+              "id": "af_table_col",
+              "component": "Column",
+              "children": [
+                "af_table_title",
+                "af_header_row",
+                "af_table_sep",
+                "af_data_row_0",
+                "af_data_row_1",
+                "af_data_row_2",
+                "af_data_row_3"
+              ]
+            },
+            {
+              "id": "af_table_title",
+              "component": "Text",
+              "text": {
+                "@path": "/title"
+              }
+            },
+            {
+              "id": "af_hdr_0",
+              "component": "Text",
+              "text": "항목"
+            },
+            {
+              "id": "af_hdr_1",
+              "component": "Text",
+              "text": "진행"
+            },
+            {
+              "id": "af_header_row",
+              "component": "Row",
+              "children": [
+                "af_hdr_0",
+                "af_hdr_1"
+              ]
+            },
+            {
+              "id": "af_table_sep",
+              "component": "Divider"
+            },
+            {
+              "id": "af_cell_0_0",
+              "component": "Text",
+              "text": "미착수"
+            },
+            {
+              "id": "af_cell_0_1",
+              "component": "Text",
+              "text": "0/10 · 0%"
+            },
+            {
+              "id": "af_data_row_0",
+              "component": "Row",
+              "children": [
+                "af_cell_0_0",
+                "af_cell_0_1"
+              ]
+            },
+            {
+              "id": "af_cell_1_0",
+              "component": "Text",
+              "text": "전량 완료"
+            },
+            {
+              "id": "af_cell_1_1",
+              "component": "Text",
+              "text": "10/10 · 100%"
+            },
+            {
+              "id": "af_data_row_1",
+              "component": "Row",
+              "children": [
+                "af_cell_1_0",
+                "af_cell_1_1"
+              ]
+            },
+            {
+              "id": "af_cell_2_0",
+              "component": "Text",
+              "text": "완료 직전 천단위"
+            },
+            {
+              "id": "af_cell_2_1",
+              "component": "Text",
+              "text": "999/1000 · 99.9%"
+            },
+            {
+              "id": "af_data_row_2",
+              "component": "Row",
+              "children": [
+                "af_cell_2_0",
+                "af_cell_2_1"
+              ]
+            },
+            {
+              "id": "af_cell_3_0",
+              "component": "Text",
+              "text": "완료 직전 만단위 초과"
+            },
+            {
+              "id": "af_cell_3_1",
+              "component": "Text",
+              "text": "99999/100000 · 99.99%"
+            },
+            {
+              "id": "af_data_row_3",
+              "component": "Row",
+              "children": [
+                "af_cell_3_0",
+                "af_cell_3_1"
+              ]
+            }
+          ],
+          "dataModel": {
+            "title": "진행률 경계 점검",
+            "report": {
+              "role": "progress",
+              "barBps": [
+                0,
+                10000,
+                9990,
+                9999
+              ],
+              "items": [
+                {
+                  "label": "미착수",
+                  "current": 0,
+                  "total": 10,
+                  "barBps": 0,
+                  "display": "0/10 · 0%",
+                  "isComplete": false
+                },
+                {
+                  "label": "전량 완료",
+                  "current": 10,
+                  "total": 10,
+                  "barBps": 10000,
+                  "display": "10/10 · 100%",
+                  "isComplete": true
+                },
+                {
+                  "label": "완료 직전 천단위",
+                  "current": 999,
+                  "total": 1000,
+                  "barBps": 9990,
+                  "display": "999/1000 · 99.9%",
+                  "isComplete": false
+                },
+                {
+                  "label": "완료 직전 만단위 초과",
+                  "current": 99999,
+                  "total": 100000,
+                  "barBps": 9999,
+                  "display": "99999/100000 · 99.99%",
+                  "isComplete": false
+                }
+              ],
+              "source": "경계값 시뮬레이션(설계 예시)",
+              "asOf": "2026-12-26T10:05:00+09:00"
+            }
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "barBps": [
+      0,
+      10000,
+      9990,
+      9999
+    ],
+    "forbidEarly100PercentFor": [
+      "999/1000",
+      "99999/100000"
+    ],
+    "showCompletionBadge": false,
+    "showReadyToMerge": false,
+    "autoSuccessColoring": false
+  }
+}

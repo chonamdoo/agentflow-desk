@@ -1,0 +1,157 @@
+{
+  "fixtureId": "inline-report-08-legacy-mixed-history",
+  "description": "이전 턴의 결정 카드와 다음 턴의 report.v1 보고서가 공존하는 대화 이력(MVP 단일 턴 내 미혼합)",
+  "items": [
+    {
+      "id": "item-hist-001",
+      "kind": "assistant_message",
+      "text": "두 안 중 하나를 골라 주세요.",
+      "genuiBlocks": [
+        {
+          "blockId": "item-hist-001:0",
+          "fenceIndex": 0,
+          "block": {
+            "kind": "choice_list",
+            "title": "캐시 전략",
+            "content": {
+              "options": [
+                {
+                  "id": "a",
+                  "title": "메모리 캐시"
+                },
+                {
+                  "id": "b",
+                  "title": "디스크 캐시"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "item-hist-002",
+      "kind": "assistant_message",
+      "text": "현재 회귀 확인은 4개 중 3개를 마쳤습니다.",
+      "genuiBlocks": [
+        {
+          "blockId": "item-hist-002:0",
+          "fenceIndex": 0,
+          "presentation": "report.v1",
+          "block": {
+            "kind": "table",
+            "title": "검증 진행률",
+            "columns": [
+              "항목",
+              "진행"
+            ],
+            "rows": [
+              [
+                "회귀 확인",
+                "3/4 · 75%"
+              ]
+            ]
+          },
+          "a2ui": {
+            "version": "1.0",
+            "surfaceId": "item-hist-002:0",
+            "catalogId": "agentflow.a2ui.v1",
+            "root": "root",
+            "components": [
+              {
+                "id": "root",
+                "component": "Card",
+                "child": "af_table_col"
+              },
+              {
+                "id": "af_table_col",
+                "component": "Column",
+                "children": [
+                  "af_table_title",
+                  "af_header_row",
+                  "af_table_sep",
+                  "af_data_row_0"
+                ]
+              },
+              {
+                "id": "af_table_title",
+                "component": "Text",
+                "text": {
+                  "@path": "/title"
+                }
+              },
+              {
+                "id": "af_hdr_0",
+                "component": "Text",
+                "text": "항목"
+              },
+              {
+                "id": "af_hdr_1",
+                "component": "Text",
+                "text": "진행"
+              },
+              {
+                "id": "af_header_row",
+                "component": "Row",
+                "children": [
+                  "af_hdr_0",
+                  "af_hdr_1"
+                ]
+              },
+              {
+                "id": "af_table_sep",
+                "component": "Divider"
+              },
+              {
+                "id": "af_cell_0_0",
+                "component": "Text",
+                "text": "회귀 확인"
+              },
+              {
+                "id": "af_cell_0_1",
+                "component": "Text",
+                "text": "3/4 · 75%"
+              },
+              {
+                "id": "af_data_row_0",
+                "component": "Row",
+                "children": [
+                  "af_cell_0_0",
+                  "af_cell_0_1"
+                ]
+              }
+            ],
+            "dataModel": {
+              "title": "검증 진행률",
+              "report": {
+                "role": "progress",
+                "barBps": [
+                  7500
+                ],
+                "items": [
+                  {
+                    "label": "회귀 확인",
+                    "current": 3,
+                    "total": 4,
+                    "barBps": 7500,
+                    "display": "3/4 · 75%",
+                    "isComplete": false
+                  }
+                ],
+                "source": "검증 기록(설계 예시)",
+                "asOf": "2026-12-26T10:20:00+09:00"
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "expected": {
+    "turn1Kind": "legacy_decision_card",
+    "turn2Kind": "report.v1",
+    "mixedWithinSingleTurn": false,
+    "turn1PreservedWithoutMigration": true,
+    "turn2PlacedAboveProse": true
+  }
+}
