@@ -2013,13 +2013,60 @@ extension DtoMapper {
             sortedItems.compactMap(mapSessionSubagent),
             sessionId: session.id
         )
+        let followups = mapSessionFollowups(from: sortedItems)
         return ProjectSessionDetail(
             session: session,
             messages: messages,
             reportedTodoLists: reportedTodoLists,
             observedSubagents: observedSubagents,
-            userQuestions: mapSessionUserQuestions(sortedItems) { mapSessionItem($0)?.id }
+            userQuestions: mapSessionUserQuestions(sortedItems) { mapSessionItem($0)?.id },
+            followups: followups
         )
+    }
+
+    static func mapSessionFollowups(itemObj: [String: JsonValue], turnId: String?, fallbackId: String = "followups") -> SessionFollowups? {
+        let kind = (itemObj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard kind == "followups" else { return nil }
+        let rawSuggestions = itemObj["suggestions"]?.arrayValue ?? []
+        let parsed: [FollowupSuggestion] = rawSuggestions.compactMap { entry in
+            guard let obj = entry.objectValue,
+                  let prompt = obj["prompt"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !prompt.isEmpty else {
+                return nil
+            }
+            let label = obj["label"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return FollowupSuggestion(prompt: prompt, label: (label?.isEmpty == false) ? label : nil)
+        }
+        guard !parsed.isEmpty else { return nil }
+        let rawId = itemObj["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let itemId = (rawId?.isEmpty == false) ? rawId! : fallbackId
+        let cleanTurn = turnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result = SessionFollowups(
+            itemId: itemId,
+            turnId: (cleanTurn?.isEmpty == false) ? cleanTurn : nil,
+            suggestions: parsed
+        )
+        return result.suggestions.isEmpty ? nil : result
+    }
+
+    static func mapSessionFollowups(from sortedItems: [SessionItemDTO]) -> SessionFollowups? {
+        var latest: SessionFollowups?
+        for entry in sortedItems {
+            guard let obj = entry.item?.objectValue else { continue }
+            let kind = (obj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            switch kind {
+            case "user_message", "assistant_message", "agent_message":
+                latest = nil
+            case "followups":
+                let fallbackId = "\(entry.turnId ?? "turn")-followups-\(entry.position ?? 0)"
+                if let mapped = mapSessionFollowups(itemObj: obj, turnId: entry.turnId, fallbackId: fallbackId) {
+                    latest = mapped
+                }
+            default:
+                continue
+            }
+        }
+        return latest
     }
 
     private static func extractAttachmentSummary(_ value: JsonValue?) -> String? {
@@ -2487,19 +2534,36 @@ public struct IdleCompactionPatchRequestDTO: Encodable, Sendable, Equatable {
     }
 }
 
+public struct FollowupsSettingsDTO: Codable, Sendable {
+    public let enabled: Bool?
+    public let sendOnClick: Bool?
+
+    public init(enabled: Bool? = nil, sendOnClick: Bool? = nil) {
+        self.enabled = enabled
+        self.sendOnClick = sendOnClick
+    }
+
+    public var domain: FollowupsSettings {
+        FollowupsSettings(enabled: enabled ?? true, sendOnClick: sendOnClick ?? false)
+    }
+}
+
 public struct DeskSettingsDTO: Codable, Sendable {
     public let providers: ProvidersSettingsDTO?
     public let mobile: MobileSettingsDTO?
     public let compaction: CompactionSettingsDTO?
+    public let followups: FollowupsSettingsDTO?
 
     public init(
         providers: ProvidersSettingsDTO? = nil,
         mobile: MobileSettingsDTO? = nil,
-        compaction: CompactionSettingsDTO? = nil
+        compaction: CompactionSettingsDTO? = nil,
+        followups: FollowupsSettingsDTO? = nil
     ) {
         self.providers = providers
         self.mobile = mobile
         self.compaction = compaction
+        self.followups = followups
     }
 }
 

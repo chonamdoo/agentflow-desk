@@ -713,7 +713,8 @@ public struct RootView: View {
                 projectsStore: stores.projects,
                 connectionStore: stores.connection,
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
-                hostResourcesStore: stores.hostResources
+                hostResourcesStore: stores.hostResources,
+                hasPendingApproval: stores.inbox.state.approvals.contains { $0.source == .sessionTool && $0.botId == sessionId }
             )
         case .newProjectSession(let projectId, let projectName):
             NewProjectSessionView(

@@ -24,6 +24,8 @@ public struct ProjectSessionView: View {
     private let connectionStore: ConnectionStore?
     private let recallClient: (any ConversationRecallClientProtocol)?
     private let hostResourcesStore: HostResourcesStore?
+    private let followupsSettings: FollowupsSettings
+    private let hasPendingApproval: Bool
     @FocusState private var composerFocused: Bool
 
     public init(
@@ -44,7 +46,9 @@ public struct ProjectSessionView: View {
         projectsStore: ProjectsStore? = nil,
         connectionStore: ConnectionStore? = nil,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
-        hostResourcesStore: HostResourcesStore? = nil
+        hostResourcesStore: HostResourcesStore? = nil,
+        followupsSettings: FollowupsSettings = FollowupsSettings(),
+        hasPendingApproval: Bool = false
     ) {
         self.sessionId = sessionId
         self.projectName = projectName
@@ -64,6 +68,8 @@ public struct ProjectSessionView: View {
         self.connectionStore = connectionStore
         self.recallClient = recallClient
         self.hostResourcesStore = hostResourcesStore
+        self.followupsSettings = followupsSettings
+        self.hasPendingApproval = hasPendingApproval
     }
 
     @State private var submittedChoiceBlockIds: Set<String> = []
@@ -374,6 +380,8 @@ public struct ProjectSessionView: View {
             onRefresh?()
         case .subagentUpdated(let eventSessionId, let subagent):
             store.send(.realtimeSubagentUpdated(sessionId: eventSessionId, subagent: subagent))
+        case .followupsUpdated(let eventSessionId, let followups):
+            store.send(.realtimeFollowupsUpdated(sessionId: eventSessionId, followups: followups))
         case .disconnected(let eventSessionId):
             store.send(.realtimeDisconnected(sessionId: eventSessionId))
         }
@@ -579,6 +587,36 @@ public struct ProjectSessionView: View {
                 let canOpenRecallSearch = projectsStore != nil
                     && connectionStore != nil
                     && (recallClient != nil || connectionStore?.state.workspace != nil)
+                let hasPendingDecisionCard = state.messages.contains { msg in
+                    guard msg.role == .assistant, !submittedChoiceBlockIds.contains(msg.id) else { return false }
+                    return GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: msg.genuiBlocksJson, agentName: "어시스턴트").contains { core in
+                        !core.block.isSubmitted && (core.isSelectable || core.canSubmitForm)
+                    }
+                }
+                let followupConfig: ComposerFollowupSuggestionConfig? = state.visibleFollowupSuggestion(
+                    settings: followupsSettings,
+                    canCompose: canCompose,
+                    hasPendingApproval: hasPendingApproval,
+                    hasPendingDecisionCard: hasPendingDecisionCard
+                ).map { visible in
+                    ComposerFollowupSuggestionConfig(
+                        suggestion: visible.suggestion,
+                        index: visible.index,
+                        total: visible.total,
+                        sendOnClick: followupsSettings.sendOnClick,
+                        busy: state.isSending || isVerifyingQuotes,
+                        onCycle: { delta in store.send(.cycleFollowupSuggestion(delta: delta)) },
+                        onApply: { forceInsertOnly in
+                            store.send(.updateComposer(visible.suggestion.prompt))
+                            if forceInsertOnly || !followupsSettings.sendOnClick {
+                                composerFocused = true
+                            } else {
+                                store.send(.sendMessage)
+                            }
+                        },
+                        onDismiss: { store.send(.dismissFollowupSuggestion) }
+                    )
+                }
                 UnifiedChatComposer(
                     text: Binding(
                         get: { state.composerText },
@@ -615,6 +653,7 @@ public struct ProjectSessionView: View {
                             isDisabled: state.isSending || isVerifyingQuotes
                         )
                     },
+                    followupSuggestion: followupConfig,
                     textFieldIdentifier: "project-composer-field",
                     sendButtonIdentifier: "project-composer-send",
                     onSubmit: {

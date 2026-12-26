@@ -567,6 +567,51 @@ public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatabl
     }
 }
 
+public struct FollowupSuggestion: Codable, Sendable, Equatable, Hashable {
+    public let prompt: String
+    public let label: String?
+
+    public init(prompt: String, label: String? = nil) {
+        self.prompt = prompt
+        self.label = label
+    }
+}
+
+public struct SessionFollowups: Codable, Sendable, Equatable, Hashable {
+    public static let maxCount = 4
+
+    public let itemId: String
+    public let turnId: String?
+    public let suggestions: [FollowupSuggestion]
+
+    public init(itemId: String, turnId: String? = nil, suggestions: [FollowupSuggestion]) {
+        self.itemId = itemId
+        self.turnId = turnId
+        self.suggestions = Array(
+            suggestions.compactMap { entry -> FollowupSuggestion? in
+                let prompt = entry.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !prompt.isEmpty else { return nil }
+                let label = entry.label?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return FollowupSuggestion(
+                    prompt: prompt,
+                    label: (label?.isEmpty == false) ? label : nil
+                )
+            }
+            .prefix(Self.maxCount)
+        )
+    }
+}
+
+public struct FollowupsSettings: Codable, Sendable, Equatable, Hashable {
+    public let enabled: Bool
+    public let sendOnClick: Bool
+
+    public init(enabled: Bool = true, sendOnClick: Bool = false) {
+        self.enabled = enabled
+        self.sendOnClick = sendOnClick
+    }
+}
+
 public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
     public let session: ProjectSessionSummary
     public let messages: [ProjectSessionMessage]
@@ -574,6 +619,7 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
     public let reportedTodoLists: [SessionReportedTodoList]
     public let observedSubagents: [SessionObservedSubagent]
     public let userQuestions: [SessionUserQuestion]
+    public let followups: SessionFollowups?
 
     public init(
         session: ProjectSessionSummary,
@@ -581,7 +627,8 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         hasResolvedCardState: Bool = false,
         reportedTodoLists: [SessionReportedTodoList] = [],
         observedSubagents: [SessionObservedSubagent] = [],
-        userQuestions: [SessionUserQuestion] = []
+        userQuestions: [SessionUserQuestion] = [],
+        followups: SessionFollowups? = nil
     ) {
         self.session = session
         self.messages = messages
@@ -589,6 +636,7 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         self.reportedTodoLists = reportedTodoLists
         self.observedSubagents = observedSubagents
         self.userQuestions = userQuestions
+        self.followups = followups
     }
 }
 
