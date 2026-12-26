@@ -58,6 +58,7 @@ import {
   ProjectMoreDialog,
   ProjectMoreSection,
   ProjectPmRow,
+  ProjectSectionLabel,
   ProjectWorkSummaryRows,
 } from "@/components/project/project-nara-sections";
 import { ProjectSettings } from "@/components/project/project-settings";
@@ -248,10 +249,26 @@ export function ProjectPage({
     queryFn: () => client.github.prs(projectId, prsState),
     enabled: githubCountsEnabled,
   });
+  const openIssuesCountQuery = useQuery({
+    queryKey: ["github", "issues", projectId, "open"],
+    queryFn: () => client.github.issues(projectId, "open"),
+    enabled: githubCountsEnabled,
+  });
+  const openPrsCountQuery = useQuery({
+    queryKey: ["github", "prs", projectId, "open"],
+    queryFn: () => client.github.prs(projectId, "open"),
+    enabled: githubCountsEnabled,
+  });
   const syncedIssuesCount = (issuesCountQuery.data?.issues ?? []).filter(
     (item) => item.projectId === projectId,
   ).length;
   const syncedPrsCount = (prsCountQuery.data?.prs ?? []).filter(
+    (item) => item.projectId === projectId,
+  ).length;
+  const openIssuesCount = (openIssuesCountQuery.data?.issues ?? []).filter(
+    (item) => item.projectId === projectId,
+  ).length;
+  const openPrsCount = (openPrsCountQuery.data?.prs ?? []).filter(
     (item) => item.projectId === projectId,
   ).length;
 
@@ -736,7 +753,7 @@ export function ProjectPage({
         needsDiagnostics={needsDiagnostics}
         diagnostics={diagnostics}
         stateRootMismatch={stateRootMismatch}
-        onOpenWork={() => go({ tab: "work" })}
+        onOpenWork={() => go({ tab: "settings" })}
         onToggleSettings={() => go(isSettingsView ? {} : { tab: "settings" })}
         onOpenMore={() => setMoreOpen(true)}
         onOpenScopeDetails={() => setMoreOpen(true)}
@@ -997,7 +1014,7 @@ export function ProjectPage({
                       aria-label={t("project.sessions")}
                     >
                       <div className="flex flex-wrap items-center gap-[var(--s2u)]">
-                        <SectionLabel>{t("project.sectionChats")}</SectionLabel>
+                        <ProjectSectionLabel>{t("project.sectionChats")}</ProjectSectionLabel>
                         <div className="seg" role="tablist" aria-label={t("project.showAria")}>
                           {(["active", "archived"] as const).map((view) => (
                             <button
@@ -1067,14 +1084,16 @@ export function ProjectPage({
                       className="space-y-[var(--s4u)]"
                       aria-label={t("project.tab.work")}
                     >
-                      <SectionLabel>{t("project.sectionWork")}</SectionLabel>
+                      <ProjectSectionLabel>{t("project.sectionWork")}</ProjectSectionLabel>
                       <ProjectWorkSummaryRows
                         project={project}
                         factory={factory}
-                        issuesCount={syncedIssuesCount}
-                        prsCount={syncedPrsCount}
-                        githubLoading={issuesCountQuery.isPending || prsCountQuery.isPending}
-                        githubError={issuesCountQuery.isError || prsCountQuery.isError}
+                        issuesCount={openIssuesCount}
+                        prsCount={openPrsCount}
+                        githubLoading={
+                          openIssuesCountQuery.isPending || openPrsCountQuery.isPending
+                        }
+                        githubError={openIssuesCountQuery.isError || openPrsCountQuery.isError}
                         automations={projectAutomations}
                         scheduled={projectScheduled}
                         onOpenGithub={() => handleWorkSectionChange("issues")}
@@ -1098,7 +1117,7 @@ export function ProjectPage({
                     <ProjectAssetsSection
                       project={project}
                       onOpenSettings={() => go({ tab: "settings" })}
-                      onOpenWork={() => go({ tab: "work" })}
+                      onOpenWork={() => go({ tab: "settings" })}
                     />
 
                     <ProjectMoreSection
@@ -1165,7 +1184,7 @@ export function ProjectPage({
                       variant="ghost"
                       aria-label="상세 닫기"
                       data-testid="af-run-panel-close"
-                      className="min-h-11 min-w-11 shrink-0 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] md:size-8 md:min-h-8 md:min-w-8"
+                      className="min-h-[var(--sz-control-lg)] min-w-[var(--sz-control-lg)] shrink-0 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] md:size-8 md:min-h-8 md:min-w-8"
                       onClick={() => closeDrawer("x", true)}
                     >
                       <X className="size-4" />
@@ -1235,7 +1254,7 @@ export function ProjectPage({
                       variant="ghost"
                       aria-label="상세 닫기"
                       data-testid="af-run-panel-close"
-                      className="min-h-11 min-w-11 shrink-0 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] md:size-8 md:min-h-8 md:min-w-8"
+                      className="min-h-[var(--sz-control-lg)] min-w-[var(--sz-control-lg)] shrink-0 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] md:size-8 md:min-h-8 md:min-w-8"
                       onClick={() => closeDrawer("x", true)}
                     >
                       <X className="size-4" />
@@ -1271,7 +1290,7 @@ export function ProjectPage({
                       size="xs"
                       variant="outline"
                       data-testid="project-work-drawer-topbar-close"
-                      className="min-h-11 px-3 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)]"
+                      className="min-h-[var(--sz-control-lg)] px-[var(--s3u)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)]"
                       onClick={() => closeDrawer("top", true)}
                     >
                       <PanelRightClose className="size-3.5" />

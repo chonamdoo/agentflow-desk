@@ -1,10 +1,11 @@
-import type {
-  AfCard,
-  Automation,
-  InboxItem,
-  Project,
-  ScheduledRun,
-  Session,
+import {
+  type AfCard,
+  type Automation,
+  type InboxItem,
+  isKnownInboxItemKind,
+  type Project,
+  type ScheduledRun,
+  type Session,
 } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import {
@@ -22,11 +23,12 @@ import {
   GitBranch,
   GitPullRequest,
   Lightbulb,
+  Link2,
+  Monitor,
   PauseCircle,
   Pin,
   PinOff,
   RotateCcw,
-  Search,
   Settings2,
   Shield,
   ShieldAlert,
@@ -47,6 +49,7 @@ import type { TaskDetailTrigger } from "@/components/af/af-task-navigation";
 import { SectionLabel } from "@/components/common/bits";
 import { AutonomyDialog } from "@/components/factory/autonomy-dialog";
 import { TodayUsageLink, useWorkspaceBarState } from "@/components/shell/ambient-bar";
+import { waitsForConfirmation } from "@/components/shell/sidebar/sidebar-bots";
 import {
   ActionSheetDialog,
   Button,
@@ -65,10 +68,48 @@ export interface ProjectDecisionItem {
   readonly title: string;
   readonly subtitle: string;
   readonly kind: "inbox" | "session" | "card";
+  readonly inboxKind?: InboxItem["kind"];
   readonly inboxId?: string;
   readonly sessionId?: string;
   readonly runId?: string;
   readonly cardKey?: string;
+}
+
+function readAfPayloadStrings(item: InboxItem): { cardKey: string | null; run: string | null } {
+  const afPayload = (item.resolution as unknown as { af?: Record<string, unknown> })?.af;
+  const body = (afPayload?.body as Record<string, unknown>) ?? null;
+  const cardKey =
+    typeof afPayload?.cardKey === "string"
+      ? afPayload.cardKey
+      : typeof body?.card_id === "string"
+        ? body.card_id
+        : null;
+  const run =
+    typeof afPayload?.run === "string"
+      ? afPayload.run
+      : typeof body?.run_id === "string"
+        ? body.run_id
+        : null;
+  return { cardKey, run };
+}
+
+export function ProjectSectionLabel({
+  children,
+  className,
+}: {
+  readonly children: string;
+  readonly className?: string;
+}) {
+  return (
+    <SectionLabel
+      className={cn(
+        "font-sans text-[length:var(--t-2xs)] font-semibold tracking-normal text-[var(--fg3)] normal-case",
+        className,
+      )}
+    >
+      {children}
+    </SectionLabel>
+  );
 }
 
 export function collectProjectDecisions({
@@ -84,15 +125,21 @@ export function collectProjectDecisions({
 }): ProjectDecisionItem[] {
   const items: ProjectDecisionItem[] = [];
   const seenSessions = new Set<string>();
+  const seenCardKeys = new Set<string>();
+  const seenRuns = new Set<string>();
 
   for (const item of inbox) {
-    if (item.projectId !== projectId || item.status !== "open") continue;
+    if (item.projectId !== projectId || !waitsForConfirmation(item)) continue;
     if (item.sessionId) seenSessions.add(item.sessionId);
+    const { cardKey, run } = readAfPayloadStrings(item);
+    if (cardKey) seenCardKeys.add(cardKey);
+    if (run) seenRuns.add(run);
     items.push({
       id: `inbox:${item.id}`,
       title: item.title,
-      subtitle: item.body?.trim() || item.kind,
+      subtitle: item.body?.trim() ?? "",
       kind: "inbox",
+      inboxKind: item.kind,
       inboxId: item.id,
     });
   }
@@ -110,10 +157,11 @@ export function collectProjectDecisions({
 
   for (const card of cards) {
     if (card.card_state.toUpperCase() !== "NEEDS_YOU") continue;
+    if (seenCardKeys.has(card.key) || (card.run && seenRuns.has(card.run))) continue;
     items.push({
       id: `card:${card.key}`,
       title: card.title?.trim() || card.origin?.trim() || card.key,
-      subtitle: card.run ? `run ${card.run}` : card.card_state,
+      subtitle: card.run ? `run ${card.run}` : "",
       kind: "card",
       runId: card.run ?? undefined,
       cardKey: card.key,
@@ -123,8 +171,10 @@ export function collectProjectDecisions({
   return items;
 }
 
-const NARA_ROW_CLASS =
-  "flex min-h-[var(--sz-control-lg)] w-full items-center gap-[var(--s3u)] border-b border-[var(--line)] px-[var(--s4u)] py-[var(--s3u)] text-left text-[length:var(--t-body)] transition-colors last:border-b-0 hover:bg-[var(--hov)] focus-visible:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)]";
+const NARA_STATIC_ROW_CLASS =
+  "flex min-h-[var(--sz-control-lg)] w-full items-center gap-[var(--s3u)] border-b border-[var(--line)] px-[var(--s4u)] py-[var(--s3u)] text-left text-[length:var(--t-body)] last:border-b-0";
+
+const NARA_ROW_CLASS = `${NARA_STATIC_ROW_CLASS} transition-colors hover:bg-[var(--hov)] focus-visible:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)]`;
 
 export function ProjectDecideSection({
   items,
@@ -143,13 +193,20 @@ export function ProjectDecideSection({
       className="space-y-[var(--s2u)]"
     >
       <div className="flex items-center gap-[var(--s2u)]">
-        <SectionLabel>{t("project.sectionDecide")}</SectionLabel>
+        <ProjectSectionLabel>{t("project.sectionDecide")}</ProjectSectionLabel>
         <span className="rounded-[var(--r-pill)] bg-[color-mix(in_oklch,var(--needs)_14%,transparent)] px-[var(--s2u)] py-[var(--s0_5u)] font-sans text-[length:var(--t-2xs)] font-semibold text-[var(--needs)] tabular-nums">
           {items.length}
         </span>
       </div>
       <div className="lst">
         {items.map((item) => {
+          const fallbackLabel =
+            item.kind === "inbox" && item.inboxKind
+              ? isKnownInboxItemKind(item.inboxKind)
+                ? t(`inbox.kindName.${item.inboxKind}`)
+                : t("inbox.badgeNotice")
+              : t("project.sectionDecide");
+          const subtitle = item.subtitle || fallbackLabel;
           const content = (
             <>
               <span className="flex size-[var(--s5u)] shrink-0 items-center justify-center text-[var(--needs)]">
@@ -158,7 +215,7 @@ export function ProjectDecideSection({
               <span className="min-w-0 flex-1">
                 <span className="block truncate font-medium text-[var(--fg)]">{item.title}</span>
                 <span className="block truncate text-[length:var(--t-2xs)] text-[var(--fg3)]">
-                  {item.subtitle}
+                  {subtitle}
                 </span>
               </span>
               <ChevronRight className="size-4 shrink-0 text-[var(--fg4)]" aria-hidden="true" />
@@ -213,7 +270,7 @@ export function ProjectDecideSection({
           }
 
           return (
-            <div key={item.id} className={NARA_ROW_CLASS}>
+            <div key={item.id} className={NARA_STATIC_ROW_CLASS}>
               {content}
             </div>
           );
@@ -271,7 +328,6 @@ export function ProjectWorkSummaryRows({
   githubLoading,
   githubError,
   automations,
-  scheduled,
   onOpenGithub,
 }: {
   readonly project: Project;
@@ -281,18 +337,15 @@ export function ProjectWorkSummaryRows({
   readonly githubLoading: boolean;
   readonly githubError: boolean;
   readonly automations: readonly Automation[];
-  readonly scheduled: readonly ScheduledRun[];
+  readonly scheduled?: readonly ScheduledRun[];
   readonly onOpenGithub: () => void;
 }) {
   const { t } = useI18n();
   const enabledAutomations = automations.filter((item) => item.enabled).length;
-  const nextScheduled = scheduled.length;
   const scheduleSummary =
     enabledAutomations > 0
       ? t("project.rowSchedulesCount", { count: enabledAutomations })
-      : nextScheduled > 0
-        ? t("project.rowSchedulesCount", { count: nextScheduled })
-        : null;
+      : t("project.rowSchedulesNone");
 
   const githubSummary = githubError
     ? t("project.unknown")
@@ -375,11 +428,10 @@ export function ProjectWorkSummaryRows({
 export function ProjectAssetsSection({
   project,
   onOpenSettings,
-  onOpenWork,
 }: {
   readonly project: Project;
   readonly onOpenSettings: () => void;
-  readonly onOpenWork: () => void;
+  readonly onOpenWork?: () => void;
 }) {
   const { t } = useI18n();
 
@@ -389,9 +441,9 @@ export function ProjectAssetsSection({
       aria-label={t("project.sectionAssets")}
       className="space-y-[var(--s2u)]"
     >
-      <SectionLabel>{t("project.sectionAssets")}</SectionLabel>
+      <ProjectSectionLabel>{t("project.sectionAssets")}</ProjectSectionLabel>
       <div className="lst">
-        <div className={NARA_ROW_CLASS}>
+        <div className={NARA_STATIC_ROW_CLASS}>
           <FolderGit2 className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
           <span className="min-w-0 flex-1">
             <span className="block font-medium text-[var(--fg)]">{t("project.rowPath")}</span>
@@ -401,7 +453,7 @@ export function ProjectAssetsSection({
           </span>
         </div>
         {project.kind === "github" && (
-          <div className={NARA_ROW_CLASS}>
+          <div className={NARA_STATIC_ROW_CLASS}>
             <GitBranch className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
             <span className="min-w-0 flex-1">
               <span className="block font-medium text-[var(--fg)]">{t("project.rowRepo")}</span>
@@ -415,10 +467,10 @@ export function ProjectAssetsSection({
                 {project.remoteWarning && (
                   <button
                     type="button"
-                    onClick={onOpenWork}
+                    onClick={onOpenSettings}
                     title={t("project.remoteMissingTitle")}
                     aria-label={t("project.remoteMissingAria")}
-                    className="inline-flex items-center text-[var(--needs)]"
+                    className="inline-flex items-center text-[var(--needs)] hover:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)]"
                   >
                     <AlertTriangle className="size-3.5" aria-hidden="true" />
                   </button>
@@ -596,7 +648,7 @@ export function ProjectMoreSection({
       aria-label={t("project.sectionMore")}
       className="space-y-[var(--s3u)]"
     >
-      <SectionLabel>{t("project.sectionMore")}</SectionLabel>
+      <ProjectSectionLabel>{t("project.sectionMore")}</ProjectSectionLabel>
 
       <div className="lst">
         <Link to="/bots" className={NARA_ROW_CLASS}>
@@ -701,7 +753,6 @@ export function ProjectMoreDialog({
 }) {
   const { t } = useI18n();
   const projectActions = useProjectActions();
-  const openPalette = useUiStore((s) => s.setPaletteOpen);
   const openStopAll = useUiStore((s) => s.setStopAllOpen);
   const { socket, runner, estopActive, runningCount } = useWorkspaceBarState();
   const { projectHold, isGlobalOnly, busy, mutationsLocked, applyHold } =
@@ -811,7 +862,7 @@ export function ProjectMoreDialog({
             </span>
             <ChevronRight className="size-4 shrink-0 text-[var(--fg4)]" aria-hidden="true" />
           </button>
-          <div className={cn(NARA_ROW_CLASS, "lg:hidden")}>
+          <div className={cn(NARA_STATIC_ROW_CLASS, "lg:hidden")}>
             <FolderGit2 className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
             <span className="min-w-0 flex-1 text-[length:var(--t-2xs)] text-[var(--fg3)]">
               {project.kind === "github" ? t("project.githubConnected") : t("project.localFolder")}
@@ -914,21 +965,26 @@ export function ProjectMoreDialog({
             data-testid="connection-today"
             onSelect={() => onOpenChange(false)}
           />
+          <Link
+            to="/settings/$section"
+            params={{ section: "network" }}
+            className={NARA_ROW_CLASS}
+            onClick={() => onOpenChange(false)}
+          >
+            <Monitor className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+            <span className="min-w-0 flex-1 font-medium text-[var(--fg)]">
+              {t("ambient.deviceSettings")}
+            </span>
+            <ChevronRight className="size-4 shrink-0 text-[var(--fg4)]" aria-hidden="true" />
+          </Link>
+          <Link to="/channels" className={NARA_ROW_CLASS} onClick={() => onOpenChange(false)}>
+            <Link2 className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+            <span className="min-w-0 flex-1 font-medium text-[var(--fg)]">
+              {t("ambient.channelSettings")}
+            </span>
+            <ChevronRight className="size-4 shrink-0 text-[var(--fg4)]" aria-hidden="true" />
+          </Link>
           <div className="flex flex-wrap items-center gap-[var(--s2u)] pt-[var(--s1u)]">
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              data-testid="ambient-palette-trigger"
-              className="max-md:min-h-[var(--sz-control-lg)] px-[var(--s3u)]"
-              onClick={() => {
-                onOpenChange(false);
-                openPalette(true);
-              }}
-            >
-              <Search className="size-3.5" aria-hidden="true" />
-              {t("nav.search")}
-            </Button>
             <Button
               type="button"
               size="sm"

@@ -9,6 +9,10 @@ import {
 } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  collectProjectDecisions,
+  ProjectWorkSummaryRows,
+} from "@/components/project/project-nara-sections";
 import { AppShell } from "@/components/shell/app-shell";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
@@ -341,5 +345,129 @@ describe("Project page Nara layout (#3330)", () => {
     expect(problemStrip.getAttribute("data-scope-status")).toBe("problem");
     expect(screen.getByTestId("af-header-grade").textContent).toContain("C");
     expect(screen.getByTestId("af-header-recovery-timer").textContent).toContain("꺼짐");
+  });
+
+  it("filters non-actionable inbox items, deduplicates NEEDS_YOU cards, and shows rowSchedulesNone when zero automations are enabled", async () => {
+    const snapshot = await makeProjectSnapshot();
+    const project = snapshot.projects[0];
+    if (!project) throw new Error("missing project");
+    const items = collectProjectDecisions({
+      projectId: PROJ_ID,
+      inbox: [
+        {
+          id: "i-msg",
+          kind: "message",
+          status: "open",
+          priority: "normal",
+          notify: "automation",
+          title: "단순 메시지",
+          body: "",
+          projectId: PROJ_ID,
+          sessionId: null,
+          threadId: null,
+          itemId: null,
+          requestId: null,
+          issue: null,
+          pr: null,
+          automationRunId: null,
+          createdAt: "2026-12-25T00:00:00.000Z",
+          updatedAt: "2026-12-25T00:00:00.000Z",
+          resolvedAt: null,
+          resolution: null,
+        },
+        {
+          id: "i-auto",
+          kind: "automation_result",
+          status: "open",
+          priority: "normal",
+          notify: "automation",
+          title: "자동화 결과",
+          body: "",
+          projectId: PROJ_ID,
+          sessionId: null,
+          threadId: null,
+          itemId: null,
+          requestId: null,
+          issue: null,
+          pr: null,
+          automationRunId: null,
+          createdAt: "2026-12-25T00:00:00.000Z",
+          updatedAt: "2026-12-25T00:00:00.000Z",
+          resolvedAt: null,
+          resolution: null,
+        },
+        {
+          id: "i-card",
+          kind: "approval",
+          status: "open",
+          priority: "high",
+          notify: "needs_you",
+          title: "카드 승인",
+          body: "",
+          projectId: PROJ_ID,
+          sessionId: null,
+          threadId: null,
+          itemId: null,
+          requestId: null,
+          issue: null,
+          pr: null,
+          automationRunId: null,
+          createdAt: "2026-12-25T00:00:00.000Z",
+          updatedAt: "2026-12-25T00:00:00.000Z",
+          resolvedAt: null,
+          resolution: {
+            by: "user",
+            at: "2026-12-25T00:00:00.000Z",
+            af: { cardKey: "card:dup", run: "run-dup" },
+          } as unknown as Record<string, never>,
+        },
+      ],
+      activeSessions: [],
+      cards: [
+        {
+          key: "card:dup",
+          origin: "card:dup",
+          title: "중복 카드",
+          run: "run-dup",
+          card_state: "NEEDS_YOU",
+          project: PROJ_ID,
+        },
+        {
+          key: "card:unique",
+          origin: "card:unique",
+          title: "별도 카드",
+          run: "run-uniq",
+          card_state: "NEEDS_YOU",
+          project: PROJ_ID,
+        },
+      ],
+    });
+    expect(items.map((item) => item.id)).toEqual(["inbox:i-card", "card:card:unique"]);
+
+    renderWithClient(
+      <ProjectWorkSummaryRows
+        project={project}
+        factory={false}
+        issuesCount={0}
+        prsCount={0}
+        githubLoading={false}
+        githubError={false}
+        automations={[]}
+        scheduled={[
+          {
+            automationId: "auto-1",
+            name: "일간 점검",
+            projectId: PROJ_ID,
+            at: "2026-12-26T00:00:00.000Z",
+            workKey: "auto:1",
+            skipped: false,
+          },
+        ]}
+        onOpenGithub={() => undefined}
+      />,
+      createMockClient(),
+      { withRouter: true },
+    );
+    expect((await screen.findByTestId("project-work-summary")).textContent).toContain("예약 없음");
   });
 });

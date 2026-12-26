@@ -208,7 +208,7 @@ export function AfHoldButton({
     return (
       <div
         data-testid="af-global-hold-badge"
-        className="flex items-center gap-[var(--s1_5u)] rounded-[var(--r-pill)] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_35%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_12%,transparent)] px-[var(--s2_5u)] py-[var(--s1u)] text-[length:var(--t-2xs)] font-medium text-[var(--needs,var(--status-waiting))]"
+        className="flex items-center gap-[var(--s1_5u)] rounded-[var(--r-pill)] border border-[color-mix(in_oklch,var(--needs)_35%,transparent)] bg-[color-mix(in_oklch,var(--needs)_12%,transparent)] px-[var(--s2_5u)] py-[var(--s1u)] text-[length:var(--t-2xs)] font-medium text-[var(--needs)]"
       >
         <ShieldAlert className="size-3.5 shrink-0" />
         <span>{t("project.holdGlobal")}</span>

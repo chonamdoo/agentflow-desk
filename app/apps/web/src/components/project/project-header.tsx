@@ -6,6 +6,7 @@ import {
   MessageSquarePlus,
   MoreHorizontal,
   RotateCcw,
+  Search,
   Settings2,
   ShieldCheck,
 } from "lucide-react";
@@ -28,6 +29,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { useUiStore } from "@/stores/ui";
 
 export interface ProjectDiagnosticsState {
   readonly check: (() => Promise<unknown>) | null;
@@ -36,7 +38,6 @@ export interface ProjectDiagnosticsState {
 }
 
 export function ProjectShellFallbackHeader({
-  isPhone,
   loading = false,
   title,
 }: {
@@ -44,18 +45,10 @@ export function ProjectShellFallbackHeader({
   readonly loading?: boolean;
   readonly title?: string;
 }) {
-  const registerUnifiedHeader = useRegisterUnifiedThreadHeader();
-  useLayoutEffect(() => {
-    if (!registerUnifiedHeader) return;
-    registerUnifiedHeader(1);
-    return () => registerUnifiedHeader(-1);
-  }, [registerUnifiedHeader]);
-
   return (
     <header
       data-slot="page-header"
       data-project-header="true"
-      data-testid={isPhone ? undefined : "ambient-bar"}
       className="flex min-h-[calc(var(--sz-control-lg)+var(--s2u))] shrink-0 items-center gap-[var(--s2u)] border-b border-[var(--line)] bg-[var(--paper)] px-[var(--s3u)] py-[var(--s1_5u)] md:px-[var(--s6u)]"
     >
       <MobileNavButton />
@@ -100,6 +93,7 @@ export function ProjectHeader({
   readonly onOpenScopeDetails: () => void;
 }) {
   const { t } = useI18n();
+  const openPalette = useUiStore((s) => s.setPaletteOpen);
   const registerUnifiedHeader = useRegisterUnifiedThreadHeader();
   useLayoutEffect(() => {
     if (!registerUnifiedHeader) return;
@@ -134,20 +128,7 @@ export function ProjectHeader({
           </h1>
           <span className="hidden shrink-0 items-center gap-[var(--s1_5u)] text-[length:var(--t-2xs)] text-[var(--fg4)] lg:inline-flex">
             {project.kind === "github" ? (
-              <>
-                <span>{t("project.githubConnected")}</span>
-                {project.remoteWarning && (
-                  <button
-                    type="button"
-                    onClick={onOpenWork}
-                    title={t("project.remoteMissingTitle")}
-                    aria-label={t("project.remoteMissingAria")}
-                    className="inline-flex items-center justify-center rounded-[var(--r-sm)] p-[var(--s1u)] text-[var(--needs)] hover:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)]"
-                  >
-                    <AlertTriangle className="size-3.5" aria-hidden="true" />
-                  </button>
-                )}
-              </>
+              <span>{t("project.githubConnected")}</span>
             ) : (
               <span className="inline-flex items-center gap-[var(--s1u)]">
                 <FolderGit2 className="size-3.5" aria-hidden="true" />
@@ -155,13 +136,27 @@ export function ProjectHeader({
               </span>
             )}
           </span>
+          {project.kind === "github" && project.remoteWarning && (
+            <button
+              type="button"
+              onClick={onOpenWork}
+              title={t("project.remoteMissingTitle")}
+              aria-label={t("project.remoteMissingAria")}
+              className="inline-flex shrink-0 items-center justify-center rounded-[var(--r-sm)] p-[var(--s1u)] text-[var(--needs)] hover:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:-outline-offset-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] max-md:min-h-[var(--sz-control-lg)] max-md:min-w-[var(--sz-control-lg)]"
+            >
+              <AlertTriangle className="size-3.5" aria-hidden="true" />
+            </button>
+          )}
           {estopActive && (
             <span
+              role="status"
               data-testid="ambient-estop-latched"
-              className="hidden shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-pill)] border border-[var(--halt-line)] bg-[var(--halt-bg)] px-[var(--s2_5u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] font-semibold text-[var(--halt-ink)] sm:inline-flex"
+              aria-label={t("ambient.estopLatched")}
+              title={t("ambient.estopLatched")}
+              className="inline-flex shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-pill)] border border-[var(--halt-line)] bg-[var(--halt-bg)] px-[var(--s2_5u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] font-semibold text-[var(--halt-ink)] max-md:px-[var(--s1_5u)] max-md:py-[var(--s1u)]"
             >
               <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
-              <span>{t("ambient.estopLatched")}</span>
+              <span className="max-md:sr-only">{t("ambient.estopLatched")}</span>
             </span>
           )}
           {confirmCount > 0 && (
@@ -194,11 +189,23 @@ export function ProjectHeader({
             </div>
           )}
           <Button
+            type="button"
+            size="icon"
+            variant="ghost"
+            data-testid="ambient-palette-trigger"
+            aria-label={t("nav.search")}
+            title={t("nav.search")}
+            className="size-[var(--sz-control-md)] max-md:size-[var(--sz-control-lg)] pointer-coarse:size-[var(--sz-control-lg)]"
+            onClick={(event) => openPalette(true, event.currentTarget)}
+          >
+            <Search aria-hidden="true" />
+          </Button>
+          <Button
             size="sm"
             variant={isSettingsView ? "secondary" : "ghost"}
             data-testid="project-settings-btn"
             aria-label={t("project.settingsBtn")}
-            className="max-md:min-h-[var(--sz-control-lg)] max-md:min-w-[var(--sz-control-lg)] px-[var(--s2_5u)]"
+            className="max-sm:hidden max-md:min-h-[var(--sz-control-lg)] max-md:min-w-[var(--sz-control-lg)] px-[var(--s2_5u)]"
             onClick={onToggleSettings}
           >
             <Settings2 aria-hidden="true" />
