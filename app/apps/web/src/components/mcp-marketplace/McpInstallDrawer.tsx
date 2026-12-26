@@ -12,7 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useClient } from "@/lib/api";
 import { useProviderChoices } from "@/lib/provider-choices";
-import { evaluateMcpInstallState, MCP_PROVIDER_LABELS } from "./mcp-install-state";
+import { evaluateMcpInstallState } from "./mcp-install-state";
 
 export interface BotOptionItem {
   readonly botId: string;
@@ -63,7 +63,7 @@ export function McpInstallDrawer({
   onInstalled,
 }: McpInstallDrawerProps) {
   const client = useClient();
-  const providerChoices = useProviderChoices(MCP_PROVIDER_LABELS);
+  const providerChoices = useProviderChoices({});
   const titleId = useId();
   const drawerSessionKey = entry
     ? `${entry.id}:${existingInstall?.installId ?? "new"}:${existingInstall?.updatedAt ?? 0}`

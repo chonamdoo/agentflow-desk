@@ -175,40 +175,28 @@ pub fn build_grade_d_exec_args_with_passthrough(
         return Ok(GradeDExecResolution::BypassedByClassBOff);
     }
 
-    let raw_args = match provider {
-        SupportedProvider::Claude => {
-            let mut args = vec!["--model".to_string(), model];
-            if let Some(eff) = effort {
-                args.push("--effort".to_string());
-                args.push(eff);
-            }
-            args
-        }
-        SupportedProvider::Codex => {
-            let mut args = vec!["-m".to_string(), model];
-            if let Some(eff) = effort {
-                args.push("-c".to_string());
-                args.push(format!("model_reasoning_effort=\"{eff}\""));
-            }
-            args
-        }
-        #[cfg(feature = "synthetic-provider")]
-        SupportedProvider::Synthetic => {
-            let mut args = vec!["--model".to_string(), model];
-            if provider.descriptor().models.reasoning_effort
-                && let Some(eff) = effort
-            {
-                args.push("--effort".to_string());
-                args.push(eff);
-            }
-            args
-        }
-        _ => {
-            return Err(GradeDPresetError::UnsupportedAfCodingProvider {
-                provider: provider.id().to_string(),
-            });
-        }
+    let af_worker = provider.descriptor().af_worker;
+    let Some(model_flag) = af_worker.model_flag else {
+        return Err(GradeDPresetError::UnsupportedAfCodingProvider {
+            provider: provider.id().to_string(),
+        });
     };
+    let mut raw_args = vec![model_flag.to_string(), model];
+    if provider.descriptor().models.reasoning_effort
+        && let Some(eff) = effort
+    {
+        match af_worker.effort_arg {
+            crate::providers::EffortArgFormat::Flag(flag) => {
+                raw_args.push(flag.to_string());
+                raw_args.push(eff);
+            }
+            crate::providers::EffortArgFormat::TomlConfig(key) => {
+                raw_args.push("-c".to_string());
+                raw_args.push(format!("{key}=\"{eff}\""));
+            }
+            crate::providers::EffortArgFormat::None => {}
+        }
+    }
     let exec_arg_pairs = wrap_exec_arg_pairs(&raw_args);
     Ok(GradeDExecResolution::Pinned(GradeDExecArgs {
         raw_args,

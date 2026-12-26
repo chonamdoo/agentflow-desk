@@ -1150,6 +1150,26 @@ final class LiveRepositoryContractTests: XCTestCase {
         XCTAssertFalse(paths.contains("/api/harness-progress/qa-evidence"))
     }
 
+    func testFetchEvidenceShowsTheStateTheServerHasNow() async throws {
+        let surface = try await makeSurface()
+        for (raw, expected) in [("WORKING", CardState.working), ("needs_you", .needsYou), ("SOMETHING_NEW", .idle)] {
+            MockDeskURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                let body: String
+                switch url.path {
+                case "/api/af/state": body = #"{"projects":[{"id":"p1","runs":[{"run":"r1","card_state":"\#(raw)"}]}]}"#
+                case "/api/snapshot": body = #"{"sessions":[]}"#
+                default: body = #"{"records":[]}"#
+                }
+                return (try self.response(url), Data(body.utf8))
+            }
+            let evidence = try await surface.fetchEvidence(
+                project: "p1", run: "r1", state: .readyToMerge, title: "t", pullRequests: []
+            )
+            XCTAssertEqual(evidence.cardState, expected, raw)
+        }
+    }
+
     func testFetchProjectsDecodesRegisteredProjectsAndNonArchivedSessionsWithoutAfRuns() async throws {
         let (repo, _) = try await makeRepository()
 
@@ -2511,5 +2531,45 @@ extension LiveRepositoryContractTests {
             }
             XCTAssertFalse(MockDeskURLProtocol.recordedRequests().contains { $0.httpMethod == "POST" })
         }
+    }
+
+    func testApproveRunExit75ReturnsRemoteUnreachableOutcome() async throws {
+        let (repo, _) = try await makeRepository()
+        let action = RunAction(index: 0, op: "approve", label: "병합 승인", actionKey: "k-approve")
+        let approval = ApprovalRequest(
+            id: "af:p1:c1:approval:0",
+            cardId: "c1",
+            source: .decisionInbox,
+            botId: "r1",
+            botName: "작업 r1",
+            runId: "r1",
+            actionId: "a1",
+            actionClass: .writeLocal,
+            title: "병합 승인 요청",
+            authorityTool: "af act",
+            authorityTarget: "r1",
+            payloadSha256: "hash",
+            botExplanation: "병합 승인",
+            reversible: true,
+            tainted: false,
+            policyEpoch: 0,
+            createdAt: Date(),
+            expiresAt: Date().addingTimeInterval(3600),
+            runAction: RunActionTarget(project: "p1", run: "r1", action: action)
+        )
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.path, "/api/af/act")
+            return (try self.response(url), Data(#"{"code":75,"stderr":"ssh failed"}"#.utf8))
+        }
+        let outcome = try await repo.submitApprovalDecision(
+            approval: approval,
+            decision: .approve,
+            biometricAttested: false,
+            denialReason: nil
+        )
+        XCTAssertFalse(outcome.acceptedByServer)
+        XCTAssertEqual(outcome.refusalCode, "remote_unreachable")
+        XCTAssertTrue(outcome.message.contains("결과를 확인하고 있어요"))
     }
 }
