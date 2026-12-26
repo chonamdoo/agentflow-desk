@@ -702,6 +702,7 @@ fn merge_legacy_board_snapshot(
     mut snapshot: Value,
     bots: Vec<Value>,
     approvals: Vec<Value>,
+    global_estop: bool,
 ) -> Value {
     let summaries: HashMap<String, Value> = snapshot
         .get("bots")
@@ -758,12 +759,13 @@ fn merge_legacy_board_snapshot(
                         .cloned()
                         .unwrap_or(Value::Bool(false)),
                 );
+                let bot_estopped = obj.get("state").and_then(Value::as_str) == Some("estopped");
                 obj.insert(
                     "estopped".to_string(),
                     summary
                         .and_then(|s| s.get("estopped"))
                         .cloned()
-                        .unwrap_or(Value::Bool(false)),
+                        .unwrap_or(Value::Bool(global_estop || bot_estopped)),
                 );
             }
             bot
@@ -5008,7 +5010,13 @@ pub async fn handle(
                     &scope,
                     db.list_bot_approvals_in_projects(None, scope.allowed_in(db)?.as_deref())?,
                 )?;
-                Ok(merge_legacy_board_snapshot(snapshot, bots, approvals))
+                let global_estop = db.get_estop()?.0;
+                Ok(merge_legacy_board_snapshot(
+                    snapshot,
+                    bots,
+                    approvals,
+                    global_estop,
+                ))
             })
             .await;
             return Some(match res {
@@ -9367,5 +9375,37 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn merge_legacy_board_snapshot_preserves_estop_fallback_when_summary_missing() {
+        let snapshot = json!({
+            "kind": "snapshot",
+            "bots": [{
+                "botId": "existing",
+                "displayName": "Existing",
+                "workingCount": 1,
+                "needsYouCount": 0,
+                "activeRing": true,
+                "estopped": true
+            }]
+        });
+        let bots = vec![
+            json!({ "botId": "existing", "displayName": "Existing", "state": "active" }),
+            json!({ "botId": "new-active", "displayName": "New Active", "state": "active" }),
+            json!({ "botId": "new-estopped", "displayName": "New Estopped", "state": "estopped" }),
+        ];
+
+        let global_on = merge_legacy_board_snapshot(snapshot.clone(), bots.clone(), vec![], true);
+        let on_bots = global_on["bots"].as_array().expect("bots");
+        assert_eq!(on_bots[0]["estopped"], true);
+        assert_eq!(on_bots[1]["estopped"], true);
+        assert_eq!(on_bots[2]["estopped"], true);
+
+        let global_off = merge_legacy_board_snapshot(snapshot, bots, vec![], false);
+        let off_bots = global_off["bots"].as_array().expect("bots");
+        assert_eq!(off_bots[0]["estopped"], true);
+        assert_eq!(off_bots[1]["estopped"], false);
+        assert_eq!(off_bots[2]["estopped"], true);
     }
 }

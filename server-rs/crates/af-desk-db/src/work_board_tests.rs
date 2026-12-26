@@ -399,3 +399,84 @@ fn snapshot_reads_one_database_state_while_another_connection_writes() {
     std::fs::remove_dir_all(&dir).expect("remove temp dir");
     assert!(flips.load(Ordering::SeqCst) > 0);
 }
+
+#[test]
+fn cursor_rejects_epoch_or_filter_changes_even_when_served_rows_match() {
+    let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+    crate::test_support::seed_room_bots(&db, &["alpha"]);
+    db.with_conn(|conn| {
+        for (run_id, state, updated_at) in [
+            ("run-3", "RUNNING", 300),
+            ("run-2", "RUNNING", 200),
+            ("run-1", "RUNNING", 100),
+        ] {
+            conn.execute(
+                "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at) \
+                 VALUES (?1, 'alpha', 'custom', ?1, 'owner', 0, 1, 1, ?2, 1, ?3, ?3)",
+                params![run_id, state, updated_at],
+            )?;
+        }
+        Ok(())
+    })
+    .expect("seed runs");
+    let seq = AtomicI64::new(0);
+    let read = |epoch: i64, params: &[(&str, &str)]| {
+        db.work_board_snapshot(&board_query(params), epoch, &seq, |_| true)
+    };
+
+    let page1 = read(10, &[("bucket", "in_progress"), ("limit", "2")]).expect("page1");
+    let cursor = page1["nextCursor"].as_str().expect("cursor");
+
+    let same_next = read(
+        10,
+        &[
+            ("bucket", "in_progress"),
+            ("limit", "2"),
+            ("cursor", cursor),
+        ],
+    )
+    .expect("matching epoch and filter continues");
+    assert_eq!(same_next["rows"][0]["rowId"], "bot:run-1");
+
+    for (epoch, params) in [
+        (
+            11,
+            vec![
+                ("bucket", "in_progress"),
+                ("limit", "2"),
+                ("cursor", cursor),
+            ],
+        ),
+        (10, vec![("limit", "2"), ("cursor", cursor)]),
+        (
+            10,
+            vec![
+                ("bucket", "in_progress"),
+                ("search", "run-"),
+                ("limit", "2"),
+                ("cursor", cursor),
+            ],
+        ),
+        (
+            10,
+            vec![
+                ("bucket", "in_progress"),
+                ("botId", "alpha"),
+                ("limit", "2"),
+                ("cursor", cursor),
+            ],
+        ),
+    ] {
+        let err = read(epoch, &params).expect_err("changed epoch or filter must reject cursor");
+        assert!(
+            matches!(
+                err,
+                DbError::Conflict {
+                    code: "cursor_stale",
+                    ..
+                }
+            ),
+            "epoch={epoch} params={params:?} got {err:?}"
+        );
+    }
+}

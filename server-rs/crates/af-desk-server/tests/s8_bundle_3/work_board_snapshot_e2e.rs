@@ -849,5 +849,47 @@ async fn work_board_paging_handles_ties_updates_and_stale_cursors() {
         "{stale_default}"
     );
 
+    let (st, filtered_page1) = send(
+        fx.port,
+        "GET",
+        "/api/bots/board?view=snapshot&bucket=in_progress&limit=2",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{filtered_page1}");
+    assert_eq!(row_ids(&filtered_page1), ["bot:run-new", "bot:run-b"]);
+    let filter_cursor = filtered_page1["nextCursor"]
+        .as_str()
+        .expect("filter cursor")
+        .to_string();
+
+    for path in [
+        format!("/api/bots/board?view=snapshot&limit=2&cursor={filter_cursor}"),
+        format!(
+            "/api/bots/board?view=snapshot&bucket=in_progress&search=run-&limit=2&cursor={filter_cursor}"
+        ),
+        format!(
+            "/api/bots/board?view=snapshot&bucket=in_progress&botId={bot_id}&limit=2&cursor={filter_cursor}"
+        ),
+    ] {
+        let (st, body) = send(fx.port, "GET", &path, None).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{path}: {body}");
+        assert_eq!(body["error"]["code"], "cursor_stale", "{path}: {body}");
+    }
+
+    let fx = fx.restart("paging-epoch-change").await;
+    let (st, after_restart) = send(
+        fx.port,
+        "GET",
+        &format!("/api/bots/board?view=snapshot&bucket=in_progress&limit=2&cursor={filter_cursor}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{after_restart}");
+    assert_eq!(
+        after_restart["error"]["code"], "cursor_stale",
+        "{after_restart}"
+    );
+
     fx.stop();
 }

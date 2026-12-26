@@ -70,9 +70,10 @@ impl WorkBoardCursor {
     }
 }
 
-fn digest_of(row_ids: &BTreeSet<String>) -> String {
-    let joined: Vec<&str> = row_ids.iter().map(String::as_str).collect();
-    sha256_lower_hex(joined.join("\n").as_bytes())
+fn cursor_digest(epoch: i64, query: &WorkBoardQuery, row_ids: &BTreeSet<String>) -> String {
+    let served: Vec<&str> = row_ids.iter().map(String::as_str).collect();
+    let payload = json!([epoch, query.bot_id, query.bucket, query.search, served]);
+    sha256_lower_hex(payload.to_string().as_bytes())
 }
 
 pub fn open_counts_sql() -> String {
@@ -239,8 +240,13 @@ fn stop_reason(run_state: &str, bucket: &str, bot_state: &str, estop: bool, epoc
     }
 }
 
-fn ensure_served(cursor: &WorkBoardCursor, served: &BTreeSet<String>) -> Result<(), DbError> {
-    if digest_of(served) == cursor.served_digest {
+fn ensure_served(
+    cursor: &WorkBoardCursor,
+    epoch: i64,
+    query: &WorkBoardQuery,
+    served: &BTreeSet<String>,
+) -> Result<(), DbError> {
+    if cursor_digest(epoch, query, served) == cursor.served_digest {
         return Ok(());
     }
     Err(DbError::Conflict {
@@ -352,7 +358,7 @@ impl BotsDb<'_> {
                 if let Some(cursor) = unchecked_cursor
                     && cursor.is_before(updated_at, &row_id)
                 {
-                    ensure_served(cursor, &served)?;
+                    ensure_served(cursor, epoch, query, &served)?;
                     unchecked_cursor = None;
                 }
 
@@ -407,7 +413,7 @@ impl BotsDb<'_> {
                 last_key = Some((updated_at, row_id));
             }
             if let Some(cursor) = unchecked_cursor {
-                ensure_served(cursor, &served)?;
+                ensure_served(cursor, epoch, query, &served)?;
             }
 
             let next_cursor = last_key
@@ -416,7 +422,7 @@ impl BotsDb<'_> {
                     format!(
                         "{updated_at}:{}:{}:{row_id}",
                         served.len(),
-                        digest_of(&served)
+                        cursor_digest(epoch, query, &served)
                     )
                 });
             let bots: Vec<Value> = bots
