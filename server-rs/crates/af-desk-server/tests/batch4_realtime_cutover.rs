@@ -576,6 +576,7 @@ async fn recv_pty_handshake_expect_attached(
 
 async fn collect_pty_output_until(
     ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    stage: &str,
     needle: &str,
     timeout: Duration,
 ) -> String {
@@ -585,21 +586,31 @@ async fn collect_pty_output_until(
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(
             !remaining.is_zero(),
-            "timed out waiting for {needle:?} in PTY output: {acc:?}"
+            "stage={stage}: timed out after {timeout:?} waiting for {needle:?} in PTY output: {acc:?}"
         );
-        let frame = tokio::time::timeout(remaining, ws.next())
+        let Some(message) = tokio::time::timeout(remaining, ws.next())
             .await
-            .expect("pty frame timeout")
-            .expect("pty frame stream")
-            .expect("pty frame ok");
+            .unwrap_or_else(|err| {
+                panic!(
+                    "stage={stage}: pty frame timeout after {timeout:?} waiting for {needle:?}: {err}; output={acc:?}"
+                )
+            })
+        else {
+            panic!(
+                    "stage={stage}: pty frame stream ended waiting for {needle:?}; output={acc:?}"
+            );
+        };
+        let frame = message.unwrap_or_else(|err| {
+            panic!("stage={stage}: pty frame error waiting for {needle:?}: {err}; output={acc:?}")
+        });
         let txt = frame.to_text().expect("pty output text");
         assert!(
             !txt.starts_with('\u{0000}'),
-            "unexpected control frame leaked into output stream: {txt:?}"
+            "stage={stage}: unexpected control frame leaked into output stream: {txt:?}; output={acc:?}"
         );
         assert!(
             !txt.contains("\"type\":\"pty.output\"") && !txt.contains("\"type\":\"pty.resized\""),
-            "unexpected raw JSON framing leaked into output stream: {txt:?}"
+            "stage={stage}: unexpected raw JSON framing leaked into output stream: {txt:?}; output={acc:?}"
         );
         acc.push_str(txt);
     }
@@ -608,27 +619,49 @@ async fn collect_pty_output_until(
 
 async fn wait_for_pty_exited(
     ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    stage: &str,
     expected_pty_id: &str,
     timeout: Duration,
 ) -> Value {
+    let mut seen = String::new();
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(
             !remaining.is_zero(),
-            "timed out waiting for exited control frame"
+            "stage={stage}: timed out after {timeout:?} waiting for exited control frame for {expected_pty_id:?}; seen={seen:?}"
         );
-        let frame = tokio::time::timeout(remaining, ws.next())
+        let Some(message) = tokio::time::timeout(remaining, ws.next())
             .await
-            .expect("pty exit timeout")
-            .expect("pty exit stream")
-            .expect("pty exit ok");
+            .unwrap_or_else(|err| {
+                panic!(
+                    "stage={stage}: pty exit timeout after {timeout:?} waiting for {expected_pty_id:?}: {err}; seen={seen:?}"
+                )
+            })
+        else {
+            panic!(
+                    "stage={stage}: pty exit stream ended waiting for {expected_pty_id:?}; seen={seen:?}"
+            );
+        };
+        let frame = message.unwrap_or_else(|err| {
+                panic!(
+                    "stage={stage}: pty exit error waiting for {expected_pty_id:?}: {err}; seen={seen:?}"
+                )
+            });
         if let Ok(txt) = frame.to_text() {
             if let Some(ctrl_raw) = txt.strip_prefix('\u{0000}') {
                 let ctrl: Value = serde_json::from_str(ctrl_raw).expect("ctrl json");
                 assert_eq!(ctrl["type"], "exited");
                 assert_eq!(ctrl["ptyId"], expected_pty_id);
                 return ctrl;
+            }
+            if seen.len() < 4096 {
+                let take = 4096 - seen.len();
+                let mut end = txt.len().min(take);
+                while end > 0 && !txt.is_char_boundary(end) {
+                    end -= 1;
+                }
+                seen.push_str(&txt[..end]);
             }
             assert!(!txt.contains("\"type\":\"pty.output\""));
         }
@@ -736,7 +769,9 @@ async fn g4_real_interactive_pty_ws_session() {
         ))
         .await
         .expect("send command");
-    let io_out = collect_pty_output_until(&mut pty_ws, "IO_DONE", Duration::from_secs(5)).await;
+    let io_out =
+        collect_pty_output_until(&mut pty_ws, "initial-io", "IO_DONE", Duration::from_secs(5))
+            .await;
     assert!(io_out.contains("OUT_SUM:42"));
     assert!(io_out.contains("ERR_MARK"));
     assert!(io_out.contains("TOK_VAL:UNSET"));
@@ -754,7 +789,13 @@ async fn g4_real_interactive_pty_ws_session() {
         ))
         .await
         .expect("send stty 1");
-    let size1 = collect_pty_output_until(&mut pty_ws, "24 80", Duration::from_secs(5)).await;
+    let size1 = collect_pty_output_until(
+        &mut pty_ws,
+        "initial-stty-size",
+        "24 80",
+        Duration::from_secs(5),
+    )
+    .await;
     assert!(size1.contains("24 80"));
 
     pty_ws
@@ -773,7 +814,13 @@ async fn g4_real_interactive_pty_ws_session() {
         ))
         .await
         .expect("send stty 2");
-    let size2 = collect_pty_output_until(&mut pty_ws, "39 113", Duration::from_secs(5)).await;
+    let size2 = collect_pty_output_until(
+        &mut pty_ws,
+        "resized-stty-size",
+        "39 113",
+        Duration::from_secs(5),
+    )
+    .await;
     assert!(size2.contains("39 113"));
 
     pty_ws
@@ -784,7 +831,8 @@ async fn g4_real_interactive_pty_ws_session() {
         ))
         .await
         .expect("send exit");
-    let exited = wait_for_pty_exited(&mut pty_ws, &pty_id, Duration::from_secs(5)).await;
+    let exited =
+        wait_for_pty_exited(&mut pty_ws, "shell-exit", &pty_id, Duration::from_secs(5)).await;
     assert_eq!(exited["exitCode"], 0);
     let _ = pty_ws.close(None).await;
     assert!(wait_for_pid_exit(pid, Duration::from_secs(3)).await);
@@ -809,15 +857,26 @@ async fn g4_real_interactive_pty_ws_session() {
         ))
         .await
         .expect("send 16 KiB paste");
-    let duplex_out =
-        collect_pty_output_until(&mut duplex_ws, "DUPLEX_TAIL", Duration::from_secs(5)).await;
+    let duplex_out = collect_pty_output_until(
+        &mut duplex_ws,
+        "duplex-cat-paste",
+        "DUPLEX_TAIL",
+        Duration::from_secs(5),
+    )
+    .await;
     assert!(duplex_out.contains("DUPLEX_HEAD_"));
     assert!(duplex_out.len() >= 16_384);
     duplex_ws
         .send(Message::Text(json!({ "type": "kill" }).to_string().into()))
         .await
         .expect("kill duplex cat");
-    let _ = wait_for_pty_exited(&mut duplex_ws, &duplex_pty_id, Duration::from_secs(5)).await;
+    let _ = wait_for_pty_exited(
+        &mut duplex_ws,
+        "duplex-cat-kill",
+        &duplex_pty_id,
+        Duration::from_secs(5),
+    )
+    .await;
     let _ = duplex_ws.close(None).await;
     assert!(wait_for_pid_exit(duplex_pid, Duration::from_secs(3)).await);
 
@@ -840,14 +899,26 @@ async fn g4_real_interactive_pty_ws_session() {
         ))
         .await
         .expect("send sleep");
-    let kill_out = collect_pty_output_until(&mut kill_ws, "_DONE", Duration::from_secs(5)).await;
+    let kill_out = collect_pty_output_until(
+        &mut kill_ws,
+        "kill-grandchild-spawn",
+        "_DONE",
+        Duration::from_secs(5),
+    )
+    .await;
     let kill_grandchild_pid = parse_tagged_pid(&kill_out, "GCPID=", "_DONE");
     assert!(is_pid_alive(kill_grandchild_pid));
     kill_ws
         .send(Message::Text(json!({ "type": "kill" }).to_string().into()))
         .await
         .expect("send kill");
-    let _ = wait_for_pty_exited(&mut kill_ws, &kill_pty_id, Duration::from_secs(5)).await;
+    let _ = wait_for_pty_exited(
+        &mut kill_ws,
+        "kill-grandchild-exit",
+        &kill_pty_id,
+        Duration::from_secs(5),
+    )
+    .await;
     let _ = kill_ws.close(None).await;
     assert!(wait_for_pid_exit(kill_pid, Duration::from_secs(3)).await);
     assert!(wait_for_pid_exit(kill_grandchild_pid, Duration::from_secs(3)).await);
@@ -871,8 +942,13 @@ async fn g4_real_interactive_pty_ws_session() {
         ))
         .await
         .expect("send detach marker");
-    let detach_out =
-        collect_pty_output_until(&mut detach_ws, "_SCROLL_MARK459", Duration::from_secs(5)).await;
+    let detach_out = collect_pty_output_until(
+        &mut detach_ws,
+        "detach-spawn",
+        "_SCROLL_MARK459",
+        Duration::from_secs(5),
+    )
+    .await;
     let detach_grandchild_pid = parse_tagged_pid(&detach_out, "DTPID=", "_SCROLL_MARK459");
     assert!(is_pid_alive(detach_grandchild_pid));
     let _ = detach_ws.close(None).await;
@@ -893,8 +969,13 @@ async fn g4_real_interactive_pty_ws_session() {
     assert_eq!(reattach_ready["rows"], 24);
     assert_eq!(reattached_id, detach_pty_id);
     assert_eq!(reattached_pid, detach_pid);
-    let replayed =
-        collect_pty_output_until(&mut reattach_ws, "_SCROLL_MARK459", Duration::from_secs(5)).await;
+    let replayed = collect_pty_output_until(
+        &mut reattach_ws,
+        "reattach-scrollback",
+        "_SCROLL_MARK459",
+        Duration::from_secs(5),
+    )
+    .await;
     assert!(replayed.contains("_SCROLL_MARK459"));
 
     reattach_ws
@@ -910,6 +991,7 @@ async fn g4_real_interactive_pty_ws_session() {
         .expect("send post-reattach command");
     let live_after_reattach = collect_pty_output_until(
         &mut reattach_ws,
+        "reattach-live-command",
         "REATTACH_VAR=survives_detach_459",
         Duration::from_secs(5),
     )
@@ -920,7 +1002,13 @@ async fn g4_real_interactive_pty_ws_session() {
         .send(Message::Text(json!({ "type": "kill" }).to_string().into()))
         .await
         .expect("kill reattached pty");
-    let _ = wait_for_pty_exited(&mut reattach_ws, &detach_pty_id, Duration::from_secs(5)).await;
+    let _ = wait_for_pty_exited(
+        &mut reattach_ws,
+        "reattach-kill",
+        &detach_pty_id,
+        Duration::from_secs(5),
+    )
+    .await;
     let _ = reattach_ws.close(None).await;
     assert!(wait_for_pid_exit(detach_pid, Duration::from_secs(3)).await);
     assert!(wait_for_pid_exit(detach_grandchild_pid, Duration::from_secs(3)).await);
@@ -976,10 +1064,21 @@ async fn g4_real_interactive_pty_ws_session() {
         ))
         .await
         .expect("send session pwd");
-    let sess_out =
-        collect_pty_output_until(&mut sess_ws, "SESS_DONE", Duration::from_secs(5)).await;
+    let sess_out = collect_pty_output_until(
+        &mut sess_ws,
+        "session-pwd",
+        "SESS_DONE",
+        Duration::from_secs(5),
+    )
+    .await;
     assert!(sess_out.contains("proj"));
-    let _ = wait_for_pty_exited(&mut sess_ws, &sess_pty_id, Duration::from_secs(5)).await;
+    let _ = wait_for_pty_exited(
+        &mut sess_ws,
+        "session-exit",
+        &sess_pty_id,
+        Duration::from_secs(5),
+    )
+    .await;
     let _ = sess_ws.close(None).await;
     assert!(wait_for_pid_exit(sess_pid, Duration::from_secs(3)).await);
 
@@ -1028,8 +1127,13 @@ async fn g4_real_interactive_pty_ws_session() {
         ))
         .await
         .expect("send detached shutdown pty command");
-    let detached_shutdown_out =
-        collect_pty_output_until(&mut detached_shutdown_ws, "_DONE", Duration::from_secs(5)).await;
+    let detached_shutdown_out = collect_pty_output_until(
+        &mut detached_shutdown_ws,
+        "detached-shutdown-spawn",
+        "_DONE",
+        Duration::from_secs(5),
+    )
+    .await;
     let detached_shutdown_grandchild_pid =
         parse_tagged_pid(&detached_shutdown_out, "DSPID=", "_DONE");
     assert!(is_pid_alive(detached_shutdown_grandchild_pid));
@@ -1058,8 +1162,13 @@ async fn g4_real_interactive_pty_ws_session() {
         ))
         .await
         .expect("send shutdown pty command");
-    let shutdown_out =
-        collect_pty_output_until(&mut shutdown_ws, "_DONE", Duration::from_secs(5)).await;
+    let shutdown_out = collect_pty_output_until(
+        &mut shutdown_ws,
+        "shutdown-spawn",
+        "_DONE",
+        Duration::from_secs(5),
+    )
+    .await;
     let shutdown_grandchild_pid = parse_tagged_pid(&shutdown_out, "SDPID=", "_DONE");
     assert!(is_pid_alive(shutdown_grandchild_pid));
 

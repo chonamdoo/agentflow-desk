@@ -1,9 +1,4 @@
-import type {
-  AgentConfigProvider,
-  AgentConfigScope,
-  HookHandler,
-  SnapshotProviderDescriptor,
-} from "@codeden/contracts";
+import type { AgentConfigScope, HookHandler, SnapshotProviderDescriptor } from "@codeden/contracts";
 import { providerDisplayName } from "@/lib/provider-choices";
 
 export const SCOPE_LABELS: Record<AgentConfigScope, string> = {
@@ -12,11 +7,7 @@ export const SCOPE_LABELS: Record<AgentConfigScope, string> = {
   local: "Local (private)",
 };
 
-export const PROVIDER_LABELS: Record<AgentConfigProvider, string> = {
-  claude: "Claude Code",
-  codex: "Codex",
-  agy: "Antigravity",
-};
+export const PROVIDER_LABELS: Readonly<Record<string, string>> = {};
 
 export function providerName(
   providers: readonly SnapshotProviderDescriptor[],

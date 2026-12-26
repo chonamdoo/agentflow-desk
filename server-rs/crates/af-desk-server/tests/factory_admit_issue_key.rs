@@ -110,7 +110,12 @@ async fn setup_autonomous_project(
             "name": "Admit Factory Proj",
             "path": repo,
             "kind": "github",
-            "github": { "owner": owner, "repo": name }
+            "github": {
+                "owner": owner,
+                "repo": name,
+                "remoteUrl": format!("https://github.com/{owner}/{name}.git"),
+                "defaultBranch": "main"
+            }
         }),
         None => json!({
             "name": "Admit Local Proj",

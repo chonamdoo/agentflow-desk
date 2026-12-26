@@ -216,7 +216,12 @@ describe("D2-B BotRoutingPanel UX overhaul", () => {
     vi.spyOn(client, "getSnapshot").mockResolvedValue({
       ...snapshot,
       providers: [
-        { id: "claude", displayName: "Claude", aliases: ["claude-code"] },
+        {
+          id: "claude",
+          botBindingHarness: "claude-code",
+          displayName: "Claude",
+          aliases: ["claude-code"],
+        },
         { id: "codex", displayName: "Codex", aliases: [] },
         { id: "agy", displayName: "Antigravity", aliases: ["antigravity"] },
         {
@@ -258,14 +263,14 @@ describe("D2-B BotRoutingPanel UX overhaul", () => {
         ["claude-code", "Claude"],
         ["codex", "Codex"],
         ["agy", "Antigravity"],
+        ["new-cli", "New CLI"],
+        ["deferred-cli", "Deferred CLI"],
+        ["local-cli", "Local CLI"],
         ["ollama", "ollama"],
         ["lmstudio", "lmstudio"],
         ["acp", "acp"],
         ["openai-compat", "openai-compat"],
         ["http-media", "http-media"],
-        ["new-cli", "New CLI"],
-        ["deferred-cli", "Deferred CLI"],
-        ["local-cli", "Local CLI"],
       ]),
     );
     const list = within(panel).getByTestId("bot-bindings-list");

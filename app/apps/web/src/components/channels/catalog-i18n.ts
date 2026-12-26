@@ -59,6 +59,7 @@ export interface CatalogCopy {
   readonly mcpFormInvalidUrl: string;
   readonly mcpFormInvalidName: string;
   readonly mcpFormInvalidCommand: string;
+  readonly mcpFormNoSseProvider: string;
   readonly presetHttpsTitle: string;
   readonly presetHttpsDesc: string;
   readonly presetSseTitle: string;
@@ -118,8 +119,7 @@ const KO_CATALOG_COPY: CatalogCopy = {
   mcpTestOk: "연결됨",
   mcpTestFail: "연결 실패",
   mcpPresetsHeading: "MCP 슬롯 빠른 추가",
-  mcpPresetsSubtitle:
-    "기존 프로바이더 MCP 설정 파일에 HTTPS, SSE(Claude), stdio 서버를 저장합니다.",
+  mcpPresetsSubtitle: "기존 프로바이더 MCP 설정 파일에 HTTPS, SSE, stdio 서버를 저장합니다.",
   mcpPresetAddButton: "슬롯 구성",
   mcpFormTitle: "MCP 서버 등록",
   mcpFormNameLabel: "서버 이름",
@@ -133,10 +133,12 @@ const KO_CATALOG_COPY: CatalogCopy = {
   mcpFormInvalidUrl: "https://로 시작하는 올바른 URL을 입력하세요.",
   mcpFormInvalidName: "서버 이름은 영문, 숫자, ., _, -만 사용할 수 있습니다.",
   mcpFormInvalidCommand: "실행할 명령을 입력하세요.",
+  mcpFormNoSseProvider: "SSE 전송을 지원하는 프로바이더가 없습니다.",
   presetHttpsTitle: "원격 HTTPS MCP 서버",
   presetHttpsDesc: "직접 운영하는 Streamable HTTP MCP 엔드포인트를 연결합니다.",
   presetSseTitle: "원격 SSE MCP 서버",
-  presetSseDesc: "직접 운영하는 Server-Sent Events 기반 HTTPS MCP 서버를 Claude에 연결합니다.",
+  presetSseDesc:
+    "직접 운영하는 Server-Sent Events 기반 HTTPS MCP 서버를 SSE 지원 프로바이더에 연결합니다.",
   presetStdioTitle: "로컬 stdio MCP 서버",
   presetStdioDesc: "호스트에 설치된 로컬 CLI MCP 도구를 표준 입출력으로 연결합니다.",
   presetDocsTitle: "문서·지식 HTTPS MCP 서버",
@@ -194,7 +196,7 @@ const EN_CATALOG_COPY: CatalogCopy = {
   mcpTestFail: "Failed",
   mcpPresetsHeading: "Quick-Add Owner MCP Slots",
   mcpPresetsSubtitle:
-    "Saves owner-managed HTTPS, SSE (Claude), or stdio entries into the provider MCP config file.",
+    "Saves owner-managed HTTPS, SSE, or stdio entries into the provider MCP config file.",
   mcpPresetAddButton: "Configure Slot",
   mcpFormTitle: "Register MCP Server",
   mcpFormNameLabel: "Server Name",
@@ -208,10 +210,12 @@ const EN_CATALOG_COPY: CatalogCopy = {
   mcpFormInvalidUrl: "Enter a valid https:// endpoint URL.",
   mcpFormInvalidName: "Server name may only contain letters, digits, ., _, and -.",
   mcpFormInvalidCommand: "Enter a command to launch the stdio MCP server.",
+  mcpFormNoSseProvider: "No registered provider supports SSE transport.",
   presetHttpsTitle: "Remote HTTPS MCP Server",
   presetHttpsDesc: "Connect an owner-operated Streamable HTTP MCP endpoint.",
   presetSseTitle: "Remote SSE MCP Server",
-  presetSseDesc: "Connect an owner-operated Server-Sent Events HTTPS MCP endpoint for Claude.",
+  presetSseDesc:
+    "Connect an owner-operated Server-Sent Events HTTPS MCP endpoint to an SSE-capable provider.",
   presetStdioTitle: "Local stdio MCP Server",
   presetStdioDesc: "Attach a local CLI MCP tool installed on this host over stdio.",
   presetDocsTitle: "Docs & Knowledge HTTPS MCP Server",

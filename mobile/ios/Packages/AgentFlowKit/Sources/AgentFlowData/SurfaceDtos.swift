@@ -1072,7 +1072,7 @@ enum SurfaceMapper {
             cards.append(
                 BoardCard(
                     id: "approval:\(approval.id)",
-                    title: approval.source != .botApproval ? approval.title : "\(approval.authorityTool) → \(approval.authorityTarget)",
+                    title: approval.skillScript != nil || approval.source != .botApproval ? approval.title : "\(approval.authorityTool) → \(approval.authorityTarget)",
                     cardState: .needsYou,
                     waitingKind: .human,
                     kindTag: "approval",
@@ -1115,7 +1115,8 @@ enum SurfaceMapper {
             rawKind: dto.kind,
             isApproval: dto.kind == "approval",
             sessionId: dto.sessionId.flatMap { $0.isEmpty ? nil : $0 },
-            projectId: dto.projectId
+            projectId: dto.projectId,
+            isOpen: dto.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "open"
         )
     }
 
