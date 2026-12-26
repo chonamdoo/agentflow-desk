@@ -74,6 +74,13 @@ public struct RootView: View {
         self.stores = stores
     }
 
+    private var hostResourcesStreamKey: String? {
+        guard stores.shouldPoll, let profileId = stores.connection.state.activeProfile?.id else {
+            return nil
+        }
+        return "\(profileId):\(stores.connection.state.pairedGeneration)"
+    }
+
     public var body: some View {
         GeometryReader { geometry in
             shell(layout: AgentFlowTabLayout(windowWidth: geometry.size.width))
@@ -520,12 +527,11 @@ public struct RootView: View {
                 stores.accountFailover.send(.receivedRealtime(event))
             }
         }
-        .task(id: stores.connection.state.activeProfile?.id) {
-            guard let hostId = stores.connection.state.activeProfile?.id else {
-                stores.hostResources.send(.syncActiveHost(hostId: nil))
-                return
-            }
+        .onChange(of: stores.connection.state.activeProfile?.id, initial: true) { _, hostId in
             stores.hostResources.send(.syncActiveHost(hostId: hostId))
+        }
+        .task(id: hostResourcesStreamKey) {
+            guard stores.shouldPoll, let hostId = stores.connection.state.activeProfile?.id else { return }
             var sawInitialHostResync = false
             for await event in stores.roomRealtimeClient.streamHostResourcesEvents() {
                 Self.handleHostResourcesEvent(

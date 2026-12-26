@@ -1433,7 +1433,11 @@ public final class AppStores {
             }
         }
 
-        self.evidence = makeEvidenceStore(repository: evidenceRepo, currentHost: currentHost) { board.state.pullRequests }
+        self.evidence = makeEvidenceStore(
+            repository: evidenceRepo,
+            currentHost: currentHost,
+            notifyIfUnauthorized: notifyIfUnauthorized
+        ) { board.state.pullRequests }
 
         let hostResources = Self.makeHostResourcesStore(
             hostModeRepo: hostModeRepo,

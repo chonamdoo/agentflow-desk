@@ -1009,7 +1009,8 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                            ) {
                             shouldStopForUnauthorized = true
                             let activeId = await profileStore.activeProfile()?.id
-                            if activeId == profile.id {
+                            let currentToken = await profileStore.bearerToken(for: profile.id)
+                            if activeId == profile.id && currentToken == rawToken {
                                 connectionIdStore?.clear(for: profile.baseURL)
                                 unauthorizedHandlerBox.notify(profile.id)
                             }

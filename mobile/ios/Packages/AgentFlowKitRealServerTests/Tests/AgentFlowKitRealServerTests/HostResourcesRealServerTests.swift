@@ -81,6 +81,74 @@ final class HostResourcesRealServerTests: XCTestCase {
         }
     }
 
+    func testStarterIssueWorkKeyPersistsAndRevokedDeviceTriggersWsUnauthorizedStop() async throws {
+        actor UnauthorizedRecorder {
+            private var ids: [String] = []
+            func record(_ id: String) { ids.append(id) }
+            func snapshot() -> [String] { ids }
+        }
+
+        try await LiveDesk.run { desk in
+            let projectDir = desk.homeDir.appendingPathComponent("issue-link-proj", isDirectory: true)
+            try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+            let createdProject = try await desk.call("POST", "/api/projects", [
+                "name": "issue-link-proj",
+                "path": projectDir.path
+            ])
+            let projectId = try XCTUnwrap(
+                (createdProject["project"] as? [String: Any])?["id"] as? String
+                    ?? (createdProject["registration"] as? [String: Any])?["projectId"] as? String
+                    ?? createdProject["id"] as? String
+            )
+
+            let phone = try await desk.pair(.standard)
+            let workspace = WorkspaceClient(api: phone.api, profiles: phone.profiles, host: phone.profile)
+            let createdSession = try await workspace.createGeneralSession(
+                projectId: projectId,
+                prompt: "이슈 연결 실서버 시험",
+                attachments: [],
+                requestId: "req-issue-3373-live",
+                provider: "claude",
+                issue: SessionIssueLink(
+                    number: 3373,
+                    repo: "chonamdoo/agentflow-desk",
+                    title: "iPhone 이슈 연결"
+                ),
+                workKey: "issue:chonamdoo/agentflow-desk#3373"
+            )
+            XCTAssertFalse(createdSession.id.isEmpty)
+            let fetched = try await desk.call("GET", "/api/sessions/\(createdSession.id)")
+            let fetchedSession = fetched["session"] as? [String: Any]
+            XCTAssertEqual(fetchedSession?["workKey"] as? String, "issue:chonamdoo/agentflow-desk#3373")
+
+            let recorder = UnauthorizedRecorder()
+            let realtime = LiveDeskRoomRealtimeClient(
+                profileStore: phone.profiles,
+                onUnauthorized: { profileId in
+                    Task { await recorder.record(profileId) }
+                }
+            )
+            let devicesRepo = LiveSurfaceRepository(
+                apiClient: phone.api,
+                profileStore: phone.profiles,
+                approvals: phone.repository()
+            )
+            let directory = try await devicesRepo.fetchDevices()
+            let currentDevice = try XCTUnwrap(directory.devices.first(where: \.isCurrent))
+            _ = try await desk.call("DELETE", "/api/mobile/devices/\(currentDevice.id)")
+
+            let streamTask = Task {
+                for await _ in realtime.streamHostResourcesEvents() {}
+            }
+            defer { streamTask.cancel() }
+
+            try await desk.wait("폐기 기기 WS 4001/401 감지") {
+                let ids = await recorder.snapshot()
+                return ids.contains(phone.profile.id)
+            }
+        }
+    }
+
     private func canonicalRealPath(_ path: String) throws -> String {
         var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
         guard let resolved = Darwin.realpath(path, &buffer) else {
