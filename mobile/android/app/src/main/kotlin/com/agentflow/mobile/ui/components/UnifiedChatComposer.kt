@@ -56,6 +56,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -74,6 +75,7 @@ import androidx.compose.ui.input.key.type
 import com.agentflow.mobile.core.model.FollowupSuggestion
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -189,6 +191,7 @@ internal fun UnifiedChatComposer(
     val pressed by interactionSource.collectIsPressedAsState()
     val actionFocused by interactionSource.collectIsFocusedAsState()
     val inputFocusRequester = remember(focusRequester) { focusRequester ?: FocusRequester() }
+    val focusManager = LocalFocusManager.current
     var isInputFocused by remember { mutableStateOf(false) }
     var textFieldValue by remember {
         mutableStateOf(TextFieldValue(text = value, selection = TextRange(value.length)))
@@ -682,6 +685,17 @@ internal fun UnifiedChatComposer(
                                                     !event.isShiftPressed -> true
                                                 else -> false
                                             }
+                                        } else if (
+                                            event.key == Key.Tab &&
+                                            value.isNotEmpty() &&
+                                            !event.isCtrlPressed &&
+                                            !event.isAltPressed &&
+                                            !event.isMetaPressed
+                                        ) {
+                                            focusManager.moveFocus(
+                                                if (event.isShiftPressed) FocusDirection.Previous else FocusDirection.Next,
+                                            )
+                                            true
                                         } else {
                                             false
                                         }

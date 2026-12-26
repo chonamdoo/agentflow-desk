@@ -693,7 +693,15 @@ fun ProjectSessionScreen(
                 else -> null
             }
             val lastMessageHasDecisionCard = state.messages.lastOrNull()?.genuiBlocks
-                ?.any { it is com.agentflow.mobile.core.model.GenUiGateResult.Allowed } == true
+                ?.any { block ->
+                    val allowed = block as? com.agentflow.mobile.core.model.GenUiGateResult.Allowed
+                        ?: return@any false
+                    allowed.isOpen && (
+                        allowed.kind == com.agentflow.mobile.core.model.GenUiAllowedKind.FORM ||
+                            allowed.kind == com.agentflow.mobile.core.model.GenUiAllowedKind.SELECT_LIST ||
+                            allowed.kind == com.agentflow.mobile.core.model.GenUiAllowedKind.TOGGLE_GROUP
+                        )
+                } == true
             val hasBlockingQuestionOrChoice = state.messages.any { it.userQuestion?.isPending == true } ||
                 (state.canSubmitChoice && lastMessageHasDecisionCard)
             val visibleFollowups = if (

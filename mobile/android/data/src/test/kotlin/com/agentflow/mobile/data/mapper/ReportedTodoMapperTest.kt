@@ -5,6 +5,7 @@ import com.agentflow.mobile.core.network.dto.ProjectDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDto
 import com.agentflow.mobile.core.network.dto.SessionItemDto
+import com.agentflow.mobile.core.network.dto.SessionThreadDto
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -115,5 +116,51 @@ class ReportedTodoMapperTest {
             "s1",
         )
         assertNull(clearedByUser.followups)
+    }
+
+    @Test
+    fun followupsIgnoreChildThreadsAndFollowLastRootTurn() {
+        val mapped = DeskMappers.mapSessionDetail(
+            SessionDetailResponseDto(
+                session = SessionDto(id = "s1"),
+                threads = listOf(
+                    SessionThreadDto(id = "root", sessionId = "s1"),
+                    SessionThreadDto(id = "child-1", sessionId = "s1", parentThreadId = "root"),
+                ),
+                items = listOf(
+                    SessionItemDto(
+                        sessionId = "s1",
+                        threadId = "root",
+                        turnId = "t1",
+                        position = 1,
+                        item = Json.parseToJsonElement("""{"kind":"followups","id":"fu-root","source":"utility","suggestions":[{"prompt":"루트 추천"}]}"""),
+                    ),
+                    SessionItemDto(
+                        sessionId = "s1",
+                        threadId = "root",
+                        turnId = "t1",
+                        position = 2,
+                        item = Json.parseToJsonElement("""{"kind":"assistant_message","id":"a-root","text":"마무리"}"""),
+                    ),
+                    SessionItemDto(
+                        sessionId = "s1",
+                        threadId = "child-1",
+                        turnId = "t-sub",
+                        position = 3,
+                        item = Json.parseToJsonElement("""{"kind":"user_message","id":"u-sub","text":"서브"}"""),
+                    ),
+                    SessionItemDto(
+                        sessionId = "s1",
+                        threadId = "child-1",
+                        turnId = "t-sub",
+                        position = 4,
+                        item = Json.parseToJsonElement("""{"kind":"followups","id":"fu-sub","source":"utility","suggestions":[{"prompt":"서브 추천"}]}"""),
+                    ),
+                ),
+            ),
+            "s1",
+        )
+        assertEquals("fu-root", mapped.followups?.itemId)
+        assertEquals(listOf("루트 추천"), mapped.followups?.suggestions?.map { it.prompt })
     }
 }
