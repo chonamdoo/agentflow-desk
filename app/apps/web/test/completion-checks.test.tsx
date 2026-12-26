@@ -1,4 +1,10 @@
-import { type Capabilities, Item, type Project } from "@codeden/contracts";
+import {
+  type Capabilities,
+  EventEnvelope,
+  Item,
+  type Project,
+  SessionSnapshot,
+} from "@codeden/contracts";
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CompletionChecksSettings } from "@/components/project/completion-checks-settings";
@@ -13,7 +19,9 @@ import type {
 } from "@/lib/api/completion-checks-api";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
+import { MockWorld } from "@/lib/api/mock/world";
 import { snapshotKey } from "@/lib/queries";
+import { applyAgentEvent, transcriptFromSnapshot } from "@/lib/transcript/reducer";
 import { buildTimeline } from "@/lib/transcript/timeline";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
@@ -271,7 +279,7 @@ describe("CompletionCheckCard & timeline deduplication (#2547)", () => {
       makeClientWithChecks({}),
     );
     seedCapabilities(v1.queryClient, "available");
-    v1.queryClient.setQueryData(["usage", "session", "s-cc", null], {
+    v1.queryClient.setQueryData(["usage", "session", "s-cc"], {
       sessionId: "s-cc",
       billing: "unknown",
       turns: [],
@@ -298,29 +306,96 @@ describe("CompletionCheckCard & timeline deduplication (#2547)", () => {
     expect(screen.getByTestId("completion-check-returns").textContent).toContain("3/3회");
     expect(screen.getByTestId("completion-check-returns").textContent).toContain("자동 턴 3회");
     await waitFor(() => {
-      expect(screen.getByTestId("completion-check-usage").textContent).toBe("사용량: 모름");
+      expect(screen.getByTestId("completion-check-usage").textContent).toBe(
+        "이 대화의 자동 턴 전체 사용량: 모름",
+      );
     });
     v1.unmount();
 
-    const unknown = parseCheckItem({
-      state: "future_state",
-      status: "future_status",
-      reason: "future_reason",
-      stoppedBy: "future_stop",
-      autoTurnIds: [],
-      returnedCount: 0,
+    const withCacheTokens = parseCheckItem({
+      status: "passed",
+      reason: null,
+      failures: [],
+      returnedCount: 1,
+      autoTurnIds: ["t-2"],
     });
-    const v2 = renderWithClient(
-      <CompletionCheckCard item={unknown.item} data={unknown.data} sessionId="s-cc" />,
+    const vTokens = renderWithClient(
+      <CompletionCheckCard
+        item={withCacheTokens.item}
+        data={withCacheTokens.data}
+        sessionId="s-cc"
+      />,
       makeClientWithChecks({}),
     );
-    seedCapabilities(v2.queryClient, "available");
-    expect((await screen.findByTestId("completion-check-status")).textContent).toBe(
-      "실행하지 못함",
-    );
-    expect(screen.getByTestId("completion-check-reason").textContent).toContain("future_reason");
-    expect(screen.getByTestId("completion-check-reason").textContent).toContain("future_stop");
-    v2.unmount();
+    seedCapabilities(vTokens.queryClient, "available");
+    vTokens.queryClient.setQueryData(["usage", "session", "s-cc"], {
+      sessionId: "s-cc",
+      billing: "unknown",
+      turns: [],
+      subagents: [],
+      totals: {
+        turns: 4,
+        inputTokens: 9000,
+        outputTokens: 1000,
+        cacheReadTokens: 500,
+        cacheWriteTokens: 250,
+        costUsd: 0,
+      },
+      completionChecks: {
+        turns: 4,
+        unknownTurns: 0,
+        usageStatus: "observed",
+        totals: {
+          turns: 4,
+          inputTokens: 9000,
+          outputTokens: 1000,
+          cacheReadTokens: 500,
+          cacheWriteTokens: 250,
+          costUsd: 0,
+        },
+      },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("completion-check-usage").textContent).toBe(
+        "이 대화의 자동 턴 전체 사용량: 10,750 tok",
+      );
+    });
+    vTokens.unmount();
+
+    const unknownCases: Array<{ label: string; overrides: Record<string, unknown> }> = [
+      { label: "state", overrides: { state: "future_state", status: "passed", reason: null } },
+      { label: "status", overrides: { state: "reported", status: "future_status", reason: null } },
+      {
+        label: "reason",
+        overrides: { state: "reported", status: "failed", reason: "future_reason" },
+      },
+      {
+        label: "stoppedBy",
+        overrides: {
+          state: "reported",
+          status: "failed",
+          reason: "stopped",
+          stoppedBy: "future_stop",
+        },
+      },
+    ];
+    for (const testCase of unknownCases) {
+      const parsed = parseCheckItem({
+        ...testCase.overrides,
+        autoTurnIds: [],
+        returnedCount: 0,
+      });
+      const view = renderWithClient(
+        <CompletionCheckCard item={parsed.item} data={parsed.data} sessionId="s-cc" />,
+        makeClientWithChecks({}),
+      );
+      seedCapabilities(view.queryClient, "available");
+      expect(
+        (await screen.findByTestId("completion-check-status")).textContent,
+        testCase.label,
+      ).toBe("실행하지 못함");
+      view.unmount();
+    }
 
     const passed = parseCheckItem({
       status: "passed",
@@ -335,6 +410,95 @@ describe("CompletionCheckCard & timeline deduplication (#2547)", () => {
     );
     seedCapabilities(v3.queryClient, "available");
     expect((await screen.findByTestId("completion-check-status")).textContent).toBe("검사 통과");
+  });
+
+  it("refetches and explains 409 completion_checks_empty and project_config_invalid", async () => {
+    const get = vi.fn(async () => sampleResponse());
+    const put = vi
+      .fn<CompletionChecksApi["put"]>()
+      .mockRejectedValueOnce(new ApiRequestError(409, "completion_checks_empty", "empty"))
+      .mockRejectedValueOnce(new ApiRequestError(409, "project_config_invalid", "invalid"));
+    renderSettings(makeClientWithChecks({ get, put }));
+    await screen.findByTestId("completion-checks-confirm-checkbox");
+    fireEvent.click(screen.getByTestId("completion-checks-confirm-checkbox"));
+    fireEvent.click(screen.getByTestId("completion-checks-enable-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("completion-checks-error").textContent).toContain("명령이 없어요");
+    });
+    expect(get).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByTestId("completion-checks-confirm-checkbox"));
+    fireEvent.click(screen.getByTestId("completion-checks-enable-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("completion-checks-error").textContent).toContain("읽을 수 없어요");
+    });
+    expect(get).toHaveBeenCalledTimes(3);
+  });
+
+  it("applies live completion_check updates on a completed origin turn via applyAgentEvent", () => {
+    const snap = new MockWorld().sessionSnapshot("s-checkout");
+    const turn = snap.turns.findLast((t) => t.status === "completed");
+    if (!turn) throw new Error("no completed turn");
+    const baseState = transcriptFromSnapshot(SessionSnapshot.parse(snap));
+    const apply = (
+      state: ReturnType<typeof transcriptFromSnapshot>,
+      eventType: "item.started" | "item.completed",
+      overrides: Record<string, unknown>,
+    ) => {
+      const seq = state.seq + 1;
+      const item = {
+        id: "cc_live",
+        kind: "completion_check",
+        chainId: "cc_live",
+        sessionId: snap.session.id,
+        projectId: PROJECT.id,
+        originTurnId: turn.id,
+        state: "check_running",
+        status: null,
+        reason: null,
+        stoppedBy: null,
+        stopDetail: null,
+        returnedCount: 0,
+        maxReturns: 3,
+        commandsHash: SAMPLE_HASH,
+        failures: [],
+        autoTurnIds: [],
+        updatedAt: "2026-12-26T10:00:00Z",
+        ...overrides,
+      };
+      const env = EventEnvelope.parse({
+        seq,
+        sessionId: snap.session.id,
+        ts: "2026-12-26T10:00:01Z",
+        type: `agent.${eventType}`,
+        payload: { type: eventType, threadId: turn.threadId, turnId: turn.id, item },
+      });
+      if (env.type !== "agent.item.started" && env.type !== "agent.item.completed") {
+        throw new Error(`unexpected envelope type: ${env.type}`);
+      }
+      return applyAgentEvent(state, env.payload, {
+        seq,
+        ts: "2026-12-26T10:00:01Z",
+      });
+    };
+    const stateOf = (state: ReturnType<typeof transcriptFromSnapshot>) => {
+      const entry = state.items.cc_live?.item;
+      return entry?.kind === "notice" ? completionCheckOf(entry) : null;
+    };
+    const running = apply(baseState, "item.started", { state: "check_running" });
+    expect(stateOf(running)?.state).toBe("check_running");
+    const retrying = apply(running, "item.started", {
+      state: "retry_running",
+      returnedCount: 1,
+      autoTurnIds: ["auto-1"],
+    });
+    expect(stateOf(retrying)?.state).toBe("retry_running");
+    expect(stateOf(retrying)?.returnedCount).toBe(1);
+    const reported = apply(retrying, "item.completed", {
+      state: "reported",
+      status: "passed",
+    });
+    expect(stateOf(reported)?.state).toBe("reported");
+    expect(stateOf(reported)?.status).toBe("passed");
   });
 
   it("deduplicates repeated completion_check updates sharing the same chainId in buildTimeline", () => {

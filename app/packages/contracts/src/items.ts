@@ -503,11 +503,7 @@ export const Item = z.preprocess((value) => {
   if (completionCheck.success) {
     const raw = completionCheck.data;
     const isReported = raw.state === "reported";
-    const status: ItemStatus = isReported
-      ? raw.status === "failed"
-        ? "failed"
-        : "completed"
-      : "in_progress";
+    const status: ItemStatus = "completed";
     const level = isReported && raw.status === "failed" ? "warning" : "info";
     return {
       id: raw.id,

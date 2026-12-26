@@ -35,6 +35,22 @@ function isHashChangedError(error: unknown): boolean {
   );
 }
 
+function isChecksEmptyError(error: unknown): boolean {
+  return (
+    error instanceof ApiRequestError &&
+    error.status === 409 &&
+    error.code === "completion_checks_empty"
+  );
+}
+
+function isConfigInvalidError(error: unknown): boolean {
+  return (
+    error instanceof ApiRequestError &&
+    error.status === 409 &&
+    error.code === "project_config_invalid"
+  );
+}
+
 function unavailableReasonText(reason: string, isEn: boolean): string {
   switch (reason) {
     case "no_checks":
@@ -107,6 +123,26 @@ function CompletionChecksSettingsBody({ project }: { project: Project }) {
           isEn
             ? "Commands changed. Review the updated commands and approve again."
             : "명령이 바뀌었어요. 새 명령을 확인하고 다시 승인해 주세요.",
+        );
+        void query.refetch();
+        return;
+      }
+      if (isChecksEmptyError(error)) {
+        setConfirmedHash(null);
+        setActionNotice(
+          isEn
+            ? "No completion check commands are configured in this project."
+            : "이 프로젝트에 설정된 완료 검사 명령이 없어요. 다시 불러왔어요.",
+        );
+        void query.refetch();
+        return;
+      }
+      if (isConfigInvalidError(error)) {
+        setConfirmedHash(null);
+        setActionNotice(
+          isEn
+            ? "The project completion check configuration is invalid."
+            : "프로젝트 완료 검사 설정 파일을 읽을 수 없어요. 다시 불러왔어요.",
         );
         void query.refetch();
         return;

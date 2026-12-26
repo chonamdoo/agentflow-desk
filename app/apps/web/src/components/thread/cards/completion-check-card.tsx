@@ -2,6 +2,7 @@ import { COMPLETION_CHECK_NOTICE, type ItemOf } from "@codeden/contracts";
 import { AlertCircle, CheckCircle2, CircleSlash, Clock } from "lucide-react";
 import { z } from "zod";
 import { useSessionUsage } from "@/components/usage/api";
+import { totalTokens } from "@/components/usage/format";
 import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -73,6 +74,13 @@ function resolveStateDisplay(
   data: CompletionCheckData,
   isEn: boolean,
 ): { label: string; tone: "passed" | "failed" | "not_run" | "active" } {
+  const notRun = { label: isEn ? "Could not run" : "실행하지 못함", tone: "not_run" as const };
+  if (data.reason != null && !Object.hasOwn(REASON_LABELS, data.reason)) {
+    return notRun;
+  }
+  if (data.stoppedBy != null && !Object.hasOwn(STOPPED_BY_LABELS, data.stoppedBy)) {
+    return notRun;
+  }
   const state = data.state ?? "";
   if (state === "reported") {
     if (data.status === "passed") {
@@ -81,7 +89,7 @@ function resolveStateDisplay(
     if (data.status === "failed") {
       return { label: isEn ? "Checks failed" : "검사 실패", tone: "failed" };
     }
-    return { label: isEn ? "Could not run" : "실행하지 못함", tone: "not_run" };
+    return notRun;
   }
   if (KNOWN_ACTIVE_STATES.has(state)) {
     const activeMap: Record<string, string> = isEn
@@ -98,11 +106,11 @@ function resolveStateDisplay(
           retry_running: "자동 수정 실행 중",
         };
     return {
-      label: activeMap[state] ?? (isEn ? "Could not run" : "실행하지 못함"),
+      label: activeMap[state] ?? notRun.label,
       tone: "active",
     };
   }
-  return { label: isEn ? "Could not run" : "실행하지 못함", tone: "not_run" };
+  return notRun;
 }
 
 function resolveReasonText(data: CompletionCheckData, isEn: boolean): string | null {
@@ -181,17 +189,19 @@ function CompletionCheckCardBody({
   const usageText = (() => {
     if (data.autoTurnIds.length === 0) return null;
     if (!checkUsage || checkUsage.usageStatus === "unknown" || checkUsage.totals === null) {
-      return isEn ? "Usage: Unknown" : "사용량: 모름";
+      return isEn
+        ? "Auto-turn usage (whole session): Unknown"
+        : "이 대화의 자동 턴 전체 사용량: 모름";
     }
-    const tokens = checkUsage.totals.inputTokens + checkUsage.totals.outputTokens;
+    const tokens = totalTokens(checkUsage.totals);
     if (checkUsage.usageStatus === "partial") {
       return isEn
-        ? `Usage: ${tokens.toLocaleString()} tok (partial, ${checkUsage.unknownTurns} unknown)`
-        : `사용량: ${tokens.toLocaleString()} tok (일부 모름 · ${checkUsage.unknownTurns}턴 미집계)`;
+        ? `Auto-turn usage (whole session): ${tokens.toLocaleString()} tok (partial, ${checkUsage.unknownTurns} unknown)`
+        : `이 대화의 자동 턴 전체 사용량: ${tokens.toLocaleString()} tok (일부 모름 · ${checkUsage.unknownTurns}턴 미집계)`;
     }
     return isEn
-      ? `Usage: ${tokens.toLocaleString()} tok`
-      : `사용량: ${tokens.toLocaleString()} tok`;
+      ? `Auto-turn usage (whole session): ${tokens.toLocaleString()} tok`
+      : `이 대화의 자동 턴 전체 사용량: ${tokens.toLocaleString()} tok`;
   })();
 
   return (
