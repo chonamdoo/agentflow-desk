@@ -25,19 +25,6 @@ extension ApprovalsListResponseDTO.NeedsYouCardDTO {
 }
 
 extension DtoMapper {
-    static func approvalsWithStoppedRuns(
-        _ dto: ApprovalsListResponseDTO,
-        cards: [String: ApprovalsListResponseDTO.NeedsYouCardDTO]
-    ) -> [ApprovalRequest] {
-        let stopped = mapStoppedRuns(dto.cards)
-        let ids = Set(stopped.map(\.id))
-        let runs = Set(stopped.map(\.runId))
-        let others = dto.approvals.filter { item in
-            !ids.contains(item.approvalId) && !(item.actionClass == "resume_run" && runs.contains(item.runId))
-        }
-        return others.map { mapApproval($0, card: cards[$0.approvalId]) } + stopped
-    }
-
     static func mapStoppedRuns(_ cards: [ApprovalsListResponseDTO.NeedsYouCardDTO]?) -> [ApprovalRequest] {
         var listed = Set<String>()
         return (cards ?? []).compactMap { card in

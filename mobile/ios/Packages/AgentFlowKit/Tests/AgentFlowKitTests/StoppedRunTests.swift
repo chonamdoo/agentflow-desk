@@ -332,12 +332,69 @@ final class StoppedRunTests: XCTestCase {
         XCTAssertNotNil(approvals[1].sendPreview?.wireJson)
     }
 
+    func testSettledStoppedRunTracksStoppedRunSourceForCancelledNotice() {
+        let stopped = ApprovalRequest(
+            id: "needs_you:r-cancel",
+            cardId: "needs_you:r-cancel",
+            source: .stoppedRun,
+            botId: "bot-1",
+            botName: "멈춘 봇",
+            runId: "r-cancel",
+            actionId: "needs_you:r-cancel",
+            actionClass: .writeExternal,
+            title: "멈춘 봇",
+            authorityTool: "custom",
+            authorityTarget: "r-cancel",
+            payloadSha256: "",
+            botExplanation: "중단됨",
+            reversible: true,
+            tainted: false,
+            policyEpoch: 1,
+            createdAt: Date(timeIntervalSince1970: 1_764_115_200),
+            expiresAt: .distantFuture
+        )
+        let reducer = InboxReducer()
+        var state = InboxState(approvals: [stopped])
+        let decided = reducer.reduce(state: state, intent: .decide(approvalId: stopped.id, decision: .deny))
+        state = decided.state
+        let key = ApprovalDraftKey(approval: stopped)
+        let outcome = ApprovalOutcome(
+            approvalId: stopped.id,
+            decision: .deny,
+            acceptedByServer: true,
+            refusalCode: nil,
+            message: "접수했습니다. 다음 상태에서 반영됩니다."
+        )
+        let submitted = reducer.reduce(
+            state: state,
+            intent: .decisionSubmitted(outcome, key: key, connection: state.connectionGeneration, attempt: 1)
+        )
+        state = submitted.state
+        XCTAssertEqual(state.settledSource(for: stopped.id), .stoppedRun)
+        XCTAssertEqual(state.settledDecision(for: stopped.id), .deny)
+
+        let reloaded = reducer.reduce(
+            state: state,
+            intent: .loaded([], generation: state.loadGeneration)
+        )
+        XCTAssertEqual(reloaded.state.settledSource(for: stopped.id), .stoppedRun)
+        XCTAssertEqual(reloaded.state.settledDecision(for: stopped.id), .deny)
+        XCTAssertEqual(reloaded.state.settledMessage(for: stopped.id), "접수했습니다. 다음 상태에서 반영됩니다.")
+    }
+
     func testCaptureStoppedRunCardSnapshotsIfRequested() throws {
-        guard let outputDir = ProcessInfo.processInfo.environment["AF_CAPTURE_STOPPED_RUN_DIR"],
-              !outputDir.isEmpty else {
-            return
+        let dirURL: URL
+        let removeAfter: Bool
+        if let outputDir = ProcessInfo.processInfo.environment["AF_CAPTURE_STOPPED_RUN_DIR"], !outputDir.isEmpty {
+            dirURL = URL(fileURLWithPath: outputDir, isDirectory: true)
+            removeAfter = false
+        } else {
+            dirURL = FileManager.default.temporaryDirectory.appendingPathComponent("stopped-run-snap-\(UUID().uuidString)", isDirectory: true)
+            removeAfter = true
         }
-        let dirURL = URL(fileURLWithPath: outputDir, isDirectory: true)
+        defer {
+            if removeAfter { try? FileManager.default.removeItem(at: dirURL) }
+        }
         try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
 
         let withProse = ApprovalRequest(

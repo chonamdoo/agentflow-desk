@@ -105,9 +105,13 @@ public struct ApprovalDetailView: View {
                 } else if let approval = current {
                     content(approval, state: state, palette: palette)
                 } else if let message = state.settledMessage(for: approvalId) {
+                    let cancelled = state.settledSource(for: approvalId) == .stoppedRun
                     let denied = state.settledDecision(for: approvalId) == .deny
+                    let title = cancelled
+                        ? (english ? "Cancelled" : "취소됨")
+                        : (denied ? "거절됨" : "접수됨")
                     NaraNote(
-                        message: denied ? "거절됨" : "접수됨",
+                        message: title,
                         reason: message,
                         tone: .neutral
                     )
