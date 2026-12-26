@@ -126,8 +126,8 @@ function CodeReviewSettingsContent() {
 
   const status = statusQuery.data ?? null;
   const baselineDraft = useMemo(
-    () => (status ? draftFromReviewStatus(status, dbAccounts) : null),
-    [dbAccounts, status],
+    () => (status ? draftFromReviewStatus(status, dbAccounts, providerDescriptors) : null),
+    [dbAccounts, providerDescriptors, status],
   );
   const draft =
     draftOverride && draftOverride.projectId === activeProjectId
@@ -179,7 +179,7 @@ function CodeReviewSettingsContent() {
 
   const handleSavePolicy = async () => {
     if (!activeProjectId || !status || !draft || !status.supportsPolicyConfig) return;
-    if (getDraftAccountBlockers(draft, status).length > 0) return;
+    if (getDraftAccountBlockers(draft, status, providerDescriptors).length > 0) return;
     const targetProjectId = activeProjectId;
     const savedDraftSnapshot = draft;
     const seq = ++mutationSeqRef.current;
@@ -261,7 +261,8 @@ function CodeReviewSettingsContent() {
   const lockReasons = status ? formatLockReasons(status) : [];
   const supportsPolicy = Boolean(status?.supportsPolicyConfig);
   const policyEditable = supportsPolicy && !saving;
-  const accountBlockers = draft && status ? getDraftAccountBlockers(draft, status) : [];
+  const accountBlockers =
+    draft && status ? getDraftAccountBlockers(draft, status, providerDescriptors) : [];
   const dirty = Boolean(draft && baselineDraft && isPolicyDraftDirty(draft, baselineDraft));
   const serverEffectiveParallel = status?.effectiveMaxParallel ?? 1;
   const serverRunnerCap = status?.runnerMaxParallelCap ?? status?.maxParallelCap ?? 1;
@@ -563,6 +564,7 @@ function CodeReviewSettingsContent() {
                   windows: rateWindows,
                   projectHeld,
                   activeRunReviews,
+                  descriptors: providerDescriptors,
                 });
                 const accountOpts = getUnitAccountOptions(unit, dbAccounts, providerDescriptors);
                 return (
@@ -620,7 +622,11 @@ function CodeReviewSettingsContent() {
                   variant="outline"
                   disabled={!policyEditable || allUnits.length === 0}
                   data-testid="code-review-slot-add-btn"
-                  onClick={() => updateDraft((prev) => addReviewerSlot(prev, status, dbAccounts))}
+                  onClick={() =>
+                    updateDraft((prev) =>
+                      addReviewerSlot(prev, status, dbAccounts, providerDescriptors),
+                    )
+                  }
                 >
                   <Plus className="size-[var(--sz-icon-sm)]" />
                   리뷰어 슬롯 추가
@@ -639,11 +645,16 @@ function CodeReviewSettingsContent() {
                     dbAccounts,
                     providerDescriptors,
                   );
-                  const primaryModels = getModelsForProvider(status, slot.primary.provider);
+                  const primaryModels = getModelsForProvider(
+                    status,
+                    slot.primary.provider,
+                    providerDescriptors,
+                  );
                   const primaryEfforts = getEffortsForModel(
                     status,
                     slot.primary.provider,
                     slot.primary.model,
+                    providerDescriptors,
                   );
 
                   return (
@@ -684,6 +695,7 @@ function CodeReviewSettingsContent() {
                                 { provider: e.target.value },
                                 status,
                                 dbAccounts,
+                                providerDescriptors,
                               ),
                             )
                           }
@@ -714,6 +726,7 @@ function CodeReviewSettingsContent() {
                                 { account_id: e.target.value },
                                 status,
                                 dbAccounts,
+                                providerDescriptors,
                               ),
                             )
                           }
@@ -749,6 +762,7 @@ function CodeReviewSettingsContent() {
                                 { model: e.target.value || null },
                                 status,
                                 dbAccounts,
+                                providerDescriptors,
                               ),
                             )
                           }
@@ -780,6 +794,7 @@ function CodeReviewSettingsContent() {
                                 { effort: e.target.value || null },
                                 status,
                                 dbAccounts,
+                                providerDescriptors,
                               ),
                             )
                           }
@@ -811,7 +826,13 @@ function CodeReviewSettingsContent() {
                             data-testid="code-review-backup-add-btn"
                             onClick={() =>
                               updateDraft((prev) =>
-                                addSlotBackup(prev, slotIdx, status, dbAccounts),
+                                addSlotBackup(
+                                  prev,
+                                  slotIdx,
+                                  status,
+                                  dbAccounts,
+                                  providerDescriptors,
+                                ),
                               )
                             }
                           >
@@ -831,11 +852,16 @@ function CodeReviewSettingsContent() {
                             dbAccounts,
                             providerDescriptors,
                           );
-                          const bModels = getModelsForProvider(status, backup.provider);
+                          const bModels = getModelsForProvider(
+                            status,
+                            backup.provider,
+                            providerDescriptors,
+                          );
                           const bEfforts = getEffortsForModel(
                             status,
                             backup.provider,
                             backup.model,
+                            providerDescriptors,
                           );
                           const baseKey = `${slot.id}-${backup.provider}-${backup.account_id}-${backup.model ?? ""}-${backup.effort ?? ""}`;
                           const dupRank = slot.backups
@@ -917,6 +943,7 @@ function CodeReviewSettingsContent() {
                                         { provider: e.target.value },
                                         status,
                                         dbAccounts,
+                                        providerDescriptors,
                                       ),
                                     )
                                   }
@@ -947,6 +974,7 @@ function CodeReviewSettingsContent() {
                                         { account_id: e.target.value },
                                         status,
                                         dbAccounts,
+                                        providerDescriptors,
                                       ),
                                     )
                                   }
@@ -980,6 +1008,7 @@ function CodeReviewSettingsContent() {
                                         { model: e.target.value || null },
                                         status,
                                         dbAccounts,
+                                        providerDescriptors,
                                       ),
                                     )
                                   }
@@ -1010,6 +1039,7 @@ function CodeReviewSettingsContent() {
                                         { effort: e.target.value || null },
                                         status,
                                         dbAccounts,
+                                        providerDescriptors,
                                       ),
                                     )
                                   }

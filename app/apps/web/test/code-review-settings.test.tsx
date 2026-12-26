@@ -2,9 +2,13 @@ import type { AfReviewStatusResponse, ProviderAccountWithStatus } from "@codeden
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import {
+  addReviewerSlot,
+  addSlotBackup,
   classifyUnitLifecycleBadges,
   draftFromReviewStatus,
+  getDraftAccountBlockers,
   getEffortsForModel,
+  getModelsForProvider,
   getUnitAccountOptions,
   normalizeProvider,
   updateSlotPrimary,
@@ -861,5 +865,70 @@ describe("CodeReviewSettings (#960 RP5)", () => {
       }),
     );
     expect(emptyDraft.slots[0]?.primary.provider).toBe("");
+
+    const aliasStatus = makePolicyStatus({
+      policy: null,
+      declared: {
+        slots: [{ provider: "future-alias", model: "fx-1" }],
+        maxParallel: 1,
+      },
+      units: [
+        {
+          provider: "future-provider-x",
+          pinned: true,
+          version: "1.0.0",
+          launcher: "/usr/local/bin/future",
+          credential: "host_session",
+          loggedIn: true,
+          loginExpiresAt: null,
+          disabled: false,
+          usable: true,
+          reason: null,
+          supportsEffort: true,
+          accountCount: 1,
+          accountLabels: ["Future Main"],
+          accountIds: ["acct-future-1"],
+        },
+        {
+          provider: "agy",
+          pinned: true,
+          version: "1.0.0",
+          launcher: "/usr/local/bin/agy",
+          credential: "host_session",
+          loggedIn: true,
+          loginExpiresAt: null,
+          disabled: false,
+          usable: true,
+          reason: null,
+          supportsEffort: false,
+          accountCount: 0,
+          accountLabels: [],
+          accountIds: [],
+        },
+      ],
+      availableModels: {
+        "future-provider-x": [
+          { id: "fx-1", label: "FX 1", efforts: ["low", "high"], defaultEffort: "high" },
+        ],
+      },
+      supportsEffort: { "future-provider-x": true, agy: false },
+    });
+
+    const aliasDraft = draftFromReviewStatus(aliasStatus, [futureAccount], descriptors);
+    expect(aliasDraft.slots[0]?.primary).toMatchObject({
+      provider: "future-alias",
+      account_id: "acct-future-1",
+      model: "fx-1",
+    });
+    expect(getModelsForProvider(aliasStatus, "future-alias", descriptors)).toHaveLength(1);
+    expect(getEffortsForModel(aliasStatus, "future-alias", "fx-1", descriptors)).toEqual([
+      "low",
+      "high",
+    ]);
+    const added = addReviewerSlot(aliasDraft, aliasStatus, [futureAccount], descriptors);
+    expect(added.slots[1]?.primary.provider).toBe("agy");
+    expect(getDraftAccountBlockers(added, aliasStatus, descriptors)).toEqual(["slot-2 (agy)"]);
+    const withBackup = addSlotBackup(aliasDraft, 0, aliasStatus, [futureAccount], descriptors);
+    expect(withBackup.slots[0]?.backups[0]?.provider).toBe("future-provider-x");
   });
 });
