@@ -499,7 +499,7 @@ struct HomeIdleHero: View {
         let isDark = colorScheme == .dark
 
         VStack(spacing: AgentFlowSpace.u4) {
-            BrandLogoView(size: 38, showTile: false)
+            BrandLogoView(size: 38, showTile: true)
             Text(greeting)
                 .font(AgentFlowFont.display)
                 .foregroundStyle(palette.fg)
@@ -604,7 +604,7 @@ struct HomeAssistantProse: View {
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(spacing: AgentFlowSpace.u1_5) {
-                BrandLogoView(size: 14, showTile: false)
+                BrandLogoView(size: 14, showTile: true)
                 Text(UserFacingCopy.homeAssistantName)
                     .font(AgentFlowFont.xxs.weight(.semibold))
                     .foregroundStyle(palette.fg3)

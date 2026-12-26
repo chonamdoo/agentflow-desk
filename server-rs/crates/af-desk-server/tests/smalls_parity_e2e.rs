@@ -1253,6 +1253,11 @@ async fn studios_backup_verify_and_bot_command_e2e_cover_integrity_and_auth() {
     )
     .await;
     assert_eq!(status_run, StatusCode::CREATED, "run={body_run}");
+    assert_eq!(body_run["session"]["status"], "not_executed");
+    assert!(body_run["session"].get("model").is_none());
+    assert!(body_run["session"].get("provider").is_none());
+    assert!(body_run["session"].get("contextUsedPct").is_none());
+    assert!(body_run["session"].get("activeCount").is_none());
     let art_id = body_run["artifacts"][0]["id"].as_str().expect("art id");
     let art_sha = body_run["artifacts"][0]["sha256"]
         .as_str()
@@ -1567,6 +1572,108 @@ async fn studios_negative_error_codes_cover_all_rejection_paths() {
     .await;
     assert_eq!(st_empty_sha, StatusCode::CONFLICT);
     assert_eq!(body_empty_sha["error"]["code"], "sha256_mismatch");
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn studio_sessions_normalize_saved_and_submitted_running_status_to_not_executed() {
+    let h = Harness::start("studios-status").await;
+    let seed = json!({
+        "studios": {
+            "studio-legacy": {
+                "id": "studio-legacy",
+                "name": "Legacy Studio",
+                "sessions": [
+                    { "id": "sess-old-run", "studioId": "studio-legacy", "title": "Old run", "status": "running" },
+                    { "id": "sess-old-act", "studioId": "studio-legacy", "title": "Old act", "status": "active" },
+                    { "id": "sess-old-stopped", "studioId": "studio-legacy", "title": "Old stopped", "status": "stopped" }
+                ],
+                "deliverables": []
+            }
+        },
+        "recipes": {}
+    });
+    fs::write(
+        h.data_dir.join("studios.json"),
+        serde_json::to_string(&seed).expect("seed json"),
+    )
+    .expect("write studios seed");
+
+    let (st_list, body_list) = send_req(h.port(), TOKEN, "GET", "/api/studios", None).await;
+    assert_eq!(st_list, StatusCode::OK);
+    let sessions = body_list["studios"][0]["sessions"]
+        .as_array()
+        .expect("sessions");
+    assert_eq!(sessions[0]["status"], "not_executed");
+    assert_eq!(sessions[1]["status"], "not_executed");
+    assert_eq!(sessions[2]["status"], "stopped");
+
+    let (st_create_studio, body_create_studio) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios",
+        Some(r#"{"id":"studio-new","name":"New","sessions":[{"id":"sess-in","title":"In","status":"running"}]}"#),
+    )
+    .await;
+    assert_eq!(st_create_studio, StatusCode::CREATED);
+    assert_eq!(body_create_studio["sessions"][0]["status"], "not_executed");
+
+    let (st_patch_studio, body_patch_studio) = send_req(
+        h.port(),
+        TOKEN,
+        "PATCH",
+        "/api/studios/studio-new",
+        Some(r#"{"sessions":[{"id":"sess-in2","title":"In2","status":"active"}]}"#),
+    )
+    .await;
+    assert_eq!(st_patch_studio, StatusCode::OK);
+    assert_eq!(body_patch_studio["sessions"][0]["status"], "not_executed");
+
+    let (st_default, body_default) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/studio-legacy/sessions",
+        Some(r#"{"id":"sess-default","title":"Default"}"#),
+    )
+    .await;
+    assert_eq!(st_default, StatusCode::CREATED);
+    assert_eq!(body_default["session"]["status"], "not_executed");
+
+    let (st_run, body_run) = send_req(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/studios/studio-legacy/sessions",
+        Some(r#"{"id":"sess-run","title":"Run","status":"running"}"#),
+    )
+    .await;
+    assert_eq!(st_run, StatusCode::CREATED);
+    assert_eq!(body_run["session"]["status"], "not_executed");
+
+    let (st_patch, body_patch) = send_req(
+        h.port(),
+        TOKEN,
+        "PATCH",
+        "/api/studios/studio-legacy/sessions/sess-default",
+        Some(r#"{"status":"running"}"#),
+    )
+    .await;
+    assert_eq!(st_patch, StatusCode::OK);
+    assert_eq!(body_patch["session"]["status"], "not_executed");
+
+    let (st_patch_stopped, body_patch_stopped) = send_req(
+        h.port(),
+        TOKEN,
+        "PATCH",
+        "/api/studios/studio-legacy/sessions/sess-default",
+        Some(r#"{"status":"stopped"}"#),
+    )
+    .await;
+    assert_eq!(st_patch_stopped, StatusCode::OK);
+    assert_eq!(body_patch_stopped["session"]["status"], "stopped");
 
     h.shutdown().await;
 }

@@ -692,6 +692,21 @@ impl TurnLauncher for CodexAdapter {
                         &lsp.allowed_tool_names,
                     );
                 }
+                if request
+                    .permission
+                    .allows_inline_report_mcp(IsolationScope::Session)
+                    && let Some(ir) = &request.inline_report_mcp
+                {
+                    append_codex_mcp_server_args(
+                        &mut args,
+                        &mut env,
+                        &ir.server_name,
+                        &ir.url,
+                        &ir.token_env_var,
+                        &ir.token,
+                        &ir.allowed_tool_names,
+                    );
+                }
                 if let Some(ro) = &request.readonly_mcp {
                     append_codex_mcp_server_args(
                         &mut args,
@@ -2055,6 +2070,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2087,6 +2103,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2190,6 +2207,7 @@ mod tests {
                     readonly_mcp: None,
                     session_work_items_mcp: None,
                     lsp_bridge_mcp: None,
+                    inline_report_mcp: None,
                     skill_mcp: None,
                     external_mcp: None,
                     attachments: &[],
@@ -2338,6 +2356,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: Some(attachment.clone()),
             attachments: &[],
@@ -2379,6 +2398,7 @@ mod tests {
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: Some(attachment.clone()),
                 attachments: &[],
@@ -2410,6 +2430,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],

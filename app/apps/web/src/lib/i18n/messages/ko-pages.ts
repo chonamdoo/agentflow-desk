@@ -420,6 +420,14 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "channels.pairing.codeOnce":
     "{name} 확인 코드는 지금 한 번만 보여 드려요. 아래 확인 코드 칸에 입력해 연결을 확정해 주세요.",
   "channels.pairing.dismissCode": "닫기",
+  "channels.receive.on": "받는 중",
+  "channels.receive.off": "보내기만",
+  "channels.receive.notNow": "지금은 받지 않아요",
+  "channels.receive.lastError": "최근 오류: {reason}",
+  "channels.receive.label": "메시지 받기",
+  "channels.receive.offHelp": "꺼져 있어요. 봇이 보내는 글만 올라가요.",
+  "channels.receive.noBotHelp": "연결된 봇이 없어 메시지를 받아도 전달할 대상이 없어요.",
+  "channels.receive.failed": "바꾸지 못했어요: {reason}",
   "channels.inbound.title": "웹훅 및 테스트",
   "channels.inbound.endpoints": "웹훅 주소와 서명",
   "channels.inbound.none": "등록된 웹훅이 없습니다.",
@@ -1192,6 +1200,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "composer.stopError": "답변을 멈추지 못했습니다",
   "composer.archivedProjectReadonly":
     "보관된 프로젝트의 세션은 읽기 전용입니다. 복구하려면 폴더를 다시 추가하세요.",
+  "composer.archivedSessionReadonly":
+    "보관된 대화라 읽기 전용이에요. 이어서 쓰려면 보관을 해제해 주세요.",
+  "connection.viewOnlyReadonly": "보기 전용 연결이라 이 작업을 할 수 없어요.",
   "composer.voice.unsupported":
     "이 브라우저에서는 음성 받아쓰기를 사용할 수 없습니다. 설정 › 음성에서 클라우드 엔진을 고르거나 로컬(Whisper)을 준비하세요.",
   "composer.voice.cancel": "받아쓰기 취소",
@@ -2731,7 +2742,6 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.queue.canceled": "기다리던 말을 취소했어요.",
   "thread.turn.doneSummary": "완료 · 도구 {count}회",
   "thread.turn.stepCount": "{count}단계",
-  "thread.files.bundleTitle": "파일 {count}개 만듦",
   "thread.files.execGuardNote": "실행할 수 있는 파일은 앱에서 바로 실행하지 않아요.",
   "thread.files.execBadge": "실행 주의",
   "thread.files.execAlertTitleDesktop": "이 파일은 바로 실행하지 않아요",

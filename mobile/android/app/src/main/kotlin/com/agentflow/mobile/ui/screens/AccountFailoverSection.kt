@@ -27,6 +27,7 @@ fun AccountFailoverSectionPanel(
     hostName: String? = null,
     canSwitchConversationAccount: Boolean = false,
     onSelectConversationAccount: ((ProviderAccountItem) -> Unit)? = null,
+    canStartCliLogin: Boolean = ProviderLoginMobileBoundary.CAN_START_CLI_LOGIN,
     modifier: Modifier = Modifier,
 ) {
     val state = stateProvider()
@@ -112,6 +113,7 @@ fun AccountFailoverSectionPanel(
         AccountFailoverHeader(
             hostName = hostName,
             canSwitchConversationAccount = effectiveSwitchEnabled,
+            canStartCliLogin = canStartCliLogin,
             onOpenTroubleshoot = {
                 if (sheetController != null) {
                     sheetController.openAlert(troubleshootAlertSpec())
@@ -169,6 +171,7 @@ fun AccountFailoverSectionPanel(
 fun AccountFailoverHeader(
     hostName: String? = null,
     canSwitchConversationAccount: Boolean = false,
+    canStartCliLogin: Boolean = ProviderLoginMobileBoundary.CAN_START_CLI_LOGIN,
     onOpenTroubleshoot: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -186,11 +189,18 @@ fun AccountFailoverHeader(
                 Text("연결 문제 확인")
             }
         }
+        val noticeTitle = "$displayHost · ${if (canSwitchConversationAccount) "새 대화 계정 선택 허용됨" else "조회 전용"}"
+        val noticeBody = if (!canStartCliLogin) {
+            "${FailoverNoticeCopy.HOST_MANAGED_BODY}\n${ProviderLoginContract.MOBILE_LOGIN_NOTICE_TITLE} — ${ProviderLoginContract.MOBILE_LOGIN_NOTICE_BODY}"
+        } else {
+            FailoverNoticeCopy.HOST_MANAGED_BODY
+        }
         NoticeBox(
-            title = "$displayHost · ${if (canSwitchConversationAccount) "새 대화 계정 선택 허용됨" else "조회 전용"}",
-            body = FailoverNoticeCopy.HOST_MANAGED_BODY,
+            title = noticeTitle,
+            body = noticeBody,
             icon = DsIcons.Info,
             emphasized = false,
+            modifier = if (!canStartCliLogin) Modifier.testTag("mobile-login-boundary-notice") else Modifier,
         )
     }
 }
@@ -207,9 +217,14 @@ private fun ProviderConnectedAccountsCard(
     val tokens = AgentFlowTokens.colors
     val accounts = slice.allAccounts
     DsCard(modifier = modifier.testTag("connected-accounts-card-${slice.provider.wire}")) {
+        val capabilitySubtitle = when {
+            slice.accountCapabilities.supportsMultiAccount -> "다중 계정 지원 · 호스트에서 로그인·등록"
+            slice.accountCapabilities.officialLogin -> "단일 로그인 · 호스트에서 로그인·등록"
+            else -> "호스트 연결 안내 · 모바일에서 등록/로그아웃 불가"
+        }
         SettingsRow(
             title = "${slice.providerName} (${accounts.size})",
-            subtitle = "호스트 연결 안내 · 모바일에서 등록/로그아웃 불가",
+            subtitle = capabilitySubtitle,
         )
         slice.errorMessage?.let { Text(text = it, style = MaterialTheme.typography.bodyMedium, color = tokens.failed) }
         HorizontalDivider(color = tokens.line)

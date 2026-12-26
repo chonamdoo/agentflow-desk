@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use af_protocol::inline_report::{
@@ -128,6 +128,139 @@ impl InlineReportTurnGate {
     pub fn staged_report(&self) -> Option<CompiledInlineReport> {
         self.0.staged_report()
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct InlineReportMcpAttachment {
+    pub url: String,
+    pub token: String,
+    pub server_name: String,
+    pub token_env_var: String,
+    pub allowed_tool_names: Vec<String>,
+    pub mcp_config_path: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for InlineReportMcpAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InlineReportMcpAttachment")
+            .field("url", &self.url)
+            .field("token", &"[REDACTED]")
+            .field("server_name", &self.server_name)
+            .field("token_env_var", &self.token_env_var)
+            .field("allowed_tool_names", &self.allowed_tool_names)
+            .field("mcp_config_path", &self.mcp_config_path)
+            .finish()
+    }
+}
+
+impl InlineReportMcpAttachment {
+    pub fn acp_server_entry(&self) -> Value {
+        json!({
+            "type": "http",
+            "name": self.server_name,
+            "url": self.url,
+            "headers": [
+                { "name": "Authorization", "value": format!("Bearer {}", self.token) }
+            ],
+        })
+    }
+}
+
+pub struct ActiveInlineReportMcp {
+    pub attachment: InlineReportMcpAttachment,
+    server: InlineReportMcpServer,
+    _claude_config_guard: Option<TempMcpConfigFile>,
+}
+
+impl Drop for ActiveInlineReportMcp {
+    fn drop(&mut self) {
+        self.server.discard();
+    }
+}
+
+impl ActiveInlineReportMcp {
+    pub fn commit(self) -> Option<CompiledInlineReport> {
+        self.server.commit()
+    }
+
+    pub fn discard(self) {
+        self.server.discard();
+    }
+
+    pub fn state(&self) -> InlineReportTurnState {
+        self.server.state()
+    }
+
+    pub fn turn_gate(&self) -> InlineReportTurnGate {
+        self.server.turn_gate()
+    }
+}
+
+pub fn is_proactive_enabled() -> bool {
+    !crate::mcp_schema_compat::is_class_b_off()
+}
+
+pub fn cleanup_stale_inline_report_mcp_files(data_dir: &Path) -> usize {
+    crate::mcp_http::cleanup_stale_tmp_mcp_files_with_prefix(
+        data_dir,
+        INLINE_REPORT_MCP_FILE_PREFIX,
+    )
+}
+
+pub async fn maybe_prepare_session_inline_report_mcp(
+    data_dir: &Path,
+    capability_enabled: bool,
+    write_mcp_config_file: bool,
+    block_id_prefix: Option<&str>,
+) -> Option<ActiveInlineReportMcp> {
+    if !capability_enabled || crate::mcp_schema_compat::is_class_b_off() {
+        return None;
+    }
+    let config = InlineReportMcpConfig {
+        capability_enabled: true,
+        block_id_prefix: block_id_prefix
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_STAGED_BLOCK_ID_PREFIX)
+            .to_string(),
+        max_validation_retries: MAX_INLINE_REPORT_VALIDATION_RETRIES,
+        class_b_enabled: true,
+    };
+    let server = InlineReportMcpServer::start_with_config(config)
+        .await
+        .ok()?;
+    let claude_config_guard = if write_mcp_config_file {
+        let tmp_dir = data_dir.join("tmp");
+        match server.write_claude_mcp_config(&tmp_dir) {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                server.discard();
+                return None;
+            }
+        }
+    } else {
+        None
+    };
+    let mcp_config_path = claude_config_guard
+        .as_ref()
+        .map(|guard| guard.path().to_path_buf());
+    server.open();
+    let attachment = InlineReportMcpAttachment {
+        url: server.url(),
+        token: server.token().to_string(),
+        server_name: INLINE_REPORT_MCP_SERVER_NAME.to_string(),
+        token_env_var: INLINE_REPORT_TOKEN_ENV_VAR.to_string(),
+        allowed_tool_names: INLINE_REPORT_MCP_TOOLS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect(),
+        mcp_config_path,
+    };
+    Some(ActiveInlineReportMcp {
+        attachment,
+        server,
+        _claude_config_guard: claude_config_guard,
+    })
 }
 
 pub struct InlineReportMcpServer {
@@ -2028,5 +2161,26 @@ mod tests {
             placeholder_ok["structuredContent"]["error"]["code"],
             json!("report_already_staged")
         );
+    }
+
+    #[test]
+    fn cleanup_stale_inline_report_mcp_files_removes_only_matching_prefix() {
+        let dir = std::env::temp_dir().join(format!("af-d17-s3-cleanup-{}", uuid::Uuid::new_v4()));
+        let tmp_dir = dir.join("tmp");
+        fs::create_dir_all(&tmp_dir).expect("tmp dir");
+        let stale_a = tmp_dir.join(format!("{INLINE_REPORT_MCP_FILE_PREFIX}-aaa.json"));
+        let stale_b = tmp_dir.join(format!("{INLINE_REPORT_MCP_FILE_PREFIX}-bbb.json"));
+        let unrelated = tmp_dir.join("afdesk-other-mcp-keep.json");
+        fs::write(&stale_a, "{}").expect("write stale_a");
+        fs::write(&stale_b, "{}").expect("write stale_b");
+        fs::write(&unrelated, "{}").expect("write unrelated");
+
+        let removed = super::cleanup_stale_inline_report_mcp_files(&dir);
+        assert_eq!(removed, 2);
+        assert!(!stale_a.exists());
+        assert!(!stale_b.exists());
+        assert!(unrelated.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

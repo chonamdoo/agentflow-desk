@@ -563,6 +563,7 @@ impl ServerState {
                     );
                     crate::work_items::cleanup_stale_session_work_items_mcp_files(dir);
                     crate::lsp_manager::bridge::cleanup_stale_lsp_bridge_mcp_files(dir);
+                    crate::inline_report_mcp::cleanup_stale_inline_report_mcp_files(dir);
                     crate::mcp_marketplace_runtime::cleanup_stale_external_mcp_files(dir);
                     if config.host_mode == HostMode::Normal
                         && let Err(err) =
@@ -1390,6 +1391,7 @@ impl ServerState {
     }
 
     pub fn release_lock(&self) {
+        self.batch2_state.provider_login_sessions.shutdown();
         if self.config.legacy_upstream.is_none()
             && let Some(dir) = &self.data_dir
         {
@@ -2754,6 +2756,11 @@ where
     state.batch4_state.pty_sessions.shutdown_all().await;
     state.computer_use.terminate_all_helpers().await;
     state.provider_update.shutdown().await;
+    state
+        .batch2_state
+        .provider_login_sessions
+        .shutdown_async()
+        .await;
     state.ssh_attach.shutdown().await;
     state.tailscale_serve.shutdown().await;
     state.release_lock();

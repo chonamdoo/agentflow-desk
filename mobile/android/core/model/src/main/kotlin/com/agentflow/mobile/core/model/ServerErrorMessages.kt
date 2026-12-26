@@ -30,6 +30,17 @@ private val SERVER_ERROR_REASONS_KO = mapOf(
     "model_not_allowed" to "이 모델은 허용되지 않아 실행하지 않았습니다. 다른 모델을 골라 주세요.",
     "provider_disabled" to "이 프로바이더가 꺼져 있습니다. 컴퓨터 설정에서 켜 주세요.",
     "account_unavailable" to "선택한 계정을 사용할 수 없습니다. 다른 계정을 골라 주세요.",
+    "account_auto_switch_forbidden" to "구독 계정은 자동으로 바꾸지 않습니다. 다른 계정을 직접 골라 주세요.",
+    "account_switch_retry_transfer_forbidden" to "실패한 요청을 다른 계정으로 다시 보내지 않습니다. 계정을 직접 확인한 뒤 다시 보내 주세요.",
+    "account_switch_new_session_required" to "다른 계정으로 이어서 할 수 없습니다. 새 대화를 열어 계정을 직접 골라 주세요.",
+    "account_selection_required" to "사용할 계정을 직접 골라 주세요.",
+    "account_identity_unverified" to "계정 신원을 확인하지 못했습니다. 컴퓨터에서 공식 CLI 로그인 상태를 확인해 주세요.",
+    "account_login_required" to "프로바이더 로그인이 필요합니다. 컴퓨터(Mac/웹)에서 공식 CLI로 로그인해 주세요.",
+    "account_multi_login_unsupported" to "이 프로바이더는 다중 계정 로그인을 지원하지 않습니다.",
+    "account_concurrent_unsupported" to "이 프로바이더는 여러 계정의 동시 실행을 지원하지 않습니다.",
+    "account_logout_unsupported" to "이 프로바이더는 개별 계정 로그아웃을 지원하지 않습니다.",
+    "account_switch_blocked" to "지금은 계정을 바꿀 수 없습니다. 컴퓨터에서 계정 상태를 확인해 주세요.",
+    "mobile_account_switch_forbidden" to "이 기기에서는 대화 계정을 바꿀 수 없습니다. 컴퓨터에서 허용 여부를 확인해 주세요.",
     "auth_required" to "프로바이더 로그인이 필요합니다. 컴퓨터에서 로그인해 주세요.",
     "policy_denied" to "안전 규칙에 막혀 실행하지 않았습니다.",
     "capability_unavailable" to "컴퓨터에서 이 기능이 꺼져 있습니다.",
@@ -65,9 +76,11 @@ private val SERVER_ERROR_REASONS_KO = mapOf(
 
 private val KOREAN_SENTENCE = Regex("^[^A-Za-z]*[가-힣]|[가-힣](니다|세요|시오|아요|어요|해요|예요|에요)")
 
+fun serverErrorReasonKo(code: String): String? = SERVER_ERROR_REASONS_KO[code.lowercase()]
+
 fun serverErrorMessageKo(code: String?, message: String?): String? {
     val text = message?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     if (KOREAN_SENTENCE.containsMatchIn(text)) return text
     val cleanCode = code?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-    return SERVER_ERROR_REASONS_KO[cleanCode.lowercase()] ?: "처리하지 못했습니다 ($cleanCode)"
+    return serverErrorReasonKo(cleanCode) ?: "처리하지 못했습니다 ($cleanCode)"
 }
