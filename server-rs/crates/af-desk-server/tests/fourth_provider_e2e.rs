@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::time::Duration;
 
 use af_desk_server::features::af_cli::attach_plan::exec_args_has_non_interactive_permission;
 use af_desk_server::features::af_cli::cli::WorkerAutonomyPreset;
@@ -11,7 +12,7 @@ use serde_json::{Value, json};
 
 mod fourth_provider;
 
-use fourth_provider::{Install, call};
+use fourth_provider::{Install, by, call, item};
 
 const NEW: SupportedProvider = SupportedProvider::Synthetic;
 
@@ -262,5 +263,62 @@ async fn non_storable_binding_harnesses_return_400_and_fourth_provider_subscript
         db.bot_requires_owner_only_chat("bot-fourth")
             .expect("read_bots subscription check for unregistered provider")
     );
+    let _ = fs::remove_dir_all(&install.root);
+}
+
+#[tokio::test]
+async fn fourth_provider_refuses_history_preview_and_uses_registry_label_in_usage_report() {
+    assert!(!NEW.descriptor().capabilities.history_hide);
+    let install = Install::whose_cli_prints(
+        NEW,
+        "history-and-usage-label",
+        r#"{"type":"result","result":"first answer","session_id":"synthetic-s-1","usage":{"input_tokens":12,"output_tokens":3}}"#,
+    );
+    let srv = install.boot().await;
+
+    let (status, history) = call(
+        srv.port(),
+        Method::GET,
+        &format!("/api/providers/{}/history", NEW.id()),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{history}");
+    assert_eq!(history["error"]["code"], "unsupported", "{history}");
+    let message = history["error"]["message"]
+        .as_str()
+        .expect("history error message");
+    assert!(message.contains(NEW.id()), "{message}");
+    assert!(message.contains("no history"), "{message}");
+
+    let snapshot = install
+        .first_turn(srv.port(), NEW.id())
+        .await
+        .expect("turn");
+    assert!(item(&snapshot, "assistant_message").is_some(), "{snapshot}");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let report = loop {
+        let (status, body) = call(srv.port(), Method::GET, "/api/usage/report", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if body["totals"]["turns"] == 1 {
+            break body;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "usage report missing turn: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    let bucket = by(&report["byProvider"], |row| row["key"] == NEW.id())
+        .expect("provider bucket in usage report");
+    assert_eq!(bucket["label"], NEW.descriptor().display_name, "{bucket}");
+
+    let series = by(&report["series"]["provider"], |row| row["key"] == NEW.id())
+        .expect("provider series in usage report");
+    assert_eq!(series["label"], NEW.descriptor().display_name, "{series}");
+
+    srv.shutdown().await;
     let _ = fs::remove_dir_all(&install.root);
 }

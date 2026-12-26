@@ -489,6 +489,7 @@ async fn handle_session_runtime_respond(
                 });
             }
         }
+        super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid)?;
         db.settle_session_inbox_request(&sid, &request_id, &response_payload)
     })
     .await;

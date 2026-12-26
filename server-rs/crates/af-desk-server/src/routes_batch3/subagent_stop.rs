@@ -400,11 +400,11 @@ async fn execute_stop_critical_section(
                 }
             };
 
-            let provider_supported = crate::providers::feature_flags::supports_subagent_stop(
+            let provider_supported = provider_allows_subagent_stop(
                 &inspected.binding.provider,
-            ) && (atomic_coord
-                .is_turn_version_supported(&atomic_parent, &inspected.binding.turn_id)
-                || inspected.persisted_stop.is_some());
+                atomic_coord.is_turn_version_supported(&atomic_parent, &inspected.binding.turn_id),
+                inspected.persisted_stop.is_some(),
+            );
             if !provider_supported {
                 return AtomicDecision::Immediate(Box::new(error_response(
                     NOT_CONTROLLABLE.0,
@@ -670,6 +670,15 @@ pub(crate) async fn handle(parent: &str, ctx: &Batch3Context<'_>) -> Response<Fu
     }
 }
 
+fn provider_allows_subagent_stop(
+    provider: &str,
+    turn_supported: bool,
+    has_persisted: bool,
+) -> bool {
+    crate::providers::feature_flags::supports_subagent_stop(provider)
+        && (turn_supported || has_persisted)
+}
+
 pub async fn reject(
     db: &Arc<DeskDb>,
     parent: &str,
@@ -691,4 +700,36 @@ pub async fn reject(
             Err(err) => err,
         };
     error_response(status, code, csp_host, skip_csp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::provider_allows_subagent_stop;
+    use crate::providers::SupportedProvider;
+
+    #[test]
+    fn subagent_stop_gate_follows_capability_flag_for_all_providers_and_unknown() {
+        for provider in SupportedProvider::ALL {
+            let expected = provider.descriptor().capabilities.subagent_stop;
+            assert_eq!(
+                provider_allows_subagent_stop(provider.id(), true, false),
+                expected,
+                "{}",
+                provider.id()
+            );
+            assert_eq!(
+                provider_allows_subagent_stop(provider.id(), false, true),
+                expected,
+                "{}",
+                provider.id()
+            );
+            assert!(
+                !provider_allows_subagent_stop(provider.id(), false, false),
+                "{}",
+                provider.id()
+            );
+        }
+        assert!(!provider_allows_subagent_stop("newcli", true, false));
+        assert!(!provider_allows_subagent_stop("newcli", false, true));
+    }
 }

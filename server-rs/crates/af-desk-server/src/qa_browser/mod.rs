@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod cdp;
 mod diagnostics;
 pub mod mobile;
@@ -20,7 +22,9 @@ use tokio::time::Instant;
 use url::Url;
 use uuid::Uuid;
 
-use crate::capability_status::{CAPABILITY_UNAVAILABLE_CODE, Capability, Reason, reason_status};
+use af_desk_core::capability_status::{
+    CAPABILITY_UNAVAILABLE_CODE, Capability, Reason, reason_status,
+};
 pub use policy::Viewport;
 use process::{BrowserProcess, PrivateDirectory, find_browser, prepare_profiles};
 use session::Session;
@@ -234,6 +238,12 @@ impl QaBrowserManager {
             }
         }))
         .await;
+    }
+}
+
+impl af_desk_core::capability::QaBrowserProbe for QaBrowserManager {
+    fn has_browser_binary(&self) -> bool {
+        self.has_browser_binary()
     }
 }
 

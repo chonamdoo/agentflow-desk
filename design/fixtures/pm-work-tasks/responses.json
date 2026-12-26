@@ -1,6 +1,7 @@
 {
   "details": {
     "approvalDone": {
+      "attempts": [],
       "request": null,
       "result": {
         "choice": null,
@@ -40,6 +41,7 @@
       }
     },
     "approvalOpen": {
+      "attempts": [],
       "request": {
         "content": {
           "content": "**내일** 신청하세요",
@@ -89,6 +91,7 @@
       }
     },
     "choiceDone": {
+      "attempts": [],
       "request": null,
       "result": {
         "choice": {
@@ -143,6 +146,7 @@
       }
     },
     "choiceOpen": {
+      "attempts": [],
       "request": {
         "content": {
           "options": [
@@ -222,6 +226,7 @@
       }
     },
     "questionOpen": {
+      "attempts": [],
       "request": {
         "content": {
           "context": "두 곳의 자료가 있어요"
@@ -286,7 +291,65 @@
         "waitingFor": []
       }
     },
+    "retriedDone": {
+      "attempts": [
+        {
+          "attempt": 1,
+          "endedAt": "2026-12-23T05:00:00.000000+00:00",
+          "reason": "turn_failed",
+          "sessionId": "session-copy-1",
+          "startedAt": "2026-12-23T05:00:00.000000+00:00",
+          "status": "failed"
+        },
+        {
+          "attempt": 2,
+          "endedAt": "2026-12-23T05:00:00.000000+00:00",
+          "reason": "turn_failed",
+          "sessionId": null,
+          "startedAt": "2026-12-23T05:00:00.000000+00:00",
+          "status": "failed"
+        }
+      ],
+      "request": null,
+      "result": {
+        "choice": null,
+        "content": {
+          "content": "다시 쓴 문구",
+          "format": "markdown",
+          "summary": null
+        },
+        "title": "문구를 확인해 주세요",
+        "type": "result"
+      },
+      "task": {
+        "activity": "문구를 확인해 주세요",
+        "attempt": 3,
+        "batchId": "plan",
+        "canPause": false,
+        "canResume": false,
+        "changedFiles": 0,
+        "completion": "human_approval",
+        "effort": null,
+        "elapsedMs": 60000,
+        "endedAt": "2026-12-23T05:00:00.000000+00:00",
+        "id": "slice-copy-3",
+        "kind": "ad",
+        "model": "model",
+        "provider": "claude",
+        "reason": null,
+        "ref": "copy",
+        "request": null,
+        "runId": null,
+        "sessionId": "session-copy-3",
+        "startedAt": "2026-12-23T05:00:00.000000+00:00",
+        "status": "done",
+        "title": "광고 문구",
+        "todo": null,
+        "waitingFor": []
+      }
+    },
     "sendCheckDone": {
+      "attempts": [],
       "request": null,
       "result": {
         "choice": null,
@@ -333,6 +396,7 @@
       }
     },
     "sendCheckOpen": {
+      "attempts": [],
       "request": {
         "content": {
           "accountLabel": "홍보 채널",
@@ -407,6 +471,7 @@
       }
     },
     "sendDone": {
+      "attempts": [],
       "request": null,
       "result": {
         "choice": null,
@@ -454,6 +519,7 @@
       }
     },
     "sendOpen": {
+      "attempts": [],
       "request": {
         "content": {
           "accountLabel": "홍보 메일",

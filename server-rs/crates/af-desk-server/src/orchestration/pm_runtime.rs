@@ -949,7 +949,7 @@ async fn read_project_board(
         .map_err(|_| PmToolError::new("af_board_unparseable", "af board output was not valid"))
 }
 
-pub(crate) async fn read_run_facts(
+pub async fn read_run_facts(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     project_id: &str,

@@ -15,9 +15,11 @@ all = { level = "warn", priority = -1 }
 
 [profile.dev]
 debug = "line-tables-only"
+codegen-units = 256
 
 [profile.test]
 debug = "line-tables-only"
+codegen-units = 256
 
 [profile.release]
 opt-level = 3

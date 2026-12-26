@@ -3163,69 +3163,69 @@ impl DeskDb {
                 expected_gen,
             ));
         }
-        let refreshed = current;
-        let display_name = patch
-            .get("displayName")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| {
-                refreshed
-                    .get("displayName")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Bot")
-                    .to_string()
-            });
-        let role = patch
-            .get("role")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| {
-                refreshed
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .unwrap_or("assistant")
-                    .to_string()
-            });
-        let state = patch
-            .get("state")
-            .and_then(Value::as_str)
-            .filter(|s| matches!(*s, "active" | "paused" | "estopped" | "archived"))
-            .unwrap_or_else(|| {
-                refreshed
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .unwrap_or("active")
-            })
-            .to_string();
-        let autonomy_level = patch
-            .get("autonomyLevel")
-            .and_then(Value::as_i64)
-            .or(parsed_approval_level)
-            .unwrap_or_else(|| {
-                refreshed
-                    .get("autonomyLevel")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
-            })
-            .clamp(0, 3);
-        let avatar_seed = match avatar_seed_patch {
-            Some(next) => next,
-            None => refreshed
-                .get("avatarSeed")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-        };
-        let exec_host_id = match exec_host_patch.as_ref() {
-            Some(next) => next.clone(),
-            None => refreshed
-                .get("execHostId")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-        };
         let now = now_millis();
         let wants_workspace_write = settings.write_mode == Some(Some("workspace_write"));
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let refreshed = get_bot_on_conn(tx, &bid)?;
+                let display_name = patch
+                    .get("displayName")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        refreshed
+                            .get("displayName")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Bot")
+                            .to_string()
+                    });
+                let role = patch
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        refreshed
+                            .get("role")
+                            .and_then(Value::as_str)
+                            .unwrap_or("assistant")
+                            .to_string()
+                    });
+                let state = patch
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .filter(|s| matches!(*s, "active" | "paused" | "estopped" | "archived"))
+                    .unwrap_or_else(|| {
+                        refreshed
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .unwrap_or("active")
+                    })
+                    .to_string();
+                let autonomy_level = patch
+                    .get("autonomyLevel")
+                    .and_then(Value::as_i64)
+                    .or(parsed_approval_level)
+                    .unwrap_or_else(|| {
+                        refreshed
+                            .get("autonomyLevel")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                    })
+                    .clamp(0, 3);
+                let avatar_seed = match avatar_seed_patch {
+                    Some(next) => next,
+                    None => refreshed
+                        .get("avatarSeed")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                };
+                let exec_host_id = match exec_host_patch.as_ref() {
+                    Some(next) => next.clone(),
+                    None => refreshed
+                        .get("execHostId")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                };
                 if let Some((target_binding, expected_gen)) = binding_switch {
                     switch_bot_binding_on_tx(tx, &bid, target_binding, expected_gen, now)?;
                 }

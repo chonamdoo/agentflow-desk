@@ -44,6 +44,19 @@ function themeTokens(platform, theme) {
     if (!value) throw new Error(`Missing color ${platform}.${theme}.${color.id}`);
     tokens[color.id] = cssColor(value);
   }
+  const cssToId = new Map(colors.tokens.map(color => [color.symbols.css, color.id]));
+  const resolveColor = (id, seen = new Set()) => {
+    const value = tokens[id];
+    const ref = /^var\((--[a-zA-Z0-9_-]+)\)$/.exec(value);
+    if (!ref) return value;
+    const targetId = cssToId.get(ref[1]);
+    if (!targetId || seen.has(id)) throw new Error(`Invalid color var reference ${id}: ${value}`);
+    seen.add(id);
+    const resolved = resolveColor(targetId, seen);
+    tokens[id] = resolved;
+    return resolved;
+  };
+  for (const color of colors.tokens) resolveColor(color.id);
   for (const token of spacing.tokens) tokens[token.id] = measurements(token.px, "px");
   for (const token of primitives.component_sizes) tokens[token.id] = measurements(previewValues(token, platform), "px");
   for (const token of primitives.radii) tokens[`r_${token.id}`] = measurements(previewValues(token, platform), "px");

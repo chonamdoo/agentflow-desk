@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -32,7 +33,7 @@ use af_desk_server::completion_checks::{
     compute_code_fingerprint, compute_failure_signature, is_class_b_off_value,
     map_policy_deny_reason, on_turn_completed, on_turn_start, parse_autonomy_level_fail_closed,
     parse_elevation_grant_fail_closed, reconcile_on_boot, reconcile_orphan_check_chain,
-    redact_and_tail_8kb,
+    redact_and_tail_8kb, show_approved_commands_on_db,
 };
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::policy_shadow::TurnProvenance;
@@ -1783,9 +1784,35 @@ async fn end_user_turn(
     .await;
 }
 
+fn table_rows(db: &DeskDb) -> BTreeMap<String, i64> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        )?;
+        let tables = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut rows = BTreeMap::new();
+        for table in tables {
+            let count =
+                conn.query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |row| {
+                    row.get::<_, i64>(0)
+                })?;
+            rows.insert(table, count);
+        }
+        Ok(rows)
+    })
+    .expect("count rows")
+}
+
 #[tokio::test]
 async fn sessions_that_other_runners_own_never_get_a_check() {
-    let chat = Chat::start("owned", json!(["true"]), WORK_FIXES_ON_FIRST_TURN).await;
+    let chat = Chat::start(
+        "owned",
+        json!([CHECK_PASSES_WHEN_FIXED]),
+        WORK_FIXES_ON_FIRST_TURN,
+    )
+    .await;
     let (sid, turn, thread) = {
         let (session, _) = chat
             .db
@@ -1816,7 +1843,12 @@ async fn sessions_that_other_runners_own_never_get_a_check() {
             turn["threadId"].as_str().expect("thread id").to_string(),
         )
     };
-    let base = chat.db.get_session(&sid).expect("session");
+    let base = show_approved_commands_on_db(
+        &chat.db,
+        true,
+        &chat.data_dir,
+        chat.db.get_session(&sid).expect("session"),
+    );
     let edit = |change: fn(&mut SessionRecord)| {
         let mut session = base.clone();
         change(&mut session);
@@ -1849,6 +1881,8 @@ async fn sessions_that_other_runners_own_never_get_a_check() {
         let (env, turn, thread, repo) = (&env, &turn, &thread, &chat.repo);
         async move { end_user_turn(env, &session, turn, thread, repo, "before").await }
     };
+    let ledger = || (table_rows(&chat.db), chat.provider_calls());
+    let before = ledger();
     for (who, session) in owned {
         assert!(
             on_turn_start(&env.db, &env.state, &env.data_dir, &session, &chat.repo)
@@ -1858,6 +1892,7 @@ async fn sessions_that_other_runners_own_never_get_a_check() {
         );
         finish(session).await;
         assert!(chat.chains(&sid).is_empty(), "{who}");
+        assert_eq!(ledger(), before, "{who}");
     }
     let started_by_automation = edit(|s| s.role = "worker".to_string());
     chat.db
@@ -1870,6 +1905,7 @@ async fn sessions_that_other_runners_own_never_get_a_check() {
             Ok(())
         })
         .expect("automation run");
+    let before_automation = ledger();
     assert!(
         on_turn_start(
             &env.db,
@@ -1883,15 +1919,19 @@ async fn sessions_that_other_runners_own_never_get_a_check() {
     );
     finish(started_by_automation.clone()).await;
     assert!(chat.chains(&sid).is_empty(), "automation run");
+    assert_eq!(ledger(), before_automation, "automation run");
     chat.db
         .with_write_tx(|tx| {
             tx.execute("DELETE FROM automation_runs WHERE id = 'run-owned'", [])?;
             Ok(())
         })
         .expect("remove automation run");
+    assert_eq!(chat.provider_calls(), 0);
     finish(started_by_automation).await;
     assert_eq!(chat.chains(&sid).len(), 1);
-    chat.reported(&sid, 1).await;
+    let chains = chat.reported(&sid, 1).await;
+    assert_eq!(chains[0].status.as_deref(), Some(STATUS_PASSED));
+    assert_eq!(chat.provider_calls(), 1);
     chat.stop().await;
 }
 
@@ -2885,6 +2925,54 @@ async fn switching_off_while_a_failure_waits_sends_nothing() {
         Some(DETAIL_AUTO_RETRY_OFF)
     );
     assert_eq!(chat.provider_calls(), 1);
+    chat.stop().await;
+}
+
+#[tokio::test]
+async fn changing_the_checks_while_a_failure_waits_sends_nothing() {
+    let chat = Chat::start(
+        "changed-waiting",
+        json!([CHECK_PASSES_WHEN_FIXED]),
+        WORK_NEVER_FIXES,
+    )
+    .await;
+    let hash = chat.approve().await;
+    chat.srv.set_test_completion_checks_enabled(false);
+    let session = chat.ask("claude", "full").await;
+    wait_until("the first turn", || {
+        (chat.provider_calls() == 1).then_some(())
+    })
+    .await;
+    chat.turns_settled(&session).await;
+    let (turn, thread) = chat.first_turn(&session);
+    let chain = create_pending_chain(&chat.db, &chat.project, &session, &turn, &thread, &hash);
+    chat.db
+        .try_start_completion_check(&chain, None)
+        .expect("start check");
+    let queued = chat
+        .db
+        .finish_completion_check_and_enqueue_retry(EnqueueRetryTurnInput {
+            chain_id: &chain,
+            expected_returned_count: 0,
+            code_fingerprint: "fp-1",
+            failure_signature: "sig",
+            failures: &[sample_failure(0, 1)],
+            prompt: "fix it",
+            origin_thread_id: &thread,
+            origin_elevation_grant: "owner",
+        })
+        .expect("queue retry");
+    assert!(matches!(queued, EnqueueRetryTurnOutcome::Enqueued { .. }));
+    let marker = chat.root.join("changed-ran");
+    write_project_checks(&chat.repo, json!([format!("touch '{}'", marker.display())]));
+    chat.srv.set_test_completion_checks_enabled(true);
+    reconcile_on_boot(&chat.check_env()).await;
+    let chains = chat.reported(&session, 1).await;
+    chat.turns_settled(&session).await;
+    assert_eq!(chat.provider_calls(), 1);
+    assert_eq!(chains[0].reason.as_deref(), Some(REASON_STOPPED));
+    assert_eq!(chains[0].stopped_by.as_deref(), Some(STOP_APPROVAL_CHANGED));
+    assert!(!marker.exists());
     chat.stop().await;
 }
 

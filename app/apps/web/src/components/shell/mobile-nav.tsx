@@ -2,6 +2,7 @@ import type { Project } from "@codeden/contracts";
 import { Link, useParams, useRouterState } from "@tanstack/react-router";
 import { Folder, Menu, MessagesSquare, ShieldCheck } from "lucide-react";
 import { useEffect, useRef } from "react";
+import { useNaraSheetGuard } from "@/components/nara";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { TooltipDisabledProvider } from "@/components/ui/tooltip";
@@ -48,14 +49,16 @@ export function MobileNavDrawer() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const lastPathRef = useRef(pathname);
   const { t } = useI18n();
+  const navSheetGuard = useNaraSheetGuard(open, "shell-mobile-nav");
   useEffect(() => {
     lastPathRef.current = pathname;
     setOpen(false);
   }, [pathname, setOpen]);
 
   return (
-    <Sheet open={open} onOpenChange={setOpen}>
+    <Sheet open={open && !navSheetGuard.blocked} onOpenChange={setOpen}>
       <SheetContent
+        ref={navSheetGuard.bindRef}
         side="left"
         showCloseButton={false}
         data-e810-shell="true"

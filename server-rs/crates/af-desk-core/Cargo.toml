@@ -16,10 +16,7 @@ test-support = []
 skills-sync = []
 
 [dependencies]
-af-policy = { path = "../af-policy" }
 icu_properties = { version = "2", default-features = false, features = ["compiled_data"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-af-journey-runner = { path = "../af-journey-runner" }
 af-adr-lint = { path = "../af-adr-lint" }
 af-desk-db = { path = "../af-desk-db" }
 af-protocol = { path = "../af-protocol" }
@@ -42,7 +39,6 @@ sha2 = "0.10"
 subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-tungstenite = "0.26"
 url = "2"
 uuid = { version = "1", features = ["v4", "v5"] }
 
