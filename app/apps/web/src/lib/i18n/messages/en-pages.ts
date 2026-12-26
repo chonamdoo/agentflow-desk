@@ -1043,6 +1043,12 @@ export const enPages = {
   "project.showAria": "Show",
   "project.activeCount": "Active · {count}",
   "project.archivedCount": "Archived · {count}",
+  "project.archivedLoadError": "Couldn't load the archived sessions: {message}",
+  "project.noArchivedSessions":
+    "No archived sessions. Archive one from its menu to tidy the sidebar.",
+  "project.loadMore": "Load more",
+  "project.readOnly": "Read-only",
+  "project.openSession": "Open",
   "project.noActiveSessions":
     "No active sessions. A session is one agent working on one task, in its own worktree and branch.",
   "project.startSession": "Start a session",

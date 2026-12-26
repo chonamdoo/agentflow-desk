@@ -1034,6 +1034,12 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "project.showAria": "표시 필터",
   "project.activeCount": "활성 · {count}",
   "project.archivedCount": "보관됨 · {count}",
+  "project.archivedLoadError": "보관한 대화를 불러오지 못했어요: {message}",
+  "project.noArchivedSessions":
+    "보관한 대화가 없어요. 대화 메뉴에서 보관하면 사이드바를 정리할 수 있어요.",
+  "project.loadMore": "더 보기",
+  "project.readOnly": "읽기 전용",
+  "project.openSession": "열기",
   "project.noActiveSessions":
     "활성 세션이 없습니다. 세션은 하나의 에이전트가 전용 워크트리와 브랜치에서 한 작업을 수행하는 단위입니다.",
   "project.startSession": "새 작업 시작",
