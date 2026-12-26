@@ -1223,7 +1223,7 @@ object DeskMappers {
                     content = content,
                     createdAtEpochMs = createdAtEpochMs,
                     genuiBlocks = coreBlocks.map { it.result }.toImmutableList(),
-                    renderedFenceIndices = coreBlocks.map { it.fenceIndex }.toImmutableList(),
+                    renderedFenceIndices = coreBlocks.filter { it.stripFence }.map { it.fenceIndex }.toImmutableList(),
                 )
             }
             "error" -> {

@@ -42,10 +42,12 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraInlineReportGroup
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRun
+import com.agentflow.mobile.core.designsystem.components.nara.partitionInlineReportBlocks
 import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
@@ -864,6 +866,12 @@ internal fun SessionMessageRow(message: ProjectSessionMessage, onChoiceSubmit: (
                         CopyTextButton(text = message.content)
                     }
                 }
+                val (reportBlocks, otherBlocks) = remember(message.genuiBlocks) {
+                    partitionInlineReportBlocks(message.genuiBlocks)
+                }
+                if (reportBlocks.isNotEmpty()) {
+                    NaraInlineReportGroup(blocks = reportBlocks)
+                }
                 SelectionContainer {
                     MarkdownText(
                         text = message.displayContent,
@@ -871,7 +879,7 @@ internal fun SessionMessageRow(message: ProjectSessionMessage, onChoiceSubmit: (
                         color = tokens.fg,
                     )
                 }
-                message.genuiBlocks.forEach { block ->
+                otherBlocks.forEach { block ->
                     SessionChoiceBlock(block = block, onSubmit = onChoiceSubmit)
                 }
             }
