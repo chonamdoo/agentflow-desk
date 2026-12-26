@@ -975,6 +975,12 @@ fn resolve_next_evidence(
 }
 
 fn normalize_done_evidence_input(raw: &str) -> Result<String, DbError> {
+    if raw.chars().count() > MAX_DONE_EVIDENCE_CHARS {
+        return Err(DbError::InvalidInput {
+            code: ERR_WORK_ITEM_EVIDENCE_TOO_LONG,
+            message: format!("doneEvidence must be at most {MAX_DONE_EVIDENCE_CHARS} characters"),
+        });
+    }
     let trimmed_raw = raw.trim();
     if trimmed_raw.is_empty() {
         return Err(DbError::InvalidInput {
@@ -1138,11 +1144,18 @@ fn list_session_work_item_protections_on_conn(
     Ok(out)
 }
 
+fn optional_text_lossy(row: &rusqlite::Row<'_>, idx: usize) -> Option<String> {
+    row.get_ref(idx)
+        .ok()
+        .and_then(|value| value.as_str().ok())
+        .map(ToOwned::to_owned)
+}
+
 fn row_to_work_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionWorkItemRecord> {
     let depends_raw: Option<String> = row.get(6)?;
     let revision: i64 = row.get(10)?;
-    let done_report_evidence: Option<String> = row.get(13)?;
-    let done_report_at: Option<String> = row.get(14)?;
+    let done_report_evidence = optional_text_lossy(row, 13);
+    let done_report_at = optional_text_lossy(row, 14);
     let done_report = match (done_report_evidence, done_report_at) {
         (Some(evidence), Some(reported_at))
             if !evidence.trim().is_empty() && !reported_at.trim().is_empty() =>
@@ -2535,14 +2548,19 @@ fn transition_with_receipt_on_tx(
     };
 
     let now = now_iso();
-    let next_done_report =
-        prepared
-            .provided_done_evidence
-            .as_ref()
-            .map(|evidence| SessionWorkItemDoneReport {
-                evidence: evidence.clone(),
-                reported_at: now.clone(),
-            });
+    let next_done_report = match prepared.provided_done_evidence.as_ref() {
+        Some(evidence) => Some(SessionWorkItemDoneReport {
+            evidence: evidence.clone(),
+            reported_at: now.clone(),
+        }),
+        None if prepared.actor == WorkItemActor::UserHost
+            && prepared.requested_status.is_none()
+            && next_title == existing.title =>
+        {
+            existing.done_report.clone()
+        }
+        None => None,
+    };
     let content_changed = next_title != existing.title
         || next_assignee != existing.assignee
         || next_depends_on != existing.depends_on

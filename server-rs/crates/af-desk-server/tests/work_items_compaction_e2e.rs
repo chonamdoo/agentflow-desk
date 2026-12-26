@@ -4213,6 +4213,18 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
         ),
         (
             "in_progress",
+            json!(format!("  {}  ", "x".repeat(1_999))),
+            -32602,
+            "invalid_work_item_evidence_too_long",
+        ),
+        (
+            "in_progress",
+            json!(null),
+            -32602,
+            "invalid_work_item_evidence",
+        ),
+        (
+            "in_progress",
             json!(123),
             -32602,
             "invalid_work_item_evidence",
@@ -4318,6 +4330,7 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
         .expect("count events before report");
 
     let secret = "sk-proj-canary1234567890abcdef";
+    let report_evidence = format!("unit tests ok token={secret}");
     let (_, report_resp) = http_req_with_bearer(
         srv.port,
         Method::POST,
@@ -4333,7 +4346,8 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
                     "itemId": "wi-dr-1",
                     "status": "in_progress",
                     "expectedRevision": 1,
-                    "doneEvidence": format!("unit tests ok token={secret}")
+                    "idempotencyKey": "dr-key-1",
+                    "doneEvidence": report_evidence
                 }
             }
         })),
@@ -4400,6 +4414,169 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
         reported_item["doneReport"]
     );
 
+    let (_, null_after_set) = http_req_with_bearer(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        tok_a,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 2002,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "itemId": "wi-dr-1",
+                    "status": "in_progress",
+                    "expectedRevision": 2,
+                    "doneEvidence": null
+                }
+            }
+        })),
+    )
+    .await
+    .expect("explicit null doneEvidence must fail without clearing");
+    assert!(
+        null_after_set.get("result").is_none(),
+        "resp={null_after_set}"
+    );
+    assert_eq!(
+        null_after_set["error"]["code"], -32602,
+        "resp={null_after_set}"
+    );
+    assert_eq!(
+        null_after_set["error"]["data"]["code"].as_str(),
+        Some("invalid_work_item_evidence"),
+        "resp={null_after_set}"
+    );
+    let (st_after_null, list_after_null) = http_req(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{sid_a}/work-items"),
+        None,
+    )
+    .await
+    .expect("list after explicit null rejection");
+    assert_eq!(st_after_null, StatusCode::OK, "resp={list_after_null}");
+    assert_eq!(
+        list_after_null["workItems"][0]["doneReport"],
+        reported_item["doneReport"]
+    );
+
+    let (_, replay_resp) = http_req_with_bearer(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        tok_a,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 2003,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "itemId": "wi-dr-1",
+                    "status": "in_progress",
+                    "expectedRevision": 1,
+                    "idempotencyKey": "dr-key-1",
+                    "doneEvidence": report_evidence
+                }
+            }
+        })),
+    )
+    .await
+    .expect("idempotent replay for doneEvidence");
+    assert_eq!(
+        replay_resp["result"]["isError"],
+        json!(false),
+        "resp={replay_resp}"
+    );
+    assert_eq!(
+        replay_resp["result"]["structuredContent"]["deduplicated"],
+        json!(true)
+    );
+    assert_eq!(
+        replay_resp["result"]["structuredContent"]["workItem"]["doneReport"],
+        reported_item["doneReport"]
+    );
+    assert_eq!(
+        replay_resp["result"]["structuredContent"]["workItem"]["revision"],
+        json!(2)
+    );
+
+    let (_, conflict_resp) = http_req_with_bearer(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        tok_a,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 2004,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "itemId": "wi-dr-1",
+                    "status": "in_progress",
+                    "expectedRevision": 1,
+                    "idempotencyKey": "dr-key-1",
+                    "doneEvidence": "different proof"
+                }
+            }
+        })),
+    )
+    .await
+    .expect("idempotency conflict for different doneEvidence");
+    assert!(
+        conflict_resp.get("result").is_none(),
+        "resp={conflict_resp}"
+    );
+    assert_eq!(
+        conflict_resp["error"]["code"], -32009,
+        "resp={conflict_resp}"
+    );
+    assert_eq!(
+        conflict_resp["error"]["data"]["code"].as_str(),
+        Some("work_item_idempotency_conflict"),
+        "resp={conflict_resp}"
+    );
+
+    let (st_pin, pin_resp) = http_req(
+        srv.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid_a}/work-items/wi-dr-1"),
+        Some(json!({ "pinned": true, "expectedRevision": 2 })),
+    )
+    .await
+    .expect("protection-only pin preserves doneReport");
+    assert_eq!(st_pin, StatusCode::OK, "resp={pin_resp}");
+    assert_eq!(pin_resp["workItem"]["revision"], json!(3));
+    assert_eq!(
+        pin_resp["workItem"]["doneReport"],
+        reported_item["doneReport"]
+    );
+    assert_eq!(pin_resp["protection"]["pinned"], json!(true));
+    assert_eq!(pin_resp["protection"]["humanProtected"], json!(false));
+    assert_eq!(pin_resp["protection"]["aiEditAllowed"], json!(true));
+
+    let (st_unpin, unpin_resp) = http_req(
+        srv.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid_a}/work-items/wi-dr-1"),
+        Some(json!({ "pinned": false, "expectedRevision": 3 })),
+    )
+    .await
+    .expect("protection-only unpin preserves doneReport");
+    assert_eq!(st_unpin, StatusCode::OK, "resp={unpin_resp}");
+    assert_eq!(unpin_resp["workItem"]["revision"], json!(4));
+    assert_eq!(
+        unpin_resp["workItem"]["doneReport"],
+        reported_item["doneReport"]
+    );
+    assert_eq!(unpin_resp["protection"]["pinned"], json!(false));
+    assert_eq!(unpin_resp["protection"]["humanProtected"], json!(false));
+    assert_eq!(unpin_resp["protection"]["aiEditAllowed"], json!(true));
+
     let utf8_exact = "가".repeat(2_000);
     let (_, utf8_resp) = http_req_with_bearer(
         srv.port,
@@ -4415,7 +4592,7 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
                 "arguments": {
                     "itemId": "wi-dr-1",
                     "status": "in_progress",
-                    "expectedRevision": 2,
+                    "expectedRevision": 4,
                     "doneEvidence": utf8_exact
                 }
             }
@@ -4434,14 +4611,14 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
     );
     assert_eq!(
         utf8_resp["result"]["structuredContent"]["workItem"]["revision"],
-        json!(3)
+        json!(5)
     );
 
     let (st_verify_no_ev, verify_no_ev) = http_req(
         srv.port,
         Method::PATCH,
         &format!("/api/sessions/{sid_a}/work-items/wi-dr-1"),
-        Some(json!({ "status": "verified_done", "expectedRevision": 3 })),
+        Some(json!({ "status": "verified_done", "expectedRevision": 5 })),
     )
     .await
     .expect("human verify without evidenceRef must fail");
@@ -4453,6 +4630,78 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
     assert_eq!(
         verify_no_ev["error"]["code"].as_str(),
         Some("evidence_required_for_completion")
+    );
+
+    let (_, omit_clear_resp) = http_req_with_bearer(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        tok_a,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 2005,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "itemId": "wi-dr-1",
+                    "status": "in_progress",
+                    "expectedRevision": 5
+                }
+            }
+        })),
+    )
+    .await
+    .expect("omitting doneEvidence on agent in_progress transition clears doneReport");
+    assert_eq!(
+        omit_clear_resp["result"]["isError"],
+        json!(false),
+        "resp={omit_clear_resp}"
+    );
+    let omit_cleared_item = &omit_clear_resp["result"]["structuredContent"]["workItem"];
+    assert!(
+        omit_cleared_item
+            .as_object()
+            .unwrap()
+            .contains_key("doneReport")
+    );
+    assert_eq!(omit_cleared_item["doneReport"], json!(null));
+    assert_eq!(omit_cleared_item["revision"], json!(6));
+
+    let (_, rereport_resp) = http_req_with_bearer(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        tok_a,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 2006,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "itemId": "wi-dr-1",
+                    "status": "in_progress",
+                    "expectedRevision": 6,
+                    "doneEvidence": "re-reported proof"
+                }
+            }
+        })),
+    )
+    .await
+    .expect("re-report doneEvidence before blocked clear");
+    assert_eq!(
+        rereport_resp["result"]["isError"],
+        json!(false),
+        "resp={rereport_resp}"
+    );
+    assert_eq!(
+        rereport_resp["result"]["structuredContent"]["workItem"]["doneReport"]["evidence"],
+        json!("re-reported proof")
+    );
+    assert_eq!(
+        rereport_resp["result"]["structuredContent"]["workItem"]["revision"],
+        json!(7)
     );
 
     let (_, clear_resp) = http_req_with_bearer(
@@ -4469,22 +4718,26 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
                 "arguments": {
                     "itemId": "wi-dr-1",
                     "status": "blocked",
-                    "expectedRevision": 3
+                    "expectedRevision": 7
                 }
             }
         })),
     )
     .await
     .expect("status change clears doneReport");
+    let blocked_cleared_item = &clear_resp["result"]["structuredContent"]["workItem"];
+    assert!(
+        blocked_cleared_item
+            .as_object()
+            .unwrap()
+            .contains_key("doneReport")
+    );
     assert_eq!(
-        clear_resp["result"]["structuredContent"]["workItem"]["doneReport"],
+        blocked_cleared_item["doneReport"],
         json!(null),
         "resp={clear_resp}"
     );
-    assert_eq!(
-        clear_resp["result"]["structuredContent"]["workItem"]["revision"],
-        json!(4)
-    );
+    assert_eq!(blocked_cleared_item["revision"], json!(8));
 
     let (st_after_clear, list_after_clear) = http_req(
         srv.port,
@@ -4637,11 +4890,35 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
     )
     .await
     .expect("title change clears the report");
+    assert_eq!(u_clear["result"]["isError"], json!(false), "resp={u_clear}");
+    let u_cleared_item = &u_clear["result"]["structuredContent"]["workItem"];
     assert_eq!(
-        u_clear["result"]["structuredContent"]["workItem"]["doneReport"],
-        json!(null),
+        u_cleared_item["title"],
+        json!("Unseen provider task renamed")
+    );
+    assert_eq!(u_cleared_item["revision"], json!(3));
+    assert!(
+        u_cleared_item
+            .as_object()
+            .unwrap()
+            .contains_key("doneReport"),
         "resp={u_clear}"
     );
+    assert_eq!(u_cleared_item["doneReport"], json!(null), "resp={u_clear}");
+    let (st_u_after, u_list_after) = http_req(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{sid_u}/work-items"),
+        None,
+    )
+    .await
+    .expect("rest list unseen provider after rename");
+    assert_eq!(st_u_after, StatusCode::OK, "resp={u_list_after}");
+    let u_after_item = &u_list_after["workItems"][0];
+    assert_eq!(u_after_item["title"], json!("Unseen provider task renamed"));
+    assert_eq!(u_after_item["revision"], json!(3));
+    assert!(u_after_item.as_object().unwrap().contains_key("doneReport"));
+    assert_eq!(u_after_item["doneReport"], json!(null));
 
     drop(srv);
     let _ = fs::remove_dir_all(&root);

@@ -816,6 +816,22 @@ fn parse_optional_string_field(
     Ok(None)
 }
 
+fn parse_optional_non_null_string_field(
+    body: &Value,
+    key: &str,
+    code: &'static str,
+    field_label: &str,
+) -> Result<Option<String>, DbError> {
+    match body.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(DbError::InvalidInput {
+            code,
+            message: format!("{field_label} must be a non-null string"),
+        }),
+    }
+}
+
 fn parse_nullable_string_field(
     body: &Value,
     keys: &[&str],
@@ -2022,9 +2038,9 @@ pub async fn execute_mcp_work_items_tool(
                 Ok(inp) => inp,
                 Err(err) => return Some(Err(err)),
             };
-            input.done_evidence = match parse_optional_string_field(
+            input.done_evidence = match parse_optional_non_null_string_field(
                 args,
-                &["doneEvidence"],
+                "doneEvidence",
                 "invalid_work_item_evidence",
                 "doneEvidence",
             ) {
