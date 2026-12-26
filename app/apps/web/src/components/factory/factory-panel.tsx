@@ -33,6 +33,7 @@ import { KillSwitchButton } from "./kill-switch";
 import { LessonsCard } from "./lessons-card";
 import { LOOP_LABEL } from "./meta";
 import { PipelineDiagram } from "./pipeline-diagram";
+import { PostMergeWatchSection, pausedReasonLabel } from "./post-merge-watch";
 import { PullRequestsCard } from "./pull-requests-card";
 import { ScorecardCard } from "./scorecard-card";
 import { SPOT_CHECKS_ANCHOR } from "./spot-checks";
@@ -159,6 +160,7 @@ export function FactoryPanel({ project }: { project: Project }) {
   const spendTokens = spendTodayTokens(f.spendToday);
   const useTokenSpend = !budgetUsd && Boolean(budgetTokens) && spendTokens !== null;
   const spendUnverified = Boolean(f.startThrottle);
+  const postMergeItems = [...f.inProgress, ...f.recent].filter((w) => w.postMerge != null);
 
   return (
     <section
@@ -219,14 +221,17 @@ export function FactoryPanel({ project }: { project: Project }) {
 
       <div className="space-y-4 px-4 py-4">
         {(globalStopped || f.pausedReason || !f.visionExists) && (
-          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-status-waiting/30 bg-status-waiting/[0.06] px-3 py-2 text-2xs">
+          <div
+            className="flex flex-wrap items-center gap-2 rounded-lg border border-status-waiting/30 bg-status-waiting/[0.06] px-3 py-2 text-2xs"
+            data-testid="factory-paused-banner"
+          >
             <AlertTriangle className="size-3.5 text-status-waiting" />
             <span className="min-w-0 flex-1">
               {globalStopped
                 ? "The global stop setting is on."
                 : !f.visionExists
                   ? "The vision file is missing; the loop will not start work without it."
-                  : `Paused: ${f.pausedReason}`}
+                  : pausedReasonLabel(f.pausedReason ?? "", isKo)}
             </span>
             {globalFactory?.killSwitch && (
               <KillSwitchButton
@@ -238,6 +243,7 @@ export function FactoryPanel({ project }: { project: Project }) {
             )}
           </div>
         )}
+        <PostMergeWatchSection projectId={projectId} items={postMergeItems} />
         {f.startThrottle && (
           <StartThrottleNotice throttle={f.startThrottle} testId="factory-start-throttle" />
         )}

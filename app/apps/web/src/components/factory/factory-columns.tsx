@@ -25,6 +25,7 @@ import { factoryKeys } from "@/lib/factory";
 import { ago } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { CHECK_HELP, CHECK_LABEL, STAGE_LABEL, stopReasonText } from "./meta";
+import { PostMergeWatchBadge } from "./post-merge-watch";
 import { RetryButton } from "./retry-button";
 
 function Column({ title, count, children }: { title: string; count: number; children: ReactNode }) {
@@ -240,7 +241,10 @@ export function RecentColumn({
             >
               {w.title}
             </span>
-            <span className={cn("ml-auto flex max-w-[60%] shrink-0 gap-1 text-3xs", s.cls)}>
+            <span
+              className={cn("ml-auto flex max-w-[60%] shrink-0 items-center gap-1 text-3xs", s.cls)}
+            >
+              {w.postMerge && <PostMergeWatchBadge postMerge={w.postMerge} />}
               <span className="truncate" title={why ?? undefined} data-testid="factory-item-why">
                 {why ?? STAGE_LABEL[w.stage].label.toLowerCase()}
               </span>

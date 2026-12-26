@@ -38,6 +38,7 @@ import {
   TYPE_LABEL,
   workTypeName,
 } from "@/components/factory/meta";
+import { PostMergeWatchCard } from "@/components/factory/post-merge-watch";
 import { SpecApprovalCard } from "@/components/factory/spec-approval";
 import { SpotCheckSection } from "@/components/factory/spot-check-section";
 import { ItemStageDurationsSection } from "@/components/factory/stage-durations";
@@ -306,6 +307,7 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
               </section>
             )}
             <SpecApprovalCard item={item} projectId={projectId} />
+            {item.postMerge && <PostMergeWatchCard postMerge={item.postMerge} />}
             {item.stage !== "ignored" && (
               <section>
                 <SectionLabel className="mb-2">
