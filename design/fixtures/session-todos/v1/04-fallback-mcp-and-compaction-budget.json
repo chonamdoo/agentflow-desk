@@ -1,0 +1,279 @@
+{
+  "schema": 1,
+  "toolName": "afdesk_todo",
+  "forbiddenArguments": [
+    "sessionId",
+    "rootThreadId",
+    "workItemId",
+    "humanProtected",
+    "pinned",
+    "userConfirmed",
+    "verifiedDone"
+  ],
+  "budgets": {
+    "maxEntries": 256,
+    "maxTextChars": 280,
+    "maxEntryIdChars": 128,
+    "compactionSummaryMaxBytes": 512,
+    "stallReminderMaxBytes": 256,
+    "maxStallRemindersPerTurn": 1
+  },
+  "validRequests": [
+    {
+      "name": "read_plan",
+      "request": {
+        "op": "read",
+        "operationId": "op-read-1",
+        "baseRevision": 0,
+        "entries": [],
+        "remove": [],
+        "completeInput": false
+      },
+      "response": {
+        "planId": "plan-1",
+        "planRevision": 2,
+        "assignedIds": [],
+        "changed": false,
+        "activeCount": 2
+      }
+    },
+    {
+      "name": "replace_plan",
+      "request": {
+        "op": "replace",
+        "operationId": "op-rep-1",
+        "baseRevision": 0,
+        "entries": [
+          {
+            "text": "Draft contract types",
+            "status": "in_progress"
+          },
+          {
+            "text": "Write shared fixtures",
+            "status": "pending"
+          }
+        ],
+        "remove": [],
+        "completeInput": true
+      },
+      "response": {
+        "planId": "plan-1",
+        "planRevision": 1,
+        "assignedIds": ["e1", "e2"],
+        "changed": true,
+        "activeCount": 2
+      }
+    },
+    {
+      "name": "patch_plan",
+      "request": {
+        "op": "patch",
+        "operationId": "op-patch-1",
+        "baseRevision": 1,
+        "entries": [
+          {
+            "entryId": "e1",
+            "text": "Draft contract types",
+            "status": "completed"
+          }
+        ],
+        "remove": [],
+        "completeInput": false
+      },
+      "response": {
+        "planId": "plan-1",
+        "planRevision": 2,
+        "assignedIds": ["e1"],
+        "changed": true,
+        "activeCount": 2
+      }
+    },
+    {
+      "name": "split_plan",
+      "request": {
+        "op": "split",
+        "operationId": "op-split-1",
+        "baseRevision": 2,
+        "entries": [
+          {
+            "entryId": "e2a",
+            "text": "Write mode fixtures",
+            "status": "in_progress",
+            "supersedesId": "e2"
+          },
+          {
+            "entryId": "e2b",
+            "text": "Write conflict fixtures",
+            "status": "pending",
+            "supersedesId": "e2"
+          }
+        ],
+        "remove": [],
+        "completeInput": false
+      },
+      "response": {
+        "planId": "plan-1",
+        "planRevision": 3,
+        "assignedIds": ["e2a", "e2b"],
+        "changed": true,
+        "activeCount": 3
+      }
+    },
+    {
+      "name": "remove_entry",
+      "request": {
+        "op": "remove",
+        "operationId": "op-rm-1",
+        "baseRevision": 3,
+        "entries": [],
+        "remove": ["e2b"],
+        "completeInput": false
+      },
+      "response": {
+        "planId": "plan-1",
+        "planRevision": 4,
+        "assignedIds": [],
+        "changed": true,
+        "activeCount": 2
+      }
+    },
+    {
+      "name": "clear_plan",
+      "request": {
+        "op": "clear",
+        "operationId": "op-clr-1",
+        "baseRevision": 4,
+        "entries": [],
+        "remove": [],
+        "completeInput": true
+      },
+      "response": {
+        "planId": "plan-1",
+        "planRevision": 5,
+        "assignedIds": [],
+        "changed": true,
+        "activeCount": 0
+      }
+    }
+  ],
+  "rejectedRequests": [
+    {
+      "name": "smuggled_session_id_rejected",
+      "expectedError": "unknown_field",
+      "request": {
+        "op": "read",
+        "operationId": "op-1",
+        "baseRevision": 0,
+        "sessionId": "other-session"
+      }
+    },
+    {
+      "name": "smuggled_work_item_id_rejected",
+      "expectedError": "unknown_field",
+      "request": {
+        "op": "clear",
+        "operationId": "op-2",
+        "baseRevision": 0,
+        "workItemId": "wi-1"
+      }
+    },
+    {
+      "name": "patch_without_entry_id",
+      "expectedError": "missing_entry_id",
+      "request": {
+        "op": "patch",
+        "operationId": "op-3",
+        "baseRevision": 1,
+        "entries": [
+          {
+            "text": "No id patch",
+            "status": "completed"
+          }
+        ],
+        "remove": [],
+        "completeInput": false
+      }
+    },
+    {
+      "name": "split_without_supersedes_id",
+      "expectedError": "split_missing_supersedes_id",
+      "request": {
+        "op": "split",
+        "operationId": "op-4",
+        "baseRevision": 1,
+        "entries": [
+          {
+            "entryId": "a",
+            "text": "Child A",
+            "status": "pending"
+          },
+          {
+            "entryId": "b",
+            "text": "Child B",
+            "status": "pending"
+          }
+        ],
+        "remove": [],
+        "completeInput": false
+      }
+    },
+    {
+      "name": "replace_incomplete_rejected",
+      "expectedError": "incomplete_replace_forbidden",
+      "request": {
+        "op": "replace",
+        "operationId": "op-5",
+        "baseRevision": 1,
+        "entries": [],
+        "remove": [],
+        "completeInput": false
+      }
+    },
+    {
+      "name": "read_with_entries_rejected",
+      "expectedError": "read_must_be_empty",
+      "request": {
+        "op": "read",
+        "operationId": "op-6",
+        "baseRevision": 0,
+        "entries": [
+          {
+            "text": "Invalid write in read",
+            "status": "pending"
+          }
+        ],
+        "remove": [],
+        "completeInput": false
+      }
+    },
+    {
+      "name": "clear_with_remove_rejected",
+      "expectedError": "clear_must_be_empty",
+      "request": {
+        "op": "clear",
+        "operationId": "op-7",
+        "baseRevision": 1,
+        "entries": [],
+        "remove": ["e1"],
+        "completeInput": true
+      }
+    },
+    {
+      "name": "remove_with_entries_rejected",
+      "expectedError": "entries_not_allowed_for_op",
+      "request": {
+        "op": "remove",
+        "operationId": "op-8",
+        "baseRevision": 1,
+        "entries": [
+          {
+            "text": "Unexpected entry in remove",
+            "status": "pending"
+          }
+        ],
+        "remove": ["e1"],
+        "completeInput": false
+      }
+    }
+  ]
+}

@@ -87,22 +87,17 @@ enum ComposerModelFormatters {
         return selection.efforts.isEmpty ? nil : selection
     }
 
-    static func providerDisplayName(_ provider: String, providerLabel: String? = nil) -> String {
+    static func providerDisplayName(
+        _ provider: String,
+        providerLabel: String? = nil,
+        providers: ProviderDirectory
+    ) -> String {
         if let serverLabel = providerLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
            !serverLabel.isEmpty {
             return serverLabel
         }
-        switch provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "claude", "claude-code":
-            return "Claude"
-        case "codex":
-            return "Codex"
-        case "agy", "antigravity":
-            return "Antigravity"
-        default:
-            let trimmed = provider.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? "기타" : trimmed
-        }
+        let trimmed = provider.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "기타" : providers.name(for: trimmed)
     }
 
     static func effortLabelKo(_ effort: String?) -> String {
@@ -143,15 +138,17 @@ enum ComposerModelFormatters {
         }
     }
 
-    static func groupedByProvider(_ models: [ComposerModel]) -> [(provider: String, models: [ComposerModel])] {
-        let order: [String: Int] = ["claude": 0, "codex": 1, "agy": 2]
+    static func groupedByProvider(
+        _ models: [ComposerModel],
+        providers: ProviderDirectory
+    ) -> [(provider: String, models: [ComposerModel])] {
         let grouped = Dictionary(grouping: models) {
             $0.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         }
         return grouped.keys
             .sorted { lhs, rhs in
-                let leftRank = order[lhs] ?? Int.max
-                let rightRank = order[rhs] ?? Int.max
+                let leftRank = providers.order(of: lhs)
+                let rightRank = providers.order(of: rhs)
                 if leftRank != rightRank {
                     return leftRank < rightRank
                 }
@@ -363,6 +360,7 @@ struct ComposerModelPicker: View {
 
 private struct ComposerModelSheet: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.providerDirectory) private var providers
     let target: ComposerModelTarget
     let currentProvider: String?
     let currentModel: String?
@@ -407,10 +405,11 @@ private struct ComposerModelSheet: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .agentFlowCard(cornerRadius: AgentFlowRadius.lg)
                         }
-                        ForEach(ComposerModelFormatters.groupedByProvider(models), id: \.provider) { group in
+                        ForEach(ComposerModelFormatters.groupedByProvider(models, providers: providers), id: \.provider) { group in
                             let groupTitle = ComposerModelFormatters.providerDisplayName(
                                 group.provider,
-                                providerLabel: group.models.first?.providerLabel
+                                providerLabel: group.models.first?.providerLabel,
+                                providers: providers
                             )
                             providerHeader(
                                 title: groupTitle,
@@ -421,7 +420,8 @@ private struct ComposerModelSheet: View {
                                 let isSelected = ComposerModelFormatters.matchesModel(selection, model)
                                 let providerName = ComposerModelFormatters.providerDisplayName(
                                     model.provider,
-                                    providerLabel: model.providerLabel
+                                    providerLabel: model.providerLabel,
+                                    providers: providers
                                 )
                                 let subtitle: String = {
                                     if isSelected, let chosen = selection?.effort, !chosen.isEmpty {

@@ -74,12 +74,22 @@ describe("the last conversation", () => {
     expect(lastConversationTarget({ projects: [], sessions: snapshot.sessions }, null)).toBeNull();
   });
 
-  it("does not pick an automation run as the recent conversation", () => {
-    const sessions = [session("auto", "a", 50, { role: "worker" })];
+  it("does not pick an automation run or work_task session as the recent conversation", () => {
+    const sessions = [
+      session("auto", "a", 50, { role: "worker" }),
+      session("wt-child", "a", 55, { purpose: "work_task", parentSessionId: "a-pm" }),
+    ];
     expect(lastConversationTarget({ projects: [project("a")], sessions }, null)).toEqual({
       kind: "project",
       projectId: "a",
     });
+    expect(
+      visitedConversation({
+        pathname: "/sessions/wt-child",
+        session: sessions[1],
+        last: { projectId: "a", sessionId: "a1" },
+      }),
+    ).toEqual({ projectId: "a", sessionId: "a1" });
   });
 
   it("remembers conversations but not the home chat or a project's other pages", () => {

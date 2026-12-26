@@ -965,6 +965,107 @@ async fn say(port: u16, session_id: &str, seen: usize) -> Vec<Value> {
     settled_turns(port, session_id, seen + 1).await
 }
 
+fn folders_run_in(root: &Path) -> Vec<PathBuf> {
+    fs::read_to_string(root.join(SESSION_RUNS_FILE))
+        .unwrap_or_default()
+        .lines()
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn forget_runs(root: &Path) {
+    fs::write(root.join(SESSION_RUNS_FILE), "").expect("clear runs");
+}
+
+async fn posted(port: u16, path: &str, body: Value) -> (StatusCode, Value) {
+    let (status, reply) = call(port, Method::POST, path, Some(body)).await;
+    (status, serde_json::from_str(&reply).expect("reply json"))
+}
+
+fn assert_refused_folder(error: &Value, context: &str, advice: &str) {
+    assert_eq!(error["code"], "invalid_session_cwd", "{context}: {error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(advice)),
+        "{context}: {error}"
+    );
+}
+
+async fn probe_absent_session_folder(root: &Path) {
+    let server = spawn_guarded_server(root).await;
+    let port = server.port();
+    for supported in SupportedProvider::ALL {
+        let provider = supported.id();
+        let folder = resolved_folder(root).join(format!("unplugged-{provider}"));
+        let id = format!("unplugged-{provider}");
+        let (status, project) = posted(
+            port,
+            "/api/projects",
+            json!({ "id": id, "name": id, "path": folder }),
+        )
+        .await;
+        assert!(status.is_success(), "{project}");
+        let project_id = project["project"]["id"].as_str().expect("project id");
+        forget_runs(root);
+
+        let start = json!({ "provider": provider, "role": "worker", "projectId": project_id, "text": "go" });
+        for (body, advice) in [
+            (start.clone(), "다시 추가"),
+            (
+                json!({ "provider": provider, "role": "worker", "cwd": folder, "text": "go" }),
+                "다시 골라",
+            ),
+        ] {
+            let (status, refused) = posted(port, "/api/sessions", body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{provider}: {refused}");
+            assert_refused_folder(&refused["error"], provider, advice);
+        }
+        let (_, listed) = call(port, Method::GET, "/api/sessions", None).await;
+        assert!(!listed.contains(project_id), "{provider}: {listed}");
+        assert_eq!(folders_run_in(root), Vec::<PathBuf>::new(), "{provider}");
+
+        fs::create_dir_all(&folder).expect("folder appears");
+        let (status, created) = posted(port, "/api/sessions", start).await;
+        assert_eq!(status, StatusCode::CREATED, "{provider}: {created}");
+        let session_id = created["session"]["id"].as_str().expect("session id");
+        let first = settled_turns(port, session_id, 1).await;
+        let ran = folders_run_in(root);
+        assert!(
+            !ran.is_empty() && ran.iter().all(|run| *run == folder),
+            "{provider}: {ran:?}"
+        );
+
+        fs::remove_dir_all(&folder).expect("folder goes away");
+        forget_runs(root);
+        let turns = say(port, session_id, 1).await;
+        assert_refused_folder(&turns[1]["error"], provider, "다시 추가");
+        assert_eq!(turns[0], first[0], "{provider}");
+        if supported.descriptor().capabilities.read_only == ReadOnlySupport::Native {
+            let side_path = format!("/api/sessions/{session_id}/side-chat");
+            let (status, side) = posted(port, &side_path, json!({ "question": "why" })).await;
+            assert_eq!(status, StatusCode::CREATED, "{provider}: {side}");
+            let side_id = side["sessionId"].as_str().expect("side session id");
+            let side_turns = settled_turns(port, side_id, 1).await;
+            assert_refused_folder(&side_turns[0]["error"], provider, "다시 추가");
+        }
+        assert_eq!(folders_run_in(root), Vec::<PathBuf>::new(), "{provider}");
+
+        fs::create_dir_all(&folder).expect("folder returns");
+        let turns = say(port, session_id, turns.len()).await;
+        assert_ne!(
+            turns[2]["error"]["code"], "invalid_session_cwd",
+            "{provider}: {turns:?}"
+        );
+        let ran = folders_run_in(root);
+        assert!(
+            !ran.is_empty() && ran.iter().all(|run| *run == folder),
+            "{provider}: {ran:?}"
+        );
+    }
+    server.shutdown().await;
+}
+
 async fn probe_pm_history(port: u16, root: &Path) {
     for supported in SupportedProvider::ALL {
         let provider = supported.id();
@@ -1050,14 +1151,7 @@ async fn probe_pm_history(port: u16, root: &Path) {
     }
 }
 
-#[test]
-fn every_provider_keeps_sessions_out_of_the_home_folder() {
-    if let Some(root) = std::env::var_os(PROFILE_ENV_ROOT) {
-        tokio::runtime::Runtime::new()
-            .expect("runtime")
-            .block_on(probe_home_sessions(Path::new(&root)));
-        return;
-    }
+fn with_recorded_session_runs(test: &str) {
     with_plain_home(|root| {
         use std::os::unix::fs::PermissionsExt;
         let home = root.join("home");
@@ -1083,12 +1177,28 @@ fn every_provider_keeps_sessions_out_of_the_home_folder() {
         )
         .expect("write provider");
         fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).expect("chmod provider");
-        run_profile_env_child(
-            "every_provider_keeps_sessions_out_of_the_home_folder",
-            root,
-            &home,
-            "AFDESK_TEST_PROVIDER_BIN",
-            &provider,
-        );
+        run_profile_env_child(test, root, &home, "AFDESK_TEST_PROVIDER_BIN", &provider);
     });
+}
+
+#[test]
+fn every_provider_keeps_sessions_out_of_the_home_folder() {
+    if let Some(root) = std::env::var_os(PROFILE_ENV_ROOT) {
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(probe_home_sessions(Path::new(&root)));
+        return;
+    }
+    with_recorded_session_runs("every_provider_keeps_sessions_out_of_the_home_folder");
+}
+
+#[test]
+fn every_provider_waits_for_the_session_folder() {
+    if let Some(root) = std::env::var_os(PROFILE_ENV_ROOT) {
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(probe_absent_session_folder(Path::new(&root)));
+        return;
+    }
+    with_recorded_session_runs("every_provider_waits_for_the_session_folder");
 }

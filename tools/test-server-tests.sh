@@ -2471,24 +2471,36 @@ af-desk-db rooms rooms_test' ] || fail "database list differs"
     grep -qxF -- "mod $name;" "$db/tests/suite/all.rs" || grep -qF -- '"--exact"' "$file" \
       || fail "database test file is not in tests/suite/all.rs: $name"
   done
+  for subdir in "$db"/tests/*/; do
+    [ -f "$subdir/main.rs" ] || continue
+    subname="${subdir%/}"
+    subname="${subname##*/}"
+    for file in "$subdir"/*.rs; do
+      name="${file##*/}"
+      name="${name%.rs}"
+      [ "$name" = main ] && continue
+      grep -qxF -- "mod $name;" "$subdir/main.rs" || grep -qF -- '"--exact"' "$file" \
+        || fail "database test file is not in tests/$subname/main.rs: $name"
+    done
+  done
   db_names="$(awk -F '|' '$1 == "TEST" && $3 == "af-desk-db" {
     count = split($4, flag, "+")
     for (i = 1; i < count; i++) if (flag[i] == "--test") print flag[i + 1]
   }' "$FAKE_DIR/ssot" | LC_ALL=C sort -u)"
   db_total=0
-  if [ "$db_names" = all ]; then
-    for name in $(awk '/^mod [A-Za-z0-9_]+;$/ { sub(/;$/, "", $2); print $2 }' "$db/tests/suite/all.rs" | LC_ALL=C sort -u); do
-      db_total=$((db_total + 1))
-      echo "af-desk-db test all $name::live_db_test" >> "$FAKE_DIR/universe"
-    done
-  else
-    for name in $db_names; do
+  for name in $db_names; do
+    if [ "$name" = all ]; then
+      for mod in $(awk '/^mod [A-Za-z0-9_]+;$/ { sub(/;$/, "", $2); print $2 }' "$db/tests/suite/all.rs" | LC_ALL=C sort -u); do
+        db_total=$((db_total + 1))
+        echo "af-desk-db test all $mod::live_db_test" >> "$FAKE_DIR/universe"
+      done
+    else
       db_total=$((db_total + 1))
       echo "af-desk-db test $name live_db_test" >> "$FAKE_DIR/universe"
       ! grep -qxF -- "mod $name;" "$db/tests/suite/all.rs" \
         || echo "af-desk-db test all $name::live_db_test" >> "$FAKE_DIR/universe"
-    done
-  fi
+    fi
+  done
   [ "$db_total" -gt 0 ] || fail "live SSOT names no database test file"
   packages_from_universe
   run_ok "${run[@]}" run
