@@ -45,7 +45,7 @@ struct PressureFingerprint {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MaterialFingerprint {
     pressure: PressureFingerprint,
-    servers: Vec<HostLocalServer>,
+    servers: Option<Vec<HostLocalServer>>,
 }
 
 impl PressureFingerprint {
@@ -57,6 +57,13 @@ impl PressureFingerprint {
             waiting_tasks_count: snap.waiting_tasks_count,
         }
     }
+
+    fn has_active_pressure(&self) -> bool {
+        self.pressure_kind.is_some()
+            || self.overloaded
+            || self.disk_low
+            || self.waiting_tasks_count > 0
+    }
 }
 
 fn decide_publish_servers(
@@ -64,35 +71,56 @@ fn decide_publish_servers(
     snapshot: &HostResourcesSnapshot,
     probed_servers: Option<&[HostLocalServer]>,
     last_good_servers: Option<&[HostLocalServer]>,
-) -> Option<(MaterialFingerprint, Vec<HostLocalServer>)> {
+) -> Option<(MaterialFingerprint, Option<Vec<HostLocalServer>>)> {
     let pressure = PressureFingerprint::from_snapshot(snapshot);
-    let effective_servers = match probed_servers {
-        Some(list) => list.to_vec(),
-        None => last_good_servers.unwrap_or(&[]).to_vec(),
-    };
     let pressure_changed = last_emitted.is_none_or(|prev| prev.pressure != pressure);
-    let servers_changed = probed_servers.is_some()
-        && last_emitted.is_none_or(|prev| prev.servers != effective_servers);
-    if !pressure_changed && !servers_changed {
-        return None;
-    }
-    if probed_servers.is_none() && !pressure_changed {
-        return None;
-    }
-    let next_servers = if probed_servers.is_some() {
-        effective_servers.clone()
-    } else {
-        last_emitted
-            .map(|prev| prev.servers.clone())
-            .unwrap_or_else(|| effective_servers.clone())
-    };
-    Some((
-        MaterialFingerprint {
-            pressure,
-            servers: next_servers,
+    match probed_servers {
+        Some(live) => {
+            let live_vec = live.to_vec();
+            let servers_changed =
+                last_emitted.is_none_or(|prev| prev.servers.as_deref() != Some(live));
+            if !pressure_changed && !servers_changed {
+                return None;
+            }
+            Some((
+                MaterialFingerprint {
+                    pressure,
+                    servers: Some(live_vec.clone()),
+                },
+                Some(live_vec),
+            ))
+        }
+        None => match last_good_servers {
+            Some(prev) => {
+                if !pressure_changed {
+                    return None;
+                }
+                let prev_vec = prev.to_vec();
+                Some((
+                    MaterialFingerprint {
+                        pressure,
+                        servers: Some(prev_vec.clone()),
+                    },
+                    Some(prev_vec),
+                ))
+            }
+            None => {
+                if last_emitted.is_none() && !pressure.has_active_pressure() {
+                    return None;
+                }
+                if !pressure_changed {
+                    return None;
+                }
+                Some((
+                    MaterialFingerprint {
+                        pressure,
+                        servers: None,
+                    },
+                    None,
+                ))
+            }
         },
-        effective_servers,
-    ))
+    }
 }
 
 pub struct HostResourcesMonitor {
@@ -463,18 +491,22 @@ pub fn filter_host_resources_payload_value(
     let Some(obj) = payload.as_object_mut() else {
         return;
     };
-    let Some(Value::Array(items)) = obj.get_mut("servers") else {
-        obj.insert("servers".to_string(), Value::Array(Vec::new()));
-        return;
-    };
-    items.retain(|entry| {
-        let is_project = entry.get("source").and_then(Value::as_str) == Some("project");
-        let project_id = entry
-            .get("projectId")
-            .and_then(Value::as_str)
-            .filter(|id| !id.trim().is_empty());
-        is_project && project_id.is_some_and(|pid| scope.allows(Some(pid), aliases))
-    });
+    match obj.get_mut("servers") {
+        None => {}
+        Some(Value::Array(items)) => {
+            items.retain(|entry| {
+                let is_project = entry.get("source").and_then(Value::as_str) == Some("project");
+                let project_id = entry
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty());
+                is_project && project_id.is_some_and(|pid| scope.allows(Some(pid), aliases))
+            });
+        }
+        Some(_) => {
+            obj.insert("servers".to_string(), Value::Array(Vec::new()));
+        }
+    }
 }
 
 fn fallback_snapshot(waiting_tasks_count: u32) -> HostResourcesSnapshot {
@@ -959,22 +991,83 @@ pub fn parse_lsof_cwds(stdout: &str) -> HashMap<u32, String> {
     map
 }
 
+pub fn parse_proc_exe_basename(path: &Path) -> Option<String> {
+    let file_name = path.file_name()?.to_str()?.trim();
+    let without_deleted = file_name
+        .strip_suffix(" (deleted)")
+        .unwrap_or(file_name)
+        .trim();
+    (!without_deleted.is_empty()).then(|| without_deleted.to_string())
+}
+
+pub fn resolve_pid_identity(proc_exe: Option<&Path>, ucomm: Option<&str>) -> Option<String> {
+    if let Some(exe) = proc_exe.and_then(parse_proc_exe_basename) {
+        return Some(exe);
+    }
+    ucomm
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn probe_pid_commands(pids: &[u32]) -> Option<HashMap<u32, (String, String)>> {
     if pids.is_empty() {
         return Some(HashMap::new());
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
         let joined = pids
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        let comm_out = run_scrubbed_output("ps", &["-o", "pid=,comm=", "-p", &joined])?;
+        let ucomm_out = run_scrubbed_output("ps", &["-o", "pid=,ucomm=", "-p", &joined])?;
         let args_out = run_scrubbed_output("ps", &["-o", "pid=,args=", "-p", &joined])?;
-        let comms = parse_ps_comms(&comm_out);
+        let ucomms = parse_ps_comms(&ucomm_out);
         let args = parse_ps_args(&args_out);
-        Some(merge_ps_maps(&comms, &args))
+        Some(merge_ps_maps(&ucomms, &args))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut identities = HashMap::new();
+        let mut missing_pids = Vec::new();
+        for &pid in pids {
+            let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+            match resolve_pid_identity(exe.as_deref(), None) {
+                Some(name) => {
+                    identities.insert(pid, name);
+                }
+                None => missing_pids.push(pid),
+            }
+        }
+        if !missing_pids.is_empty() {
+            let missing_joined = missing_pids
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            if let Some(ucomm_out) =
+                run_scrubbed_output("ps", &["-o", "pid=,ucomm=", "-p", &missing_joined])
+            {
+                for (pid, ucomm) in parse_ps_comms(&ucomm_out) {
+                    if let Some(identity) = resolve_pid_identity(None, Some(&ucomm)) {
+                        identities.entry(pid).or_insert(identity);
+                    }
+                }
+            }
+        }
+        let joined = pids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let args = run_scrubbed_output("ps", &["-o", "pid=,args=", "-p", &joined])
+            .map(|out| parse_ps_args(&out))
+            .unwrap_or_default();
+        if identities.is_empty() && args.is_empty() {
+            return None;
+        }
+        Some(merge_ps_maps(&identities, &args))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -1054,32 +1147,28 @@ fn path_matches_project(candidate: &str, project_path: &str) -> bool {
 
 fn normalize_process_name(raw: &str) -> &str {
     let trimmed = raw.trim();
-    let without_paren = trimmed
-        .split_once(" (")
-        .map(|(head, _)| head.trim())
-        .unwrap_or(trimmed);
-    let base = Path::new(without_paren)
+    let base = Path::new(trimmed)
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or(without_paren)
+        .unwrap_or(trimmed)
         .trim();
-    if let Some((head, _)) = base.split_once(':') {
+    let without_deleted = base.strip_suffix(" (deleted)").unwrap_or(base).trim();
+    let without_paren = without_deleted
+        .split_once(" (")
+        .map(|(head, _)| head.trim())
+        .unwrap_or(without_deleted);
+    if let Some((head, _)) = without_paren.split_once(':') {
         let h = head.trim();
         if !h.is_empty() {
             return h;
         }
     }
-    base.trim_end_matches(':').trim()
+    without_paren.trim_end_matches(':').trim()
 }
 
 fn resolve_effective_executable<'a>(comm: &'a str, args: &'a str) -> &'a str {
     let comm_name = normalize_process_name(comm);
-    let args_head = args
-        .trim()
-        .split_once(" (")
-        .map(|(h, _)| h.trim())
-        .unwrap_or(args.trim());
-    let first_arg = args_head.split_whitespace().next().unwrap_or("");
+    let first_arg = args.split_whitespace().next().unwrap_or("");
     let arg_name = if first_arg.is_empty() {
         ""
     } else {
@@ -1191,7 +1280,7 @@ fn is_known_host_binary(lower_base: &str) -> bool {
 }
 
 fn arg_script_hint(args: &str) -> Option<&'static str> {
-    for token in args.split_whitespace().skip(1) {
+    for token in args.split_whitespace() {
         let lower = executable_basename(token).to_ascii_lowercase();
         match lower.as_str() {
             "vite" | "vite.js" => return Some("Vite"),
@@ -1506,39 +1595,82 @@ mod tests {
             ),
             vec![(99, 5173)]
         );
-        let ps_comms_out = concat!(
-            "201 /Applications/Google Drive.app/Contents/MacOS/Google Drive\n",
-            "202 /Applications/Go Server.app/Contents/MacOS/Go Server\n",
-            "203 /Applications/Redis Insight.app/Contents/MacOS/Redis Insight\n",
-            "204 /Users/u/Library/Application Support/nvm/bin/node\n",
-            "205 /Users/u/Library/Application Support/mysql/bin/mysqld\n",
-            "206 nginx: master process /usr/sbin/nginx\n",
-            "207 next-server (v15.1.0)\n",
+        let ps_ucomms_out = concat!(
+            "301 redis-server\n",
+            "302 redis-server\n",
+            "303 nginx\n",
+            "304 nginx\n",
+            "305 MainThread\n",
+            "306 node-MainThread\n",
+            "307 node\n",
+            "308 Google Drive\n",
+            "309 Go Server\n",
+            "310 Redis Insight\n",
+            "311 node\n",
+            "312 mysqld\n",
+            "313 MainThread\n",
         );
         let ps_args_out = concat!(
-            "201 /Applications/Google Drive.app/Contents/MacOS/Google Drive --helper\n",
-            "202 /Applications/Go Server.app/Contents/MacOS/Go Server --port 8080\n",
-            "203 /Applications/Redis Insight.app/Contents/MacOS/Redis Insight\n",
-            "204 /Users/u/Library/Application Support/nvm/bin/node server.js\n",
-            "205 /Users/u/Library/Application Support/mysql/bin/mysqld --daemonize\n",
-            "206 nginx: master process /usr/sbin/nginx\n",
-            "207 next-server (v15.1.0)\n",
+            "301 /opt/homebrew/opt/redis/bin/redis-server 127.0.0.1:6379\n",
+            "302 redis-server *:6379\n",
+            "303 nginx: master process /opt/homebrew/opt/nginx/bin/nginx -g daemon off;\n",
+            "304 nginx: master process nginx -c /etc/nginx/nginx.conf\n",
+            "305 node server.js\n",
+            "306 /usr/bin/node server.js\n",
+            "307 next-server (v15.1.0)\n",
+            "308 /Applications/Google Drive.app/Contents/MacOS/Google Drive\n",
+            "309 /Applications/Go Server.app/Contents/MacOS/Go Server\n",
+            "310 /Applications/Redis Insight.app/Contents/MacOS/Redis Insight\n",
+            "311 /Users/u/Library/Application Support/nvm/bin/node server.js\n",
+            "312 /Users/u/Library/Application Support/mysql/bin/mysqld\n",
+            "313 /Users/u/Projects (old)/bin/node server.js\n",
         );
-        let merged = merge_ps_maps(&parse_ps_comms(ps_comms_out), &parse_ps_args(ps_args_out));
+        let ucomms = parse_ps_comms(ps_ucomms_out);
+        let proc_exes: HashMap<u32, &str> = HashMap::from([
+            (305, "/usr/bin/node"),
+            (306, "/usr/bin/node"),
+            (313, "/Users/u/Projects (old)/bin/node"),
+        ]);
+        let mut identities = HashMap::new();
+        for (&pid, ucomm) in &ucomms {
+            let exe = proc_exes.get(&pid).map(|p| Path::new(*p));
+            if let Some(identity) = resolve_pid_identity(exe, Some(ucomm)) {
+                identities.insert(pid, identity);
+            }
+        }
+        assert_eq!(
+            parse_proc_exe_basename(Path::new("/usr/bin/node (deleted)")).as_deref(),
+            Some("node")
+        );
+        assert_eq!(
+            parse_proc_exe_basename(Path::new("/Users/u/Projects (old)/bin/node")).as_deref(),
+            Some("node")
+        );
+        let merged = merge_ps_maps(&identities, &parse_ps_args(ps_args_out));
         let classify_pid = |pid: u32, port: u16| {
             let (comm, args) = merged.get(&pid).expect("pid entry");
             classify_listener(port, Some("/tmp"), comm, args, &projects)
         };
-        assert!(classify_pid(201, 7701).is_none());
-        assert!(classify_pid(202, 7702).is_none());
-        assert!(classify_pid(203, 7703).is_none());
-        assert_eq!(classify_pid(204, 7704).expect("node").label, "Node");
-        assert_eq!(classify_pid(205, 7705).expect("mysql").label, "MySQL");
-        assert_eq!(classify_pid(206, 7706).expect("nginx").label, "nginx");
-        assert_eq!(
-            classify_pid(207, 7707).expect("next-server").label,
-            "Next.js"
-        );
+        let expected_cases = [
+            (301, 6379, Some((HostServerSource::Host, "Redis"))),
+            (302, 6380, Some((HostServerSource::Host, "Redis"))),
+            (303, 8080, Some((HostServerSource::Host, "nginx"))),
+            (304, 8081, Some((HostServerSource::Host, "nginx"))),
+            (305, 3005, Some((HostServerSource::Host, "Node"))),
+            (306, 3006, Some((HostServerSource::Host, "Node"))),
+            (307, 3007, Some((HostServerSource::Host, "Next.js"))),
+            (308, 7708, None),
+            (309, 7709, None),
+            (310, 7710, None),
+            (311, 3011, Some((HostServerSource::Host, "Node"))),
+            (312, 3306, Some((HostServerSource::Host, "MySQL"))),
+            (313, 3013, Some((HostServerSource::Host, "Node"))),
+        ];
+        for (pid, port, expected) in expected_cases {
+            let actual = classify_pid(pid, port).map(|s| (s.source, s.label));
+            let expected_owned = expected.map(|(src, lbl)| (src, lbl.to_string()));
+            assert_eq!(actual, expected_owned, "pid={pid}");
+        }
 
         let base_snap = fallback_snapshot(0);
         let mut busy_snap = base_snap.clone();
@@ -1552,20 +1684,62 @@ mod tests {
             source: HostServerSource::Project,
             project_id: Some("prj_a".to_string()),
         }];
-        let prev_fp = MaterialFingerprint {
-            pressure: PressureFingerprint::from_snapshot(&base_snap),
-            servers: prior_servers.clone(),
-        };
+        let (first_fp, first_emit) =
+            decide_publish_servers(None, &base_snap, Some(&prior_servers), None)
+                .expect("live probe emits first snapshot");
+        assert_eq!(first_fp.servers.as_deref(), Some(prior_servers.as_slice()));
+        assert_eq!(first_emit.as_deref(), Some(prior_servers.as_slice()));
         assert!(
-            decide_publish_servers(Some(&prev_fp), &base_snap, None, Some(&prior_servers))
+            decide_publish_servers(Some(&first_fp), &base_snap, Some(&prior_servers), None)
+                .is_none()
+        );
+        let (changed_fp, changed_emit) =
+            decide_publish_servers(Some(&first_fp), &base_snap, Some(&[]), None)
+                .expect("server list change emits");
+        assert_eq!(changed_fp.servers.as_deref(), Some(&[][..]));
+        assert_eq!(changed_emit.as_deref(), Some(&[][..]));
+
+        assert!(
+            decide_publish_servers(Some(&first_fp), &base_snap, None, Some(&prior_servers))
                 .is_none()
         );
         let (next_fp, emitted_servers) =
-            decide_publish_servers(Some(&prev_fp), &busy_snap, None, Some(&prior_servers))
-                .expect("pressure change emits even without port scan");
-        assert_eq!(next_fp.servers, prior_servers);
-        assert_eq!(emitted_servers, prior_servers);
-        assert!(decide_publish_servers(None, &busy_snap, None, None).is_some());
+            decide_publish_servers(Some(&first_fp), &busy_snap, None, Some(&prior_servers))
+                .expect("pressure change emits prior servers when scan fails");
+        assert_eq!(next_fp.servers.as_deref(), Some(prior_servers.as_slice()));
+        assert_eq!(emitted_servers.as_deref(), Some(prior_servers.as_slice()));
+
+        assert!(
+            decide_publish_servers(None, &base_snap, None, None).is_none(),
+            "initial idle with failed scan must not emit"
+        );
+
+        let (overload_fp, overload_emit) = decide_publish_servers(None, &busy_snap, None, None)
+            .expect("initial overload with failed scan must emit without servers");
+        assert_eq!(overload_fp.servers, None);
+        assert_eq!(overload_emit, None);
+        assert!(
+            decide_publish_servers(Some(&overload_fp), &busy_snap, None, None).is_none(),
+            "unchanged pressure with continued failed scan must not spam"
+        );
+        let (recovered_fp, recovered_emit) =
+            decide_publish_servers(Some(&overload_fp), &base_snap, None, None)
+                .expect("pressure recovery emits without servers");
+        assert_eq!(recovered_fp.servers, None);
+        assert_eq!(recovered_emit, None);
+        let (confirmed_empty_fp, confirmed_empty_emit) =
+            decide_publish_servers(Some(&overload_fp), &busy_snap, Some(&[]), None)
+                .expect("first confirmed empty scan emits after unknown servers");
+        assert_eq!(confirmed_empty_fp.servers.as_deref(), Some(&[][..]));
+        assert_eq!(confirmed_empty_emit.as_deref(), Some(&[][..]));
+
+        let omitted_wire = serde_json::to_value(HostResourcesChangedPayload {
+            host_resources: busy_snap,
+            servers: overload_emit,
+        })
+        .expect("omitted payload json");
+        assert!(omitted_wire.get("servers").is_none());
+
         assert_eq!(
             parse_ps_args("  101 /usr/local/bin/node /work/app/server.js\n"),
             HashMap::from([(101, "/usr/local/bin/node /work/app/server.js".to_string())])
@@ -1573,7 +1747,7 @@ mod tests {
 
         let mut payload = serde_json::to_value(HostResourcesChangedPayload {
             host_resources: fallback_snapshot(0),
-            servers: servers.clone(),
+            servers: Some(servers.clone()),
         })
         .expect("payload json");
         let db =
@@ -1590,5 +1764,15 @@ mod tests {
         let json_servers = payload["servers"].as_array().expect("servers array");
         assert_eq!(json_servers.len(), 1);
         assert_eq!(json_servers[0]["projectId"], "prj_a");
+
+        let mut absent_payload = omitted_wire;
+        filter_host_resources_payload_value(&mut absent_payload, &scope, &aliases);
+        assert!(
+            absent_payload.get("servers").is_none(),
+            "restricted scope must not inject empty servers array when absent"
+        );
+        let mut malformed_payload = json!({ "servers": "invalid" });
+        filter_host_resources_payload_value(&mut malformed_payload, &scope, &aliases);
+        assert_eq!(malformed_payload["servers"], json!([]));
     }
 }

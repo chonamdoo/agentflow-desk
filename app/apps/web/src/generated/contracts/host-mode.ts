@@ -6,7 +6,7 @@ export type HostModeChangedPayload = { mode: HostMode, instanceId: string, };
 
 export type HostPressureKind = "cpu" | "memory" | "disk";
 
-export type HostResourcesChangedPayload = { hostResources: HostResourcesSnapshot, servers: Array<HostLocalServer>, };
+export type HostResourcesChangedPayload = { hostResources: HostResourcesSnapshot, servers?: Array<HostLocalServer>, };
 
 export type HostResourcesSnapshot = { hostName: string | null, cpuCores: number, loadAvg1m: number | null, cpuBusyRatio: number | null, overloaded: boolean, pressureKind: HostPressureKind | null, memoryTotalBytes: number | null, memoryUsedBytes: number | null, diskTotalBytes: number | null, diskFreeBytes: number | null, diskLow: boolean, waitingTasksCount: number, sampledAt: string, };
 

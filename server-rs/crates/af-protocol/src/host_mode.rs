@@ -91,7 +91,9 @@ pub struct HostLocalServer {
 #[serde(rename_all = "camelCase")]
 pub struct HostResourcesChangedPayload {
     pub host_resources: HostResourcesSnapshot,
-    pub servers: Vec<HostLocalServer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-gen", ts(optional))]
+    pub servers: Option<Vec<HostLocalServer>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -242,13 +244,25 @@ mod tests {
         assert_eq!(decoded, status);
 
         let event = HostResourcesChangedPayload {
-            host_resources: snapshot,
-            servers,
+            host_resources: snapshot.clone(),
+            servers: Some(servers),
         };
         let event_val = serde_json::to_value(&event).expect("serialize event payload");
+        assert!(event_val["servers"].is_array());
         let event_decoded: HostResourcesChangedPayload =
             serde_json::from_value(event_val).expect("deserialize event payload");
         assert_eq!(event_decoded, event);
+
+        let event_without_servers = HostResourcesChangedPayload {
+            host_resources: snapshot,
+            servers: None,
+        };
+        let omitted_val =
+            serde_json::to_value(&event_without_servers).expect("serialize event without servers");
+        assert!(omitted_val.get("servers").is_none());
+        let omitted_decoded: HostResourcesChangedPayload =
+            serde_json::from_value(omitted_val).expect("deserialize event without servers");
+        assert_eq!(omitted_decoded, event_without_servers);
     }
 
     #[test]

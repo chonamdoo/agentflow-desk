@@ -4657,12 +4657,12 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
   - 정렬: `source` 순위(`project` → `agent` → `host`) 다음 오름차순 `port`.
   - `host`는 `"localhost"`, `url`은 `"http://localhost:{port}"`.
 - **표본 시각(`sampledAt`)과 연결 끊김**: `sampledAt`은 정보성 RFC 3339 표본 시각이다. `docs/design/nara/README.md` 기준에 따라 클라이언트는 서버와 연결이 끊기거나 오프라인일 때 자원 부족 알림을 숨긴다(연결이 유지되는 동안 `sampledAt` 경과만으로 알림을 자동 숨기지 않는다).
-- **실시간 이벤트**: `host.resources.changed`는 비영속(ephemeral) WebSocket 도메인 이벤트이며 페이로드는 `{ hostResources, servers }`(`HostResourcesChangedPayload`)다. `pressureKind`, `overloaded`, `diskLow`, `waitingTasksCount`, `servers` 가운데 하나라도 실제로 바뀔 때만 발행해 동일 페이로드 반복 전송을 막는다. 일시적인 포트 스캔 실패 시에는 직전 정상 `servers`를 유지하며, 직전 표본이 없을 때는 `servers`를 생략하고 빈 목록 이벤트를 발행하지 않는다.
+- **실시간 이벤트**: `host.resources.changed`는 비영속(ephemeral) WebSocket 도메인 이벤트이며 페이로드는 `{ hostResources, servers? }`(`HostResourcesChangedPayload`)다. `servers`는 선택 필드이며 `pressureKind`, `overloaded`, `diskLow`, `waitingTasksCount`, `servers` 가운데 하나라도 실제로 바뀔 때만 발행해 동일 페이로드 반복 전송을 막는다. 일시적인 포트 스캔 실패 시 직전 정상 `servers`가 있으면 압박 상태가 바뀔 때만 이를 유지해 발행한다. 직전 정상 표본이 없을 때 초기 유휴 상태(`pressureKind == null`, `!overloaded`, `!diskLow`, `waitingTasksCount == 0`)면 빈 `servers: []` 이벤트를 발행하지 않고, 압박 상태가 활성 상태이거나 바뀌면 `servers` 필드를 생략(JSON 미포함)해 압박 알림만 발행한다.
 - **인증 및 모바일 프로젝트 스코프 필터**:
   - 비인증 호출자: 라이브 HTTP `GET /api/host/status`는 기존과 동일하게 `401`을 반환하며, 어떤 비인증 경로에서도 `hostResources`와 `servers`를 생략한다(호스트·프로세스 정보 노출 0건).
   - 인증된 소유자·데스크톱·웹·무제한 호출자: 전체 `hostResources`와 모든 `servers`를 받는다.
   - 프로젝트 제한 모바일 토큰: 비민감 `hostResources`와 **`source == "project"`이면서 `projectId`가 허용 목록에 있는 서버만** 받는다. `agent`·`host` 서버, 파일 경로, 원본 프로세스 이름은 절대 포함하지 않는다.
-  - `host.resources.changed` WebSocket 브로드캐스트는 소켓별로 같은 모바일 프로젝트 스코프 필터를 적용한다.
+  - `host.resources.changed` WebSocket 브로드캐스트는 소켓별로 같은 모바일 프로젝트 스코프 필터를 적용한다. 페이로드에 `servers` 필드가 없으면 그대로 생략을 유지하고(빈 배열을 주입하지 않음), 배열이 있을 때만 허용된 프로젝트 서버만 남긴다.
 
 ---
 

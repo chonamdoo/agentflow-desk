@@ -39,7 +39,7 @@ export type HostLocalServer = z.infer<typeof HostLocalServer>;
 
 export const HostResourcesChangedPayload = z.object({
   hostResources: HostResourcesSnapshot,
-  servers: z.array(HostLocalServer),
+  servers: z.array(HostLocalServer).optional(),
 });
 export type HostResourcesChangedPayload = z.infer<typeof HostResourcesChangedPayload>;
 
