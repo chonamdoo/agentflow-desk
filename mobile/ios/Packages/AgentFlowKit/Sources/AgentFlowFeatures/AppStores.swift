@@ -1886,11 +1886,13 @@ public final class AppStores {
     }
 
     public func syncPushRegistration() {
+        let scope = HostScope { [connection] in connection.state.computerKey }
+        let dispatchForHost = scope.limit { [connection] intent in connection.send(intent) }
         pushSync.sync(
             connectionState: connection.state,
-            onRegistered: { [connection] in connection.send(.pushRegistration(.registered)) },
-            onUnauthorized: { [connection] in connection.send(.sessionUnauthorized) },
-            onFailed: { [connection] message in connection.send(.pushRegistration(.failed(message))) }
+            onRegistered: { dispatchForHost(.pushRegistration(.registered)) },
+            onUnauthorized: { dispatchForHost(.sessionUnauthorized) },
+            onFailed: { message in dispatchForHost(.pushRegistration(.failed(message))) }
         )
     }
 
@@ -2364,6 +2366,7 @@ public final class AppStores {
                                 return ConnectionReducer.shouldCommitPairing(state: currentState, attemptId: attemptId)
                             }
                         )
+                        resolvedPushSync.reset()
                         dispatch(.pairingSucceeded(profile, attemptId: attemptId))
                     } catch is CancellationError {
                         break
@@ -2381,6 +2384,7 @@ public final class AppStores {
                 case .removeProfile(let id):
                     do {
                         try await connectionRepo.deleteProfile(id: id)
+                        resolvedPushSync.reset()
                         dispatch(.profileDeleted(id, activeId: await connectionRepo.activeProfile()?.id))
                     } catch {
                         dispatch(.profileActionFailed("컴퓨터를 삭제하지 못했습니다: \(Self.errorMessage(error))"))
@@ -2558,6 +2562,13 @@ final class PushRegistrationCoordinator {
             token: token,
             quietHours: DevicePreferences.quietHoursSchedule(defaults, timeZoneIdentifier: timeZoneProvider())
         )
+        let existingSession = inFlightKey ?? lastSyncedKey
+        if let existingSession,
+           (existingSession.profileId != key.profileId
+               || existingSession.environmentId != key.environmentId
+               || existingSession.pairedGeneration != key.pairedGeneration) {
+            reset()
+        }
         if inFlightKey != nil {
             pendingKey = (inFlightKey == key) ? nil : key
             return
@@ -2618,19 +2629,15 @@ final class PushRegistrationCoordinator {
                 } catch {
                     guard self.epoch == requestEpoch, !Task.isCancelled else { return }
                     self.inFlightKey = nil
+                    self.lastSyncedKey = nil
                     if let next = self.pendingKey, next != currentKey {
                         self.pendingKey = nil
-                        if next == self.lastSyncedKey {
-                            self.activeTask = nil
-                            onRegistered()
-                            return
-                        }
                         currentKey = next
                         continue
                     }
                     self.pendingKey = nil
                     self.activeTask = nil
-                    onFailed(error.localizedDescription)
+                    onFailed(UserFacingCopy.errorMessageKo(error))
                     return
                 }
             }

@@ -567,6 +567,11 @@ public struct RootView: View {
                 stores.syncPushRegistration()
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
+            if stores.shouldPoll {
+                stores.syncPushRegistration()
+            }
+        }
         .onChange(of: stores.bots.state.acceptedSubmissions) { _, _ in
             stores.refreshData()
         }

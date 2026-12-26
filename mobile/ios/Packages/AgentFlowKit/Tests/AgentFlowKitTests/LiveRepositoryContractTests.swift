@@ -1168,9 +1168,9 @@ final class LiveRepositoryContractTests: XCTestCase {
             }
         )
         await fulfillment(of: [failExp], timeout: 2.0)
-        XCTAssertEqual(recordedFailure, DomainError.networkFailure("offline").userFacingMessageKo)
+        XCTAssertEqual(recordedFailure, UserFacingCopy.errorMessageKo(DomainError.networkFailure("offline")))
         XCTAssertEqual(defaults.object(forKey: DevicePreferences.quietEnabledKey) as? Bool, false)
-        XCTAssertEqual(coordinator.lastSentKey?.quietHours.enabled, true)
+        XCTAssertNil(coordinator.lastSentKey)
 
         let retryExp = expectation(description: "retry sync")
         coordinator.sync(
@@ -1195,6 +1195,50 @@ final class LiveRepositoryContractTests: XCTestCase {
         )
         await Task.yield()
         XCTAssertEqual(repo.calls().count, 4)
+
+        let hostB = RemoteHostProfile(
+            id: "host-b",
+            name: "Mac-B",
+            baseURL: URL(string: "https://desk-b.ts.net")!,
+            environmentId: "env-2",
+            scope: .standard
+        )
+        var stateB = ConnectionState(activeProfile: hostB, pairedGeneration: 1)
+        let hostBExp = expectation(description: "host switch sync")
+        coordinator.sync(
+            connectionState: stateB,
+            onRegistered: { hostBExp.fulfill() },
+            onUnauthorized: { XCTFail("unexpected unauthorized") },
+            onFailed: { XCTFail("unexpected failure: \($0)") }
+        )
+        await fulfillment(of: [hostBExp], timeout: 2.0)
+        XCTAssertEqual(repo.calls().count, 5)
+        XCTAssertEqual(coordinator.lastSentKey?.profileId, "host-b")
+
+        stateB.pairedGeneration = 2
+        let repairExp = expectation(description: "re-pair generation bump sync")
+        coordinator.sync(
+            connectionState: stateB,
+            onRegistered: { repairExp.fulfill() },
+            onUnauthorized: { XCTFail("unexpected unauthorized") },
+            onFailed: { XCTFail("unexpected failure: \($0)") }
+        )
+        await fulfillment(of: [repairExp], timeout: 2.0)
+        XCTAssertEqual(repo.calls().count, 6)
+        XCTAssertEqual(coordinator.lastSentKey?.pairedGeneration, 2)
+
+        coordinator.reset()
+        XCTAssertNil(coordinator.lastSentKey)
+        repo.enqueue(.failure(DomainError.unauthorized))
+        let unauthExp = expectation(description: "401 triggers onUnauthorized and resets")
+        coordinator.sync(
+            connectionState: stateB,
+            onRegistered: { XCTFail("401 must not register") },
+            onUnauthorized: { unauthExp.fulfill() },
+            onFailed: { XCTFail("401 must call onUnauthorized not onFailed: \($0)") }
+        )
+        await fulfillment(of: [unauthExp], timeout: 2.0)
+        XCTAssertNil(coordinator.lastSentKey)
     }
 
     func testEvidenceImageIsShownOnlyWhenBytesMatchRecordedSha256() async throws {
