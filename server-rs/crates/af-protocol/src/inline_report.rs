@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 
 use crate::a2ui_express::{
-    A2UI_MAX_COMPONENTS, A2UI_WIRE_VERSION, A2UiReplayMode, is_forbidden_title,
-    is_forbidden_trust_field_key, validate_wire_messages,
+    A2UI_MAX_COMPONENTS, A2UI_WIRE_VERSION, A2UiExpressError, A2UiRejectionCode, A2UiReplayMode,
+    find_inline_event_handler, is_forbidden_title, is_forbidden_trust_field_key,
+    validate_wire_messages,
 };
 use crate::a2ui_templates::{compile_report_table_a2ui_express, inline_report_a2ui_options};
 
@@ -43,7 +44,10 @@ const MAX_RAW_PARSE_BYTES: usize = 65_536;
 const MAX_JSON_DEPTH: usize = 16;
 const MAX_DEC_SCALE: u32 = 15;
 
-const EXTRA_FORGED_AUTHORITY_KEYS: [&str; 27] = [
+const MAX_DELTA_PCT_TENTHS: u128 = 1_000_000_000_000_000_000;
+const MAX_DELTA_PCT_TENTHS_F64: f64 = 1e18;
+
+const EXTRA_FORGED_AUTHORITY_KEYS: [&str; 30] = [
     "approvalid",
     "approval_id",
     "action",
@@ -71,9 +75,12 @@ const EXTRA_FORGED_AUTHORITY_KEYS: [&str; 27] = [
     "catalogid",
     "catalog_id",
     "barbps",
+    "bar_bps",
+    "cost_metric",
+    "gate_result",
 ];
 
-const FORBIDDEN_TITLE_AUTHORITY_PHRASES: [&str; 20] = [
+const FORBIDDEN_TITLE_AUTHORITY_PHRASES: [&str; 32] = [
     "병합 승인",
     "승인 완료",
     "권한 부여",
@@ -88,6 +95,18 @@ const FORBIDDEN_TITLE_AUTHORITY_PHRASES: [&str; 20] = [
     "서버 검증 배지",
     "공식 승인",
     "공식 검증",
+    "공식 비용",
+    "공식비용",
+    "공식 토큰",
+    "공식토큰",
+    "공식 계량",
+    "공식계량",
+    "공식 청구",
+    "공식청구",
+    "official billing",
+    "official cost",
+    "official token usage",
+    "official metering",
     "approve.merge",
     "host_trusted",
     "approval_granted",
@@ -98,12 +117,24 @@ const FORBIDDEN_TITLE_AUTHORITY_PHRASES: [&str; 20] = [
 
 const FORBIDDEN_GRANT_PHRASE: &str = "grant permission";
 
-const FORBIDDEN_SOURCE_AUTHORITY_PHRASES: [&str; 10] = [
+const FORBIDDEN_SOURCE_AUTHORITY_PHRASES: [&str; 22] = [
     "ready_to_merge",
     "ready to merge",
     "server verified",
     "서버 검증 완료",
     "공식 승인",
+    "공식 비용",
+    "공식비용",
+    "공식 토큰",
+    "공식토큰",
+    "공식 계량",
+    "공식계량",
+    "공식 청구",
+    "공식청구",
+    "official billing",
+    "official cost",
+    "official token usage",
+    "official metering",
     "approve.merge",
     "host_trusted",
     "approval_granted",
@@ -119,26 +150,21 @@ const FORBIDDEN_CELL_TOKEN_PHRASES: [&str; 5] = [
     "approve.merge",
 ];
 
-const FORBIDDEN_SCRIPT_PATTERNS: [&str; 12] = [
+const FORBIDDEN_SCRIPT_PATTERNS: [&str; 7] = [
     "<script",
     "</script",
     "javascript:",
     "vbscript:",
     "data:text/html",
     "data:application/javascript",
-    "data:image/svg",
-    "onerror=",
-    "onload=",
-    "onclick=",
-    "onfocus=",
-    "onmouseover=",
+    "data:image/",
 ];
 
 const FORBIDDEN_URL_SCHEMES: [&str; 6] = [
     "http://", "https://", "file://", "ftp://", "ws://", "wss://",
 ];
 
-const CREDENTIAL_ASSIGN_KEYS: [&str; 21] = [
+const CREDENTIAL_ASSIGN_KEYS: [&str; 25] = [
     "password",
     "passwd",
     "passcode",
@@ -158,6 +184,10 @@ const CREDENTIAL_ASSIGN_KEYS: [&str; 21] = [
     "private-key",
     "secret_key",
     "secret-key",
+    "secret_access_key",
+    "secret-access-key",
+    "access_key",
+    "access-key",
     "secret",
     "token",
 ];
@@ -539,6 +569,9 @@ impl ExactDec {
         if self.exact {
             return dec_to_string(self.mantissa, self.scale);
         }
+        if self.raw_f64.abs() < 1e-6 {
+            return format!("{:e}", self.raw_f64);
+        }
         let text = format!("{}", self.raw_f64);
         text.strip_suffix(".0").unwrap_or(&text).to_string()
     }
@@ -649,7 +682,7 @@ fn parse_decimal_str(raw: &str) -> Option<(i128, u32)> {
     let mut mantissa = trimmed.parse::<i128>().ok()?;
     let total_scale = frac_len.checked_sub(exp)?;
     let final_scale = if total_scale < 0 {
-        let shift = u32::try_from(-total_scale).ok()?;
+        let shift = total_scale.unsigned_abs();
         let factor = pow10_i128(shift)?;
         mantissa = mantissa.checked_mul(factor)?;
         0
@@ -716,6 +749,9 @@ fn compute_delta_pct_tenths(value: &ExactDec, baseline: &ExactDec) -> Option<i12
         && base_aligned > 0
     {
         let abs_rounded = div_round_half_up_u128(scaled, base_aligned as u128);
+        if abs_rounded >= MAX_DELTA_PCT_TENTHS {
+            return None;
+        }
         let signed = if diff.is_negative() {
             -(abs_rounded as i128)
         } else {
@@ -724,7 +760,7 @@ fn compute_delta_pct_tenths(value: &ExactDec, baseline: &ExactDec) -> Option<i12
         return Some(signed);
     }
     let pct = (diff.raw_f64 * 1_000.0) / baseline.raw_f64;
-    if !pct.is_finite() {
+    if !pct.is_finite() || pct.abs() >= MAX_DELTA_PCT_TENTHS_F64 {
         return None;
     }
     Some(round_half_up_symmetric_f64(pct))
@@ -1022,13 +1058,83 @@ fn has_unsafe_control_or_bidi(text: &str) -> bool {
 
 fn has_html_tag_like(text: &str) -> bool {
     let bytes = text.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'<'
-            && let Some(&next) = bytes.get(idx + 1)
-            && (next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?'))
+    let len = bytes.len();
+    let mut idx = 0usize;
+    while idx < len {
+        if bytes[idx] != b'<' {
+            idx += 1;
+            continue;
+        }
+        let Some(&next) = bytes.get(idx + 1) else {
+            break;
+        };
+        if next == b'!' {
+            if bytes.get(idx + 2) == Some(&b'-') && bytes.get(idx + 3) == Some(&b'-') {
+                return true;
+            }
+            if bytes.get(idx + 2).is_some_and(u8::is_ascii_alphabetic) {
+                return true;
+            }
+            idx += 1;
+            continue;
+        }
+        if next == b'?' {
+            if bytes.get(idx + 2).is_some_and(u8::is_ascii_alphabetic) {
+                return true;
+            }
+            idx += 1;
+            continue;
+        }
+        let (is_closing, name_start) = if next == b'/' {
+            (true, idx + 2)
+        } else {
+            (false, idx + 1)
+        };
+        if !bytes.get(name_start).is_some_and(u8::is_ascii_alphabetic) {
+            idx += 1;
+            continue;
+        }
+        let mut cur = name_start + 1;
+        while cur < len && (bytes[cur].is_ascii_alphanumeric() || matches!(bytes[cur], b'-' | b':'))
         {
+            cur += 1;
+        }
+        if is_closing {
+            while cur < len && bytes[cur].is_ascii_whitespace() {
+                cur += 1;
+            }
+            if bytes.get(cur) == Some(&b'>') {
+                return true;
+            }
+            idx += 1;
+            continue;
+        }
+        let Some(&after_name) = bytes.get(cur) else {
+            break;
+        };
+        if after_name == b'>' || after_name == b'/' {
             return true;
         }
+        if after_name.is_ascii_whitespace() {
+            while cur < len && bytes[cur].is_ascii_whitespace() {
+                cur += 1;
+            }
+            let attr_start = cur;
+            while cur < len
+                && (bytes[cur].is_ascii_alphanumeric() || matches!(bytes[cur], b'-' | b'_' | b':'))
+            {
+                cur += 1;
+            }
+            if cur > attr_start {
+                while cur < len && bytes[cur].is_ascii_whitespace() {
+                    cur += 1;
+                }
+                if bytes.get(cur) == Some(&b'=') && bytes[cur..].contains(&b'>') {
+                    return true;
+                }
+            }
+        }
+        idx += 1;
     }
     false
 }
@@ -1049,6 +1155,12 @@ fn reject_unsafe_string_payload(text: &str) -> Result<(), InlineReportError> {
                 "inline report contains forbidden HTML or script content",
             ));
         }
+    }
+    if find_inline_event_handler(&lowered).is_some() {
+        return Err(InlineReportError::new(
+            InlineReportErrorCode::InvalidReport,
+            "inline report contains forbidden HTML or script content",
+        ));
     }
     for scheme in FORBIDDEN_URL_SCHEMES {
         if lowered.contains(scheme) || compact.contains(scheme) {
@@ -1093,6 +1205,26 @@ fn collect_and_check_all_strings(
     }
 }
 
+fn has_authorization_bearer_prefix(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end_matches(|c: char| c.is_ascii_whitespace());
+    let Some(before_colon) = trimmed.strip_suffix(':') else {
+        return false;
+    };
+    before_colon
+        .trim_end_matches(|c: char| c.is_ascii_whitespace())
+        .ends_with("authorization")
+}
+
+fn looks_like_bearer_token(token: &str) -> bool {
+    if token.len() < 8 {
+        return false;
+    }
+    let has_non_alpha = token
+        .bytes()
+        .any(|b| b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'='));
+    has_non_alpha || token.len() >= 24
+}
+
 fn has_bearer_secret(lowered: &str) -> bool {
     let bytes = lowered.as_bytes();
     let needle = b"bearer";
@@ -1101,8 +1233,8 @@ fn has_bearer_secret(lowered: &str) -> bool {
         let pos = start + rel;
         let boundary_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
         let after = pos + needle.len();
-        if boundary_ok && after < bytes.len() && matches!(bytes[after], b' ' | b'\t') {
-            let rest = lowered[after..].trim_start_matches([' ', '\t']);
+        if boundary_ok && after < bytes.len() && bytes[after].is_ascii_whitespace() {
+            let rest = lowered[after..].trim_start_matches(|c: char| c.is_ascii_whitespace());
             let token_len = rest
                 .bytes()
                 .take_while(|b| {
@@ -1110,8 +1242,11 @@ fn has_bearer_secret(lowered: &str) -> bool {
                         || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
                 })
                 .count();
-            let has_auth_prefix = lowered[..pos].contains("authorization");
-            if (has_auth_prefix && token_len >= 1) || token_len >= 8 {
+            let token = &rest[..token_len];
+            if has_authorization_bearer_prefix(&lowered[..pos]) && token_len >= 1 {
+                return true;
+            }
+            if looks_like_bearer_token(token) {
                 return true;
             }
         }
@@ -1120,33 +1255,49 @@ fn has_bearer_secret(lowered: &str) -> bool {
     false
 }
 
+fn is_benign_metric_value(val: &str) -> bool {
+    let rest = val.strip_prefix('-').unwrap_or(val);
+    let num_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || *b == b'.')
+        .count();
+    if num_len == 0 {
+        return false;
+    }
+    let suffix = &rest[num_len..];
+    matches!(
+        suffix,
+        "" | "k" | "m" | "b" | "%" | "건" | "개" | "회" | "명" | "ms" | "s" | "kb" | "mb" | "gb"
+    )
+}
+
 fn has_credential_assignment(lowered: &str) -> bool {
     let bytes = lowered.as_bytes();
     for key in CREDENTIAL_ASSIGN_KEYS {
         let mut start = 0usize;
         while let Some(rel) = lowered[start..].find(key) {
             let pos = start + rel;
-            let before_ok =
-                pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+            let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
             let after_key = pos + key.len();
             if before_ok && after_key < bytes.len() {
-                let tail = lowered[after_key..].trim_start_matches([' ', '\t']);
+                let tail =
+                    lowered[after_key..].trim_start_matches(|c: char| c.is_ascii_whitespace());
                 if let Some((sep, after_sep)) = tail
                     .strip_prefix('=')
                     .map(|r| ('=', r))
                     .or_else(|| tail.strip_prefix(':').map(|r| (':', r)))
                 {
-                    let val = after_sep.trim_start_matches([' ', '\t']);
+                    let val = after_sep.trim_start_matches(|c: char| c.is_ascii_whitespace());
                     let val_prefix: String = val
                         .chars()
                         .take_while(|c| !c.is_whitespace() && !matches!(c, ',' | ';' | '}' | ']'))
                         .collect();
                     let val_clean = val_prefix.trim_matches(['"', '\'']);
                     if !val_clean.is_empty() {
-                        let is_plain_count = key == "token"
-                            && sep == ':'
-                            && val_clean.bytes().all(|b| b.is_ascii_digit());
-                        if !is_plain_count {
+                        let exempt_metric = sep == ':'
+                            && matches!(key, "token" | "secret")
+                            && is_benign_metric_value(val_clean);
+                        if !exempt_metric {
                             return true;
                         }
                     }
@@ -1240,7 +1391,7 @@ fn reject_unknown_keys(
         if !allowed.contains(&key.as_str()) {
             return Err(InlineReportError::new(
                 InlineReportErrorCode::InvalidReport,
-                format!("unknown field '{key}' in {context}"),
+                format!("unknown field in {context}"),
             ));
         }
     }
@@ -1452,21 +1603,11 @@ fn validate_structure_and_keys(root: &Map<String, Value>) -> Result<(), InlineRe
             )
         })?;
         reject_unknown_keys(obj, &["title", "unit", "items"], "comparison")?;
-        if let Some(items_val) = obj.get("items") {
-            let arr = items_val.as_array().ok_or_else(|| {
-                InlineReportError::new(
-                    InlineReportErrorCode::InvalidComparison,
-                    "comparison.items must be an array",
-                )
-            })?;
-            for item in arr {
-                let item_obj = item.as_object().ok_or_else(|| {
-                    InlineReportError::new(
-                        InlineReportErrorCode::InvalidComparison,
-                        "each comparison item must be an object",
-                    )
-                })?;
-                reject_unknown_keys(item_obj, &["label", "value"], "comparison.items[]")?;
+        if let Some(items_arr) = obj.get("items").and_then(Value::as_array) {
+            for item in items_arr {
+                if let Some(item_obj) = item.as_object() {
+                    reject_unknown_keys(item_obj, &["label", "value"], "comparison.items[]")?;
+                }
             }
         }
     }
@@ -1478,13 +1619,9 @@ fn validate_structure_and_keys(root: &Map<String, Value>) -> Result<(), InlineRe
             )
         })?;
         for item in arr {
-            let obj = item.as_object().ok_or_else(|| {
-                InlineReportError::new(
-                    InlineReportErrorCode::InvalidProgress,
-                    "each progress entry must be an object",
-                )
-            })?;
-            reject_unknown_keys(obj, &["label", "current", "total"], "progress[]")?;
+            if let Some(obj) = item.as_object() {
+                reject_unknown_keys(obj, &["label", "current", "total"], "progress[]")?;
+            }
         }
     }
     if let Some(table_val) = root.get("table") {
@@ -1567,19 +1704,16 @@ fn check_all_authority_mimicry(root: &Map<String, Value>) -> Result<(), InlineRe
 fn validate_and_build_input(
     root: &Map<String, Value>,
 ) -> Result<InlineReportInput, InlineReportError> {
-    let title = root
-        .get("title")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            InlineReportError::new(InlineReportErrorCode::InvalidReport, "title is required")
-        })?
-        .to_string();
+    let raw_title = root.get("title").and_then(Value::as_str).ok_or_else(|| {
+        InlineReportError::new(InlineReportErrorCode::InvalidReport, "title is required")
+    })?;
     validate_non_empty_chars(
-        &title,
+        raw_title,
         INLINE_REPORT_MAX_TITLE_CHARS,
         InlineReportErrorCode::InvalidReport,
         "title",
     )?;
+    let title = raw_title.trim().to_string();
     let source = root
         .get("source")
         .and_then(Value::as_str)
@@ -1697,22 +1831,19 @@ fn validate_and_build_input(
 
     let comparison = match root.get("comparison").and_then(Value::as_object) {
         Some(obj) => {
-            let comp_title = obj
-                .get("title")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    InlineReportError::new(
-                        InlineReportErrorCode::InvalidComparison,
-                        "comparison.title must be a string",
-                    )
-                })?
-                .to_string();
+            let raw_comp_title = obj.get("title").and_then(Value::as_str).ok_or_else(|| {
+                InlineReportError::new(
+                    InlineReportErrorCode::InvalidComparison,
+                    "comparison.title must be a string",
+                )
+            })?;
             validate_non_empty_chars(
-                &comp_title,
+                raw_comp_title,
                 INLINE_REPORT_MAX_TITLE_CHARS,
                 InlineReportErrorCode::InvalidComparison,
                 "comparison.title",
             )?;
+            let comp_title = raw_comp_title.trim().to_string();
             let unit = obj
                 .get("unit")
                 .and_then(Value::as_str)
@@ -1974,6 +2105,16 @@ fn validate_and_build_input(
     })
 }
 
+fn map_a2ui_error(err: A2UiExpressError, prefix: &str) -> InlineReportError {
+    let code = match err.code {
+        A2UiRejectionCode::AuthorityMimicry | A2UiRejectionCode::ForgedTrustField => {
+            InlineReportErrorCode::AuthorityMimicry
+        }
+        _ => InlineReportErrorCode::ReportCompileFailed,
+    };
+    InlineReportError::new(code, format!("{prefix}: {}", err.code.as_str()))
+}
+
 fn compile_section_block(
     block_id_prefix: &str,
     fence_index: usize,
@@ -2000,12 +2141,8 @@ fn compile_section_block(
     );
     let block = Value::Object(block_obj);
 
-    let mut a2ui = compile_report_table_a2ui_express(&block_id, &block).map_err(|err| {
-        InlineReportError::new(
-            InlineReportErrorCode::ReportCompileFailed,
-            format!("A2UI Express compilation failed: {}", err.code.as_str()),
-        )
-    })?;
+    let mut a2ui = compile_report_table_a2ui_express(&block_id, &block)
+        .map_err(|err| map_a2ui_error(err, "A2UI Express compilation failed"))?;
 
     let component_count = a2ui
         .get("components")
@@ -2043,14 +2180,8 @@ fn compile_section_block(
     );
     wrapper.insert("createSurface".to_string(), a2ui.clone());
     let options = inline_report_a2ui_options(&block_id);
-    validate_wire_messages(&[Value::Object(wrapper)], &options, A2UiReplayMode::Live).map_err(
-        |err| {
-            InlineReportError::new(
-                InlineReportErrorCode::ReportCompileFailed,
-                format!("compiled surface validation failed: {}", err.code.as_str()),
-            )
-        },
-    )?;
+    validate_wire_messages(&[Value::Object(wrapper)], &options, A2UiReplayMode::Live)
+        .map_err(|err| map_a2ui_error(err, "compiled surface validation failed"))?;
 
     if let Some(obj) = a2ui.as_object_mut() {
         obj.insert(
@@ -2677,5 +2808,136 @@ mod tests {
         assert!(!is_inline_report_presentation("report.v2"));
         assert!(is_inline_report_family("report.v2"));
         assert!(!is_inline_report_family("decision"));
+    }
+
+    #[test]
+    fn enforces_round2_security_edge_cases_and_reduces_false_positives() {
+        let raw_over_64k = format!(
+            r#"{{"version":1,"title":"{}","source":"s"}}"#,
+            "a".repeat(70_000)
+        );
+        assert_eq!(
+            compile_inline_report_json(&raw_over_64k, "item-64k")
+                .unwrap_err()
+                .code,
+            InlineReportErrorCode::ReportTooLarge
+        );
+
+        let nested_dup = r#"{"version":1,"title":"t","source":"s","kpis":[{"label":"a","label":"b","value":1,"unit":"u"}]}"#;
+        assert_eq!(
+            compile_inline_report_json(nested_dup, "item-ndup")
+                .unwrap_err()
+                .code,
+            InlineReportErrorCode::InvalidReport
+        );
+
+        let unknown_secret_key = r#"{"version":1,"title":"t","source":"s","password=hunter2000":1,"kpis":[{"label":"a","value":1,"unit":"u"}]}"#;
+        let err = compile_inline_report_json(unknown_secret_key, "item-noecho").unwrap_err();
+        assert_eq!(err.code, InlineReportErrorCode::InvalidReport);
+        assert!(!err.message.contains("password"));
+        assert!(!err.message.contains("hunter2000"));
+
+        let official_blocked = [
+            r#"{"version":1,"title":"공식 토큰 사용량","source":"s","kpis":[{"label":"a","value":1,"unit":"건"}]}"#,
+            r#"{"version":1,"title":"공식 비용 계량","source":"s","kpis":[{"label":"a","value":1,"unit":"원"}]}"#,
+            r#"{"version":1,"title":"Official Billing Summary","source":"s","kpis":[{"label":"a","value":1,"unit":"USD"}]}"#,
+            r#"{"version":1,"title":"Report","source":"official token usage","kpis":[{"label":"a","value":1,"unit":"건"}]}"#,
+        ];
+        for raw in official_blocked {
+            assert_eq!(
+                compile_inline_report_json(raw, "item-off")
+                    .unwrap_err()
+                    .code,
+                InlineReportErrorCode::AuthorityMimicry,
+                "expected authority_mimicry for: {raw}"
+            );
+        }
+
+        let benign_cost_and_tokens = r#"{
+            "version": 1,
+            "title": "토큰 사용량 및 비용 비교",
+            "source": "회귀 시험",
+            "table": {
+                "columns": ["항목", "값"],
+                "rows": [
+                    ["네트워크", "connection load = 80%"],
+                    ["지연 기준", "p95<SLO"],
+                    ["인증 설명", "Bearer authentication 적용"],
+                    ["토큰 요약", "Token: 3.5k"],
+                    ["보안 요약", "Secret: 0건"]
+                ]
+            }
+        }"#;
+        let benign = compile_inline_report_json(benign_cost_and_tokens, "item-benign")
+            .expect("benign technical report text must pass");
+        assert_eq!(benign.section_count, 1);
+
+        let secret_bypasses = [
+            r#"{"version":1,"title":"t","source":"password=\nmy-secret-value","kpis":[{"label":"a","value":1,"unit":"u"}]}"#,
+            r#"{"version":1,"title":"t","source":"Authorization: Bearer\nmy-token-12345678","kpis":[{"label":"a","value":1,"unit":"u"}]}"#,
+            r#"{"version":1,"title":"t","source":"DB_PASSWORD=secret123","kpis":[{"label":"a","value":1,"unit":"u"}]}"#,
+            r#"{"version":1,"title":"t","source":"GITHUB_TOKEN=abc12345","kpis":[{"label":"a","value":1,"unit":"u"}]}"#,
+            r#"{"version":1,"title":"t","source":"AWS_SECRET_ACCESS_KEY=dummyvalue123","kpis":[{"label":"a","value":1,"unit":"u"}]}"#,
+        ];
+        for raw in secret_bypasses {
+            assert_eq!(
+                compile_inline_report_json(raw, "item-sec-nl")
+                    .unwrap_err()
+                    .code,
+                InlineReportErrorCode::SensitiveContent,
+                "expected sensitive_content for: {raw}"
+            );
+        }
+
+        let data_image = r#"{"version":1,"title":"t","source":"data:image/png;base64,AAAA","kpis":[{"label":"a","value":1,"unit":"u"}]}"#;
+        assert_eq!(
+            compile_inline_report_json(data_image, "item-dimg")
+                .unwrap_err()
+                .code,
+            InlineReportErrorCode::InvalidReport
+        );
+
+        let sec_before_shape = r#"{"version":1,"title":"t","source":"s","comparison":{"title":"c","unit":"ms","items":["Authorization: Bearer my-token-12345"]}}"#;
+        assert_eq!(
+            compile_inline_report_json(sec_before_shape, "item-prec")
+                .unwrap_err()
+                .code,
+            InlineReportErrorCode::SensitiveContent
+        );
+
+        let tiny_baseline = r#"{
+            "version": 1,
+            "title": "극소 기준값",
+            "source": "회귀 시험",
+            "kpis": [
+                { "label": "초대비", "value": 1000000000000, "unit": "건", "baseline": 1e-30 },
+                { "label": "극소값", "value": 1e-300, "unit": "s" }
+            ]
+        }"#;
+        let tiny = compile_inline_report_json(tiny_baseline, "item-tiny").unwrap();
+        let rows = tiny.blocks[0].block["rows"].as_array().unwrap();
+        assert_eq!(rows[0][4].as_str(), Some("—"));
+        assert!(
+            tiny.blocks[0].a2ui["dataModel"]["report"]["items"][0]
+                .get("deltaPct")
+                .is_none()
+        );
+        assert!(rows[1][1].as_str().unwrap().len() < 16);
+
+        let padded_title = r#"{
+            "version": 1,
+            "title": "  앞뒤 공백 제목  ",
+            "source": "회귀 시험",
+            "kpis": [{ "label": "a", "value": 1, "unit": "건" }]
+        }"#;
+        let padded = compile_inline_report_json(padded_title, "item-trim").unwrap();
+        assert_eq!(
+            padded.blocks[0].block["title"],
+            padded.blocks[0].a2ui["dataModel"]["title"]
+        );
+        assert_eq!(
+            padded.blocks[0].block["title"].as_str(),
+            Some("앞뒤 공백 제목")
+        );
     }
 }
