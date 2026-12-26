@@ -480,7 +480,7 @@ pub(crate) fn ensure_bot_exec_host_local_ready_on_conn(
                 return Err(DbError::InvalidInput {
                     code: "host_unavailable",
                     message: format!(
-                        "Execution host {label} ({kind}) requires a remote AgentFlow runner and cannot execute locally"
+                        "Execution host {label} ({kind}) requires a remote Nara runner and cannot execute locally"
                     ),
                 });
             }

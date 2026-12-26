@@ -2565,7 +2565,7 @@ fn clean_single_cli_target(home: &Path, target: &str) -> CliSyncTargetOutcome {
             root,
             rel_path,
             "cleaned",
-            Some("Removed AgentFlow managed section".to_string()),
+            Some("Removed Nara managed section".to_string()),
             backup_path,
         ),
         Err(err) => outcome_with_status(root, rel_path, "error", Some(err), backup_path),

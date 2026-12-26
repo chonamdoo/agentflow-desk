@@ -327,7 +327,7 @@ object GenUiPolicyGate {
 
     private fun containsForbiddenApprovalMimicry(request: GenUiRequest): Boolean {
         val normalizedTitle = request.title.trim().lowercase()
-        if (normalizedTitle.contains("agentflow 검증 요약") || normalizedTitle.contains("actiondescriptor")) {
+        if (normalizedTitle.contains("nara 검증 요약") || normalizedTitle.contains("agentflow 검증 요약") || normalizedTitle.contains("actiondescriptor")) {
             return true
         }
         return request.payload.fields.any { field ->
@@ -578,7 +578,7 @@ object A2UiSurfaceValidator {
 
     private fun checkTitle(valid: A2UiValidationResult.Valid, fallbackText: String): A2UiValidationResult {
         val lower = valid.title.trim().lowercase()
-        if (lower.contains("agentflow 검증 요약") || lower.contains("actiondescriptor")) {
+        if (lower.contains("nara 검증 요약") || lower.contains("agentflow 검증 요약") || lower.contains("actiondescriptor")) {
             return A2UiValidationResult.Rejected("authority_mimicry", "Title mimics verification summary", fallbackText)
         }
         return valid

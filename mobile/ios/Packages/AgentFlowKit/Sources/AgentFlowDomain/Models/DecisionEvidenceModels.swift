@@ -298,7 +298,7 @@ public enum DecisionEvidenceValidator {
     public static let maxEvidencePathChars = 256
     public static let maxEvidenceUrlChars = 2048
     public static let outputDisplayLines = 6
-    private static let forbiddenTitlePhrases = ["agentflow 검증 요약", "actiondescriptor"]
+    private static let forbiddenTitlePhrases = ["nara 검증 요약", "agentflow 검증 요약", "actiondescriptor"]
 
     public static func isBidiOrInvisibleControl(_ scalar: Unicode.Scalar) -> Bool {
         switch scalar.value {

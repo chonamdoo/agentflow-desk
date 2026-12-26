@@ -208,7 +208,7 @@ test("Option A handle-owned 1:1 bot draft survives 768->767->768 resize, /bots->
   await context.clearCookies();
   await page.getByTestId("sidebar-settings-link").click();
   await expect(
-    page.getByTestId("unauthorized").or(page.getByRole("heading", { name: "AgentFlow is locked" })),
+    page.getByTestId("unauthorized").or(page.getByRole("heading", { name: "Nara is locked" })),
   ).toBeVisible();
 
   await page.evaluate(() => {
@@ -246,7 +246,7 @@ test("bot draft boundary: server revoke-all is not a browser sign-out, cookie lo
   });
   const locked = page
     .getByTestId("unauthorized")
-    .or(page.getByRole("heading", { name: "AgentFlow is locked" }));
+    .or(page.getByRole("heading", { name: "Nara is locked" }));
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(`${env("CODEDEN_E2E_URL")}/bots/${botId}`, { waitUntil: "networkidle" });

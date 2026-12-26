@@ -136,7 +136,7 @@ export function LspInstallCard({
         <dt className="text-[var(--fg3,var(--muted-foreground))]">대상 프로젝트</dt>
         <dd className="break-all font-mono">{worktreeRoot}</dd>
         <dt className="text-[var(--fg3,var(--muted-foreground))]">실행 기기</dt>
-        <dd>Desk 서버가 도는 이 컴퓨터</dd>
+        <dd>Nara 서버가 도는 이 컴퓨터</dd>
         {server.detectedVersion && (
           <>
             <dt className="text-[var(--fg3,var(--muted-foreground))]">감지한 버전</dt>

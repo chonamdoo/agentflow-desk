@@ -127,11 +127,11 @@ function compactionSourceLabel(compaction: SessionCompactionPolicy, isKo: boolea
     case "desk_bot_window": {
       const keep = compaction.recentMessagesWindow ?? 20;
       return isKo
-        ? `Desk 직접 요약 (최근 ${keep}개 유지)`
-        : `Desk direct summary (last ${keep} messages)`;
+        ? `Nara 직접 요약 (최근 ${keep}개 유지)`
+        : `Nara direct summary (last ${keep} messages)`;
     }
     case "desk_bot_threshold":
-      return isKo ? "Desk 봇 문맥 임계값" : "Desk bot context threshold";
+      return isKo ? "Nara 봇 문맥 임계값" : "Nara bot context threshold";
   }
 }
 
@@ -147,8 +147,8 @@ function compactionCountsText(compaction: SessionCompactionPolicy, isKo: boolean
     const partialSuffix =
       compaction.countStatus === "partial" ? (isKo ? " · 이전 미기록" : " · prior unrecorded") : "";
     return isKo
-      ? `압축 횟수 · Desk ${deskCount} · 프로바이더 ${providerCount} · 합계 ${compaction.totalCompactCount}${partialSuffix}`
-      : `Compactions · Desk ${deskCount} · Provider ${providerCount} · Total ${compaction.totalCompactCount}${partialSuffix}`;
+      ? `압축 횟수 · Nara ${deskCount} · 프로바이더 ${providerCount} · 합계 ${compaction.totalCompactCount}${partialSuffix}`
+      : `Compactions · Nara ${deskCount} · Provider ${providerCount} · Total ${compaction.totalCompactCount}${partialSuffix}`;
   }
   return isKo
     ? `압축 횟수 · 자동 ${compaction.autoCompactCount} · 수동 ${compaction.manualCompactCount} · 합계 ${compaction.totalCompactCount}`

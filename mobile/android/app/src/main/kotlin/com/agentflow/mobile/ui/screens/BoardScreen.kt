@@ -177,8 +177,8 @@ fun BoardScreen(
         if (state.activeHost == null) {
             item {
                 EmptyStateCard(
-                    title = "연결된 Desk가 없습니다",
-                    body = "같은 Tailnet의 Desk 데스크톱과 기기를 연결하면 확인 항목이 표시됩니다.",
+                    title = "연결된 Nara가 없습니다",
+                    body = "같은 Tailnet의 Nara 데스크톱과 기기를 연결하면 확인 항목이 표시됩니다.",
                     actionLabel = "기기 연결",
                     onAction = onOpenPairing,
                 )

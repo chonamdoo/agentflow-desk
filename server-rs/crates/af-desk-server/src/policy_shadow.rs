@@ -2595,7 +2595,7 @@ pub async fn activate_estop_and_sweep(
                 "interrupt",
                 &json!({
                     "reason": "estop_active",
-                    "message": "Desk emergency stop is active"
+                    "message": "Nara emergency stop is active"
                 }),
                 TurnOrigin::Host,
             ) {

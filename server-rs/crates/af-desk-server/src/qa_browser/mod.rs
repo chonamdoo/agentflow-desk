@@ -288,7 +288,7 @@ impl QaError {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "shutting_down",
-            "Desk server is shutting down",
+            "Nara server is shutting down",
         )
     }
 

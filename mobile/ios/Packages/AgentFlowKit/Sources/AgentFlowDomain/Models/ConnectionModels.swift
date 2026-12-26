@@ -288,11 +288,11 @@ public enum PairingParseError: Error, Sendable, Equatable, LocalizedError {
         case .missingHost:
             return "Pairing URI is missing a host."
         case .invalidHostURL(let host):
-            return "Invalid Desk host URL: \(host)."
+            return "Invalid Nara host URL: \(host)."
         case .externalHostNotAllowed(let host):
-            return "Public external host is not allowed for Desk pairing: \(host)."
+            return "Public external host is not allowed for Nara pairing: \(host)."
         case .insecureSchemeRequiredHTTPS(let host):
-            return "HTTPS is required for this Desk host: \(host)."
+            return "HTTPS is required for this Nara host: \(host)."
         case .invalidEndpointComponents(let host):
             return "Base host URL must not contain userinfo, query, or fragment: \(host)."
         case .invalidAgUiTemplate(let template):

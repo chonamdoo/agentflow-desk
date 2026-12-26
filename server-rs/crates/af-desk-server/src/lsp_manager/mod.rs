@@ -1716,7 +1716,7 @@ impl LspManager {
             return Err(LspError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "shutting_down",
-                "Desk server is shutting down",
+                "Nara server is shutting down",
             ));
         }
         if self.is_disabled() {
@@ -1877,7 +1877,7 @@ impl LspManager {
             return Err(LspError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "shutting_down",
-                "Desk server is shutting down",
+                "Nara server is shutting down",
             ));
         }
         let (binary, args) = self
@@ -1898,7 +1898,7 @@ impl LspManager {
             return Err(LspError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "shutting_down",
-                "Desk server is shutting down",
+                "Nara server is shutting down",
             ));
         }
         if let Some(existing) = self.instances.lock().await.get(key).cloned()
@@ -2001,7 +2001,7 @@ impl LspManager {
             return Err(LspError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "shutting_down",
-                "Desk server shutting down during LSP spawn; child reaped",
+                "Nara server shutting down during LSP spawn; child reaped",
             ));
         }
 

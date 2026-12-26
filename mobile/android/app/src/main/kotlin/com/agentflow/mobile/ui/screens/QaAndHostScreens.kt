@@ -643,7 +643,7 @@ fun QaListScreen(
         if (!connected) {
             item {
                 EmptyStateCard(
-                    title = "연결된 Desk가 없습니다",
+                    title = "연결된 Nara가 없습니다",
                     body = "호스트에 연결하면 모바일 QA 요청과 결과를 볼 수 있습니다.",
                 )
             }
@@ -876,7 +876,7 @@ fun QaDetailScreen(
                     }
                     item {
                         AuthoritySummaryCard(
-                            headerTitle = "AgentFlow 검증 요약",
+                            headerTitle = "Nara 검증 요약",
                             labelWidth = 86,
                             entries = summaryEntries,
                         )
@@ -945,7 +945,7 @@ fun QaDetailScreen(
                     }
                     item {
                         AuthoritySummaryCard(
-                            headerTitle = "AgentFlow 검증 요약",
+                            headerTitle = "Nara 검증 요약",
                             labelWidth = 86,
                             entries = listOf(
                                 AuthorityEntry("run", "${req.afRun} · ${req.cardKey}"),

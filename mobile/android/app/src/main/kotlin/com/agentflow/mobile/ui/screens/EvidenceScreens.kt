@@ -122,7 +122,7 @@ fun EvidenceListScreen(
         if (!connected) {
             item {
                 EmptyStateCard(
-                    title = "연결된 Desk가 없습니다",
+                    title = "연결된 Nara가 없습니다",
                     body = "기기를 연결하면 등록된 프로젝트와 작업 · PR 변경 내용을 볼 수 있습니다.",
                     actionLabel = "기기 연결",
                     onAction = onOpenPairing,
@@ -146,7 +146,7 @@ fun EvidenceListScreen(
         if (errorMessage != null && targets.isEmpty() && projects.isEmpty()) {
             item {
                 EmptyStateCard(
-                    title = "Desk에 연결할 수 없습니다",
+                    title = "Nara에 연결할 수 없습니다",
                     body = formatUserFacingUnreachableBody(errorMessage),
                     actionLabel = "다시 시도",
                     onAction = onRetry,
