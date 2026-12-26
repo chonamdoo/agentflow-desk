@@ -56,12 +56,12 @@ extension WorkspaceClient {
             let latest = try api.decode(SessionDetailResponseDTO.self, from: envelope)
                 .keepingGenuiSources(stored?.sources ?? [])
             let extra = try api.decode(SessionWindowDTO.self, from: envelope)
-            let older = SessionDetailResponseDTO(session: nil, items: extra.focused?.items)
+            let older = SessionDetailResponseDTO(session: nil, items: extra.focused?.items, queuedMessages: nil)
                 .keepingGenuiSources(stored?.focusedSources ?? [])
                 .items ?? []
             let items = older + (latest.items ?? [])
             let detail = DtoMapper.mapSessionDetail(
-                SessionDetailResponseDTO(session: latest.session, items: items),
+                SessionDetailResponseDTO(session: latest.session, items: items, queuedMessages: latest.queuedMessages),
                 fallbackSessionId: sessionId
             )
             let recent = Set((latest.items ?? []).compactMap(Self.itemId))

@@ -345,8 +345,9 @@ final class SearchJumpTests: XCTestCase {
         defer { opened.screen.close() }
         await waitForScreen("거절 이유") {
             opened.screen.settle()
-            return opened.stores.last?.state.errorMessage != nil
+            return opened.stores.last?.state.accessState.isUnavailable == true
         }
+        XCTAssertEqual(opened.stores.last?.state.accessState, .unavailable(statusCode: nil, code: "forbidden"))
         XCTAssertTrue(opened.stores.last?.state.messages.isEmpty == true)
         XCTAssertTrue(opened.desk.server.requests(whole).isEmpty)
     }

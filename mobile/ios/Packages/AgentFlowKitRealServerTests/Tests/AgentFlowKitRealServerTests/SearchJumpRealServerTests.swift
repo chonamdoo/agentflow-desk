@@ -170,6 +170,9 @@ final class SearchJumpRealServerTests: XCTestCase {
             let next = queue.removeFirst()
             if let element = next as? NSAccessibilityElementProtocol { found.append(element) }
             queue += (next as AnyObject).accessibilityChildren?() ?? []
+            if let table = next as? NSTableView {
+                queue += (0..<table.numberOfRows).compactMap { table.rowView(atRow: $0, makeIfNecessary: true) }
+            }
         }
         return found
     }
@@ -230,7 +233,11 @@ final class SearchJumpRealServerTests: XCTestCase {
             defer: false
         )
         window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: view)
+        let hostView = NSHostingView(rootView: view)
+        hostView.frame = NSRect(x: 0, y: 0, width: 360, height: 600)
+        window.contentView = hostView
+        window.orderFrontRegardless()
+        hostView.layoutSubtreeIfNeeded()
         defer { window.close() }
         let row = "transcript-search-hit-\(itemId)"
         try await wait("검색 결과") { Self.element(row, in: window) != nil }
