@@ -18,6 +18,7 @@ import {
   mouseInput,
   wheelDeltas,
 } from "@/lib/browser-input";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { FrameMessage } from "./use-session-browser";
 
@@ -55,6 +56,7 @@ export function BrowserCanvas({
   title: string;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
+  const { t } = useI18n();
   const drawn = useRef<DrawnFrame>({ width: 0, height: 0 });
   const [hasFrame, setHasFrame] = useState(false);
   const lastMove = useRef(0);
@@ -193,7 +195,7 @@ export function BrowserCanvas({
     <>
       {!hasFrame && (
         <div className="absolute inset-0 flex items-center justify-center gap-2 text-xs text-muted-foreground">
-          <Loader2 className="size-3.5 animate-spin" /> Waiting for the first frame…
+          <Loader2 className="size-3.5 animate-spin" /> {t("browser.waitingFirstFrame")}
         </div>
       )}
       <canvas

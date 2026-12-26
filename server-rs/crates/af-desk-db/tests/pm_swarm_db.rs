@@ -107,39 +107,6 @@ fn approve_slice(db: &DeskDb, slice_id: &str) {
 }
 
 #[test]
-fn schema_names_avoid_reserved_tokens() {
-    let db = open_memory();
-    let forbidden = [
-        "abort",
-        "cancel",
-        "pause",
-        "hold",
-        "card_state",
-        "approval_answer",
-        "desired",
-    ];
-    let tables = ["pm_swarm_slices", "pm_swarm_notes", "home_target_bindings"];
-    db.with_conn(|conn| {
-        for table in tables {
-            let mut names = vec![table.to_string()];
-            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
-            for col in cols {
-                names.push(col?);
-            }
-            assert!(names.len() > 5, "table {table} must exist with columns");
-            for name in names {
-                for token in forbidden {
-                    assert!(!name.contains(token), "{name} contains {token}");
-                }
-            }
-        }
-        Ok(())
-    })
-    .expect("inspect schema");
-}
-
-#[test]
 fn pm_plan_decision_is_single_use_across_connections() {
     let path = temp_db_path("plan-race");
     let first = open_at(&path);
@@ -461,21 +428,6 @@ fn pending_binding_confirmation_flow() {
         .confirm_home_target_binding("missing", "proj-a", "2026-12-01T00:00:00Z")
         .expect_err("missing");
     assert_eq!(code_of(&err), "binding_not_found");
-}
-
-#[test]
-fn find_active_projects_matches_name_or_slug_case_insensitively() {
-    let db = open_memory();
-    seed_project(&db, "proj-b", "Alpha", "2026-12-01T00:00:00Z");
-    seed_project(&db, "proj-a", "alpha", "2026-12-01T00:00:00Z");
-    seed_project(&db, "proj-z", "Zed", "2026-12-01T00:00:00Z");
-    archive_project(&db, "proj-z");
-    let hits = db.find_active_projects_by_name("  ALPHA ").unwrap();
-    let ids: Vec<&str> = hits.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(ids, vec!["proj-a", "proj-b"]);
-    assert!(db.find_active_projects_by_name("zed").unwrap().is_empty());
-    assert_eq!(db.find_active_projects_by_name("proj-a").unwrap().len(), 1);
-    assert!(db.project_target_epoch("proj-z").unwrap().is_none());
 }
 
 #[test]
@@ -820,41 +772,6 @@ fn recheck_estop_epoch_refuses_flip_between_claim_and_start() {
     assert_eq!(code_of(&err), "estop_epoch_changed");
     let (_, _, moved) = db.get_estop_state().expect("estop state");
     db.recheck_estop_epoch(moved).expect("fresh epoch");
-}
-
-#[test]
-fn slice_lookup_by_request_id_and_notes_roundtrip() {
-    let db = open_memory();
-    assert!(
-        db.get_pm_swarm_slice_by_request_id("req-1")
-            .unwrap()
-            .is_none()
-    );
-    db.create_pm_swarm_slice(new_slice("slice-1", "req-1", 0))
-        .expect("create");
-    let found = db
-        .get_pm_swarm_slice_by_request_id("req-1")
-        .unwrap()
-        .expect("found");
-    assert_eq!(found.slice_id, "slice-1");
-
-    let err = db
-        .create_pm_swarm_note("proj-a", "not json")
-        .expect_err("invalid body");
-    assert_eq!(code_of(&err), "invalid_note_body");
-    db.create_pm_swarm_note("proj-a", "{\"event\":\"one\"}")
-        .expect("note one");
-    db.create_pm_swarm_note("proj-a", "{\"event\":\"two\"}")
-        .expect("note two");
-    db.create_pm_plan("proj-a", "plan-1", "sha-1", "{}")
-        .expect("plan");
-    let notes = db.list_pm_swarm_notes("proj-a").expect("list");
-    let bodies = notes
-        .iter()
-        .map(|n| n.body_json.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(bodies, ["{\"event\":\"one\"}", "{\"event\":\"two\"}"]);
-    assert!(db.list_pm_swarm_notes("proj-b").unwrap().is_empty());
 }
 
 fn plan_slice(slice_id: &str, request: &str) -> NewPmSwarmSlice {

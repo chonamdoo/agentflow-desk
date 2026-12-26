@@ -8,6 +8,7 @@ use af_protocol::policy::ConfigWriteRoot;
 use af_protocol::providers::{ProviderId, ProviderRegistration};
 use serde_json::{Value, json};
 
+use crate::cli_turn_types::CliRateLimitWindow;
 use crate::providers::drivers::frame_prompt;
 use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
@@ -16,10 +17,9 @@ use crate::providers::{
     LoginVerification, ModelDiscoverer, ModelPolicy, ModelRefreshPolicy, PermissionMapping,
     ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
     QuotaRefreshPolicy, ReadOnlySupport, ResolvedPermission, SetupProbe, SetupSpec, SkillSpec,
-    StartupTimeout, StreamDialect, StructuredProgressSupport, SupportedProvider, TurnLauncher,
-    TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
+    StartupTimeout, StreamDialect, StructuredProgressSupport, SubscriptionGuard, SupportedProvider,
+    TurnLauncher, TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
 };
-use crate::session_runner::CliRateLimitWindow;
 use crate::setup_status::{
     SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms, locate_provider_binary,
 };
@@ -87,6 +87,7 @@ impl ProviderAdapter for SyntheticAdapter {
             profile_dir: ProfileDirEnv::Custom("SYNTHETIC_HOME"),
             subscription_env_removals: &[],
             isolated_only_subscription_removals: &[],
+            subscription_guard: SubscriptionGuard::Off,
             api_key: ApiKeyEnv {
                 api_key_var: "SYNTHETIC_API_KEY",
                 base_url_var: None,
@@ -255,6 +256,7 @@ impl ProviderAdapter for SyntheticLocalAdapter {
             profile_dir: ProfileDirEnv::Custom(""),
             subscription_env_removals: &[],
             isolated_only_subscription_removals: &[],
+            subscription_guard: SubscriptionGuard::Off,
             api_key: ApiKeyEnv {
                 api_key_var: "",
                 base_url_var: None,

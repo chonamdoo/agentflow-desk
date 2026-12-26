@@ -326,9 +326,6 @@ export const FactoryItem = z.object({
 });
 export type FactoryItem = z.infer<typeof FactoryItem>;
 
-/** Size limit defaults before 0.4.4, upgraded to the current defaults when a loop is read. */
-export const LEGACY_SIZE_LIMITS = { maxChangedLines: 800, maxChangedFiles: 40 } as const;
-
 /**
  * What a review does when the provider chosen for it is unavailable (not installed, not signed
  * in, at its usage limit, or it just failed to run):

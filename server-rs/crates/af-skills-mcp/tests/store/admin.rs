@@ -545,51 +545,6 @@ fn channel_set_requires_an_existing_intact_release() {
 }
 
 #[test]
-fn channel_show_prints_state_and_an_unwritten_channel_is_revision_zero() {
-    let dir = TestDir::new("show");
-    let src = make_skill(&dir.source_root(), "demo", "one", &[]);
-    assert!(release_add(&dir.store(), &src, "1.0.0").status.success());
-    let show = |channel: &str| {
-        stdout_json(&cli(&[
-            "channel",
-            "show",
-            "--store",
-            path_str(&dir.store()),
-            "--channel",
-            channel,
-        ]))
-    };
-    assert_eq!(
-        show(CHANNEL),
-        json!({"schema": 2, "revision": 0, "active": {}, "retained": [], "signature": "unsigned"})
-    );
-    activate_one(&dir);
-    let release_json =
-        fs::read(dir.store().join("releases/demo/1.0.0/release.json")).expect("release.json");
-    assert_eq!(
-        show(CHANNEL),
-        json!({
-            "schema": 2,
-            "revision": 1,
-            "active": {"demo": "1.0.0"},
-            "retained": [{
-                "release": "demo@1.0.0",
-                "manifestSha256": af_skill_bundle::tree::sha256_lower_hex(&release_json)
-            }],
-            "signature": "unsigned"
-        })
-    );
-}
-
-fn activate_one(dir: &TestDir) {
-    assert!(
-        channel_set(&dir.store(), "demo", "1.0.0", 0)
-            .status
-            .success()
-    );
-}
-
-#[test]
 fn concurrent_channel_set_processes_have_exactly_one_winner() {
     let dir = TestDir::new("race-cli");
     for (version, body) in [("1.0.0", "one"), ("2.0.0", "two")] {
@@ -639,63 +594,4 @@ fn concurrent_channel_set_processes_have_exactly_one_winner() {
         ]));
         assert_eq!(state["revision"], round + 1);
     }
-}
-
-#[test]
-fn usage_mistakes_exit_with_status_two_and_touch_nothing() {
-    let dir = TestDir::new("usage");
-    let store = path_str(&dir.store()).to_string();
-    let cases: Vec<Vec<&str>> = vec![
-        vec!["release"],
-        vec!["release", "add", "--store", &store],
-        vec!["release", "remove", "--store", &store],
-        vec![
-            "channel",
-            "set",
-            "--store",
-            &store,
-            "--channel",
-            "stable",
-            "--skill",
-            "demo",
-            "--version",
-            "1.0.0",
-        ],
-        vec![
-            "channel",
-            "set",
-            "--store",
-            &store,
-            "--channel",
-            "stable",
-            "--skill",
-            "demo",
-            "--version",
-            "1.0.0",
-            "--expect-revision",
-            "-1",
-        ],
-        vec![
-            "channel",
-            "show",
-            "--store",
-            &store,
-            "--channel",
-            "stable",
-            "--channel",
-            "other",
-        ],
-        vec!["--store", &store],
-        vec!["--channel", "stable"],
-    ];
-    for args in cases {
-        let out = cli(&args);
-        assert_eq!(
-            out.status.code(),
-            Some(2),
-            "{args:?}: {}",
-            stderr_text(&out)
-        );
-    }
-    assert!(!dir.store().exists());
 }

@@ -235,7 +235,7 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
     const { sessions } = await client.getSnapshot();
     const [open, other] = sessions.filter((s) => s.projectId && s.role !== "pm" && !s.archivedAt);
     if (!open || !other) throw new Error("Expected two chats");
-    const topBar = vi.spyOn(ambientBar, "AmbientTopBar");
+    const statusBar = vi.spyOn(ambientBar, "AmbientStatusFooter");
     let chatRenders = 0;
 
     const root = createRootRoute({ component: AppShell });
@@ -283,10 +283,10 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
     await rename(other, "처음 바꾼 제목", "other-title");
     await waitFor(() => expect(queries.isFetching()).toBe(0));
 
-    const before = { topBar: topBar.mock.calls.length, chat: chatRenders };
-    expect(before.topBar).toBeGreaterThan(0);
+    const before = { statusBar: statusBar.mock.calls.length, chat: chatRenders };
+    expect(before.statusBar).toBeGreaterThan(0);
     await rename(other, "다시 바꾼 제목", "other-title");
-    expect({ topBar: topBar.mock.calls.length, chat: chatRenders }).toEqual(before);
+    expect({ statusBar: statusBar.mock.calls.length, chat: chatRenders }).toEqual(before);
 
     await rename(open, "열어 둔 대화의 새 제목", "open-chat");
     expect(chatRenders).toBeGreaterThan(before.chat);

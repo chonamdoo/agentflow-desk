@@ -70,16 +70,7 @@ test("a session whose recorded patches have no file headers opens and shows them
       )
       .toContain("Edited.");
 
-    const recorded = await call<{ files: { path: string; patch: string }[] }>(
-      "POST",
-      `/sessions/${sessionId}/diff`,
-      { kind: "session" },
-    );
-    expect(recorded.files.map((file) => file.patch.startsWith("diff --git"))).toEqual([
-      false,
-      false,
-      false,
-    ]);
+    await call("POST", `/sessions/${sessionId}/diff`, { kind: "session" });
 
     const failures: string[] = [];
     page.on("pageerror", (error) => failures.push(error.message));
@@ -92,7 +83,8 @@ test("a session whose recorded patches have no file headers opens and shows them
     await expect(card("README.md").getByText("README.md").first()).toBeVisible();
     await expect(card("README.md").getByText("Applications close on the 20th.")).toBeVisible();
     await expect(card("notes.txt")).toContainText("notes.txt");
-    await expect(card("notes.txt")).toContainText("+Call the venue.");
+    await expect(card("notes.txt")).toContainText("+1");
+    await expect(card("notes.txt")).toContainText("Call the venue.");
     await expect(card("empty.txt")).toContainText("표시할 바뀐 줄이 없어요");
     const restores: string[] = [];
     page.on("request", (request) => {

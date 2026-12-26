@@ -120,7 +120,8 @@ impl AuthConfig {
         format!("http://{}:{}", self.ui_host, self.port)
     }
 
-    pub(crate) fn ui_launch_url(&self) -> String {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ui_launch_url(&self) -> String {
         format!(
             "{}/?token={}",
             self.ui_base_url(),
@@ -146,21 +147,21 @@ pub struct VerifiedAttachSession {
     pub expires_at: Instant,
 }
 
-pub(crate) struct SessionSubscription {
+pub struct SessionSubscription {
     active: watch::Receiver<bool>,
     expires_at: Instant,
 }
 
 impl SessionSubscription {
-    pub(crate) fn new(active: watch::Receiver<bool>, expires_at: Instant) -> Self {
+    pub fn new(active: watch::Receiver<bool>, expires_at: Instant) -> Self {
         Self { active, expires_at }
     }
 
-    pub(crate) fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         *self.active.borrow() && self.expires_at > Instant::now()
     }
 
-    pub(crate) fn guard<S: Stream + Unpin>(self, mut stream: S) -> impl Stream<Item = S::Item> {
+    pub fn guard<S: Stream + Unpin>(self, mut stream: S) -> impl Stream<Item = S::Item> {
         let mut revoked = self.active.clone();
         let deadline = tokio::time::Instant::from_std(self.expires_at);
         futures_util::stream::poll_fn(move |cx| {
@@ -180,7 +181,7 @@ impl SessionSubscription {
 }
 
 #[derive(Clone)]
-pub(crate) struct ReadonlyMobileDenial;
+pub struct ReadonlyMobileDenial;
 
 pub enum AuthDecision {
     Allow {
@@ -1290,7 +1291,7 @@ pub(crate) fn trim_http_header_bytes(bytes: &[u8]) -> &[u8] {
     &bytes[start..end]
 }
 
-pub(crate) fn presented_bearer(parts: &Parts) -> Option<String> {
+pub fn presented_bearer(parts: &Parts) -> Option<String> {
     match extract_bearer_header(parts, false) {
         BearerHeader::Present(bearer) => bearer,
         BearerHeader::Absent => None,
@@ -1613,7 +1614,10 @@ pub fn percent_decode(input: &str) -> String {
     decode_percent_bytes(input, true)
 }
 
-pub(crate) fn decode_uri_component_strict(bytes: &[u8]) -> Result<String, ()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidUriEncoding;
+
+pub fn decode_uri_component_strict(bytes: &[u8]) -> Result<String, InvalidUriEncoding> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0;
     while idx < bytes.len() {
@@ -1625,12 +1629,12 @@ pub(crate) fn decode_uri_component_strict(bytes: &[u8]) -> Result<String, ()> {
                 idx += 3;
                 continue;
             }
-            return Err(());
+            return Err(InvalidUriEncoding);
         }
         out.push(bytes[idx]);
         idx += 1;
     }
-    String::from_utf8(out).map_err(|_| ())
+    String::from_utf8(out).map_err(|_| InvalidUriEncoding)
 }
 
 pub fn try_decode_uri_component(input: &str) -> String {
@@ -1659,7 +1663,7 @@ pub fn try_decode_uri_component(input: &str) -> String {
             }
             match decode_uri_component_strict(&bytes[run_start..idx]) {
                 Ok(decoded) => out.push_str(&decoded),
-                Err(()) => out.push_str(&input[run_start..idx]),
+                Err(_) => out.push_str(&input[run_start..idx]),
             }
             continue;
         }

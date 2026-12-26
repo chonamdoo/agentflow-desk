@@ -8,13 +8,13 @@ use serde_json::{Value, json};
 
 use crate::providers::live_progress::{NormalizedTodoStatus, parse_persisted_todo_entries};
 
-pub(crate) const WORK_TASKS_SCHEMA: &str = "desk-work-tasks/1";
+pub const WORK_TASKS_SCHEMA: &str = "desk-work-tasks/1";
 
 const MAX_ACTIVITY_CHARS: usize = 200;
 const WORKFLOW_REFUSED: &str = "작업 흐름 파일이 바뀌어 시작하지 않았어요. 파일을 되돌리고 다시 시도해 주세요. 바꾼 흐름을 쓰려면, 다시 할 작업이 둘 이상이면 PM이 새 계획을 내고 다시 승인하고, 하나면 PM에게 다시 시켜 주세요.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RunStatus {
+pub enum RunStatus {
     Running,
     NeedsYou,
     Blocked,
@@ -37,7 +37,7 @@ impl RunStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RunFacts {
+pub struct RunFacts {
     pub status: RunStatus,
     pub run_id: Option<String>,
     pub changed_files: Option<usize>,
@@ -45,7 +45,7 @@ pub(crate) struct RunFacts {
     pub ended_at: Option<String>,
 }
 
-pub(crate) struct WorkSnapshot {
+pub struct WorkSnapshot {
     pub session_id: String,
     pub project_id: String,
     pub tasks: Vec<PmWorkTask>,
@@ -58,7 +58,7 @@ pub(crate) struct WorkSnapshot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WorkStatus {
+pub enum WorkStatus {
     NotStarted,
     Waiting,
     Running,
@@ -69,7 +69,7 @@ pub(crate) enum WorkStatus {
 }
 
 impl WorkStatus {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::NotStarted => "not_started",
             Self::Waiting => "waiting",
@@ -83,7 +83,7 @@ impl WorkStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DeleteHold {
+pub enum DeleteHold {
     Answer,
     Run,
 }
@@ -118,7 +118,7 @@ impl WorkSnapshot {
         self.runs.get(&task.slice.slice_id)
     }
 
-    pub(crate) fn is_done(&self, task: &PmWorkTask) -> bool {
+    pub fn is_done(&self, task: &PmWorkTask) -> bool {
         if task.runs_in_session() {
             task.is_accepted()
         } else {
@@ -127,7 +127,7 @@ impl WorkSnapshot {
         }
     }
 
-    pub(crate) fn done_checks(&self) -> Vec<String> {
+    pub fn done_checks(&self) -> Vec<String> {
         self.tasks
             .iter()
             .filter(|task| !task.runs_in_session() && self.is_done(task))
@@ -135,7 +135,7 @@ impl WorkSnapshot {
             .collect()
     }
 
-    pub(crate) fn waiting_for<'a>(&'a self, task: &'a PmWorkTask) -> Vec<&'a PmWorkTask> {
+    pub fn waiting_for<'a>(&'a self, task: &'a PmWorkTask) -> Vec<&'a PmWorkTask> {
         self.tasks
             .iter()
             .filter(|other| {
@@ -146,7 +146,7 @@ impl WorkSnapshot {
             .collect()
     }
 
-    pub(crate) fn for_delete(
+    pub fn for_delete(
         tasks: Vec<PmWorkTask>,
         runs: HashMap<String, RunFacts>,
         estop: bool,
@@ -165,7 +165,7 @@ impl WorkSnapshot {
         }
     }
 
-    pub(crate) fn delete_hold(&self, own_task: Option<&str>) -> Option<DeleteHold> {
+    pub fn delete_hold(&self, own_task: Option<&str>) -> Option<DeleteHold> {
         let mut holding = self.tasks.iter().filter(|task| {
             own_task.is_none_or(|own| own == task.slice.slice_id) && self.is_unfinished(task)
         });
@@ -180,7 +180,7 @@ impl WorkSnapshot {
         }
     }
 
-    pub(crate) fn is_unfinished(&self, task: &PmWorkTask) -> bool {
+    pub fn is_unfinished(&self, task: &PmWorkTask) -> bool {
         !matches!(
             self.standing(task).status,
             WorkStatus::Done | WorkStatus::NotStarted
@@ -202,7 +202,7 @@ impl WorkSnapshot {
         self.run(task).and_then(|run| run.status.over_reason())
     }
 
-    pub(crate) fn holds_epoch(&self, task: &PmWorkTask) -> bool {
+    pub fn holds_epoch(&self, task: &PmWorkTask) -> bool {
         !self.estop && task.slice.authorized_estop_epoch == self.estop_epoch
     }
 
@@ -419,7 +419,7 @@ impl WorkSnapshot {
         })
     }
 
-    pub(crate) fn to_json(&self, now: chrono::DateTime<chrono::Utc>) -> Value {
+    pub fn to_json(&self, now: chrono::DateTime<chrono::Utc>) -> Value {
         let mut tasks: Vec<Value> = self.tasks.iter().map(|task| self.task_json(task)).collect();
         let pm = json!({
             "answerCount": self.answers.count,
@@ -439,7 +439,7 @@ impl WorkSnapshot {
         })
     }
 
-    pub(crate) fn one_task_json(
+    pub fn one_task_json(
         &self,
         task_id: &str,
         now: chrono::DateTime<chrono::Utc>,
@@ -453,7 +453,7 @@ impl WorkSnapshot {
         Some(value)
     }
 
-    pub(crate) fn digest(&self) -> Vec<String> {
+    pub fn digest(&self) -> Vec<String> {
         self.tasks
             .iter()
             .map(|task| {
@@ -507,7 +507,7 @@ fn was_refused(task: &PmWorkTask) -> bool {
         && task.failure_code.as_deref() == Some(COMPOSITION_CHANGED)
 }
 
-pub(crate) fn one_line(text: &str) -> Option<String> {
+pub fn one_line(text: &str) -> Option<String> {
     let clean = af_redact::redact_sensitive_text_untruncated(text);
     let line = clean
         .lines()

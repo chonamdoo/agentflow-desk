@@ -15,6 +15,9 @@ use crate::routes_batch3::{Batch3Context, messenger_rejection};
 pub(super) const GATE_CLOSED: &str = "gate_closed_before_dispatch";
 const PREPARE_LIMIT: Duration = Duration::from_secs(20);
 const CONTAINER_CHECK_PAUSE: Duration = Duration::from_secs(3);
+const _: () = assert!(
+    PREPARE_LIMIT.as_secs() < 28 && CONTAINER_CHECK_PAUSE.as_secs() < PREPARE_LIMIT.as_secs()
+);
 
 pub(super) struct SendFailure {
     pub status: StatusCode,
@@ -88,7 +91,11 @@ pub(super) async fn deliver(
     secrets: &Map<String, Value>,
     ctx: &Batch3Context<'_>,
 ) -> Result<Value, SendFailure> {
-    let deadline = Instant::now() + PREPARE_LIMIT;
+    #[cfg(any(test, feature = "test-support"))]
+    let prepare_limit = ctx.state.outbound_prepare_limit().unwrap_or(PREPARE_LIMIT);
+    #[cfg(not(any(test, feature = "test-support")))]
+    let prepare_limit = PREPARE_LIMIT;
+    let deadline = Instant::now() + prepare_limit;
     let answer = request_once(&rec.kind, spec, secrets, ctx).await;
     if rec.kind != "threads" {
         return answer;
@@ -163,6 +170,13 @@ async fn wait_until_ready(
             .collect(),
         body: None,
     };
+    #[cfg(any(test, feature = "test-support"))]
+    let check_pause = ctx
+        .state
+        .outbound_container_check_pause()
+        .unwrap_or(CONTAINER_CHECK_PAUSE);
+    #[cfg(not(any(test, feature = "test-support")))]
+    let check_pause = CONTAINER_CHECK_PAUSE;
     loop {
         let container = match request_once(&rec.kind, &check, secrets, ctx).await {
             Ok(container) => container,
@@ -180,7 +194,7 @@ async fn wait_until_ready(
                         );
                 return Err(SendFailure::new("threads_container_failed", &reason, true));
             }
-            _ => sleep(CONTAINER_CHECK_PAUSE).await,
+            _ => sleep(check_pause).await,
         }
     }
 }

@@ -93,11 +93,15 @@ impl DirectHarness {
         let cli = root.join("fake-provider.sh");
         write_executable(&cli, script);
         let state = Arc::new(Batch3State::default());
-        *state.test_provider_bin.lock().expect("lock provider bin") = Some(cli);
+        *state
+            .env
+            .test_provider_bin
+            .lock()
+            .expect("lock provider bin") = Some(cli);
         let realtime = Arc::new(Batch4State::default());
         let runtime = BotChatRuntime {
             db: Arc::clone(&db),
-            state,
+            state: Arc::clone(&state.bot),
             realtime,
             data_dir,
         };
@@ -2863,5 +2867,191 @@ async fn owner_explicit_unforget_restores_only_selected_memory_behind_capability
         assert_eq!(out["error"]["capability"], "bots.memory_restore_review");
         assert_eq!(out["error"]["reason"], "disabled");
     }
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn patch_memory_note_preserves_omitted_clears_null_and_rejects_wrong_types() {
+    let root = std::env::temp_dir().join(format!("mem-patch-{}", uuid::Uuid::new_v4()));
+    let logs = root.join("cli-logs");
+    fs::create_dir_all(&logs).expect("create cli logs");
+    let script = claude_or_codex_logging_script(&logs, "mem-patch");
+    let bot_id = "bot-mem-patch";
+    let note_id = "note-patch";
+    let fixture = ServerFixture::start_with_script(root, &script).await;
+
+    let (st, created_bot, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": bot_id,
+                "slug": bot_id,
+                "displayName": "Memory Patch Bot",
+                "role": "researcher",
+                "executionMode": "single_pass"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_bot}");
+
+    let expires_at: i64 = 4_102_444_800_000;
+    let (st, created_note, _) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/memory"),
+            json!({
+                "noteId": note_id,
+                "title": "Initial Title",
+                "body": "Initial Body",
+                "pinned": true,
+                "priority": 7,
+                "expiresAt": expires_at,
+                "sourceRef": "https://docs.example.com/source",
+                "scopeRef": "proj-alpha"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_note}");
+    assert_eq!(created_note["note"]["rev"], 1);
+    assert_eq!(created_note["note"]["pinned"], true);
+    assert_eq!(created_note["note"]["priority"], 7);
+    assert_eq!(created_note["note"]["expiresAt"], expires_at);
+    assert_eq!(
+        created_note["note"]["sourceRef"],
+        "https://docs.example.com/source"
+    );
+    assert_eq!(created_note["note"]["scopeRef"], "proj-alpha");
+
+    let (st, kept, _) = fixture
+        .request(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}/memory/{note_id}"),
+            json!({
+                "expectedRev": 1,
+                "title": "Updated Title",
+                "body": "Updated Body"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{kept}");
+    assert_eq!(kept["note"]["rev"], 2);
+    assert_eq!(kept["note"]["title"], "Updated Title");
+    assert_eq!(kept["note"]["body"], "Updated Body");
+    assert_eq!(kept["note"]["pinned"], true);
+    assert_eq!(kept["note"]["priority"], 7);
+    assert_eq!(kept["note"]["expiresAt"], expires_at);
+    assert_eq!(kept["note"]["sourceRef"], "https://docs.example.com/source");
+    assert_eq!(kept["note"]["scopeRef"], "proj-alpha");
+
+    let (st, bad, _) = fixture
+        .request(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}/memory/{note_id}"),
+            json!({
+                "expectedRev": 2,
+                "title": "Should Not Apply",
+                "body": "Should Not Apply",
+                "priority": "high"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}");
+    assert_eq!(bad["error"]["code"], "invalid_request");
+
+    let (st, listed_after_bad, _) = fixture
+        .request(
+            Method::GET,
+            &format!("/api/bots/{bot_id}/memory"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{listed_after_bad}");
+    let note_after_bad = listed_after_bad["notes"]
+        .as_array()
+        .expect("notes")
+        .iter()
+        .find(|n| n["noteId"] == note_id)
+        .expect("note exists");
+    assert_eq!(note_after_bad["rev"], 2);
+    assert_eq!(note_after_bad["title"], "Updated Title");
+    assert_eq!(note_after_bad["body"], "Updated Body");
+    assert_eq!(note_after_bad["pinned"], true);
+    assert_eq!(note_after_bad["priority"], 7);
+    assert_eq!(note_after_bad["expiresAt"], expires_at);
+    assert_eq!(
+        note_after_bad["sourceRef"],
+        "https://docs.example.com/source"
+    );
+    assert_eq!(note_after_bad["scopeRef"], "proj-alpha");
+
+    let (st, cleared, _) = fixture
+        .request(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}/memory/{note_id}"),
+            json!({
+                "expectedRev": 2,
+                "title": "Cleared Title",
+                "body": "Cleared Body",
+                "pinned": null,
+                "priority": null,
+                "expiresAt": null,
+                "sourceRef": null,
+                "scopeRef": null
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["note"]["rev"], 3);
+    assert_eq!(cleared["note"]["title"], "Cleared Title");
+    assert_eq!(cleared["note"]["body"], "Cleared Body");
+    assert_eq!(cleared["note"]["pinned"], false);
+    assert_eq!(cleared["note"]["priority"], 0);
+    assert_eq!(cleared["note"]["expiresAt"], Value::Null);
+    assert_eq!(cleared["note"]["sourceRef"], Value::Null);
+    assert_eq!(cleared["note"]["scopeRef"], Value::Null);
+
+    let (st, expired, _) = fixture
+        .request(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}/memory/{note_id}"),
+            json!({
+                "expectedRev": 3,
+                "title": "Expired Title",
+                "body": "Expired Body",
+                "expiresAt": 1_000
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{expired}");
+    let paths = [
+        format!("/api/bots/{bot_id}/memory"),
+        format!("/api/bots/{bot_id}/memory/pack"),
+    ];
+    for path in &paths {
+        let (st, _, raw) = fixture.request(Method::GET, path, Value::Null).await;
+        assert_eq!(st, StatusCode::OK, "{path}: {raw}");
+        assert!(!raw.contains("Expired Body"), "{path}: {raw}");
+    }
+
+    let (st, revived, _) = fixture
+        .request(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}/memory/{note_id}"),
+            json!({
+                "expectedRev": 4,
+                "title": "Revived Title",
+                "body": "Revived Body"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{revived}");
+    assert_eq!(revived["note"]["expiresAt"], Value::Null);
+    for path in &paths {
+        let (st, _, raw) = fixture.request(Method::GET, path, Value::Null).await;
+        assert_eq!(st, StatusCode::OK, "{path}: {raw}");
+        assert!(raw.contains("Revived Body"), "{path}: {raw}");
+    }
+
     fixture.finish().await;
 }

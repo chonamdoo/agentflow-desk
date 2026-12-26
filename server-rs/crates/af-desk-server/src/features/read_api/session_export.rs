@@ -370,6 +370,7 @@ mod tests {
             error: None,
             fork_point: None,
             kind: None,
+            stop_reason: None,
         }];
         let secret_tok = format!("{}{}", "sk-ant-api03-", "secret_value_1234567890abcdef");
         let items = vec![

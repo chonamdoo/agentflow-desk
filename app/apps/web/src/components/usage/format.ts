@@ -33,13 +33,6 @@ export function nullableCostText(
   return money(costUsd, estimatedCostUsd > 0);
 }
 
-/** Axis ticks: "$0", "$12", "$1.2k". */
-export function axisMoney(n: number): string {
-  if (n >= 1000) return `$${(n / 1000).toFixed(n >= 10_000 ? 0 : 1)}k`;
-  if (n > 0 && n < 1) return `$${n.toFixed(2)}`;
-  return `$${Math.round(n)}`;
-}
-
 /** "12.4M", "860k", "42". */
 export function tokens(n: number): string {
   if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`;

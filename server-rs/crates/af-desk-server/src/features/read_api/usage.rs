@@ -463,7 +463,7 @@ struct ScopedUsageProjects {
 }
 
 impl ScopedUsageProjects {
-    fn resolve(
+    pub fn resolve(
         db: &DeskDb,
         scope: &RecallProjectScope,
         requested: Option<&str>,

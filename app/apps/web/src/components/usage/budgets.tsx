@@ -215,7 +215,7 @@ export function BudgetsPanel() {
               {t("ambient.cancel")}
             </Button>
             <Button size="sm" onClick={add} disabled={save.isPending}>
-              Save
+              {t("common.save")}
             </Button>
           </div>
         </div>

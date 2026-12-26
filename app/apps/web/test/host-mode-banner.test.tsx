@@ -295,4 +295,54 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
       stopHeartbeat();
     }
   });
+
+  it("delays socket-closed banner briefly, hides lock copy before heartbeat disconnect, and deduplicates retry probes", async () => {
+    vi.useFakeTimers();
+    let rejectProbe: (() => void) | null = null;
+    const getHealth = vi.fn(
+      () =>
+        new Promise<never>((_, reject) => {
+          rejectProbe = () => reject(new Error("offline"));
+        }),
+    );
+    const client = { ...createMockClient(), getHealth };
+    renderWithClient(<HostDisconnectBanner />, client);
+
+    act(() => {
+      useConnectionStore.getState().setSocket("closed");
+    });
+    expect(screen.queryByTestId("host-disconnect-banner")).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(450);
+    });
+    const banner = screen.getByTestId("host-disconnect-banner");
+    expect(banner.textContent).not.toContain("상태 변경 버튼이 잠깁니다");
+
+    const retry = screen.getByTestId<HTMLButtonElement>("host-disconnect-retry");
+    fireEvent.click(retry);
+    fireEvent.click(retry);
+    expect(getHealth).toHaveBeenCalledTimes(1);
+    expect(retry.disabled).toBe(true);
+
+    await act(async () => {
+      rejectProbe?.();
+    });
+    expect(screen.getByTestId("host-disconnect-error")).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.getState().setSocket("connecting");
+    });
+    expect(screen.getByTestId("host-disconnect-banner")).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.getState().setSocket("closed");
+    });
+    expect(screen.getByTestId("host-disconnect-banner")).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.getState().setSocket("open");
+    });
+    expect(screen.queryByTestId("host-disconnect-banner")).toBeNull();
+  });
 });

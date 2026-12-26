@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -28,7 +28,9 @@ use crate::artifact_security::{
 use crate::auth::{IngressMode, tokens_equal};
 use crate::disk_guard::DiskGuard;
 use crate::features::read_api::registry::Registry;
-use crate::mobile_project_scope::{default_project_in_scope, keep_automation_in_scope};
+pub use crate::http_primitives::is_forbidden_ip;
+pub use crate::http_primitives::validate_ssrf_remote_image_url;
+pub use crate::mobile_project_scope::{default_project_in_scope, keep_automation_in_scope};
 use crate::qa_browser::{QaBrowserManager, routes as qa_routes};
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{
@@ -801,7 +803,7 @@ async fn handle_triage_route(
     let checks_enabled = ctx
         .server_state
         .as_ref()
-        .is_some_and(|srv| crate::completion_checks::is_feature_enabled(&srv.batch3_state));
+        .is_some_and(|srv| crate::completion_checks::is_feature_enabled(&srv.batch3_state.session));
     if path == "/automations/triage/report" && *method == Method::POST {
         let body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,
@@ -1044,7 +1046,7 @@ async fn handle_triage_route(
 
 fn decode_triage_item_id(raw: &str) -> Result<String, &'static str> {
     let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes())
-        .map_err(|()| "Invalid percent-encoding in triage item id")?;
+        .map_err(|_| "Invalid percent-encoding in triage item id")?;
     if decoded.trim().is_empty()
         || decoded.contains('/')
         || decoded.contains('\\')
@@ -1624,7 +1626,7 @@ async fn handle_automations(
             let pid = storage_filter(&aliases, pid.map(str::to_owned));
             let runtime = crate::automation_engine::AutomationRuntime {
                 db: Arc::clone(ctx.db),
-                state: Arc::clone(&server_state.batch3_state),
+                state: Arc::clone(&server_state.batch3_state.session),
                 realtime: Arc::clone(&server_state.batch4_state),
                 data_dir: ctx.data_dir.to_path_buf(),
             };
@@ -1819,7 +1821,7 @@ async fn handle_automations(
             let rt = ctx.server_state.as_ref().map(|server_state| {
                 crate::automation_engine::AutomationRuntime {
                     db: Arc::clone(ctx.db),
-                    state: Arc::clone(&server_state.batch3_state),
+                    state: Arc::clone(&server_state.batch3_state.session),
                     realtime: Arc::clone(&server_state.batch4_state),
                     data_dir: ctx.data_dir.to_path_buf(),
                 }
@@ -2148,7 +2150,7 @@ async fn handle_automations(
                 if let Some(ref server_state) = ctx.server_state {
                     let runtime = crate::automation_engine::AutomationRuntime {
                         db: Arc::clone(ctx.db),
-                        state: Arc::clone(&server_state.batch3_state),
+                        state: Arc::clone(&server_state.batch3_state.session),
                         realtime: Arc::clone(&server_state.batch4_state),
                         data_dir: ctx.data_dir.to_path_buf(),
                     };
@@ -2495,28 +2497,37 @@ fn github_port_error_response(
     };
     gh_err(st, code, &msg, ctx)
 }
-fn parse_merge_head_sha(body: &Value) -> Result<Option<String>, String> {
+enum MergeHeadShaError {
+    Missing,
+    Invalid(String),
+}
+
+fn parse_merge_head_sha(body: &Value) -> Result<String, MergeHeadShaError> {
     let opt = |k: &str| match body.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => {
             let t = s.trim();
-            if t.is_empty()
-                || t.starts_with('-')
+            if t.is_empty() {
+                return Ok(None);
+            }
+            if t.starts_with('-')
                 || t.bytes()
                     .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
             {
-                return Err(format!("{k} must be a valid commit SHA"));
+                return Err(MergeHeadShaError::Invalid(format!(
+                    "{k} must be a valid commit SHA"
+                )));
             }
             Ok(Some(t.to_string()))
         }
-        Some(_) => Err(format!("{k} must be a string")),
+        Some(_) => Err(MergeHeadShaError::Invalid(format!("{k} must be a string"))),
     };
     match (opt("sha")?, opt("headSha")?) {
-        (Some(a), Some(b)) if !a.eq_ignore_ascii_case(&b) => {
-            Err("sha and headSha must match when both are provided".into())
-        }
-        (Some(a), _) | (None, Some(a)) => Ok(Some(a)),
-        (None, None) => Ok(None),
+        (Some(a), Some(b)) if !a.eq_ignore_ascii_case(&b) => Err(MergeHeadShaError::Invalid(
+            "sha and headSha must match when both are provided".into(),
+        )),
+        (Some(a), _) | (None, Some(a)) => Ok(a),
+        (None, None) => Err(MergeHeadShaError::Missing),
     }
 }
 fn filter_github_list(items: &mut Vec<Value>, raw_query: Option<&str>, is_pr: bool) {
@@ -2652,7 +2663,7 @@ fn decode_path_id(
     allow_slash: bool,
     ctx: &Batch2Context<'_>,
 ) -> Result<String, Box<Response<Full<Bytes>>>> {
-    let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes()).map_err(|()| {
+    let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes()).map_err(|_| {
         Box::new(gh_bad_req(
             &format!("Invalid percent-encoding in {label}"),
             ctx,
@@ -2748,8 +2759,9 @@ async fn handle_github(
                 ));
             }
             let expected_sha = match parse_merge_head_sha(&body) {
-                Ok(v) => v,
-                Err(msg) => return Some(gh_bad_req(&msg, ctx)),
+                Ok(v) => Some(v),
+                Err(MergeHeadShaError::Missing) => None,
+                Err(MergeHeadShaError::Invalid(msg)) => return Some(gh_bad_req(&msg, ctx)),
             };
             let project_id_opt = body
                 .get("projectId")
@@ -2763,8 +2775,11 @@ async fn handle_github(
             };
             if let Some(requested) = project_id_opt.as_deref()
                 && let Some(refusal) =
-                    crate::features::af_cli::access::refuse_phone_outside_project(requested, ctx)
-                        .await
+                    crate::features::af_cli::access::refuse_phone_outside_project(
+                        requested,
+                        &ctx.as_af(),
+                    )
+                    .await
             {
                 return Some(refusal);
             }
@@ -2774,7 +2789,9 @@ async fn handle_github(
                     Err(resp)
                         if scope.is_restricted() && resp.status() == StatusCode::NOT_FOUND =>
                     {
-                        return Some(*crate::features::af_cli::access::project_forbidden(ctx));
+                        return Some(*crate::features::af_cli::access::project_forbidden(
+                            &ctx.as_af(),
+                        ));
                     }
                     Err(resp) => return Some(*resp),
                 };
@@ -2786,9 +2803,11 @@ async fn handle_github(
                     ctx,
                 ));
             };
-            if let Some(refusal) =
-                crate::features::af_cli::access::refuse_phone_outside_project(&project.id, ctx)
-                    .await
+            if let Some(refusal) = crate::features::af_cli::access::refuse_phone_outside_project(
+                &project.id,
+                &ctx.as_af(),
+            )
+            .await
             {
                 return Some(refusal);
             }
@@ -2804,41 +2823,44 @@ async fn handle_github(
                     ctx,
                 ));
             };
-            if let Some(ref sha) = expected_sha {
-                match gh.pr_status(&repo, number).await {
-                    Ok(live) if live.state != PrState::Open => {
-                        return Some(gh_err(
-                            StatusCode::CONFLICT,
-                            "github_merge_conflict",
-                            "Pull request is not open",
-                            ctx,
-                        ));
-                    }
-                    Ok(live) if !live.head_sha.eq_ignore_ascii_case(sha) => {
-                        return Some(gh_err(
-                            StatusCode::CONFLICT,
-                            "head_sha_mismatch",
-                            &format!(
-                                "Pull request head SHA '{}' does not match expected '{sha}'",
-                                live.head_sha
-                            ),
-                            ctx,
-                        ));
-                    }
-                    Err(
-                        err @ (PortError::NotFound(_)
-                        | PortError::GhNotFound
-                        | PortError::GhUnauthenticated(..)),
-                    ) => {
-                        return Some(github_port_error_response(err, ctx));
-                    }
-                    _ => {}
+            let Some(sha) = expected_sha else {
+                return Some(gh_err(
+                    StatusCode::BAD_REQUEST,
+                    "missing_head_sha",
+                    "sha or headSha is required to merge a pull request",
+                    ctx,
+                ));
+            };
+            match gh.pr_status(&repo, number).await {
+                Ok(live) if live.state != PrState::Open => {
+                    return Some(gh_err(
+                        StatusCode::CONFLICT,
+                        "github_merge_conflict",
+                        "Pull request is not open",
+                        ctx,
+                    ));
                 }
+                Ok(live) if !live.head_sha.eq_ignore_ascii_case(&sha) => {
+                    return Some(gh_err(
+                        StatusCode::CONFLICT,
+                        "head_sha_mismatch",
+                        &format!(
+                            "Pull request head SHA '{}' does not match expected '{sha}'",
+                            live.head_sha
+                        ),
+                        ctx,
+                    ));
+                }
+                Err(
+                    err @ (PortError::NotFound(_)
+                    | PortError::GhNotFound
+                    | PortError::GhUnauthenticated(..)),
+                ) => {
+                    return Some(github_port_error_response(err, ctx));
+                }
+                _ => {}
             }
-            let merge_sha = match gh
-                .merge_pr(&repo, number, &merge_method, expected_sha.as_deref())
-                .await
-            {
+            let merge_sha = match gh.merge_pr(&repo, number, &merge_method, Some(&sha)).await {
                 Ok(sha_opt) => sha_opt,
                 Err(err) => return Some(github_port_error_response(err, ctx)),
             };
@@ -3294,29 +3316,23 @@ async fn handle_qa(
                 let af_run = query.get("afRun").filter(|s| !s.is_empty()).cloned();
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
-                    let mut list = db.list_qa_requests()?;
-                    list.retain(|item| {
+                    db.list_qa_requests_matching(|item| {
                         let row_pid = item.get("projectId").and_then(Value::as_str);
                         row_pid.is_some()
                             && scope.allows_requested(project_id.as_deref(), row_pid, &aliases)
-                    });
-                    Ok(list)
+                            && af_run.as_deref().is_none_or(|run| {
+                                item.get("afRun").and_then(Value::as_str) == Some(run)
+                            })
+                    })
                 })
                 .await;
                 Some(match res {
-                    Ok(mut list) => {
-                        if let Some(run) = af_run.as_deref() {
-                            list.retain(|item| {
-                                item.get("afRun").and_then(Value::as_str) == Some(run)
-                            });
-                        }
-                        json_response_opts(
-                            StatusCode::OK,
-                            &json!({ "requests": list }),
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        )
-                    }
+                    Ok(list) => json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "requests": list }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ),
                     Err(err) => db_error_response(err, &b1),
                 })
             }
@@ -4116,81 +4132,6 @@ async fn qa_lease_error_response(
     )
 }
 
-fn is_forbidden_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
-                || v4.octets()[0] == 0
-                || (v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
-                || v4.octets()[0] >= 240
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_forbidden_ip(IpAddr::V4(mapped));
-            }
-            let segs = v6.segments();
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (segs[0] & 0xfe00) == 0xfc00
-                || (segs[0] & 0xffc0) == 0xfe80
-                || (segs[0] == 0x64 && segs[1] == 0xff9b && segs[2..6].iter().all(|s| *s == 0))
-                || (segs[0] == 0x64 && segs[1] == 0xff9b && segs[2] == 1)
-                || segs[0] == 0x2002
-        }
-    }
-}
-
-pub fn validate_ssrf_remote_image_url(raw: &str) -> Result<(), String> {
-    let parsed = Url::parse(raw).map_err(|_| "Invalid URL".to_string())?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("Only http and https URLs are allowed".to_string());
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("Credentials in image URL are not allowed".to_string());
-    }
-    let Some(host) = parsed.host() else {
-        return Err("URL missing host".to_string());
-    };
-    match host {
-        Host::Ipv4(v4) => {
-            if is_forbidden_ip(IpAddr::V4(v4)) {
-                return Err("Blocked private/loopback IPv4 host".to_string());
-            }
-        }
-        Host::Ipv6(v6) => {
-            if is_forbidden_ip(IpAddr::V6(v6)) {
-                return Err("Blocked private/loopback IPv6 host".to_string());
-            }
-        }
-        Host::Domain(dom) => {
-            let lower = dom.trim_end_matches('.').to_ascii_lowercase();
-            if lower == "localhost"
-                || lower.ends_with(".localhost")
-                || lower.ends_with(".local")
-                || lower.ends_with(".internal")
-            {
-                return Err("Blocked local hostname".to_string());
-            }
-            let port = parsed.port_or_known_default().unwrap_or(443);
-            if let Ok(addrs) = (dom, port).to_socket_addrs() {
-                for sa in addrs {
-                    if is_forbidden_ip(sa.ip()) {
-                        return Err("Blocked resolved private/loopback IP".to_string());
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 struct RemoteImageFailure {
     status: StatusCode,
     code: &'static str,
@@ -4754,5 +4695,64 @@ mod remote_image_tests {
                 .map(String::from),
             Some("http://img.example/e.png".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod merge_head_sha_tests {
+    use super::{MergeHeadShaError, parse_merge_head_sha};
+    use serde_json::json;
+
+    #[test]
+    fn parse_merge_head_sha_requires_matching_non_empty_sha() {
+        for missing in [
+            json!({}),
+            json!({ "sha": null }),
+            json!({ "headSha": null }),
+            json!({ "sha": "", "headSha": "   " }),
+            json!({ "sha": "   " }),
+            json!({ "headSha": "" }),
+        ] {
+            assert!(
+                matches!(
+                    parse_merge_head_sha(&missing),
+                    Err(MergeHeadShaError::Missing)
+                ),
+                "expected Missing for {missing}"
+            );
+        }
+
+        for invalid in [
+            json!({ "sha": "--flag-injection" }),
+            json!({ "sha": "abc def" }),
+            json!({ "sha": 123 }),
+            json!({ "headSha": true }),
+            json!({ "sha": "aaa111", "headSha": "bbb222" }),
+        ] {
+            assert!(
+                matches!(
+                    parse_merge_head_sha(&invalid),
+                    Err(MergeHeadShaError::Invalid(_))
+                ),
+                "expected Invalid for {invalid}"
+            );
+        }
+
+        assert!(matches!(
+            parse_merge_head_sha(&json!({ "sha": "deadbeef" })),
+            Ok(s) if s == "deadbeef"
+        ));
+        assert!(matches!(
+            parse_merge_head_sha(&json!({ "headSha": "  cafe1234  " })),
+            Ok(s) if s == "cafe1234"
+        ));
+        assert!(matches!(
+            parse_merge_head_sha(&json!({ "sha": "DEADBEEF", "headSha": "deadbeef" })),
+            Ok(s) if s == "DEADBEEF"
+        ));
+        assert!(matches!(
+            parse_merge_head_sha(&json!({ "sha": "", "headSha": "deadbeef" })),
+            Ok(s) if s == "deadbeef"
+        ));
     }
 }
