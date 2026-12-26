@@ -159,6 +159,7 @@ fun ProjectSessionScreen(
     onOpenExistingSession: ((sessionId: String, title: String) -> Unit)? = null,
     compactAction: (@Composable () -> Unit)? = null,
     toolApprovalsSlot: (@Composable () -> Unit)? = null,
+    swarmPlanSlot: (@Composable () -> Unit)? = null,
     parityState: SessionParityUiState = SessionParityUiState(),
     onAnswerQuestion: ((requestId: String, answers: Map<String, List<String>>) -> Unit)? = null,
     hostResourcesState: HostResourcesUiState = HostResourcesUiState(),
@@ -332,6 +333,11 @@ fun ProjectSessionScreen(
                 if (toolApprovalsSlot != null && !showsApprovalsAtEnd) {
                     item(key = "session-tool-approvals") {
                         toolApprovalsSlot()
+                    }
+                }
+                if (swarmPlanSlot != null) {
+                    item(key = "session-swarm-plans") {
+                        swarmPlanSlot()
                     }
                 }
             }

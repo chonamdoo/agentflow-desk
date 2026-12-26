@@ -10,25 +10,36 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import com.agentflow.mobile.InMemoryHostRepository
+import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.AfActionAnswer
 import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.EvidenceDetail
 import com.agentflow.mobile.core.model.EvidenceImage
 import com.agentflow.mobile.core.model.EvidenceTarget
+import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.OptionalFieldPatch
+import com.agentflow.mobile.core.model.SwarmBatchState
+import com.agentflow.mobile.core.model.SwarmPlanException
+import com.agentflow.mobile.core.model.SwarmSlicePatch
 import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.AfActRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.data.repository.AfActionRepositoryImpl
+import com.agentflow.mobile.data.repository.SwarmBatchRepositoryImpl
 import com.agentflow.mobile.domain.mvi.ActionButtonState
 import com.agentflow.mobile.domain.repository.EvidenceImageRepository
 import com.agentflow.mobile.domain.repository.EvidenceRepository
+import com.agentflow.mobile.ui.screens.SwarmPlanSection
 import com.agentflow.mobile.ui.screens.workActions
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
+import com.agentflow.mobile.viewmodel.SwarmPlanActions
+import com.agentflow.mobile.viewmodel.SwarmPlanViewModel
 import java.io.File
+import java.security.MessageDigest
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -235,12 +246,163 @@ class WorkApprovalServerTest : WiringServerCase() {
         assertEquals("결과를 확인하지 못했어요. 접수됐을 수 있으니 새 상태를 확인해 주세요.", outcome.detail)
     }
 
+    @Test
+    fun swarmPlanListReviseConflictAndRejectWorkOnRealServerAndRefuseReadonly() {
+        val workDir = File(root, "work")
+        File(workDir, "a.txt").writeText("alpha\n")
+        File(workDir, "b.txt").writeText("beta\n")
+        fun runGit(vararg args: String): String {
+            val process = ProcessBuilder(listOf("git") + args)
+                .directory(workDir)
+                .redirectErrorStream(true)
+                .start()
+            val out = process.inputStream.bufferedReader().readText().trim()
+            check(process.waitFor() == 0) { out }
+            return out
+        }
+        runGit("init")
+        runGit("add", "a.txt", "b.txt")
+        runGit("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "init")
+        val baseOid = runGit("rev-parse", "HEAD")
+
+        val projectId = call(
+            "POST",
+            "/api/projects",
+            """{"name":"swarm-proj-3281","source":{"type":"local","path":"${workDir.absolutePath}"}}""",
+        ).getValue("project").jsonObject.text("id")
+
+        val planId = "plan-3281"
+        val bodyJson = """{"baseOid":"$baseOid","slices":[{"ref":"s1","task":"First task","ownedPaths":["a.txt"],"acceptanceCommand":"true","provider":"claude","model":"sonnet","effort":"high","composition":{"selector":".af/workflows/ship.json","label":"Ship Flow","disposition":"strict","sha256":"0123456789abcdef112233"}},{"ref":"s2","task":"Second task","ownedPaths":["b.txt"],"acceptanceCommand":"true","provider":"claude","model":"sonnet","effort":null,"composition":null}]}"""
+        val planSha = MessageDigest.getInstance("SHA-256")
+            .digest(bodyJson.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        val sqlBody = bodyJson.replace("'", "''")
+        val now = "2026-12-26T00:00:00Z"
+        sqlite(
+            """
+            INSERT INTO pm_swarm_notes (note_id, project_id, kind, body_json, plan_id, plan_sha, created_at, updated_at)
+            VALUES ('note-3281', '$projectId', 'plan', '$sqlBody', '$planId', '$planSha', '$now', '$now');
+            INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, declared_owned_paths_json, plan_id, plan_sha, authorized_estop_epoch, start_attempted, request_id, pinned_provider, pinned_model, pinned_effort, created_at, updated_at)
+            VALUES
+              ('$planId:s1:1', '$projectId', 'plan', 'scoped', 'user', '["a.txt"]', '$planId', '$planSha', 0, 0, '$planId:attempt-0:s1', 'claude', 'sonnet', 'high', '$now', '$now'),
+              ('$planId:s2:1', '$projectId', 'plan', 'scoped', 'user', '["b.txt"]', '$planId', '$planSha', 0, 0, '$planId:attempt-0:s2', 'claude', 'sonnet', NULL, '$now', '$now');
+            """.trimIndent(),
+        )
+
+        val ownerToken = pairedToken(MobileScope.MOBILE_STANDARD)
+        val ownerPhone = Device(ownerToken, MobileScope.MOBILE_STANDARD.wire)
+        val readonlyToken = pairedToken(MobileScope.MOBILE_READONLY)
+        val readonlyPhone = Device(readonlyToken, MobileScope.MOBILE_READONLY.wire)
+        val ownerRepo = swarmRepository(ownerToken, ownerPhone)
+        val readonlyRepo = swarmRepository(readonlyToken, readonlyPhone)
+
+        val listed = runBlocking { ownerRepo.listBatches(projectId, state = "all", limit = 20).getOrThrow() }
+        val initial = listed.single { it.batchId == planId }
+        assertEquals(SwarmBatchState.PROPOSED, initial.state)
+        assertEquals("Ship Flow", initial.slices.first { it.ref == "s1" }.composition?.label)
+
+        val roErr = runBlocking {
+            readonlyRepo.approveBatch(projectId, planId, planSha, compositionsShown = true)
+        }.exceptionOrNull() as SwarmPlanException
+        assertEquals(403, roErr.httpStatus)
+        assertEquals("forbidden", roErr.errorCode)
+
+        val notShownErr = runBlocking {
+            ownerRepo.approveBatch(projectId, planId, planSha, compositionsShown = false)
+        }.exceptionOrNull() as SwarmPlanException
+        assertEquals(409, notShownErr.httpStatus)
+        assertEquals("composition_not_shown", notShownErr.errorCode)
+        assertTrue(notShownErr.needsRefresh)
+
+        val mismatchErr = runBlocking {
+            ownerRepo.approveBatch(projectId, planId, "0000", compositionsShown = true)
+        }.exceptionOrNull() as SwarmPlanException
+        assertEquals(409, mismatchErr.httpStatus)
+        assertEquals("plan_sha_mismatch", mismatchErr.errorCode)
+        assertTrue(mismatchErr.needsRefresh)
+
+        val revised = runBlocking {
+            ownerRepo.reviseBatch(
+                projectId = projectId,
+                batchId = planId,
+                planSha = planSha,
+                baseOid = null,
+                slices = listOf(
+                    SwarmSlicePatch(
+                        ref = "s1",
+                        task = "First task revised",
+                        ownedPaths = listOf("a.txt"),
+                        acceptanceCommand = "true",
+                        provider = "claude",
+                        model = "sonnet",
+                        effortChange = OptionalFieldPatch.Unchanged,
+                        compositionChange = OptionalFieldPatch.Unchanged,
+                    ),
+                    SwarmSlicePatch(
+                        ref = "s2",
+                        task = "Second task",
+                        ownedPaths = listOf("b.txt"),
+                        acceptanceCommand = "true",
+                        provider = "claude",
+                        model = "sonnet",
+                        effortChange = OptionalFieldPatch.Unchanged,
+                        compositionChange = OptionalFieldPatch.Unchanged,
+                    ),
+                ),
+            ).getOrThrow()
+        }
+        assertTrue(revised.planSha != planSha)
+        val s1AfterRevise = revised.slices.single { it.ref == "s1" }
+        assertEquals("high", s1AfterRevise.effort)
+        assertEquals("Ship Flow", s1AfterRevise.composition?.label)
+        assertEquals("0123456789ab", s1AfterRevise.composition?.sha256Short)
+
+        val vm = SwarmPlanViewModel(ownerRepo).apply { bind(ownerPhone.host, projectId) }
+        compose.setContent {
+            val state by vm.state.collectAsState()
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost {
+                    SwarmPlanSection(
+                        state = state,
+                        canEdit = true,
+                        authExpired = false,
+                        isOffline = false,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        actions = SwarmPlanActions(
+                            onRefresh = vm::refresh,
+                            onApprove = vm::approve,
+                            onReject = vm::reject,
+                            onRevise = vm::revise,
+                            onRetry = vm::retry,
+                        ),
+                    )
+                }
+            }
+        }
+        await { vm.state.value.batches.any { it.batchId == planId && it.planSha == revised.planSha } }
+        compose.onNodeWithText("작업 흐름: Ship Flow").assertExists()
+
+        runBlocking { ownerRepo.rejectBatch(projectId, planId, revised.planSha).getOrThrow() }
+        vm.refresh()
+        await { vm.state.value.batches.firstOrNull { it.batchId == planId }?.state == SwarmBatchState.REJECTED }
+    }
+
     private fun repository(token: String, phone: Device): AfActionRepositoryImpl {
         val registry = ActiveHostRegistry().apply { update(phone.host.baseUrl, token, phone.host.id, phone.host.pairedAtEpochMs) }
         val http = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
         return AfActionRepositoryImpl(
             InMemoryHostRepository(listOf(phone.host), token),
             NetworkModule.provideApiService(NetworkModule.provideRetrofit(http, json)),
+        )
+    }
+
+    private fun swarmRepository(token: String, phone: Device): SwarmBatchRepositoryImpl {
+        val registry = ActiveHostRegistry().apply { update(phone.host.baseUrl, token, phone.host.id, phone.host.pairedAtEpochMs) }
+        val http = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+        return SwarmBatchRepositoryImpl(
+            InMemoryHostRepository(listOf(phone.host), token),
+            NetworkModule.provideSwarmBatchApi(NetworkModule.provideRetrofit(http, json)),
         )
     }
 }

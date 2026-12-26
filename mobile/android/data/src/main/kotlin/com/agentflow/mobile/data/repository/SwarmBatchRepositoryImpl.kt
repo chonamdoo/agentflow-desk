@@ -1,0 +1,334 @@
+package com.agentflow.mobile.data.repository
+
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.OptionalFieldPatch
+import com.agentflow.mobile.core.model.PlanCompositionInfo
+import com.agentflow.mobile.core.model.SwarmBatch
+import com.agentflow.mobile.core.model.SwarmBatchDecisionOutcome
+import com.agentflow.mobile.core.model.SwarmBatchIntegration
+import com.agentflow.mobile.core.model.SwarmBatchScope
+import com.agentflow.mobile.core.model.SwarmBatchState
+import com.agentflow.mobile.core.model.SwarmDispatchError
+import com.agentflow.mobile.core.model.SwarmPlanException
+import com.agentflow.mobile.core.model.SwarmSlice
+import com.agentflow.mobile.core.model.SwarmSlicePatch
+import com.agentflow.mobile.core.model.SwarmSliceStatus
+import com.agentflow.mobile.core.model.swarmPlanErrorMessageKo
+import com.agentflow.mobile.core.network.api.PlanCompositionDto
+import com.agentflow.mobile.core.network.api.SwarmBatchApi
+import com.agentflow.mobile.core.network.api.SwarmBatchDto
+import com.agentflow.mobile.core.network.api.SwarmBatchIntegrationDto
+import com.agentflow.mobile.core.network.api.SwarmBatchScopeDto
+import com.agentflow.mobile.core.network.api.SwarmDispatchErrorDto
+import com.agentflow.mobile.core.network.api.SwarmSliceDto
+import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import com.agentflow.mobile.domain.repository.SwarmBatchRepository
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import retrofit2.Response
+
+@Singleton
+class SwarmBatchRepositoryImpl @Inject constructor(
+    private val hostRepository: HostConnectionRepository,
+    private val api: SwarmBatchApi,
+) : SwarmBatchRepository {
+
+    override suspend fun listBatches(
+        projectId: String,
+        state: String,
+        limit: Int,
+    ): Result<List<SwarmBatch>> = runCatchingSuspend {
+        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
+        val body = unwrapResponse(api.listBatches(projectId = projectId, state = state, limit = limit))
+        body.batches.map(::mapBatch)
+    }
+
+    override suspend fun inspectBatch(
+        projectId: String,
+        batchId: String,
+    ): Result<SwarmBatch> = runCatchingSuspend {
+        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
+        mapBatch(unwrapResponse(api.inspectBatch(projectId = projectId, batchId = batchId)))
+    }
+
+    override suspend fun approveBatch(
+        projectId: String,
+        batchId: String,
+        planSha: String,
+        compositionsShown: Boolean,
+    ): Result<SwarmBatchDecisionOutcome> = runCatchingSuspend {
+        requireWritableHost()
+        val body = unwrapResponse(
+            api.approveBatch(
+                projectId = projectId,
+                batchId = batchId,
+                body = buildApproveBody(planSha = planSha, compositionsShown = compositionsShown),
+            ),
+        )
+        SwarmBatchDecisionOutcome(
+            slices = body.slices.map(::mapSlice).toImmutableList(),
+            dispatchError = body.dispatchError?.let(::mapDispatchError),
+        )
+    }
+
+    override suspend fun rejectBatch(
+        projectId: String,
+        batchId: String,
+        planSha: String,
+    ): Result<SwarmBatchDecisionOutcome> = runCatchingSuspend {
+        requireWritableHost()
+        val body = unwrapResponse(
+            api.rejectBatch(
+                projectId = projectId,
+                batchId = batchId,
+                body = buildRejectBody(planSha = planSha),
+            ),
+        )
+        SwarmBatchDecisionOutcome(
+            slices = body.slices.map(::mapSlice).toImmutableList(),
+            dispatchError = body.dispatchError?.let(::mapDispatchError),
+        )
+    }
+
+    override suspend fun reviseBatch(
+        projectId: String,
+        batchId: String,
+        planSha: String,
+        baseOid: String?,
+        slices: List<SwarmSlicePatch>,
+    ): Result<SwarmBatch> = runCatchingSuspend {
+        requireWritableHost()
+        val body = unwrapResponse(
+            api.reviseBatch(
+                projectId = projectId,
+                batchId = batchId,
+                body = buildReviseBody(
+                    planSha = planSha,
+                    baseOid = baseOid,
+                    slices = slices,
+                ),
+            ),
+        )
+        mapBatch(body)
+    }
+
+    override suspend fun retryBatch(
+        projectId: String,
+        batchId: String,
+        planSha: String,
+        sliceRefs: List<String>?,
+    ): Result<SwarmBatchDecisionOutcome> = runCatchingSuspend {
+        requireWritableHost()
+        val body = unwrapResponse(
+            api.retryBatch(
+                projectId = projectId,
+                batchId = batchId,
+                body = buildRetryBody(planSha = planSha, sliceRefs = sliceRefs),
+            ),
+        )
+        SwarmBatchDecisionOutcome(
+            slices = body.slices.map(::mapSlice).toImmutableList(),
+            dispatchError = body.dispatchError?.let(::mapDispatchError),
+            retried = body.retried.toImmutableList(),
+            preserved = body.preserved.toImmutableList(),
+            unknown = body.unknown.toImmutableList(),
+            excludedCancelled = body.excludedCancelled.toImmutableList(),
+        )
+    }
+
+    private fun requireWritableHost() {
+        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (!MobileScope.isMobileOwner(active.scope)) {
+            throw SwarmPlanException(
+                httpStatus = 403,
+                errorCode = "forbidden",
+                message = swarmPlanErrorMessageKo(403, "forbidden", null),
+                needsRefresh = false,
+            )
+        }
+    }
+
+    private fun <T> unwrapResponse(response: Response<T>): T {
+        val code = response.code()
+        if (code == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (response.isSuccessful && body != null) return body
+        val rawErr = response.errorBody()?.string()
+        val parsed = parseApiError(rawErr)
+        val errorCode = parsed?.code
+        throw SwarmPlanException(
+            httpStatus = code,
+            errorCode = errorCode,
+            message = swarmPlanErrorMessageKo(
+                httpStatus = code,
+                errorCode = errorCode,
+                fallbackMessage = parsed?.message,
+            ),
+        )
+    }
+
+    private fun mapBatch(dto: SwarmBatchDto): SwarmBatch = SwarmBatch(
+        batchId = dto.batchId,
+        planSha = dto.planSha,
+        previousPlanSha = dto.previousPlanSha,
+        state = SwarmBatchState.fromWire(dto.state),
+        baseOid = dto.baseOid,
+        boardAvailable = dto.boardAvailable,
+        approvedAt = dto.approvedAt,
+        consumedAt = dto.consumedAt,
+        createdAt = dto.createdAt,
+        updatedAt = dto.updatedAt,
+        slices = dto.slices.map(::mapSlice).toImmutableList(),
+        scope = dto.scope?.let(::mapScope) ?: SwarmBatchScope(),
+        integration = dto.integration?.let(::mapIntegration) ?: SwarmBatchIntegration(),
+    )
+
+    private fun mapSlice(dto: SwarmSliceDto): SwarmSlice = SwarmSlice(
+        ref = dto.ref,
+        sliceId = dto.sliceId?.takeIf { it.isNotBlank() } ?: dto.ref,
+        attemptCount = dto.attemptCount,
+        state = dto.state,
+        status = SwarmSliceStatus.fromWire(dto.status ?: dto.state),
+        task = dto.task,
+        title = dto.title,
+        kind = dto.kind,
+        completion = dto.completion,
+        dependsOn = dto.dependsOn.toImmutableList(),
+        ownedPaths = dto.ownedPaths.toImmutableList(),
+        acceptanceCommand = dto.acceptanceCommand,
+        provider = dto.provider,
+        model = dto.model,
+        observedModel = dto.observedModel,
+        modelObservationStatus = dto.modelObservationStatus,
+        effort = dto.effort,
+        composition = dto.composition?.let(::mapComposition),
+        afRunId = dto.afRunId,
+        boardProvider = dto.boardProvider,
+        boardCardState = dto.boardCardState,
+        boardDesired = dto.boardDesired,
+        completedAt = dto.completedAt,
+        declaredOwnedPaths = dto.declaredOwnedPaths.toImmutableList(),
+        actualChangedPaths = dto.actualChangedPaths.toImmutableList(),
+        scopeMatchesApproved = dto.scopeMatchesApproved,
+        scopeDrift = dto.scopeDrift.toImmutableList(),
+        includedInIntegration = dto.includedInIntegration,
+        retryable = dto.retryable,
+    )
+
+    private fun mapComposition(dto: PlanCompositionDto): PlanCompositionInfo = PlanCompositionInfo(
+        selector = dto.selector,
+        label = dto.label,
+        disposition = dto.disposition,
+        sha256 = dto.sha256,
+    )
+
+    private fun mapScope(dto: SwarmBatchScopeDto): SwarmBatchScope = SwarmBatchScope(
+        conflicts = dto.conflicts.toImmutableList(),
+        scopeDrift = dto.scopeDrift.toImmutableList(),
+        completionWithheld = dto.completionWithheld,
+        degraded = dto.degraded,
+    )
+
+    private fun mapIntegration(dto: SwarmBatchIntegrationDto): SwarmBatchIntegration = SwarmBatchIntegration(
+        ready = dto.ready,
+        completionWithheld = dto.completionWithheld,
+        includedSliceIds = dto.includedSliceIds.toImmutableList(),
+        excludedCancelledSliceIds = dto.excludedCancelledSliceIds.toImmutableList(),
+        runningSliceIds = dto.runningSliceIds.toImmutableList(),
+        failedSliceIds = dto.failedSliceIds.toImmutableList(),
+        unknownSliceIds = dto.unknownSliceIds.toImmutableList(),
+    )
+
+    private fun mapDispatchError(dto: SwarmDispatchErrorDto): SwarmDispatchError = SwarmDispatchError(
+        code = dto.code,
+        message = dto.message,
+    )
+
+    private inline fun <T> runCatchingSuspend(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        Result.failure(e)
+    }
+
+    companion object {
+        fun buildApproveBody(planSha: String, compositionsShown: Boolean): JsonObject = buildJsonObject {
+            put("planSha", JsonPrimitive(planSha))
+            put("compositionsShown", JsonPrimitive(compositionsShown))
+        }
+
+        fun buildRejectBody(planSha: String): JsonObject = buildJsonObject {
+            put("planSha", JsonPrimitive(planSha))
+        }
+
+        fun buildReviseBody(
+            planSha: String,
+            baseOid: String?,
+            slices: List<SwarmSlicePatch>,
+        ): JsonObject = buildJsonObject {
+            put("planSha", JsonPrimitive(planSha))
+            val cleanBaseOid = baseOid?.trim()?.takeIf { it.isNotEmpty() }
+            if (cleanBaseOid != null) {
+                put("baseOid", JsonPrimitive(cleanBaseOid))
+            }
+            put(
+                "slices",
+                buildJsonArray {
+                    slices.forEach { slice ->
+                        add(
+                            buildJsonObject {
+                                put("ref", JsonPrimitive(slice.ref.trim()))
+                                put("task", JsonPrimitive(slice.task))
+                                put(
+                                    "ownedPaths",
+                                    buildJsonArray {
+                                        slice.ownedPaths.forEach { path -> add(JsonPrimitive(path)) }
+                                    },
+                                )
+                                put("acceptanceCommand", JsonPrimitive(slice.acceptanceCommand))
+                                put("provider", JsonPrimitive(slice.provider.trim()))
+                                put("model", JsonPrimitive(slice.model.trim()))
+                                when (val effort = slice.effortChange) {
+                                    OptionalFieldPatch.Unchanged -> Unit
+                                    OptionalFieldPatch.Clear -> put("effort", JsonNull)
+                                    is OptionalFieldPatch.Set -> put("effort", JsonPrimitive(effort.value))
+                                }
+                                when (val composition = slice.compositionChange) {
+                                    OptionalFieldPatch.Unchanged -> Unit
+                                    OptionalFieldPatch.Clear -> put("composition", JsonNull)
+                                    is OptionalFieldPatch.Set -> put("composition", JsonPrimitive(composition.value))
+                                }
+                            },
+                        )
+                    }
+                },
+            )
+        }
+
+        fun buildRetryBody(
+            planSha: String,
+            sliceRefs: List<String>?,
+        ): JsonObject = buildJsonObject {
+            put("planSha", JsonPrimitive(planSha))
+            val cleanRefs = sliceRefs?.map { it.trim() }?.filter { it.isNotEmpty() }
+            if (!cleanRefs.isNullOrEmpty()) {
+                put(
+                    "sliceRefs",
+                    buildJsonArray {
+                        cleanRefs.forEach { add(JsonPrimitive(it)) }
+                    },
+                )
+            }
+        }
+    }
+}
