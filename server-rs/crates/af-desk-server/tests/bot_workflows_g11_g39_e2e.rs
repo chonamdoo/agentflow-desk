@@ -5443,3 +5443,139 @@ async fn workflow_expired_unclaimed_handoff_transitions_to_needs_you() {
     drop(db);
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn workflow_definition_patch_rejects_stale_expected_version_and_sha() {
+    let h = TestHarness::start("wf-occ", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-occ").await;
+    let (st, created) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows"),
+            Some(json!({
+                "name": "Initial",
+                "enabled": true,
+                "trigger": { "type": "manual" },
+                "steps": [
+                    { "kind": "ask_owner", "stepName": "gate", "question": "Proceed?", "outputKey": "ans" }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let wf_id = created["workflow"]["workflowId"]
+        .as_str()
+        .expect("workflowId")
+        .to_string();
+    let sha_v1 = created["workflow"]["definitionSha256"]
+        .as_str()
+        .expect("sha_v1")
+        .to_string();
+    let wf_path = format!("/api/bots/{bot_id}/workflows/{wf_id}");
+
+    let (st, listed) = h
+        .req(Method::GET, &format!("/api/bots/{bot_id}/workflows"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{listed}");
+    assert_eq!(listed["workflows"][0]["version"], 1);
+    assert_eq!(listed["workflows"][0]["definitionSha256"], sha_v1);
+
+    let (st, fetched) = h.req(Method::GET, &wf_path, None).await;
+    assert_eq!(st, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["workflow"]["version"], 1);
+    assert_eq!(fetched["workflow"]["definitionSha256"], sha_v1);
+
+    for bad_body in [
+        json!({ "name": "Bad", "expectedVersion": "1" }),
+        json!({ "name": "Bad", "expectedVersion": 1.5 }),
+        json!({ "name": "Bad", "expectedVersion": 0 }),
+        json!({ "name": "Bad", "expectedVersion": -1 }),
+        json!({ "name": "Bad", "expectedVersion": true }),
+        json!({ "name": "Bad", "expectedSha256": 123 }),
+        json!({ "name": "Bad", "expectedSha256": "" }),
+        json!({ "name": "Bad", "expectedSha256": "a".repeat(63) }),
+        json!({ "name": "Bad", "expectedSha256": "a".repeat(65) }),
+        json!({ "name": "Bad", "expectedSha256": "A".repeat(64) }),
+        json!({ "name": "Bad", "expectedSha256": "g".repeat(64) }),
+    ] {
+        let (st, resp) = h.req(Method::PATCH, &wf_path, Some(bad_body.clone())).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_body}: {resp}");
+        assert_eq!(
+            resp["error"]["code"], "invalid_workflow_definition",
+            "{bad_body}: {resp}"
+        );
+    }
+
+    let (st, editor_a) = h
+        .req(
+            Method::PATCH,
+            &wf_path,
+            Some(json!({
+                "name": "Editor A",
+                "skillIds": ["skill-a"],
+                "expectedVersion": 1,
+                "expectedSha256": sha_v1
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{editor_a}");
+    assert_eq!(editor_a["workflow"]["version"], 2);
+    let sha_v2 = editor_a["workflow"]["definitionSha256"]
+        .as_str()
+        .expect("sha_v2")
+        .to_string();
+    assert_ne!(sha_v2, sha_v1);
+
+    let db = h.open_db();
+    let started = db
+        .start_bot_workflow_run_with_delegate_af(&bot_id, &wf_id, &json!({ "dryRun": false }))
+        .expect("start v2 run");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("workflowRunId")
+        .to_string();
+    let trace_before = db.list_workflow_steps(&run_id).expect("trace before");
+    assert_eq!(trace_before["workflowRun"]["status"], "WAITING_HANDOFF");
+    assert_eq!(trace_before["handoffs"][0]["state"], "dispatched");
+
+    for stale_body in [
+        json!({ "name": "Editor B", "expectedVersion": 1, "expectedSha256": sha_v1 }),
+        json!({ "name": "Editor B", "expectedVersion": 1 }),
+        json!({ "name": "Editor B", "expectedSha256": sha_v1 }),
+    ] {
+        let (st, conflict) = h
+            .req(Method::PATCH, &wf_path, Some(stale_body.clone()))
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{stale_body}: {conflict}");
+        assert_eq!(
+            conflict["error"]["code"], "workflow_definition_conflict",
+            "{stale_body}: {conflict}"
+        );
+    }
+
+    let (st, after) = h.req(Method::GET, &wf_path, None).await;
+    assert_eq!(st, StatusCode::OK, "{after}");
+    assert_eq!(after["workflow"]["version"], 2);
+    assert_eq!(after["workflow"]["definitionSha256"], sha_v2);
+    assert_eq!(after["workflow"]["name"], "Editor A");
+    assert_eq!(after["workflow"]["skillIds"], json!(["skill-a"]));
+
+    let trace_after = db.list_workflow_steps(&run_id).expect("trace after");
+    assert_eq!(trace_after["workflowRun"]["status"], "WAITING_HANDOFF");
+    assert_eq!(trace_after["handoffs"][0]["state"], "dispatched");
+
+    let (st, legacy) = h
+        .req(
+            Method::PATCH,
+            &wf_path,
+            Some(json!({ "name": "Legacy", "expectedVersion": null, "expectedSha256": null })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{legacy}");
+    assert_eq!(legacy["workflow"]["name"], "Legacy");
+    let trace_legacy = db.list_workflow_steps(&run_id).expect("trace legacy");
+    assert_eq!(trace_legacy["workflowRun"]["status"], "NEEDS_YOU");
+    assert_eq!(trace_legacy["handoffs"][0]["state"], "superseded");
+    drop(db);
+    h.shutdown().await;
+}

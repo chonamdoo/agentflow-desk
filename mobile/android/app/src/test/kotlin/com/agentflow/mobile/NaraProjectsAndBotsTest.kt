@@ -39,6 +39,8 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheetController
+import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -73,6 +75,7 @@ import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.ConversationFilter
+import com.agentflow.mobile.ui.screens.CreateRoomSheet
 import com.agentflow.mobile.ui.screens.ProjectAddFormContent
 import com.agentflow.mobile.ui.screens.ProjectDrawer
 import com.agentflow.mobile.ui.screens.ProjectListFilter
@@ -452,6 +455,149 @@ class NaraProjectsAndBotsTest {
         val bounds = compose.onNode(hasText("변경 사항 저장") and hasClickAction()).assertIsDisplayed().getUnclippedBoundsInRoot()
         val height = bounds.bottom - bounds.top
         assertTrue("Expected submit button >= 44.dp tall, got $height", height >= 44.dp)
+    }
+
+    @Test
+    fun createRoomSheetPreservesDraftShowsReconnectAndDisablesSubmitWhenAuthExpires() {
+        val initialBots = listOf(
+            BotSummary("b1", "bot-1", "작성 봇", "worker", CardState.IDLE, BotCharacterState.IDLE, AgentHueSlot.SLOT_1, 1),
+            BotSummary("b2", "bot-2", "검토 봇", "worker", CardState.IDLE, BotCharacterState.IDLE, AgentHueSlot.SLOT_3, 1),
+        ).toImmutableList()
+        var bots by mutableStateOf(initialBots)
+        var showSheet by mutableStateOf(true)
+        var authExpired by mutableStateOf(false)
+        var reconnectClicks = 0
+        var createClicks = 0
+        val controller = NaraSheetController()
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost(controller) {
+                    if (showSheet) {
+                        CreateRoomSheet(
+                            installedBots = bots,
+                            isCreating = false,
+                            onDismiss = { showSheet = false },
+                            onCreate = { _, _, _ -> createClicks++ },
+                            authExpired = authExpired,
+                            onReconnect = {
+                                reconnectClicks++
+                                showSheet = false
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        compose.onNode(hasSetTextAction()).performTextInput("주간 릴리스 검토")
+        compose.onNodeWithText("참여 봇 선택 (2명 선택됨 · 최소 2명)").assertIsDisplayed()
+        compose.onNodeWithTag("nara-reconnection-note").assertDoesNotExist()
+
+        compose.runOnIdle {
+            authExpired = true
+            bots = emptyList<BotSummary>().toImmutableList()
+        }
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("nara-part-sheet").assertIsDisplayed()
+        compose.onNodeWithTag("nara-reconnection-note").assertIsDisplayed()
+        compose.onNodeWithText("주간 릴리스 검토").assertIsDisplayed()
+        compose.onNodeWithText("참여 봇 선택 (2명 선택됨 · 최소 2명)").assertIsDisplayed()
+        compose.onNode(hasText("그룹 대화 만들기") and hasClickAction()).assertIsNotEnabled()
+        assertEquals(0, createClicks)
+
+        compose.onNodeWithText("다시 연결").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        assertEquals(1, reconnectClicks)
+        compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
+
+        compose.runOnIdle {
+            authExpired = false
+            bots = initialBots
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
+    }
+
+    @Test
+    fun projectAddSheetPreservesDraftShowsReconnectAndHidesSubmitWhenAuthExpires() {
+        val snapshot = DeskSnapshot(
+            serverVersion = "1",
+            generatedAt = "",
+            estop = EstopState(false),
+            bots = emptyList(),
+            approvals = emptyList(),
+            rooms = emptyList(),
+            boardCards = emptyList(),
+            notifications = emptyList(),
+            evidence = emptyList(),
+            orchestratorSessionId = null,
+            projects = emptyList(),
+        )
+        val workspace = WorkspaceViewModel(StubWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+        var authExpired by mutableStateOf(false)
+        var online by mutableStateOf(true)
+        var reconnectClicks = 0
+        val visibilityEvents = mutableListOf<Boolean>()
+        val controller = NaraSheetController()
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost(controller) {
+                    WorkspaceScreen(
+                        host = host,
+                        snapshot = snapshot,
+                        splitProjects = false,
+                        selected = null,
+                        onSelectProject = {},
+                        online = online,
+                        scope = host.scope,
+                        workspace = workspace,
+                        onRefresh = {},
+                        onSearch = {},
+                        onRequest = {},
+                        onSession = { _, _ -> },
+                        onEvidence = {},
+                        onModels = { Result.success(emptyList()) },
+                        onBack = {},
+                        onOpenDrawer = {},
+                        onAllWork = {},
+                        lastReadEpochMs = 0L,
+                        authExpired = authExpired,
+                        onReconnect = { reconnectClicks++ },
+                        onFormVisibilityChange = { visibilityEvents += it },
+                    )
+                }
+            }
+        }
+
+        compose.onNodeWithText("필터 및 작업").performClick()
+        compose.onNodeWithText("프로젝트 추가").performClick()
+        compose.waitForIdle()
+        assertEquals(true, visibilityEvents.lastOrNull())
+
+        compose.onNodeWithTag("empty-project-name-input").performTextInput("내 앱")
+        compose.onNodeWithTag("local-project-path-input").performTextInput("/tmp/my-app")
+        compose.onNodeWithTag("local-project-submit").assertIsEnabled()
+
+        compose.runOnIdle {
+            authExpired = true
+            online = false
+        }
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("nara-part-sheet").assertIsDisplayed()
+        compose.onNodeWithTag("nara-reconnection-note").assertIsDisplayed()
+        compose.onNodeWithText("내 앱").assertIsDisplayed()
+        compose.onNodeWithText("/tmp/my-app").assertIsDisplayed()
+        compose.onNodeWithTag("local-project-submit").assertIsNotEnabled()
+
+        compose.onNodeWithText("다시 연결").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        assertEquals(1, reconnectClicks)
+        assertEquals(false, visibilityEvents.lastOrNull())
+        compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
     }
 
     @Test

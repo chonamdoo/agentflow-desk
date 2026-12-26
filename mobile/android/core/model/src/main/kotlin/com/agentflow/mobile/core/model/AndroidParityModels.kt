@@ -239,6 +239,7 @@ sealed interface BotDashboardSnapshot {
     val starterQuestions: List<BotDashboardStarterQuestion>
     val confirmedVersion: Long
     val codingComplete: Boolean
+    val decisionsVersion: String?
 
     @Immutable
     data class Deleted(
@@ -248,6 +249,7 @@ sealed interface BotDashboardSnapshot {
         override val codingComplete: Boolean,
         val deletedAt: Long,
         val canRestore: Boolean,
+        override val decisionsVersion: String? = null,
     ) : BotDashboardSnapshot
 
     @Immutable
@@ -271,7 +273,7 @@ sealed interface BotDashboardSnapshot {
         val freshness: BotDashboardFreshness,
         val stale: Boolean,
         val completionTruth: String,
-        val decisionsVersion: String? = null,
+        override val decisionsVersion: String? = null,
     ) : BotDashboardSnapshot
 }
 

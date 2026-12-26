@@ -83,6 +83,8 @@ fun BotParitySection(
     onToggleChecklistItem: (String, Boolean, String?) -> Unit,
     onSelectChecklistBlock: (String) -> Unit = {},
     onConfirmDecision: (BotDashboardDecisionItem) -> Unit = {},
+    onRefreshMemory: () -> Unit = {},
+    onAdoptLatestMemoryRev: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var selectedTab by rememberSaveable(state.botId) { mutableStateOf(BotParityTab.DASHBOARD) }
@@ -181,11 +183,14 @@ fun BotParitySection(
         state.memoryDraft?.let { draft ->
             BotMemoryEditorDialog(
                 draft = draft,
+                latestNote = draft.noteId?.let { id -> state.memoryNotes.firstOrNull { it.noteId == id } },
                 conflict = state.memoryConflict,
                 error = state.memoryError,
                 saving = state.mutatingMemory,
                 writable = state.writable,
                 onChange = onEditMemoryDraft,
+                onRefreshLatest = onRefreshMemory,
+                onAdoptLatestRev = onAdoptLatestMemoryRev,
                 onSave = onSaveMemoryDraft,
                 onDismiss = { onEditMemoryDraft(null) },
             )
@@ -649,19 +654,26 @@ private fun BotMemoryCard(
 @Composable
 private fun BotMemoryEditorDialog(
     draft: BotMemoryDraft,
+    latestNote: BotMemoryNote?,
     conflict: Boolean,
     error: String?,
     saving: Boolean,
     writable: Boolean,
     onChange: (BotMemoryDraft) -> Unit,
+    onRefreshLatest: () -> Unit,
+    onAdoptLatestRev: (String) -> Unit,
     onSave: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val tokens = AgentFlowTokens.colors
     AlertDialog(
         onDismissRequest = { if (!saving) onDismiss() },
         title = { Text(if (draft.noteId == null) "기억 추가" else "기억 수정") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            ) {
                 OutlinedTextField(
                     value = draft.title,
                     onValueChange = { onChange(draft.copy(title = it)) },
@@ -681,9 +693,43 @@ private fun BotMemoryEditorDialog(
                 if (conflict) {
                     NoticeBox(
                         "버전 충돌",
-                        "초안을 유지했습니다. 최신 버전을 확인한 뒤 다시 저장하세요.",
+                        "초안을 유지했어요. 최신 내용을 확인한 뒤 다시 저장해 주세요.",
                         tone = NoticeTone.WARN,
                     )
+                    if (latestNote != null) {
+                        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
+                            Text(
+                                "최신본 (${latestNote.status} · r${latestNote.rev}): ${latestNote.title.ifBlank { latestNote.noteId }}",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = tokens.fg,
+                            )
+                            Text(
+                                latestNote.body,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.fg2,
+                            )
+                        }
+                    } else if (draft.noteId != null) {
+                        Text(
+                            "최신 목록에서 이 기억을 찾지 못했어요.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.fg3,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                        TextButton(
+                            onClick = onRefreshLatest,
+                            enabled = !saving,
+                            modifier = Modifier.testTag("bot-memory-refresh-latest"),
+                        ) { Text("최신본 확인") }
+                        if (writable && latestNote != null && latestNote.status == "active" && latestNote.rev != draft.expectedRev) {
+                            TextButton(
+                                onClick = { onAdoptLatestRev(latestNote.noteId) },
+                                enabled = !saving,
+                                modifier = Modifier.testTag("bot-memory-adopt-rev"),
+                            ) { Text("최신 버전 반영") }
+                        }
+                    }
                 }
                 error?.takeIf { !conflict }?.let { err ->
                     NoticeBox("저장 실패", err, tone = NoticeTone.DANGER)

@@ -32,6 +32,7 @@ public struct ProjectSessionView: View {
     private let workItemsSheetScopeKey: String?
     private let workItemsIsExpired: Bool
     private let workItemsRepository: (any SessionWorkItemsRepository)?
+    private let swarmBatchRepository: (any SwarmBatchRepository)?
     private let projectsStore: ProjectsStore?
     private let connectionStore: ConnectionStore?
     private let recallClient: (any ConversationRecallClientProtocol)?
@@ -56,6 +57,7 @@ public struct ProjectSessionView: View {
         workItemsSheetScopeKey: String? = nil,
         workItemsIsExpired: Bool = false,
         workItemsRepository: (any SessionWorkItemsRepository)? = nil,
+        swarmBatchRepository: (any SwarmBatchRepository)? = nil,
         projectsStore: ProjectsStore? = nil,
         connectionStore: ConnectionStore? = nil,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
@@ -78,6 +80,7 @@ public struct ProjectSessionView: View {
         self.workItemsSheetScopeKey = workItemsSheetScopeKey
         self.workItemsIsExpired = workItemsIsExpired
         self.workItemsRepository = workItemsRepository
+        self.swarmBatchRepository = swarmBatchRepository
         self.projectsStore = projectsStore
         self.connectionStore = connectionStore
         self.recallClient = recallClient
@@ -307,6 +310,24 @@ public struct ProjectSessionView: View {
                     )
                 }
 
+                if session?.role == "pm",
+                   let resolvedProjectId = sessionProjectId,
+                   !resolvedProjectId.isEmpty,
+                   let swarmBatchRepository {
+                    SwarmPlanSection(
+                        projectId: resolvedProjectId,
+                        authContextKey: workItemsAuthContextKey,
+                        canMutate: SwarmPlanViewModel.canMutate(
+                            scope: sessionScope,
+                            estopActive: estopActive,
+                            hostMode: hostMode,
+                            isOffline: disconnected
+                        ),
+                        refreshTrigger: workItemsRefreshToken,
+                        repository: swarmBatchRepository
+                    )
+                }
+
                 if state.activeTodoPlan != nil || !state.reportedTodoLists.isEmpty || !state.observedSubagents.isEmpty {
                     let connectionAllowsControl = connectionStore.map {
                         $0.state.activeProfile != nil && !$0.state.requiresRepair
@@ -396,6 +417,7 @@ public struct ProjectSessionView: View {
         }
         .scrollDismissesKeyboard(.immediately)
         .screenBackground(palette)
+        .modifier(ReadFinishedAnswers(moment: .session(hostId: hostId, sessionId: sessionId, state: state)))
         .navigationTitle(resolvedTitle)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)

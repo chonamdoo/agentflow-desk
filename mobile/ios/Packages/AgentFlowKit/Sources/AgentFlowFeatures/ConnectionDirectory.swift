@@ -34,14 +34,14 @@ struct DirectoryScope: Hashable {
     }
 }
 
-struct HostDraftScope: Hashable {
-    let profile: String?
-    let host: URL?
-    let environment: String?
-    let generation: UInt64
-    let attempt: UInt64
+public struct HostDraftScope: Hashable {
+    public let profile: String?
+    public let host: URL?
+    public let environment: String?
+    public let generation: UInt64
+    public let attempt: UInt64
 
-    init(_ state: ConnectionState) {
+    public init(_ state: ConnectionState) {
         profile = state.activeProfile?.id
         host = state.activeProfile?.baseURL
         environment = state.activeProfile?.environmentId

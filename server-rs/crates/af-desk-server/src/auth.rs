@@ -1268,7 +1268,9 @@ pub fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
                 path,
                 "/api/auth/ws-ticket" | "/api/auth/sign-out" | "/api/auth/pair/exchange"
             )
-            || (*method == Method::DELETE && path == "/api/mobile/devices/current");
+            || (*method == Method::DELETE && path == "/api/mobile/devices/current")
+            || (matches!(*method, Method::POST | Method::DELETE)
+                && path == "/api/mobile/push-token");
         return !readonly_action;
     }
     scope != "mobile:standard" && scope != "mobile:readonly"
@@ -2715,6 +2717,44 @@ mod cds_denied_path_tests {
         assert!(matches!(
             decide(Method::GET, "/ws/pty", "owner-token"),
             AuthDecision::Allow { .. }
+        ));
+    }
+
+    #[test]
+    fn mobile_readonly_allows_exact_push_token_toggle_and_keeps_diff_denied() {
+        for method in [Method::POST, Method::DELETE] {
+            for scope in ["mobile:readonly", "mobile:standard"] {
+                assert!(
+                    !is_cds_denied_path(&method, "/api/mobile/push-token", scope),
+                    "{scope} must allow {method} /api/mobile/push-token"
+                );
+            }
+            assert!(is_cds_denied_path(
+                &method,
+                "/api/mobile/push-token",
+                "qa:node"
+            ));
+            for path in [
+                "/api/mobile/push-token/",
+                "/api/mobile/push-token/other",
+                "/api/mobile/push-token%2Fother",
+                "/api/mobile/push-token%252Fother",
+            ] {
+                assert!(
+                    is_cds_denied_path(&method, path, "mobile:readonly"),
+                    "mobile:readonly must deny {method} {path}"
+                );
+            }
+        }
+        assert!(is_cds_denied_path(
+            &Method::PUT,
+            "/api/mobile/push-token",
+            "mobile:readonly"
+        ));
+        assert!(is_cds_denied_path(
+            &Method::POST,
+            "/api/sessions/sess-1/diff",
+            "mobile:readonly"
         ));
     }
 }

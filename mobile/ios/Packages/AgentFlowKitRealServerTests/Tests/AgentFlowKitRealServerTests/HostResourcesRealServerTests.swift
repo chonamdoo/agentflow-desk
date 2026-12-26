@@ -85,7 +85,7 @@ final class HostResourcesRealServerTests: XCTestCase {
     func testRevokedDeviceTriggers401WhilePreservingDraftScopeAndWorkItemEvidenceDraft() async throws {
         try await LiveDesk.run { desk in
             let phone = try await desk.pair(.standard)
-            let workItemsRepo = WorkspaceClient(api: phone.api, profiles: phone.profiles).workItemsRepository()
+            let workItemsRepo = WorkspaceClient(api: phone.api, profiles: phone.profiles, host: phone.profile).workItemsRepository()
             let devicesRepo = LiveSurfaceRepository(
                 apiClient: phone.api,
                 profileStore: phone.profiles,
@@ -94,25 +94,64 @@ final class HostResourcesRealServerTests: XCTestCase {
             let directory = try await devicesRepo.fetchDevices()
             let currentDevice = try XCTUnwrap(directory.devices.first(where: \.isCurrent))
 
-            var conn = ConnectionState(activeProfile: phone.profile, pairedGeneration: 1)
+            var conn = ConnectionState(profiles: [phone.profile], activeProfileId: phone.profile.id)
             let scopeBefore = HostDraftScope(conn)
 
             let item = SessionWorkItem(
                 id: "wi-live-1",
                 sessionId: "sess-live-1",
+                projectId: "proj-live-1",
+                originTurnSeq: 1,
                 title: "검증 항목",
                 assignee: "ops",
-                constraint: nil,
+                dependsOn: [],
+                verbatimConstraint: nil,
                 status: .open,
-                evidenceText: nil,
+                evidenceRef: nil,
                 revision: 1,
-                createdAt: nil,
-                updatedAt: nil
+                createdAt: "2026-12-26T00:00:00Z",
+                updatedAt: "2026-12-26T00:00:00Z"
             )
+            struct StaticRepo: SessionWorkItemsRepository {
+                let items: [SessionWorkItem]
+                func fetchWorkItems(sessionId: String) async throws -> SessionWorkItemsSnapshot {
+                    SessionWorkItemsSnapshot(
+                        sessionId: sessionId,
+                        workItems: items,
+                        completionAuthority: "run.done",
+                        isRunDoneTruth: false
+                    )
+                }
+                func createWorkItem(sessionId: String, input: SessionWorkItemCreateInput) async throws -> SessionWorkItemMutationResult {
+                    throw DomainError.unauthorized
+                }
+                func transitionWorkItem(
+                    sessionId: String,
+                    workItemId: String,
+                    input: SessionWorkItemTransitionInput
+                ) async throws -> SessionWorkItemMutationResult {
+                    throw DomainError.unauthorized
+                }
+                func fetchHistory(sessionId: String, workItemId: String?) async throws -> SessionWorkItemsHistorySnapshot {
+                    SessionWorkItemsHistorySnapshot(
+                        sessionId: sessionId,
+                        workItemId: workItemId,
+                        workItem: nil,
+                        history: [],
+                        completionAuthority: "run.done",
+                        isRunDoneTruth: false
+                    )
+                }
+            }
             let vm = SessionWorkItemsViewModel()
-            await vm.load(sessionId: "sess-live-1", hostId: phone.profile.id, authContextKey: "\(phone.profile.id):1:standard:1", preserveDrafts: false, repository: nil)
-            vm.items = [item]
-            vm.setEvidenceDraft("만료 직전 작성 초안", for: item.id)
+            await vm.load(
+                sessionId: "sess-live-1",
+                hostId: phone.profile.id,
+                authContextKey: "\(phone.profile.id):1:standard:1",
+                preserveDrafts: false,
+                repository: StaticRepo(items: [item])
+            )
+            vm.setEvidenceDraft("만료 직전 작성 초안", forItemId: item.id)
 
             _ = try await desk.call("DELETE", "/api/mobile/devices/\(currentDevice.id)")
             do {
@@ -123,7 +162,7 @@ final class HostResourcesRealServerTests: XCTestCase {
             }
 
             XCTAssertEqual(HostDraftScope(conn), scopeBefore)
-            XCTAssertFalse(SessionWorkItemsSectionView.canSubmitSheetAction(canMutate: true, isExpired: conn.requiresRepair, isMutating: false))
+            XCTAssertFalse(SessionWorkItemsSectionView.canSubmitSheetAction(canMutate: true, isExpired: conn.requiresRepair, isMutating: false, hasRequiredText: true))
             await vm.load(sessionId: "sess-live-1", hostId: phone.profile.id, authContextKey: "\(phone.profile.id):1:standard:0", preserveDrafts: conn.requiresRepair, repository: nil)
             XCTAssertEqual(vm.items.count, 1)
             XCTAssertEqual(vm.evidenceDraft(for: item), "만료 직전 작성 초안")

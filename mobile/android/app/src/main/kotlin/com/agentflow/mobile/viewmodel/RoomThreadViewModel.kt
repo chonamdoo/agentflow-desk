@@ -248,6 +248,7 @@ class RoomThreadViewModel @Inject constructor(
             return
         }
         if (mutableState.value.isCreating) return
+        val expectedConnection = connection
         mutableState.value = mutableState.value.copy(isCreating = true, errorMessage = null)
         viewModelScope.launch {
             roomRepository.createRoom(
@@ -259,6 +260,7 @@ class RoomThreadViewModel @Inject constructor(
                 starterPrompt = starterPrompt,
             )
                 .onSuccess { room ->
+                    if (connection != expectedConnection) return@onSuccess
                     val switched = RoomThreadReducer.switchRoom(
                         state = mutableState.value.copy(isCreating = false),
                         roomId = room.roomId,
@@ -270,6 +272,7 @@ class RoomThreadViewModel @Inject constructor(
                     messageChannel.trySend("그룹 대화를 만들었습니다")
                 }
                 .onFailure { error ->
+                    if (connection != expectedConnection) return@onFailure
                     val msg = formatUserFacingNetworkError(error.message ?: "그룹 대화를 만들지 못했습니다")
                     mutableState.value = mutableState.value.copy(isCreating = false, errorMessage = msg)
                     messageChannel.trySend(msg)

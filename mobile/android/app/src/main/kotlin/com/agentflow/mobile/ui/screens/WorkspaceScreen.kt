@@ -21,6 +21,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -105,10 +106,13 @@ internal fun WorkspaceScreen(
     onAddProjectAf: (suspend (String) -> Result<String>)? = null,
     onCreateEmptyProject: (suspend (String, String?) -> Result<EmptyProjectOutcome>)? = null,
     lastReadEpochMs: Long,
+    authExpired: Boolean = false,
+    onReconnect: (() -> Unit)? = null,
+    onFormVisibilityChange: (Boolean) -> Unit = {},
 ) {
     val tokens = AgentFlowTokens.colors
     val canRefreshModels = MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
-    val writable = online && canRefreshModels
+    val writable = !authExpired && online && canRefreshModels
     var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
     var managing by rememberSaveable { mutableStateOf(false) }
     var showTools by rememberSaveable { mutableStateOf(false) }
@@ -645,6 +649,13 @@ internal fun WorkspaceScreen(
             }
         }
     }
+    val editorVisible = form?.let { it == ProjectForm.ADD || project != null } == true
+    LaunchedEffect(editorVisible) {
+        onFormVisibilityChange(editorVisible)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onFormVisibilityChange(false) }
+    }
     form?.let { current ->
         if (current == ProjectForm.ADD || project != null) {
             ProjectEditor(
@@ -659,9 +670,11 @@ internal fun WorkspaceScreen(
                 onClose = { show(null) },
                 submit = ::apply,
                 selectedNewChatAccounts = if (writable) selectedNewChatAccounts else emptyMap(),
+                authExpired = authExpired,
+                onReconnect = onReconnect?.let { reconnect -> { show(null); reconnect() } },
                 onLoadStarterIssues = workspace::starterIssues,
                 onRevalidateStarterIssue = workspace::revalidateStarterIssue,
-                onRefreshModels = if (canRefreshModels) {
+                onRefreshModels = if (canRefreshModels && !authExpired) {
                     { ids, names -> workspace.refreshProviderModels(host, ids, names) }
                 } else {
                     null

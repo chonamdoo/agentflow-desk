@@ -194,23 +194,62 @@ final class ExpiredSheetDraftPreservationTests: XCTestCase {
 
     @MainActor
     func testWorkItemsViewModelPreservesItemsAndEvidenceDraftsOnAuthExpiryAndClearsOnHostSwitch() async {
+        struct StaticWorkItemsRepo: SessionWorkItemsRepository {
+            let items: [SessionWorkItem]
+            func fetchWorkItems(sessionId: String) async throws -> SessionWorkItemsSnapshot {
+                SessionWorkItemsSnapshot(
+                    sessionId: sessionId,
+                    workItems: items,
+                    completionAuthority: "run.done",
+                    isRunDoneTruth: false
+                )
+            }
+            func createWorkItem(sessionId: String, input: SessionWorkItemCreateInput) async throws -> SessionWorkItemMutationResult {
+                throw DomainError.unauthorized
+            }
+            func transitionWorkItem(
+                sessionId: String,
+                workItemId: String,
+                input: SessionWorkItemTransitionInput
+            ) async throws -> SessionWorkItemMutationResult {
+                throw DomainError.unauthorized
+            }
+            func fetchHistory(sessionId: String, workItemId: String?) async throws -> SessionWorkItemsHistorySnapshot {
+                SessionWorkItemsHistorySnapshot(
+                    sessionId: sessionId,
+                    workItemId: workItemId,
+                    workItem: nil,
+                    history: [],
+                    completionAuthority: "run.done",
+                    isRunDoneTruth: false
+                )
+            }
+        }
         let item = SessionWorkItem(
             id: "wi-1",
             sessionId: "sess-1",
+            projectId: "proj-1",
+            originTurnSeq: 1,
             title: "배포 점검",
             assignee: "ops",
-            constraint: nil,
+            dependsOn: [],
+            verbatimConstraint: nil,
             status: .open,
-            evidenceText: nil,
+            evidenceRef: nil,
             revision: 1,
-            createdAt: nil,
-            updatedAt: nil
+            createdAt: "2026-12-26T00:00:00Z",
+            updatedAt: "2026-12-26T00:00:00Z"
         )
         let vm = SessionWorkItemsViewModel()
-        vm.items = [item]
-        await vm.load(sessionId: "sess-1", hostId: "h1", authContextKey: "h1:1:standard:1", preserveDrafts: false, repository: nil)
-        vm.items = [item]
-        vm.setEvidenceDraft("실측 로그 초안", for: "wi-1")
+        await vm.load(
+            sessionId: "sess-1",
+            hostId: "h1",
+            authContextKey: "h1:1:standard:1",
+            preserveDrafts: false,
+            repository: StaticWorkItemsRepo(items: [item])
+        )
+        XCTAssertEqual(vm.items.count, 1)
+        vm.setEvidenceDraft("실측 로그 초안", forItemId: "wi-1")
 
         await vm.load(sessionId: "sess-1", hostId: "h1", authContextKey: "h1:1:standard:0", preserveDrafts: true, repository: nil)
         XCTAssertEqual(vm.items.count, 1)
