@@ -269,9 +269,19 @@ interface DeviceRepository {
     suspend fun revokeCurrent(): Result<Unit>
 }
 
+data class PushQuietHours(
+    val enabled: Boolean,
+    val start: String,
+    val end: String,
+    val timezone: String,
+)
+
 interface PushRegistrationRepository {
     /** Registers an FCM token for this paired device. Returns whether the host can actually send pushes. */
-    suspend fun registerFcmToken(token: String): Result<Boolean>
+    suspend fun registerFcmToken(
+        token: String,
+        quietHours: PushQuietHours? = null,
+    ): Result<Boolean>
 
     suspend fun remove(): Result<Unit>
 }

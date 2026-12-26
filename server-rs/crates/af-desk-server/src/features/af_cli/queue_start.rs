@@ -577,6 +577,7 @@ mod tests {
     const FAKE_AF: &str = r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
 case "$1" in
+state-root) printf '{"resolved":"%s/state-root","source":"env"}\n' "$(pwd)" ;;
 status) cat board.json ;;
 abort) if [ -f stall-abort ]; then echo > stalled; exec sleep 30; fi ;;
 start) printf '%s\n' "$*" >> calls; if [ -f stall-start ]; then exec sleep 30; fi; cat stderr >&2; exit "$(cat code)" ;;

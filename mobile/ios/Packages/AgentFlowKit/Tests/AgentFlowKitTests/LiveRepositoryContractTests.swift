@@ -1198,12 +1198,13 @@ final class LiveRepositoryContractTests: XCTestCase {
 
         let hostB = RemoteHostProfile(
             id: "host-b",
-            name: "Mac-B",
+            label: "Mac-B",
             baseURL: URL(string: "https://desk-b.ts.net")!,
             environmentId: "env-2",
             scope: .standard
         )
-        var stateB = ConnectionState(activeProfile: hostB, pairedGeneration: 1)
+        var stateB = ConnectionState(profiles: [hostB], activeProfileId: hostB.id)
+        stateB = ConnectionReducer().reduce(state: stateB, intent: .pairingSucceeded(hostB, attemptId: stateB.pairingAttemptId)).state
         let hostBExp = expectation(description: "host switch sync")
         coordinator.sync(
             connectionState: stateB,
@@ -1215,7 +1216,7 @@ final class LiveRepositoryContractTests: XCTestCase {
         XCTAssertEqual(repo.calls().count, 5)
         XCTAssertEqual(coordinator.lastSentKey?.profileId, "host-b")
 
-        stateB.pairedGeneration = 2
+        stateB = ConnectionReducer().reduce(state: stateB, intent: .pairingSucceeded(hostB, attemptId: stateB.pairingAttemptId)).state
         let repairExp = expectation(description: "re-pair generation bump sync")
         coordinator.sync(
             connectionState: stateB,
