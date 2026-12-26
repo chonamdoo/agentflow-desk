@@ -76,14 +76,26 @@ async fn server_binary(repo: &Path, explicit: Option<PathBuf>) -> Result<PathBuf
         .map(PathBuf::from)
         .unwrap_or_else(|| repo.join("server-rs/target"));
     let built = target.join("debug/af-desk-server");
-    for path in [
-        explicit,
-        env::var_os("AFDESK_SERVER_BIN").map(Into::into),
-        Some(built.clone()),
-    ]
-    .into_iter()
-    .flatten()
-    {
+    let from_env = match explicit {
+        Some(path) => Some(path),
+        None => match crate::test_binaries::check_server_bin_for_reuse(
+            env::var_os(crate::test_binaries::SERVER_BIN_ENV).as_deref(),
+            env::var_os(crate::test_binaries::SERVER_BIN_ENV_ALIAS).as_deref(),
+            repo,
+            "debug",
+            &crate::test_binaries::ServerBinFeatures::Plain,
+        )
+        .map_err(std::io::Error::other)?
+        {
+            crate::test_binaries::ServerBinCheck::Reuse(path) => Some(path),
+            crate::test_binaries::ServerBinCheck::Missing => None,
+            crate::test_binaries::ServerBinCheck::Fallback { reason, .. } => {
+                eprintln!("warning: {reason}; falling back to built server binary");
+                None
+            }
+        },
+    };
+    for path in [from_env, Some(built.clone())].into_iter().flatten() {
         if path
             .metadata()
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)

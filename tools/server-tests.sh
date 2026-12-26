@@ -228,6 +228,8 @@ use_direct_git() {
   fi
 }
 
+SERVER_BIN_META_SCHEMA=1
+GIVEN_SERVER_BIN=""
 MEMORY_DISK=""
 MEMORY_POINT=""
 MEMORY_ROOT=""
@@ -701,11 +703,134 @@ export_test_bins() {
   done
 }
 
+sha256_file() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    sha256sum "$1" | awk '{print $1}'
+  fi
+}
+
+canonical_path_if_exists() {
+  local raw="$1" target dir base hops=0
+  [ -e "$raw" ] || return 1
+  while [ -L "$raw" ]; do
+    hops=$((hops + 1))
+    [ "$hops" -le 40 ] || return 1
+    target="$(readlink "$raw")" || return 1
+    case "$target" in
+      /*) raw="$target" ;;
+      *) raw="$(dirname -- "$raw")/$target" ;;
+    esac
+  done
+  dir="$(dirname -- "$raw")"
+  base="$(basename -- "$raw")"
+  dir="$(CDPATH= cd -- "$dir" && pwd -P)" || return 1
+  printf '%s/%s\n' "$dir" "$base"
+}
+
+server_bin_paths_match() {
+  local a="$1" b="$2" ca cb
+  [ "$a" = "$b" ] && return 0
+  ca="$(canonical_path_if_exists "$a")" && cb="$(canonical_path_if_exists "$b")" && [ "$ca" = "$cb" ]
+}
+
+trim_env_value() {
+  local val="$1"
+  val="${val#"${val%%[![:space:]]*}"}"
+  val="${val%"${val##*[![:space:]]}"}"
+  printf '%s' "$val"
+}
+
+resolve_server_bin_env() {
+  local primary alias
+  primary="$(trim_env_value "${AFDESK_SERVER_BIN:-}")"
+  alias="$(trim_env_value "${AF_DESK_SERVER_BIN:-}")"
+  GIVEN_SERVER_BIN=""
+  if [ -n "$primary" ] && [ -n "$alias" ]; then
+    server_bin_paths_match "$primary" "$alias" \
+      || die "AFDESK_SERVER_BIN ($primary) and AF_DESK_SERVER_BIN ($alias) mismatch"
+    GIVEN_SERVER_BIN="$primary"
+  elif [ -n "$primary" ]; then
+    GIVEN_SERVER_BIN="$primary"
+  elif [ -n "$alias" ]; then
+    GIVEN_SERVER_BIN="$alias"
+  fi
+}
+
+current_cargo_lock_sha256() {
+  if [ -f "$REPO_ROOT/server-rs/Cargo.lock" ]; then
+    sha256_file "$REPO_ROOT/server-rs/Cargo.lock"
+  else
+    printf ''
+  fi
+}
+
+current_rustc_version() {
+  local rustc_bin="${RUSTC:-rustc}"
+  "$rustc_bin" --version 2>/dev/null | sed -n '1p' || printf ''
+}
+
+features_to_json() {
+  if [ "$#" -eq 0 ]; then
+    printf '[]'
+  else
+    printf '%s\n' "$@" | jq -R . | jq -sc 'map(select(length > 0)) | sort | unique'
+  fi
+}
+
+write_server_bin_meta() {
+  local bin="$1" profile="$2" lock_sha rustc_ver features_json
+  shift 2
+  lock_sha="$(current_cargo_lock_sha256)"
+  rustc_ver="$(current_rustc_version)"
+  features_json="$(features_to_json "$@")"
+  jq -cn \
+    --argjson schemaVersion "$SERVER_BIN_META_SCHEMA" \
+    --arg worktreeTree "$TREE_HASH" \
+    --arg cargoLockSha256 "$lock_sha" \
+    --arg rustcVersion "$rustc_ver" \
+    --arg profile "$profile" \
+    --argjson features "$features_json" \
+    '{
+      schemaVersion: $schemaVersion,
+      worktreeTree: $worktreeTree,
+      cargoLockSha256: $cargoLockSha256,
+      rustcVersion: $rustcVersion,
+      profile: $profile,
+      features: $features
+    }' > "$bin.meta.json" || return 1
+}
+
+validate_server_bin_meta() {
+  local bin="$1" want_profile="$2" meta="$1.meta.json" lock_sha rustc_ver features_json
+  shift 2
+  [ -f "$meta" ] || return 0
+  lock_sha="$(current_cargo_lock_sha256)"
+  rustc_ver="$(current_rustc_version)"
+  features_json="$(features_to_json "$@")"
+  jq -e \
+    --argjson wantSchema "$SERVER_BIN_META_SCHEMA" \
+    --arg wantTree "$TREE_HASH" \
+    --arg wantLock "$lock_sha" \
+    --arg wantRustc "$rustc_ver" \
+    --arg wantProfile "$want_profile" \
+    --argjson wantFeatures "$features_json" \
+    '
+      .schemaVersion == $wantSchema
+      and .worktreeTree == $wantTree
+      and ($wantLock == "" or .cargoLockSha256 == $wantLock)
+      and ($wantRustc == "" or .rustcVersion == $wantRustc)
+      and .profile == $wantProfile
+      and ((.features // null) | type == "array")
+      and ((.features | map(select(type == "string" and length > 0)) | sort | unique) == $wantFeatures)
+    ' "$meta" > /dev/null 2>&1
+}
+
 use_plain_server_bin() {
-  local given="${AFDESK_SERVER_BIN:-${AF_DESK_SERVER_BIN:-}}"
-  if [ -n "$given" ]; then
-    export AFDESK_SERVER_BIN="${AFDESK_SERVER_BIN:-$given}"
-    export AF_DESK_SERVER_BIN="${AF_DESK_SERVER_BIN:-$given}"
+  if [ "$STATE_plain" = given ] && [ -n "$GIVEN_SERVER_BIN" ]; then
+    export AFDESK_SERVER_BIN="$GIVEN_SERVER_BIN"
+    export AF_DESK_SERVER_BIN="$GIVEN_SERVER_BIN"
   elif [ "$STATE_plain" = ok ]; then
     export AFDESK_SERVER_BIN="$WORK_DIR/$SERVER_PKG"
     export AF_DESK_SERVER_BIN="$WORK_DIR/$SERVER_PKG"
@@ -762,6 +887,8 @@ job_prepare() {
 job_plain() {
   build_bin "$SERVER_PKG" "$SERVER_PKG" --target-dir "$PLAIN_TARGET_DIR" \
     || { echo "FAIL: 기능 없는 $SERVER_PKG 실행 파일을 준비하지 못했습니다." >&2; return 1; }
+  write_server_bin_meta "$WORK_DIR/$SERVER_PKG" debug \
+    || { echo "FAIL: 기능 없는 $SERVER_PKG 메타데이터를 쓰지 못했습니다." >&2; return 1; }
   run_once "$WORK_DIR/$SERVER_PKG"
 }
 
@@ -1187,6 +1314,7 @@ prune_nested_fixture_artifacts() (
 run_all() {
   local job state busy group status=0 report="$TARGET_DIR/nextest" index=0
   local run_start="$SECONDS" init_dur report_start
+  resolve_server_bin_env
   resolve_threads
   unset AFDESK_TEST_BINARIES AFDESK_TEST_BINARIES_TREE
   TREE_HASH="$(work_tree_hash)" && [[ "$TREE_HASH" =~ $HASH_PATTERN ]] \
@@ -1198,11 +1326,19 @@ run_all() {
     rm -f "$report/$group/junit.xml" "$report/default/junit-$group.xml"
   done
   rm -f "$report/default/timings.tsv" "$report/default/timings.json"
+  if [ -n "$GIVEN_SERVER_BIN" ]; then
+    if validate_server_bin_meta "$GIVEN_SERVER_BIN" debug; then
+      STATE_plain=given
+    else
+      echo "경고: 미리 빌드한 $SERVER_PKG 메타데이터가 맞지 않아 다시 빌드합니다: $GIVEN_SERVER_BIN" >&2
+      GIVEN_SERVER_BIN=""
+      unset AFDESK_SERVER_BIN AF_DESK_SERVER_BIN
+    fi
+  fi
   use_memory_disk
   mkdir -m 700 "${TEST_TMP_DIR:-$WORK_DIR}/db-template"
   export AFDESK_TEST_DB_TEMPLATE_DIR="${TEST_TMP_DIR:-$WORK_DIR}/db-template"
   use_direct_git
-  [ -z "${AFDESK_SERVER_BIN:-${AF_DESK_SERVER_BIN:-}}" ] || STATE_plain=given
   init_dur=$((SECONDS - run_start))
 
   while :; do

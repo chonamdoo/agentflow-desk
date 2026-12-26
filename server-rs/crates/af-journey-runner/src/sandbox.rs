@@ -1825,17 +1825,44 @@ pub fn find_repo_root() -> Option<PathBuf> {
     Some(cur)
 }
 
+pub fn resolve_server_bin_from_env() -> Result<Option<PathBuf>, String> {
+    let primary = std::env::var_os("AFDESK_SERVER_BIN")
+        .filter(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()));
+    let alias = std::env::var_os("AF_DESK_SERVER_BIN")
+        .filter(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()));
+    match (primary, alias) {
+        (Some(a), Some(b)) => {
+            let same = a == b
+                || std::fs::canonicalize(&a)
+                    .ok()
+                    .zip(std::fs::canonicalize(&b).ok())
+                    .is_some_and(|(ca, cb)| ca == cb);
+            if same {
+                Ok(Some(PathBuf::from(a)))
+            } else {
+                Err(format!(
+                    "AFDESK_SERVER_BIN ({}) and AF_DESK_SERVER_BIN ({}) mismatch",
+                    Path::new(&a).display(),
+                    Path::new(&b).display()
+                ))
+            }
+        }
+        (Some(a), None) => Ok(Some(PathBuf::from(a))),
+        (None, Some(b)) => Ok(Some(PathBuf::from(b))),
+        (None, None) => Ok(None),
+    }
+}
+
 pub fn resolve_default_paths(
     server_ov: Option<&Path>,
     mig_ov: Option<&Path>,
 ) -> Result<RunnerPaths, String> {
     let runner_bin = std::env::current_exe().map_err(s)?;
     let name = format!("af-desk-server{}", std::env::consts::EXE_SUFFIX);
-    let env_b = std::env::var("AFDESK_SERVER_BIN").ok();
-    let env_p = env_b.as_deref().map(str::trim).filter(|v| !v.is_empty());
-    let explicit = server_ov
-        .map(Path::to_path_buf)
-        .or_else(|| env_p.map(PathBuf::from));
+    let explicit = match server_ov {
+        Some(p) => Some(p.to_path_buf()),
+        None => resolve_server_bin_from_env()?,
+    };
     let root = find_repo_root();
     let server_bin = if let Some(p) = explicit {
         p.is_file().then_some(p).ok_or("missing server binary")?
