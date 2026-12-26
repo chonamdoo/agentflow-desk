@@ -174,6 +174,10 @@ impl Fx {
     }
 
     async fn wait_session_idle(&self, session_id: &str) {
+        let _ = self.wait_session_turns_idle(session_id, 1).await;
+    }
+
+    async fn wait_session_turns_idle(&self, session_id: &str, min_turns: usize) -> Value {
         tokio::time::timeout(TIMEOUT, async {
             loop {
                 let (st, snap) = self
@@ -185,7 +189,7 @@ impl Fx {
                     .await;
                 assert_eq!(st, StatusCode::OK, "{snap}");
                 let finished = snap["turns"].as_array().is_some_and(|turns| {
-                    !turns.is_empty()
+                    turns.len() >= min_turns
                         && turns.iter().all(|t| {
                             !matches!(
                                 t["status"].as_str(),
@@ -194,13 +198,13 @@ impl Fx {
                         })
                 });
                 if snap["session"]["status"] == "idle" && finished {
-                    return;
+                    return snap;
                 }
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("{session_id}: session did not go idle"));
+        .unwrap_or_else(|_| panic!("{session_id}: session did not go idle"))
     }
 
     fn reset_calls(&self) {
@@ -848,7 +852,7 @@ async fn session_at_bot_turn_in_a_repository_runs_read_only_and_in_a_plain_folde
 }
 
 #[tokio::test]
-async fn session_at_bot_turn_with_a_deleted_session_cwd_runs_read_only() {
+async fn session_at_bot_turn_with_a_deleted_session_cwd_fails_without_spawning_until_restored() {
     let fx = Fx::start().await;
     let gone = fx.make_dir("session-gone", None);
     fx.create_project("proj-session-gone", &gone).await;
@@ -888,6 +892,32 @@ async fn session_at_bot_turn_with_a_deleted_session_cwd_runs_read_only() {
         .or_else(|| session["sessionId"].as_str())
         .expect("session id")
         .to_string();
+
+    fx.reset_calls();
+    let (st, sent) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": format!("@{bot_id} first note") })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    let first_snap = fx.wait_session_turns_idle(&sid, 1).await;
+    let first_turns = first_snap["turns"].as_array().expect("first turns");
+    assert_eq!(first_turns.len(), 1, "{first_snap}");
+    assert_eq!(first_turns[0]["status"], "completed", "{first_snap}");
+    let first_items = first_snap["items"].as_array().expect("first items");
+    assert!(!first_items.is_empty(), "{first_snap}");
+    let first_joined = fx.call_argvs().join("\n");
+    assert!(
+        first_joined.contains("You are bot-session-gone-codex"),
+        "the codex bot must have run: {first_joined}"
+    );
+    assert!(
+        !first_joined.contains(CODEX_WRITE_SANDBOX),
+        "{first_joined}"
+    );
+
     fs::remove_dir_all(&gone).expect("delete session cwd");
     fx.reset_calls();
     let (st, sent) = fx
@@ -898,13 +928,49 @@ async fn session_at_bot_turn_with_a_deleted_session_cwd_runs_read_only() {
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{sent}");
-    fx.wait_session_idle(&sid).await;
-    let joined = fx.call_argvs().join("\n");
+    let deleted_snap = fx.wait_session_turns_idle(&sid, 2).await;
+    let deleted_argvs = fx.call_argvs();
     assert!(
-        joined.contains("You are bot-session-gone-codex"),
-        "the codex bot must have run: {joined}"
+        deleted_argvs.is_empty(),
+        "deleted session cwd must not spawn a CLI: {deleted_argvs:?}"
     );
-    assert!(!joined.contains(CODEX_WRITE_SANDBOX), "{joined}");
+    let deleted_turns = deleted_snap["turns"].as_array().expect("deleted turns");
+    assert_eq!(deleted_turns.len(), 2, "{deleted_snap}");
+    assert_eq!(deleted_turns[0], first_turns[0], "{deleted_snap}");
+    assert_eq!(deleted_turns[1]["status"], "failed", "{deleted_snap}");
+    assert_eq!(
+        deleted_turns[1]["error"]["code"], "invalid_session_cwd",
+        "{deleted_snap}"
+    );
+    let deleted_items = deleted_snap["items"].as_array().expect("deleted items");
+    for item in first_items {
+        assert!(deleted_items.contains(item), "{deleted_snap}");
+    }
+
+    fs::create_dir_all(&gone).expect("recreate session cwd");
+    fx.reset_calls();
+    let (st, sent) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": format!("@{bot_id} change a file") })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    let restored_snap = fx.wait_session_turns_idle(&sid, 3).await;
+    let restored_turns = restored_snap["turns"].as_array().expect("restored turns");
+    assert_eq!(restored_turns.len(), 3, "{restored_snap}");
+    assert_eq!(restored_turns[0], first_turns[0], "{restored_snap}");
+    assert_eq!(restored_turns[2]["status"], "completed", "{restored_snap}");
+    let restored_joined = fx.call_argvs().join("\n");
+    assert!(
+        restored_joined.contains("You are bot-session-gone-codex"),
+        "the codex bot must run again after cwd is recreated: {restored_joined}"
+    );
+    assert!(
+        !restored_joined.contains(CODEX_WRITE_SANDBOX),
+        "{restored_joined}"
+    );
     fx.finish().await;
 }
 

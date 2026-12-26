@@ -27,3 +27,6 @@ pub mod settings_names;
 pub mod storage_maintenance;
 pub mod write;
 pub mod write_realtime;
+
+#[cfg(test)]
+mod project_config_tests;
