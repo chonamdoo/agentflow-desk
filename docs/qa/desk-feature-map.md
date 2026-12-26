@@ -467,7 +467,7 @@
 | 사이드바 대화 보관 | `testid:confirm-task-delete-btn` | 테스트 대화 줄 보관함 아이콘으로 "대화 보관" 창 열림. 보관 처리 중 "보관하기"와 "취소" 비활성, 창 닫기 불가 | 창 문구를 확인하고 "보관하기"를 누른다. "대화를 보관했어요" 토스트가 뜨고 창이 닫힌다. 토스트의 "보관함 열기"를 누르면 프로젝트의 보관됨 목록이 열리고 `보관 해제`로 되돌릴 수 있다. 실패하면 "대화를 보관하지 못했어요" 토스트가 뜬다. |
 | 대화 영구 삭제 | `testid:thread-delete-session`, `testid:confirm-permanent-delete-btn` | 서버가 `sessions.delete`를 줄 때만 대화 줄 오른쪽 클릭 메뉴와 대화 머리말 더 보기 메뉴에 "영구 삭제"가 보인다. 끝나지 않은 작업이 있으면 까닭을 보이고 누를 수 없다 | "영구 삭제"를 누르고 창에서 대화 제목을 확인한 뒤 확인 버튼을 누른다. "대화를 삭제했어요"가 뜨고 목록에서 사라진다. 같은 대화를 열어 둔 다른 화면에는 "다른 기기에서 이 대화가 삭제됐어요"가 뜨고 그 대화에서 나간다. 실패하면 창이 닫히지 않고 까닭이 보인다. |
 | 봇 검사 패널 내장 브라우저 | `testid:settings-browser-read-toggle`, `testid:settings-browser-interact-toggle` | 테스트 봇 선택. 전체 봇 멈춤, 보기 전용, 시작 확인 중, 그 봇 권한 저장 중이면 비활성. "페이지 조작 (매번 확인)"은 "내장 브라우저"가 꺼져 있으면 비활성 | 토글을 누른다. 켜짐과 꺼짐이 바로 바뀌고, "내장 브라우저"를 끄면 페이지 조작도 꺼진다. 저장이 거부되면 원래 표시로 돌아가고 오류 문구가 보인다. |
-| 작업 보드 패널 바닥 (컴포넌트 단독) | `testid:work-board-load-more` | 컴포넌트 단독 렌더링에서만 확인 가능. 제품 화면에는 `onLoadMore`를 넘기는 호출처가 없어 실제 앱 조작으로 도달할 수 없음. `nextCursor`와 `onLoadMore`가 모두 주어질 때만 표시. 비활성 조건 없음 | "Show more"를 누른다. `onLoadMore` 처리기가 `nextCursor` 값으로 호출된다. |
+| 작업 보드 패널 바닥 (컴포넌트 단독) | `testid:work-board-load-more` | 서버 `#2581` (`GET /api/bots/board?view=snapshot` · `nextCursor`) 대기 중. `routes/bots.tsx:2809` (`bots-board-dialog`)는 `WorkBoardPanel`을 렌더하지만 `onLoadMore`를 넘기지 않아 실제 앱 조작으로 도달할 수 없음. `nextCursor`와 `onLoadMore`가 모두 주어질 때만 표시. 비활성 조건 없음 | "Show more"를 누른다. `onLoadMore` 처리기가 `nextCursor` 값으로 호출된다. |
 | 설정 AgentFlow 상태 뿌리 | `testid:af-state-root` | 읽기 전용 표시 칸 | 입력하지 않고 값만 확인한다. 상태 뿌리나 호스트 상태 뿌리 경로가 보이고, 둘 다 없으면 "설정되지 않음"이 보인다. |
 | 설정 내비게이션 작업 공간 | `testid:settings-nav-dev-config` | 설정 왼쪽 내비게이션 표시 | "프로바이더별 개발 설정"을 누른다. `/agents` 화면으로 이동한다. |
 
