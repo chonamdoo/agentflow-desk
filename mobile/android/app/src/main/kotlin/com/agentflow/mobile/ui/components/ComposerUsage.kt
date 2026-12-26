@@ -26,6 +26,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -96,8 +97,12 @@ internal fun ComposerContextButton(
     val colors = AgentFlowTokens.colors
     var expanded by remember(state) { mutableStateOf(false) }
     val compactionPolicyRevision = LocalCompactionPolicyAction.current?.revision ?: 0L
+    var lastSyncedRevision by remember(state) { mutableLongStateOf(compactionPolicyRevision) }
     LaunchedEffect(state, expanded, compactionPolicyRevision) {
-        if (expanded || compactionPolicyRevision > 0L) state.refresh(source.read)
+        if (expanded || compactionPolicyRevision != lastSyncedRevision) {
+            state.refresh(source.read)
+            lastSyncedRevision = compactionPolicyRevision
+        }
     }
     val reading = state.reading ?: return
     val current = reading.usage

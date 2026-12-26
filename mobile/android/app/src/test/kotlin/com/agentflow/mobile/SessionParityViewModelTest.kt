@@ -9,6 +9,7 @@ import com.agentflow.mobile.core.model.ToolApprovalRiskLevel
 import com.agentflow.mobile.domain.repository.ParityFailureException
 import com.agentflow.mobile.domain.repository.SessionParityRepository
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -187,5 +188,32 @@ class SessionParityViewModelTest {
         advanceUntilIdle()
         assertNull(vm.state.value.answerMenuNotice)
         assertEquals("클립보드 오류", vm.state.value.answerMenuError)
+    }
+
+    @Test
+    fun exportSessionJsonRethrowsCancellationExceptionWithoutSettingError() = runTest {
+        val repo = object : SessionParityRepository {
+            override suspend fun compactSession(host: HostProfile, sessionId: String): Result<SessionCompactReceipt> =
+                Result.success(SessionCompactReceipt(true, 1L, sessionId, "t1", null, null, "idle"))
+            override suspend fun listToolApprovals(host: HostProfile, sessionId: String, status: String?): Result<List<SessionToolApproval>> =
+                Result.success(emptyList())
+            override suspend fun decideToolApproval(host: HostProfile, sessionId: String, approvalId: String, decision: String, actionHash: String, reason: String?, nowEpochMs: Long): Result<SessionToolApproval> =
+                Result.success(approval(approvalId).copy(status = "approved", decision = decision))
+            override suspend fun respondToQuestion(host: HostProfile, sessionId: String, requestId: String, answers: Map<String, List<String>>): Result<Unit> =
+                error("Unexpected respondToQuestion")
+            override suspend fun exportSessionJson(host: HostProfile, sessionId: String): Result<String> =
+                Result.success("""{"schemaVersion":1}""")
+        }
+        val vm = SessionParityViewModel(repo)
+        vm.bind(host, "s1")
+        advanceUntilIdle()
+
+        vm.exportSessionJson {
+            throw CancellationException("cancelled")
+        }
+        advanceUntilIdle()
+        assertFalse(vm.state.value.exportingSession)
+        assertNull(vm.state.value.answerMenuNotice)
+        assertNull(vm.state.value.answerMenuError)
     }
 }

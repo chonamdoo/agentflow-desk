@@ -20,6 +20,7 @@ import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.collections.immutable.toImmutableSet
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -207,17 +208,18 @@ class SessionParityViewModel @Inject constructor(
                 repository.exportSessionJson(host, sessionId)
                     .onSuccess { jsonText ->
                         if (isCurrent(expectedGen, host, sessionId)) {
-                            runCatching { onExported(jsonText) }
-                                .onSuccess {
-                                    if (isCurrent(expectedGen, host, sessionId)) {
-                                        _state.update { it.copy(answerMenuNotice = "대화 JSON을 복사했어요.") }
-                                    }
+                            try {
+                                onExported(jsonText)
+                                if (isCurrent(expectedGen, host, sessionId)) {
+                                    _state.update { it.copy(answerMenuNotice = "대화 JSON을 복사했어요.") }
                                 }
-                                .onFailure { copyErr ->
-                                    if (isCurrent(expectedGen, host, sessionId)) {
-                                        _state.update { it.copy(answerMenuError = copyErr.message ?: "대화 JSON을 복사하지 못했어요.") }
-                                    }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (copyErr: Throwable) {
+                                if (isCurrent(expectedGen, host, sessionId)) {
+                                    _state.update { it.copy(answerMenuError = copyErr.message ?: "대화 JSON을 복사하지 못했어요.") }
                                 }
+                            }
                         }
                     }
                     .onFailure { err ->

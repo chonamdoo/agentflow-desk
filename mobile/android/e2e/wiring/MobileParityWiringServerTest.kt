@@ -54,14 +54,28 @@ class MobileParityWiringServerTest : WiringServerCase() {
 
     @Test
     fun compactionPolicySaveRefreshesUsageSheetAndExportAndGlobalApprovalsWorkAgainstRealServer() {
-        val (_, sessionId) = createLocalProjectAndSession("parity-compaction")
+        val (projectId, sessionId) = createLocalProjectAndSession("parity-compaction")
         val standard = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
-        val readonly = Device(pairedToken(MobileScope.MOBILE_READONLY), MobileScope.MOBILE_READONLY.wire)
+        val readonlyToken = pairedToken(MobileScope.MOBILE_READONLY)
+        val readonly = Device(readonlyToken, MobileScope.MOBILE_READONLY.wire)
+        val readonlyServerBypass = Device(readonlyToken, MobileScope.MOBILE_STANDARD.wire)
 
         val readonlyErr = runBlocking {
             readonly.parity.updateCompactionPolicy(readonly.host, sessionId, "custom", 68)
         }.exceptionOrNull() as ParityFailureException
         assertEquals("readonly_forbidden", readonlyErr.code)
+
+        val readonlyTellPmClientErr = runBlocking {
+            readonly.parity.tellPm(readonly.host, projectId, "읽기전용 PM 전달")
+        }.exceptionOrNull() as ParityFailureException
+        assertEquals("readonly_forbidden", readonlyTellPmClientErr.code)
+        assertEquals(403, readonlyTellPmClientErr.httpStatus)
+
+        val readonlyTellPmServerErr = runBlocking {
+            readonlyServerBypass.parity.tellPm(readonlyServerBypass.host, projectId, "읽기전용 서버 PM 전달")
+        }.exceptionOrNull() as ParityFailureException
+        assertEquals(403, readonlyTellPmServerErr.httpStatus)
+        assertFalse(readonlyTellPmServerErr.code == "readonly_forbidden")
 
         val vm = SessionParityViewModel(standard.parity)
         vm.bind(standard.host, sessionId)

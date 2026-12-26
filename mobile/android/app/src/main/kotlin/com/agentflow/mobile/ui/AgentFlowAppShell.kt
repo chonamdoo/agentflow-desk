@@ -1547,6 +1547,7 @@ fun AgentFlowAppShell(
                         onSendMessage = { roomThreadViewModel.sendMessage() },
                         onCheckExecution = if (homeState.isHostOffline) null else roomThreadViewModel::checkExecution,
                         onRetryDelivery = roomThreadViewModel::retryDelivery,
+                        onResumeDelivery = roomThreadViewModel::resumeDelivery,
                         onDiscardDelivery = roomThreadViewModel::discardDelivery,
                         onSelectSendMode = roomThreadViewModel::selectSendMode,
                         onSelectReplyTarget = roomThreadViewModel::selectReplyTarget,

@@ -261,7 +261,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
         assertEquals(0, resumeCalls)
         assertTrue(vm.state.value.heldExecutions["cid-1"] is HeldExecutionState.Resumable)
 
-        vm.retryDelivery(pending)
+        vm.resumeDelivery(pending, "tok-1")
         runCurrent()
         assertEquals(1, retryCalls)
         assertEquals(1, resumeCalls)
@@ -272,10 +272,109 @@ class RoomOwnerCardsViewModelAndReducerTest {
         runCurrent()
         assertEquals(2, retryCalls)
         assertEquals(1, resumeCalls)
-        vm.retryDelivery(pending)
+        vm.resumeDelivery(pending, "tok-1")
         runCurrent()
         assertEquals(2, resumeCalls)
         assertEquals(null, vm.state.value.pending)
+    }
+
+    @Test
+    fun retryDeliveryNeverResumesWithoutExplicitMatchingToken() = runTest(mainDispatcher) {
+        val room = RoomSummary(
+            roomId = "r-race",
+            name = "Race Guard",
+            mode = "coordinator",
+            memberCount = 2,
+            turnSeq = 1,
+            maxHops = 6,
+            chainStatus = "idle",
+            state = "IDLE",
+        )
+        val pending = com.agentflow.mobile.domain.repository.PendingRoomDelivery("cid-race")
+        var retryCalls = 0
+        var resumeCalls = 0
+        val repo = object : TestRoomRepository {
+            override suspend fun getRoom(roomId: String): Result<RoomSummary> = Result.success(room)
+            override suspend fun openThread(roomId: String): Result<com.agentflow.mobile.domain.repository.RoomThreadSnapshot> =
+                Result.success(
+                    com.agentflow.mobile.domain.repository.RoomThreadSnapshot(
+                        room = room,
+                        context = RoomDeliveryContext("r-race", "b".repeat(64), "r-race"),
+                        pending = pending,
+                    ),
+                )
+
+            override suspend fun retry(
+                context: RoomDeliveryContext,
+                pending: com.agentflow.mobile.domain.repository.PendingRoomDelivery,
+            ): Result<RoomSendResult> {
+                retryCalls += 1
+                return Result.failure(
+                    com.agentflow.mobile.domain.repository.RoomDeliveryDeferred(
+                        pending = pending,
+                        cause = IllegalStateException("resumable"),
+                        resumableToken = "tok-race",
+                        message = "resumable",
+                    ),
+                )
+            }
+
+            override suspend fun resumePendingDelivery(
+                context: RoomDeliveryContext,
+                pending: com.agentflow.mobile.domain.repository.PendingRoomDelivery,
+                resumeToken: String,
+            ): Result<RoomSendResult> {
+                resumeCalls += 1
+                assertEquals("tok-race", resumeToken)
+                return Result.failure(
+                    com.agentflow.mobile.domain.repository.RoomDeliveryDeferred(
+                        pending = pending,
+                        cause = IllegalStateException("expired"),
+                        message = "expired",
+                    ),
+                )
+            }
+
+            override suspend fun listRooms() = Result.success(listOf(room))
+            override suspend fun createRoom(name: String, botIds: List<String>, mode: String, maxHops: Int?, coordinatorBotId: String?, starterPrompt: String?) = error("createRoom")
+            override suspend fun updateRoom(roomId: String, name: String?, botIds: List<String>?, mode: String?, maxHops: Int?, coordinatorBotId: String?) = error("updateRoom")
+            override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission) = error("submit")
+            override suspend fun stopRoom(roomId: String, reason: String?) = error("stopRoom")
+            override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+        }
+        val vm = RoomThreadViewModel(repo)
+        vm.openRoom("r-race")
+        runCurrent()
+
+        vm.retryDelivery(pending)
+        runCurrent()
+        assertEquals(1, retryCalls)
+        assertEquals(0, resumeCalls)
+        assertEquals(
+            "tok-race",
+            (vm.state.value.heldExecutions["cid-race"] as? HeldExecutionState.Resumable)?.token,
+        )
+
+        vm.retryDelivery(pending)
+        runCurrent()
+        assertEquals(2, retryCalls)
+        assertEquals(0, resumeCalls)
+
+        vm.resumeDelivery(pending, "tok-mismatch")
+        runCurrent()
+        assertEquals(2, retryCalls)
+        assertEquals(0, resumeCalls)
+
+        vm.resumeDelivery(pending, "tok-race")
+        runCurrent()
+        assertEquals(2, retryCalls)
+        assertEquals(1, resumeCalls)
+        assertEquals(null, vm.state.value.heldExecutions["cid-race"])
+
+        vm.resumeDelivery(pending, "tok-race")
+        runCurrent()
+        assertEquals(2, retryCalls)
+        assertEquals(1, resumeCalls)
     }
 
     @Test

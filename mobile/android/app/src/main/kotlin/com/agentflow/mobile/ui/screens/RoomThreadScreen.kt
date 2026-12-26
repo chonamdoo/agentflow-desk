@@ -205,6 +205,7 @@ fun RoomThreadScreen(
     onSendMessage: () -> Unit,
     onCheckExecution: ((RoomDeliveryContext, String, Boolean) -> Unit)? = null,
     onRetryDelivery: (PendingRoomDelivery) -> Unit,
+    onResumeDelivery: (PendingRoomDelivery, String) -> Unit = { _, _ -> },
     onDiscardDelivery: (PendingRoomDelivery) -> Unit,
     onSelectSendMode: (RoomSendMode) -> Unit = {},
     onSelectReplyTarget: (RoomReplyTarget) -> Unit = {},
@@ -633,10 +634,16 @@ fun RoomThreadScreen(
                 tone = NoticeTone.WARN,
             )
             if (pending.canRetry && canMutate) {
-                val pendingResumable = state.heldExecutions[pending.id] is HeldExecutionState.Resumable
+                val resumableToken = (state.heldExecutions[pending.id] as? HeldExecutionState.Resumable)?.token
                 PrimaryActionButton(
-                    if (pendingResumable) "다시 실행" else "전송 상태 확인",
-                    { onRetryDelivery(pending) },
+                    if (resumableToken != null) "다시 실행" else "전송 상태 확인",
+                    {
+                        if (resumableToken != null) {
+                            onResumeDelivery(pending, resumableToken)
+                        } else {
+                            onRetryDelivery(pending)
+                        }
+                    },
                     enabled = !state.isSending,
                 )
             }

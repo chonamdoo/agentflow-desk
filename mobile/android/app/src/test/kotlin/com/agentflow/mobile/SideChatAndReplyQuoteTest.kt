@@ -517,6 +517,15 @@ class SideChatAndReplyQuoteTest {
         compose.onNodeWithText("조기 압축 주체  이 세션").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("자동 압축 임계치  65%").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("적용 출처  이 세션 직접 지정").performScrollTo().assertIsDisplayed()
+
+        val readsBeforeClose = reads
+        controller.closeSheet()
+        compose.waitForIdle()
+        assertEquals(readsBeforeClose, reads)
+
+        policyRevision += 1L
+        compose.waitForIdle()
+        assertEquals(readsBeforeClose + 1, reads)
     }
 
     @Test

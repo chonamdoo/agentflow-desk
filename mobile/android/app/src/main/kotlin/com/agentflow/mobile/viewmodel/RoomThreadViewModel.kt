@@ -348,8 +348,14 @@ class RoomThreadViewModel @Inject constructor(
 
     fun retryDelivery(record: PendingRoomDelivery) {
         if (!record.canRetry) return
-        val confirmedToken = (mutableState.value.heldExecutions[record.id] as? HeldExecutionState.Resumable)?.token
-        deliver(retry = record, confirmedResumeToken = confirmedToken, consumeText = false)
+        deliver(retry = record, confirmedResumeToken = null, consumeText = false)
+    }
+
+    fun resumeDelivery(record: PendingRoomDelivery, expectedResumeToken: String) {
+        if (!record.canRetry) return
+        val activeToken = (mutableState.value.heldExecutions[record.id] as? HeldExecutionState.Resumable)?.token
+        if (activeToken == null || activeToken != expectedResumeToken) return
+        deliver(retry = record, confirmedResumeToken = activeToken, consumeText = false)
     }
 
     private fun currentDelivery(epoch: Long, context: RoomDeliveryContext): Boolean {
