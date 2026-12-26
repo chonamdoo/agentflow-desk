@@ -12,7 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useClient } from "@/lib/api";
 import { useProviderChoices } from "@/lib/provider-choices";
-import { evaluateMcpInstallState, MCP_PROVIDER_LABELS } from "./mcp-install-state";
+import { evaluateMcpInstallState } from "./mcp-install-state";
 
 export interface BotOptionItem {
   readonly botId: string;
@@ -63,7 +63,7 @@ export function McpInstallDrawer({
   onInstalled,
 }: McpInstallDrawerProps) {
   const client = useClient();
-  const providerChoices = useProviderChoices(MCP_PROVIDER_LABELS);
+  const providerChoices = useProviderChoices({});
   const titleId = useId();
   const drawerSessionKey = entry
     ? `${entry.id}:${existingInstall?.installId ?? "new"}:${existingInstall?.updatedAt ?? 0}`
@@ -84,6 +84,7 @@ export function McpInstallDrawer({
   const [targetBotIds, setTargetBotIds] = useState<string[]>(
     () => existingInstall?.targetBotIds ?? [],
   );
+  const [syncNativeFiles, setSyncNativeFiles] = useState(true);
   const [preview, setPreview] = useState<McpMarketplacePreviewResponse | null>(null);
   const [testResult, setTestResult] = useState<McpServerTestResult | null>(null);
   const [previewTestErrored, setPreviewTestErrored] = useState(false);
@@ -101,6 +102,7 @@ export function McpInstallDrawer({
     setSecrets({});
     setPickedProviders(existingInstall?.targetProviders ?? null);
     setTargetBotIds(existingInstall?.targetBotIds ?? []);
+    setSyncNativeFiles(true);
     setPreview(null);
     setTestResult(null);
     setPreviewTestErrored(false);
@@ -250,6 +252,7 @@ export function McpInstallDrawer({
         expectedIntentHash: preview.intentHash,
         confirmedByOwner: true,
         secrets: trimmedSecrets,
+        syncNativeFiles,
         targetProviders,
         targetBotIds,
         configValues: trimmedConfig,
@@ -472,6 +475,19 @@ export function McpInstallDrawer({
                 </div>
               </div>
             ) : null}
+
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-fg2">
+              <input
+                type="checkbox"
+                data-testid="mcp-sync-native-checkbox"
+                checked={syncNativeFiles}
+                onChange={(e) => {
+                  invalidateApprovalState();
+                  setSyncNativeFiles(e.target.checked);
+                }}
+              />
+              <span>네이티브 설정 파일 동기화 (Claude / Codex / Antigravity)</span>
+            </label>
           </div>
         ) : (
           <div className="flex flex-col gap-4">

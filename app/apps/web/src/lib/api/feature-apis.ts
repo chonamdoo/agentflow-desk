@@ -431,9 +431,7 @@ export interface McpMarketplaceApi {
   installs(): Promise<McpMarketplaceInstallsResponse>;
   preview(req: McpMarketplacePreviewRequest): Promise<McpMarketplacePreviewResponse>;
   previewTest(req: McpMarketplacePreviewTestRequest): Promise<McpServerTestResult>;
-  install(
-    req: Omit<McpMarketplaceInstallRequest, "syncNativeFiles">,
-  ): Promise<{ install: McpMarketplaceInstallView }>;
+  install(req: McpMarketplaceInstallRequest): Promise<{ install: McpMarketplaceInstallView }>;
   testInstall(
     installId: string,
   ): Promise<{ install: McpMarketplaceInstallView; result: McpServerTestResult }>;

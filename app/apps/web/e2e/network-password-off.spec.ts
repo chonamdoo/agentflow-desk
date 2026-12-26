@@ -1,3 +1,5 @@
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 import { withTailscaleStub } from "./support/tailscale-stub";
@@ -70,6 +72,35 @@ test("password access stays off on a real server and nothing is sent", async ({ 
     const deleteBtn = page.getByTestId("network-password-delete-btn");
     await deleteBtn.click();
     await expect(page.getByTestId("network-password-delete-dialog")).toBeVisible();
+    if (process.env.AF_EVIDENCE_DIR) {
+      const evidenceDir = process.env.AF_EVIDENCE_DIR;
+      mkdirSync(evidenceDir, { recursive: true });
+      for (const theme of ["light", "dark"] as const) {
+        for (const width of [1440, 320]) {
+          await page.setViewportSize({ width, height: 900 });
+          await page.evaluate((t) => {
+            localStorage.setItem(
+              "codeden.theme",
+              JSON.stringify({ state: { preference: t }, version: 0 }),
+            );
+            document.documentElement.classList.toggle("dark", t === "dark");
+            document.documentElement.style.colorScheme = t;
+          }, theme);
+          await page.evaluate(() =>
+            Promise.allSettled(document.getAnimations().map((a) => a.finished)),
+          );
+          await page.waitForTimeout(150);
+          const overflow = await page.evaluate(
+            () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          );
+          expect(overflow, `overflow ${theme} ${width}`).toBeLessThanOrEqual(0);
+          await page.screenshot({
+            path: join(evidenceDir, `network-password-delete-${theme}-${width}.png`),
+          });
+        }
+      }
+      await page.setViewportSize({ width: 1280, height: 720 });
+    }
     await page.getByTestId("network-password-delete-cancel").click();
     await expect(page.getByTestId("network-password-delete-dialog")).toHaveCount(0);
     expect(sent).toEqual([]);
@@ -84,21 +115,12 @@ test("password access stays off on a real server and nothing is sent", async ({ 
       page.getByTestId("network-password-delete-confirm").click(),
     ]);
     expect(sent).toEqual(["DELETE /api/network/password"]);
-    if (deleteRes.status() === 404 || deleteRes.status() === 405) {
-      await expect(page.getByTestId("network-password-delete-error")).toContainText(
-        "이 서버에서는 지울 수 없어요",
-      );
-      await page.getByTestId("network-password-delete-cancel").click();
-      await expect(deleteBtn).toBeVisible();
-      await expect(settings).toContainText("저장된 비밀번호가 있지만 지금은 쓰이지 않아요.");
-    } else {
-      expect(deleteRes.ok(), `DELETE /api/network/password: ${deleteRes.status()}`).toBe(true);
-      await expect(deleteBtn).toHaveCount(0);
-      await expect(settings).not.toContainText("저장된 비밀번호가 있지만 지금은 쓰이지 않아요.");
-      await page.reload();
-      await expect(deleteBtn).toHaveCount(0);
-      await expect(settings).not.toContainText("저장된 비밀번호가 있지만 지금은 쓰이지 않아요.");
-    }
+    expect(deleteRes.ok(), `DELETE /api/network/password: ${deleteRes.status()}`).toBe(true);
+    await expect(deleteBtn).toHaveCount(0);
+    await expect(settings).not.toContainText("저장된 비밀번호가 있지만 지금은 쓰이지 않아요.");
+    await page.reload();
+    await expect(deleteBtn).toHaveCount(0);
+    await expect(settings).not.toContainText("저장된 비밀번호가 있지만 지금은 쓰이지 않아요.");
   } finally {
     await server.stop();
   }

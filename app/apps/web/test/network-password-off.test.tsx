@@ -106,4 +106,23 @@ describe("password access turned off", () => {
     expect(screen.queryByText("이 비밀번호는 지금 접속을 보호하지 않아요.")).toBeNull();
     expect(screen.queryByText("저장된 비밀번호가 있지만 지금은 쓰이지 않아요.")).toBeNull();
   });
+
+  it("hides password delete controls on a remote device", async () => {
+    const client = createMockClient();
+    const base = await client.network.status();
+    vi.spyOn(client.network, "status").mockResolvedValue({
+      ...base,
+      enabled: true,
+      passwordSet: true,
+      remote: true,
+    });
+    const deletePassword = vi.spyOn(client.network, "deletePassword");
+
+    renderWithClient(<NetworkSettings />, client);
+    await screen.findByTestId("network-toggle");
+    expect(screen.queryByTestId("network-password-input")).toBeNull();
+    expect(screen.queryByTestId("network-password-delete-btn")).toBeNull();
+    expect(screen.queryByTestId("network-password-delete-dialog")).toBeNull();
+    expect(deletePassword).not.toHaveBeenCalled();
+  });
 });
