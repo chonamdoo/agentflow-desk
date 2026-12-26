@@ -22,6 +22,8 @@ pub const G3_PENDING_PATH: &str = "tools/g3-settings-pending.txt";
 
 const CLASS_A_CORE_PREFIXES: &[&str] = &[
     "server-rs/crates/af-desk-db/src/",
+    "server-rs/crates/af-desk-db-core/src/",
+    "server-rs/crates/af-desk-db-usage/src/",
     "server-rs/crates/af-factory-core/src/",
     "server-rs/crates/af-protocol/src/",
     "server-rs/crates/af-redact/src/",
@@ -663,7 +665,20 @@ pub fn check_class_ab_repo_isolation(
     repo_root: &Path,
     violations: &mut Vec<Violation>,
 ) -> Result<(), String> {
-    for prefix in CLASS_A_CORE_PREFIXES {
+    let mut scan_dirs: BTreeSet<String> = CLASS_A_CORE_PREFIXES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let crates_dir = repo_root.join("server-rs/crates");
+    if let Ok(entries) = fs::read_dir(&crates_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("af-desk-db-") {
+                scan_dirs.insert(format!("server-rs/crates/{name}/src/"));
+            }
+        }
+    }
+    for prefix in &scan_dirs {
         let dir = repo_root.join(prefix);
         if !dir.is_dir() {
             continue;
@@ -699,10 +714,22 @@ pub fn check_class_ab_repo_isolation(
     Ok(())
 }
 
+fn is_desk_db_src_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("server-rs/crates/af-desk-db") else {
+        return false;
+    };
+    rest.starts_with("/src/")
+        || rest
+            .strip_prefix('-')
+            .and_then(|tail| tail.split_once("/src/"))
+            .is_some_and(|(suffix, _)| !suffix.is_empty() && !suffix.contains('/'))
+}
+
 fn is_class_a_core_path(path: &str) -> bool {
-    CLASS_A_CORE_PREFIXES
-        .iter()
-        .any(|prefix| path.starts_with(prefix))
+    (is_desk_db_src_path(path)
+        || CLASS_A_CORE_PREFIXES
+            .iter()
+            .any(|prefix| path.starts_with(prefix)))
         && path.ends_with(".rs")
 }
 

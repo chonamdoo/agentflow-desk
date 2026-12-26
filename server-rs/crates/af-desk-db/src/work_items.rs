@@ -9,7 +9,6 @@ use crate::migrate::{DbError, DeskDb};
 use crate::read::get_session_on_conn;
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 
-/// Open work-item status indicating pending work not yet started.
 pub use af_desk_db_core::{
     SessionWorkItemRecord, WORK_ITEM_STATUS_BLOCKED, WORK_ITEM_STATUS_DROPPED_BY_USER,
     WORK_ITEM_STATUS_IN_PROGRESS, WORK_ITEM_STATUS_OPEN, WORK_ITEM_STATUS_VERIFIED_DONE,

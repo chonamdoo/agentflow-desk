@@ -903,6 +903,17 @@ fn impl_item_attrs(item: &ImplItem) -> &[Attribute] {
     }
 }
 
+fn is_desk_db_src_path(rel: &str) -> bool {
+    let Some(rest) = rel.strip_prefix("server-rs/crates/af-desk-db") else {
+        return false;
+    };
+    rest.starts_with("/src/")
+        || rest
+            .strip_prefix('-')
+            .and_then(|tail| tail.split_once("/src/"))
+            .is_some_and(|(suffix, _)| !suffix.is_empty() && !suffix.contains('/'))
+}
+
 fn collect_test_only_pub_fns(files: &[ParsedRustFile], findings: &mut Vec<DeadWriteFinding>) {
     let mut all_decls = Vec::new();
     let mut prod_refs = BTreeSet::new();
@@ -910,7 +921,7 @@ fn collect_test_only_pub_fns(files: &[ParsedRustFile], findings: &mut Vec<DeadWr
 
     for file in files {
         let is_target_crate = (file.rel.starts_with("server-rs/crates/af-desk-server/src/")
-            || file.rel.starts_with("server-rs/crates/af-desk-db/src/"))
+            || is_desk_db_src_path(&file.rel))
             && !file.is_test_file;
         let mut part = AstPartitioner::new(&file.rel, is_target_crate);
         part.visit_items(&file.ast.items, file.is_test_file);
@@ -967,7 +978,7 @@ fn collect_dead_db_columns(
         part.visit_items(&file.ast.items, false);
         for (line, lit) in part.prod.string_literals {
             let expanded = expand_local_str_consts(&lit, &local_consts);
-            if file.rel.starts_with("server-rs/crates/af-desk-db/src/") {
+            if is_desk_db_src_path(&file.rel) {
                 parse_sql_schema(&expanded, &mut tables);
             }
             prod_sql_literals.push((file.rel.clone(), line, expanded));
@@ -1661,7 +1672,7 @@ fn collect_dead_setting_keys(
             continue;
         }
         if file.rel.starts_with("server-rs/crates/af-desk-server/src/")
-            || file.rel.starts_with("server-rs/crates/af-desk-db/src/")
+            || is_desk_db_src_path(&file.rel)
         {
             let mut part = AstPartitioner::new(&file.rel, false);
             part.visit_items(&file.ast.items, false);

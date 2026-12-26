@@ -31,7 +31,7 @@ pub(crate) const PERSONAL_REVOKE_URL: &str = "https://oauth2.googleapis.com/revo
 pub(crate) const CONNECTORS_RUNTIME_PATH: &str =
     "server-rs/crates/af-desk-server/src/routes_batch3/connectors_runtime.rs";
 pub(crate) const DIRECT_API_BINDING_PATH: &str =
-    "server-rs/crates/af-desk-db/src/direct_api_binding.rs";
+    "server-rs/crates/af-desk-db-usage/src/direct_api_binding.rs";
 
 pub(crate) const GOOGLEAPIS_HOST: &str = "googleapis.com";
 pub(crate) const GEMINI_IMAGE_BASE_URL: &str = "https://generativelanguage.googleapis.com";
