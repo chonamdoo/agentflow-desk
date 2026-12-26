@@ -30,11 +30,7 @@ import { useI18n } from "@/lib/i18n";
 import { useProviderChoices } from "@/lib/provider-choices";
 import { type BotOptionItem, McpInstallDrawer } from "./McpInstallDrawer";
 import { McpRemoteCatalogDialog } from "./McpRemoteCatalogDialog";
-import {
-  evaluateMcpInstallState,
-  MCP_PROVIDER_LABELS,
-  searchUsableMcpTools,
-} from "./mcp-install-state";
+import { evaluateMcpInstallState, searchUsableMcpTools } from "./mcp-install-state";
 
 type MarketplaceFilterCategory = McpMarketplaceCategory | "all" | "social";
 
@@ -157,7 +153,7 @@ export function McpMarketplaceView({
   onManageChannels,
 }: McpMarketplaceViewProps) {
   const client = useClient();
-  const providerChoices = useProviderChoices(MCP_PROVIDER_LABELS);
+  const providerChoices = useProviderChoices({});
   const queryClient = useQueryClient();
   const [category, setCategory] = useState<MarketplaceFilterCategory>("all");
   const [search, setSearch] = useState("");

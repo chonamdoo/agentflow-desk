@@ -290,7 +290,7 @@ impl ProviderAdapter for CodexAdapter {
             login_command: "codex login",
             login_args: &["login"],
             login_verification: LoginVerification::CliStatusCommand,
-            legacy_account_aliases: &[],
+            legacy_account_aliases: REGISTRATION.legacy_account_aliases,
             sdk_required: false,
         },
         instructions: InstructionPolicy {

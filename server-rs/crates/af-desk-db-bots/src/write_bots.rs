@@ -2879,6 +2879,15 @@ impl BotsDb<'_> {
     ) -> Result<(Value, Vec<String>), DbError> {
         let now = now_millis();
         let now_rfc = chrono::Utc::now().to_rfc3339();
+        self.set_estop_with_expired_approvals_at(enabled, now, &now_rfc)
+    }
+
+    fn set_estop_with_expired_approvals_at(
+        &self,
+        enabled: bool,
+        now: i64,
+        now_rfc: &str,
+    ) -> Result<(Value, Vec<String>), DbError> {
         let val = if enabled { "true" } else { "false" };
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -2917,10 +2926,10 @@ impl BotsDb<'_> {
                         "UPDATE outbound_send_approvals SET status = 'rejected' WHERE status = 'pending'",
                         [],
                     )?;
-                    (self.deps.record_stop_for_estop)(tx, &now_rfc)?;
+                    (self.deps.record_stop_for_estop)(tx, now_rfc)?;
                     (self.deps.revoke_pending_personal_actions_on_estop)(tx, now)?;
                     expired_tool_approval_ids =
-                        (self.deps.expire_pending_session_tool_approvals_on_estop)(tx, &now_rfc)?;
+                        (self.deps.expire_pending_session_tool_approvals_on_estop)(tx, now_rfc)?;
                 } else {
                     tx.execute(
                         "UPDATE bots SET state = 'active', updated_at = ?1 WHERE state = 'estopped'",
@@ -2962,6 +2971,15 @@ impl BotsDb<'_> {
     /// Toggles Desk emergency stop and monotonically increments `estop_epoch` within the same write transaction.
     pub fn set_estop(&self, enabled: bool) -> Result<Value, DbError> {
         self.set_estop_with_expired_approvals(enabled)
+            .map(|(v, _)| v)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_estop_at_for_test(&self, enabled: bool, now_ms: i64) -> Result<Value, DbError> {
+        let now_rfc = chrono::DateTime::from_timestamp_millis(now_ms)
+            .unwrap_or_else(chrono::Utc::now)
+            .to_rfc3339();
+        self.set_estop_with_expired_approvals_at(enabled, now_ms, &now_rfc)
             .map(|(v, _)| v)
     }
 

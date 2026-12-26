@@ -1,13 +1,21 @@
 import { RateLimitsResponse, type RateLimitWindow, type SubagentCost } from "@codeden/contracts";
-import { fireEvent, screen } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { AfRunBreakdownCard } from "@/components/usage/af-run-breakdown";
 import { normalizeRateLimitsResponse } from "@/components/usage/api";
+import { DailyChart } from "@/components/usage/daily-chart";
 import { nullableCostText, remainingLimit } from "@/components/usage/format";
-import { mockBreakdown } from "@/components/usage/mock-data";
+import { mockBreakdown, mockReport } from "@/components/usage/mock-data";
 import { RateLimitMeters } from "@/components/usage/rate-limits";
 import { costIsCurrent } from "@/components/usage/subagent-cost";
+import { createMockClient } from "@/lib/api/mock";
+import { snapshotKey, useSnapshot } from "@/lib/queries";
 import { renderWithClient } from "./utils";
+
+function SnapshotStatusProbe() {
+  const snapshot = useSnapshot();
+  return <span data-testid="snapshot-status">{snapshot.status}</span>;
+}
 
 describe("usage formatting", () => {
   describe("whether a subagent's cost priced what its card shows", () => {
@@ -278,5 +286,37 @@ describe("usage components", () => {
       />,
     );
     expect(screen.getByTestId("af-run-breakdown-error").textContent).toContain("HTTP 500");
+  });
+
+  it("keeps snapshot refetchable after DailyChart hover when mounted alongside useSnapshot", async () => {
+    const client = createMockClient();
+    const baseSnapshot = await client.getSnapshot();
+    const getSnapshot = vi.fn().mockResolvedValue(baseSnapshot);
+    client.getSnapshot = getSnapshot;
+    const report = mockReport({ from: "2026-11-01", to: "2026-11-07" });
+
+    const rendered = renderWithClient(
+      <>
+        <SnapshotStatusProbe />
+        <DailyChart report={report} dimension="provider" metric="tokens" />
+      </>,
+      client,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("snapshot-status").textContent).toBe("success");
+    });
+
+    const segment = screen.getAllByTestId("chart-bar-segment")[0];
+    if (!segment) throw new Error("Expected at least one chart bar segment");
+    fireEvent.mouseEnter(segment);
+    expect(screen.getByTestId("daily-chart-readout")).toBeTruthy();
+
+    getSnapshot.mockClear();
+    await rendered.queryClient.invalidateQueries({ queryKey: snapshotKey });
+    await waitFor(() => {
+      expect(getSnapshot).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.getByTestId("snapshot-status").textContent).toBe("success");
   });
 });

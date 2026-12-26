@@ -88,9 +88,12 @@ internal data class ComposerDirectoryScope(
     val skills: Boolean,
 )
 
-internal class ComposerDirectoryState(val scope: ComposerDirectoryScope) {
+internal class ComposerDirectoryState(
+    val scope: ComposerDirectoryScope,
+    initialItems: List<String> = emptyList(),
+) {
     private var activeRequest: Any? = null
-    var items by mutableStateOf<List<String>>(emptyList())
+    var items by mutableStateOf(ComposerDirectoryQuery.sanitize(initialItems, isSkill = scope.skills))
         private set
     var isLoading by mutableStateOf(false)
         private set

@@ -1369,4 +1369,70 @@ class HostFeatureRepositoriesTest {
         val repo = BotChatRepositoryImpl(hosts, api, registry)
         assertTrue(repo.stopConversation("bot-1", "conv-1").isFailure)
     }
+
+    @Test
+    fun composerDirectoryCacheClearsOnHostSwitchScopeChangeAnd401() = runTest {
+        MockWebServer().use { first ->
+            MockWebServer().use { second ->
+                val hosts = FakeHostRepository()
+                val hostA = requireNotNull(hosts.activeProfile.value).copy(
+                    id = "host-a",
+                    baseUrl = first.url("/").toString().trimEnd('/'),
+                    pairedAtEpochMs = 1_000L,
+                    scope = "mobile:standard",
+                )
+                val hostB = hostA.copy(
+                    id = "host-b",
+                    baseUrl = second.url("/").toString().trimEnd('/'),
+                    pairedAtEpochMs = 2_000L,
+                )
+                hosts.activeProfile.value = hostA
+                val registry = ActiveHostRegistry().apply {
+                    update(hostA.baseUrl, "token-a", hostA.id, hostA.pairedAtEpochMs)
+                }
+                val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+                val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+                val repo = UsageRepositoryImpl(hosts, api, registry)
+
+                first.enqueue(MockResponse().setBody("""[{"name":"skill-a","description":"A","kind":"skill"}]"""))
+                assertEquals(
+                    listOf("skill-a"),
+                    repo.composerDirectory(hostA, ComposerDirectoryTarget.Home, skills = true).getOrThrow(),
+                )
+                assertEquals(
+                    listOf("skill-a"),
+                    repo.cachedComposerDirectory(hostA, ComposerDirectoryTarget.Home, skills = true),
+                )
+                assertNull(
+                    repo.cachedComposerDirectory(
+                        hostA.copy(scope = "mobile:readonly"),
+                        ComposerDirectoryTarget.Home,
+                        skills = true,
+                    ),
+                )
+
+                registry.update(hostB.baseUrl, "token-b", hostB.id, hostB.pairedAtEpochMs)
+                hosts.activeProfile.value = hostB
+                assertNull(repo.cachedComposerDirectory(hostA, ComposerDirectoryTarget.Home, skills = true))
+                assertNull(repo.cachedComposerDirectory(hostB, ComposerDirectoryTarget.Home, skills = true))
+
+                second.enqueue(MockResponse().setBody("""[{"name":"skill-b","description":"B","kind":"skill"}]"""))
+                assertEquals(
+                    listOf("skill-b"),
+                    repo.composerDirectory(hostB, ComposerDirectoryTarget.Home, skills = true).getOrThrow(),
+                )
+                assertEquals(
+                    listOf("skill-b"),
+                    repo.cachedComposerDirectory(hostB, ComposerDirectoryTarget.Home, skills = true),
+                )
+
+                second.enqueue(MockResponse().setResponseCode(401))
+                assertTrue(
+                    repo.composerDirectory(hostB, ComposerDirectoryTarget.Home, skills = true).exceptionOrNull()
+                        is UnauthorizedSessionException,
+                )
+                assertNull(repo.cachedComposerDirectory(hostB, ComposerDirectoryTarget.Home, skills = true))
+            }
+        }
+    }
 }
