@@ -3,16 +3,34 @@ package com.agentflow.mobile.e2e
 import android.speech.tts.TextToSpeech
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import com.agentflow.mobile.InMemoryHostRepository
+import com.agentflow.mobile.core.agui.AgUiReconnectPolicy
+import com.agentflow.mobile.core.agui.AgUiSseClient
+import com.agentflow.mobile.core.model.BotState
+import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
+import com.agentflow.mobile.data.repository.BotBrowserRepositoryImpl
+import com.agentflow.mobile.data.repository.BotChatRepositoryImpl
+import com.agentflow.mobile.data.repository.BotOperationsRepositoryImpl
+import com.agentflow.mobile.data.repository.BotStreamRepositoryImpl
+import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
+import com.agentflow.mobile.data.repository.GenUiRepositoryImpl
+import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
 import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.ui.ReadFinishedAnswers
+import com.agentflow.mobile.ui.botAnswers
 import com.agentflow.mobile.ui.projectAnswers
 import com.agentflow.mobile.ui.rememberSpeaker
+import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import java.io.File
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -24,6 +42,8 @@ import org.robolectric.shadows.ShadowTextToSpeech
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h800dp-xhdpi")
 class ReadAloudServerTest : WiringServerCase() {
+    private var initializedTts: TextToSpeech? = null
+
     private fun answerWith(text: String) = File(root, "bin/claude").writeText(
         listOf(
             "#!/bin/sh",
@@ -34,10 +54,14 @@ class ReadAloudServerTest : WiringServerCase() {
         ).joinToString("\n", postfix = "\n"),
     )
 
-    private fun spoken(): String? {
-        val engine = shadowOf(ShadowTextToSpeech.getLastTextToSpeechInstance())
-        engine.onInitListener.onInit(TextToSpeech.SUCCESS)
-        return engine.lastSpokenText
+    private fun spokenList(): List<String> {
+        val instance = ShadowTextToSpeech.getLastTextToSpeechInstance() ?: return emptyList()
+        val engine = shadowOf(instance)
+        if (initializedTts !== instance) {
+            initializedTts = instance
+            engine.onInitListener.onInit(TextToSpeech.SUCCESS)
+        }
+        return engine.spokenTextList.toList()
     }
 
     @Test
@@ -69,12 +93,12 @@ class ReadAloudServerTest : WiringServerCase() {
         fun shows(text: String) = conversation.state.value.messages.any { it.content == text }
         compose.runOnIdle { conversation.openSession(sessionId) }
         await { shows("먼저 받은 답이에요.") }
-        assertNull(spoken())
+        assertEquals(emptyList<String>(), spokenList())
 
         answerWith("회의를 정리했어요.")
         compose.runOnIdle { conversation.editInput("정리해 줘") }
         compose.runOnIdle { conversation.sendMessage() }
-        await { spoken() == "회의를 정리했어요." }
+        await { spokenList() == listOf("회의를 정리했어요.") }
 
         compose.runOnIdle { conversation.setVisible(sessionId, false) }
         answerWith("자리를 비운 사이의 답이에요.")
@@ -83,7 +107,122 @@ class ReadAloudServerTest : WiringServerCase() {
         compose.runOnIdle { conversation.setVisible(sessionId, true) }
         await { shows("자리를 비운 사이의 답이에요.") }
         compose.waitForIdle()
-        assertEquals("회의를 정리했어요.", spoken())
+        assertEquals(listOf("회의를 정리했어요."), spokenList())
         compose.runOnIdle { conversation.closeSession(sessionId) }
+    }
+
+    @Test
+    fun aRealBotAnswerIsReadOnceAndRepliesAcrossReconnectAreNot() {
+        answerWith("먼저 받은 봇 답이에요.")
+        call(
+            "PATCH",
+            "/api/settings",
+            """{"providers":{"allowlist":[{"provider":"claude","account":"default","model":"claude-test-model"}]}}""",
+        )
+        val botId = "read-aloud-bot"
+        call(
+            "POST",
+            "/api/bots",
+            """{"botId":"$botId","slug":"$botId","displayName":"낭독 봇","role":"reviewer","agentHarness":"claude","model":"claude-test-model"}""",
+        )
+        val ownerToken = pairedToken(MobileScope.MOBILE_STANDARD)
+        val owner = Device(ownerToken, MobileScope.MOBILE_STANDARD.wire)
+        val readonlyToken = pairedToken(MobileScope.MOBILE_READONLY)
+        val readonlyDevice = Device(readonlyToken, MobileScope.MOBILE_STANDARD.wire)
+
+        val ownerHosts = InMemoryHostRepository(listOf(owner.host), ownerToken)
+        val ownerRegistry = ActiveHostRegistry().apply {
+            update(owner.host.baseUrl, ownerToken, owner.host.id, owner.host.pairedAtEpochMs)
+        }
+        val ownerExpiry = SessionExpiry()
+        val ownerHttp = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(ownerRegistry))
+        val ownerApi = NetworkModule.provideApiService(NetworkModule.provideRetrofit(ownerHttp, json))
+        val ownerBotChat = BotChatRepositoryImpl(ownerHosts, ownerApi, ownerRegistry)
+        val botStream = BotStreamRepositoryImpl(
+            ownerHosts,
+            AgUiSseClient(ownerHttp, AgUiReconnectPolicy(initialDelayMs = 2_500L, maxDelayMs = 2_500L)),
+            ownerRegistry,
+            ownerExpiry,
+        )
+        val botRealtime = DeskRealtimeRepositoryImpl(
+            ownerHosts,
+            DeskRealtimeClient(ownerHttp, initialReconnectDelayMs = 2_500L, maxReconnectDelayMs = 2_500L),
+            ownerRegistry,
+            ownerExpiry,
+        )
+        val botVm = BotLiveViewModel(
+            observeBotLiveRun = ObserveBotLiveRunUseCase(botStream),
+            genUi = GenUiRepositoryImpl(ownerHosts, ownerApi, ownerRegistry),
+            botChat = ownerBotChat,
+            botBrowser = BotBrowserRepositoryImpl(ownerHosts, ownerApi),
+            botOperations = BotOperationsRepositoryImpl(ownerHosts, ownerApi),
+            deskRealtime = botRealtime,
+        )
+
+        val readonlyHosts = InMemoryHostRepository(listOf(readonlyDevice.host), readonlyToken)
+        val readonlyRegistry = ActiveHostRegistry().apply {
+            update(readonlyDevice.host.baseUrl, readonlyToken, readonlyDevice.host.id, readonlyDevice.host.pairedAtEpochMs)
+        }
+        val readonlyHttp = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(readonlyRegistry))
+        val readonlyApi = NetworkModule.provideApiService(NetworkModule.provideRetrofit(readonlyHttp, json))
+        val readonlyBotChat = BotChatRepositoryImpl(readonlyHosts, readonlyApi, readonlyRegistry)
+        assertTrue(runBlocking { readonlyBotChat.sendMessage(botId, "보면 안 되는 봇 말", null, null) }.isFailure)
+
+        fun storedBotMessages(convId: String? = null): String {
+            val query = convId?.let { "?conversationId=$it" }.orEmpty()
+            return call("GET", "/api/bots/$botId/messages$query").toString()
+        }
+
+        val initialConvId = runBlocking { ownerBotChat.sendMessage(botId, "첫 봇 지시", null, null) }
+            .getOrThrow()
+            .conversationId
+        await { "먼저 받은 봇 답이에요." in storedBotMessages(initialConvId) }
+
+        val botSummary = BotSummary(
+            botId = botId,
+            slug = botId,
+            displayName = "낭독 봇",
+            role = "reviewer",
+            state = BotState.IDLE,
+        )
+        compose.setContent {
+            val state by botVm.state.collectAsState()
+            ReadFinishedAnswers(
+                screen = botId,
+                conversation = state.conversationId,
+                loaded = state.bot?.botId == botId && !state.isLoadingHistory,
+                loadEpoch = state.historyEpoch,
+                stopped = state.conversationStop?.phase?.isInProgress == true,
+                answers = botAnswers(state.chatMessages),
+                prefs = DevicePrefsState(readAloud = true),
+                speaker = rememberSpeaker(),
+            )
+        }
+        fun showsBot(text: String) = botVm.state.value.chatMessages.any { it.content == text && it.isFinal }
+        compose.runOnIdle { botVm.attach(botSummary) }
+        await { showsBot("먼저 받은 봇 답이에요.") }
+        assertEquals(emptyList<String>(), spokenList())
+
+        answerWith("봇이 보고서를 마쳤어요.")
+        compose.runOnIdle { botVm.editChatInput("보고서 써 줘") }
+        compose.runOnIdle { botVm.sendChatMessage(botId) }
+        await { spokenList() == listOf("봇이 보고서를 마쳤어요.") }
+
+        val activeConvId = botVm.state.value.conversationId
+        val epochBeforeRestart = botVm.state.value.historyEpoch
+        answerWith("재연결 중에 도착한 봇 답이에요.")
+        restartDesk()
+        runBlocking { ownerBotChat.sendMessage(botId, "끊긴 사이 봇 지시", activeConvId, null) }.getOrThrow()
+        await { "재연결 중에 도착한 봇 답이에요." in storedBotMessages(activeConvId) }
+        await { showsBot("재연결 중에 도착한 봇 답이에요.") && botVm.state.value.historyEpoch > epochBeforeRestart }
+        compose.waitForIdle()
+        assertEquals(listOf("봇이 보고서를 마쳤어요."), spokenList())
+
+        answerWith("재연결 뒤 새 봇 답이에요.")
+        compose.runOnIdle { botVm.editChatInput("다시 확인해 줘") }
+        compose.runOnIdle { botVm.sendChatMessage(botId) }
+        await { spokenList() == listOf("봇이 보고서를 마쳤어요.", "재연결 뒤 새 봇 답이에요.") }
+        compose.runOnIdle { botVm.setVisible(botId, false) }
+        compose.runOnIdle { botVm.resetConnection() }
     }
 }

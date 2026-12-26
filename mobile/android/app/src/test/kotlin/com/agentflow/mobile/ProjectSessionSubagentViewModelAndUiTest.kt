@@ -189,6 +189,71 @@ class ProjectSessionSubagentViewModelAndUiTest {
     }
 
     @Test
+    fun interruptTurnBumpsEpochSoDelayedStoppedAnswerIsNotReadAloud() = runTest(testDispatcher) {
+        val q1 = ProjectSessionMessage("q1", BotChatRole.USER, "작업해 줘")
+        val stoppedAnswer = ProjectSessionMessage("a1", BotChatRole.ASSISTANT, "중단된 답")
+        val nextAnswer = ProjectSessionMessage("a2", BotChatRole.ASSISTANT, "다음 답")
+        var messages = persistentListOf(q1)
+        var status = "running"
+        val interruptGate = CompletableDeferred<Result<String>>()
+        val delayedReloadGate = CompletableDeferred<Unit>()
+        var loadCount = 0
+        val repo = object : TestProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
+                loadCount += 1
+                if (loadCount == 2) delayedReloadGate.await()
+                return Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary(sessionId = sessionId, projectId = "proj-1", title = "대화", status = status),
+                        messages = messages,
+                    ),
+                )
+            }
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: com.agentflow.mobile.core.model.ChatModelOption?) =
+                Result.success("queued")
+
+            override suspend fun interruptSession(sessionId: String): Result<String> = interruptGate.await()
+        }
+        val vm = ProjectSessionViewModel(
+            repository = repo,
+            realtimeRepository = FakeRealtimeRepo(),
+            hostRepository = FakeHostRepo(MobileScope.MOBILE_STANDARD.wire),
+        )
+        val answers = FinishedAnswers()
+        fun feed() = vm.state.value.let {
+            answers.next(!it.isLoading, it.historyEpoch, it.isInterrupting, projectAnswers(it.messages))
+        }
+
+        assertEquals(emptyList<Any>(), feed())
+        vm.openSession("sess-1", "proj")
+        runCurrent()
+        assertEquals(emptyList<Any>(), feed())
+
+        vm.interruptTurn("sess-1")
+        runCurrent()
+        assertTrue(vm.state.value.isInterrupting)
+        assertEquals(emptyList<Any>(), feed())
+
+        status = "idle"
+        messages = persistentListOf(q1, stoppedAnswer)
+        interruptGate.complete(Result.success("interrupted"))
+        runCurrent()
+        assertEquals(false, vm.state.value.isInterrupting)
+        assertEquals(emptyList<Any>(), feed())
+
+        delayedReloadGate.complete(Unit)
+        runCurrent()
+        assertEquals(emptyList<Any>(), feed())
+
+        messages = persistentListOf(q1, stoppedAnswer, nextAnswer)
+        vm.refresh()
+        runCurrent()
+        assertEquals(listOf("다음 답"), feed().map { it.markdown })
+        vm.closeSession("sess-1")
+    }
+
+    @Test
     fun viewModelClearsControlIdsOnDisconnectAndStopsOnlyTargetChild() = runTest(testDispatcher) {
         val child1 = SubagentItem(
             itemId = "sub-1",

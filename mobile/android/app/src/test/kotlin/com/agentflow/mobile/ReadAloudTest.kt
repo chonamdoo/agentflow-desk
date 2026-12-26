@@ -101,6 +101,16 @@ class ReadAloudTest {
     }
 
     @Test
+    fun aDelayedAnswerAfterStoppingIsSilencedByTheBumpedEpoch() {
+        val answers = opened()
+        assertEquals(none, answers.at(1, old, stopped = true))
+        assertEquals(none, answers.at(1, old, stopped = false))
+        assertEquals(none, answers.at(2, old, new, stopped = false))
+        val next = SpokenAnswer("a3", "다음 답")
+        assertEquals(listOf(next), answers.at(2, old, new, next, stopped = false))
+    }
+
+    @Test
     fun answersThatFinishWhileTheNextMessageWaitsAreReadInOrder() {
         val screen = FinishedAnswers()
         fun read(epoch: Int, vararg messages: ProjectSessionMessage) =
@@ -160,6 +170,14 @@ class ReadAloudTest {
         assertEquals("답이에요.", speechText("```\nrm x\n</thinking>답이에요."))
         assertEquals("앞 답이에요.", speechText("앞 <think>따져 봄</think> 답이에요."))
         assertEquals("예시예요. 끝이에요.", speechText("예시예요.\n```\n</think>\n```\n끝이에요."))
+        assertEquals(
+            "앞이에요. 뒤예요.",
+            speechText("앞이에요.\n````markdown\n```xml\n</think>\n```\n````\n뒤예요."),
+        )
+        assertEquals(
+            "앞이에요. 뒤예요.",
+            speechText("앞이에요.\n~~~~~\n~~~\n</thinking>\n~~~\n~~~~~\n뒤예요."),
+        )
     }
 
     private fun project(id: String, role: BotChatRole, error: Boolean = false) =
@@ -246,6 +264,21 @@ class ReadAloudTest {
 
         val indentedTwoSpaceOpeningFence = "앞이에요.\n  ```\n    ```\nval secret = 1\n  ```\n뒤예요."
         assertEquals("앞이에요. 뒤예요.", speechText(indentedTwoSpaceOpeningFence))
+
+        val blockquoteIndentedCode = "> 앞이에요.\n>     val secret = 1\n> 뒤예요."
+        assertEquals("앞이에요. 뒤예요.", speechText(blockquoteIndentedCode))
+
+        val standaloneIndentedListLikeCode = "앞\n\n    - secret: 123\n    - token: 456\n\n뒤"
+        assertEquals("앞 뒤", speechText(standaloneIndentedListLikeCode))
+
+        val preWithIndentedClose = "앞\n<pre>\n    </pre>\n뒤"
+        assertEquals("앞 뒤", speechText(preWithIndentedClose))
+
+        val indentedLiteralPre = "앞\n    <pre>\n뒤"
+        assertEquals("앞 뒤", speechText(indentedLiteralPre))
+
+        val inlineCodePreTag = "앞 `<pre>` 뒤"
+        assertEquals("앞 뒤", speechText(inlineCodePreTag))
     }
 
     @Test
@@ -253,6 +286,94 @@ class ReadAloudTest {
         val long = "첫 문장이에요. 둘째 문장이에요. " + "셋째 문장이 이어져요. ".repeat(30)
         assertEquals("첫 문장이에요. 둘째 문장이에요.", speechText(long, ReadAloudScope.SUMMARY))
         assertEquals(long.trim(), speechText(long, ReadAloudScope.FULL))
+
+        val shortThreeSentences = "첫 문장이에요. 둘째 문장이에요. 셋째 문장이에요."
+        assertEquals("첫 문장이에요. 둘째 문장이에요.", speechText(shortThreeSentences, ReadAloudScope.SUMMARY))
+
+        val secondSentenceOverLimit = "첫 문장이에요. " + "둘째 문장이 아주 길게 이어집니다 ".repeat(15).trim() + "."
+        assertEquals("첫 문장이에요.", speechText(secondSentenceOverLimit, ReadAloudScope.SUMMARY))
+
+        val longFirstSentence = ("가나다라마바사아자차, ".repeat(22)).trim()
+        val excerpt = speechText(longFirstSentence, ReadAloudScope.SUMMARY)
+        assertTrue(excerpt.length <= ReadAloudScope.SUMMARY.maxChars)
+        assertTrue(excerpt.endsWith("..."))
+        assertTrue(!excerpt.removeSuffix("...").endsWith(","))
+    }
+
+    @Test
+    fun pendingSpeechBeforeInitFlushesOnReadyAndCancelsOnStopVoiceFailCloseSwitchAndToggle() {
+        val engine1 = TextToSpeech(RuntimeEnvironment.getApplication()) {}
+        val shadow1 = shadowOf(engine1)
+        val speaker1 = Speaker()
+        speaker1.attach(engine1)
+        speaker1.speak("초기화 전 첫 답")
+        speaker1.speak("초기화 전 둘째 답")
+        assertEquals(emptyList<String>(), shadow1.spokenTextList)
+        speaker1.ready(engine1)
+        assertEquals(listOf("초기화 전 첫 답", "초기화 전 둘째 답"), shadow1.spokenTextList)
+
+        val engine2 = TextToSpeech(RuntimeEnvironment.getApplication()) {}
+        val shadow2 = shadowOf(engine2)
+        val speaker2 = Speaker()
+        speaker2.attach(engine2)
+        speaker2.speak("멈춤으로 취소될 답")
+        speaker2.stop()
+        speaker2.ready(engine2)
+        assertEquals(emptyList<String>(), shadow2.spokenTextList)
+
+        val engine3 = TextToSpeech(RuntimeEnvironment.getApplication()) {}
+        val shadow3 = shadowOf(engine3)
+        val speaker3 = Speaker()
+        speaker3.attach(engine3)
+        speaker3.speak("음성 입력으로 취소될 답")
+        speaker3.listen(true)
+        speaker3.ready(engine3)
+        assertEquals(emptyList<String>(), shadow3.spokenTextList)
+
+        val engine4 = TextToSpeech(RuntimeEnvironment.getApplication()) {}
+        val shadow4 = shadowOf(engine4)
+        val speaker4 = Speaker()
+        speaker4.attach(engine4)
+        speaker4.speak("초기화 실패로 취소될 답")
+        speaker4.fail(engine4)
+        speaker4.ready(engine4)
+        assertEquals(emptyList<String>(), shadow4.spokenTextList)
+
+        val engine5 = TextToSpeech(RuntimeEnvironment.getApplication()) {}
+        val shadow5 = shadowOf(engine5)
+        val speaker5 = Speaker()
+        speaker5.attach(engine5)
+        speaker5.speak("닫힘으로 취소될 답")
+        speaker5.close()
+        speaker5.ready(engine5)
+        assertEquals(emptyList<String>(), shadow5.spokenTextList)
+
+        val engine6 = TextToSpeech(RuntimeEnvironment.getApplication()) {}
+        val shadow6 = shadowOf(engine6)
+        val speaker6 = Speaker()
+        speaker6.attach(engine6)
+        reader(speaker6)
+        compose.runOnIdle { answers = listOf(old, new) }
+        compose.waitForIdle()
+        compose.runOnIdle { conversation = "c2" }
+        compose.waitForIdle()
+        speaker6.ready(engine6)
+        assertEquals(emptyList<String>(), shadow6.spokenTextList)
+    }
+
+    @Test
+    fun disablingReadAloudBeforeInitCancelsPendingSpeech() {
+        val engine = TextToSpeech(RuntimeEnvironment.getApplication()) {}
+        val shadow = shadowOf(engine)
+        val speaker = Speaker()
+        speaker.attach(engine)
+        reader(speaker)
+        compose.runOnIdle { answers = listOf(old, new) }
+        compose.waitForIdle()
+        compose.runOnIdle { prefs = DevicePrefsState(readAloud = false) }
+        compose.waitForIdle()
+        speaker.ready(engine)
+        assertEquals(emptyList<String>(), shadow.spokenTextList)
     }
 
     @Test

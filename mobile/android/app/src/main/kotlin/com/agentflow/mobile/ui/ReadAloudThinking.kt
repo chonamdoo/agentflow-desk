@@ -1,7 +1,7 @@
 package com.agentflow.mobile.ui
 
 private val CODE_OR_THINKING = Regex(
-    "(```|~~~)[\\s\\S]*?\\1|`[^`\\n]*`|<(think|thinking)>[\\s\\S]*?(?:</\\2>|\\z)|</(?:think|thinking)>",
+    "(?<!`)(`{3,}+)[\\s\\S]*?(?<!`)\\1`*|(?<!~)(~{3,}+)[\\s\\S]*?(?<!~)\\2~*|`[^`\\n]*`|<(think|thinking)>[\\s\\S]*?(?:</\\3>|\\z)|</(?:think|thinking)>",
 )
 
 internal fun withoutThinking(markdown: String): String {

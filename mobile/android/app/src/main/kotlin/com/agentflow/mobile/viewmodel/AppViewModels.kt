@@ -886,7 +886,9 @@ class BotLiveViewModel @Inject constructor(
                 messageId = messageId,
             ),
         )
-        stopsByTurn.remove(key)
+        if (stopsByTurn.remove(key)?.state?.phase?.isInProgress == true) {
+            freshEpoch += 1
+        }
         val scope = botId to conversationId
         if (liveProgressMessageIds[scope] == messageId) {
             liveProgressMessageIds.remove(scope)
@@ -1018,6 +1020,7 @@ class BotLiveViewModel @Inject constructor(
         invalidatedGenUiActivitiesByBot.clear()
         pendingReplyPollJob?.cancel()
         pendingReplyPollJob = null
+        hasSeenRealtimeDisconnect = false
         replyRefreshJob?.cancel()
         replyRefreshJob = null
         refreshedReplies.clear()
@@ -1196,6 +1199,7 @@ class BotLiveViewModel @Inject constructor(
             }
             hydrateGenUiBlocks(bot.botId, bot.displayName)
         } else {
+            hasSeenRealtimeDisconnect = false
             mutableState.value = current.copy(
                 bot = bot,
                 streamState = AgUiStreamState(),
@@ -1231,7 +1235,7 @@ class BotLiveViewModel @Inject constructor(
         }
         realtimeJob?.cancel()
         realtimeJob = viewModelScope.launch {
-            deskRealtime.observeEvents().collect { event ->
+            deskRealtime.observePersonalEvents().collect { event ->
                 handleRealtimeEvent(bot.botId, event)
             }
         }
@@ -1529,10 +1533,10 @@ class BotLiveViewModel @Inject constructor(
                 ),
             ).state
             if (shownConversation != null && shownConversation != loaded.conversationId) freshEpoch += 1
-            mutableState.value = loaded.copy(historyEpoch = freshEpoch)
             if (targetConvId != null) {
                 reconcileConversationStops(botId, targetConvId, scopedMessages)
             }
+            mutableState.value = loaded.copy(historyEpoch = freshEpoch)
             projectConversationStop()
             rebuildGenUiBlocks(botId, mutableState.value.bot?.displayName.orEmpty())
             outcome = HistoryLoadOutcome.APPLIED
@@ -1695,7 +1699,9 @@ class BotLiveViewModel @Inject constructor(
                     hasSeenRealtimeDisconnect = false
                     freshEpoch += 1
                 }
-                refreshHistory(botId)
+                if (isRealReconnect || event.sameConnection) {
+                    refreshHistory(botId)
+                }
                 return
             }
             is DeskRealtimeEvent.BotChatProgress -> {

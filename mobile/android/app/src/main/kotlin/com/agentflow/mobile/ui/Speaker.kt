@@ -14,9 +14,13 @@ internal class Speaker {
     private var engine: TextToSpeech? = null
     private var ready = false
     private var listening = false
+    private val pending = ArrayDeque<String>()
+    private var utteranceSeq = 0L
 
+    @Synchronized
     fun attach(next: TextToSpeech) {
         if (engine != null && engine !== next) {
+            pending.clear()
             engine?.stop()
             engine?.shutdown()
             ready = false
@@ -24,34 +28,71 @@ internal class Speaker {
         engine = next
     }
 
+    @Synchronized
     fun ready(initialized: TextToSpeech? = engine) {
         val current = engine ?: return
         if (initialized !== current) return
-        current.language = Locale.KOREAN
-        ready = true
+        if (!ready) {
+            current.language = Locale.KOREAN
+            ready = true
+        }
+        flushPending()
     }
 
+    @Synchronized
+    fun fail(failed: TextToSpeech? = engine) {
+        val current = engine ?: return
+        if (failed !== current) return
+        pending.clear()
+        ready = false
+    }
+
+    @Synchronized
     fun close() {
+        pending.clear()
         engine?.stop()
         engine?.shutdown()
         engine = null
         ready = false
     }
 
+    @Synchronized
     fun speak(text: String) {
-        if (!ready || listening || text.isBlank()) return
-        spokenChunks(text, TextToSpeech.getMaxSpeechInputLength()).forEachIndexed { index, chunk ->
-            engine?.speak(chunk, TextToSpeech.QUEUE_ADD, null, "agentflow-read-aloud-$index")
+        if (listening || text.isBlank()) return
+        if (!ready) {
+            if (engine != null) pending.addLast(text)
+            return
         }
+        enqueue(text)
     }
 
+    @Synchronized
     fun stop() {
+        pending.clear()
         if (ready) engine?.stop()
     }
 
+    @Synchronized
     fun listen(on: Boolean) {
         listening = on
         if (on) stop()
+    }
+
+    private fun flushPending() {
+        if (!ready || listening) {
+            pending.clear()
+            return
+        }
+        while (pending.isNotEmpty()) {
+            enqueue(pending.removeFirst())
+        }
+    }
+
+    private fun enqueue(text: String) {
+        spokenChunks(text, TextToSpeech.getMaxSpeechInputLength()).forEach { chunk ->
+            utteranceSeq += 1L
+            engine?.speak(chunk, TextToSpeech.QUEUE_ADD, null, "agentflow-read-aloud-$utteranceSeq")
+        }
     }
 }
 
@@ -82,16 +123,23 @@ internal fun rememberSpeaker(): Speaker {
     val speaker = remember { Speaker() }
     DisposableEffect(context) {
         var disposed = false
-        var initialized = false
+        var initStatus: Int? = null
         var tts: TextToSpeech? = null
         tts = TextToSpeech(context.applicationContext) { status ->
-            if (status == TextToSpeech.SUCCESS && !disposed) {
-                initialized = true
-                tts?.let(speaker::ready)
+            if (!disposed) {
+                initStatus = status
+                val current = tts
+                if (current != null) {
+                    if (status == TextToSpeech.SUCCESS) speaker.ready(current) else speaker.fail(current)
+                }
             }
         }
         speaker.attach(tts)
-        if (initialized) speaker.ready(tts)
+        when (initStatus) {
+            TextToSpeech.SUCCESS -> speaker.ready(tts)
+            null -> Unit
+            else -> speaker.fail(tts)
+        }
         onDispose {
             disposed = true
             speaker.close()

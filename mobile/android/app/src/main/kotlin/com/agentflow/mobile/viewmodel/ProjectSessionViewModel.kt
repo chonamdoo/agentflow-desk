@@ -2118,6 +2118,7 @@ class ProjectSessionViewModel internal constructor(
                     else -> "서버에서 이 대화의 작업 중단을 확인했습니다. 파일 변경 여부는 확인되지 않았습니다."
                 }
                 effectChannel.trySend(notice)
+                freshEpoch += 1
                 loadInternal(sid, forcePoll = false, suppressFailureUi = latest.messages.isNotEmpty())
             }
         }
