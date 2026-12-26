@@ -843,6 +843,187 @@ async fn af_state_root_probe_timeout_retries_and_checks_tools_lock() {
 }
 
 #[tokio::test]
+async fn af_state_root_probe_revalidates_lock_before_retry() {
+    let temp = unique_temp_dir("state-root-revalidate-retry");
+    let home = temp.join("home");
+    let cwd = temp.join("cwd");
+    let count_file = temp.join("probe-count");
+    let ran_marker = temp.join("command-ran");
+    fs::create_dir_all(&home).expect("home");
+    fs::create_dir_all(&cwd).expect("cwd");
+
+    let target_af = temp.join("bin/af-target");
+    let other_af = temp.join("bin/af-other");
+    write_executable_script(&other_af, "#!/bin/sh\nexit 0\n");
+    write_executable_script(
+        &target_af,
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"state-root\" ]; then\n\
+               n=0\n\
+               if [ -f \"{count}\" ]; then n=$(cat \"{count}\"); fi\n\
+               n=$((n + 1))\n\
+               printf '%s' \"$n\" > \"{count}\"\n\
+               if [ \"$n\" -eq 1 ]; then\n\
+                 printf '{{\"schema\":1,\"af\":{{\"path\":\"{other}\"}}}}\\n' > \"{lock}\"\n\
+                 exit 1\n\
+               fi\n\
+               printf 'ran\\n' > \"{ran}\"\n\
+               exit 0\n\
+             fi\n\
+             printf 'ran\\n' > \"{ran}\"\n\
+             exit 0\n",
+            count = count_file.display(),
+            other = other_af.display(),
+            lock = home.join("tools.lock.json").display(),
+            ran = ran_marker.display(),
+        ),
+    );
+    fs::write(
+        home.join("tools.lock.json"),
+        json!({ "schema": 1, "af": { "path": target_af.display().to_string() } }).to_string(),
+    )
+    .expect("write initial home tools.lock.json");
+
+    let board_args = ["status".to_string(), "--board".to_string()];
+    let err = invoke_af_with_env(
+        AfInvokeOptions {
+            home_dir: &home,
+            cwd: &cwd,
+            argv: &board_args,
+            kind: AfCallKind::Read,
+            human: false,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+            publish_credential: None,
+        },
+        Some(target_af.to_str().unwrap()),
+        None,
+    )
+    .await
+    .expect_err("retry must revalidate lockfile before spawning second attempt");
+
+    assert_eq!(err.code, "tools_lock_invalid");
+    assert_eq!(fs::read_to_string(&count_file).expect("count"), "1");
+    assert!(
+        !ran_marker.exists(),
+        "stale executable must not run after lockfile changed"
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[tokio::test]
+async fn af_state_root_probe_kills_grandchild_on_timeout_and_caps_stdout() {
+    let temp = unique_temp_dir("state-root-pgid-and-cap");
+    let empty_home = temp.join("home-empty");
+    let cwd = temp.join("cwd");
+    let count_file = temp.join("probe-count");
+    let child_pid_file = temp.join("grandchild-pid");
+    fs::create_dir_all(&empty_home).expect("empty_home");
+    fs::create_dir_all(&cwd).expect("cwd");
+
+    let pgid_af = temp.join("bin/af-grandchild-timeout");
+    write_executable_script(
+        &pgid_af,
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"state-root\" ]; then\n\
+               n=0\n\
+               if [ -f \"{count}\" ]; then n=$(cat \"{count}\"); fi\n\
+               n=$((n + 1))\n\
+               printf '%s' \"$n\" > \"{count}\"\n\
+               if [ \"$n\" -eq 1 ]; then\n\
+                 sleep 30 &\n\
+                 printf '%s' \"$!\" > \"{pid}\"\n\
+                 wait\n\
+               fi\n\
+               exit 1\n\
+             fi\n\
+             exit 0\n",
+            count = count_file.display(),
+            pid = child_pid_file.display(),
+        ),
+    );
+
+    let board_args = ["status".to_string(), "--board".to_string()];
+    let timeout_err = invoke_af_with_env(
+        AfInvokeOptions {
+            home_dir: &empty_home,
+            cwd: &cwd,
+            argv: &board_args,
+            kind: AfCallKind::Read,
+            human: false,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+            publish_credential: None,
+        },
+        Some(pgid_af.to_str().unwrap()),
+        None,
+    )
+    .await
+    .expect_err("timeout + failed retry must return error");
+    assert_eq!(timeout_err.code, "state_root_resolution_failed");
+
+    let grandchild_pid = fs::read_to_string(&child_pid_file)
+        .expect("grandchild pid recorded")
+        .trim()
+        .to_string();
+    assert!(!grandchild_pid.is_empty());
+
+    let mut alive = true;
+    for _ in 0..20 {
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &grandchild_pid])
+            .output()
+            .expect("ps grandchild");
+        let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !out.status.success() || stat.is_empty() || stat.starts_with('Z') {
+            alive = false;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !alive,
+        "grandchild sleep pid {grandchild_pid} must be terminated on state-root timeout"
+    );
+
+    let noisy_af = temp.join("bin/af-noisy-stdout");
+    write_executable_script(
+        &noisy_af,
+        "#!/bin/sh\nif [ \"$1\" = \"state-root\" ]; then\n  head -c 70000 /dev/zero | tr '\\0' 'a'\n  exit 0\nfi\nexit 0\n",
+    );
+    let cap_err = invoke_af_with_env(
+        AfInvokeOptions {
+            home_dir: &empty_home,
+            cwd: &cwd,
+            argv: &board_args,
+            kind: AfCallKind::Read,
+            human: false,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+            publish_credential: None,
+        },
+        Some(noisy_af.to_str().unwrap()),
+        None,
+    )
+    .await
+    .expect_err("oversized state-root stdout must fail closed");
+    assert_eq!(cap_err.code, "state_root_resolution_failed");
+    assert!(
+        cap_err.message.contains("상한"),
+        "unexpected cap error message: {}",
+        cap_err.message
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[tokio::test]
 async fn phase2_turns_skills_and_materialize_http_end_to_end() {
     let temp = unique_temp_dir("phase2-e2e");
     let lock_home = temp.join("lock");

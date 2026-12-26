@@ -2564,15 +2564,8 @@ pub(crate) async fn resolve_locked_provider_executable_with_env(
         .await
         {
             Ok(launch) => launch.state_root,
-            Err(err)
-                if matches!(
-                    err.code,
-                    "state_root_resolution_failed" | "tools_lock_invalid"
-                ) =>
-            {
-                return Err(err);
-            }
-            Err(_) => None,
+            Err(err) if err.code == "tools_lock_missing" => None,
+            Err(err) => return Err(err),
         },
     };
     let xdg_root = if resolved_root.is_none() {
@@ -5171,6 +5164,49 @@ mod tests {
         .await
         .expect_err("tools_lock_invalid must not fall back to home lockfile");
         assert_eq!(mismatch_err.code, "tools_lock_invalid");
+
+        let missing_cwd = root.join("missing-cwd");
+        let invoke_err = super::resolve_locked_provider_executable_with_env(
+            &home_dir,
+            &missing_cwd,
+            None,
+            None,
+            None,
+            None,
+            crate::providers::SupportedProvider::Claude,
+        )
+        .await
+        .expect_err("af_invoke_failed must not fall back to home lockfile");
+        assert_eq!(invoke_err.code, "af_invoke_failed");
+
+        let non_exec_af = bin_dir.join("af-non-exec");
+        std::fs::write(&non_exec_af, "#!/bin/sh\nexit 0\n").expect("write non-exec af");
+        std::fs::set_permissions(&non_exec_af, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod non-exec af");
+        std::fs::write(
+            home_dir.join("tools.lock.json"),
+            json!({
+                "schema": 1,
+                "af": { "path": non_exec_af.display().to_string() },
+                "providers": {
+                    "claude": { "path": claude_bin.display().to_string() }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write home tools.lock.json for non-exec af");
+        let not_exec_err = super::resolve_locked_provider_executable_with_env(
+            &home_dir,
+            &root,
+            None,
+            None,
+            None,
+            None,
+            crate::providers::SupportedProvider::Claude,
+        )
+        .await
+        .expect_err("af_not_executable must not fall back to home lockfile");
+        assert_eq!(not_exec_err.code, "af_not_executable");
 
         let _ = std::fs::remove_dir_all(&root);
     }
