@@ -8608,6 +8608,24 @@ pub fn spawn_session_turn_with_provenance(
                 }
                 return;
             }
+            let (sid_q, tid_q) = (session.id.clone(), turn_id.clone());
+            let enqueued_at_ms = run_db(&db, move |d| {
+                d.with_conn(|conn| {
+                    let raw: Option<String> = conn
+                        .query_row(
+                            "SELECT started_at FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                            (&sid_q, &tid_q),
+                            |row| row.get(0),
+                        )
+                        .ok();
+                    Ok(raw
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+                        .map(|dt| dt.timestamp_millis()))
+                })
+            })
+            .await
+            .ok()
+            .flatten();
             let cc_decision = crate::completion_checks::before_auto_turn_start(
                 &db, &state, &realtime, &data_dir, &session, &turn_id, provenance,
             )
@@ -8649,24 +8667,6 @@ pub fn spawn_session_turn_with_provenance(
                 session = fresh;
             }
             sync_db_events_and_notify(&db, &realtime).await;
-            let (sid_q, tid_q) = (session.id.clone(), turn_id.clone());
-            let enqueued_at_ms = run_db(&db, move |d| {
-                d.with_conn(|conn| {
-                    let raw: Option<String> = conn
-                        .query_row(
-                            "SELECT started_at FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
-                            (&sid_q, &tid_q),
-                            |row| row.get(0),
-                        )
-                        .ok();
-                    Ok(raw
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
-                        .map(|dt| dt.timestamp_millis()))
-                })
-            })
-            .await
-            .ok()
-            .flatten();
             stage_timing.mark_queue_wait_done_with_enqueued_at(
                 enqueued_at_ms,
                 chrono::Utc::now().timestamp_millis(),

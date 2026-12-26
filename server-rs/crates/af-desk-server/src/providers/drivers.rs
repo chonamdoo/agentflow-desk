@@ -4769,6 +4769,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
         assert_eq!(sink_usage.output_tokens, 20);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn first_output_bypasses_stdout_throttle_window() {
         use std::os::unix::fs::PermissionsExt;
@@ -4812,6 +4813,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
                 tool_approval: None,
                 live_progress: None,
                 subagent_control: None,
+                cli_process_tracker: None,
             },
             |signal| {
                 signals.push(signal);
