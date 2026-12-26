@@ -249,6 +249,42 @@ afterEach(() => {
   useUiStore.setState({ navOpen: false });
 });
 
+describe("work board search on /bots", () => {
+  it("sends the waiting search while the page is open and drops it once the page closes", async () => {
+    const searches: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://127.0.0.1:4317");
+      const search = url.searchParams.get("search");
+      if (url.pathname === "/api/bots/board" && search) searches.push(search);
+      return jsonResponse({});
+    });
+    const typeSearch = async (text: string) => {
+      const view = renderWithClient(<BotsPage />);
+      fireEvent.click(await screen.findByTestId("work-board-toggle"));
+      const box = screen.getByLabelText("Search work");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      fireEvent.change(box, { target: { value: text } });
+      return view;
+    };
+    try {
+      const open = await typeSearch("stays");
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(searches).toEqual(["stays"]);
+      open.unmount();
+      vi.useRealTimers();
+
+      const closed = await typeSearch("leaves");
+      closed.unmount();
+      vi.advanceTimersByTime(1_000);
+      expect(searches).toEqual(["stays"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("Track 2A Shell Navigation for /bots", () => {
   it("renders /bots navigation links in Sidebar, SidebarRail, and MobileNavDrawer", async () => {
     renderWithClient(<Sidebar width={260} />, undefined, { withRouter: true });
