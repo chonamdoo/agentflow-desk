@@ -590,6 +590,7 @@ done
         )
         .await;
     assert_eq!(direct_st, StatusCode::CREATED, "{direct_inst}");
+    assert_eq!(direct_inst["install"]["ownerConfirmed"], false);
     assert!(
         srv.data_dir.join(VAULT_FILE_NAME).exists(),
         "rememberSecrets: true must create encrypted vault.enc.json"
@@ -641,6 +642,41 @@ done
         !fail_pt
             .to_string()
             .contains("sk-ant-api03-secretvalue1234567890")
+    );
+
+    let (reinst_st, reinst_body) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "local-stdio-probe",
+                "catalogId": "custom",
+                "name": "local-stdio-probe",
+                "titleKo": "로컬 MCP 테스트",
+                "publisher": "test",
+                "trustTier": "community_pinned",
+                "category": "dev_code",
+                "transport": "stdio",
+                "riskTier": "read_only",
+                "pinnedVersion": "1.2.3",
+                "specWithoutSecrets": {
+                    "type": "stdio",
+                    "command": mcp_script.display().to_string(),
+                    "args": []
+                },
+                "targetProviders": ["claude"],
+                "targetBotIds": []
+            })),
+        )
+        .await;
+    assert_eq!(reinst_st, StatusCode::CREATED, "{reinst_body}");
+    assert_eq!(reinst_body["install"]["ownerConfirmed"], false);
+    assert!(reinst_body["install"]["lastTestOk"].is_null());
+    assert!(
+        srv.state
+            .vault
+            .get_secret("mcp.local-stdio-probe.MCP_TEST_SECRET")
+            .is_none()
     );
 
     let (del_st, _) = srv

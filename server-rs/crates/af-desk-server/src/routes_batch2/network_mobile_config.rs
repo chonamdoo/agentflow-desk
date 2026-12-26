@@ -2995,8 +2995,17 @@ async fn handle_mcp_marketplace(
             };
         let res = run_db(ctx.db, move |db| db.upsert_mcp_install(&upsert_payload)).await;
         return Some(match res {
-            Ok(install) => {
-                let mut payload = json!({ "install": install });
+            Ok(upserted) => {
+                if let Some(vault) = vault_ref {
+                    for key in &upserted.orphan_vault_keys {
+                        if let Err(err) = vault.delete_secret(key) {
+                            eprintln!(
+                                "warning: failed to delete orphan MCP vault secret '{key}': {err}"
+                            );
+                        }
+                    }
+                }
+                let mut payload = json!({ "install": upserted.install });
                 if !vault_warnings.is_empty()
                     && let Some(obj) = payload.as_object_mut()
                 {

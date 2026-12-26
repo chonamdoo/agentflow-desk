@@ -292,6 +292,44 @@ fn apply_automation_run_state_update_tx(
     Ok(changed)
 }
 
+#[derive(Debug, Clone)]
+pub struct McpInstallUpsertResult {
+    pub install: Value,
+    pub orphan_vault_keys: Vec<String>,
+}
+
+fn collect_vault_keys_from_refs_json(raw: &str, out: &mut std::collections::BTreeSet<String>) {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    for val in map.values() {
+        if let Some(key) = val.as_str().and_then(|s| s.strip_prefix("vault:"))
+            && !key.is_empty()
+        {
+            out.insert(key.to_string());
+        }
+    }
+}
+
+fn query_mcp_install_on_conn(conn: &Connection, install_id: &str) -> Result<Value, DbError> {
+    conn.query_row(
+        "SELECT install_id, catalog_id, name, title_ko, publisher, trust_tier, category,
+                transport, risk_tier, pinned_version, enabled, spec_without_secrets_json,
+                vault_refs_json, required_secrets_json, target_providers_json,
+                target_bot_ids_json, tool_manifest_sha256, last_test_ok, last_test_error,
+                last_tool_count, discovered_tools_json, installed_at, updated_at,
+                owner_confirmed
+         FROM mcp_marketplace_installs WHERE install_id = ?1 LIMIT 1",
+        [install_id],
+        row_to_mcp_install_json,
+    )
+    .optional()?
+    .ok_or_else(|| DbError::NotFound {
+        code: "mcp_install_not_found",
+        message: format!("No MCP install {install_id}"),
+    })
+}
+
 impl DeskDb {
     /// Runs `f` inside an immediate SQLite write transaction on the connection mutex.
     pub fn with_write_tx<T>(
@@ -1578,7 +1616,8 @@ impl DeskDb {
                         transport, risk_tier, pinned_version, enabled, spec_without_secrets_json,
                         vault_refs_json, required_secrets_json, target_providers_json,
                         target_bot_ids_json, tool_manifest_sha256, last_test_ok, last_test_error,
-                        last_tool_count, discovered_tools_json, installed_at, updated_at
+                        last_tool_count, discovered_tools_json, installed_at, updated_at,
+                        owner_confirmed
                  FROM mcp_marketplace_installs
                  ORDER BY installed_at DESC",
             )?;
@@ -1592,26 +1631,10 @@ impl DeskDb {
     }
 
     pub fn get_mcp_install(&self, install_id: &str) -> Result<Value, DbError> {
-        self.with_conn(|conn| {
-            conn.query_row(
-                "SELECT install_id, catalog_id, name, title_ko, publisher, trust_tier, category,
-                        transport, risk_tier, pinned_version, enabled, spec_without_secrets_json,
-                        vault_refs_json, required_secrets_json, target_providers_json,
-                        target_bot_ids_json, tool_manifest_sha256, last_test_ok, last_test_error,
-                        last_tool_count, discovered_tools_json, installed_at, updated_at
-                 FROM mcp_marketplace_installs WHERE install_id = ?1 LIMIT 1",
-                [install_id],
-                row_to_mcp_install_json,
-            )
-            .optional()?
-            .ok_or_else(|| DbError::NotFound {
-                code: "mcp_install_not_found",
-                message: format!("No MCP install {install_id}"),
-            })
-        })
+        self.with_conn(|conn| query_mcp_install_on_conn(conn, install_id))
     }
 
-    pub fn upsert_mcp_install(&self, input: &Value) -> Result<Value, DbError> {
+    pub fn upsert_mcp_install(&self, input: &Value) -> Result<McpInstallUpsertResult, DbError> {
         let install_id = input
             .get("installId")
             .and_then(Value::as_str)
@@ -1701,18 +1724,35 @@ impl DeskDb {
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
         );
+        let owner_confirmed = i64::from(
+            input
+                .get("ownerConfirmed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        );
         let now_ms = now_millis();
         let iid = install_id.clone();
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let mut prev_keys = std::collections::BTreeSet::new();
+                let prev_refs_raw: Option<String> = tx
+                    .query_row(
+                        "SELECT vault_refs_json FROM mcp_marketplace_installs WHERE install_id = ?1 LIMIT 1",
+                        [&iid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(raw) = prev_refs_raw.as_deref() {
+                    collect_vault_keys_from_refs_json(raw, &mut prev_keys);
+                }
                 tx.execute(
                     "INSERT INTO mcp_marketplace_installs (
                         install_id, catalog_id, name, title_ko, publisher, trust_tier, category,
                         transport, risk_tier, pinned_version, enabled, spec_without_secrets_json,
                         vault_refs_json, required_secrets_json, target_providers_json,
-                        target_bot_ids_json, installed_at, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17)
+                        target_bot_ids_json, owner_confirmed, installed_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)
                     ON CONFLICT(install_id) DO UPDATE SET
                         catalog_id = excluded.catalog_id,
                         name = excluded.name,
@@ -1729,7 +1769,58 @@ impl DeskDb {
                         required_secrets_json = excluded.required_secrets_json,
                         target_providers_json = excluded.target_providers_json,
                         target_bot_ids_json = excluded.target_bot_ids_json,
-                        updated_at = excluded.updated_at",
+                        owner_confirmed = excluded.owner_confirmed,
+                        last_test_ok = CASE
+                            WHEN mcp_marketplace_installs.catalog_id != excluded.catalog_id
+                              OR mcp_marketplace_installs.transport != excluded.transport
+                              OR mcp_marketplace_installs.spec_without_secrets_json != excluded.spec_without_secrets_json
+                              OR mcp_marketplace_installs.vault_refs_json != excluded.vault_refs_json
+                              OR mcp_marketplace_installs.owner_confirmed != excluded.owner_confirmed
+                              OR excluded.vault_refs_json != '{}'
+                            THEN NULL
+                            ELSE mcp_marketplace_installs.last_test_ok
+                        END,
+                        last_test_error = CASE
+                            WHEN mcp_marketplace_installs.catalog_id != excluded.catalog_id
+                              OR mcp_marketplace_installs.transport != excluded.transport
+                              OR mcp_marketplace_installs.spec_without_secrets_json != excluded.spec_without_secrets_json
+                              OR mcp_marketplace_installs.vault_refs_json != excluded.vault_refs_json
+                              OR mcp_marketplace_installs.owner_confirmed != excluded.owner_confirmed
+                              OR excluded.vault_refs_json != '{}'
+                            THEN NULL
+                            ELSE mcp_marketplace_installs.last_test_error
+                        END,
+                        last_tool_count = CASE
+                            WHEN mcp_marketplace_installs.catalog_id != excluded.catalog_id
+                              OR mcp_marketplace_installs.transport != excluded.transport
+                              OR mcp_marketplace_installs.spec_without_secrets_json != excluded.spec_without_secrets_json
+                              OR mcp_marketplace_installs.vault_refs_json != excluded.vault_refs_json
+                              OR mcp_marketplace_installs.owner_confirmed != excluded.owner_confirmed
+                              OR excluded.vault_refs_json != '{}'
+                            THEN NULL
+                            ELSE mcp_marketplace_installs.last_tool_count
+                        END,
+                        tool_manifest_sha256 = CASE
+                            WHEN mcp_marketplace_installs.catalog_id != excluded.catalog_id
+                              OR mcp_marketplace_installs.transport != excluded.transport
+                              OR mcp_marketplace_installs.spec_without_secrets_json != excluded.spec_without_secrets_json
+                              OR mcp_marketplace_installs.vault_refs_json != excluded.vault_refs_json
+                              OR mcp_marketplace_installs.owner_confirmed != excluded.owner_confirmed
+                              OR excluded.vault_refs_json != '{}'
+                            THEN NULL
+                            ELSE mcp_marketplace_installs.tool_manifest_sha256
+                        END,
+                        discovered_tools_json = CASE
+                            WHEN mcp_marketplace_installs.catalog_id != excluded.catalog_id
+                              OR mcp_marketplace_installs.transport != excluded.transport
+                              OR mcp_marketplace_installs.spec_without_secrets_json != excluded.spec_without_secrets_json
+                              OR mcp_marketplace_installs.vault_refs_json != excluded.vault_refs_json
+                              OR mcp_marketplace_installs.owner_confirmed != excluded.owner_confirmed
+                              OR excluded.vault_refs_json != '{}'
+                            THEN '[]'
+                            ELSE mcp_marketplace_installs.discovered_tools_json
+                        END,
+                        updated_at = MAX(excluded.updated_at, mcp_marketplace_installs.updated_at + 1)",
                     params![
                         iid,
                         catalog_id,
@@ -1747,13 +1838,32 @@ impl DeskDb {
                         required_secrets_json,
                         target_providers_json,
                         target_bot_ids_json,
+                        owner_confirmed,
                         now_ms,
                     ],
                 )?;
-                Ok(())
+                let mut orphan_vault_keys = Vec::new();
+                if !prev_keys.is_empty() {
+                    let mut referenced_keys = std::collections::BTreeSet::new();
+                    let mut stmt =
+                        tx.prepare("SELECT vault_refs_json FROM mcp_marketplace_installs")?;
+                    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                    for row in rows {
+                        let raw = row?;
+                        collect_vault_keys_from_refs_json(&raw, &mut referenced_keys);
+                    }
+                    orphan_vault_keys = prev_keys
+                        .into_iter()
+                        .filter(|k| !referenced_keys.contains(k))
+                        .collect();
+                }
+                let install = query_mcp_install_on_conn(tx, &iid)?;
+                Ok(McpInstallUpsertResult {
+                    install,
+                    orphan_vault_keys,
+                })
             })
-        })?;
-        self.get_mcp_install(&install_id)
+        })
     }
 
     /// Persists the outcome and discovered tool manifest of a real MCP install probe.
@@ -1808,21 +1918,21 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 if let Some(enabled) = patch_clone.get("enabled").and_then(Value::as_bool) {
                     tx.execute(
-                        "UPDATE mcp_marketplace_installs SET enabled = ?1, updated_at = ?2 WHERE install_id = ?3",
+                        "UPDATE mcp_marketplace_installs SET enabled = ?1, updated_at = MAX(?2, updated_at + 1) WHERE install_id = ?3",
                         params![i64::from(enabled), now_ms, iid],
                     )?;
                 }
                 if let Some(providers) = patch_clone.get("targetProviders") {
                     let s = serde_json::to_string(providers)?;
                     tx.execute(
-                        "UPDATE mcp_marketplace_installs SET target_providers_json = ?1, updated_at = ?2 WHERE install_id = ?3",
+                        "UPDATE mcp_marketplace_installs SET target_providers_json = ?1, updated_at = MAX(?2, updated_at + 1) WHERE install_id = ?3",
                         params![s, now_ms, iid],
                     )?;
                 }
                 if let Some(bots) = patch_clone.get("targetBotIds") {
                     let s = serde_json::to_string(bots)?;
                     tx.execute(
-                        "UPDATE mcp_marketplace_installs SET target_bot_ids_json = ?1, updated_at = ?2 WHERE install_id = ?3",
+                        "UPDATE mcp_marketplace_installs SET target_bot_ids_json = ?1, updated_at = MAX(?2, updated_at + 1) WHERE install_id = ?3",
                         params![s, now_ms, iid],
                     )?;
                 }
@@ -3877,6 +3987,7 @@ fn row_to_mcp_install_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "discoveredTools": tools,
         "installedAt": r.get::<_, i64>(21)?,
         "updatedAt": r.get::<_, i64>(22)?,
+        "ownerConfirmed": r.get::<_, i64>(23)? != 0,
     }))
 }
 
@@ -5311,5 +5422,186 @@ mod automation_actor_tests {
         for req in FILESYSTEM_MCP_EXPECTED_TOOLS {
             assert!(tools.iter().any(|v| v.as_str() == Some(req)));
         }
+    }
+
+    #[test]
+    fn mcp_owner_confirmed_check_constraint_and_default() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+            .expect("open in-memory db");
+        let created = db
+            .upsert_mcp_install(&json!({
+                "installId": "check-default",
+                "catalogId": "custom",
+                "transport": "stdio",
+                "riskTier": "read_only"
+            }))
+            .expect("upsert default");
+        assert_eq!(created.install["ownerConfirmed"], false);
+        assert!(created.orphan_vault_keys.is_empty());
+
+        for bad in [2_i64, -1_i64] {
+            let err = db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE mcp_marketplace_installs SET owner_confirmed = ?1 WHERE install_id = 'check-default'",
+                        [bad],
+                    )?;
+                    Ok(())
+                })
+                .expect_err("CHECK constraint must reject non-boolean owner_confirmed");
+            assert!(err.to_string().contains("CHECK constraint failed"), "{err}");
+        }
+        assert_eq!(
+            db.get_mcp_install("check-default").expect("get")["ownerConfirmed"],
+            false
+        );
+    }
+
+    #[test]
+    fn mcp_upsert_resets_test_state_on_owner_confirmed_change_and_tracks_orphans() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+            .expect("open in-memory db");
+        let sha = "a".repeat(64);
+        db.upsert_mcp_install(&json!({
+            "installId": "inst-a",
+            "catalogId": "custom",
+            "transport": "stdio",
+            "riskTier": "read_only",
+            "ownerConfirmed": false,
+            "vaultRefs": {
+                "EXCLUSIVE": "vault:mcp.exclusive",
+                "SHARED": "vault:mcp.shared"
+            }
+        }))
+        .expect("upsert a");
+        db.upsert_mcp_install(&json!({
+            "installId": "inst-b",
+            "catalogId": "custom",
+            "transport": "stdio",
+            "riskTier": "read_only",
+            "vaultRefs": {
+                "SHARED": "vault:mcp.shared"
+            }
+        }))
+        .expect("upsert b");
+        let tested = db
+            .record_mcp_install_test_result(
+                "inst-a",
+                true,
+                None,
+                Some(&sha),
+                &[json!({ "name": "ping" })],
+            )
+            .expect("record test");
+        assert_eq!(tested["lastTestOk"], true);
+        assert_eq!(tested["toolManifestSha256"], sha);
+
+        let updated = db
+            .upsert_mcp_install(&json!({
+                "installId": "inst-a",
+                "catalogId": "custom",
+                "transport": "stdio",
+                "riskTier": "read_only",
+                "ownerConfirmed": true,
+                "vaultRefs": {}
+            }))
+            .expect("re-upsert a");
+        assert_eq!(updated.install["ownerConfirmed"], true);
+        assert!(updated.install["lastTestOk"].is_null());
+        assert!(updated.install["lastTestError"].is_null());
+        assert!(updated.install["lastToolCount"].is_null());
+        assert!(updated.install["toolManifestSha256"].is_null());
+        assert_eq!(updated.install["discoveredTools"], json!([]));
+        assert_eq!(updated.orphan_vault_keys, vec!["mcp.exclusive".to_string()]);
+        assert!(
+            updated.install["updatedAt"].as_i64().unwrap() > tested["updatedAt"].as_i64().unwrap()
+        );
+    }
+
+    #[test]
+    fn mcp_upsert_rolls_back_atomically_when_in_tx_read_fails() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+            .expect("open in-memory db");
+        db.upsert_mcp_install(&json!({
+            "installId": "tx-rollback-id",
+            "catalogId": "custom",
+            "name": "original-name",
+            "transport": "stdio",
+            "riskTier": "read_only",
+            "vaultRefs": { "TOK": "vault:mcp.tx.tok" }
+        }))
+        .expect("seed");
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_tx_read AFTER UPDATE ON mcp_marketplace_installs
+                 WHEN NEW.install_id = 'tx-rollback-id'
+                 BEGIN
+                     DELETE FROM mcp_marketplace_installs WHERE install_id = NEW.install_id;
+                 END;",
+            )?;
+            Ok(())
+        })
+        .expect("create trigger");
+
+        let err = db
+            .upsert_mcp_install(&json!({
+                "installId": "tx-rollback-id",
+                "catalogId": "custom",
+                "name": "updated-name",
+                "transport": "stdio",
+                "riskTier": "read_only",
+                "ownerConfirmed": true,
+                "vaultRefs": {}
+            }))
+            .expect_err("in-tx read failure must fail upsert");
+        assert!(matches!(err, DbError::NotFound { .. }), "{err:?}");
+
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER fail_tx_read;")?;
+            Ok(())
+        })
+        .expect("drop trigger");
+
+        let intact = db.get_mcp_install("tx-rollback-id").expect("row intact");
+        assert_eq!(intact["name"], "original-name");
+        assert_eq!(intact["ownerConfirmed"], false);
+        assert_eq!(intact["vaultRefs"], json!({ "TOK": "vault:mcp.tx.tok" }));
+    }
+
+    #[test]
+    fn mcp_update_enforces_monotonic_updated_at_with_future_timestamp() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+            .expect("open in-memory db");
+        db.upsert_mcp_install(&json!({
+            "installId": "mono-id",
+            "catalogId": "custom",
+            "transport": "stdio",
+            "riskTier": "read_only"
+        }))
+        .expect("seed");
+        let future = now_millis() + 60_000;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE mcp_marketplace_installs SET updated_at = ?1 WHERE install_id = 'mono-id'",
+                [future],
+            )?;
+            Ok(())
+        })
+        .expect("set future");
+
+        let after_enabled = db
+            .update_mcp_install("mono-id", &json!({ "enabled": false }))
+            .expect("patch enabled");
+        assert_eq!(after_enabled["updatedAt"], future + 1);
+
+        let after_providers = db
+            .update_mcp_install("mono-id", &json!({ "targetProviders": ["claude"] }))
+            .expect("patch providers");
+        assert_eq!(after_providers["updatedAt"], future + 2);
+
+        let after_bots = db
+            .update_mcp_install("mono-id", &json!({ "targetBotIds": ["bot-1"] }))
+            .expect("patch bots");
+        assert_eq!(after_bots["updatedAt"], future + 3);
     }
 }

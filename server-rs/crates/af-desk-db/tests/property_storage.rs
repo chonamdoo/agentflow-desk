@@ -511,14 +511,31 @@ fn p03_legacy_install_tiers_after_reopen() {
     let path = dir.path().join("desk.db");
     let migrations = af_desk_db::test_support::migrations_dir();
     let legacy = legacy_mcp_db::open(&path);
+    let seed_legacy = |id: &str, catalog_id: &str, tier: &str, spec: &str| {
+        legacy
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO mcp_marketplace_installs (
+                        install_id, catalog_id, name, title_ko, publisher, trust_tier, category,
+                        transport, risk_tier, pinned_version, enabled, spec_without_secrets_json,
+                        vault_refs_json, required_secrets_json, target_providers_json,
+                        target_bot_ids_json, installed_at, updated_at
+                    ) VALUES (
+                        ?1, ?2, ?2, ?2, 'community', 'community_pinned', 'dev_code',
+                        'stdio', ?3, '1.0.0', 1, ?4,
+                        '{}', '[]', '[]', '[]', 1760000000000, 1760000000000
+                    )",
+                    [id, catalog_id, tier, spec],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
     for (id, tier) in [
         ("old-read", "read_only"),
         ("old-write", "mutating_requires_approval"),
     ] {
-        legacy
-            .upsert_mcp_install(&json!({"installId":id,"catalogId":"remote","riskTier":tier}))
-            .unwrap();
-        assert_eq!(legacy.get_mcp_install(id).unwrap()["riskTier"], tier);
+        seed_legacy(id, "remote", tier, "{}");
     }
     let postgres = json!({"type":"stdio","command":"npx","args":["-y","@modelcontextprotocol/server-postgres@2025.1.14","postgresql://localhost/db"]});
     for (id, spec) in [
@@ -533,7 +550,7 @@ fn p03_legacy_install_tiers_after_reopen() {
             modified
         }),
     ] {
-        legacy.upsert_mcp_install(&json!({"installId":id,"catalogId":"postgres","riskTier":"read_only","specWithoutSecrets":spec})).unwrap();
+        seed_legacy(id, "postgres", "read_only", &spec.to_string());
     }
     drop(legacy);
     let upgraded = DeskDb::open(&path, Some(&migrations)).unwrap();
