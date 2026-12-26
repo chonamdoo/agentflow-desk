@@ -84,13 +84,22 @@ public final class SwarmPlanViewModel {
             }
         }
         do {
-            let loaded = try await repository.listBatches(projectId: projectId, state: "all", limit: 20)
+            async let proposedTask = repository.listBatches(projectId: projectId, state: "proposed", limit: 100)
+            async let recentTask = repository.listBatches(projectId: projectId, state: "all", limit: 20)
+            let (proposed, recent) = try await (proposedTask, recentTask)
             guard loadGeneration == gen,
                   activeProjectId == projectId,
                   activeAuthContextKey == resolvedAuth else {
                 return
             }
-            batches = loaded.filter(\.isVisibleInPmChat)
+            var seenIds = Set<String>()
+            var merged: [SwarmPlanBatch] = []
+            for batch in proposed + recent where batch.isVisibleInPmChat {
+                if seenIds.insert(batch.batchId).inserted {
+                    merged.append(batch)
+                }
+            }
+            batches = merged
         } catch {
             guard loadGeneration == gen,
                   activeProjectId == projectId,

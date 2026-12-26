@@ -58,6 +58,7 @@ public struct SwarmPlanSlice: Equatable, Sendable, Identifiable {
     public let state: String
     public let status: String
     public let retryable: Bool
+    public let completion: String?
 
     public init(
         ref: String,
@@ -72,7 +73,8 @@ public struct SwarmPlanSlice: Equatable, Sendable, Identifiable {
         composition: SwarmPlanComposition?,
         state: String,
         status: String,
-        retryable: Bool
+        retryable: Bool,
+        completion: String? = nil
     ) {
         self.ref = ref
         self.sliceId = sliceId
@@ -87,6 +89,7 @@ public struct SwarmPlanSlice: Equatable, Sendable, Identifiable {
         self.state = state
         self.status = status
         self.retryable = retryable
+        self.completion = completion
     }
 
     public var effortDisplayLabel: String {
@@ -94,8 +97,13 @@ public struct SwarmPlanSlice: Equatable, Sendable, Identifiable {
         return trimmed.isEmpty ? "기본" : trimmed
     }
 
+    private var displayStatus: String {
+        let trimmed = status.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? state : trimmed
+    }
+
     public var stateLabelKo: String {
-        switch state {
+        switch displayStatus {
         case "proposed": return "승인 대기"
         case "running", "active": return "실행 중"
         case "done": return "완료"
@@ -104,12 +112,12 @@ public struct SwarmPlanSlice: Equatable, Sendable, Identifiable {
         case "withdrawn": return "취소됨"
         case "cancelled": return "중단됨"
         case "unknown": return "확인 필요"
-        default: return state
+        default: return displayStatus
         }
     }
 
     public var statusTone: StatusTone {
-        switch state {
+        switch displayStatus {
         case "proposed": return .needs
         case "running", "active": return .running
         case "done": return .done
@@ -215,6 +223,7 @@ public struct SwarmPlanSliceEdit: Equatable, Sendable, Identifiable {
     public var model: String
     public var effort: SwarmPlanOptionalEdit
     public var composition: SwarmPlanOptionalEdit
+    public var completion: String?
 
     public init(
         ref: String,
@@ -224,7 +233,8 @@ public struct SwarmPlanSliceEdit: Equatable, Sendable, Identifiable {
         provider: String,
         model: String,
         effort: SwarmPlanOptionalEdit = .keep,
-        composition: SwarmPlanOptionalEdit = .keep
+        composition: SwarmPlanOptionalEdit = .keep,
+        completion: String? = nil
     ) {
         self.ref = ref
         self.task = task
@@ -234,6 +244,7 @@ public struct SwarmPlanSliceEdit: Equatable, Sendable, Identifiable {
         self.model = model
         self.effort = effort
         self.composition = composition
+        self.completion = completion
     }
 
     public init(slice: SwarmPlanSlice) {
@@ -245,7 +256,8 @@ public struct SwarmPlanSliceEdit: Equatable, Sendable, Identifiable {
             provider: slice.provider,
             model: slice.model,
             effort: .keep,
-            composition: .keep
+            composition: .keep,
+            completion: slice.completion
         )
     }
 }

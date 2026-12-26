@@ -31,6 +31,7 @@ struct SwarmPlanSliceDTO: Decodable, Sendable {
     let effort: String?
     let composition: SwarmPlanCompositionDTO?
     let retryable: Bool?
+    let completion: String?
 
     func toDomain() -> SwarmPlanSlice {
         let resolvedState = state ?? "proposed"
@@ -47,7 +48,8 @@ struct SwarmPlanSliceDTO: Decodable, Sendable {
             composition: composition?.toDomain(),
             state: resolvedState,
             status: status ?? resolvedState,
-            retryable: retryable ?? false
+            retryable: retryable ?? false,
+            completion: completion
         )
     }
 }

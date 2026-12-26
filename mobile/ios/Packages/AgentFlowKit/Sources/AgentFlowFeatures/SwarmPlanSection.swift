@@ -152,9 +152,14 @@ public struct SwarmPlanSection: View {
         }
     }
 
+    static func isActionDisabled(canMutate: Bool, inFlightBatchId: String?) -> Bool {
+        !canMutate || inFlightBatchId != nil
+    }
+
     @ViewBuilder
     private func batchCard(_ batch: SwarmPlanBatch, palette: AgentFlowPalette) -> some View {
-        let isBusy = viewModel.inFlightBatchId == batch.batchId
+        let isThisBatchBusy = viewModel.inFlightBatchId == batch.batchId
+        let isDisabled = Self.isActionDisabled(canMutate: canMutate, inFlightBatchId: viewModel.inFlightBatchId)
         let isExpanded = batch.isProposed || expandedBatchIds.contains(batch.batchId)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u2) {
@@ -198,9 +203,9 @@ public struct SwarmPlanSection: View {
             }
 
             if batch.isProposed {
-                actionButtonsForProposed(batch: batch, isBusy: isBusy)
+                actionButtonsForProposed(batch: batch, isBusy: isThisBatchBusy, isDisabled: isDisabled)
             } else if !batch.retryableSliceRefs.isEmpty {
-                Button(isBusy ? "다시 시도 중..." : "실패한 조각 다시 시도 (\(batch.retryableSliceRefs.count))") {
+                Button(isThisBatchBusy ? "다시 시도 중..." : "실패한 조각 다시 시도 (\(batch.retryableSliceRefs.count))") {
                     Task {
                         await viewModel.retry(
                             batch: batch,
@@ -213,7 +218,7 @@ public struct SwarmPlanSection: View {
                     }
                 }
                 .buttonStyle(AchromaticPrimaryButtonStyle())
-                .disabled(!canMutate || isBusy)
+                .disabled(isDisabled)
                 .accessibilityIdentifier("swarm-plan-retry-\(batch.batchId)")
             }
         }
@@ -224,7 +229,7 @@ public struct SwarmPlanSection: View {
     }
 
     @ViewBuilder
-    private func actionButtonsForProposed(batch: SwarmPlanBatch, isBusy: Bool) -> some View {
+    private func actionButtonsForProposed(batch: SwarmPlanBatch, isBusy: Bool, isDisabled: Bool) -> some View {
         VStack(spacing: AgentFlowSpace.u2) {
             HStack(spacing: AgentFlowSpace.u2) {
                 Button(isBusy ? "처리 중..." : "승인") {
@@ -239,14 +244,14 @@ public struct SwarmPlanSection: View {
                     }
                 }
                 .buttonStyle(AchromaticPrimaryButtonStyle())
-                .disabled(!canMutate || isBusy)
+                .disabled(isDisabled)
                 .accessibilityIdentifier("swarm-plan-approve-\(batch.batchId)")
 
                 Button("수정") {
                     openEditSheet(for: batch)
                 }
                 .buttonStyle(SurfaceSecondaryButtonStyle())
-                .disabled(!canMutate || isBusy)
+                .disabled(isDisabled)
                 .accessibilityIdentifier("swarm-plan-edit-\(batch.batchId)")
             }
 
@@ -254,16 +259,18 @@ public struct SwarmPlanSection: View {
                 requestRejectConfirmation(for: batch)
             }
             .buttonStyle(DangerButtonStyle())
-            .disabled(!canMutate || isBusy)
+            .disabled(isDisabled)
             .accessibilityIdentifier("swarm-plan-reject-\(batch.batchId)")
         }
     }
 
     private func requestRejectConfirmation(for batch: SwarmPlanBatch) {
+        guard viewModel.inFlightBatchId == nil else { return }
         pendingRejectBatch = batch
     }
 
     private func openEditSheet(for batch: SwarmPlanBatch) {
+        guard viewModel.inFlightBatchId == nil else { return }
         if let sheetCoordinator {
             guard sheetCoordinator.presentSheet(id: Self.editSheetId) else { return }
             activeEditSheetId = Self.editSheetId
@@ -286,9 +293,6 @@ public struct SwarmPlanSection: View {
 public struct SwarmPlanSliceRow: View {
     @Environment(\.colorScheme) private var colorScheme
     private let slice: SwarmPlanSlice
-
-    private static let rejectAlertId = "swarm-plan-reject-confirm"
-    private static let editSheetId = "swarm-plan-edit-sheet"
 
     public init(slice: SwarmPlanSlice) {
         self.slice = slice
@@ -366,9 +370,26 @@ struct SwarmPlanEditSheet: View {
     ) -> Bool {
         guard canMutate, !isSaving, !slices.isEmpty else { return false }
         return slices.allSatisfy { slice in
-            !slice.task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let effortValid: Bool = {
+                if case .set(let value) = slice.effort {
+                    return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+                return true
+            }()
+            let compositionValid: Bool = {
+                if case .set(let value) = slice.composition {
+                    return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+                return true
+            }()
+            let commandValid = slice.completion != "checks"
+                || !slice.acceptanceCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return !slice.task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && !slice.provider.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && !slice.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && effortValid
+                && compositionValid
+                && commandValid
         }
     }
 
@@ -416,21 +437,38 @@ struct SwarmPlanEditSheet: View {
                 .font(AgentFlowFont.ui.weight(.semibold))
                 .foregroundStyle(palette.fg)
 
-            TextField("작업 내용", text: $slices[index].task, axis: .vertical)
-                .textFieldStyle(.roundedBorder)
-                .focused($focusedField, equals: "task-\(index)")
+            labeledTextField(
+                title: "작업 내용",
+                placeholder: "작업 내용을 입력해 주세요",
+                text: $slices[index].task,
+                focusKey: "task-\(index)",
+                axis: .vertical,
+                palette: palette
+            )
 
-            TextField("실행 도구", text: $slices[index].provider)
-                .textFieldStyle(.roundedBorder)
-                .focused($focusedField, equals: "provider-\(index)")
+            labeledTextField(
+                title: "실행 도구",
+                placeholder: "예: claude",
+                text: $slices[index].provider,
+                focusKey: "provider-\(index)",
+                palette: palette
+            )
 
-            TextField("모델", text: $slices[index].model)
-                .textFieldStyle(.roundedBorder)
-                .focused($focusedField, equals: "model-\(index)")
+            labeledTextField(
+                title: "모델",
+                placeholder: "예: sonnet",
+                text: $slices[index].model,
+                focusKey: "model-\(index)",
+                palette: palette
+            )
 
-            TextField("확인 명령", text: $slices[index].acceptanceCommand)
-                .textFieldStyle(.roundedBorder)
-                .focused($focusedField, equals: "cmd-\(index)")
+            labeledTextField(
+                title: "확인 명령",
+                placeholder: "예: swift test",
+                text: $slices[index].acceptanceCommand,
+                focusKey: "cmd-\(index)",
+                palette: palette
+            )
 
             optionalFieldEditor(
                 title: "노력 (\(original?.effortDisplayLabel ?? "기본"))",
@@ -447,6 +485,24 @@ struct SwarmPlanEditSheet: View {
                 focusKey: "composition-\(index)",
                 palette: palette
             )
+        }
+    }
+
+    private func labeledTextField(
+        title: String,
+        placeholder: String,
+        text: Binding<String>,
+        focusKey: String,
+        axis: Axis = .horizontal,
+        palette: AgentFlowPalette
+    ) -> some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+            Text(title)
+                .font(AgentFlowFont.xxs.weight(.semibold))
+                .foregroundStyle(palette.fg3)
+            TextField(placeholder, text: text, axis: axis)
+                .textFieldStyle(.roundedBorder)
+                .focused($focusedField, equals: focusKey)
         }
     }
 
@@ -485,6 +541,7 @@ struct SwarmPlanEditSheet: View {
                 Text("지우기").tag(1)
                 Text("변경").tag(2)
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
             if case .set(let value) = selection.wrappedValue {
                 TextField(

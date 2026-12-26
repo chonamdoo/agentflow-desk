@@ -22,14 +22,24 @@ private actor FakeSwarmBatchRepository: SwarmBatchRepository {
         let slices: [SwarmPlanSliceEdit]
     }
 
+    struct ListCall: Equatable, Sendable {
+        let state: String
+        let limit: Int
+    }
+
     private var listQueue: [Result<[SwarmPlanBatch], Error>]
     private var defaultList: [SwarmPlanBatch]
+    private var proposedList: [SwarmPlanBatch]?
+    private var failNextListError: Error?
     private var approveQueue: [Result<SwarmPlanDecisionResult, Error>]
+    private var approveContinuation: CheckedContinuation<Void, Never>?
+    private var onApproveStarted: (@Sendable () -> Void)?
     private var rejectResult: Result<SwarmPlanDecisionResult, Error>
     private var reviseResult: Result<SwarmPlanBatch, Error>
     private var retryResult: Result<SwarmPlanRetryResult, Error>
 
     private(set) var listCallCount = 0
+    private(set) var listCalls: [ListCall] = []
     private(set) var approveCalls: [ApproveCall] = []
     private(set) var rejectCallCount = 0
     private(set) var reviseCalls: [ReviseCall] = []
@@ -37,6 +47,7 @@ private actor FakeSwarmBatchRepository: SwarmBatchRepository {
 
     init(
         batches: [SwarmPlanBatch] = [],
+        proposedBatches: [SwarmPlanBatch]? = nil,
         listQueue: [Result<[SwarmPlanBatch], Error>] = [],
         approveQueue: [Result<SwarmPlanDecisionResult, Error>] = [],
         rejectResult: Result<SwarmPlanDecisionResult, Error> = .success(SwarmPlanDecisionResult(slices: [])),
@@ -46,6 +57,7 @@ private actor FakeSwarmBatchRepository: SwarmBatchRepository {
         )
     ) {
         self.defaultList = batches
+        self.proposedList = proposedBatches
         self.listQueue = listQueue
         self.approveQueue = approveQueue
         self.rejectResult = rejectResult
@@ -59,10 +71,30 @@ private actor FakeSwarmBatchRepository: SwarmBatchRepository {
         defaultList = batches
     }
 
+    func setFailNextListError(_ error: Error?) {
+        failNextListError = error
+    }
+
+    func waitForApproveGate(started: @escaping @Sendable () -> Void) {
+        onApproveStarted = started
+    }
+
+    func releaseApproveGate() {
+        approveContinuation?.resume()
+        approveContinuation = nil
+    }
+
     func listBatches(projectId: String, state: String, limit: Int) async throws -> [SwarmPlanBatch] {
         listCallCount += 1
+        listCalls.append(ListCall(state: state, limit: limit))
+        if let failNextListError {
+            throw failNextListError
+        }
         if !listQueue.isEmpty {
             return try listQueue.removeFirst().get()
+        }
+        if state == "proposed", let proposedList {
+            return proposedList
         }
         return defaultList
     }
@@ -88,6 +120,13 @@ private actor FakeSwarmBatchRepository: SwarmBatchRepository {
                 compositionsShown: compositionsShown
             )
         )
+        if let onApproveStarted {
+            self.onApproveStarted = nil
+            onApproveStarted()
+            await withCheckedContinuation { continuation in
+                self.approveContinuation = continuation
+            }
+        }
         if !approveQueue.isEmpty {
             return try approveQueue.removeFirst().get()
         }
@@ -292,9 +331,11 @@ final class SwarmPlanApprovalTests: XCTestCase {
             XCTAssertFalse(ok)
             XCTAssertEqual(vm.reloadCountForConflict, 1)
             let approveCount = await repo.approveCalls.count
-            let listCount = await repo.listCallCount
+            let allListCount = await repo.listCalls.filter { $0.state == "all" }.count
+            let proposedListCount = await repo.listCalls.filter { $0.state == "proposed" }.count
             XCTAssertEqual(approveCount, 1)
-            XCTAssertEqual(listCount, 2)
+            XCTAssertEqual(allListCount, 2)
+            XCTAssertEqual(proposedListCount, 2)
             XCTAssertEqual(vm.actionError, SwarmPlanErrorCopy.messageKo(code: code))
         }
     }
@@ -349,15 +390,12 @@ final class SwarmPlanApprovalTests: XCTestCase {
         let batch = Self.sampleBatch()
         let repo = FakeSwarmBatchRepository(
             batches: [batch],
-            listQueue: [
-                .success([batch]),
-                .failure(DomainError.networkFailure("offline")),
-            ],
             approveQueue: [.failure(DomainError.serverRefused(code: "composition_changed", message: "changed"))]
         )
         let vm = SwarmPlanViewModel()
         await vm.load(projectId: "proj-1", authContextKey: "host-a", repository: repo)
         vm.markCompositionsShown(for: batch)
+        await repo.setFailNextListError(DomainError.networkFailure("offline"))
 
         let ok = await vm.approve(batch: batch, projectId: "proj-1", authContextKey: "host-a", repository: repo, canMutate: true)
         XCTAssertFalse(ok)
@@ -432,10 +470,128 @@ final class SwarmPlanApprovalTests: XCTestCase {
         var blankModel = valid
         blankModel.model = "\n"
         XCTAssertFalse(SwarmPlanEditSheet.canSaveEdits(slices: [blankModel], canMutate: true, isSaving: false))
+
+        var blankEffort = valid
+        blankEffort.effort = .set("   ")
+        XCTAssertFalse(SwarmPlanEditSheet.canSaveEdits(slices: [blankEffort], canMutate: true, isSaving: false))
+
+        var blankComposition = valid
+        blankComposition.composition = .set("")
+        XCTAssertFalse(SwarmPlanEditSheet.canSaveEdits(slices: [blankComposition], canMutate: true, isSaving: false))
+
+        var clearedOptional = valid
+        clearedOptional.effort = .clear
+        clearedOptional.composition = .clear
+        XCTAssertTrue(SwarmPlanEditSheet.canSaveEdits(slices: [clearedOptional], canMutate: true, isSaving: false))
+
+        var checksWithBlankCommand = valid
+        checksWithBlankCommand.completion = "checks"
+        checksWithBlankCommand.acceptanceCommand = "   "
+        XCTAssertFalse(SwarmPlanEditSheet.canSaveEdits(slices: [checksWithBlankCommand], canMutate: true, isSaving: false))
+
+        var reportWithBlankCommand = valid
+        reportWithBlankCommand.completion = "report"
+        reportWithBlankCommand.acceptanceCommand = ""
+        XCTAssertTrue(SwarmPlanEditSheet.canSaveEdits(slices: [reportWithBlankCommand], canMutate: true, isSaving: false))
+    }
+
+    func testSliceLabelAndToneUseStatusWithStateFallback() {
+        let proposed = SwarmPlanSlice(
+            ref: "s1",
+            sliceId: "sid-1",
+            task: "t",
+            ownedPaths: ["a.swift"],
+            acceptanceCommand: "true",
+            provider: "claude",
+            model: "sonnet",
+            effort: nil,
+            composition: nil,
+            state: "scoped",
+            status: "proposed",
+            retryable: false
+        )
+        XCTAssertEqual(proposed.stateLabelKo, "승인 대기")
+        XCTAssertEqual(proposed.statusTone, .needs)
+
+        let failed = SwarmPlanSlice(
+            ref: "s2",
+            sliceId: "sid-2",
+            task: "t",
+            ownedPaths: ["b.swift"],
+            acceptanceCommand: "true",
+            provider: "claude",
+            model: "sonnet",
+            effort: nil,
+            composition: nil,
+            state: "submitted",
+            status: "failed",
+            retryable: true
+        )
+        XCTAssertEqual(failed.stateLabelKo, "실패")
+        XCTAssertEqual(failed.statusTone, .failed)
+
+        let emptyStatus = SwarmPlanSlice(
+            ref: "s3",
+            sliceId: "sid-3",
+            task: "t",
+            ownedPaths: ["c.swift"],
+            acceptanceCommand: "true",
+            provider: "claude",
+            model: "sonnet",
+            effort: nil,
+            composition: nil,
+            state: "proposed",
+            status: "",
+            retryable: false
+        )
+        XCTAssertEqual(emptyStatus.stateLabelKo, "승인 대기")
+        XCTAssertEqual(emptyStatus.statusTone, .needs)
+    }
+
+    @MainActor
+    func testOlderProposedBatchIsMergedWhenRecentTwentyAreCompleted() async {
+        let olderProposed = Self.sampleBatch(batchId: "old-proposed", state: "proposed")
+        let recentCompleted = (0..<20).map { Self.sampleBatch(batchId: "done-\($0)", state: "completed") }
+        let repo = FakeSwarmBatchRepository(
+            batches: recentCompleted,
+            proposedBatches: [olderProposed]
+        )
+        let vm = SwarmPlanViewModel()
+        await vm.load(projectId: "proj-1", authContextKey: "host-a", repository: repo)
+        XCTAssertEqual(vm.batches.map(\.batchId), ["old-proposed"])
+    }
+
+    @MainActor
+    func testInFlightBatchLocksActionsAcrossAllCards() async {
+        let batchA = Self.sampleBatch(batchId: "batch-a")
+        let batchB = Self.sampleBatch(batchId: "batch-b")
+        let repo = FakeSwarmBatchRepository(batches: [batchA, batchB])
+        let vm = SwarmPlanViewModel()
+        await vm.load(projectId: "proj-1", authContextKey: "host-a", repository: repo)
+        let started = expectation(description: "approve-started")
+        await repo.waitForApproveGate {
+            started.fulfill()
+        }
+        let approveTask = Task {
+            await vm.approve(batch: batchA, projectId: "proj-1", authContextKey: "host-a", repository: repo, canMutate: true)
+        }
+        await fulfillment(of: [started], timeout: 2.0)
+        XCTAssertEqual(vm.inFlightBatchId, "batch-a")
+        XCTAssertTrue(SwarmPlanSection.isActionDisabled(canMutate: true, inFlightBatchId: vm.inFlightBatchId))
+        let secondOk = await vm.approve(batch: batchB, projectId: "proj-1", authContextKey: "host-a", repository: repo, canMutate: true)
+        XCTAssertFalse(secondOk)
+        await repo.releaseApproveGate()
+        let firstOk = await approveTask.value
+        XCTAssertTrue(firstOk)
+        XCTAssertNil(vm.inFlightBatchId)
+        XCTAssertFalse(SwarmPlanSection.isActionDisabled(canMutate: true, inFlightBatchId: vm.inFlightBatchId))
+        let callCount = await repo.approveCalls.count
+        XCTAssertEqual(callCount, 1)
     }
 
     @MainActor
     func testCaptureSwarmPlanCardImagesIfRequested() async throws {
+        #if os(macOS)
         guard let outputDir = ProcessInfo.processInfo.environment["AF_CAPTURE_SWARM_PLAN_DIR"],
               !outputDir.isEmpty else {
             return
@@ -543,5 +699,6 @@ final class SwarmPlanApprovalTests: XCTestCase {
                 try saveImage(alertView, width: width, filename: "swarm-plan-reject-alert-\(Int(width))-\(name).png")
             }
         }
+        #endif
     }
 }
