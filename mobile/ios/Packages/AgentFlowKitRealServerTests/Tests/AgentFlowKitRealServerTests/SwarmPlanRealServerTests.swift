@@ -44,6 +44,8 @@ final class SwarmPlanRealServerTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try "alpha\n".write(to: dir.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
         try "beta\n".write(to: dir.appendingPathComponent("b.txt"), atomically: true, encoding: .utf8)
+        try "gamma\n".write(to: dir.appendingPathComponent("c.txt"), atomically: true, encoding: .utf8)
+        try "delta\n".write(to: dir.appendingPathComponent("d.txt"), atomically: true, encoding: .utf8)
         let compDir = dir.appendingPathComponent(".agent-flow/compositions", isDirectory: true)
         try FileManager.default.createDirectory(at: compDir, withIntermediateDirectories: true)
         try originalWorkflowYaml.write(
@@ -67,7 +69,7 @@ final class SwarmPlanRealServerTests: XCTestCase {
         _ = try git(["init"])
         _ = try git(["config", "user.name", "Swarm Test"])
         _ = try git(["config", "user.email", "swarm@example.com"])
-        _ = try git(["add", "a.txt", "b.txt", workflowSelector])
+        _ = try git(["add", "a.txt", "b.txt", "c.txt", "d.txt", workflowSelector])
         _ = try git(["commit", "-m", "init"])
         let kitDir = dir.appendingPathComponent(".git/agent-flow/kit", isDirectory: true)
         try FileManager.default.createDirectory(at: kitDir, withIntermediateDirectories: true)
@@ -79,16 +81,53 @@ final class SwarmPlanRealServerTests: XCTestCase {
     @MainActor
     func testSwarmBatchRoutesEnforceCompositionShownReadonlyAndThreeStatePatch() async throws {
         try await LiveDesk.run { desk in
-            let afBin = desk.homeDir.appendingPathComponent("af-stub.sh")
+            let binDir = desk.homeDir.appendingPathComponent("bin", isDirectory: true)
+            try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+            let afBin = binDir.appendingPathComponent("af")
+            let boardFile = desk.homeDir.appendingPathComponent("af-board.json")
+            let counterFile = desk.homeDir.appendingPathComponent("af-start-count.txt")
+            let afStateDir = desk.homeDir.deletingLastPathComponent().appendingPathComponent("af-state", isDirectory: true)
+            try FileManager.default.createDirectory(at: afStateDir, withIntermediateDirectories: true)
             let afScript = """
             #!/bin/sh
             case "$*" in
-              *"decl check"*)
-                printf '{"ok":true,"disposition":"pr","nodes":[],"edges":[],"errors":[]}\\n'
+              *"host id"*)
+                printf '11111111-1111-4111-8111-111111111111\\n'
                 exit 0
                 ;;
-              *"board"*)
-                printf '{"schema":"af-board/1","host":"e2e-host-id","projects":[]}\\n'
+              *"state-root"*)
+                printf '{"resolved":"\(afStateDir.path)"}\\n'
+                exit 0
+                ;;
+              *"decl check"*)
+                printf '{"ok":true,"expanded":{"nodes":[{"name":"work","kind":"agent_step"},{"name":"done","kind":"done","params":{"disposition":"pr"}}],"edges":[]},"errors":[]}\\n'
+                exit 0
+                ;;
+              *"--project"*)
+                if [ -f "\(desk.homeDir.path)/af-project-board.json" ]; then
+                  cat "\(desk.homeDir.path)/af-project-board.json"
+                else
+                  printf '{"schema":"af-board/1","project":{"id":"","path":""},"cards":[],"runs":[],"requests":[],"prs":[]}\\n'
+                fi
+                exit 0
+                ;;
+              *"board"*|*"status"*)
+                if [ -f "\(boardFile.path)" ]; then
+                  cat "\(boardFile.path)"
+                else
+                  printf '{"schema":"af-board/1","host":"11111111-1111-4111-8111-111111111111","projects":[]}\\n'
+                fi
+                exit 0
+                ;;
+              *"start"*)
+                COUNT=0
+                if [ -f "\(counterFile.path)" ]; then
+                  COUNT=$(cat "\(counterFile.path)")
+                fi
+                COUNT=$((COUNT + 1))
+                printf '%s' "$COUNT" > "\(counterFile.path)"
+                RUN_ID=$(printf '0190a1b2-c3d4-7e5f-8a9b-%012d' "$COUNT")
+                printf '{"ok":true,"run":"%s"}\\n' "$RUN_ID"
                 exit 0
                 ;;
               *)
@@ -104,12 +143,40 @@ final class SwarmPlanRealServerTests: XCTestCase {
                 "af": ["path": afBin.path, "version": "0.1.0"],
             ])
             try toolsLock.write(to: desk.homeDir.appendingPathComponent("tools.lock.json"))
+            try toolsLock.write(to: afStateDir.appendingPathComponent("tools.lock.json"))
             let repoDir = desk.homeDir.appendingPathComponent("swarm-repo", isDirectory: true)
             let baseOid = try Self.makeGitRepo(at: repoDir)
             let created = try await desk.call("POST", "/api/projects", [
                 "source": ["type": "local", "path": repoDir.path],
             ])
             let projectId = try XCTUnwrap((created["project"] as? [String: Any])?["id"] as? String)
+            let initialBoard: [String: Any] = [
+                "schema": "af-board/1",
+                "host": "11111111-1111-4111-8111-111111111111",
+                "projects": [
+                    [
+                        "id": projectId,
+                        "path": repoDir.path,
+                        "board": [
+                            "cards": [[String: Any]](),
+                            "runs": [[String: Any]](),
+                            "requests": [[String: Any]](),
+                        ],
+                    ],
+                ],
+            ]
+            try JSONSerialization.data(withJSONObject: initialBoard).write(to: boardFile)
+            let projectBoard: [String: Any] = [
+                "schema": "af-board/1",
+                "project": ["id": projectId, "path": repoDir.path],
+                "cards": [[String: Any]](),
+                "runs": [[String: Any]](),
+                "requests": [[String: Any]](),
+                "prs": [[String: Any]](),
+            ]
+            try JSONSerialization.data(withJSONObject: projectBoard).write(
+                to: desk.homeDir.appendingPathComponent("af-project-board.json")
+            )
             let batchId = "batch-\(UUID().uuidString.lowercased())"
             let workflowSha = Self.sha256Hex(Self.originalWorkflowYaml)
             let workflowFile = repoDir.appendingPathComponent(Self.workflowSelector)
@@ -300,6 +367,68 @@ final class SwarmPlanRealServerTests: XCTestCase {
             )
             XCTAssertEqual(approved.slices.count, 2)
 
+            func sliceRunId(_ sliceId: String) async throws -> String {
+                try await desk.sql("SELECT COALESCE(af_run_id, '') FROM pm_swarm_slices WHERE slice_id = '\(sliceId)';")
+            }
+            func writeBoards(_ entries: [(sliceId: String, runId: String, cardState: String, desired: String)]) throws {
+                let cards: [[String: Any]] = entries.map { entry in
+                    [
+                        "key": "card:\(entry.sliceId)",
+                        "origin": "card:\(entry.sliceId)",
+                        "card_state": entry.cardState,
+                        "run": entry.runId,
+                    ]
+                }
+                let runs: [[String: Any]] = entries.map { entry in
+                    [
+                        "run": entry.runId,
+                        "origin": "card:\(entry.sliceId)",
+                        "card_state": entry.cardState,
+                        "desired": entry.desired,
+                        "waiting": ["kind": "none"],
+                        "provider": "claude",
+                        "worktree": repoDir.path,
+                    ]
+                }
+                let allPayload: [String: Any] = [
+                    "schema": "af-board/1",
+                    "host": "11111111-1111-4111-8111-111111111111",
+                    "projects": [
+                        [
+                            "id": projectId,
+                            "path": repoDir.path,
+                            "board": [
+                                "cards": cards,
+                                "runs": runs,
+                                "requests": [[String: Any]](),
+                            ],
+                        ],
+                    ],
+                ]
+                try JSONSerialization.data(withJSONObject: allPayload).write(to: boardFile)
+                let singlePayload: [String: Any] = [
+                    "schema": "af-board/1",
+                    "project": ["id": projectId, "path": repoDir.path],
+                    "cards": cards,
+                    "runs": runs,
+                    "requests": [[String: Any]](),
+                    "prs": [[String: Any]](),
+                ]
+                try JSONSerialization.data(withJSONObject: singlePayload).write(
+                    to: desk.homeDir.appendingPathComponent("af-project-board.json")
+                )
+            }
+            let failedSliceId = "slice-a-\(approveBatchId)"
+            let doneSliceId = "slice-b-\(approveBatchId)"
+            let failedRunId = try await sliceRunId(failedSliceId)
+            let doneRunId = try await sliceRunId(doneSliceId)
+            XCTAssertFalse(failedRunId.isEmpty)
+            XCTAssertFalse(doneRunId.isEmpty)
+            try writeBoards([
+                (failedSliceId, failedRunId, "running", "live"),
+                (doneSliceId, doneRunId, "running", "live"),
+            ])
+
             let flowBatchId = "batch-flow-\(UUID().uuidString.lowercased())"
             let flowBody: [String: Any] = [
                 "baseOid": baseOid,
@@ -307,7 +436,7 @@ final class SwarmPlanRealServerTests: XCTestCase {
                     [
                         "ref": "slice-a",
                         "task": "workflow slice a",
-                        "ownedPaths": ["a.txt"],
+                        "ownedPaths": ["c.txt"],
                         "acceptanceCommand": "true",
                         "provider": "claude",
                         "model": "sonnet",
@@ -322,7 +451,7 @@ final class SwarmPlanRealServerTests: XCTestCase {
                     [
                         "ref": "slice-b",
                         "task": "workflow slice b",
-                        "ownedPaths": ["b.txt"],
+                        "ownedPaths": ["d.txt"],
                         "acceptanceCommand": "true",
                         "provider": "claude",
                         "model": "sonnet",
@@ -339,9 +468,9 @@ final class SwarmPlanRealServerTests: XCTestCase {
                 "INSERT INTO pm_swarm_notes (note_id, project_id, kind, body_json, plan_id, plan_sha, created_at, updated_at) " +
                 "VALUES ('note-\(flowBatchId)', '\(projectId)', 'plan', '\(flowJSON)', '\(flowBatchId)', '\(flowSha)', '\(now)', '\(now)'); " +
                 "INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, declared_owned_paths_json, plan_id, plan_sha, authorized_estop_epoch, start_attempted, request_id, pinned_provider, pinned_model, pinned_effort, model_observation_status, created_at, updated_at) " +
-                "VALUES ('slice-a-\(flowBatchId)', '\(projectId)', 'plan', 'scoped', 'user', '[\"a.txt\"]', '\(flowBatchId)', '\(flowSha)', 0, 0, '\(flowBatchId):attempt-0:slice-a', 'claude', 'sonnet', 'high', 'none', '\(now)', '\(now)'); " +
+                "VALUES ('slice-a-\(flowBatchId)', '\(projectId)', 'plan', 'scoped', 'user', '[\"c.txt\"]', '\(flowBatchId)', '\(flowSha)', 0, 0, '\(flowBatchId):attempt-0:slice-a', 'claude', 'sonnet', 'high', 'none', '\(now)', '\(now)'); " +
                 "INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, declared_owned_paths_json, plan_id, plan_sha, authorized_estop_epoch, start_attempted, request_id, pinned_provider, pinned_model, pinned_effort, model_observation_status, created_at, updated_at) " +
-                "VALUES ('slice-b-\(flowBatchId)', '\(projectId)', 'plan', 'scoped', 'user', '[\"b.txt\"]', '\(flowBatchId)', '\(flowSha)', 0, 0, '\(flowBatchId):attempt-0:slice-b', 'claude', 'sonnet', NULL, 'none', '\(now)', '\(now)');"
+                "VALUES ('slice-b-\(flowBatchId)', '\(projectId)', 'plan', 'scoped', 'user', '[\"d.txt\"]', '\(flowBatchId)', '\(flowSha)', 0, 0, '\(flowBatchId):attempt-0:slice-b', 'claude', 'sonnet', NULL, 'none', '\(now)', '\(now)');"
             )
             await viewModel.load(projectId: projectId, authContextKey: ownerPhone.profile.id, repository: ownerClient)
             let flowBatch = try XCTUnwrap(viewModel.batches.first { $0.batchId == flowBatchId })
@@ -383,26 +512,34 @@ final class SwarmPlanRealServerTests: XCTestCase {
                     sliceRefs: ["slice-a"]
                 )
             }
+            let flowSliceAId = "slice-a-\(flowBatchId)"
+            let flowSliceBId = "slice-b-\(flowBatchId)"
+            let flowRunAId = try await sliceRunId(flowSliceAId)
+            let flowRunBId = try await sliceRunId(flowSliceBId)
+            XCTAssertFalse(flowRunAId.isEmpty)
+            XCTAssertFalse(flowRunBId.isEmpty)
+            try writeBoards([
+                (failedSliceId, failedRunId, "failed", "live"),
+                (doneSliceId, doneRunId, "merged", "done"),
+                (flowSliceAId, flowRunAId, "merged", "done"),
+                (flowSliceBId, flowRunBId, "merged", "done"),
+            ])
+
             let retryBatchList = try await ownerClient.listBatches(projectId: projectId, state: "all", limit: 20)
             let approvedDetail = try XCTUnwrap(retryBatchList.first { $0.batchId == approveBatchId })
-            if let failedSlice = approvedDetail.slices.first(where: { $0.status == "failed" }) {
-                XCTAssertEqual(failedSlice.stateLabelKo, "실패")
-                XCTAssertEqual(failedSlice.statusTone, .failed)
-            }
-            do {
-                let retryResult = try await ownerClient.retryBatch(
-                    projectId: projectId,
-                    batchId: approveBatchId,
-                    planSha: approveSha,
-                    sliceRefs: ["slice-a"]
-                )
-                XCTAssertEqual(retryResult.slices.count, 1)
-            } catch let DomainError.serverRefused(code, _) {
-                XCTAssertTrue(
-                    ["af_board_unavailable", "slice_already_succeeded", "slice_status_unknown"].contains(code),
-                    "unexpected retry refusal code: \(code)"
-                )
-            }
+            let failedSlice = try XCTUnwrap(approvedDetail.slices.first { $0.ref == "slice-a" })
+            XCTAssertEqual(failedSlice.status, "failed")
+            XCTAssertEqual(failedSlice.stateLabelKo, "실패")
+            XCTAssertEqual(failedSlice.statusTone, .failed)
+            XCTAssertTrue(failedSlice.retryable)
+
+            let retryResult = try await ownerClient.retryBatch(
+                projectId: projectId,
+                batchId: approveBatchId,
+                planSha: approveSha,
+                sliceRefs: ["slice-a"]
+            )
+            XCTAssertEqual(retryResult.slices.count, 1)
         }
     }
 }

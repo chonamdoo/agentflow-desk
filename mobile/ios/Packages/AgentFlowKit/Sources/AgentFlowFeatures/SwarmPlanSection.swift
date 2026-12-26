@@ -382,7 +382,7 @@ struct SwarmPlanEditSheet: View {
                 }
                 return true
             }()
-            let commandValid = slice.completion != "checks"
+            let commandValid = (slice.completion ?? "checks") != "checks"
                 || !slice.acceptanceCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             return !slice.task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && !slice.provider.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

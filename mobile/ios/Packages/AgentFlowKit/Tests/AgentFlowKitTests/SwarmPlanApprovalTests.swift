@@ -484,15 +484,25 @@ final class SwarmPlanApprovalTests: XCTestCase {
         clearedOptional.composition = .clear
         XCTAssertTrue(SwarmPlanEditSheet.canSaveEdits(slices: [clearedOptional], canMutate: true, isSaving: false))
 
+        var defaultNilWithBlankCommand = valid
+        defaultNilWithBlankCommand.completion = nil
+        defaultNilWithBlankCommand.acceptanceCommand = "   "
+        XCTAssertFalse(SwarmPlanEditSheet.canSaveEdits(slices: [defaultNilWithBlankCommand], canMutate: true, isSaving: false))
+
         var checksWithBlankCommand = valid
         checksWithBlankCommand.completion = "checks"
         checksWithBlankCommand.acceptanceCommand = "   "
         XCTAssertFalse(SwarmPlanEditSheet.canSaveEdits(slices: [checksWithBlankCommand], canMutate: true, isSaving: false))
 
-        var reportWithBlankCommand = valid
-        reportWithBlankCommand.completion = "report"
-        reportWithBlankCommand.acceptanceCommand = ""
-        XCTAssertTrue(SwarmPlanEditSheet.canSaveEdits(slices: [reportWithBlankCommand], canMutate: true, isSaving: false))
+        var humanChoiceWithBlankCommand = valid
+        humanChoiceWithBlankCommand.completion = "human_choice"
+        humanChoiceWithBlankCommand.acceptanceCommand = ""
+        XCTAssertTrue(SwarmPlanEditSheet.canSaveEdits(slices: [humanChoiceWithBlankCommand], canMutate: true, isSaving: false))
+
+        var humanApprovalWithBlankCommand = valid
+        humanApprovalWithBlankCommand.completion = "human_approval"
+        humanApprovalWithBlankCommand.acceptanceCommand = ""
+        XCTAssertTrue(SwarmPlanEditSheet.canSaveEdits(slices: [humanApprovalWithBlankCommand], canMutate: true, isSaving: false))
     }
 
     func testSliceLabelAndToneUseStatusWithStateFallback() {
