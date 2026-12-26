@@ -6,10 +6,13 @@ export const SESSION_TODO_MAX_TEXT_CHARS = 280;
 export const SESSION_TODO_MAX_ENTRY_ID_CHARS = 128;
 export const SESSION_TODO_MAX_CURSOR_CHARS = 128;
 
-export const TodoStepStatus = z.preprocess(
-  (raw) => (raw === "done" ? "completed" : raw),
-  z.enum(["pending", "in_progress", "completed"]),
-);
+export const TodoStepStatus = z
+  .string()
+  .transform((raw): "pending" | "in_progress" | "completed" => {
+    if (raw === "in_progress") return "in_progress";
+    if (raw === "completed" || raw === "done") return "completed";
+    return "pending";
+  });
 export type TodoStepStatus = z.infer<typeof TodoStepStatus>;
 
 export const TodoPlanSource = z.enum([
@@ -139,7 +142,7 @@ export const ActiveTodoPlanSnapshot = z
     source: TodoPlanSource,
     turnId: TodoIdSchema,
     lastSeq: z.number().int().nonnegative(),
-    sourceCursor: TodoCursorSchema.nullable().optional(),
+    sourceCursor: TodoCursorSchema.optional(),
     entries: z.array(TodoPlanEntry).max(SESSION_TODO_MAX_ENTRIES).default([]),
   })
   .superRefine((snapshot, ctx) => {
