@@ -46,7 +46,18 @@ final class BrowserWallRealServerTests: XCTestCase {
                 if case .failed = req.phase { return true }
                 return false
             }
-            XCTAssertNotNil(readonlyStores.bots.state.browserWallRequestByBotId[botId]?.failureMessage)
+            let failureMessage = try XCTUnwrap(readonlyStores.bots.state.browserWallRequestByBotId[botId]?.failureMessage)
+            let expectedForbidden = UserFacingCopy.refusalMessageKo(code: "forbidden", fallback: "")
+            let expectedReadonly = UserFacingCopy.refusalMessageKo(code: "mobile_readonly", fallback: "")
+            XCTAssertTrue(
+                failureMessage == expectedForbidden
+                    || failureMessage == expectedReadonly
+                    || failureMessage.contains("보기 전용"),
+                "권한 거절 문구와 다릅니다: \(failureMessage)"
+            )
+            await assertRefused("보기 전용 기기 그만두기 권한 거절", codes: ["forbidden", "mobile_readonly"]) {
+                try await readonly.repository().resolveBrowserWall(botId: botId, action: "abort", runId: given)
+            }
             XCTAssertEqual(try state(given), "WAITING_HUMAN_WALL")
 
             let phone = try await desk.pair(.standard)
