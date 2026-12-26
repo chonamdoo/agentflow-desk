@@ -7,7 +7,7 @@ use af_desk_db::write_usage::UsageInitiatorKind;
 use af_vault::Zeroizing;
 use serde_json::Value;
 
-use crate::capability::Capability;
+use af_desk_core::capability::Capability;
 
 macro_rules! direct_api_runtimes {
     ($($variant:ident),+ $(,)?) => {

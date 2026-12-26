@@ -16,7 +16,7 @@ use super::executor::{
 use super::pricing::{DirectApiPricingCatalog, StaticDirectApiPricingCatalog};
 use super::transport::{DirectApiTransport, DirectApiTransportBuilder, ReqwestDirectApiTransport};
 use super::types::{DirectApiError, DirectApiRuntime};
-use crate::capability::{Capability, DirectApiCapabilityProbe, ProbeCtx, Reason, State};
+use af_desk_core::capability::{Capability, DirectApiCapabilityProbe, ProbeCtx, Reason, State};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -246,7 +246,7 @@ impl DirectApiRuntimeState {
     ) -> Option<(Capability, Reason)> {
         let probe_data = self.probe_snapshot(db, data_dir, keystore);
         let probe = ProbeCtx::default().with_direct_api(probe_data);
-        crate::capability::direct_api_runtime_unavailable_with_probe(raw, &probe)
+        af_desk_core::capability::direct_api_runtime_unavailable_with_probe(raw, &probe)
     }
 
     pub fn is_account_ready(
@@ -436,7 +436,7 @@ impl DirectApiCapabilityGate for RuntimeStateCapabilityGate {
         );
         let probe = ProbeCtx::default().with_direct_api(probe_data);
         matches!(
-            crate::capability::capability_state(runtime.capability(), &probe),
+            af_desk_core::capability::capability_state(runtime.capability(), &probe),
             State::Available
         )
     }

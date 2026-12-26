@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod activation;
 pub mod anthropic_messages;
 pub mod executor;
