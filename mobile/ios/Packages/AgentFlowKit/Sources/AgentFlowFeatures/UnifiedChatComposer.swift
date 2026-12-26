@@ -748,7 +748,12 @@ struct UnifiedChatComposer: View {
                 onSubmit: submitWithVoiceStop
             )
         } else {
-            TextField(placeholder, text: $text, prompt: Text(prompt).foregroundColor(palette.fg3), axis: .vertical)
+            TextField(
+                placeholder,
+                text: SafeTextInput.binding($text, isLocked: isInputDisabled),
+                prompt: Text(prompt).foregroundColor(palette.fg3),
+                axis: .vertical
+            )
                 .textFieldStyle(.plain)
                 .focusEffectDisabled(true)
                 .focused(isFocused)
@@ -760,7 +765,9 @@ struct UnifiedChatComposer: View {
                 .onChange(of: text) { _, updated in
                     voiceController.handleManualEdit(updatedText: updated)
                 }
-                .composerDisabled(isInputDisabled)
+                .safeTextInputLocked(isInputDisabled) {
+                    isFocused.wrappedValue = false
+                }
                 .modifier(ComposerTypography(metrics: textMetrics))
                 .foregroundStyle(ink)
                 .frame(
@@ -1144,6 +1151,7 @@ struct UnifiedChatComposer: View {
             return
         }
         guard canSend else { return }
+        isFocused.wrappedValue = false
         voiceController.stopListening()
         onSubmit()
     }
@@ -1253,7 +1261,13 @@ private struct SelectableComposerTextField: View {
     @State private var appliedCursorToken: Int = 0
 
     var body: some View {
-        TextField(placeholder, text: $text, selection: $textSelection, prompt: Text(prompt).foregroundColor(placeholderColor), axis: .vertical)
+        TextField(
+            placeholder,
+            text: SafeTextInput.binding($text, isLocked: isInputDisabled),
+            selection: $textSelection,
+            prompt: Text(prompt).foregroundColor(placeholderColor),
+            axis: .vertical
+        )
             .textFieldStyle(.plain)
             .focusEffectDisabled(true)
             .focused(isFocused)
@@ -1275,7 +1289,9 @@ private struct SelectableComposerTextField: View {
                 appliedCursorToken = cursorEndRequestToken
                 textSelection = TextSelection(insertionPoint: text.endIndex)
             }
-            .composerDisabled(isInputDisabled)
+            .safeTextInputLocked(isInputDisabled) {
+                isFocused.wrappedValue = false
+            }
             .modifier(ComposerTypography(metrics: textMetrics))
             .foregroundStyle(foregroundColor)
             .frame(

@@ -8,6 +8,7 @@ struct ReplyStyleSettingsView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var confirming = false
     @State private var authority = PersonalAssistAuthority(requiresConnection: true)
+    @FocusState private var exampleFieldFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
@@ -44,7 +45,8 @@ struct ReplyStyleSettingsView: View {
     }
 
     private func examples(_ grant: PersonalAssistGrant) -> some View {
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+        let isInputLocked = !authority.canChangeExamples
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             SectionHeading(text: "개인 답장 예문")
             Text("저장한 예문 \(grant.settings.count)개 · 허용한 내 기기에서 함께 사용해요.")
                 .font(AgentFlowFont.xxs)
@@ -52,26 +54,40 @@ struct ReplyStyleSettingsView: View {
                 .fixedSize(horizontal: false, vertical: true)
             NaraForm(
                 saveTitle: "예문 저장",
-                isSaveDisabled: !grant.settings.canSave(authority.exampleText),
-                onSave: { authority.save(grant) }
+                isSaveDisabled: isInputLocked || !grant.settings.canSave(authority.exampleText),
+                onSave: {
+                    exampleFieldFocused = false
+                    authority.save(grant)
+                }
             ) {
                 TextField(
                     "민감한 정보를 빼고 답장 예문을 입력하세요",
-                    text: Binding(get: { authority.exampleText }, set: { authority.typeExample($0, as: grant) }),
+                    text: SafeTextInput.binding(
+                        get: { authority.exampleText },
+                        set: { authority.typeExample($0, as: grant) },
+                        isLocked: isInputLocked
+                    ),
                     axis: .vertical
                 )
                 .textFieldStyle(.plain)
+                .focused($exampleFieldFocused)
+                .safeTextInputLocked(isInputLocked) {
+                    exampleFieldFocused = false
+                }
                 .frame(minHeight: AgentFlowComponentSize.controlMd)
                 if let notice = authority.exampleNotice {
                     NaraNote(message: notice, tone: .neutral)
                 }
             }
             if grant.settings.count > 0 {
-                Button("모두 삭제하고 철회", role: .destructive) { confirming = true }
+                Button("모두 삭제하고 철회", role: .destructive) {
+                    exampleFieldFocused = false
+                    confirming = true
+                }
                     .buttonStyle(DangerButtonStyle())
+                    .disabled(isInputLocked)
             }
         }
-        .disabled(!authority.canChangeExamples)
         .naraManagedAlert(
             model: confirming ? NaraAlertModel(
                 id: "reply-style-revoke-all",

@@ -3,11 +3,17 @@ import AgentFlowDomain
 import SwiftUI
 
 struct BotMemoryEditSheet: View {
+    private enum Field: Hashable {
+        case title
+        case body
+    }
+
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     let viewModel: BotDashboardMemoryViewModel
     let save: (BotMemoryNoteEdit) async -> Bool
     @State private var edit: BotMemoryNoteEdit
+    @FocusState private var focusedField: Field?
 
     init(
         note: BotMemoryNote,
@@ -48,14 +54,30 @@ struct BotMemoryEditSheet: View {
                     }
                 }
                 Section("기억 내용") {
-                    TextField("제목", text: $edit.title, axis: .vertical)
-                        .accessibilityIdentifier("bot-memory-edit-title")
-                    TextField("내용", text: $edit.body, axis: .vertical)
-                        .lineLimit(3...12)
-                        .accessibilityIdentifier("bot-memory-edit-body")
+                    TextField(
+                        "제목",
+                        text: SafeTextInput.binding($edit.title, isLocked: viewModel.isMutating),
+                        axis: .vertical
+                    )
+                    .focused($focusedField, equals: .title)
+                    .safeTextInputLocked(viewModel.isMutating) {
+                        if focusedField == .title { focusedField = nil }
+                    }
+                    .accessibilityIdentifier("bot-memory-edit-title")
+                    TextField(
+                        "내용",
+                        text: SafeTextInput.binding($edit.body, isLocked: viewModel.isMutating),
+                        axis: .vertical
+                    )
+                    .lineLimit(3...12)
+                    .focused($focusedField, equals: .body)
+                    .safeTextInputLocked(viewModel.isMutating) {
+                        if focusedField == .body { focusedField = nil }
+                    }
+                    .accessibilityIdentifier("bot-memory-edit-body")
                     Toggle("상단 고정", isOn: $edit.pinned)
+                        .disabled(viewModel.isMutating)
                 }
-                .disabled(viewModel.isMutating)
                 if !viewModel.canMutate {
                     Section {
                         Text(viewModel.mutationDisabledReason ?? "보기 전용 연결에서는 기억을 수정할 수 없습니다.")
@@ -64,17 +86,26 @@ struct BotMemoryEditSheet: View {
                     }
                 }
             }
+            .onChange(of: viewModel.isMutating, initial: true) { _, mutating in
+                if SafeTextInput.shouldClearFocus(isLocked: mutating) {
+                    focusedField = nil
+                }
+            }
             .navigationTitle("봇 기억 수정")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("취소") { dismiss() }
-                        .disabled(viewModel.isMutating)
+                    Button("취소") {
+                        focusedField = nil
+                        dismiss()
+                    }
+                    .disabled(viewModel.isMutating)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(viewModel.isMutating ? "저장 중…" : "저장") {
+                        focusedField = nil
                         Task { if await save(edit) { dismiss() } }
                     }
                     .disabled(!viewModel.canMutate || viewModel.isMutating || !edit.isComplete || target != .current)

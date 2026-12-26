@@ -4,6 +4,7 @@ import SwiftUI
 struct PersonalDraftSection: View {
     let authority: PersonalAssistAuthority
     let grant: PersonalAssistGrant
+    @FocusState private var inputFocused: Bool
 
     private var editor: PersonalDraftEditor { authority.editor }
 
@@ -30,15 +31,28 @@ struct PersonalDraftSection: View {
             .font(.footnote)
         TextField(
             "답장에 담을 내용을 입력하세요",
-            text: Binding(get: { authority.editor.input }, set: { authority.type($0, as: grant) }),
+            text: SafeTextInput.binding(
+                get: { authority.editor.input },
+                set: { authority.type($0, as: grant) },
+                isLocked: editor.creating
+            ),
             axis: .vertical
         )
         .textFieldStyle(.roundedBorder)
-        .disabled(editor.creating)
-        action("초안 만들기") { authority.create(grant) }
+        .focused($inputFocused)
+        .safeTextInputLocked(editor.creating) {
+            inputFocused = false
+        }
+        action("초안 만들기") {
+            inputFocused = false
+            authority.create(grant)
+        }
             .buttonStyle(.borderedProminent)
             .disabled(!authority.canRequest || !grant.settings.canRequestDraft(editor.input))
-        action("작성 닫기") { authority.close(grant) }.buttonStyle(.bordered)
+        action("작성 닫기") {
+            inputFocused = false
+            authority.close(grant)
+        }.buttonStyle(.bordered)
     }
 
     @ViewBuilder

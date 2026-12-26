@@ -9,6 +9,7 @@ public struct SessionQuestionCard: View {
     private let phase: SessionQuestionPhase?
     private let blockedReason: String?
     private let send: (ProjectSessionIntent) -> Void
+    @FocusState private var focusedQuestionId: String?
 
     public init(
         item: SessionUserQuestion,
@@ -73,6 +74,11 @@ public struct SessionQuestionCard: View {
         .padding(AgentFlowSpace.u3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard()
+        .onChange(of: acceptsInput, initial: true) { _, accepts in
+            if SafeTextInput.shouldClearFocus(isLocked: !accepts) {
+                focusedQuestionId = nil
+            }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("session-question-\(item.requestId)")
     }
@@ -99,9 +105,10 @@ public struct SessionQuestionCard: View {
             if question.allowsFreeText {
                 TextField(
                     question.numberFormat == nil ? "직접 입력" : "숫자 입력",
-                    text: Binding(
+                    text: SafeTextInput.binding(
                         get: { draft.freeText[question.id] ?? "" },
-                        set: { send(.updateQuestionText(requestId: item.requestId, questionId: question.id, text: $0)) }
+                        set: { send(.updateQuestionText(requestId: item.requestId, questionId: question.id, text: $0)) },
+                        isLocked: !acceptsInput
                     ),
                     axis: .vertical
                 )
@@ -109,6 +116,7 @@ public struct SessionQuestionCard: View {
                 .textFieldStyle(.plain)
                 .font(AgentFlowFont.ui)
                 .foregroundStyle(palette.fg)
+                .focused($focusedQuestionId, equals: question.id)
                 .padding(.horizontal, AgentFlowSpace.u2_5)
                 .padding(.vertical, AgentFlowSpace.u2)
                 .frame(minHeight: AgentFlowLayout.controlMinHeight, alignment: .leading)
@@ -120,7 +128,11 @@ public struct SessionQuestionCard: View {
                     RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
                         .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
                 )
-                .disabled(!acceptsInput)
+                .safeTextInputLocked(!acceptsInput) {
+                    if focusedQuestionId == question.id {
+                        focusedQuestionId = nil
+                    }
+                }
                 .accessibilityIdentifier("session-question-text-\(question.id)")
             }
             if draft.hasInvalidNumber(in: question) {
@@ -202,6 +214,7 @@ public struct SessionQuestionCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Button {
+                focusedQuestionId = nil
                 send(.answerQuestion(requestId: item.requestId))
             } label: {
                 HStack(spacing: AgentFlowSpace.u2) {
@@ -213,7 +226,10 @@ public struct SessionQuestionCard: View {
             .disabled(!acceptsInput || draft.answers(for: item.questions) == nil)
             .accessibilityIdentifier("session-question-send")
             if item.mcpServer != nil {
-                Button("답하지 않고 닫기") { send(.dismissQuestion(requestId: item.requestId)) }
+                Button("답하지 않고 닫기") {
+                    focusedQuestionId = nil
+                    send(.dismissQuestion(requestId: item.requestId))
+                }
                     .buttonStyle(SurfaceSecondaryButtonStyle())
                     .disabled(!acceptsInput)
                     .accessibilityIdentifier("session-question-dismiss")

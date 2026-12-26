@@ -219,6 +219,11 @@ struct ImageEnginesSectionView: View {
 }
 
 struct UsageSettingsSectionView: View {
+    private enum Field: Hashable {
+        case timezone
+        case warnPercent
+    }
+
     @Environment(\.colorScheme) private var colorScheme
     let connection: ConnectionStore
     @State private var preferences: UsagePreferences?
@@ -228,12 +233,14 @@ struct UsageSettingsSectionView: View {
     @State private var isSaving = false
     @State private var errorMessage: String?
     @State private var statusMessage: String?
+    @FocusState private var focusedField: Field?
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let scope = DirectoryScope(connection.state)
         let canEdit = Wave3ParityPolicy.canSaveUsageSettings(scope: connection.state.activeProfile?.scope)
             && connection.state.canEditWorkspace
+        let isInputLocked = !canEdit || isSaving
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             SectionHeading(text: "사용량 · 예산 설정")
             if let errorMessage {
@@ -246,12 +253,24 @@ struct UsageSettingsSectionView: View {
                 ProgressView("사용량 설정 불러오는 중")
             } else if let preferences {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                    TextField("시간대 (예: Asia/Seoul)", text: $timezoneDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .disabled(!canEdit || isSaving)
-                    TextField("한도 경고 비율 (1~100)", text: $warnPercentDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .disabled(!canEdit || isSaving)
+                    TextField(
+                        "시간대 (예: Asia/Seoul)",
+                        text: SafeTextInput.binding($timezoneDraft, isLocked: isInputLocked)
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focusedField, equals: .timezone)
+                    .safeTextInputLocked(isInputLocked) {
+                        if focusedField == .timezone { focusedField = nil }
+                    }
+                    TextField(
+                        "한도 경고 비율 (1~100)",
+                        text: SafeTextInput.binding($warnPercentDraft, isLocked: isInputLocked)
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focusedField, equals: .warnPercent)
+                    .safeTextInputLocked(isInputLocked) {
+                        if focusedField == .warnPercent { focusedField = nil }
+                    }
                     KeyValueCard(rows: [
                         ("등록 예산", "\((preferences.settings.budgets ?? []).count)건"),
                         ("사용자 가격표", "\((preferences.settings.prices ?? []).count)건"),
@@ -259,6 +278,7 @@ struct UsageSettingsSectionView: View {
                     ])
                     if canEdit {
                         Button(isSaving ? "저장 중..." : "사용량 설정 저장") {
+                            focusedField = nil
                             Task { await save(expectedScope: scope) }
                         }
                         .buttonStyle(.borderedProminent)
@@ -276,6 +296,11 @@ struct UsageSettingsSectionView: View {
                 }
                 .padding(AgentFlowSpace.u3)
                 .agentFlowCard()
+                .onChange(of: isInputLocked, initial: true) { _, locked in
+                    if SafeTextInput.shouldClearFocus(isLocked: locked) {
+                        focusedField = nil
+                    }
+                }
             } else {
                 Text("호스트에 연결하면 사용량 설정을 확인하고 수정할 수 있습니다.")
                     .font(AgentFlowFont.xxs)

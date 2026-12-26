@@ -409,27 +409,38 @@ private struct ProjectVision: View {
     @State private var text = ""
     @State private var revision = 0
     @State private var action = WorkspaceAction()
+    @FocusState private var editorFocused: Bool
 
     var body: some View {
+        let isInputLocked = action.busy || !connection.state.canEditWorkspace
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             if let failure = action.failure { RefusalNoticeBanner(title: "비전을 확인하세요", detail: failure) }
             if let original {
                 HStack {
-                    Button("되돌리기") { text = original }.disabled(action.busy || text == original)
+                    Button("되돌리기") {
+                        editorFocused = false
+                        text = original
+                    }.disabled(action.busy || text == original)
                     Spacer()
                     Button("저장") {
+                        editorFocused = false
                         let draft = text
                         let id = project.id
                         action.run(connection) { client in
                             try await client.saveVision(id, original: original, draft: draft)
                         } success: { self.original = draft }
                     }
-                    .disabled(action.busy || text == original || !connection.state.canEditWorkspace)
+                    .disabled(isInputLocked || text == original)
                     .accessibilityIdentifier("project-vision-save")
                 }
-                TextEditor(text: $text).frame(minHeight: 200).accessibilityLabel("프로젝트 비전")
+                TextEditor(text: SafeTextInput.binding($text, isLocked: isInputLocked))
+                    .frame(minHeight: 200)
+                    .focused($editorFocused)
+                    .safeTextInputLocked(isInputLocked) {
+                        editorFocused = false
+                    }
+                    .accessibilityLabel("프로젝트 비전")
                     .accessibilityIdentifier("project-vision-editor")
-                    .disabled(action.busy || !connection.state.canEditWorkspace)
             } else if action.failure == nil { ProgressView() }
             if action.failure != nil { Button("다시 불러오기") { revision += 1 } }
         }
