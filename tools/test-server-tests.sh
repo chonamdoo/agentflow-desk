@@ -265,6 +265,7 @@ case "$command" in
         echo "testbinaries $group $lists" >> "$FAKE_DIR/calls"
         echo "tree $group ${AFDESK_TEST_BINARIES_TREE:-}" >> "$FAKE_DIR/calls"
         echo "fake output-begin $group"
+        [ "$group" != nested ] || [ -z "${FAKE_JUNIT_XML:-}" ] || echo "test result: ok. 99 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
         step "run-$group"
         echo "fake output-end $group"
         target="$(jq -r '.target' "$binaries")"
@@ -283,7 +284,15 @@ case "$command" in
           echo "helper $group $variable=$value holds=$holds" >> "$FAKE_DIR/calls"
         done
         mkdir -p "$target/nextest/$group"
-        echo "$group" > "$target/nextest/$group/junit.xml"
+        if [ -n "${FAKE_JUNIT_XML:-}" ]; then
+          case "$group" in
+            server) printf '<testsuites name="nextest-run" tests="6" failures="0" errors="0">\n  <testsuite name="s" tests="6" disabled="1" errors="0" failures="0"/>\n</testsuites>\n' > "$target/nextest/$group/junit.xml" ;;
+            other) printf '<testsuites name="nextest-run" tests="8" failures="0" errors="0">\n  <testsuite name="o" tests="8" disabled="0" errors="0" failures="0"/>\n</testsuites>\n' > "$target/nextest/$group/junit.xml" ;;
+            nested) printf '<testsuites name="nextest-run" tests="4" failures="1" errors="0">\n  <testsuite name="n" tests="4" disabled="0" errors="0" failures="1"/>\n</testsuites>\n' > "$target/nextest/$group/junit.xml" ;;
+          esac
+        else
+          echo "$group" > "$target/nextest/$group/junit.xml"
+        fi
         finished "run-$group"
         [ "${FAKE_FAIL_GROUP:-}" != "$group" ] || exit 100
         ;;
@@ -679,6 +688,7 @@ fail() {
 
 RUNNER_ENV=(env -u AFDESK_SERVER_BIN -u AF_DESK_SERVER_BIN
   -u AFDESK_DESK_SKILLS_BIN -u AFDESK_JOURNEY_RUNNER_BIN -u AFDESK_QA_NODE_BIN
+  -u AF_SERVER_TESTS_NESTED_JOBS
   -u SERVER_TEST_THREADS_SERVER -u SERVER_TEST_THREADS_OTHER -u SERVER_TEST_THREADS_NESTED
   -u SERVER_TESTS_STOP_SECONDS -u AFDESK_TEST_BINARIES -u AFDESK_TEST_BINARIES_TREE
   -u SERVER_TESTS_MEMORY_DISK_GB -u CARGO_BUILD_BUILD_DIR
@@ -886,10 +896,19 @@ config_has "path = \"junit.xml\""
 config_has "[profile.server]"
 config_has "[profile.other]"
 config_has "[profile.nested]"
+config_has "[test-groups.heavy_subprocess]"
+config_has "max-threads = 4"
+if grep -qE 'retries[[:space:]]*=[[:space:]]*[1-9]' "$CONFIG"; then
+  echo "FAIL: nextest.toml must enforce retries = 0 across all profiles" >&2
+  exit 1
+fi
 if grep -q "terminate-after" "$CONFIG"; then
   echo "FAIL: nextest.toml must not terminate slow tests" >&2
   exit 1
 fi
+for needle in 'binary_id(=af-desk-server::s8_bundle_5)' 'binary_id(=af-desk-server::all)' 'test(/^s8_bundle_5::/)' 'test(/^g1_wiring_gate::/)' 'test(/^property_suite::wiring::/)'; do
+  grep -qF -- "$needle" "$CONFIG" || { echo "FAIL: nextest.toml misses priority selector: $needle" >&2; exit 1; }
+done
 
 shells=(bash)
 if ! [ "$(command -v bash)" -ef /bin/bash ]; then
@@ -1006,8 +1025,8 @@ for SHELL_BIN in "${shells[@]}"; do
   [ "$(grep -c '^warm-exec ' "$CALLS")" = 4 ] \
     || fail "each binary in binaries.json must be warmed exactly once"
   lacks "$CALLS" "--ignored"
-  threads_are 12 6 1
-  has "$OUT" "==> 시험 스레드: server=12 other=6 nested=1 (CPU 18)"
+  threads_are 16 8 2
+  has "$OUT" "==> 시험 스레드: server=16 other=8 nested=2 (CPU 18)"
   test_binaries_are nested "$BOTH_LISTS"
   test_binaries_are server ""
   test_binaries_are other ""
@@ -1093,6 +1112,36 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   for group in server other nested; do
     [ "$(cat "$TMP_DIR/target/nextest/default/junit-$group.xml")" = "$group" ] || fail "$group junit lost"
   done
+  has "$OUT" "==> 단계별 시간 요약 (초 / 통과 / 실패 / 무시):"
+  tsv="$TMP_DIR/target/nextest/default/timings.tsv"
+  json="$TMP_DIR/target/nextest/default/timings.json"
+  [ -f "$tsv" ] && [ -f "$json" ] || fail "timing report files missing"
+  expected_phases="init prepare plain server_build server_warm other_build other_warm feature_build server other nested report total"
+  [ "$(awk 'NR > 1 { print $1 }' "$tsv" | tr '\n' ' ' | sed 's/ $//')" = "$expected_phases" ] || fail "timing TSV phases mismatch"
+  jq -e --arg phases "$expected_phases" '
+    .schemaVersion == 1
+    and .exitCode == 0
+    and .threads == {server: 16, other: 8, nested: 2}
+    and ((.phases | map(.phase) | join(" ")) == $phases)
+    and (.phases | all((.seconds | type == "number") and (.passed | type == "number") and (.failed | type == "number") and (.ignored | type == "number")))
+  ' "$json" > /dev/null || fail "timing JSON invalid: $(cat "$json")"
+
+  CASE="timing report accounts for junit and feature test counts and removes stale reports"
+  feature_fixtures
+  mkdir -p "$TMP_DIR/target/nextest/default"
+  echo stale > "$TMP_DIR/target/nextest/default/timings.tsv"
+  echo stale > "$TMP_DIR/target/nextest/default/timings.json"
+  run_ok FAKE_JUNIT_XML=1 "${run[@]}" run
+  jq -e '
+    def p(n): (.phases[] | select(.phase == n));
+    p("server").passed == 5 and p("server").failed == 0 and p("server").ignored == 1
+    and p("other").passed == 8 and p("other").failed == 0 and p("other").ignored == 0
+    and p("nested").passed == 5 and p("nested").failed == 1 and p("nested").ignored == 2
+    and p("total").passed == 18 and p("total").failed == 1 and p("total").ignored == 3
+  ' "$TMP_DIR/target/nextest/default/timings.json" > /dev/null \
+    || fail "timing counts mismatch: $(cat "$TMP_DIR/target/nextest/default/timings.json")"
+  has "$OUT" "total"
+  has "$TMP_DIR/target/nextest/default/timings.tsv" "total	ok	"
 
   CASE="old object files are deleted before the first build"
   reset_fixtures
@@ -1318,13 +1367,28 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   has "$CALLS" "--target-dir $real_repo/reltarget/plain"
   rm -rf "$FAKE_REPO/reltarget"
 
-  for case_spec in '4 2 1' '1 1 1' '2 1 1'; do
-    read -r cpus server_threads other_threads <<< "$case_spec"
+  for case_spec in '4 2 1 1' '1 1 1 1' '2 1 1 1' '12 8 4 2' '16 14 7 2'; do
+    read -r cpus server_threads other_threads nested_threads <<< "$case_spec"
     CASE="default thread counts on $cpus CPUs"
     reset_fixtures
     run_ok FAKE_CPUS="$cpus" "${run[@]}" run
-    threads_are "$server_threads" "$other_threads" 1
-    has "$OUT" "server=$server_threads other=$other_threads nested=1 (CPU $cpus)"
+    threads_are "$server_threads" "$other_threads" "$nested_threads"
+    has "$OUT" "server=$server_threads other=$other_threads nested=$nested_threads (CPU $cpus)"
+  done
+
+  CASE="AF_SERVER_TESTS_NESTED_JOBS sets nested concurrency and SERVER_TEST_THREADS_NESTED overrides it"
+  reset_fixtures
+  run_ok AF_SERVER_TESTS_NESTED_JOBS=3 "${run[@]}" run
+  threads_are 16 8 3
+  has "$OUT" "server=16 other=8 nested=3 (CPU 18)"
+  reset_fixtures
+  run_ok AF_SERVER_TESTS_NESTED_JOBS=3 SERVER_TEST_THREADS_NESTED=4 "${run[@]}" run
+  threads_are 16 8 4
+  for value in 0 -1 1.5 08 many ''; do
+    CASE="AF_SERVER_TESTS_NESTED_JOBS rejects '$value'"
+    reset_fixtures
+    run_blocked "AF_SERVER_TESTS_NESTED_JOBS=$value" "${run[@]}" run
+    has "$OUT" "AF_SERVER_TESTS_NESTED_JOBS 는 1 이상의 정수여야 합니다: '$value'"
   done
 
   for broken in FAKE_CPUS_FAIL=1 FAKE_CPUS=many FAKE_CPUS=0 FAKE_CPUS=; do
@@ -1345,7 +1409,7 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   CASE="one thread count can be set alone"
   reset_fixtures
   run_ok SERVER_TEST_THREADS_OTHER=9 "${run[@]}" run
-  threads_are 12 9 1
+  threads_are 16 9 2
 
   for group in SERVER OTHER NESTED; do
     for value in 0 -1 1.5 08 many num-cpus ''; do
