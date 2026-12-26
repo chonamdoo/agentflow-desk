@@ -41,6 +41,7 @@ import {
 } from "@/components/shell/ambient-bar";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { ProjectTitleMenu } from "@/components/shell/project-title-menu";
+import { ArchiveSessionDialog } from "@/components/shell/sidebar/archive-open-work-list";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -215,6 +216,7 @@ export function ThreadHeader({
   const actionsTriggerRef = useRef<HTMLButtonElement>(null);
   const openingDialogRef = useRef(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [archiveOpen, setArchiveOpen] = useState(false);
 
   const everyday = isEverydaySession(session);
   const projectMenu = !hideProjectMenu && session.role !== "orchestrator" ? project : undefined;
@@ -592,7 +594,13 @@ export function ThreadHeader({
                     <ArchiveRestore /> {t("thread.unarchive")}
                   </DropdownMenuItem>
                 ) : (
-                  <DropdownMenuItem onSelect={actions.archive}>
+                  <DropdownMenuItem
+                    data-testid="thread-archive-session"
+                    onSelect={() => {
+                      openingDialogRef.current = true;
+                      setArchiveOpen(true);
+                    }}
+                  >
                     <Archive /> {t("thread.archiveSession")}
                   </DropdownMenuItem>
                 )}
@@ -650,6 +658,15 @@ export function ThreadHeader({
             onClose={() => setDeleteOpen(false)}
           />
         ) : null}
+        <ArchiveSessionDialog
+          sessionId={session.id}
+          projectId={session.projectId}
+          title={session.title ?? session.purpose}
+          session={session}
+          active
+          open={archiveOpen}
+          onOpenChange={setArchiveOpen}
+        />
         {fresh.dialog}
       </div>
     </header>
