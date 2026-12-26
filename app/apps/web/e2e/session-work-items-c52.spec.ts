@@ -178,6 +178,8 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
     await expect(noticeA).toContainText("run.done");
     await expect(noticeA).toContainText("TodoWrite");
     await expect(noticeA).toContainText("B2");
+    await expect(pageA.getByTestId("work-items-ai-todos")).toHaveCount(0);
+    await expect(pageA.getByTestId("work-items-ai-todos-cleared")).toHaveCount(0);
     await expect(noticeA).toContainText("isRunDoneTruth: false");
 
     await pageA.getByTestId("work-item-title-input").fill("첫 번째 작업 항목");

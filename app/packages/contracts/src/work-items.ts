@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { Id } from "./common";
+import { WorkItemActor } from "./session-todos";
 
 export const SessionWorkItemStatus = z.enum([
   "open",
@@ -22,6 +23,10 @@ export const SessionWorkItem = z.object({
   status: SessionWorkItemStatus,
   evidenceRef: z.string().nullable(),
   revision: z.number(),
+  pinned: z.boolean().optional(),
+  humanProtected: z.boolean().optional(),
+  lastEditor: WorkItemActor.optional(),
+  terminalLocked: z.boolean().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });

@@ -84,11 +84,42 @@ export function formatWorkItemError(
           message: translate(lang, "workItems.error.revisionConflict", { code: error.code }),
         };
       }
-      if (error.code === "work_item_unmet_dependencies") {
+      if (error.code === "work_item_human_protected") {
+        return {
+          status: error.status,
+          code: error.code,
+          message: translate(lang, "workItems.error.humanProtected", { code: error.code }),
+        };
+      }
+      if (error.code === "work_item_terminal_locked") {
+        return {
+          status: error.status,
+          code: error.code,
+          message: translate(lang, "workItems.error.terminalLocked", { code: error.code }),
+        };
+      }
+      if (error.code === "work_item_idempotency_mismatch") {
+        return {
+          status: error.status,
+          code: error.code,
+          message: translate(lang, "workItems.error.idempotencyMismatch", { code: error.code }),
+        };
+      }
+      if (
+        error.code === "work_item_dependency_incomplete" ||
+        error.code === "work_item_unmet_dependencies"
+      ) {
         return {
           status: error.status,
           code: error.code,
           message: translate(lang, "workItems.error.unmetDependencies", { code: error.code }),
+        };
+      }
+      if (error.code === "work_item_limit_exceeded") {
+        return {
+          status: error.status,
+          code: error.code,
+          message: translate(lang, "workItems.error.limitExceeded", { code: error.code }),
         };
       }
       if (error.code === "work_item_terminal_revival_blocked") {
@@ -174,6 +205,7 @@ export async function createSessionWorkItem(
     readonly verbatimConstraint?: string;
     readonly assignee?: string;
     readonly idempotencyKey?: string;
+    readonly expectedRevision?: number;
   },
 ): Promise<SessionWorkItemMutationResponse> {
   const res = await fetch(
@@ -187,6 +219,9 @@ export async function createSessionWorkItem(
         ...(input.verbatimConstraint ? { verbatimConstraint: input.verbatimConstraint } : {}),
         ...(input.assignee ? { assignee: input.assignee } : {}),
         ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+        ...(input.expectedRevision !== undefined
+          ? { expectedRevision: input.expectedRevision }
+          : {}),
       }),
     },
   );

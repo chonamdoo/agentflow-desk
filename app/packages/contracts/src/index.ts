@@ -85,6 +85,7 @@ export * from "./search";
 export * from "./search-text";
 export * from "./self-improvement";
 export * from "./session-files";
+export * from "./session-todos";
 export * from "./settings";
 export * from "./skill-evaluation";
 export * from "./skills-sync";
