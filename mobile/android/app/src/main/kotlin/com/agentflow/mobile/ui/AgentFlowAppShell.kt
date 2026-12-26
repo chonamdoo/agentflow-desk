@@ -290,9 +290,10 @@ fun AgentFlowAppShell(
             homeViewModel.refresh()
         }
     }
-    LaunchedEffect(settingsViewModel, schedulesViewModel) {
+    LaunchedEffect(settingsViewModel, schedulesViewModel, botParityViewModel) {
         settingsViewModel.realtimeEvents.collect { event ->
             schedulesViewModel.onRealtimeEvent(event)
+            botParityViewModel.onRealtimeEvent(event)
             when (event) {
                 is com.agentflow.mobile.core.model.DeskRealtimeEvent.InboxChanged,
                 is com.agentflow.mobile.core.model.DeskRealtimeEvent.SessionDeleted,

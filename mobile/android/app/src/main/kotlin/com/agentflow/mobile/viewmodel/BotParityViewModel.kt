@@ -91,7 +91,6 @@ class BotParityViewModel private constructor(
     private var dashboardEdits: Long = 0L
     private var memoryEdits: Long = 0L
     private var loadJob: Job? = null
-    private var botEventsJob: Job? = null
     private var memoryReloadJob: Job? = null
     private var dashboardReloadJob: Job? = null
     private var checklistLoadGeneration: Long = 0L
@@ -113,8 +112,6 @@ class BotParityViewModel private constructor(
         loadGeneration++
         checklistLoadGeneration++
         loadJob?.cancel()
-        botEventsJob?.cancel()
-        botEventsJob = null
         memoryReloadJob?.cancel()
         dashboardReloadJob?.cancel()
         checklistLoadJob?.cancel()
@@ -132,7 +129,6 @@ class BotParityViewModel private constructor(
         )
         if (host != null && cleanBot != null) {
             refreshAll()
-            watchBotEvents(host, cleanBot, bindingGeneration)
         }
     }
 
@@ -141,8 +137,6 @@ class BotParityViewModel private constructor(
         loadGeneration++
         checklistLoadGeneration++
         loadJob?.cancel()
-        botEventsJob?.cancel()
-        botEventsJob = null
         memoryReloadJob?.cancel()
         dashboardReloadJob?.cancel()
         checklistLoadJob?.cancel()
@@ -154,27 +148,22 @@ class BotParityViewModel private constructor(
         _state.value = BotParityUiState()
     }
 
-    private fun watchBotEvents(host: HostProfile, botId: String, expectedBinding: Long) {
-        botEventsJob?.cancel()
-        botEventsJob = viewModelScope.launch {
-            pageEvents().collect { event ->
-                if (!isCurrentBinding(expectedBinding, host, botId)) return@collect
-                when (event) {
-                    is DeskRealtimeEvent.BotMemoryChanged -> {
-                        if (event.botId == botId) reloadMemory()
-                    }
-                    is DeskRealtimeEvent.BotDashboardChanged -> {
-                        if (event.botId == botId) reloadDashboardSilently()
-                    }
-                    is DeskRealtimeEvent.Reconnected -> {
-                        if (event.reason != "ws_connected") {
-                            reloadMemory()
-                            reloadDashboardSilently()
-                        }
-                    }
-                    else -> Unit
+    fun onRealtimeEvent(event: DeskRealtimeEvent) {
+        val botId = boundBotId ?: return
+        when (event) {
+            is DeskRealtimeEvent.BotMemoryChanged -> {
+                if (event.botId == botId) reloadMemory()
+            }
+            is DeskRealtimeEvent.BotDashboardChanged -> {
+                if (event.botId == botId) reloadDashboardSilently()
+            }
+            is DeskRealtimeEvent.Reconnected -> {
+                if (event.reason != "ws_connected") {
+                    reloadMemory()
+                    reloadDashboardSilently()
                 }
             }
+            else -> Unit
         }
     }
 
