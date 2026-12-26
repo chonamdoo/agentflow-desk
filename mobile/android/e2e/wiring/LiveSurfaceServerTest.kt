@@ -191,6 +191,19 @@ class LiveSurfaceServerTest : WiringServerCase() {
             }
             assertTrue(viewerB.state.value.canSendControlInput)
             assertFalse(viewerA.state.value.canSendControlInput)
+
+            compose.runOnIdle {
+                viewerB.setTextInputOpen(true)
+                viewerB.editTextDraft("반납 전 초안")
+                viewerB.releaseControl()
+            }
+            await {
+                !viewerB.state.value.holdsLocalControlLease &&
+                    viewerB.state.value.activeSurface?.controlOwner == LiveSurfaceControlOwner.NONE
+            }
+            assertFalse(viewerB.state.value.canSendControlInput)
+            assertFalse(viewerB.state.value.textInputOpen)
+            assertEquals("", viewerB.state.value.textInputDraft)
         } finally {
             compose.runOnIdle {
                 viewerA.detachSession()

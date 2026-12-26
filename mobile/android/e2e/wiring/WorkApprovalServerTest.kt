@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -22,6 +23,7 @@ import androidx.compose.ui.test.performTextInput
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.AccountFailoverSnapshot
 import com.agentflow.mobile.core.model.AfActionAnswer
 import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.EvidenceDetail
@@ -30,6 +32,8 @@ import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.OptionalFieldPatch
+import com.agentflow.mobile.core.model.ProviderFailoverPolicyData
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.SwarmBatchState
 import com.agentflow.mobile.core.model.SwarmPlanException
 import com.agentflow.mobile.core.model.SwarmSlicePatch
@@ -39,20 +43,34 @@ import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.AfActRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import com.agentflow.mobile.data.repository.AfActionRepositoryImpl
+import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
 import com.agentflow.mobile.data.repository.SwarmBatchRepositoryImpl
 import com.agentflow.mobile.domain.mvi.ActionButtonState
+import com.agentflow.mobile.domain.repository.AccountFailoverRepository
 import com.agentflow.mobile.domain.repository.EvidenceImageRepository
 import com.agentflow.mobile.domain.repository.EvidenceRepository
+import com.agentflow.mobile.domain.repository.PushQuietHours
+import com.agentflow.mobile.domain.repository.PushRegistrationRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import com.agentflow.mobile.notification.ApprovalNotifier
+import com.agentflow.mobile.notification.OngoingStatusNotifier
+import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.push.PushRegistrar
+import com.agentflow.mobile.push.PushTokenSource
 import com.agentflow.mobile.ui.screens.SwarmPlanSection
 import com.agentflow.mobile.ui.screens.workActions
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
+import com.agentflow.mobile.viewmodel.SettingsViewModel
 import com.agentflow.mobile.viewmodel.SwarmPlanActions
 import com.agentflow.mobile.viewmodel.SwarmPlanViewModel
 import java.io.File
 import java.security.MessageDigest
+import java.time.ZoneId
+import java.util.Collections
+import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -64,6 +82,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -485,179 +504,250 @@ class WorkApprovalServerTest : WiringServerCase() {
         assertEquals("plan_sha_mismatch", mismatchErr.errorCode)
         assertTrue(mismatchErr.needsRefresh)
 
-        val revised = runBlocking {
-            ownerRepo.reviseBatch(
-                projectId = projectId,
-                batchId = planId,
-                planSha = planSha,
-                baseOid = null,
-                slices = listOf(
-                    SwarmSlicePatch(
-                        ref = "s1",
-                        task = "First task revised",
-                        ownedPaths = listOf("a.txt"),
-                        acceptanceCommand = "true",
-                        provider = "claude",
-                        model = "sonnet",
-                        effortChange = OptionalFieldPatch.Unchanged,
-                        compositionChange = OptionalFieldPatch.Unchanged,
-                    ),
-                    SwarmSlicePatch(
-                        ref = "s2",
-                        task = "Second task",
-                        ownedPaths = listOf("b.txt"),
-                        acceptanceCommand = "true",
-                        provider = "claude",
-                        model = "sonnet",
-                        effortChange = OptionalFieldPatch.Unchanged,
-                        compositionChange = OptionalFieldPatch.Unchanged,
-                    ),
-                ),
-            ).getOrThrow()
-        }
-        assertTrue(revised.planSha != planSha)
-        val s1AfterRevise = revised.slices.single { it.ref == "s1" }
-        assertEquals("high", s1AfterRevise.effort)
-        assertEquals("Demo Flow", s1AfterRevise.composition?.label)
-        assertEquals(workflowSha.take(12), s1AfterRevise.composition?.sha256Short)
-
+        val settingsVm = realtimeSettingsViewModel(ownerToken, ownerPhone, ownerExpiry)
+        val receivedSwarmSignals = Collections.synchronizedList(mutableListOf<String>())
         val vm = SwarmPlanViewModel(ownerRepo, ownerExpiry).apply { bind(ownerPhone.host, projectId) }
-        compose.setContent {
-            val state by vm.state.collectAsState()
-            AgentFlowTheme(darkTheme = false) {
-                ProvideNaraSheetHost {
-                    Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                        SwarmPlanSection(
-                            state = state,
-                            canEdit = true,
-                            authExpired = false,
-                            isOffline = false,
-                            estopActive = false,
-                            hostMode = HostMode.NORMAL,
-                            actions = SwarmPlanActions(
-                                onRefresh = vm::refresh,
-                                onApprove = vm::approve,
-                                onReject = vm::reject,
-                                onRevise = vm::revise,
-                                onRetry = vm::retry,
-                            ),
-                        )
+        try {
+            settingsVm.syncRealtime(true)
+            compose.setContent {
+                val state by vm.state.collectAsState()
+                LaunchedEffect(settingsVm, projectId) {
+                    settingsVm.swarmBatchRefreshSignals.collect { targetProjectId ->
+                        receivedSwarmSignals.add(targetProjectId)
+                        if (targetProjectId.isEmpty() || targetProjectId == projectId) {
+                            vm.refresh()
+                        }
+                    }
+                }
+                AgentFlowTheme(darkTheme = false) {
+                    ProvideNaraSheetHost {
+                        Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                            SwarmPlanSection(
+                                state = state,
+                                canEdit = true,
+                                authExpired = false,
+                                isOffline = false,
+                                estopActive = false,
+                                hostMode = HostMode.NORMAL,
+                                actions = SwarmPlanActions(
+                                    onRefresh = vm::refresh,
+                                    onApprove = vm::approve,
+                                    onReject = vm::reject,
+                                    onRevise = vm::revise,
+                                    onRetry = vm::retry,
+                                ),
+                            )
+                        }
                     }
                 }
             }
+            await {
+                vm.state.value.batches.any { it.batchId == planId && it.planSha == planSha } &&
+                    receivedSwarmSignals.contains("")
+            }
+
+            val revised = runBlocking {
+                ownerRepo.reviseBatch(
+                    projectId = projectId,
+                    batchId = planId,
+                    planSha = planSha,
+                    baseOid = null,
+                    slices = listOf(
+                        SwarmSlicePatch(
+                            ref = "s1",
+                            task = "First task revised",
+                            ownedPaths = listOf("a.txt"),
+                            acceptanceCommand = "true",
+                            provider = "claude",
+                            model = "sonnet",
+                            effortChange = OptionalFieldPatch.Unchanged,
+                            compositionChange = OptionalFieldPatch.Unchanged,
+                        ),
+                        SwarmSlicePatch(
+                            ref = "s2",
+                            task = "Second task",
+                            ownedPaths = listOf("b.txt"),
+                            acceptanceCommand = "true",
+                            provider = "claude",
+                            model = "sonnet",
+                            effortChange = OptionalFieldPatch.Unchanged,
+                            compositionChange = OptionalFieldPatch.Unchanged,
+                        ),
+                    ),
+                ).getOrThrow()
+            }
+            assertTrue(revised.planSha != planSha)
+            val s1AfterRevise = revised.slices.single { it.ref == "s1" }
+            assertEquals("high", s1AfterRevise.effort)
+            assertEquals("Demo Flow", s1AfterRevise.composition?.label)
+            assertEquals(workflowSha.take(12), s1AfterRevise.composition?.sha256Short)
+
+            await {
+                receivedSwarmSignals.contains(projectId) &&
+                    vm.state.value.batches.any { it.batchId == planId && it.planSha == revised.planSha }
+            }
+            compose.waitForIdle()
+            compose.onNodeWithText("작업 흐름: Demo Flow").assertExists()
+
+            compose.onNodeWithTag("swarm-plan-reject-$planId").performScrollTo().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("nara-part-alert").assertExists()
+            compose.onNode(
+                hasAnyAncestor(hasTestTag("nara-part-alert")) and hasText("거절"),
+            ).performSemanticsAction(SemanticsActions.OnClick)
+            await {
+                planId !in vm.state.value.inFlightBatchIds &&
+                    vm.state.value.batches.firstOrNull { it.batchId == planId }?.state == SwarmBatchState.REJECTED
+            }
+            assertNull(vm.state.value.batchErrors[planId])
+            val rejectedPersisted = runBlocking { ownerRepo.inspectBatch(projectId, planId).getOrThrow() }
+            assertEquals(SwarmBatchState.REJECTED, rejectedPersisted.state)
+
+            val retryRejectedErr = runBlocking {
+                ownerRepo.retryBatch(projectId, planId, revised.planSha, listOf("s1"))
+            }.exceptionOrNull() as SwarmPlanException
+            assertEquals(409, retryRejectedErr.httpStatus)
+            assertEquals("batch_rejected", retryRejectedErr.errorCode)
+
+            val flowPlanId = "plan-3281-flow"
+            val flowSha = seedPlan(
+                planId = flowPlanId,
+                bodyJson = """{"baseOid":"$baseOid","slices":[{"ref":"s1","task":"Workflow slice 1","ownedPaths":["c.txt"],"acceptanceCommand":"true","provider":"claude","model":"sonnet","effort":"high","composition":{"selector":"$workflowSelector","label":"Demo Flow","disposition":"pr","sha256":"$workflowSha"}},{"ref":"s2","task":"Workflow slice 2","ownedPaths":["d.txt"],"acceptanceCommand":"true","provider":"claude","model":"sonnet","effort":null,"composition":null}]}""",
+                slices = listOf(Triple("s1", "c.txt", "high"), Triple("s2", "d.txt", null)),
+            )
+            workflowFile.writeText(modifiedWorkflowYaml)
+            val compositionChangedErr = runBlocking {
+                ownerRepo.approveBatch(projectId, flowPlanId, flowSha, compositionsShown = true)
+            }.exceptionOrNull() as SwarmPlanException
+            assertEquals(409, compositionChangedErr.httpStatus)
+            assertEquals("composition_changed", compositionChangedErr.errorCode)
+            assertTrue(compositionChangedErr.needsRefresh)
+
+            workflowFile.writeText(originalWorkflowYaml)
+            vm.refresh()
+            await { vm.state.value.batches.any { it.batchId == flowPlanId && it.state == SwarmBatchState.PROPOSED } }
+            compose.waitForIdle()
+            compose.onNodeWithTag("swarm-plan-approve-$flowPlanId").performScrollTo().performClick()
+            await {
+                flowPlanId !in vm.state.value.inFlightBatchIds &&
+                    vm.state.value.batches.firstOrNull { it.batchId == flowPlanId }?.state.let {
+                        it != null && it != SwarmBatchState.PROPOSED
+                    }
+            }
+            assertNull(vm.state.value.batchErrors[flowPlanId])
+            val approvedFlowPersisted = runBlocking { ownerRepo.inspectBatch(projectId, flowPlanId).getOrThrow() }
+            assertTrue(approvedFlowPersisted.approvedAt != null)
+            assertTrue(approvedFlowPersisted.state != SwarmBatchState.PROPOSED && approvedFlowPersisted.state != SwarmBatchState.REJECTED)
+            assertEquals(2, approvedFlowPersisted.slices.size)
+            val flowRun1 = sqlite("SELECT COALESCE(af_run_id, '') FROM pm_swarm_slices WHERE slice_id = '$flowPlanId:s1:1';")
+            val flowRun2 = sqlite("SELECT COALESCE(af_run_id, '') FROM pm_swarm_slices WHERE slice_id = '$flowPlanId:s2:1';")
+            assertTrue(flowRun1.isNotBlank())
+            assertTrue(flowRun2.isNotBlank())
+            writeBoards(
+                listOf(
+                    BoardRunEntry("$flowPlanId:s1:1", flowRun1, "merged", "done"),
+                    BoardRunEntry("$flowPlanId:s2:1", flowRun2, "merged", "done"),
+                ),
+            )
+
+            val approvePlanId = "plan-3281-approve"
+            val approveSha = seedPlan(
+                planId = approvePlanId,
+                bodyJson = """{"baseOid":"$baseOid","slices":[{"ref":"s1","task":"Approve slice 1","ownedPaths":["a.txt"],"acceptanceCommand":"true","provider":"claude","model":"sonnet","effort":"high","composition":null},{"ref":"s2","task":"Approve slice 2","ownedPaths":["b.txt"],"acceptanceCommand":"true","provider":"claude","model":"sonnet","effort":null,"composition":null}]}""",
+                slices = listOf(Triple("s1", "a.txt", "high"), Triple("s2", "b.txt", null)),
+            )
+            val approved = runBlocking {
+                ownerRepo.approveBatch(projectId, approvePlanId, approveSha, compositionsShown = true).getOrThrow()
+            }
+            assertEquals(2, approved.slices.size)
+            assertNull(approved.dispatchError)
+            val run1 = sqlite("SELECT COALESCE(af_run_id, '') FROM pm_swarm_slices WHERE slice_id = '$approvePlanId:s1:1';")
+            val run2 = sqlite("SELECT COALESCE(af_run_id, '') FROM pm_swarm_slices WHERE slice_id = '$approvePlanId:s2:1';")
+            assertTrue(run1.isNotBlank())
+            assertTrue(run2.isNotBlank())
+
+            writeBoards(
+                listOf(
+                    BoardRunEntry("$flowPlanId:s1:1", flowRun1, "merged", "done"),
+                    BoardRunEntry("$flowPlanId:s2:1", flowRun2, "merged", "done"),
+                    BoardRunEntry("$approvePlanId:s1:1", run1, "failed", "live"),
+                    BoardRunEntry("$approvePlanId:s2:1", run2, "merged", "done"),
+                ),
+            )
+
+            val afterFailure = runBlocking { ownerRepo.listBatches(projectId, state = "all", limit = 20).getOrThrow() }
+            val partialBatch = afterFailure.single { it.batchId == approvePlanId }
+            val failedSlice = partialBatch.slices.single { it.ref == "s1" }
+            val doneSlice = partialBatch.slices.single { it.ref == "s2" }
+            assertEquals(SwarmSliceStatus.FAILED, failedSlice.status)
+            assertTrue(failedSlice.retryable)
+            assertEquals(SwarmSliceStatus.MERGED, doneSlice.status)
+            assertFalse(doneSlice.retryable)
+
+            val retried = runBlocking {
+                ownerRepo.retryBatch(projectId, approvePlanId, approveSha, listOf("s1")).getOrThrow()
+            }
+            assertNull(retried.dispatchError)
+            assertEquals(1, retried.retried.size)
+            assertEquals(1, retried.preserved.size)
+
+            val badPhone = Device("invalid-token-3281", MobileScope.MOBILE_STANDARD.wire)
+            val badExpiry = SessionExpiry()
+            val badRepo = swarmRepository("invalid-token-3281", badPhone, badExpiry)
+            val unauthErr = runBlocking { badRepo.listBatches(projectId, state = "all", limit = 20) }.exceptionOrNull()
+            assertTrue("expected UnauthorizedSessionException, got $unauthErr", unauthErr is UnauthorizedSessionException)
+            assertTrue(badExpiry.isExpired(badPhone.host))
+        } finally {
+            settingsVm.syncRealtime(false)
         }
-        await { vm.state.value.batches.any { it.batchId == planId && it.planSha == revised.planSha } }
-        compose.waitForIdle()
-        compose.onNodeWithText("작업 흐름: Demo Flow").assertExists()
+    }
 
-        compose.onNodeWithTag("swarm-plan-reject-$planId").performScrollTo().performClick()
-        compose.waitForIdle()
-        compose.onNodeWithTag("nara-part-alert").assertExists()
-        compose.onNode(
-            hasAnyAncestor(hasTestTag("nara-part-alert")) and hasText("거절"),
-        ).performSemanticsAction(SemanticsActions.OnClick)
-        await {
-            planId !in vm.state.value.inFlightBatchIds &&
-                vm.state.value.batches.firstOrNull { it.batchId == planId }?.state == SwarmBatchState.REJECTED
+    private fun realtimeSettingsViewModel(
+        token: String,
+        phone: Device,
+        sessionExpiry: SessionExpiry,
+    ): SettingsViewModel {
+        val context = RuntimeEnvironment.getApplication()
+        val hostRepo = InMemoryHostRepository(listOf(phone.host), token)
+        val registry = ActiveHostRegistry().apply {
+            update(phone.host.baseUrl, token, phone.host.id, phone.host.pairedAtEpochMs)
         }
-        assertNull(vm.state.value.batchErrors[planId])
-        val rejectedPersisted = runBlocking { ownerRepo.inspectBatch(projectId, planId).getOrThrow() }
-        assertEquals(SwarmBatchState.REJECTED, rejectedPersisted.state)
-
-        val retryRejectedErr = runBlocking {
-            ownerRepo.retryBatch(projectId, planId, revised.planSha, listOf("s1"))
-        }.exceptionOrNull() as SwarmPlanException
-        assertEquals(409, retryRejectedErr.httpStatus)
-        assertEquals("batch_rejected", retryRejectedErr.errorCode)
-
-        val flowPlanId = "plan-3281-flow"
-        val flowSha = seedPlan(
-            planId = flowPlanId,
-            bodyJson = """{"baseOid":"$baseOid","slices":[{"ref":"s1","task":"Workflow slice 1","ownedPaths":["c.txt"],"acceptanceCommand":"true","provider":"claude","model":"sonnet","effort":"high","composition":{"selector":"$workflowSelector","label":"Demo Flow","disposition":"pr","sha256":"$workflowSha"}},{"ref":"s2","task":"Workflow slice 2","ownedPaths":["d.txt"],"acceptanceCommand":"true","provider":"claude","model":"sonnet","effort":null,"composition":null}]}""",
-            slices = listOf(Triple("s1", "c.txt", "high"), Triple("s2", "d.txt", null)),
+        val http = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+        val realtime = DeskRealtimeRepositoryImpl(
+            hostRepository = hostRepo,
+            realtimeClient = DeskRealtimeClient(http),
+            registry = registry,
+            sessionExpiry = sessionExpiry,
         )
-        workflowFile.writeText(modifiedWorkflowYaml)
-        val compositionChangedErr = runBlocking {
-            ownerRepo.approveBatch(projectId, flowPlanId, flowSha, compositionsShown = true)
-        }.exceptionOrNull() as SwarmPlanException
-        assertEquals(409, compositionChangedErr.httpStatus)
-        assertEquals("composition_changed", compositionChangedErr.errorCode)
-        assertTrue(compositionChangedErr.needsRefresh)
-
-        workflowFile.writeText(originalWorkflowYaml)
-        vm.refresh()
-        await { vm.state.value.batches.any { it.batchId == flowPlanId && it.state == SwarmBatchState.PROPOSED } }
-        compose.waitForIdle()
-        compose.onNodeWithTag("swarm-plan-approve-$flowPlanId").performScrollTo().performClick()
-        await {
-            flowPlanId !in vm.state.value.inFlightBatchIds &&
-                vm.state.value.batches.firstOrNull { it.batchId == flowPlanId }?.state.let {
-                    it != null && it != SwarmBatchState.PROPOSED
-                }
-        }
-        assertNull(vm.state.value.batchErrors[flowPlanId])
-        val approvedFlowPersisted = runBlocking { ownerRepo.inspectBatch(projectId, flowPlanId).getOrThrow() }
-        assertTrue(approvedFlowPersisted.approvedAt != null)
-        assertTrue(approvedFlowPersisted.state != SwarmBatchState.PROPOSED && approvedFlowPersisted.state != SwarmBatchState.REJECTED)
-        assertEquals(2, approvedFlowPersisted.slices.size)
-        val flowRun1 = sqlite("SELECT COALESCE(af_run_id, '') FROM pm_swarm_slices WHERE slice_id = '$flowPlanId:s1:1';")
-        val flowRun2 = sqlite("SELECT COALESCE(af_run_id, '') FROM pm_swarm_slices WHERE slice_id = '$flowPlanId:s2:1';")
-        assertTrue(flowRun1.isNotBlank())
-        assertTrue(flowRun2.isNotBlank())
-        writeBoards(
-            listOf(
-                BoardRunEntry("$flowPlanId:s1:1", flowRun1, "merged", "done"),
-                BoardRunEntry("$flowPlanId:s2:1", flowRun2, "merged", "done"),
+        val devicePrefs = DevicePrefs(context)
+        return SettingsViewModel(
+            devicePrefs = devicePrefs,
+            hostRepository = hostRepo,
+            notifier = OngoingStatusNotifier(context),
+            approvalNotifier = ApprovalNotifier(context),
+            accountFailoverRepository = object : AccountFailoverRepository {
+                override suspend fun load(): Result<AccountFailoverSnapshot> = Result.success(AccountFailoverSnapshot())
+                override suspend fun patchPolicy(
+                    provider: ProviderId,
+                    autoSwitchOnLimit: Boolean?,
+                    backupAccountIds: List<String>?,
+                ): Result<ImmutableMap<ProviderId, ProviderFailoverPolicyData>> = error("unused")
+            },
+            deskRealtime = realtime,
+            pushRegistrar = PushRegistrar(
+                repository = object : PushRegistrationRepository {
+                    override suspend fun registerFcmToken(token: String, quietHours: PushQuietHours?): Result<Boolean> = Result.success(false)
+                    override suspend fun remove(): Result<Unit> = Result.success(Unit)
+                },
+                tokenSource = object : PushTokenSource {
+                    override suspend fun currentToken(): String? = null
+                },
+                devicePrefs = devicePrefs,
+                hostRepository = hostRepo,
+                isEnabled = { false },
+                currentZoneId = ZoneId::systemDefault,
             ),
         )
-
-        val approvePlanId = "plan-3281-approve"
-        val approveSha = seedPlan(
-            planId = approvePlanId,
-            bodyJson = """{"baseOid":"$baseOid","slices":[{"ref":"s1","task":"Approve slice 1","ownedPaths":["a.txt"],"acceptanceCommand":"true","provider":"claude","model":"sonnet","effort":"high","composition":null},{"ref":"s2","task":"Approve slice 2","ownedPaths":["b.txt"],"acceptanceCommand":"true","provider":"claude","model":"sonnet","effort":null,"composition":null}]}""",
-            slices = listOf(Triple("s1", "a.txt", "high"), Triple("s2", "b.txt", null)),
-        )
-        val approved = runBlocking {
-            ownerRepo.approveBatch(projectId, approvePlanId, approveSha, compositionsShown = true).getOrThrow()
-        }
-        assertEquals(2, approved.slices.size)
-        assertNull(approved.dispatchError)
-        val run1 = sqlite("SELECT COALESCE(af_run_id, '') FROM pm_swarm_slices WHERE slice_id = '$approvePlanId:s1:1';")
-        val run2 = sqlite("SELECT COALESCE(af_run_id, '') FROM pm_swarm_slices WHERE slice_id = '$approvePlanId:s2:1';")
-        assertTrue(run1.isNotBlank())
-        assertTrue(run2.isNotBlank())
-
-        writeBoards(
-            listOf(
-                BoardRunEntry("$flowPlanId:s1:1", flowRun1, "merged", "done"),
-                BoardRunEntry("$flowPlanId:s2:1", flowRun2, "merged", "done"),
-                BoardRunEntry("$approvePlanId:s1:1", run1, "failed", "live"),
-                BoardRunEntry("$approvePlanId:s2:1", run2, "merged", "done"),
-            ),
-        )
-
-        val afterFailure = runBlocking { ownerRepo.listBatches(projectId, state = "all", limit = 20).getOrThrow() }
-        val partialBatch = afterFailure.single { it.batchId == approvePlanId }
-        val failedSlice = partialBatch.slices.single { it.ref == "s1" }
-        val doneSlice = partialBatch.slices.single { it.ref == "s2" }
-        assertEquals(SwarmSliceStatus.FAILED, failedSlice.status)
-        assertTrue(failedSlice.retryable)
-        assertEquals(SwarmSliceStatus.MERGED, doneSlice.status)
-        assertFalse(doneSlice.retryable)
-
-        val retried = runBlocking {
-            ownerRepo.retryBatch(projectId, approvePlanId, approveSha, listOf("s1")).getOrThrow()
-        }
-        assertNull(retried.dispatchError)
-        assertEquals(1, retried.retried.size)
-        assertEquals(1, retried.preserved.size)
-
-        val badPhone = Device("invalid-token-3281", MobileScope.MOBILE_STANDARD.wire)
-        val badExpiry = SessionExpiry()
-        val badRepo = swarmRepository("invalid-token-3281", badPhone, badExpiry)
-        val unauthErr = runBlocking { badRepo.listBatches(projectId, state = "all", limit = 20) }.exceptionOrNull()
-        assertTrue("expected UnauthorizedSessionException, got $unauthErr", unauthErr is UnauthorizedSessionException)
-        assertTrue(badExpiry.isExpired(badPhone.host))
     }
 
     private fun repository(token: String, phone: Device): AfActionRepositoryImpl {

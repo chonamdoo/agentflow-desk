@@ -1670,6 +1670,16 @@ class RoomOwnerCardsViewModelAndReducerTest {
         runCurrent()
         assertFalse(vm.state.value.isConnectionLost)
 
+        nextError = IllegalStateException("연결 끊김")
+        vm.updateRoom(name = "연결 끊김 확인")
+        runCurrent()
+        assertTrue(vm.state.value.isConnectionLost)
+
+        nextError = null
+        vm.refresh()
+        runCurrent()
+        assertFalse(vm.state.value.isConnectionLost)
+
         nextError = IllegalStateException("권한이 없습니다")
         vm.updateRoom(name = "비연결 오류")
         runCurrent()
