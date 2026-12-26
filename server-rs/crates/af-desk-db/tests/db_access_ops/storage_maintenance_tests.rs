@@ -6,9 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, params};
 use serde_json::json;
 
-use crate::storage_maintenance::restore_offline_verified_backup_staged;
-use crate::write_bots::AppendMemoryNoteInput;
-use crate::{DbError, DeskDb};
+use af_desk_db::storage_maintenance::restore_offline_verified_backup_staged;
+use af_desk_db::write_bots::AppendMemoryNoteInput;
+use af_desk_db::{DbError, DeskDb};
 use af_desk_db_base::storage_maintenance::{
     MemoryRestoreSnapshot, MemoryTombstoneRecord, VerifiedOfflineServerLock,
     reconcile_staged_memory_tombstones,

@@ -1,5 +1,5 @@
-use crate::migrate::DeskDb;
-use crate::write_sessions::TurnOrigin;
+use af_desk_db::migrate::DeskDb;
+use af_desk_db::write_sessions::TurnOrigin;
 use af_desk_db_core::DbError;
 use rusqlite::params;
 use serde_json::json;
@@ -13,7 +13,7 @@ fn seed_requested_changes_review(db: &DeskDb) -> (String, String) {
                 "purpose": "Source session",
                 "cwd": "/tmp/c56-review-src"
             }),
-            crate::write_usage::UsageInitiatorKind::Unknown,
+            af_desk_db::write_usage::UsageInitiatorKind::Unknown,
         )
         .expect("create source");
     let (review, _) = db
@@ -30,7 +30,7 @@ fn seed_requested_changes_review(db: &DeskDb) -> (String, String) {
                     "reviewedSha": "1".repeat(40)
                 }
             }),
-            crate::write_usage::UsageInitiatorKind::Unknown,
+            af_desk_db::write_usage::UsageInitiatorKind::Unknown,
         )
         .expect("create review");
     let root_thread = review.root_thread_id.clone().expect("root thread");
@@ -77,7 +77,8 @@ fn seed_requested_changes_review(db: &DeskDb) -> (String, String) {
 
 #[test]
 fn prior_session_reviews_leaves_out_a_deleted_review_before_the_purge() {
-    let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+    let db =
+        DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("open db");
     let (source_id, review_id) = seed_requested_changes_review(&db);
     assert_eq!(
         db.prior_session_reviews(&source_id)
@@ -98,7 +99,8 @@ fn prior_session_reviews_leaves_out_a_deleted_review_before_the_purge() {
 
 #[test]
 fn c56_prior_session_reviews_keeps_completed_verdict_after_interrupted_followup() {
-    let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+    let db =
+        DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("open db");
     let (source_id, review_id) = seed_requested_changes_review(&db);
 
     assert_eq!(
@@ -161,7 +163,7 @@ fn c56_prior_session_reviews_keeps_completed_verdict_after_interrupted_followup(
                     "reviewedSha": "2".repeat(40)
                 }
             }),
-            crate::write_usage::UsageInitiatorKind::Unknown,
+            af_desk_db::write_usage::UsageInitiatorKind::Unknown,
         )
         .expect("create aborted-only review");
     let aborted_turn = db

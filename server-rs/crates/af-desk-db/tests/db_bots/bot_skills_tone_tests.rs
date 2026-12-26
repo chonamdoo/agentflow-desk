@@ -1,8 +1,8 @@
 #[cfg(test)]
 mod tests {
-    use crate::bot_skills_tone::*;
-    use crate::migrate::DeskDb;
-    use crate::write::new_uuid;
+    use af_desk_db::bot_skills_tone::*;
+    use af_desk_db::migrate::DeskDb;
+    use af_desk_db::write::new_uuid;
     use rusqlite::params;
     use serde_json::json;
     use std::fs;

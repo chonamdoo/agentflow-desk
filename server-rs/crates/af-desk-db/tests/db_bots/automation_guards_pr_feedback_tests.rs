@@ -8,9 +8,9 @@ mod tests {
 
     use serde_json::json;
 
-    use crate::automation_guards_pr_feedback::*;
-    use crate::migrate::DeskDb;
-    use crate::test_support::migrations_dir;
+    use af_desk_db::automation_guards_pr_feedback::*;
+    use af_desk_db::migrate::DeskDb;
+    use af_desk_db::test_support::migrations_dir;
     use af_desk_db_core::DbError;
     use chrono::{TimeZone, Utc};
     use rusqlite::params;

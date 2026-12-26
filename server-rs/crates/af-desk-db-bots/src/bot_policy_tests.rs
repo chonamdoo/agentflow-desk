@@ -1,13 +1,11 @@
-#![forbid(unsafe_code)]
-
 use std::collections::BTreeMap;
 
-use af_desk_db::bot_policy::{
+use crate::bot_policy::{
     ActionAmount, ActionClass, ActionTarget, AutonomyLevel, BotCapability, BotConnection, BotGuard,
-    BotState, CredentialGrant, DecisionEffect, GENERAL_APPROVAL_TTL_SEC,
-    HIGH_RISK_APPROVAL_TTL_SEC, GuardMode, PolicyDecision, PolicySnapshot, RegisteredTool,
-    TargetKind, ToolEnvelopeV1, ToolRoute, decide, extract_write_scope_patterns,
-    matches_normalized_glob, normalize_workspace_path,
+    BotState, CredentialGrant, DecisionEffect, GENERAL_APPROVAL_TTL_SEC, GuardMode,
+    HIGH_RISK_APPROVAL_TTL_SEC, PolicyDecision, PolicySnapshot, RegisteredTool, TargetKind,
+    ToolEnvelopeV1, ToolRoute, decide, extract_write_scope_patterns, matches_normalized_glob,
+    normalize_workspace_path,
 };
 
 fn sha_fill(ch: char) -> String {
@@ -476,7 +474,10 @@ fn enforces_estop_paused_archived_epoch_generation_and_precedence() {
 
     let mut estopped_state_snap = snap.clone();
     estopped_state_snap.bot_state = BotState::Estopped;
-    assert_eq!(decide(&env, &estopped_state_snap).reason_code, "estop_active");
+    assert_eq!(
+        decide(&env, &estopped_state_snap).reason_code,
+        "estop_active"
+    );
 
     let mut paused_snap = snap.clone();
     paused_snap.bot_state = BotState::Paused;
@@ -569,7 +570,10 @@ fn fails_closed_on_unregistered_spoofed_route_and_schema_or_manifest_drift() {
     let unknown_dec = decide(&unknown, &snap);
     assert_eq!(unknown_dec.effect, DecisionEffect::Ask);
     assert_eq!(unknown_dec.effective_class, ActionClass::Destructive);
-    assert_eq!(unknown_dec.approval_ttl_sec, Some(HIGH_RISK_APPROVAL_TTL_SEC));
+    assert_eq!(
+        unknown_dec.approval_ttl_sec,
+        Some(HIGH_RISK_APPROVAL_TTL_SEC)
+    );
 
     let mut spoofed_class = make_envelope(ActionClass::CredentialFill);
     spoofed_class.class = ActionClass::BotContact;
@@ -617,7 +621,10 @@ fn fails_closed_on_unregistered_spoofed_route_and_schema_or_manifest_drift() {
 
     let mut no_conn_snap = snap.clone();
     no_conn_snap.connections.clear();
-    let conn_dec = decide(&make_envelope(ActionClass::ReadRemoteVerified), &no_conn_snap);
+    let conn_dec = decide(
+        &make_envelope(ActionClass::ReadRemoteVerified),
+        &no_conn_snap,
+    );
     assert_eq!(conn_dec.effect, DecisionEffect::Ask);
     assert_eq!(conn_dec.effective_class, ActionClass::Destructive);
 
@@ -727,7 +734,10 @@ fn enforces_capability_target_scope_and_guard_limits() {
     });
     let cap_dec = decide(&capped_send, &cap_snap);
     assert_eq!(cap_dec.effect, DecisionEffect::Ask);
-    assert_eq!(cap_dec.reason_code, "guard_per_action_cap_exceeded:send:email");
+    assert_eq!(
+        cap_dec.reason_code,
+        "guard_per_action_cap_exceeded:send:email"
+    );
 
     let mut new_rcpt = make_envelope(ActionClass::Send);
     new_rcpt.target.value = "stranger@example.com".to_string();
@@ -830,9 +840,10 @@ fn rejects_invalid_policy_inputs_and_proves_negative_guard_bypass_failures() {
         DecisionEffect::Allow
     );
 
-    let roundtrip_env: ToolEnvelopeV1 =
-        serde_json::from_str(&serde_json::to_string(&make_envelope(ActionClass::Send)).expect("ser env"))
-            .expect("de env");
+    let roundtrip_env: ToolEnvelopeV1 = serde_json::from_str(
+        &serde_json::to_string(&make_envelope(ActionClass::Send)).expect("ser env"),
+    )
+    .expect("de env");
     let roundtrip_snap: PolicySnapshot =
         serde_json::from_str(&serde_json::to_string(&snap).expect("ser snap")).expect("de snap");
     let dec: PolicyDecision = decide(&roundtrip_env, &roundtrip_snap);

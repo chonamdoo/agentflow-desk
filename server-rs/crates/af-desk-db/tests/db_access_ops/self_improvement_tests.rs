@@ -2,13 +2,13 @@ use std::path::PathBuf;
 
 use serde_json::json;
 
-use crate::self_improvement::*;
-use crate::{DbError, DeskDb};
+use af_desk_db::self_improvement::*;
+use af_desk_db::{DbError, DeskDb};
 use chrono::{Duration, Utc};
 use rusqlite::params;
 
 fn migrations_dir() -> PathBuf {
-    crate::test_support::migrations_dir()
+    af_desk_db::test_support::migrations_dir()
 }
 
 #[test]

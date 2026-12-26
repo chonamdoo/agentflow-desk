@@ -1,5 +1,5 @@
-use crate::migrate::DeskDb;
-use crate::pm_swarm::*;
+use af_desk_db::migrate::DeskDb;
+use af_desk_db::pm_swarm::*;
 use af_desk_db_core::DbError;
 
 fn open_memory() -> DeskDb {

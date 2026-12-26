@@ -1,10 +1,10 @@
 use serde_json::{Value, json};
 
-use crate::archived_turns::ROLE_SESSIONS_CHANGED_CODE;
-use crate::migrate::{DbError, DeskDb};
-use crate::test_support::migrations_dir;
-use crate::write_sessions::TurnOrigin;
-use crate::write_usage::UsageInitiatorKind;
+use af_desk_db::archived_turns::ROLE_SESSIONS_CHANGED_CODE;
+use af_desk_db::migrate::{DbError, DeskDb};
+use af_desk_db::test_support::migrations_dir;
+use af_desk_db::write_sessions::TurnOrigin;
+use af_desk_db::write_usage::UsageInitiatorKind;
 
 fn answering_session(db: &DeskDb, role: &str) -> String {
     let (session, _) = db
