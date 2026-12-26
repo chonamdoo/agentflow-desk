@@ -135,6 +135,11 @@ public struct RootView: View {
     private func openProjectSession(_ projectId: String, _ projectName: String, _ sessionId: String) {
         let project = stores.projects.state.projects.first { $0.id == projectId }
         let session = project?.sessions.first { $0.id == sessionId }
+        router.recordLastProjectSession(
+            hostId: stores.connection.state.activeProfile?.id,
+            projectId: projectId,
+            sessionId: sessionId
+        )
         router.push(
             .projectSession(
                 projectId: projectId,
@@ -163,6 +168,11 @@ public struct RootView: View {
             unreadCount: stores.notifications.state.unreadCount,
             onOpen: open,
             onOpenSession: { session, project in
+                router.recordLastProjectSession(
+                    hostId: stores.connection.state.activeProfile?.id,
+                    projectId: project.id,
+                    sessionId: session.id
+                )
                 router.push(
                     .projectSession(
                         projectId: project.id,
@@ -322,6 +332,10 @@ public struct RootView: View {
         .screenBackground(palette, surface: router.selectedTab == .home ? palette.homeCanvas : palette.bg, regions: .all)
         .onChange(of: stores.projects.state.projects.map(\.id)) { _, ids in
             router.reconcileProjects(Set(ids))
+            router.openLastProjectSessionIfNeeded(
+                hostId: stores.connection.state.activeProfile?.id,
+                projects: stores.projects.state.projects
+            )
         }
         .environment(\.composerUsageSource, stores.connection.state.activeProfile.map {
             ComposerUsageSource(
@@ -509,23 +523,27 @@ public struct RootView: View {
         if hasTopShellBanner {
             VStack(spacing: 0) {
                 if stores.connection.state.requiresRepair {
-                    HStack(spacing: AgentFlowSpace.u2) {
-                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                            Text("세션 인증이 만료되었습니다")
-                                .font(AgentFlowFont.xxs.weight(.semibold))
-                            Text("자동 새로고침을 멈췄습니다. 기기를 다시 연결해 주세요.")
-                                .font(AgentFlowFont.xxxs)
-                                .opacity(0.85)
-                        }
-                        Spacer(minLength: 0)
-                        Button("다시 연결") {
-                            router.isPairingPresented = true
-                        }
-                        .buttonStyle(SurfaceSecondaryButtonStyle())
-                    }
-                    .padding(.horizontal, AgentFlowSpace.u4)
-                    .padding(.vertical, AgentFlowSpace.u2)
-                    .background(.ultraThinMaterial, ignoresSafeAreaEdges: .top)
+                    NaraNote(
+                        message: NaraCopy.connectionExpired,
+                        tone: .failed,
+                        actionTitle: NaraCopy.reconnect,
+                        actionIdentifier: "connection-expired-reconnect",
+                        onAction: { router.isPairingPresented = true }
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .padding(.vertical, AgentFlowSpace.u1_5)
+                    .accessibilityIdentifier("connection-expired-note")
+                } else if !stores.networkReachability.isOnline && stores.connection.state.activeProfile != nil {
+                    NaraNote(
+                        message: NaraCopy.offline,
+                        tone: .offline,
+                        actionTitle: NaraCopy.reconnect,
+                        actionIdentifier: "connection-offline-retry",
+                        onAction: { stores.refreshAll() }
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .padding(.vertical, AgentFlowSpace.u1_5)
+                    .accessibilityIdentifier("connection-offline-note")
                 }
                 HostModeBannerView(
                     state: stores.hostMode.state,
@@ -541,6 +559,7 @@ public struct RootView: View {
 
     private var hasTopShellBanner: Bool {
         stores.connection.state.requiresRepair
+            || (!stores.networkReachability.isOnline && stores.connection.state.activeProfile != nil)
             || stores.hostMode.state.showsBootHoldBanner
             || stores.hostMode.state.showsQuarantineNotice
             || stores.hostMode.state.showsRemoteAlive
@@ -623,6 +642,11 @@ public struct RootView: View {
                     : [:],
                 onManageMemories: { router.push(.settings) },
                 onCreatedSession: { created in
+                    router.recordLastProjectSession(
+                        hostId: stores.connection.state.activeProfile?.id,
+                        projectId: projectId,
+                        sessionId: created.id
+                    )
                     stores.projects.send(.load)
                     router.replace(
                         .newProjectSession(projectId: projectId, projectName: projectName),

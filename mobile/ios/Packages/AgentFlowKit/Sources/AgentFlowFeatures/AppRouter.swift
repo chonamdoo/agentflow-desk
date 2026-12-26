@@ -77,14 +77,104 @@ public final class AppRouter {
     public var botsPath: [AppRoute] = [] {
         didSet { if selectedTab == .bots && oldValue != botsPath { presentationID = UUID() } }
     }
-    public var isPairingPresented: Bool = false
+    public let sheetCoordinator = NaraSheetCoordinator()
+    private var startupRestoredHostIds: Set<String> = []
+    private let lastSessionDefaults: UserDefaults
+
+    public var isPairingPresented: Bool = false {
+        didSet {
+            if isPairingPresented {
+                _ = sheetCoordinator.presentSheet(id: "pairing")
+            } else {
+                sheetCoordinator.dismissSheet(id: "pairing")
+            }
+        }
+    }
     public var linkNavigationEpoch: UInt64 = 0
     public var pendingDeepLinkURI: String?
     public private(set) var pendingAppLink: AppLink?
     public private(set) var appLinkRequests = 0
     public var linkNotice: String?
 
-    public init() {}
+    public init(lastSessionDefaults: UserDefaults = .standard) {
+        self.lastSessionDefaults = lastSessionDefaults
+    }
+
+    public var isWithinPhoneDepthLimit: Bool {
+        NaraShellDepth.isAllowed(self[keyPath: selectedPath].count)
+    }
+
+    public func recordLastProjectSession(hostId: String?, projectId: String, sessionId: String) {
+        guard let hostId, !hostId.isEmpty, !projectId.isEmpty, !sessionId.isEmpty else { return }
+        lastSessionDefaults.set(["projectId": projectId, "sessionId": sessionId], forKey: Self.lastSessionKey(hostId: hostId))
+    }
+
+    public func lastProjectSession(hostId: String?) -> (projectId: String, sessionId: String)? {
+        guard let hostId, !hostId.isEmpty,
+              let stored = lastSessionDefaults.dictionary(forKey: Self.lastSessionKey(hostId: hostId)),
+              let projectId = stored["projectId"] as? String, !projectId.isEmpty,
+              let sessionId = stored["sessionId"] as? String, !sessionId.isEmpty else {
+            return nil
+        }
+        return (projectId, sessionId)
+    }
+
+    public func resolveStartupSession(hostId: String?, projects: [ProjectSummary]) -> AppRoute? {
+        let activeSessionsByProject: [(ProjectSummary, ProjectSessionSummary)] = projects.flatMap { project in
+            project.sessions
+                .filter { $0.status.lowercased() != "archived" }
+                .map { (project, $0) }
+        }
+        if let saved = lastProjectSession(hostId: hostId) {
+            if let match = activeSessionsByProject.first(where: { $0.0.id == saved.projectId && $0.1.id == saved.sessionId }) {
+                return .projectSession(
+                    projectId: match.0.id,
+                    sessionId: match.1.id,
+                    projectName: match.0.name,
+                    initialTitle: match.1.title
+                )
+            }
+            if let latestInProject = activeSessionsByProject.first(where: { $0.0.id == saved.projectId }) {
+                return .projectSession(
+                    projectId: latestInProject.0.id,
+                    sessionId: latestInProject.1.id,
+                    projectName: latestInProject.0.name,
+                    initialTitle: latestInProject.1.title
+                )
+            }
+        }
+        if let latest = activeSessionsByProject.first {
+            return .projectSession(
+                projectId: latest.0.id,
+                sessionId: latest.1.id,
+                projectName: latest.0.name,
+                initialTitle: latest.1.title
+            )
+        }
+        return nil
+    }
+
+    @discardableResult
+    public func openLastProjectSessionIfNeeded(hostId: String?, projects: [ProjectSummary]) -> Bool {
+        guard let hostId, !hostId.isEmpty,
+              !startupRestoredHostIds.contains(hostId),
+              selectedTab == .home,
+              homePath.isEmpty,
+              pendingAppLink == nil,
+              !isPairingPresented else {
+            return false
+        }
+        startupRestoredHostIds.insert(hostId)
+        guard let route = resolveStartupSession(hostId: hostId, projects: projects) else {
+            return false
+        }
+        homePath.append(route)
+        return true
+    }
+
+    private static func lastSessionKey(hostId: String) -> String {
+        "nara.lastSession.\(hostId)"
+    }
 
     private var selectedPath: ReferenceWritableKeyPath<AppRouter, [AppRoute]> {
         switch selectedTab {
