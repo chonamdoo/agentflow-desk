@@ -106,11 +106,13 @@ function useScrollFades() {
 
 export function NaraOverviewCard({
   sections,
+  headerContent,
   expandLabel,
   collapseLabel = "접기",
   className,
 }: {
   sections: readonly NaraOverviewSection[];
+  headerContent?: ReactNode;
   expandLabel?: (count: number) => string;
   collapseLabel?: string;
   className?: string;
@@ -119,7 +121,7 @@ export function NaraOverviewCard({
   const { ref, innerRef, fades, measure } = useScrollFades();
   const visibleSections = sections.filter((section) => section.items.length > 0);
 
-  if (visibleSections.length === 0) return null;
+  if (visibleSections.length === 0 && !headerContent) return null;
 
   return (
     <aside data-part="dock" data-testid="nara-overview-card" className={cn("nara-ov0", className)}>
@@ -132,6 +134,7 @@ export function NaraOverviewCard({
         className={cn("nara-ovs", fades.up && "fup", fades.down && "fdn")}
       >
         <div ref={innerRef}>
+          {headerContent}
           {visibleSections.map((section) => {
             const limit = section.initialCount ?? 3;
             const isExpanded = Boolean(expanded[section.id]);

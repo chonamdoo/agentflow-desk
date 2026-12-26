@@ -23,12 +23,16 @@ import {
   useNaraPipStore,
 } from "@/components/nara";
 import { DiffPanel, FilesPanel } from "@/components/on-demand";
+import { HostResourceNote, HostServersSection } from "@/components/shell/host-resources";
 import { useClient } from "@/lib/api";
+import { resolveHostPressureKind } from "@/lib/host-resources";
 import { useI18n } from "@/lib/i18n";
+import { useClientDisconnected } from "@/lib/offline-guard";
 import { useSession, useSessionLookup } from "@/lib/queries";
 import { hasRightPanel, isNotGitRepo } from "@/lib/session-workspace";
 import { useSideChatClosedNote, useToggleRightPanel } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
+import { useConnectionStore } from "@/stores/connection";
 import { type RightTab, useLayoutStore } from "@/stores/layout";
 import { BrowserPanel } from "./browser-panel";
 import { ChildThreadPanel } from "./child-thread-panel";
@@ -139,6 +143,10 @@ export function SessionRightStack({
   const session = useSession(sessionId);
   const hasWorkbench = hasRightPanel(session);
   const openRightTab = useLayoutStore((s) => s.openRightTab);
+  const offline = useClientDisconnected();
+  const hostResources = useConnectionStore((s) => s.hostResources);
+  const hostServers = useConnectionStore((s) => s.hostServers);
+  const hostServersLoaded = useConnectionStore((s) => s.hostServersLoaded);
   const pip = useNaraPipStore((s) => s.item);
   const pipCollapsed = useNaraPipStore((s) => s.collapsed);
   const pipWide = useNaraPipStore((s) => s.wide);
@@ -204,13 +212,28 @@ export function SessionRightStack({
     return out;
   }, [git.data?.files, workItemsQuery.data?.workItems, openRightTab, locale, t]);
 
+  const pressureKind = offline ? null : resolveHostPressureKind(hostResources);
+  const showHostSection = showOverview && !offline && (pressureKind !== null || hostServersLoaded);
   const activePip = pip && pip.sessionId === sessionId ? pip : null;
-  if ((!showOverview || sections.length === 0) && !activePip) return null;
+  if ((!showOverview || (sections.length === 0 && !showHostSection)) && !activePip) return null;
+
+  const hostHeaderContent = showHostSection ? (
+    <section data-overview-section="host-resources" className="flex flex-col gap-[var(--s2u)]">
+      {pressureKind !== null && <HostResourceNote resources={hostResources} variant="stack" />}
+      <HostServersSection
+        servers={hostServers}
+        sessionId={sessionId}
+        currentProjectId={session?.projectId ?? undefined}
+        hasWorkbench={hasWorkbench}
+      />
+    </section>
+  ) : undefined;
 
   return (
     <NaraRightStack className={className}>
       {showOverview && (
         <NaraOverviewCard
+          headerContent={hostHeaderContent}
           sections={sections}
           expandLabel={(count) => (locale === "ko" ? `더 보기 (${count})` : `Show more (${count})`)}
           collapseLabel={locale === "ko" ? "접기" : "Collapse"}
