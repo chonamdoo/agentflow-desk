@@ -56,7 +56,13 @@ fn writes_sessions_inbox_conflicts_factory_and_enforces_bot_security_guards() {
     assert_eq!(queue.len(), 1);
     let qid = queue[0].id.clone();
     let queue_after_edit = db
-        .update_queued_message(&session.id, &qid, &json!({ "text": "edited" }), &[])
+        .update_queued_message_with_publish(
+            &session.id,
+            &qid,
+            &json!({ "text": "edited" }),
+            &[],
+            None,
+        )
         .expect("edit queue");
     assert_eq!(queue_after_edit[0].input["text"], "edited");
     let (popped, remaining) = db
@@ -2182,7 +2188,7 @@ fn queued_artifact_retry_and_atomic_update_and_id_parsing() {
         .expect("enqueue");
     let qid = created.id;
 
-    db.update_queued_message(
+    db.update_queued_message_with_publish(
         &sid,
         &qid,
         &json!({
@@ -2194,6 +2200,7 @@ fn queued_artifact_retry_and_atomic_update_and_id_parsing() {
             ]
         }),
         &["art-patched".to_string()],
+        None,
     )
     .expect("patch queued");
 

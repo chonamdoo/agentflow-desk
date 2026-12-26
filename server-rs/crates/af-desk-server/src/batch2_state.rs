@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use af_desk_db::write::{new_uuid, now_iso};
@@ -168,6 +168,7 @@ pub struct Batch2State {
     pub active_account_turns: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     pub logging_out_accounts: Arc<Mutex<std::collections::HashSet<String>>>,
     account_op_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub composition_locks: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
     pub power_gate: Mutex<Option<Arc<crate::power_gate::PowerGate>>>,
     pair_codes: Mutex<HashMap<String, PairCodeGrant>>,
     mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,
@@ -1350,6 +1351,7 @@ impl<'a> Batch2RequestContext<'a> {
             af_cli_probe: None,
             pty_sessions: None,
             publish_credential: None,
+            composition_locks: Arc::clone(&self.state.composition_locks),
             csp_host: self.csp_host,
             skip_csp: self.skip_csp,
             raw_query: self.raw_query,

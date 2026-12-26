@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use af_desk_db::DeskDb;
@@ -52,6 +53,7 @@ pub struct AfHttpContext<'a> {
     pub af_cli_probe: Option<Arc<AfCliCapabilityProbe>>,
     pub pty_sessions: Option<Arc<crate::pty_registry::PtySessionRegistry>>,
     pub publish_credential: Option<Arc<PublishCredentialHandle>>,
+    pub composition_locks: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
     pub csp_host: Option<&'a str>,
     pub skip_csp: bool,
     pub raw_query: Option<&'a str>,
@@ -59,6 +61,20 @@ pub struct AfHttpContext<'a> {
 }
 
 impl<'a> AfHttpContext<'a> {
+    pub fn composition_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .composition_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = guard.get(key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let created = Arc::new(tokio::sync::Mutex::new(()));
+        guard.insert(key.to_string(), Arc::downgrade(&created));
+        created
+    }
+
     pub fn as_batch1(&self) -> Batch1Context<'a> {
         Batch1Context {
             grant: crate::policy_shadow::elevation_grant_for_actor(self.actor),

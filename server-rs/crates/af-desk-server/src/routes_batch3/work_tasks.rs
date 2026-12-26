@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use af_desk_db::{DbError, DeskDb, PmWorkTask, SliceState};
@@ -14,13 +13,10 @@ use super::Batch3Context;
 use super::sessions_inbox_orch::interrupt_work_session;
 use crate::batch1_context::db_error_response;
 use crate::event_hub::sync_db_events_and_notify;
-use crate::features::af_cli::cli::{
-    AfCallKind, AfInvokeOptions, build_af_op_argv, invoke_af_with_options, non_empty_body_str,
-    resolve_af_project_cwd,
-};
+use crate::features::af_cli::cli::non_empty_body_str;
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::{SCOPE_MOBILE_STANDARD, is_owner_approval_actor, run_db};
-use crate::orchestration::pm_work::{READ_BOARD_MAX_AGE, holds_work_tasks};
+use crate::orchestration::pm_work::{READ_BOARD_MAX_AGE, change_run_pause, holds_work_tasks};
 use crate::orchestration::pm_work_view::{RunFacts, WorkSnapshot};
 use crate::routes_wave0::json_response_opts;
 
@@ -191,27 +187,137 @@ async fn task_detail(ctx: &Batch3Context<'_>, snapshot: &WorkSnapshot, task: &Pm
     )
 }
 
+fn should_rollback_af_pause(current: &PmWorkTask, pause: bool, err: &DbError) -> bool {
+    if !pause {
+        return true;
+    }
+    if current.is_paused_by_user() {
+        return false;
+    }
+    !matches!(
+        err,
+        DbError::NotFound { .. }
+            | DbError::Conflict {
+                code: "task_already_done" | "work_task_not_running",
+                ..
+            }
+    )
+}
+
+fn may_rollback_pause_to_live(
+    db: &DeskDb,
+    project_id: &str,
+    task_id: &str,
+) -> Result<bool, DbError> {
+    if db.is_estop_active()? {
+        return Ok(false);
+    }
+    if db.get_project(project_id)?.archived_at.is_some() {
+        return Ok(false);
+    }
+    let Some(task) = db.get_pm_work_task(task_id)? else {
+        return Ok(false);
+    };
+    Ok(!task.is_accepted()
+        && task.slice.state != SliceState::Withdrawn
+        && !task.is_paused_by_user())
+}
+
 pub(crate) async fn change_pause(
     ctx: &Batch3Context<'_>,
     task: &PmWorkTask,
     pause: bool,
 ) -> Result<(), DbError> {
-    if !pause {
-        let task_id = task.slice.slice_id.clone();
-        run_db(ctx.db, move |db| db.check_pm_work_task_resumable(&task_id)).await?;
-    }
-    if !task.runs_in_session() && task.slice.state != SliceState::Approved {
-        change_run_pause(ctx, task, pause).await?;
-    }
+    let task_lock = ctx.state.work_tasks().pause_lock(&task.slice.slice_id);
+    let _task_guard = task_lock.lock().await;
+
     let task_id = task.slice.slice_id.clone();
-    let changed = run_db(ctx.db, move |db| {
+    if ctx.state.work_tasks().is_run_done(&task_id) {
+        return Err(DbError::Conflict {
+            code: "task_already_done",
+            message: "The work task is already complete".to_string(),
+        });
+    }
+    let current = run_db(ctx.db, move |db| {
+        let current = db
+            .get_pm_work_task(&task_id)?
+            .ok_or_else(|| DbError::NotFound {
+                code: "work_task_not_found",
+                message: "Work task not found".to_string(),
+            })?;
+        if !pause {
+            db.check_pm_work_task_resumable(&task_id)?;
+        } else if current.is_accepted() {
+            return Err(DbError::Conflict {
+                code: "task_already_done",
+                message: "The work task is already complete".to_string(),
+            });
+        } else if !current.plan_approved || current.slice.state == SliceState::Withdrawn {
+            return Err(DbError::Conflict {
+                code: "work_task_not_running",
+                message: "The work task is not part of an approved plan".to_string(),
+            });
+        }
+        Ok(current)
+    })
+    .await?;
+
+    let ran_af = !current.runs_in_session() && current.slice.state != SliceState::Approved;
+    if ran_af && let Err(err) = change_run_pause(ctx.db, ctx.data_dir, &current, pause, true).await
+    {
+        ctx.state
+            .work_tasks()
+            .invalidate_board(&current.slice.project_id)
+            .await;
+        return Err(err);
+    }
+
+    let task_id = current.slice.slice_id.clone();
+    let db_res = run_db(ctx.db, move |db| {
         if pause {
             db.pause_pm_work_task(&task_id)
         } else {
             db.resume_pm_work_task(&task_id)
         }
     })
-    .await?;
+    .await;
+    let changed = match db_res {
+        Ok(changed) => {
+            if ran_af {
+                ctx.state
+                    .work_tasks()
+                    .invalidate_board(&current.slice.project_id)
+                    .await;
+            }
+            changed
+        }
+        Err(err) => {
+            if ran_af {
+                if should_rollback_af_pause(&current, pause, &err) {
+                    let allow_rollback = if pause {
+                        let pid = current.slice.project_id.clone();
+                        let tid = current.slice.slice_id.clone();
+                        matches!(
+                            run_db(ctx.db, move |db| may_rollback_pause_to_live(db, &pid, &tid))
+                                .await,
+                            Ok(true)
+                        )
+                    } else {
+                        true
+                    };
+                    if allow_rollback {
+                        let _ =
+                            change_run_pause(ctx.db, ctx.data_dir, &current, !pause, false).await;
+                    }
+                }
+                ctx.state
+                    .work_tasks()
+                    .invalidate_board(&current.slice.project_id)
+                    .await;
+            }
+            return Err(err);
+        }
+    };
     if pause
         && changed.has_active_turn()
         && let Some(session_id) = changed.session_id.as_deref()
@@ -222,48 +328,6 @@ pub(crate) async fn change_pause(
                 code: "work_task_still_running",
                 message,
             })?;
-    }
-    Ok(())
-}
-
-async fn change_run_pause(
-    ctx: &Batch3Context<'_>,
-    task: &PmWorkTask,
-    pause: bool,
-) -> Result<(), DbError> {
-    let refused = |message: String| DbError::Conflict {
-        code: "run_pause_failed",
-        message,
-    };
-    let Some(run_id) = task.slice.af_run_id.as_deref() else {
-        return Err(refused("The run of this task is not known".to_string()));
-    };
-    let project_id = task.slice.project_id.clone();
-    let lookup = project_id.clone();
-    let root = run_db(ctx.db, move |db| {
-        Ok(PathBuf::from(db.get_project(&lookup)?.path))
-    })
-    .await?;
-    let cwd = resolve_af_project_cwd(ctx.data_dir, &project_id).unwrap_or(root);
-    let op = if pause { "pause" } else { "resume" };
-    let Ok(Some((argv, _))) = build_af_op_argv(op, &json!({ "run": run_id })) else {
-        return Err(refused(format!("af {op} is not supported")));
-    };
-    let out = invoke_af_with_options(AfInvokeOptions {
-        home_dir: ctx.data_dir,
-        cwd: &cwd,
-        argv: &argv,
-        kind: AfCallKind::Write,
-        human: true,
-        timeout_override: None,
-        kill_grace_override: None,
-        state_root_override: None,
-        publish_credential: None,
-    })
-    .await
-    .map_err(|err| refused(err.message))?;
-    if out.timed_out || out.code != Some(0) {
-        return Err(refused(af_redact::redact_sensitive_text(out.stderr.trim())));
     }
     Ok(())
 }
@@ -452,9 +516,16 @@ where
                 .tasks
                 .iter()
                 .filter(move |task| snapshot.is_unfinished(task))
+                .filter(move |task| {
+                    let board_live = !task.runs_in_session()
+                        && snapshot
+                            .runs
+                            .get(&task.slice.slice_id)
+                            .is_some_and(|run| run.board_paused == Some(false));
+                    !task.is_paused_by_user() || task.has_active_turn() || board_live
+                })
         })
         .filter(|task| only_task.is_none_or(|only| only == task.slice.slice_id))
-        .filter(|task| !task.is_paused_by_user() || task.has_active_turn())
         .collect();
     if open.is_empty() {
         return None;
@@ -477,7 +548,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use af_desk_db::write_sessions::TurnOrigin;
@@ -1330,5 +1401,422 @@ mod tests {
         for wrong in [json!("keep"), json!("later"), json!(true), Value::Null] {
             assert!(asked(wrong).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checks_pause_resume_serializes_rolls_back_and_reconciles_drift() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut checks = planned("checks");
+        checks.completion = WorkCompletion::Checks;
+        let bench = Arc::new(Bench::new(vec![checks, planned("copy")]));
+        bench
+            .db
+            .claim_pm_work_run("slice-checks", &[])
+            .expect("claim checks run");
+        bench
+            .db
+            .record_pm_swarm_slice_run("slice-checks", "run-checks-1")
+            .expect("record run id");
+
+        let desired_file = bench.dir.join("af.desired");
+        let ops_log = bench.dir.join("af.ops.log");
+        let human_log = bench.dir.join("af.human.log");
+        let status_log = bench.dir.join("af.status.log");
+        let hold_pause = bench.dir.join("hold.pause");
+        let pause_entered = bench.dir.join("pause.entered");
+        let pause_release = bench.dir.join("pause.release");
+        let hold_resume = bench.dir.join("hold.resume");
+        let resume_entered = bench.dir.join("resume.entered");
+        let resume_release = bench.dir.join("resume.release");
+        std::fs::write(&desired_file, "live").expect("desired");
+        for fifo in [&pause_release, &resume_release] {
+            let status = std::process::Command::new("mkfifo")
+                .arg(fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success(), "mkfifo failed for {}", fifo.display());
+        }
+
+        let af = bench.dir.join("af");
+        let script = format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               state-root)\n\
+                 printf '{{\"resolved\":\"{}\",\"source\":\"env\"}}\\n'\n\
+                 exit 0\n\
+                 ;;\n\
+               status)\n\
+                 printf 'status\\n' >> '{}'\n\
+                 d=$(cat '{}')\n\
+                 if [ \"$d\" = \"paused\" ]; then cs=\"PAUSED\"; else cs=\"WORKING\"; fi\n\
+                 printf '{{\"schema\":\"af-board/1\",\"projects\":[{{\"id\":\"{}\",\"board\":{{\"runs\":[{{\"run\":\"run-checks-1\",\"origin\":\"card:slice-checks\",\"desired\":\"%s\",\"card_state\":\"%s\"}}],\"cards\":[]}}}}],\"global\":{{}}}}\\n' \"$d\" \"$cs\"\n\
+                 exit 0\n\
+                 ;;\n\
+               pause)\n\
+                 if [ -f '{}' ]; then\n\
+                   rm -f '{}'\n\
+                   printf '1\\n' > '{}'\n\
+                   read _ < '{}'\n\
+                 fi\n\
+                 printf 'paused' > '{}'\n\
+                 printf 'pause\\n' >> '{}'\n\
+                 printf 'pause:%s\\n' \"${{AF_HUMAN_SURFACE:-0}}\" >> '{}'\n\
+                 exit 0\n\
+                 ;;\n\
+               resume)\n\
+                 if [ -f '{}' ]; then\n\
+                   rm -f '{}'\n\
+                   printf '1\\n' > '{}'\n\
+                   read _ < '{}'\n\
+                 fi\n\
+                 printf 'live' > '{}'\n\
+                 printf 'resume\\n' >> '{}'\n\
+                 printf 'resume:%s\\n' \"${{AF_HUMAN_SURFACE:-0}}\" >> '{}'\n\
+                 exit 0\n\
+                 ;;\n\
+             esac\n\
+             exit 1\n",
+            bench.dir.join("state-root").display(),
+            status_log.display(),
+            desired_file.display(),
+            bench.project_id,
+            hold_pause.display(),
+            hold_pause.display(),
+            pause_entered.display(),
+            pause_release.display(),
+            desired_file.display(),
+            ops_log.display(),
+            human_log.display(),
+            hold_resume.display(),
+            hold_resume.display(),
+            resume_entered.display(),
+            resume_release.display(),
+            desired_file.display(),
+            ops_log.display(),
+            human_log.display(),
+        );
+        std::fs::write(&af, script).expect("write fake af");
+        std::fs::set_permissions(&af, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::write(
+            bench.dir.join("tools.lock.json"),
+            json!({ "schema": 1, "af": { "path": af.display().to_string() } }).to_string(),
+        )
+        .expect("tools lock");
+
+        let pause_path = format!("/api/sessions/{}/work-tasks/slice-checks/pause", bench.pm);
+        let resume_path = format!("/api/sessions/{}/work-tasks/slice-checks/resume", bench.pm);
+
+        std::fs::write(&hold_pause, "1").expect("arm pause gate");
+        let b1 = Arc::clone(&bench);
+        let p_path = pause_path.clone();
+        let pause_task =
+            tokio::spawn(async move { b1.call(OWNER, Method::POST, &p_path, None).await });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !pause_entered.exists() {
+            assert!(!pause_task.is_finished(), "pause exited before af pause");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for af pause"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        let b2 = Arc::clone(&bench);
+        let r_path = resume_path.clone();
+        let resume_task =
+            tokio::spawn(async move { b2.call(OWNER, Method::POST, &r_path, None).await });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while std::fs::read_to_string(&status_log)
+            .unwrap_or_default()
+            .lines()
+            .count()
+            < 2
+        {
+            assert!(!resume_task.is_finished(), "resume finished before pause");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for resume board load"
+            );
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !ops_log.exists(),
+            "resume must wait on per-task lock before invoking af"
+        );
+
+        tokio::fs::write(&pause_release, "go\n")
+            .await
+            .expect("release pause");
+        let (st_pause, pause_body) = pause_task.await.expect("join pause");
+        let (st_resume, resume_body) = resume_task.await.expect("join resume");
+        assert_eq!(st_pause, StatusCode::OK, "{pause_body}");
+        assert_eq!(st_resume, StatusCode::OK, "{resume_body}");
+        assert_eq!(
+            std::fs::read_to_string(&ops_log).expect("ops log"),
+            "pause\nresume\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&desired_file).expect("desired"),
+            "live"
+        );
+        let after_race = bench
+            .db
+            .get_pm_work_task("slice-checks")
+            .expect("get task")
+            .expect("task exists");
+        assert!(!after_race.is_paused_by_user());
+
+        let (st, paused_body) = bench.call(OWNER, Method::POST, &pause_path, None).await;
+        assert_eq!(st, StatusCode::OK, "{paused_body}");
+        assert_eq!(
+            std::fs::read_to_string(&desired_file).expect("desired"),
+            "paused"
+        );
+
+        std::fs::write(&hold_resume, "1").expect("arm resume gate");
+        let b3 = Arc::clone(&bench);
+        let r_path2 = resume_path.clone();
+        let failing_resume =
+            tokio::spawn(async move { b3.call(OWNER, Method::POST, &r_path2, None).await });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !resume_entered.exists() {
+            assert!(
+                !failing_resume.is_finished(),
+                "resume exited before af resume"
+            );
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for af resume"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        bench.db.set_estop(true).expect("enable estop");
+        tokio::fs::write(&resume_release, "go\n")
+            .await
+            .expect("release resume");
+        let (st, estop_body) = failing_resume.await.expect("join failing resume");
+        assert_eq!(st, StatusCode::CONFLICT, "{estop_body}");
+        assert_eq!(estop_body["error"]["code"], "estop_active", "{estop_body}");
+        assert_eq!(
+            std::fs::read_to_string(&desired_file).expect("desired after rollback"),
+            "paused"
+        );
+
+        bench.db.set_estop(false).expect("disable estop");
+        std::fs::write(&desired_file, "live").expect("simulate drift");
+        bench
+            .b3
+            .work_tasks()
+            .invalidate_board(&bench.project_id)
+            .await;
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let supervisor = crate::orchestration::pm_work::WorkSupervisor {
+            db: Arc::clone(&bench.db),
+            state: Arc::clone(&bench.b3.session),
+            work_tasks: Arc::clone(bench.b3.work_tasks()),
+            realtime: Arc::clone(&bench.b4),
+            data_dir: bench.dir.clone(),
+            shutdown: rx,
+            actions: Arc::new(crate::routes_batch3::RouteWorkTaskActions(Arc::clone(
+                &bench.b3,
+            ))),
+        };
+        supervisor.advance().await;
+        assert_eq!(
+            std::fs::read_to_string(&desired_file).expect("desired after reconcile"),
+            "paused"
+        );
+        let human_entries: Vec<String> = std::fs::read_to_string(&human_log)
+            .expect("human log")
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            human_entries.last().map(String::as_str),
+            Some("pause:0"),
+            "auto reconcile must not set AF_HUMAN_SURFACE=1: {human_entries:?}"
+        );
+        assert!(
+            human_entries.iter().any(|entry| entry == "pause:1"),
+            "explicit pause must set AF_HUMAN_SURFACE=1: {human_entries:?}"
+        );
+        assert!(
+            human_entries.iter().any(|entry| entry == "resume:1"),
+            "explicit resume must set AF_HUMAN_SURFACE=1: {human_entries:?}"
+        );
+
+        bench
+            .db
+            .resume_pm_work_task("slice-checks")
+            .expect("clear db pause");
+        bench
+            .b3
+            .work_tasks()
+            .invalidate_board(&bench.project_id)
+            .await;
+        let detail = bench.detail("checks").await;
+        assert_eq!(detail["task"]["status"], "paused", "{detail}");
+        assert_eq!(detail["task"]["reason"], "user", "{detail}");
+        assert_eq!(detail["task"]["canResume"], true, "{detail}");
+    }
+
+    #[test]
+    fn pause_rollback_skips_resume_on_estop_or_archived_project() {
+        let mut checks = planned("checks");
+        checks.completion = WorkCompletion::Checks;
+        let bench = Bench::new(vec![checks, planned("copy")]);
+        bench
+            .db
+            .claim_pm_work_run("slice-checks", &[])
+            .expect("claim checks run");
+        bench
+            .db
+            .record_pm_swarm_slice_run("slice-checks", "run-checks-rb")
+            .expect("record run id");
+
+        assert!(
+            may_rollback_pause_to_live(&bench.db, &bench.project_id, "slice-checks")
+                .expect("normal state allows rollback")
+        );
+
+        bench.db.set_estop(true).expect("enable estop");
+        assert!(
+            !may_rollback_pause_to_live(&bench.db, &bench.project_id, "slice-checks")
+                .expect("estop blocks rollback resume")
+        );
+        bench.db.set_estop(false).expect("disable estop");
+
+        bench
+            .db
+            .archive_project(&bench.project_id)
+            .expect("archive project");
+        assert!(
+            !may_rollback_pause_to_live(&bench.db, &bench.project_id, "slice-checks")
+                .expect("archived project blocks rollback resume")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_pauses_board_live_drift_and_returns_409_when_pause_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut checks = planned("checks");
+        checks.completion = WorkCompletion::Checks;
+        let bench = Bench::new(vec![checks, planned("copy")]);
+        bench
+            .db
+            .claim_pm_work_run("slice-checks", &[])
+            .expect("claim checks run");
+        bench
+            .db
+            .record_pm_swarm_slice_run("slice-checks", "run-checks-drift")
+            .expect("record run id");
+        bench
+            .db
+            .pause_pm_work_task("slice-checks")
+            .expect("mark checks paused in db");
+        bench
+            .db
+            .pause_pm_work_task("slice-copy")
+            .expect("mark copy paused in db");
+
+        let desired_file = bench.dir.join("af.desired");
+        let fail_pause = bench.dir.join("fail.pause");
+        let ops_log = bench.dir.join("af.ops.log");
+        std::fs::write(&desired_file, "live").expect("desired");
+        std::fs::write(&fail_pause, "1").expect("arm pause failure");
+
+        let af = bench.dir.join("af");
+        let script = format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               state-root)\n\
+                 printf '{{\"resolved\":\"{}\",\"source\":\"env\"}}\\n'\n\
+                 exit 0\n\
+                 ;;\n\
+               status)\n\
+                 d=$(cat '{}')\n\
+                 if [ \"$d\" = \"paused\" ]; then cs=\"PAUSED\"; else cs=\"WORKING\"; fi\n\
+                 printf '{{\"schema\":\"af-board/1\",\"projects\":[{{\"id\":\"{}\",\"board\":{{\"runs\":[{{\"run\":\"run-checks-drift\",\"origin\":\"card:slice-checks\",\"desired\":\"%s\",\"card_state\":\"%s\"}}],\"cards\":[]}}}}],\"global\":{{}}}}\\n' \"$d\" \"$cs\"\n\
+                 exit 0\n\
+                 ;;\n\
+               pause)\n\
+                 printf 'pause\\n' >> '{}'\n\
+                 if [ -f '{}' ]; then\n\
+                   echo 'board refused pause' >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 printf 'paused' > '{}'\n\
+                 exit 0\n\
+                 ;;\n\
+             esac\n\
+             exit 1\n",
+            bench.dir.join("state-root").display(),
+            desired_file.display(),
+            bench.project_id,
+            ops_log.display(),
+            fail_pause.display(),
+            desired_file.display(),
+        );
+        std::fs::write(&af, script).expect("write fake af");
+        std::fs::set_permissions(&af, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::write(
+            bench.dir.join("tools.lock.json"),
+            json!({ "schema": 1, "af": { "path": af.display().to_string() } }).to_string(),
+        )
+        .expect("tools lock");
+
+        let archive_path = format!("/api/sessions/{}/archive", bench.pm);
+        let stop_body = json!({ "workTasks": "stop" });
+
+        let (st, resp) = bench
+            .call(OWNER, Method::POST, &archive_path, Some(&stop_body))
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+        assert_eq!(resp["error"]["code"], "work_tasks_not_stopped", "{resp}");
+        assert_eq!(resp["openCount"], 1, "{resp}");
+        assert_eq!(
+            std::fs::read_to_string(&ops_log).expect("ops log"),
+            "pause\n"
+        );
+        assert!(
+            bench
+                .db
+                .get_session(&bench.pm)
+                .expect("get session")
+                .archived_at
+                .is_none()
+        );
+
+        std::fs::remove_file(&fail_pause).expect("disarm pause failure");
+        let (st_ok, resp_ok) = bench
+            .call(OWNER, Method::POST, &archive_path, Some(&stop_body))
+            .await;
+        assert_eq!(st_ok, StatusCode::OK, "{resp_ok}");
+        assert_eq!(
+            std::fs::read_to_string(&desired_file).expect("desired after stop"),
+            "paused"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&ops_log).expect("ops log"),
+            "pause\npause\n"
+        );
+        assert!(
+            bench
+                .db
+                .get_session(&bench.pm)
+                .expect("get session")
+                .archived_at
+                .is_some()
+        );
     }
 }

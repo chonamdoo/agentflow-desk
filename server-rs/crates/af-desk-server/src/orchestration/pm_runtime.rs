@@ -996,6 +996,27 @@ pub async fn read_run_facts(
                     .as_deref()
                     .is_some_and(|kind| kind.eq_ignore_ascii_case("human"))
             });
+            let board_paused = run.and_then(|run| {
+                let paused = run
+                    .desired
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case("paused"))
+                    || run
+                        .card_state
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("paused"));
+                if paused {
+                    Some(true)
+                } else if run
+                    .desired
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case("live"))
+                {
+                    Some(false)
+                } else {
+                    None
+                }
+            });
             let facts = RunFacts {
                 status: match status {
                     "done" | "merged" => RunStatus::Done,
@@ -1009,6 +1030,7 @@ pub async fn read_run_facts(
                     _ if waits_for_person => RunStatus::NeedsYou,
                     _ => RunStatus::Running,
                 },
+                board_paused,
                 changed_files: run_id
                     .as_ref()
                     .and_then(|run_id| scope.dirty_by_run.get(run_id))

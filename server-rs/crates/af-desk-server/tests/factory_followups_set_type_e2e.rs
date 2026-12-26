@@ -1294,3 +1294,273 @@ async fn follow_ups_file_dismiss_and_spot_check_file_issue_e2e() {
         "expected codeden-follow-up label on all 4 gh calls: {gh_log}"
     );
 }
+
+#[tokio::test]
+async fn archived_project_rejects_factory_writes_with_project_archived() {
+    let (root, _dir_guard) = unique_temp_dir("archived-writes");
+    let log_file = root.join("gh.log");
+    let fake_gh = write_fake_gh(&root, &log_file);
+    let (port, data_dir, _srv) = spawn_test_server(&root, &fake_gh);
+    let repo = setup_repo_dir(&root, "repo-archived", Some("acme/demo"));
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "Archived Factory", "path": repo })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let pid = created["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st, settings_resp) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "factory": { "enabled": true } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{settings_resp}");
+
+    let (st, admitted) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{pid}/factory/admit"),
+        Some(json!({ "workKey": "issue:1", "title": "Active item" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{admitted}");
+    let item_id = admitted["id"].as_str().expect("item id").to_string();
+
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+    db.archive_project(&pid).expect("archive project");
+
+    let cases: Vec<(Method, String, Option<Value>)> = vec![
+        (
+            Method::PUT,
+            format!("/api/projects/{pid}/autonomy"),
+            Some(json!({ "mode": "software_factory", "limits": { "dailyBudgetUsd": 5 } })),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/resume"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/tick"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/scout"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/admit"),
+            Some(json!({ "workKey": "issue:2", "title": "Blocked item" })),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/items/{item_id}/retry"),
+            Some(json!({})),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/items/{item_id}/dismiss"),
+            Some(json!({ "reason": "nope" })),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/items/{item_id}/spec"),
+            Some(json!({ "decision": "approve" })),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/items/{item_id}/spot-check"),
+            Some(json!({ "verdict": "looks_good" })),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/items/{item_id}/follow-ups/file"),
+            Some(json!({ "index": 0 })),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/items/{item_id}/follow-ups/dismiss"),
+            Some(json!({ "index": 0 })),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/items/{item_id}/spot-check/file-issue"),
+            Some(json!({})),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/set-type"),
+            Some(json!({ "itemId": item_id, "type": "bug" })),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{pid}/factory/digest"),
+            Some(json!({})),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/projects/{pid}/factory/lessons/lesson-1"),
+            None,
+        ),
+    ];
+
+    for (method, path, body) in cases {
+        let (status, resp) = http_req(port, method.clone(), &path, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{method} {path}: {resp}");
+        assert_eq!(
+            resp["error"]["code"], "project_archived",
+            "{method} {path}: {resp}"
+        );
+    }
+
+    let (stop_st, stop_resp) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{pid}/kill-switch"),
+        Some(json!({ "active": true })),
+    )
+    .await;
+    assert_eq!(stop_st, StatusCode::OK, "{stop_resp}");
+
+    let unstop_err = db
+        .set_project_kill_switch(&pid, false)
+        .expect_err("re-enable kill switch on archived project");
+    assert!(matches!(
+        unstop_err,
+        af_desk_db::DbError::Conflict {
+            code: "project_archived",
+            ..
+        }
+    ));
+
+    let (st, factory_state) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{pid}/factory"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{factory_state}");
+    let items = factory_state["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], item_id);
+    assert_eq!(items[0]["stage"], "queued");
+}
+
+#[tokio::test]
+async fn follow_up_issue_created_during_archive_still_records() {
+    let (root, _dir_guard) = unique_temp_dir("followup-inflight-archive");
+    let log_file = root.join("gh.log");
+    let gh_entered = root.join("gh.entered");
+    let gh_release = root.join("gh.release");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&gh_release)
+        .status()
+        .expect("mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    let fake_gh = root.join("fake-gh-race");
+    let script = format!(
+        r#"#!/bin/sh
+echo "$@" >> "{}"
+case "$1 $2" in
+  "issue create")
+    printf '1\n' > "{}"
+    read _ < "{}"
+    printf 'https://github.com/acme/demo/issues/409\n'
+    exit 0
+    ;;
+esac
+echo "unexpected args: $@" >&2
+exit 1
+"#,
+        log_file.display(),
+        gh_entered.display(),
+        gh_release.display(),
+    );
+    fs::write(&fake_gh, script).expect("write fake gh");
+    fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755)).expect("chmod fake gh");
+
+    let (port, data_dir, _srv) = spawn_test_server(&root, &fake_gh);
+    let repo = setup_repo_dir(&root, "repo-fup-race", Some("acme/demo"));
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+    let (proj, _) = db
+        .create_project(&json!({
+            "name": "Race Demo",
+            "path": repo.to_str().expect("utf8")
+        }))
+        .expect("create project");
+    db.upsert_factory_item(
+        &proj.id,
+        Some("merged-race"),
+        "merged",
+        "issue:77",
+        &json!({
+            "title": "Merged race item",
+            "followUps": [
+                { "title": "In-flight follow-up", "body": "created before archive" },
+                { "title": "Second follow-up", "body": "blocked after archive" }
+            ]
+        }),
+    )
+    .expect("upsert item");
+
+    let path = format!(
+        "/api/projects/{}/factory/items/merged-race/follow-ups/file",
+        proj.id
+    );
+    let filing = tokio::spawn({
+        let path = path.clone();
+        async move { http_req(port, Method::POST, &path, Some(json!({ "index": 0 }))).await }
+    });
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !gh_entered.exists() {
+        assert!(!filing.is_finished(), "filing exited before gh call");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for gh issue create"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    db.archive_project(&proj.id).expect("archive mid-flight");
+
+    tokio::fs::write(&gh_release, "go\n")
+        .await
+        .expect("release fake gh");
+    let (st, filed_resp) = filing.await.expect("join filing");
+    assert_eq!(st, StatusCode::OK, "{filed_resp}");
+    assert_eq!(filed_resp["item"]["followUps"][0]["issue"]["number"], 409);
+    assert_eq!(
+        filed_resp["item"]["followUps"][0]["issue"]["url"],
+        "https://github.com/acme/demo/issues/409"
+    );
+
+    let (st_new, blocked_resp) =
+        http_req(port, Method::POST, &path, Some(json!({ "index": 1 }))).await;
+    assert_eq!(st_new, StatusCode::CONFLICT, "{blocked_resp}");
+    assert_eq!(blocked_resp["error"]["code"], "project_archived");
+
+    let gh_log = fs::read_to_string(&log_file).expect("read gh log");
+    assert_eq!(
+        gh_log
+            .lines()
+            .filter(|line| line.starts_with("issue create "))
+            .count(),
+        1,
+        "only the in-flight gh issue create should run: {gh_log}"
+    );
+}

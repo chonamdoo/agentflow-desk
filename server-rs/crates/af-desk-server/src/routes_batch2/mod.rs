@@ -90,6 +90,7 @@ impl<'a> Batch2Context<'a> {
             af_cli_probe: server.map(|state| Arc::clone(&state.af_cli_probe)),
             pty_sessions: server.map(|state| Arc::clone(&state.batch4_state.pty_sessions)),
             publish_credential: server.and_then(|state| state.publish_credential.clone()),
+            composition_locks: Arc::clone(&self.state.composition_locks),
             csp_host: self.csp_host,
             skip_csp: self.skip_csp,
             raw_query: self.raw_query,
