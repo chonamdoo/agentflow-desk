@@ -840,3 +840,13 @@
 | PM 작업 세션 줄 (`pm-work-tasks-panel.tsx`) | `testid:pm-work-task-row-*`, `testid:pm-work-task-status-*`, `testid:pm-work-task-provider-*` | 작업 세션 목록이 펼쳐져 있다. | 각 줄에 제목, 상태 배지(`시작 전`/`대기`/`진행 중`/`확인 필요`/`멈춤`/`실패`/`완료`, 미지 상태·사유는 `확인 필요`), 동적 `provider` 이름, 활동 한 줄, `todo`(있을 때), `changedFiles`(`null`이면 숨김)가 표시된다. `purpose === "work_task"` 자식 세션은 왼쪽 사이드바 목록·최근 대화·첫 화면 자동 선택에 나오지 않는다. |
 | PM 작업 세션 전환·제어 (`pm-work-tasks-panel.tsx`) | `testid:pm-work-task-open-*`, `testid:pm-work-task-pause-*`, `testid:pm-work-task-resume-*`, `testid:pm-work-task-detail-toggle-*` | `open`은 `sessionId !== null`, `pause`/`resume`은 `canPause`/`canResume`이고 읽기 전용·전체 멈춤이 아닐 때 활성이다. | `대화 열기`는 `/sessions/:sessionId`로 이동한다. `멈추기`/`이어 가기`는 `POST /api/sessions/:id/work-tasks/:taskId/{pause,resume}`을 호출하고 목록·상세를 갱신한다. `자세히`는 요청 요약·결과·`지난 시도`(있을 때만)를 lazy 조회해 펼친다. |
 | 작업 세션 머리줄 복귀 버튼 (`thread-header.tsx`) | `testid:work-task-back-to-pm`, `testid:work-task-back-to-pm-count` | `session.purpose === "work_task"`이고 `parentSessionId`가 있다. | `PM 대화`를 누르면 부모 PM 세션(`/sessions/:parentSessionId`)으로 돌아가며, 마지막으로 본 `pm.answerCount` 이후 새 답이 있으면 `+N` 차이를 표시한다. |
+
+### 13.18 프로바이더 원클릭 공식 CLI 로그인 및 N-계정 수동 전환 (`D20 W1–W2`)
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| 프로바이더 계정 수동 기본 전환 (`provider-accounts.tsx`) | `testid:provider-account-set-default-btn-*` | `/settings/providers`에서 활성 프로젝트가 있고 계정이 검증 완료(`verified`)이며 현재 프로젝트 기본 계정이 아니다. | 누르면 자동 전환 없이 해당 프로젝트의 `defaultAccounts`를 선택한 계정으로 수동 갱신한다. |
+| 공식 CLI 로그인 시작/재시도 (`provider-login-dialog.tsx`) | `testid:login-session-start-btn` | 로컬 소유자 화면(`hostKind !== "cloud_vm" && !viewOnly`)에서 로그인 시작 전이거나 오류/취소 후 표시 중인 세션·명령이 없다. | `startLoginSession`을 시작한다. 오류 뒤 재시도는 기존 `requestId`를 유지하고, 성공·취소·닫기 뒤에는 새 `requestId`와 새 다이얼로그 상태로 시작한다. |
+| 공식 CLI 로그인 세션 취소 (`provider-login-dialog.tsx`) | `testid:login-session-cancel-btn` | 로컬 소유자 화면(`hostKind !== "cloud_vm" && !viewOnly`)에서 로그인 세션이 진행 중(`starting`/`awaiting_user`/`verifying`)이다. | `{ action: "cancel", attemptId }`를 호출해 진행 중 시도를 취소하고 `recheckRequired` 안내를 표시한다. |
+| 공식 CLI 명령 복사 폴백 (`provider-login-dialog.tsx`) | `testid:login-session-copy-fallback-btn` | 로컬 소유자 화면에서 로그인 세션이 표시 중이고 아직 명령 복사 영역이 열리지 않았다. | `{}` 레거시 복사 명령(`login-command-text`, `envRemove` 포함)을 조회해 표시한다. |
+| 공식 CLI 로그인 상태 재확인 (`provider-login-dialog.tsx`) | `testid:login-session-recheck-btn` | 로그인 다이얼로그가 열려 있다. | 다이얼로그를 닫고 `probe(id, { refresh: "manual" })`를 호출해 실제 계정 신원을 다시 확인한다. |

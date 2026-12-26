@@ -1,9 +1,10 @@
-import type {
-  AccountAuthMode,
-  HostDeploymentKind,
-  ProviderAccountWithStatus,
-  ProviderInfo,
-  ProviderKind,
+import {
+  type AccountAuthMode,
+  type HostDeploymentKind,
+  type ProviderAccountWithStatus,
+  type ProviderInfo,
+  type ProviderKind,
+  supportsProviderMultiAccount,
 } from "@codeden/contracts";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -80,10 +81,10 @@ export function AddAccountDialog({
   );
   const multiProfileSupported =
     (multiAccountLoginAvailable &&
-      (descriptor === undefined ? true : descriptor.capabilities.isolatedMultiProfile === true)) ||
+      (descriptor === undefined ? true : supportsProviderMultiAccount(descriptor.capabilities))) ||
     sameProviderAccounts.length === 0;
   const officialLoginSupported =
-    descriptor === undefined ? true : descriptor.capabilities.officialLogin !== false;
+    descriptor === undefined ? false : descriptor.capabilities.officialLogin === true;
   const isLocalHttp = effectiveProvider === "ollama" || effectiveProvider === "lmstudio";
   const needsEndpoint = isLocalHttp || effectiveProvider === "openai_compat";
   const defaultPlaceholder = `계정 ${sameProviderAccounts.length + 1}`;
