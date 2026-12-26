@@ -169,6 +169,31 @@ struct ProjectWorkspace: View {
                         sessionQuery = ""
                     } : nil
                 )
+                let hasActiveSessionFilter = conversationFilter != .all || !sessionQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let regularItems = hasActiveSessionFilter
+                    ? projection.items.filter { !$0.needsYou && !$0.isRunning }
+                    : []
+                if !regularItems.isEmpty {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                        Text("일반 대화")
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg3)
+                            .accessibilityAddTraits(.isHeader)
+                        ForEach(regularItems) { entry in
+                            NaraRow(
+                                title: entry.session.title,
+                                subtitle: "\(entry.project.name) · \(entry.session.statusLabelKo)",
+                                trailingText: entry.isUnread ? "안 읽음" : entry.session.statusLabelKo,
+                                state: entry.session.statusTone == .done ? .done : .normal,
+                                action: { open?(entry.session, entry.project) }
+                            ) {
+                                Image(systemName: "bubble.left")
+                                    .foregroundStyle(palette.fg3)
+                            }
+                            .accessibilityIdentifier("project-regular-session-\(entry.session.id)")
+                        }
+                    }
+                }
                 HarnessProgressSectionView(connection: connection, projectId: project.id)
                     .id("\(DirectoryScope(connection.state).hashValue)-\(project.id)")
             case .tasks:

@@ -810,6 +810,7 @@ public struct RoomDetailView: View {
             } else if canMutate, room != nil {
                 ToolbarItem(placement: .primaryAction) {
                     Button(UserFacingCopy.editRoomMembersTitle) {
+                        guard sheetCoordinator?.presentSheet(id: "room-edit-members-\(roomId)") ?? true else { return }
                         editSheetPresented = true
                     }
                     .accessibilityIdentifier("room-edit-members-button")
@@ -832,6 +833,7 @@ public struct RoomDetailView: View {
                 ) { nextName, nextBotIds, nextMode in
                     store.send(.updateMembers(name: nextName, botIds: nextBotIds, mode: nextMode))
                 }
+                .onDisappear { sheetCoordinator?.dismissSheet(id: "room-edit-members-\(roomId)") }
             }
         }
         .onAppear {
@@ -1461,7 +1463,10 @@ public struct RoomDetailView: View {
                         id: "room-edit-members-button",
                         title: UserFacingCopy.editRoomMembersTitle,
                         systemImage: "person.2",
-                        action: { editSheetPresented = true }
+                        action: {
+                            guard sheetCoordinator?.presentSheet(id: "room-edit-members-\(roomId)") ?? true else { return }
+                            editSheetPresented = true
+                        }
                     )
                 )
             }

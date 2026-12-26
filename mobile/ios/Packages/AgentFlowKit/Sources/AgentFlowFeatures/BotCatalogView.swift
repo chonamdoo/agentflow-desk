@@ -11,6 +11,7 @@ public struct BotCatalogView: View {
     private let onDeleteBot: ((String) -> Void)?
     @State private var selectedCategory: String = "all"
     @State private var selectedTemplate: BotTemplateSummary?
+    @State private var activeTemplateSheetId: String?
     @State private var pendingDeleteBot: BotSummary?
 
     public init(
@@ -97,6 +98,15 @@ public struct BotCatalogView: View {
                                     }
                                     if canDelete {
                                         Button {
+                                            let alert = NaraAlertModel(
+                                                id: "catalog-delete-\(bot.id)",
+                                                title: UserFacingCopy.deleteBotConfirmTitle,
+                                                message: UserFacingCopy.deleteBotConfirmMessage(botName: bot.displayName),
+                                                primaryLabel: "삭제",
+                                                secondaryLabel: NaraCopy.cancelFallback,
+                                                isDestructive: true
+                                            )
+                                            guard sheetCoordinator?.presentAlert(alert) ?? true else { return }
                                             pendingDeleteBot = bot
                                         } label: {
                                             Text(isDeleting ? "삭제 중…" : UserFacingCopy.deleteBotLabel)
@@ -169,7 +179,9 @@ public struct BotCatalogView: View {
                         VStack(spacing: AgentFlowSpace.u2) {
                             ForEach(filteredTemplates) { template in
                                 Button {
-                                    guard sheetCoordinator?.presentSheet(id: "bot-template-\(template.id)") ?? true else { return }
+                                    let sheetId = "bot-template-\(template.id)"
+                                    guard sheetCoordinator?.presentSheet(id: sheetId) ?? true else { return }
+                                    activeTemplateSheetId = sheetId
                                     selectedTemplate = template
                                 } label: {
                                     templateCard(template, palette: palette)
@@ -190,7 +202,10 @@ public struct BotCatalogView: View {
             if let bot = pendingDeleteBot {
                 palette.scrim
                     .ignoresSafeArea()
-                    .onTapGesture { pendingDeleteBot = nil }
+                    .onTapGesture {
+                        sheetCoordinator?.dismissAlert()
+                        pendingDeleteBot = nil
+                    }
                 NaraAlert(
                     model: NaraAlertModel(
                         id: "catalog-delete-\(bot.id)",
@@ -204,9 +219,11 @@ public struct BotCatalogView: View {
                         if !estopActive {
                             onDeleteBot?(bot.id)
                         }
+                        sheetCoordinator?.dismissAlert()
                         pendingDeleteBot = nil
                     },
                     onSecondary: {
+                        sheetCoordinator?.dismissAlert()
                         pendingDeleteBot = nil
                     }
                 )
@@ -221,11 +238,19 @@ public struct BotCatalogView: View {
         .sheet(
             item: $selectedTemplate,
             onDismiss: {
-                sheetCoordinator?.dismissSheet()
+                if let id = activeTemplateSheetId {
+                    sheetCoordinator?.dismissSheet(id: id)
+                    activeTemplateSheetId = nil
+                }
             }
         ) { template in
             templateDetailSheet(template, palette: palette)
-                .onDisappear { sheetCoordinator?.dismissSheet(id: "bot-template-\(template.id)") }
+                .onDisappear {
+                    sheetCoordinator?.dismissSheet(id: "bot-template-\(template.id)")
+                    if activeTemplateSheetId == "bot-template-\(template.id)" {
+                        activeTemplateSheetId = nil
+                    }
+                }
         }
         .screenBackground(palette)
         .navigationTitle(UserFacingCopy.botCatalogTitle)

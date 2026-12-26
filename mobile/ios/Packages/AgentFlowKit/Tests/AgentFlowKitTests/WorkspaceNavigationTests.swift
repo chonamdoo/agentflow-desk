@@ -705,4 +705,48 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertFalse(screen.isEnabled("threads-create-room-button"))
         #endif
     }
+
+    @MainActor
+    func testProjectWorkspaceShowsIdleUnreadSessionWhenFilteredAndHidesCreateHeadForReadonly() {
+        #if os(macOS)
+        let now = Date(timeIntervalSince1970: 5_000)
+        let idleSession = ProjectSessionSummary(id: "idle-unread-1", projectId: "p1", title: "일반 미열람 대화", status: "idle", updatedAt: now)
+        let project = ProjectSummary(id: "p1", name: "Nara 앱", path: "/p1", activeSessions: 0, needsYouCount: 0, cardState: .idle, sessions: [idleSession])
+        let infoUnread = NotificationItem(id: "n-info-1", title: "일반 알림", kind: .info, isError: false, createdAt: now, sessionId: "idle-unread-1", projectId: "p1", isOpen: true)
+        let projects = ProjectsStore(initialState: ProjectsState(), reducer: ProjectsReducer()) { _, _ in }
+        let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
+        let readonlyProfile = RemoteHostProfile(id: "h-ro", label: "Desk", baseURL: URL(string: "http://127.0.0.1:4317")!, scope: .readonly)
+        connection.send(.pairingSucceeded(readonlyProfile, attemptId: 0))
+
+        let workspaceScreen = HostedScreen(
+            ProjectWorkspace(
+                project: project,
+                store: projects,
+                connection: connection,
+                open: { _, _ in },
+                onNewSession: { _ in },
+                page: .constant(.overview),
+                contextOverride: ProjectWorkspaceContext(
+                    notifications: [infoUnread],
+                    readNotificationIds: [],
+                    lastReadAt: now.addingTimeInterval(-100)
+                )
+            ),
+            width: 390,
+            height: 900
+        )
+        defer { workspaceScreen.close() }
+        XCTAssertTrue(workspaceScreen.press("project-filter-unread"))
+        XCTAssertNotNil(workspaceScreen.element("project-regular-session-idle-unread-1"))
+
+        let bots = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { _, _ in }
+        let readonlyThreads = HostedScreen(
+            ThreadsView(bots: bots, connection: connection, estopActive: false, onOpenBot: { _ in }, onPair: {}),
+            width: 390,
+            height: 760
+        )
+        defer { readonlyThreads.close() }
+        XCTAssertNil(readonlyThreads.element("bots-create-room-head"))
+        #endif
+    }
 }

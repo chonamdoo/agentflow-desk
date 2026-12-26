@@ -72,7 +72,7 @@ struct NaraBotFace: View {
     var body: some View {
         BotCharacterView(
             identity: NaraBotFaceMapper.identity(for: seed, preset: preset),
-            preset: preset,
+            preset: nil,
             state: state,
             size: size,
             groundColor: groundColor,
@@ -90,15 +90,25 @@ struct NaraRemoteBotFace: View {
     var groundColor: Color? = nil
 
     var body: some View {
-        if url != nil {
-            RemoteAvatarView(
-                url: url,
-                seed: seed,
-                preset: preset,
-                state: state,
-                size: size,
-                groundColor: groundColor
-            )
+        if let url {
+            AsyncImage(url: url) { phase in
+                if case .success(let image) = phase {
+                    image
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: size, height: size)
+                        .clipShape(Circle())
+                } else {
+                    NaraBotFace(
+                        seed: seed,
+                        preset: preset,
+                        state: state,
+                        size: size,
+                        groundColor: groundColor
+                    )
+                }
+            }
+            .frame(width: size, height: size)
         } else {
             NaraBotFace(
                 seed: seed,
@@ -221,7 +231,7 @@ public struct ThreadsView: View {
             if onBack != nil, let onOpenHealthStudio {
                 list.append(NaraHeadAction(id: "bots-health-studio-head", systemImage: "slider.horizontal.3", label: "봇·스킬 운영 점검", action: onOpenHealthStudio))
             }
-            if connection.state.activeProfile != nil {
+            if canCreateRoom || estopActive {
                 list.append(
                     NaraHeadAction(
                         id: "bots-create-room-head",
@@ -229,6 +239,13 @@ public struct ThreadsView: View {
                         label: UserFacingCopy.createRoomTitle,
                         action: {
                             if estopActive {
+                                let alert = NaraAlertModel(
+                                    id: "threads-estop-blocked",
+                                    title: "\(UserFacingCopy.globalHaltLabel) 적용 중",
+                                    message: "전체 정지가 해제될 때까지 새 그룹 대화나 봇 실행을 시작할 수 없어요.",
+                                    primaryLabel: NaraCopy.confirmFallback
+                                )
+                                guard sheetCoordinator?.presentAlert(alert) ?? true else { return }
                                 estopAlertPresented = true
                             } else if canCreateRoom {
                                 guard sheetCoordinator?.presentSheet(id: "threads-create-room") ?? true else { return }
@@ -290,6 +307,13 @@ public struct ThreadsView: View {
                                     if connection.state.activeProfile != nil {
                                         Button {
                                             if estopActive {
+                                                let alert = NaraAlertModel(
+                                                    id: "threads-estop-blocked",
+                                                    title: "\(UserFacingCopy.globalHaltLabel) 적용 중",
+                                                    message: "전체 정지가 해제될 때까지 새 그룹 대화나 봇 실행을 시작할 수 없어요.",
+                                                    primaryLabel: NaraCopy.confirmFallback
+                                                )
+                                                guard sheetCoordinator?.presentAlert(alert) ?? true else { return }
                                                 estopAlertPresented = true
                                             } else if canCreateRoom {
                                                 guard sheetCoordinator?.presentSheet(id: "threads-create-room") ?? true else { return }
@@ -366,6 +390,15 @@ public struct ThreadsView: View {
                                     .contextMenu {
                                         if canDelete {
                                             Button(role: .destructive) {
+                                                let alert = NaraAlertModel(
+                                                    id: "threads-delete-\(bot.id)",
+                                                    title: UserFacingCopy.deleteBotConfirmTitle,
+                                                    message: UserFacingCopy.deleteBotConfirmMessage(botName: bot.displayName),
+                                                    primaryLabel: "삭제",
+                                                    secondaryLabel: NaraCopy.cancelFallback,
+                                                    isDestructive: true
+                                                )
+                                                guard sheetCoordinator?.presentAlert(alert) ?? true else { return }
                                                 pendingDeleteBot = bot
                                             } label: {
                                                 Label(UserFacingCopy.deleteBotLabel, systemImage: "trash")
@@ -459,7 +492,10 @@ public struct ThreadsView: View {
             if estopAlertPresented {
                 palette.scrim
                     .ignoresSafeArea()
-                    .onTapGesture { estopAlertPresented = false }
+                    .onTapGesture {
+                        sheetCoordinator?.dismissAlert()
+                        estopAlertPresented = false
+                    }
                 NaraAlert(
                     model: NaraAlertModel(
                         id: "threads-estop-blocked",
@@ -467,13 +503,19 @@ public struct ThreadsView: View {
                         message: "전체 정지가 해제될 때까지 새 그룹 대화나 봇 실행을 시작할 수 없어요.",
                         primaryLabel: NaraCopy.confirmFallback
                     ),
-                    onPrimary: { estopAlertPresented = false }
+                    onPrimary: {
+                        sheetCoordinator?.dismissAlert()
+                        estopAlertPresented = false
+                    }
                 )
                 .padding(.horizontal, AgentFlowSpace.u4)
             } else if let bot = pendingDeleteBot {
                 palette.scrim
                     .ignoresSafeArea()
-                    .onTapGesture { pendingDeleteBot = nil }
+                    .onTapGesture {
+                        sheetCoordinator?.dismissAlert()
+                        pendingDeleteBot = nil
+                    }
                 NaraAlert(
                     model: NaraAlertModel(
                         id: "threads-delete-\(bot.id)",
@@ -487,9 +529,13 @@ public struct ThreadsView: View {
                         if !estopActive {
                             onDeleteBot?(bot.id)
                         }
+                        sheetCoordinator?.dismissAlert()
                         pendingDeleteBot = nil
                     },
-                    onSecondary: { pendingDeleteBot = nil }
+                    onSecondary: {
+                        sheetCoordinator?.dismissAlert()
+                        pendingDeleteBot = nil
+                    }
                 )
                 .padding(.horizontal, AgentFlowSpace.u4)
             }
