@@ -188,6 +188,8 @@ data class ProjectSessionUiState(
     val recall: ProjectSessionRecallUiState = ProjectSessionRecallUiState(),
     val subagents: SubagentUiState = SubagentUiState(),
     val reportedTodo: ReportedTodoList? = null,
+    val activeTodoPlan: com.agentflow.mobile.core.model.ActiveTodoPlan? = null,
+    val activeTodoPlanOuterTurnState: com.agentflow.mobile.core.model.TodoOuterTurnState? = null,
     val queuedMessages: ImmutableList<com.agentflow.mobile.core.model.QueuedSessionMessage> = persistentListOf(),
     val heldQueuedMessageIds: kotlinx.collections.immutable.ImmutableSet<String> = persistentSetOf(),
     val busyQueuedMessageIds: kotlinx.collections.immutable.ImmutableSet<String> = persistentSetOf(),
@@ -3408,6 +3410,8 @@ class ProjectSessionViewModel internal constructor(
             recall = nextRecall,
             subagents = nextSubagents,
             reportedTodo = if (keepLiveTodo) current.reportedTodo else detail.reportedTodo,
+            activeTodoPlan = detail.activeTodoPlan,
+            activeTodoPlanOuterTurnState = detail.activeTodoPlanOuterTurnState,
             queuedMessages = detail.queuedMessages,
             heldQueuedMessageIds = current.heldQueuedMessageIds.intersect(detail.queuedMessages.map { it.messageId }.toSet()).toImmutableSet(),
             followups = when {

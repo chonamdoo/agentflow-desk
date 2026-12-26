@@ -1111,6 +1111,8 @@ data class ProjectSessionDetail(
     val hasResolvedCardState: Boolean = false,
     val subagents: ImmutableList<SubagentItem> = persistentListOf(),
     val reportedTodo: ReportedTodoList? = null,
+    val activeTodoPlan: ActiveTodoPlan? = null,
+    val activeTodoPlanOuterTurnState: TodoOuterTurnState? = null,
     val queuedMessages: ImmutableList<QueuedSessionMessage> = persistentListOf(),
     val followups: FollowupList? = null,
 )

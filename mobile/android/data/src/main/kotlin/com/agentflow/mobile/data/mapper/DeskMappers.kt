@@ -1153,6 +1153,11 @@ object DeskMappers {
                 ?.takeIf { entry.sessionId.isBlank() || entry.sessionId == session.sessionId }
                 ?.let(ReportedTodoJsonParser::parse)
         }
+        val activeTodoPlan = com.agentflow.mobile.core.model.ActiveTodoPlanParser.parse(dto.activeTodoPlan)
+        val activeTodoPlanOuterTurnState = activeTodoPlan?.turnId
+            ?.takeIf { it.isNotBlank() }
+            ?.let { turnId -> dto.turns.firstOrNull { it.id == turnId }?.status }
+            ?.let { status -> com.agentflow.mobile.core.model.resolveOuterTurnState(status) }
         val followups = extractActiveFollowups(sortedItems, threadsById, session.sessionId)
         val queuedMessages = dto.queuedMessages
             .filter { it.id.isNotBlank() }
@@ -1176,6 +1181,8 @@ object DeskMappers {
             messages = messages,
             subagents = validatedSubagents,
             reportedTodo = reportedTodo,
+            activeTodoPlan = activeTodoPlan,
+            activeTodoPlanOuterTurnState = activeTodoPlanOuterTurnState,
             queuedMessages = queuedMessages,
             followups = followups,
         )

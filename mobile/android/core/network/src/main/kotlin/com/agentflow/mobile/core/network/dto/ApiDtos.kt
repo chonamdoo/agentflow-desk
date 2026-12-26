@@ -383,6 +383,7 @@ data class SessionDetailResponseDto(
     val threads: List<SessionThreadDto> = emptyList(),
     val turns: List<SessionTurnDto> = emptyList(),
     val queuedMessages: List<QueuedMessageDto> = emptyList(),
+    val activeTodoPlan: JsonElement? = null,
 )
 
 @Serializable
