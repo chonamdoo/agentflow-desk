@@ -93,7 +93,9 @@ import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.nara.NaraInlineReportGroup
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
+import com.agentflow.mobile.core.designsystem.components.nara.partitionInlineReportBlocks
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
@@ -993,8 +995,6 @@ private fun HomeIdleCanvas(
             ) {
                 BrandLogo(
                     size = AgentFlowComponentSize.controlMd - AgentFlowSpacing.s2u,
-                    withTileBackground = false,
-                    tint = tokens.ember.copy(alpha = 0.90f),
                 )
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -1633,10 +1633,16 @@ private fun HomeConversationStream(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
+                    val (reportBlocks, otherBlocks) = remember(message.genuiBlocks) {
+                        partitionInlineReportBlocks(message.genuiBlocks)
+                    }
+                    if (reportBlocks.isNotEmpty()) {
+                        NaraInlineReportGroup(blocks = reportBlocks)
+                    }
                     if (message.displayText.isNotBlank() || message.genuiBlocks.isEmpty()) {
                         HomeAssistantProse(text = message.displayText)
                     }
-                    message.genuiBlocks.forEach { block ->
+                    otherBlocks.forEach { block ->
                         SessionChoiceBlock(
                             block = block,
                             onSubmit = if (index == messages.lastIndex && canSubmitChoice) onChoiceSelected else null,
@@ -1697,8 +1703,6 @@ private fun HomeAssistantProse(text: String) {
     ) {
         BrandLogo(
             size = AgentFlowLegacySpacing.dp18,
-            withTileBackground = false,
-            tint = tokens.ember,
             modifier = Modifier.padding(top = AgentFlowSpacing.s0_5u),
         )
         MarkdownText(

@@ -1318,54 +1318,11 @@ pub const AUTOMATION_RUN_PROJECTS_SQL: &str = "\
       SELECT sessions.project_id FROM sessions WHERE sessions.id = automation_runs.session_id
     ) owner WHERE TRIM(owner.id) != ''";
 
-pub fn allowed_projects_param(allowed_project_ids: Option<&[String]>) -> Option<String> {
-    allowed_project_ids.map(|ids| json!(ids).to_string())
-}
-
-pub fn listed_in_param(project_expr: &str, param: usize) -> String {
-    format!("(?{param} IS NULL OR {project_expr} IN (SELECT value FROM json_each(?{param})))")
-}
-
-pub fn in_allowed_projects(project_expr: &str, param: usize) -> String {
-    listed_in_param(&format!("COALESCE(TRIM({project_expr}), '')"), param)
-}
-
-pub fn row_or_session_project(table: &str) -> String {
-    format!(
-        "COALESCE(NULLIF(TRIM({table}.project_id), ''), \
-         (SELECT project_id FROM sessions WHERE sessions.id = {table}.session_id))"
-    )
-}
-
-pub fn row_or_session_in_allowed_projects(table: &str, param: usize) -> String {
-    in_allowed_projects(&row_or_session_project(table), param)
-}
-
-pub const BUDGET_ALERT_SQL: &str = "inbox_items.id LIKE 'budget:%'";
-
-pub fn inbox_in_allowed_projects(param: usize) -> String {
-    format!(
-        "{} AND (?{param} IS NULL OR NOT ({BUDGET_ALERT_SQL}) \
-         OR COALESCE(TRIM(inbox_items.project_id), '') != '')",
-        row_or_session_in_allowed_projects("inbox_items", param)
-    )
-}
-
-pub fn bot_in_allowed_projects(bot_expr: &str, param: usize) -> String {
-    in_allowed_projects(
-        &format!("(SELECT value FROM desk_flags WHERE key = 'bot_project_id:' || {bot_expr})"),
-        param,
-    )
-}
-
-pub fn session_in_allowed_projects(session_expr: &str, param: usize) -> String {
-    listed_in_param(
-        &format!(
-            "(SELECT COALESCE(TRIM(project_id), '') FROM sessions WHERE sessions.id = {session_expr})"
-        ),
-        param,
-    )
-}
+pub use af_desk_db_core::{
+    BUDGET_ALERT_SQL, allowed_projects_param, bot_in_allowed_projects, in_allowed_projects,
+    inbox_in_allowed_projects, listed_in_param, row_or_session_in_allowed_projects,
+    row_or_session_project, session_in_allowed_projects,
+};
 
 pub fn usage_owner_project(ledger: &str, allowed_param: usize) -> String {
     format!(

@@ -1,11 +1,26 @@
 package com.agentflow.mobile
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.view.View
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.*
 import com.agentflow.mobile.ui.screens.AccountFailoverSectionPanel
 import com.agentflow.mobile.ui.screens.LimitNoticeDialog
+import java.io.File
+import java.io.FileOutputStream
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 import org.junit.Assert.*
@@ -14,6 +29,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h800dp-xhdpi")
@@ -207,5 +223,149 @@ class AccountFailoverSettingsTest {
         composeRule.onNodeWithText("Studio Mac · 조회 전용").assertIsDisplayed()
         composeRule.onNodeWithTag("connected-account-detail-codex-cx1").performClick()
         composeRule.onAllNodesWithText("이번 새 대화에 선택").assertCountEquals(0)
+    }
+
+    @Test
+    fun unknownFutureProviderDisplaysNAccountsAndEnforcesMobileLoginBoundary() {
+        val futureId = ProviderId("future-provider-x")
+        val futureDirectory = ProviderDirectory(
+            persistentListOf(
+                ProviderEntry(
+                    id = futureId,
+                    displayName = "퓨처 프로바이더",
+                    usesLogin = true,
+                    accountCapabilities = ProviderAccountCapabilities(
+                        officialLogin = true,
+                        identityVerification = true,
+                        isolatedMultiProfile = true,
+                        individualLogout = false,
+                        concurrentMultiAccount = true,
+                    ),
+                ),
+            ),
+        )
+        val snapshot = AccountFailoverSnapshot(
+            policies = persistentMapOf(),
+            accounts = persistentListOf(
+                ProviderAccountItem("fx1", futureId, "계정 1", "subscription_cli", true, 0, remainingPercent = 80, defaultDisplayNumber = 1, verificationState = "verified", isolationStatus = "isolated_verified", providerName = "퓨처 프로바이더"),
+                ProviderAccountItem("fx2", futureId, "계정 2", "subscription_cli", true, 1, remainingPercent = 40, defaultDisplayNumber = 2, verificationState = "verified", isolationStatus = "isolated_verified", providerName = "퓨처 프로바이더"),
+                ProviderAccountItem("fx3", futureId, "계정 3", "subscription_cli", true, 2, remainingPercent = 10, defaultDisplayNumber = 3, verificationState = "needs_login", isolationStatus = "isolated_verified", providerName = "퓨처 프로바이더"),
+            ),
+            allowConversationAccountSwitch = true,
+            providers = futureDirectory,
+        )
+        val uiState = AccountFailoverUiState(
+            slices = AccountFailoverProjection.buildSlices(snapshot),
+            allowConversationAccountSwitch = true,
+        )
+        val selected = mutableListOf<String>()
+
+        composeRule.setContent {
+            AgentFlowTheme {
+                AccountFailoverSectionPanel(
+                    stateProvider = { uiState },
+                    onRetryLoad = {},
+                    hostName = "Studio Mac",
+                    canSwitchConversationAccount = true,
+                    onSelectConversationAccount = { selected += it.id },
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("mobile-login-boundary-notice").assertIsDisplayed()
+        composeRule.onNodeWithText(ProviderLoginContract.MOBILE_LOGIN_NOTICE_TITLE, substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("퓨처 프로바이더 (3)").assertIsDisplayed()
+        composeRule.onNodeWithText("다중 계정 지원 · 호스트에서 로그인·등록").assertIsDisplayed()
+        composeRule.onNodeWithTag("connected-account-detail-future-provider-x-fx3").performClick()
+        composeRule.onAllNodesWithText("이번 새 대화에 선택").assertCountEquals(0)
+        composeRule.onNodeWithText("닫기").performClick()
+        composeRule.onNodeWithTag("connected-account-detail-future-provider-x-fx2").performClick()
+        composeRule.onNodeWithText("이번 새 대화에 선택").assertIsDisplayed().performClick()
+        assertEquals(listOf("fx2"), selected)
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w320dp-h960dp-xhdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun captureMultiAccountMobileBoundaryAt320dpLightAndDark() {
+        val futureId = ProviderId("provider-next")
+        val directory = ProviderDirectory(
+            persistentListOf(
+                ProviderEntry(
+                    id = futureId,
+                    displayName = "Next Provider",
+                    usesLogin = true,
+                    accountCapabilities = ProviderAccountCapabilities(
+                        officialLogin = true,
+                        identityVerification = true,
+                        isolatedMultiProfile = true,
+                        concurrentMultiAccount = true,
+                    ),
+                ),
+            ),
+        )
+        val snapshot = AccountFailoverSnapshot(
+            policies = persistentMapOf(),
+            accounts = persistentListOf(
+                ProviderAccountItem("p1", futureId, "계정 1", "subscription_cli", true, 0, remainingPercent = 82, defaultDisplayNumber = 1, verificationState = "verified", isolationStatus = "isolated_verified", providerName = "Next Provider"),
+                ProviderAccountItem("p2", futureId, "계정 2", "subscription_cli", true, 1, remainingPercent = 35, defaultDisplayNumber = 2, verificationState = "verified", isolationStatus = "isolated_verified", providerName = "Next Provider"),
+                ProviderAccountItem("p3", futureId, "계정 3", "subscription_cli", true, 2, remainingPercent = 0, isLimited = true, defaultDisplayNumber = 3, verificationState = "needs_login", isolationStatus = "isolated_verified", providerName = "Next Provider"),
+            ),
+            allowConversationAccountSwitch = true,
+            providers = directory,
+        )
+        val uiState = AccountFailoverUiState(
+            slices = AccountFailoverProjection.buildSlices(snapshot),
+            allowConversationAccountSwitch = true,
+            selectedNewChatAccounts = persistentMapOf(futureId to "p1"),
+        )
+        var darkTheme by mutableStateOf(false)
+        var hostView: View? = null
+        val outDir = File(System.getenv("AF_SCREENSHOT_DIR")?.takeIf { it.isNotBlank() } ?: "build/reports/screenshots/d20-accounts")
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                hostView = LocalView.current
+                Box(
+                    modifier = Modifier
+                        .background(AgentFlowTokens.colors.bg)
+                        .padding(AgentFlowSpacing.s3u),
+                ) {
+                    AccountFailoverSectionPanel(
+                        stateProvider = { uiState },
+                        onRetryLoad = {},
+                        hostName = "Studio Mac",
+                        canSwitchConversationAccount = true,
+                        onSelectConversationAccount = {},
+                    )
+                }
+            }
+        }
+        savePng(renderView { hostView }, File(outDir, "accounts-d20-light-320.png"))
+        composeRule.runOnIdle { darkTheme = true }
+        composeRule.waitForIdle()
+        savePng(renderView { hostView }, File(outDir, "accounts-d20-dark-320.png"))
+    }
+
+    private fun renderView(provider: () -> View?): Bitmap {
+        composeRule.waitForIdle()
+        return composeRule.runOnIdle {
+            val v = requireNotNull(provider())
+            val width = v.width.takeIf { it > 0 } ?: v.measuredWidth
+            val height = v.height.takeIf { it > 0 } ?: v.measuredHeight
+            assertTrue(width > 0 && height > 0)
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            v.draw(Canvas(bitmap))
+            bitmap
+        }
+    }
+
+    private fun savePng(bitmap: Bitmap, outFile: File) {
+        outFile.parentFile?.mkdirs()
+        FileOutputStream(outFile).use { stream ->
+            assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream))
+        }
+        assertTrue(outFile.exists() && outFile.length() > 0L)
+        bitmap.recycle()
     }
 }

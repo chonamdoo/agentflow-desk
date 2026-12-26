@@ -2,6 +2,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, ArrowUp, Loader2 } from "lucide-react";
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import type { EarlierTurns } from "@/lib/queries";
 import type { TranscriptState } from "@/lib/transcript/reducer";
@@ -66,17 +67,22 @@ export function Transcript({
   contentClassName?: string;
 }) {
   const { t } = useI18n();
+  const completionChecksAvailable = isCapabilityAvailable(
+    useCapabilities(),
+    "sessions.completion_checks",
+  );
   const rows = useMemo(
     () =>
       buildTimeline(transcript, threadId).filter(
         (row) =>
           row.type !== "hook" &&
+          !(row.key.startsWith("cc:") && !completionChecksAvailable) &&
           !(
             row.type === "work" &&
             row.entries.every((e) => e.kind === "hook_run" || isInternalOrchestrationTool(e))
           ),
       ),
-    [transcript, threadId],
+    [transcript, threadId, completionChecksAvailable],
   );
   const currentAssistantKey = useMemo(() => {
     const last = rows.findLastIndex((row) => row.type === "assistant");

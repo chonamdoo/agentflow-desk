@@ -2265,6 +2265,7 @@ async fn run_room_cli_pass(
                     .map(|session| session.attachment.clone()),
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: skill_context.attachment(),
                 external_mcp: external_mcp_session
                     .as_ref()

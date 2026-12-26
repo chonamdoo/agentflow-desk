@@ -2,7 +2,8 @@ import { type Attachment, type ItemOf, splitSender } from "@codeden/contracts";
 import { AlertTriangle, Copy, FileArchive, FileText, Film, Music, RotateCcw } from "lucide-react";
 import { useMemo, useState } from "react";
 import { ImageGallery, ImageThumbnail } from "@/components/common/image-viewer";
-import { NaraMsg } from "@/components/nara";
+import { NaraInlineReportGroup, NaraMsg } from "@/components/nara";
+import { partitionAssistantGenuiBlocks } from "@/components/nara/report-v1";
 import { useClient } from "@/lib/api";
 import {
   attachmentFallbackLabel,
@@ -361,9 +362,13 @@ export function AssistantMessage({
 }) {
   const { lang, t } = useI18n();
   const formatted = timestamp ? messageTimestamp(timestamp, lang) : "";
+  const { reportBlocks, decisionBlocks } = useMemo(
+    () => partitionAssistantGenuiBlocks(item.genuiBlocks),
+    [item.genuiBlocks],
+  );
   const rendered = useMemo(
-    () => (sessionId ? renderableDecisionEntries(item.genuiBlocks) : []),
-    [sessionId, item.genuiBlocks],
+    () => (sessionId ? renderableDecisionEntries(decisionBlocks) : []),
+    [sessionId, decisionBlocks],
   );
   const shown = stripRenderedA2UiFences(item.text, rendered);
   return (
@@ -371,8 +376,9 @@ export function AssistantMessage({
       data-part="msg"
       data-sender="assistant"
       data-state={streaming ? "streaming" : "done"}
-      className="group relative"
+      className="group relative min-w-0 max-w-full"
     >
+      {reportBlocks.length > 0 && <NaraInlineReportGroup blocks={reportBlocks} />}
       <Markdown streaming={streaming}>{shown}</Markdown>
       {sessionId && rendered.length > 0 && (
         <SessionDecisionSurfaces

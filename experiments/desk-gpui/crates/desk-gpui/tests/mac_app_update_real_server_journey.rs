@@ -665,7 +665,7 @@ fn verify_last_session_restart_journey(
 
     let (app1, slot1) = build_journey_app(window, cx, rt, base_url, token, &state_home);
     app1.update(cx, |a, cx| {
-        a.apply_desk_state(make_desk_state(base_snap.clone(), 1), &slot1, cx);
+        a.apply_desk_state(make_desk_state(base_snap.clone(), 1), None, &slot1, cx);
         a.select_session(sid_active.clone(), cx);
     });
     if crate::load_last_active_session(&persisted_file).as_deref() != Some(sid_active.as_str()) {
@@ -678,7 +678,7 @@ fn verify_last_session_restart_journey(
 
     let (app2, slot2) = build_journey_app(window, cx, rt, base_url, token, &state_home);
     app2.update(cx, |a, cx| {
-        a.apply_desk_state(make_desk_state(base_snap.clone(), 1), &slot2, cx);
+        a.apply_desk_state(make_desk_state(base_snap.clone(), 1), None, &slot2, cx);
     });
     {
         let a2 = app2.read(cx);
@@ -693,8 +693,8 @@ fn verify_last_session_restart_journey(
         }
     }
     app2.update(cx, |a, cx| {
-        a.apply_desk_state(make_desk_state(base_snap.clone(), 2), &slot2, cx);
-        a.apply_desk_state(make_desk_state(base_snap.clone(), 3), &slot2, cx);
+        a.apply_desk_state(make_desk_state(base_snap.clone(), 2), None, &slot2, cx);
+        a.apply_desk_state(make_desk_state(base_snap.clone(), 3), None, &slot2, cx);
     });
     {
         let a2 = app2.read(cx);
@@ -717,8 +717,8 @@ fn verify_last_session_restart_journey(
     }
     let (app3, slot3) = build_journey_app(window, cx, rt, base_url, token, &state_home);
     app3.update(cx, |a, cx| {
-        a.apply_desk_state(make_desk_state(base_snap.clone(), 1), &slot3, cx);
-        a.apply_desk_state(make_desk_state(base_snap.clone(), 2), &slot3, cx);
+        a.apply_desk_state(make_desk_state(base_snap.clone(), 1), None, &slot3, cx);
+        a.apply_desk_state(make_desk_state(base_snap.clone(), 2), None, &slot3, cx);
     });
     {
         let a3 = app3.read(cx);
@@ -740,7 +740,7 @@ fn verify_last_session_restart_journey(
         .map_err(|e| format!("seed archived-project session: {e}"))?;
     let (app4, slot4) = build_journey_app(window, cx, rt, base_url, token, &state_home);
     app4.update(cx, |a, cx| {
-        a.apply_desk_state(make_desk_state(archived_proj_snap, 1), &slot4, cx);
+        a.apply_desk_state(make_desk_state(archived_proj_snap, 1), None, &slot4, cx);
     });
     {
         let a4 = app4.read(cx);
@@ -766,7 +766,7 @@ fn verify_last_session_restart_journey(
         .map_err(|e| format!("seed archived session: {e}"))?;
     let (app5, slot5) = build_journey_app(window, cx, rt, base_url, token, &state_home);
     app5.update(cx, |a, cx| {
-        a.apply_desk_state(make_desk_state(post_archive_snap, 1), &slot5, cx);
+        a.apply_desk_state(make_desk_state(post_archive_snap, 1), None, &slot5, cx);
     });
     {
         let a5 = app5.read(cx);
@@ -793,7 +793,7 @@ fn verify_last_session_restart_journey(
         .map_err(|e| format!("seed valid session before archived select: {e}"))?;
     let (app6, slot6) = build_journey_app(window, cx, rt, base_url, token, &state_home);
     app6.update(cx, |a, cx| {
-        a.apply_desk_state(make_desk_state(archived_in_snap, 1), &slot6, cx);
+        a.apply_desk_state(make_desk_state(archived_in_snap, 1), None, &slot6, cx);
         a.select_session(sid_active.clone(), cx);
     });
     if crate::load_last_active_session(&persisted_file).as_deref() != Some(sid_standalone.as_str())

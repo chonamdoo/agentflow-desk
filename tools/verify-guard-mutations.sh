@@ -104,7 +104,7 @@ replace() {
 
 mutate() {
     case "$1" in
-        estop) replace 'server-rs/crates/af-desk-db/src/bot_workflows.rs' 'if let Some(reason) = af_protocol::policy::stop_decision(&stop) {' 'if false && af_protocol::policy::stop_decision(&stop).is_some() { let reason = af_protocol::policy::PolicyDenyReason::EstopActive;' ;;
+        estop) replace 'server-rs/crates/af-desk-db-bots/src/bot_workflows.rs' 'if let Some(reason) = af_protocol::policy::stop_decision(&stop) {' 'if false && af_protocol::policy::stop_decision(&stop).is_some() { let reason = af_protocol::policy::PolicyDenyReason::EstopActive;' ;;
         policy-estop) replace "$policy" '        input.estop,' '        false,' ;;
         session-estop) replace "$src/policy_shadow.rs" 'Ok((active, _, _)) => active,
         Err(_) => true,' 'Ok((_, _, _)) => false,

@@ -3,90 +3,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use af_protocol::policy::ElevationGrant;
 use af_protocol::providers::ProviderId;
 
-use af_desk_db_core::{
-    DbError, DbHandle, normalize_provider_id, normalize_started_by_value, now_iso, with_write_tx,
-};
+use af_desk_db_core::{DbError, DbHandle, normalize_provider_id, now_iso, with_write_tx};
 
 const SAME_RESET_MS: i64 = 120_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum UsageInitiatorKind {
-    Owner,
-    OwnerRoutine,
-    Automation,
-    Agent,
-    NonOwner,
-    #[default]
-    Unknown,
-}
-
-impl UsageInitiatorKind {
-    pub const ALL: [Self; 6] = [
-        Self::Owner,
-        Self::OwnerRoutine,
-        Self::Automation,
-        Self::Agent,
-        Self::NonOwner,
-        Self::Unknown,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Owner => "owner",
-            Self::OwnerRoutine => "owner_routine",
-            Self::Automation => "automation",
-            Self::Agent => "agent",
-            Self::NonOwner => "non_owner",
-            Self::Unknown => "unknown",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Self {
-        let trimmed = raw.trim();
-        Self::ALL
-            .into_iter()
-            .find(|kind| kind.as_str() == trimmed)
-            .unwrap_or(Self::Unknown)
-    }
-
-    pub const fn from_grant(grant: ElevationGrant) -> Self {
-        match grant {
-            ElevationGrant::Owner => Self::Owner,
-            ElevationGrant::MobileStandard
-            | ElevationGrant::BotOrSessionToken
-            | ElevationGrant::RequestBody => Self::NonOwner,
-            ElevationGrant::Absent => Self::Unknown,
-        }
-    }
-
-    pub fn for_session_start(
-        started_by: &Value,
-        grant: Option<ElevationGrant>,
-        automation_linked: bool,
-    ) -> Self {
-        if automation_linked {
-            return Self::Automation;
-        }
-        match grant {
-            Some(ElevationGrant::Absent) => return Self::Unknown,
-            Some(
-                ElevationGrant::MobileStandard
-                | ElevationGrant::BotOrSessionToken
-                | ElevationGrant::RequestBody,
-            ) => return Self::NonOwner,
-            Some(ElevationGrant::Owner) | None => {}
-        }
-        let normalized = normalize_started_by_value(started_by);
-        match normalized.get("kind").and_then(Value::as_str) {
-            Some("orchestrator" | "pm" | "automation") => Self::Agent,
-            Some("user") if grant == Some(ElevationGrant::Owner) => Self::Owner,
-            _ => Self::Unknown,
-        }
-    }
-}
+pub use af_desk_db_core::UsageInitiatorKind;
 
 #[derive(Debug, Clone, Default)]
 pub struct RecordTurnUsageInput {

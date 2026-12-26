@@ -7,6 +7,7 @@ import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import type { TranscriptState } from "@/lib/transcript/reducer";
 import { getDraft, useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
 import { useLocaleStore } from "@/stores/locale";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -90,9 +91,11 @@ const item = (name: string | RegExp) => screen.findByRole("menuitem", { name });
 beforeEach(() => {
   act(() => useLocaleStore.getState().setLanguage("ko"));
   useComposerStore.setState({ drafts: {}, pendingFocus: null });
+  useConnectionStore.setState({ viewOnly: false });
   useLayoutStore.setState({ sideChat: null, rightTab: "diff", rightOpen: false });
 });
 afterEach(() => {
+  useConnectionStore.setState({ viewOnly: false });
   cleanup();
   vi.restoreAllMocks();
 });
@@ -164,5 +167,19 @@ describe("answer menu while things are slow or old", () => {
     await openMenu("답변 더 보기");
     expect((await item("하던 일은 두고 잠깐 물어보기")).getAttribute("aria-disabled")).toBe("true");
     await act(async () => arrive());
+  });
+
+  it("hides write actions with a reason while keeping copy actions in view-only mode", async () => {
+    const { client, session } = await setup();
+    useConnectionStore.setState({ viewOnly: true });
+    renderWithClient(answer(session, "turn-1"), client, { withRouter: true });
+    await openMenu("답변 더 보기");
+    expect(await item("이 답변")).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toContain(
+      "보기 전용 연결이라 이 작업을 할 수 없어요.",
+    );
+    expect(screen.queryByRole("menuitem", { name: "이 답변으로 이어 묻기" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "하던 일은 두고 잠깐 물어보기" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "새 작업으로 맡기기" })).toBeNull();
   });
 });

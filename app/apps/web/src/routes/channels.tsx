@@ -36,6 +36,7 @@ import { EmailSocialCards } from "@/components/channels/email-social-cards";
 import { InboundInspectorPanel } from "@/components/channels/inbound-inspector-panel";
 import { PairingsPanel } from "@/components/channels/pairings-panel";
 import { PersonalManager } from "@/components/channels/personal-manager";
+import { TelegramReceiveSwitches } from "@/components/channels/telegram-receive-switches";
 import { Button } from "@/components/ui/button";
 import { type MessageKey, t as translateGlobal, useI18n } from "@/lib/i18n";
 import { onChannelEvent } from "@/lib/realtime";
@@ -306,6 +307,11 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
                 await reloadAll();
                 return res;
               }}
+            />
+            <TelegramReceiveSwitches
+              connectors={unifiedConnectors}
+              gate={gateState}
+              onReload={reloadAll}
             />
             <EmailSocialCards
               disconnectLocked={disconnectLocked}

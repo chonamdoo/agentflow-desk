@@ -52,7 +52,12 @@ export type ScheduleCalendarSnapshot = z.infer<typeof ScheduleCalendarSnapshotSc
 
 const CALENDAR_WINDOW_MS = 62 * 86_400_000;
 const CALENDAR_PAST_MS = 7 * 86_400_000;
-const scheduleHttp = createFetcher(serverOrigin);
+let scheduleHttp: ReturnType<typeof createFetcher> | undefined;
+
+function getScheduleHttp() {
+  if (!scheduleHttp) scheduleHttp = createFetcher(serverOrigin);
+  return scheduleHttp;
+}
 
 export const scheduleCalendarKey = () => ["schedules", "calendar"] as const;
 
@@ -82,7 +87,7 @@ export async function fetchScheduleCalendar(
     upcomingLimit: String(upcomingLimit),
   });
   try {
-    return await scheduleHttp.get(
+    return await getScheduleHttp().get(
       `/schedules/calendar?${params.toString()}`,
       (payload) => ScheduleCalendarSnapshotSchema.parse(payload),
       signal ? { signal } : undefined,
