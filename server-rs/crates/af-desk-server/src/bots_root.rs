@@ -111,6 +111,7 @@ pub use af_desk_factory::runtime_state;
 pub mod schedule;
 pub use af_desk_factory::self_improvement_learnings;
 pub use af_desk_factory::server_deployment;
+pub use af_desk_factory::session_cli_process;
 pub use af_desk_factory::session_extensions;
 pub use af_desk_factory::session_genui;
 pub use af_desk_factory::session_genui_blocks;

@@ -1178,7 +1178,7 @@ data class AfOperationRequestDto(
 
 @Serializable
 data class AfOperationResponseDto(
-    val code: Int = 0,
+    val code: Int? = null,
     val stdout: String = "",
     val stderr: String = "",
     val timedOut: Boolean = false,
@@ -1337,6 +1337,8 @@ data class HostStatusDto(
     val canResume: Boolean = false,
     val instanceId: String = "",
     val desktopConnected: Boolean? = null,
+    val hostResources: HostResourcesSnapshotDto? = null,
+    val servers: List<HostLocalServerDto>? = null,
 )
 
 @Serializable

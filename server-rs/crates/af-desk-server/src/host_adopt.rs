@@ -2592,6 +2592,11 @@ fn sanitize_p45_tables(
         .map_err(sqlite_stage_err)?;
     }
 
+    if tables.contains("session_cli_processes") {
+        conn.execute("DELETE FROM session_cli_processes", [])
+            .map_err(sqlite_stage_err)?;
+    }
+
     if tables.contains("personal_web_sessions") {
         let changed = conn
             .execute(
@@ -3183,6 +3188,13 @@ fn verify_p45_tables_read_only(
             ));
         }
     }
+    assert_zero_rows(
+        conn,
+        tables,
+        "session_cli_processes",
+        "SELECT COUNT(*) FROM session_cli_processes",
+        "Post-restore verification failed: session_cli_processes rows remain",
+    )?;
     assert_zero_rows(
         conn,
         tables,

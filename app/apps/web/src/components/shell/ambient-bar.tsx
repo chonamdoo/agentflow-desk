@@ -52,6 +52,7 @@ import { useClientDisconnected } from "@/lib/offline-guard";
 import { useProject, useSession, useSnapshotData } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
 import { runnerStatusText } from "@/lib/runner-status";
+import { isWorkSession } from "@/lib/session-filter";
 import { shellMetrics } from "@/lib/shell-metrics";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -91,7 +92,7 @@ export function useDisplayedSocket() {
 
 function selectRunningAgentCount(snapshot: Snapshot): number {
   return snapshot.sessions.filter(
-    (s) => !s.archivedAt && s.role === "agent" && statusTone[s.status] === "running",
+    (s) => !s.archivedAt && isWorkSession(s) && statusTone[s.status] === "running",
   ).length;
 }
 

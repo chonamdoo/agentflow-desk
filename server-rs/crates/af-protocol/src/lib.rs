@@ -9,6 +9,7 @@ pub mod factory;
 pub mod feature_discovery;
 pub mod file_guard;
 pub mod host_mode;
+pub mod inline_report;
 pub mod lsp_document;
 pub mod policy;
 pub mod provider_cli_update;
@@ -55,7 +56,7 @@ pub use capabilities::{
     CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
 };
 pub use delegation::{AF_DELEGATION_REQUEST_ID_NAMESPACE, af_delegation_request_id};
-pub use factory::{FactoryStartThrottle, FactoryThrottleReason};
+pub use factory::{FactoryStartThrottle, FactoryThrottleReason, FactoryWorkerRefusal};
 pub use feature_discovery::{
     DEVICE_DISCOVERY_SCHEMA, DeviceDiscoveryRequest, DeviceDiscoveryResponse, DeviceQueryKind,
     FEATURE_STATUS_SCHEMA, FeatureSettingReason, FeatureSettingSource, FeatureSettingStatus,
@@ -66,6 +67,24 @@ pub use host_mode::{
     HostLocalServer, HostMode, HostModeChangedPayload, HostPressureKind,
     HostResourcesChangedPayload, HostResourcesSnapshot, HostResumeResponse, HostServerSource,
     HostStatusResponse, ParseHostModeError,
+};
+pub use inline_report::{
+    CompiledInlineReport, CompiledInlineReportBlock, ExactDec, INLINE_REPORT_MAX_AS_OF_CHARS,
+    INLINE_REPORT_MAX_CELL_CHARS, INLINE_REPORT_MAX_COLUMN_CHARS,
+    INLINE_REPORT_MAX_COMPARISON_ITEMS, INLINE_REPORT_MAX_COMPILED_BYTES,
+    INLINE_REPORT_MAX_COMPONENTS, INLINE_REPORT_MAX_INPUT_BYTES, INLINE_REPORT_MAX_KPIS,
+    INLINE_REPORT_MAX_LABEL_CHARS, INLINE_REPORT_MAX_NUMBER, INLINE_REPORT_MAX_PROGRESS_ITEMS,
+    INLINE_REPORT_MAX_PROGRESS_VALUE, INLINE_REPORT_MAX_SOURCE_CHARS,
+    INLINE_REPORT_MAX_TABLE_COLUMNS, INLINE_REPORT_MAX_TABLE_ROWS, INLINE_REPORT_MAX_TITLE_CHARS,
+    INLINE_REPORT_MAX_UNIT_CHARS, INLINE_REPORT_MIN_COMPARISON_ITEMS, INLINE_REPORT_PRESENTATION,
+    INLINE_REPORT_PRESENTATION_PREFIX, INLINE_REPORT_SCHEMA, INLINE_REPORT_VERSION,
+    InlineReportComparisonInput, InlineReportComparisonItem, InlineReportComparisonItemInput,
+    InlineReportError, InlineReportErrorCode, InlineReportInput, InlineReportKpiInput,
+    InlineReportKpiItem, InlineReportProgressInput, InlineReportProgressItem, InlineReportRole,
+    InlineReportTableInput, compile_inline_report_json,
+    compile_inline_report_json_with_secret_check, compile_inline_report_value,
+    compile_inline_report_value_with_secret_check, has_inline_report_secret,
+    is_inline_report_family, is_inline_report_presentation,
 };
 pub use policy::{
     AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,

@@ -13,8 +13,9 @@ use crate::read::{get_session_on_conn, parse_forked_from};
 use crate::storage_maintenance::MAINTENANCE_BATCH_ROWS;
 use crate::write::{append_event_on_conn, now_millis, with_write_tx};
 
-const SESSION_OWNED_TABLES: [&str; 12] = [
+const SESSION_OWNED_TABLES: [&str; 13] = [
     "session_limit_resumes",
+    "session_cli_processes",
     "events",
     "queued_messages",
     "notices",

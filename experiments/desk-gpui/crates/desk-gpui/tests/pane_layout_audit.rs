@@ -2644,6 +2644,7 @@ fn measure_task_pane(
                 .to_string(),
             status: "running".to_string(),
             project_id: Some("p-1".to_string()),
+            updated_at: String::new(),
         }];
         pane.filter_composer.replace_text_in_range(None, "아주");
         pane
@@ -6453,6 +6454,7 @@ fn measure_all_secondary_screens(
                     last_seen_at: "2026-12-04T00:00:00Z".to_string(),
                 }],
                 start_throttle: None,
+                worker_refusal: None,
                 worker: None,
             }),
             Some(FactoryScorecard {

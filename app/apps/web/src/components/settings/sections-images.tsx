@@ -78,7 +78,7 @@ export function ImageSettings() {
           {(engines.data?.engines ?? []).map((e) => (
             <div
               key={e.id}
-              className="rounded-[var(--r-lg,12px)] border border-border bg-[var(--s1,var(--card))] p-3.5 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
+              className="rounded-[var(--r-lg,12px)] border border-border bg-[var(--s1,var(--card))] p-3.5 shadow-[var(--lift-1)]"
             >
               <div className="flex items-center gap-2 text-[13px] font-medium">
                 <StatusDot tone={e.available ? "done" : "idle"} /> {e.label}

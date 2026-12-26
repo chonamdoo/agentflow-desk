@@ -75,6 +75,8 @@ import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatScreenList
+import com.agentflow.mobile.ui.components.HostResourcesFormatter
+import com.agentflow.mobile.ui.components.HostResourcesUiState
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.viewmodel.ProjectSessionQueueActions
@@ -156,6 +158,9 @@ fun ProjectSessionScreen(
     toolApprovalsSlot: (@Composable () -> Unit)? = null,
     parityState: SessionParityUiState = SessionParityUiState(),
     onAnswerQuestion: ((requestId: String, answers: Map<String, List<String>>) -> Unit)? = null,
+    hostResourcesState: HostResourcesUiState = HostResourcesUiState(),
+    currentProjectId: String? = null,
+    onOpenHostResourcesSheet: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -494,6 +499,37 @@ fun ProjectSessionScreen(
         }
         val hasPendingQuestion = state.messages.any { it.userQuestion?.isPending == true }
         val deckEntries = buildList {
+            if (!effectiveOffline && !hostResourcesState.offline) {
+                val pressureAlert = if (hostResourcesState.showPressureCard()) {
+                    HostResourcesFormatter.formatPressureAlert(hostResourcesState.resources, compact = true)
+                } else {
+                    null
+                }
+                if (pressureAlert != null) {
+                    add(
+                        NaraDeckEntry(
+                            id = "host-resources",
+                            title = pressureAlert.title,
+                            detail = pressureAlert.metrics.ifBlank { null },
+                            icon = DsIcons.Warning,
+                            isCritical = true,
+                            onClick = onOpenHostResourcesSheet,
+                        ),
+                    )
+                } else if (hostResourcesState.showServerCard(currentProjectId)) {
+                    val count = hostResourcesState.visibleProjectServers(currentProjectId).size
+                    add(
+                        NaraDeckEntry(
+                            id = "host-resources",
+                            title = "실행 중인 서버",
+                            detail = "${count}개",
+                            icon = DsIcons.Channels,
+                            isCritical = false,
+                            onClick = onOpenHostResourcesSheet,
+                        ),
+                    )
+                }
+            }
             if (isTurnActive) {
                 add(
                     NaraDeckEntry(

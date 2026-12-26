@@ -61,6 +61,7 @@ import com.agentflow.mobile.navigation.followActiveHost
 import com.agentflow.mobile.navigation.isSameHostPairing
 import com.agentflow.mobile.navigation.rememberSettingsCloseFor
 import com.agentflow.mobile.navigation.shellUiState
+import com.agentflow.mobile.ui.components.HostResourcesSheet
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
 import com.agentflow.mobile.ui.screens.ApprovalScreen
@@ -108,6 +109,7 @@ import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.BriefingViewModel
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
 import com.agentflow.mobile.viewmodel.DevicesViewModel
+import com.agentflow.mobile.viewmodel.HostResourcesViewModel
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import com.agentflow.mobile.viewmodel.GlobalHaltViewModel
 import com.agentflow.mobile.viewmodel.HealthStudioViewModel
@@ -169,6 +171,7 @@ fun AgentFlowAppShell(
     val settingsViewModel: SettingsViewModel = hiltViewModel()
     val workspace: WorkspaceViewModel = hiltViewModel()
     val devicesViewModel: DevicesViewModel = hiltViewModel()
+    val hostResourcesViewModel: HostResourcesViewModel = hiltViewModel()
     val qaViewModel: QaAndHostViewModel = hiltViewModel()
     val botCatalogViewModel: BotCatalogViewModel = hiltViewModel()
     val sessionRecoveryViewModel: SessionRecoveryViewModel = hiltViewModel()
@@ -201,6 +204,7 @@ fun AgentFlowAppShell(
     val activeFailoverToast by settingsViewModel.activeFailoverToast.collectAsStateWithLifecycle()
     val activeLimitNotice by settingsViewModel.activeLimitNotice.collectAsStateWithLifecycle()
     val devicesState by devicesViewModel.state.collectAsStateWithLifecycle()
+    val hostResourcesState by hostResourcesViewModel.state.collectAsStateWithLifecycle()
     val qaState by qaViewModel.state.collectAsStateWithLifecycle()
     val personalAssistantState by personalAssistantViewModel.state.collectAsStateWithLifecycle()
     val botParityState by botParityViewModel.state.collectAsStateWithLifecycle()
@@ -237,12 +241,13 @@ fun AgentFlowAppShell(
     val speak = rememberSpeaker()
 
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(lifecycle, homeViewModel, qaViewModel) {
+    DisposableEffect(lifecycle, homeViewModel, qaViewModel, hostResourcesViewModel) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> {
                     homeViewModel.setForeground(true)
                     qaViewModel.reloadOnForegroundResume()
+                    hostResourcesViewModel.refresh()
                 }
                 Lifecycle.Event.ON_STOP -> homeViewModel.setForeground(false)
                 else -> Unit
@@ -401,6 +406,11 @@ fun AgentFlowAppShell(
     LaunchedEffect(qaViewModel) {
         qaViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
     }
+    LaunchedEffect(workspace) {
+        workspace.messages.collect {
+            snackbarHostState.showAgentFlowSnackbar(it, tone = SnackbarTone.ERROR)
+        }
+    }
     LaunchedEffect(botCatalogViewModel) {
         botCatalogViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
     }
@@ -468,6 +478,19 @@ fun AgentFlowAppShell(
     val activeHost = homeState.activeHost
     val connected = activeHost != null
     val realtimeConnected = connected && !homeState.authExpired
+    val hostResourcesOffline = !connected || homeState.authExpired || homeState.connectionLost || homeState.isHostOffline
+    LaunchedEffect(hostResourcesOffline) {
+        hostResourcesViewModel.setOffline(hostResourcesOffline)
+        if (!hostResourcesOffline) hostResourcesViewModel.refresh()
+    }
+    val currentHostProjectId = remember(currentKey, snapshot?.projects, briefingState.selectedProjectId) {
+        when (val key = currentKey) {
+            is AppDestination.ProjectSession -> snapshot?.projects.orEmpty().firstOrNull { project ->
+                project.sessions.any { it.sessionId == key.sessionId }
+            }?.projectId ?: snapshot?.projects.orEmpty().firstOrNull { it.name == key.projectName }?.projectId
+            else -> briefingState.selectedProjectId
+        }
+    }
     val actionScope = homeState.actionScope(qaState.activeScope)
     val allowEdit = MobileScope.isMobileOwner(actionScope)
     val prefsContext = androidx.compose.ui.platform.LocalContext.current
@@ -1002,6 +1025,9 @@ fun AgentFlowAppShell(
                         subagentActions = projectSessionViewModel.subagentActions,
                         queueActions = projectSessionViewModel.queueActions,
                         onOpenExistingSession = openSession,
+                        hostResourcesState = hostResourcesState,
+                        currentProjectId = currentHostProjectId,
+                        onOpenHostResourcesSheet = hostResourcesViewModel::openSheet,
                         compactAction = {
                             SessionCompactAction(
                                 enabled = allowEdit && sessionSynced && !sessionOffline &&
@@ -1630,7 +1656,7 @@ fun AgentFlowAppShell(
                     key(activeHost?.id) {
                         UsageScreen(usageState, nowMs, usageViewModel::load, ::pop, onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.Usage), onBudget = if (activeHost != null && allowEdit) {
                             { limit -> workspace.apply(activeHost, com.agentflow.mobile.domain.repository.WorkspaceEdit.DailyAlert(limit)) }
-                        } else null)
+                        } else null, saveScope = workspace.mutationScope, onBudgetSaveFailure = workspace::reportBudgetSaveError)
                     }
                 }
                 entry<AppDestination.Incidents> {
@@ -1780,6 +1806,11 @@ fun AgentFlowAppShell(
                 onDismiss = settingsViewModel::dismissLimitNotice,
             )
         }
+        HostResourcesSheet(
+            state = hostResourcesState,
+            currentProjectId = currentHostProjectId,
+            onDismiss = hostResourcesViewModel::closeSheet,
+        )
     }
 
     if (showCreateRoomSheet) {

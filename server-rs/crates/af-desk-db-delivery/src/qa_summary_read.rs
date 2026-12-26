@@ -5,18 +5,10 @@ use af_skill_bundle::qa_summary::{
     QaTestResultInput, QaVerdict, assert_safe_qa_request_id, build_qa_request_summary,
 };
 use rusqlite::{Connection, OptionalExtension, ToSql};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use af_desk_db_core::DbError;
-
-/// Observable query counters used to verify scoped denial performs zero attempt/artifact queries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScopedQaQueryStats {
-    pub attempts_queries: usize,
-    pub artifacts_queries: usize,
-}
+pub use af_desk_db_core::ScopedQaQueryStats;
 
 fn resolve_canonical_bot_id_opt(
     conn: &Connection,

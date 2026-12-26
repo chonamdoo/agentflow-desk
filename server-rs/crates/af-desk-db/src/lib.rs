@@ -57,7 +57,7 @@ pub mod personal_web_sessions;
 pub mod pm_swarm;
 pub mod post_merge_watch;
 pub mod project_brief_read;
-pub mod project_config;
+pub use af_desk_db_base::project_config;
 pub mod projection;
 pub mod projection_writer;
 pub mod qa_nodes_leases;
@@ -71,11 +71,13 @@ pub mod room_summary;
 pub mod rooms;
 mod routine_failure_notice;
 pub mod self_improvement;
+pub mod session_cli_processes;
 pub mod session_lifecycle;
 pub mod session_purge;
 pub mod session_tool_approvals;
+#[path = "settings_facade.rs"]
 pub mod settings;
-pub(crate) mod settings_contract;
+pub(crate) use af_desk_db_base::settings_contract;
 pub(crate) mod settings_names;
 pub mod skill_release;
 pub mod skill_script_approvals;
@@ -104,7 +106,11 @@ mod personal_safety_tests;
 #[cfg(test)]
 mod self_improvement_tests;
 #[cfg(test)]
+mod settings_tests;
+#[cfg(test)]
 mod starter_issues_tests;
+#[cfg(test)]
+mod storage_maintenance_tests;
 pub mod work_items;
 pub mod workflow_routine_webhook;
 pub mod worktree_claims;
@@ -320,3 +326,24 @@ pub use write_usage::{
     RateLimitWriteScope, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionUsageAttribution,
     UsageInitiatorKind,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::DeskDb;
+
+    #[test]
+    fn sqlite_compiles_without_default_memstatus() {
+        let db = DeskDb::open_in_memory(None).expect("open db");
+        let options: Vec<String> = db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare("PRAGMA compile_options")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+            .expect("query compile_options");
+        assert!(
+            options.iter().any(|opt| opt == "DEFAULT_MEMSTATUS=0"),
+            "expected DEFAULT_MEMSTATUS=0 in PRAGMA compile_options, got: {options:?}"
+        );
+    }
+}

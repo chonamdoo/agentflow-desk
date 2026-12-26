@@ -1,8 +1,16 @@
-import { waitFor } from "@testing-library/react";
+import type { Session, Snapshot } from "@codeden/contracts";
+import { screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { CommandPalette } from "@/components/shell/command-palette";
+import { ThreadHeader } from "@/components/thread/thread-header";
 import { createFetcher } from "@/lib/api/http";
 import { httpOrchestrationApi, httpSessionConflictApi } from "@/lib/api/http-orchestration";
-import { foldDigest } from "@/lib/orchestration";
+import { createMockClient } from "@/lib/api/mock";
+import { foldDigest, useProjectStatus } from "@/lib/orchestration";
+import { activeSessions, isWorkSession } from "@/lib/session-filter";
+import { useLocaleStore } from "@/stores/locale";
+import { useUiStore } from "@/stores/ui";
+import { renderWithClient } from "./utils";
 
 const digest = [
   '<codeden_status scope="all projects" at="2026-11-07T10:00:00.000Z">',
@@ -71,5 +79,92 @@ describe("http orchestration api", () => {
       whenBusy: "steer",
       clientMessageId: expect.any(String),
     });
+  });
+});
+
+function makeSession(overrides: Partial<Session>): Session {
+  return {
+    id: "s-worker-1",
+    projectId: "p1",
+    role: "worker",
+    status: "running",
+    provider: "unknown-local-llm",
+    title: "나눠 맡긴 작업 세션",
+    purpose: "Implement worker feature",
+    workKey: "work:task-1",
+    autonomy: "supervised",
+    startedBy: { kind: "pm" },
+    cwd: "/tmp/demo",
+    createdAt: "2026-12-26T00:00:00.000Z",
+    updatedAt: "2026-12-26T00:00:00.000Z",
+    archivedAt: null,
+    ...overrides,
+  } as Session;
+}
+
+function WorkerProbe({ session }: { session: Session }) {
+  const { work } = useProjectStatus("p1");
+  return (
+    <div>
+      <ul data-testid="active-work">
+        {work.map((item) => (
+          <li key={item.id}>{item.purpose}</li>
+        ))}
+      </ul>
+      <ThreadHeader session={session} running />
+      <CommandPalette />
+    </div>
+  );
+}
+
+describe("worker sessions (#2807)", () => {
+  afterEach(() => {
+    useLocaleStore.getState().setLanguage("en");
+    useUiStore.getState().setPaletteOpen(false);
+  });
+
+  it("treats worker as a work session while keeping project session lists agent-only", () => {
+    const worker = makeSession({ id: "w1", role: "worker" });
+    const agent = makeSession({ id: "a1", role: "agent" });
+    const pm = makeSession({ id: "pm1", role: "pm" });
+    const orch = makeSession({ id: "o1", role: "orchestrator" });
+    expect(isWorkSession(worker)).toBe(true);
+    expect(isWorkSession(agent)).toBe(true);
+    expect(isWorkSession(pm)).toBe(false);
+    expect(isWorkSession(orch)).toBe(false);
+    expect(activeSessions([worker, agent, pm], "p1").map((s) => s.id)).toEqual(["a1"]);
+  });
+
+  it("includes running worker sessions in project status work list, command palette, and shows StatusDot in ThreadHeader", async () => {
+    useLocaleStore.getState().setLanguage("ko");
+    const worker = makeSession({ id: "w-live", role: "worker", status: "running" });
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const client = {
+      ...baseClient,
+      getSnapshot: async (): Promise<Snapshot> => ({
+        ...baseSnap,
+        sessions: [...baseSnap.sessions, worker],
+        projects: baseSnap.projects.some((p) => p.id === "p1")
+          ? baseSnap.projects
+          : [{ ...baseSnap.projects[0], id: "p1", name: "Demo" } as Snapshot["projects"][number]],
+      }),
+      orchestration: {
+        ...baseClient.orchestration,
+        projectStatus: async () => ({
+          project: baseSnap.projects[0] as Snapshot["projects"][number],
+          sessions: [],
+        }),
+      },
+    };
+
+    useUiStore.getState().setPaletteOpen(true);
+    renderWithClient(<WorkerProbe session={worker} />, client, { withRouter: true });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("active-work").textContent).toContain(worker.purpose),
+    );
+    expect(document.querySelector('[data-role="worker"]')).toBeNull();
+    expect(await screen.findByText(worker.title ?? "", { selector: "span" })).toBeTruthy();
   });
 });

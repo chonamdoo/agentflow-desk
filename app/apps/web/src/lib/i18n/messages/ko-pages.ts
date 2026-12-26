@@ -1646,6 +1646,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "최근 토큰 사용량과 큰 CSV 처리 기록을 분석해 절감 방안을 정리해 주세요.",
   "factory.notConnected.title": "이 서버에서는 공장이 아직 연결되지 않았어요",
   "factory.notConnected.back": "프로젝트로 돌아가기",
+  "factory.workerRefusal.title": "새 작업을 시작하지 않아요",
+  "factory.workerRefusal.openSettings": "프로젝트 설정 열기",
   "details.summary.heading": "검증된 세션 요약",
   "details.stable.aria": "고정 세션 정보",
   "details.stable.heading": "고정 필드",

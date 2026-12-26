@@ -104,7 +104,7 @@ export function CheckRunCard({
   return (
     <div
       className={cn(
-        "rounded-xl border px-2.5 py-2 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]",
+        "rounded-xl border px-2.5 py-2 shadow-[var(--lift-1)]",
         failed
           ? "border-[color-mix(in_oklch,var(--failed,var(--status-failed))_32%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_6%,var(--s1,var(--card)))]"
           : "border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]",

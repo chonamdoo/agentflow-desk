@@ -9,8 +9,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clap::Parser;
 use desk_protocol::{DeskClient, DeskConfig, UpdateMode, UpdateStatusResponse};
 use gpui::{
-    App, AppContext, Application, Bounds, Context, IntoElement, Render, Styled, Window, WindowBounds,
-    WindowOptions, canvas, point, px, size,
+    App, AppContext, Application, Bounds, Context, IntoElement, Render, Styled, Window,
+    WindowBounds, WindowOptions, canvas, point, px, size,
 };
 use serde_json::Value;
 
@@ -428,6 +428,65 @@ fn verify_mac_app_update_real_server_journey(
         );
     }
 
+    let (home_wide, home_narrow, home_landscape, project_wide, project_narrow) =
+        app.update(cx, |a, cx| {
+            a.show_sidebar = true;
+            a.narrow_start_rail_expanded = false;
+            let initial_sessions = vec![
+                crate::task_pane::TaskSessionItem {
+                    id: "s-active".into(),
+                    title: "Active".into(),
+                    status: "running".into(),
+                    project_id: None,
+                    updated_at: "2026-12-26T10:00:00Z".into(),
+                },
+                crate::task_pane::TaskSessionItem {
+                    id: "s-other".into(),
+                    title: "Other".into(),
+                    status: "idle".into(),
+                    project_id: None,
+                    updated_at: "2026-12-26T10:00:00Z".into(),
+                },
+            ];
+            a.task_pane.update(cx, |pane, cx| {
+                pane.sync_sessions(initial_sessions.clone(), Some("s-active".into()));
+                let mut updated = initial_sessions;
+                updated[1].updated_at = "2026-12-26T10:05:00Z".into();
+                pane.sync_sessions(updated.clone(), Some("s-active".into()));
+                assert_eq!(pane.filter_capsule_counts().unread, 1);
+                pane.set_conversation_filter(
+                    crate::ui_components::nara::ConversationFilter::Unread,
+                    cx,
+                );
+                assert_eq!(pane.filtered_entries().len(), 1);
+                pane.sync_sessions(updated, Some("s-other".into()));
+                assert_eq!(pane.filter_capsule_counts().unread, 0);
+                pane.set_conversation_filter(
+                    crate::ui_components::nara::ConversationFilter::All,
+                    cx,
+                );
+            });
+            a.center_mode = crate::CenterMode::Home;
+            let hw = a.workspace_rail_width_for_viewport(1440.0, 900.0);
+            let hn = a.workspace_rail_width_for_viewport(900.0, 700.0);
+            let hl = a.workspace_rail_width_for_viewport(1280.0, 420.0);
+            a.center_mode = crate::CenterMode::Project;
+            let pw = a.workspace_rail_width_for_viewport(1440.0, 900.0);
+            let pn = a.workspace_rail_width_for_viewport(900.0, 700.0);
+            (hw, hn, hl, pw, pn)
+        });
+
+    if home_wide != crate::theme::nara_layout::SIDEBAR_WIDE_PX
+        || home_narrow != crate::theme::nara_layout::SIDEBAR_NARROW_PX
+        || home_landscape != 0.0
+        || project_wide != crate::theme::nara_layout::SIDEBAR_WIDE_PX
+        || project_narrow != crate::theme::nara_layout::SIDEBAR_NARROW_PX
+    {
+        return Err(format!(
+            "expected Nara rail widths (248, 216, 0, 248, 216), got ({home_wide}, {home_narrow}, {home_landscape}, {project_wide}, {project_narrow})"
+        ));
+    }
+
     drop(backend);
     server.shutdown();
     println!(
@@ -452,7 +511,9 @@ impl Render for JourneyRoot {
                         std::process::exit(1);
                     }
                     Err(_) => {
-                        eprintln!("FAIL: unexpected panic during mac_app_update_real_server_journey");
+                        eprintln!(
+                            "FAIL: unexpected panic during mac_app_update_real_server_journey"
+                        );
                         std::process::exit(1);
                     }
                 }

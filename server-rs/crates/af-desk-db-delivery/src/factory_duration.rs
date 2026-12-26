@@ -136,6 +136,11 @@ fn infer_stage_after_event(event: &ItemEvent, prev_stage: &str) -> &'static str 
         ItemEvent::PrClosedObserved | ItemEvent::IssueClosedObserved | ItemEvent::Dismiss => {
             "rejected"
         }
+        ItemEvent::ProviderSelected { .. } => CANONICAL_STAGE_ORDER
+            .iter()
+            .copied()
+            .find(|stage| *stage == prev_stage)
+            .unwrap_or("queued"),
         ItemEvent::Resume => match prev_stage {
             "held" => "verifying",
             _ => "queued",
