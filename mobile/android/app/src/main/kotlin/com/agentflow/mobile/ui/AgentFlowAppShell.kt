@@ -305,6 +305,11 @@ fun AgentFlowAppShell(
         }
     }
     LaunchedEffect(settingsViewModel) {
+        settingsViewModel.reconnectResyncs.collect {
+            homeViewModel.refresh()
+        }
+    }
+    LaunchedEffect(settingsViewModel) {
         settingsViewModel.approvalsChanges.collect {
             homeViewModel.refresh()
         }
