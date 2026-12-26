@@ -27,8 +27,12 @@ pub mod session_cli_processes;
 pub mod session_lifecycle;
 pub mod session_purge;
 pub mod session_read;
+pub mod session_todos;
 pub mod session_tool_approvals;
 pub mod subagent_stop;
 pub mod tool_call_items;
 pub mod work_items;
 pub mod worktree_claims;
+
+#[cfg(test)]
+mod memory_scope_tests;

@@ -1501,6 +1501,10 @@ impl CoreInlineBlock {
     pub fn fence_index(&self) -> usize {
         self.source.fence_index
     }
+
+    pub fn source(&self) -> &InlineGenUiBlock {
+        &self.source
+    }
 }
 
 /// Stable id of the inline decision block at `fence_index` of an item.
@@ -1554,6 +1558,7 @@ pub fn resolve_inline_a2ui_block<'a>(
         .iter()
         .find(|entry| entry.fence_index() == fence_index)
     {
+        Some(entry) if desk_protocol::is_inline_report_entry(entry.source()) => None,
         Some(entry) => Some(ResolvedInlineA2UiBlock {
             block: Cow::Borrowed(entry.block.as_ref()?),
             choice_surface: entry.choice_surface.as_ref(),
@@ -1575,6 +1580,9 @@ pub fn resolve_host_inline_a2ui_block<'a>(
     let entry = core_blocks
         .iter()
         .find(|entry| entry.fence_index() == fence_index)?;
+    if desk_protocol::is_inline_report_entry(entry.source()) {
+        return None;
+    }
     let block = entry.block.as_ref()?;
     if matches!(block.kind, GenUiKind::Unsupported(_)) {
         return None;

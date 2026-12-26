@@ -196,7 +196,7 @@ final class VisibleCopyAndRecoveryTests: XCTestCase {
         XCTAssertEqual(state.canonicalApprovalId("tapp-1"), approval.id)
         XCTAssertEqual(state.canonicalApprovalId(approval.id), approval.id)
         XCTAssertEqual(state.canonicalApprovalId("tapp-2"), "tapp-2")
-        XCTAssertEqual(approval.requesterName, "Claude")
+        XCTAssertEqual(approval.requesterName(providers: knownProviders), "Claude")
 
         state = InboxState(acceptedMessages: [approval.id: "거절했습니다."])
         XCTAssertEqual(state.canonicalApprovalId("tapp-1"), approval.id)
