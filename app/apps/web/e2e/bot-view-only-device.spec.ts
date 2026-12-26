@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   type APIRequestContext,
@@ -141,7 +141,17 @@ async function openDevice(
     sent.length = 0;
   };
   const reconnect = () => traffic.proxy.closeWebSockets({ code: 1012 });
-  return { context, page, traffic, writes, sent, open, holdSocket, reconnect };
+  return {
+    context,
+    page,
+    traffic,
+    writes,
+    sent,
+    token: device.sessionToken as string,
+    open,
+    holdSocket,
+    reconnect,
+  };
 }
 
 const composer = (page: Page) => page.getByTestId("bot-run-prompt-input");
@@ -514,6 +524,63 @@ test("a refused group message keeps the draft and locks the group composer", asy
     expect(sent).toEqual([messages]);
     expect(writes).toEqual([`${messages} 403`]);
     expect((await api("GET", `/bots/rooms/${roomId}/messages`)).messages).toEqual([]);
+    expect(setupResult.runCount()).toBe(0);
+    await device.context.close();
+  } finally {
+    await setupResult.server.stop();
+  }
+});
+
+test("mobile:readonly server refusal returns readonly_forbidden and locks the bot view cleanly across themes", async ({
+  browser,
+  request,
+}) => {
+  test.setTimeout(90_000);
+  const setupResult = await setup(request);
+  try {
+    await setupResult.api("PATCH", "/settings", { appearance: { language: "ko", theme: "light" } });
+    const device = await openDevice(browser, request, setupResult, "mobile:readonly", 320);
+    const { page } = device;
+    const evidenceDir = process.env.AF_EVIDENCE_DIR;
+    if (evidenceDir) mkdirSync(evidenceDir, { recursive: true });
+
+    const boundOrigin = `http://127.0.0.1:${new URL(setupResult.server.url).port}`;
+    const checklistRefusal = await page.request.fetch(
+      `${boundOrigin}/api/bots/idle/result-checklists/missing/items/item-1`,
+      {
+        method: "PATCH",
+        headers: { authorization: `Bearer ${device.token}` },
+        data: { checked: true },
+      },
+    );
+    expect(checklistRefusal.status()).toBe(403);
+    expect(await checklistRefusal.text()).toContain("readonly_forbidden");
+
+    await device.open("idle");
+    await composer(page).fill("keep readonly draft");
+    await page.getByTestId("bot-run-submit-btn").click();
+    await expect(notice(page)).toBeVisible();
+    await expect(composer(page)).toHaveValue("keep readonly draft");
+    if (evidenceDir) {
+      expect(await notice(page).evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+      await page.screenshot({ path: join(evidenceDir, "readonly-light-320.png") });
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.screenshot({ path: join(evidenceDir, "readonly-light-1440.png") });
+
+      await setupResult.api("PATCH", "/settings", {
+        appearance: { language: "ko", theme: "dark" },
+      });
+      await page.setViewportSize({ width: 320, height: 844 });
+      await device.open("idle");
+      await expect(page.locator("html")).toHaveClass(/dark/);
+      await composer(page).fill("keep readonly draft");
+      await page.getByTestId("bot-run-submit-btn").click();
+      await expect(notice(page)).toBeVisible();
+      expect(await notice(page).evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+      await page.screenshot({ path: join(evidenceDir, "readonly-dark-320.png") });
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.screenshot({ path: join(evidenceDir, "readonly-dark-1440.png") });
+    }
     expect(setupResult.runCount()).toBe(0);
     await device.context.close();
   } finally {

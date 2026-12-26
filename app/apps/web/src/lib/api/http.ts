@@ -220,6 +220,7 @@ export function createFetcher(
     const acceptUnprocessable = opts?.acceptUnprocessable ?? false;
     const signal = opts?.signal;
     const epoch = getComposerDraftAuthEpoch();
+    const sentInPeriod = useConnectionStore.getState().connectionPeriod;
     const connectionId = isUnauthenticatedApiPath(path)
       ? null
       : normalizeConnectionId(fetcherOpts.getConnectionId?.());
@@ -307,6 +308,9 @@ export function createFetcher(
         errCode !== undefined &&
         AUTH_LOSS_FORBIDDEN_CODES.has(errCode)
       ) {
+        if (errCode === "readonly_forbidden") {
+          useConnectionStore.getState().setViewOnly(sentInPeriod);
+        }
         fetcherOpts.onAuthLoss?.(403);
       }
       const errMessage =

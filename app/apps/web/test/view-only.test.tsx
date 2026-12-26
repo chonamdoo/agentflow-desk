@@ -7,6 +7,7 @@ import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspac
 import { patchBot, postBotMessage, postBotRoomMessage } from "@/components/bots/bots-api";
 import { listSessionWorkItems } from "@/components/workbench/work-items-api";
 import { ClientProvider } from "@/lib/api";
+import { createFetcher } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { VIEW_ONLY_CHANGE_REASON, VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
 import { useConnectionStore } from "@/stores/connection";
@@ -249,5 +250,59 @@ describe("view-only device", () => {
       button.click();
     }
     expect(onDispatchTicket).not.toHaveBeenCalled();
+  });
+
+  it("latches viewOnly on 403 readonly_forbidden from createFetcher within the same connection period", async () => {
+    const onAuthLoss = vi.fn();
+    useConnectionStore.getState().setSocket("open");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({ error: { code: "readonly_forbidden", message: "read-only" } }),
+            { status: 403, headers: { "content-type": "application/json" } },
+          ),
+      ),
+    );
+    const http = createFetcher("http://127.0.0.1:4318", { onAuthLoss });
+    await expect(http.raw("POST", "/sessions/s-1/archive")).rejects.toThrow("read-only");
+    expect(useConnectionStore.getState().viewOnly).toBe(true);
+    expect(onAuthLoss).toHaveBeenCalledWith(403);
+  });
+
+  it("ignores stale 403 readonly_forbidden responses after reconnect and skips other forbidden codes", async () => {
+    const { setSocket } = useConnectionStore.getState();
+    setSocket("open");
+    const deferred = Promise.withResolvers<Response>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => deferred.promise),
+    );
+    const http = createFetcher("http://127.0.0.1:4318");
+    const pending = http.raw("POST", "/sessions/s-1/archive");
+    setSocket("connecting");
+    setSocket("open");
+    deferred.resolve(
+      new Response(
+        JSON.stringify({ error: { code: "readonly_forbidden", message: "read-only" } }),
+        { status: 403, headers: { "content-type": "application/json" } },
+      ),
+    );
+    await expect(pending).rejects.toThrow("read-only");
+    expect(useConnectionStore.getState().viewOnly).toBe(false);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({ error: { code: "forbidden_origin", message: "origin denied" } }),
+            { status: 403, headers: { "content-type": "application/json" } },
+          ),
+      ),
+    );
+    await expect(http.raw("POST", "/sessions/s-1/archive")).rejects.toThrow("origin denied");
+    expect(useConnectionStore.getState().viewOnly).toBe(false);
   });
 });
