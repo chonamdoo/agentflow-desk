@@ -141,6 +141,32 @@ public enum GenUiActivityMapper {
                 let block = rejectedStoredBlock(id: blockId, code: "invalid_surface", content: stored, agentName: agentName)
                 return CoreGenUiBlock(fenceIndex: fenceIndex, block: block)
             }
+            let presentation = string(entry.presentation)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if NaraInlineReportContract.isReportPresentation(presentation) {
+                let fallback = NaraInlineReportParser.parseFallbackTable(block: content)
+                let parsedReport = NaraInlineReportParser.parseReport(
+                    presentation: presentation,
+                    topLevelKeys: entry.topLevelKeys,
+                    block: content,
+                    a2ui: entry.a2ui?.objectValue
+                )
+                let fallbackText = NaraInlineReportParser.fallbackText(from: fallback)
+                let reportBlock = GenUiBlock(
+                    id: blockId,
+                    rawKind: string(content["kind"])?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                        ? (string(content["kind"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? GenUiAllowedKind.table.rawValue)
+                        : GenUiAllowedKind.table.rawValue,
+                    agentName: agentName,
+                    title: fallback.title,
+                    columns: fallback.columns,
+                    rows: fallback.rows,
+                    plainTextFallback: fallbackText,
+                    isSubmitted: true,
+                    presentation: presentation,
+                    inlineReport: parsedReport
+                )
+                return CoreGenUiBlock(fenceIndex: fenceIndex, block: reportBlock, isReplayed: true)
+            }
             if isStoredChoice(content) { content = withoutSurface(content) }
             if isFlatForm(content, blockId: blockId) {
                 guard let fields = agreedFields(in: content) else {

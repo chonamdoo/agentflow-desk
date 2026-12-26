@@ -589,9 +589,10 @@ struct HomeAssistantProse: View {
             fromCoreGenuiBlocksJson: genuiBlocksJson,
             agentName: UserFacingCopy.homeAssistantName
         )
+        let partitioned = NaraInlineReportParser.partition(coreBlocks)
         let segments = MarkdownBlockParser.splitting(
             text,
-            replacingA2UiFences: Set(coreBlocks.map(\.fenceIndex))
+            replacingA2UiFences: Set(partitioned.others.map(\.fenceIndex))
         )
         let matchedFenceIndices = Set(
             segments.compactMap { segment -> Int? in
@@ -599,7 +600,7 @@ struct HomeAssistantProse: View {
                 return nil
             }
         )
-        let trailingBlocks = coreBlocks.filter { !matchedFenceIndices.contains($0.fenceIndex) }
+        let trailingBlocks = partitioned.others.filter { !matchedFenceIndices.contains($0.fenceIndex) }
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(spacing: AgentFlowSpace.u1_5) {
@@ -607,6 +608,9 @@ struct HomeAssistantProse: View {
                 Text(UserFacingCopy.homeAssistantName)
                     .font(AgentFlowFont.xxs.weight(.semibold))
                     .foregroundStyle(palette.fg3)
+            }
+            if !partitioned.reports.isEmpty {
+                NaraInlineReportGroupView(blocks: partitioned.reports.map(\.block))
             }
             ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
                 switch segment {
@@ -621,7 +625,7 @@ struct HomeAssistantProse: View {
                         .textSelection(.enabled)
                     }
                 case .fence(let fenceIndex):
-                    if let core = coreBlocks.first(where: { $0.fenceIndex == fenceIndex }) {
+                    if let core = partitioned.others.first(where: { $0.fenceIndex == fenceIndex }) {
                         genUiCard(for: core)
                     }
                 }

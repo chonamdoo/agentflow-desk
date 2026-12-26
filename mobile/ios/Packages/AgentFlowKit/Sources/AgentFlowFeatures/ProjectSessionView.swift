@@ -452,7 +452,8 @@ public struct ProjectSessionView: View {
             RefusalNoticeBanner(title: "실행 오류", detail: message.content)
         } else {
             let coreBlocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
-            let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(coreBlocks.map(\.fenceIndex)))
+            let partitioned = NaraInlineReportParser.partition(coreBlocks)
+            let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(partitioned.others.map(\.fenceIndex)))
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                 HStack {
                     Text("어시스턴트")
@@ -462,6 +463,9 @@ public struct ProjectSessionView: View {
                     if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         CopyTextButton(text: message.content)
                     }
+                }
+                if !partitioned.reports.isEmpty {
+                    NaraInlineReportGroupView(blocks: partitioned.reports.map(\.block))
                 }
                 ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
                     switch segment {
@@ -474,7 +478,7 @@ public struct ProjectSessionView: View {
                         )
                         .textSelection(.enabled)
                     case .fence(let fenceIndex):
-                        if let core = coreBlocks.first(where: { $0.fenceIndex == fenceIndex }) {
+                        if let core = partitioned.others.first(where: { $0.fenceIndex == fenceIndex }) {
                             coreBlockView(core, messageId: message.id, canChoose: canChoose)
                         }
                     }
