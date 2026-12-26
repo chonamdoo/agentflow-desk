@@ -48,7 +48,12 @@ abstract class WiringServerCase {
     protected val root get() = desks.first().root
     private val baseUrl get() = desks.first().baseUrl
 
-    protected class LiveDesk(val root: File, val process: Process, val baseUrl: String)
+    protected class LiveDesk(
+        val root: File,
+        val process: Process,
+        val baseUrl: String,
+        val extraEnv: (File) -> Map<String, String> = { emptyMap() },
+    )
 
     protected inner class Device(token: String, profileScope: String) {
         val host = HostProfile(
@@ -164,7 +169,7 @@ abstract class WiringServerCase {
     protected fun restartDesk() {
         val desk = desks.first()
         stop(desk.process)
-        desks[0] = launch(desk.root, URI(desk.baseUrl).port)
+        desks[0] = launch(desk.root, URI(desk.baseUrl).port, desk.extraEnv)
     }
 
     private fun launch(root: File, port: Int, extraEnv: (File) -> Map<String, String> = { emptyMap() }): LiveDesk {
@@ -194,7 +199,7 @@ abstract class WiringServerCase {
         }.start()
         val ready = process.inputStream.bufferedReader().readLine()
             ?: error("af-desk-server exited early: ${File(root, "server.stderr.log").readText()}")
-        return LiveDesk(root, process, json.parseToJsonElement(ready).jsonObject.text("url"))
+        return LiveDesk(root, process, json.parseToJsonElement(ready).jsonObject.text("url"), extraEnv)
     }
 
     private fun stop(process: Process) {

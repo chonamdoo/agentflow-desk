@@ -1,14 +1,19 @@
 package com.agentflow.mobile
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.view.View
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -36,14 +41,23 @@ import com.agentflow.mobile.core.model.OutboundSendCard
 import com.agentflow.mobile.core.model.OutboundSendPhase
 import com.agentflow.mobile.core.model.OutboundSendResult
 import com.agentflow.mobile.domain.mvi.BotLiveUiState
+import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
+import com.agentflow.mobile.ui.collectInboxEffects
 import com.agentflow.mobile.ui.screens.ApprovalScreen
 import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.ui.screens.approvalCard
 import com.agentflow.mobile.ui.screens.botApprovalCards
 import com.agentflow.mobile.ui.screens.outboundSendReadState
+import java.io.File
+import java.io.FileOutputStream
 import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -52,6 +66,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
@@ -280,5 +295,81 @@ class OutboundSendCardTest {
             outboundSendReadState(ready, state, "send-2", isRefreshing = true, isListed = false),
         )
         assertEquals(ready, outboundSendReadState(ready, state, "send-2", isRefreshing = false, isListed = true))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun snackbarDoesNotBlockOpenApprovalOrRefresh() = runTest {
+        val effects = MutableSharedFlow<InboxUiEffect>(extraBufferCapacity = 4)
+        val snackbarHostState = SnackbarHostState()
+        val opened = mutableListOf<String>()
+        var refreshed = 0
+        val job = launch {
+            collectInboxEffects(
+                effects = effects,
+                snackbarHostState = snackbarHostState,
+                onRefreshApprovals = { refreshed += 1 },
+                onOpenApproval = { opened += it },
+            )
+        }
+        runCurrent()
+        effects.emit(InboxUiEffect.ShowMessage("보내지 못했어요", isRefusal = true))
+        effects.emit(InboxUiEffect.OpenApproval("send-2"))
+        effects.emit(InboxUiEffect.RefreshApprovals)
+        runCurrent()
+        assertEquals(listOf("send-2"), opened)
+        assertEquals(1, refreshed)
+        job.cancel()
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(sdk = [34], qualifiers = "w320dp-h1100dp-xhdpi")
+    fun captureOutboundSendStatesLightAndDark320() {
+        val outDir = File("build/reports/screenshots/pr-3024")
+        outDir.mkdirs()
+        var dark by mutableStateOf(false)
+        var cardState by mutableStateOf(
+            InboxUiState(
+                outboundSends = mapOf(
+                    pending.approvalId to OutboundSendCard(
+                        pending,
+                        approved = true,
+                        phase = OutboundSendPhase.Settled(OutboundSendResult.NotSent("연결이 끊겼어요.", "send-2")),
+                    ),
+                ),
+            ),
+        )
+        var hostView: View? = null
+        compose.setContent {
+            hostView = LocalView.current
+            AgentFlowTheme(darkTheme = dark) {
+                Box(Modifier.width(320.dp)) {
+                    ApprovalScreen(
+                        item = pending,
+                        inbox = cardState,
+                        nowMs = pending.createdAtEpochMs,
+                        dispatch = {},
+                        onBack = {},
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                        estopActive = false,
+                    )
+                }
+            }
+        }
+        listOf(false to "light", true to "dark").forEach { (isDark, label) ->
+            compose.runOnIdle { dark = isDark }
+            compose.waitForIdle()
+            val bitmap = compose.runOnIdle {
+                val view = requireNotNull(hostView)
+                val w = view.width.takeIf { it > 0 } ?: view.measuredWidth
+                val h = view.height.takeIf { it > 0 } ?: view.measuredHeight
+                Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { view.draw(Canvas(it)) }
+            }
+            FileOutputStream(File(outDir, "outbound-send-not-sent-$label-320.png")).use {
+                assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+            }
+            bitmap.recycle()
+        }
     }
 }

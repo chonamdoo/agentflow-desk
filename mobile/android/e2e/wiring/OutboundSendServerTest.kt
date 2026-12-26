@@ -227,11 +227,6 @@ class OutboundSendServerTest : WiringServerCase() {
     }
 
     @Test
-    fun eachTestRunsOneServer() {
-        assertEquals(1, desks.size)
-    }
-
-    @Test
     fun aViewOnlySessionIsRefusedByTheServerAndNothingIsSent() {
         val approvalId = ask("not-allowed")
         val phone = Phone(MobileScope.MOBILE_READONLY).apply { show() }

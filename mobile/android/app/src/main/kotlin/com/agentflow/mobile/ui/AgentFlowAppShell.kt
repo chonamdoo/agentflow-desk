@@ -139,7 +139,11 @@ import com.agentflow.mobile.viewmodel.SettingsViewModel
 import com.agentflow.mobile.viewmodel.UsageViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
 
 internal fun HomeUiState.actionScope(reported: String): String = when {
     activeHost == null || authExpired || connectionLost || errorMessage != null -> MobileScope.MOBILE_READONLY.wire
@@ -354,27 +358,15 @@ fun AgentFlowAppShell(
     }
 
     LaunchedEffect(inboxViewModel) {
-        inboxViewModel.effects.collect { effect ->
-            when (effect) {
-                is InboxUiEffect.ShowMessage -> {
-                    snackbarHostState.currentSnackbarData?.dismiss()
-                    snackbarHostState.showAgentFlowSnackbar(
-                        message = effect.message,
-                        tone = if (effect.isError || effect.isRefusal) SnackbarTone.ERROR else SnackbarTone.SUCCESS,
-                        duration = SnackbarDuration.Short,
-                    )
-                }
-                is InboxUiEffect.OpenApproval -> {
-                    homeViewModel.refresh()
-                    push(AppDestination.Approval(effect.approvalId))
-                }
-                InboxUiEffect.RefreshApprovals -> homeViewModel.refresh()
-                is InboxUiEffect.ExecuteDecision,
-                is InboxUiEffect.ExecuteOutboundSend,
-                is InboxUiEffect.CheckOutboundSend,
-                -> Unit
-            }
-        }
+        collectInboxEffects(
+            effects = inboxViewModel.effects,
+            snackbarHostState = snackbarHostState,
+            onRefreshApprovals = homeViewModel::refresh,
+            onOpenApproval = { approvalId ->
+                homeViewModel.refresh()
+                push(AppDestination.Approval(approvalId))
+            },
+        )
     }
     LaunchedEffect(connectionViewModel) {
         connectionViewModel.effects.collect { effect ->
@@ -1843,5 +1835,35 @@ fun AgentFlowAppShell(
                 roomThreadViewModel.createRoom(name = name, botIds = botIds, mode = mode)
             },
         )
+    }
+}
+
+internal suspend fun CoroutineScope.collectInboxEffects(
+    effects: Flow<InboxUiEffect>,
+    snackbarHostState: SnackbarHostState,
+    onRefreshApprovals: () -> Unit,
+    onOpenApproval: (String) -> Unit,
+) {
+    var snackbarJob: Job? = null
+    effects.collect { effect ->
+        when (effect) {
+            is InboxUiEffect.ShowMessage -> {
+                snackbarJob?.cancel()
+                snackbarHostState.currentSnackbarData?.dismiss()
+                snackbarJob = launch {
+                    snackbarHostState.showAgentFlowSnackbar(
+                        message = effect.message,
+                        tone = if (effect.isError || effect.isRefusal) SnackbarTone.ERROR else SnackbarTone.SUCCESS,
+                        duration = SnackbarDuration.Short,
+                    )
+                }
+            }
+            is InboxUiEffect.OpenApproval -> onOpenApproval(effect.approvalId)
+            InboxUiEffect.RefreshApprovals -> onRefreshApprovals()
+            is InboxUiEffect.ExecuteDecision,
+            is InboxUiEffect.ExecuteOutboundSend,
+            is InboxUiEffect.CheckOutboundSend,
+            -> Unit
+        }
     }
 }
