@@ -411,6 +411,41 @@ pub(crate) fn collect_due_notices(
     })
 }
 
+#[derive(Default)]
+struct RecipientNoticeGroup {
+    events: Vec<TransitionEvent>,
+    overflow_runs: Vec<String>,
+    transition_count: usize,
+}
+
+fn format_recipient_group_summary(group: &RecipientNoticeGroup) -> String {
+    if group.overflow_runs.is_empty() {
+        return format_transition_summary(
+            group.transition_count,
+            &group.events,
+            DEFAULT_SUMMARY_MAX_BYTES,
+        );
+    }
+    let total_runs = group.events.len() + group.overflow_runs.len();
+    let mut parts = Vec::with_capacity(total_runs);
+    for ev in &group.events {
+        if let Some(prev) = &ev.from_state {
+            parts.push(format!("{}({prev}->{})", ev.run_id, ev.to_state));
+        } else {
+            parts.push(format!("{}(->{})", ev.run_id, ev.to_state));
+        }
+    }
+    for run_id in &group.overflow_runs {
+        parts.push(run_id.clone());
+    }
+    let rendered = format!(
+        "{} transition(s) across {total_runs} run(s): {}",
+        group.transition_count,
+        parts.join(", ")
+    );
+    truncate_utf8_with_ellipsis(&rendered, DEFAULT_SUMMARY_MAX_BYTES)
+}
+
 fn plan_notice_deliveries(
     wake: CoalescedWake,
     active_pm: &str,
@@ -419,24 +454,37 @@ fn plan_notice_deliveries(
     if parents.is_empty() {
         return vec![(None, wake.summary)];
     }
-    let mut grouped: BTreeMap<String, Vec<TransitionEvent>> = BTreeMap::new();
+    let mut grouped: BTreeMap<String, RecipientNoticeGroup> = BTreeMap::new();
     for event in wake.latest_events {
         let recipient = parents
             .get(&event.run_id)
             .cloned()
             .unwrap_or_else(|| active_pm.to_string());
-        grouped.entry(recipient).or_default().push(event);
+        let count = wake
+            .run_event_counts
+            .get(&event.run_id)
+            .copied()
+            .unwrap_or(1);
+        let group = grouped.entry(recipient).or_default();
+        group.transition_count = group.transition_count.saturating_add(count);
+        group.events.push(event);
+    }
+    for run_id in wake.overflow_runs {
+        let recipient = parents
+            .get(&run_id)
+            .cloned()
+            .unwrap_or_else(|| active_pm.to_string());
+        let count = wake.run_event_counts.get(&run_id).copied().unwrap_or(1);
+        let group = grouped.entry(recipient).or_default();
+        group.transition_count = group.transition_count.saturating_add(count);
+        group.overflow_runs.push(run_id);
     }
     if grouped.is_empty() {
         return vec![(None, wake.summary)];
     }
     grouped
         .into_iter()
-        .map(|(session_id, events)| {
-            let summary =
-                format_transition_summary(events.len(), &events, DEFAULT_SUMMARY_MAX_BYTES);
-            (Some(session_id), summary)
-        })
+        .map(|(session_id, group)| (Some(session_id), format_recipient_group_summary(&group)))
         .collect()
 }
 
@@ -456,6 +504,7 @@ where
             .latest_events
             .iter()
             .map(|event| event.run_id.clone())
+            .chain(wake.overflow_runs.iter().cloned())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -931,6 +980,8 @@ mod tests {
             event_count: 1,
             events: Vec::new(),
             latest_events: Vec::new(),
+            overflow_runs: Vec::new(),
+            run_event_counts: BTreeMap::new(),
             summary: "r-1 -> conflict".to_string(),
             first_observed_at: now,
             last_observed_at: now,
@@ -1069,8 +1120,13 @@ mod tests {
             })
             .collect();
         let mut latest_by_run: BTreeMap<String, TransitionEvent> = BTreeMap::new();
+        let mut run_event_counts: BTreeMap<String, usize> = BTreeMap::new();
         for ev in &events {
             latest_by_run.insert(ev.run_id.clone(), ev.clone());
+            run_event_counts
+                .entry(ev.run_id.clone())
+                .and_modify(|count| *count = count.saturating_add(1))
+                .or_insert(1);
         }
         let latest_events: Vec<TransitionEvent> = latest_by_run.into_values().collect();
         let summary = format_transition_summary(events.len(), &events, DEFAULT_SUMMARY_MAX_BYTES);
@@ -1080,6 +1136,8 @@ mod tests {
             event_count: events.len(),
             events,
             latest_events,
+            overflow_runs: Vec::new(),
+            run_event_counts,
             summary,
             first_observed_at: now,
             last_observed_at: now,
@@ -1510,12 +1568,191 @@ mod tests {
             .collect();
         assert_eq!(by_session.len(), 2);
         let a_text = by_session.get(&pm_old).expect("pm_old notice");
+        assert!(
+            a_text.contains("64 transition(s) across 63 run(s):"),
+            "{a_text}"
+        );
         assert!(a_text.contains("a00(b->c)"), "{a_text}");
         assert!(!a_text.contains("b00"), "{a_text}");
         let b_text = by_session.get(&pm_new).expect("pm_new notice");
-        assert!(b_text.contains("b00(->b)"), "{b_text}");
+        assert!(
+            b_text.contains("1 transition(s) across 1 run(s): b00(->b)"),
+            "{b_text}"
+        );
         assert!(!b_text.contains("a00"), "{b_text}");
         assert!(a_ids.iter().all(|id| !b_text.contains(id)), "{b_text}");
+
+        drop(db);
+        if let Some(dir) = dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn burst_over_64_distinct_runs_delivers_overflow_run_to_owner_pm_without_leak() {
+        let (db, project_id, pm_a) = db_with_pm("notice-overflow");
+        let dir = db.data_dir().map(std::path::Path::to_path_buf);
+        let (pm_old, pm_new) = two_pms(&db, &project_id, pm_a);
+        set_pm_work_tasks_flag(&db, true);
+
+        let a_ids: Vec<String> = (0..64).map(|i| format!("a{i:02}")).collect();
+        let a_slices: Vec<(&str, Option<&str>)> = a_ids
+            .iter()
+            .map(|id| (id.as_str(), Some(id.as_str())))
+            .collect();
+        seed_parent_work_runs(&db, &project_id, &pm_old, "plan-a", &a_slices);
+        seed_parent_work_runs(
+            &db,
+            &project_id,
+            &pm_new,
+            "plan-b",
+            &[("b00", Some("b00")), ("b01", Some("b01"))],
+        );
+
+        let now = Instant::now();
+        let mut coalescer = super::super::wake_coalesce::WakeCoalescer::new(WakeCoalesceConfig {
+            window: Duration::from_secs(30),
+            ..WakeCoalesceConfig::default()
+        });
+        for id in &a_ids {
+            coalescer.submit(CoalesceRequest {
+                project_id: project_id.clone(),
+                provenance: CoalesceProvenance::TransitionNotice,
+                event: Some(TransitionEvent {
+                    run_id: id.clone(),
+                    from_state: None,
+                    to_state: "b".to_string(),
+                    detail: "b".to_string(),
+                    observed_at: now,
+                }),
+                user_message_id: None,
+                received_at: now,
+            });
+        }
+        coalescer.submit(CoalesceRequest {
+            project_id: project_id.clone(),
+            provenance: CoalesceProvenance::TransitionNotice,
+            event: Some(TransitionEvent {
+                run_id: "b00".to_string(),
+                from_state: None,
+                to_state: "b".to_string(),
+                detail: "b".to_string(),
+                observed_at: now,
+            }),
+            user_message_id: None,
+            received_at: now,
+        });
+        let mut wakes = coalescer.flush_all();
+        assert_eq!(wakes.len(), 1);
+        let wake = wakes.pop().expect("wake");
+        assert_eq!(wake.event_count, 65);
+        assert_eq!(wake.latest_events.len(), 64);
+        assert_eq!(wake.overflow_runs, vec!["b00".to_string()]);
+        assert_eq!(wake.run_event_counts.get("b00"), Some(&1));
+
+        let port = RecordingPort::new(pm_new.clone());
+        let delivered = deliver_transition_notices(&port, &db, vec![wake]).await;
+        assert_eq!(delivered, 2);
+        let by_session: BTreeMap<String, String> = port
+            .deliveries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(sid, _, _, text)| (sid.clone(), text.clone()))
+            .collect();
+        assert_eq!(by_session.len(), 2);
+        let a_text = by_session.get(&pm_old).expect("pm_old notice");
+        assert!(
+            a_text.contains("64 transition(s) across 64 run(s):"),
+            "{a_text}"
+        );
+        assert!(a_text.contains("a00(->b)"), "{a_text}");
+        assert!(!a_text.contains("b00"), "{a_text}");
+        let b_text = by_session.get(&pm_new).expect("pm_new notice");
+        assert!(
+            b_text.contains("1 transition(s) across 1 run(s): b00"),
+            "{b_text}"
+        );
+        assert!(a_ids.iter().all(|id| !b_text.contains(id)), "{b_text}");
+
+        drop(db);
+        if let Some(dir) = dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_run_transitions_preserve_exact_per_recipient_count() {
+        let (db, project_id, pm_a) = db_with_pm("notice-counts");
+        let dir = db.data_dir().map(std::path::Path::to_path_buf);
+        let (pm_old, pm_new) = two_pms(&db, &project_id, pm_a);
+        set_pm_work_tasks_flag(&db, true);
+
+        seed_parent_work_runs(
+            &db,
+            &project_id,
+            &pm_old,
+            "plan-a",
+            &[("r-a", Some("r-a")), ("r-a2", Some("r-a2"))],
+        );
+        seed_parent_work_runs(
+            &db,
+            &project_id,
+            &pm_new,
+            "plan-b",
+            &[("r-b", Some("r-b")), ("r-b2", Some("r-b2"))],
+        );
+
+        let now = Instant::now();
+        let mut coalescer = super::super::wake_coalesce::WakeCoalescer::new(WakeCoalesceConfig {
+            window: Duration::from_secs(30),
+            ..WakeCoalesceConfig::default()
+        });
+        for (run_id, from_state, to_state) in [
+            ("r-a", Some("a"), "b"),
+            ("r-b", Some("x"), "y"),
+            ("r-a", Some("b"), "c"),
+        ] {
+            coalescer.submit(CoalesceRequest {
+                project_id: project_id.clone(),
+                provenance: CoalesceProvenance::TransitionNotice,
+                event: Some(TransitionEvent {
+                    run_id: run_id.to_string(),
+                    from_state: from_state.map(str::to_string),
+                    to_state: to_state.to_string(),
+                    detail: to_state.to_string(),
+                    observed_at: now,
+                }),
+                user_message_id: None,
+                received_at: now,
+            });
+        }
+        let wakes = coalescer.flush_all();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].event_count, 3);
+        assert_eq!(wakes[0].run_event_counts.get("r-a"), Some(&2));
+        assert_eq!(wakes[0].run_event_counts.get("r-b"), Some(&1));
+
+        let port = RecordingPort::new(pm_new.clone());
+        let delivered = deliver_transition_notices(&port, &db, wakes).await;
+        assert_eq!(delivered, 2);
+        let by_session: BTreeMap<String, String> = port
+            .deliveries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(sid, _, _, text)| (sid.clone(), text.clone()))
+            .collect();
+        let a_text = by_session.get(&pm_old).expect("pm_old notice");
+        assert!(
+            a_text.contains("2 transition(s) across 1 run(s): r-a(b->c)"),
+            "{a_text}"
+        );
+        let b_text = by_session.get(&pm_new).expect("pm_new notice");
+        assert!(
+            b_text.contains("1 transition(s) across 1 run(s): r-b(x->y)"),
+            "{b_text}"
+        );
 
         drop(db);
         if let Some(dir) = dir {
