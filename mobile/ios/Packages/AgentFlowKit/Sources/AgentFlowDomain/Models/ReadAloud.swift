@@ -101,10 +101,11 @@ public enum ReadAloudText {
                 }
                 continue
             }
-            if isIndentedCodeLine(line) {
-                continue
-            }
-            if let opened = consumeInlineFences(line, opening: &fence) {
+            let strippedForFence = stripBlockquotePrefix(line)
+            if let opened = consumeInlineFences(strippedForFence, opening: &fence) {
+                if fence == nil && isIndentedCodeLine(line) {
+                    continue
+                }
                 kept.append(opened)
             }
         }
@@ -113,21 +114,23 @@ public enum ReadAloudText {
             .replacingOccurrences(of: #"(?is)<pre\b[^>]*>[\s\S]*?(?:</pre>|\z)"#, with: " ", options: .regularExpression)
     }
 
+    private static func stripBlockquotePrefix(_ line: String) -> String {
+        line.replacingOccurrences(of: #"^\s*(?:>\s*)+"#, with: "", options: .regularExpression)
+    }
+
     private static func isClosingFence(_ line: String, char: Character, count: Int) -> Bool {
-        var idx = line.startIndex
-        var leadingSpaces = 0
-        while idx < line.endIndex, line[idx] == " ", leadingSpaces < 4 {
-            leadingSpaces += 1
-            idx = line.index(after: idx)
+        let stripped = stripBlockquotePrefix(line)
+        var idx = stripped.startIndex
+        while idx < stripped.endIndex, stripped[idx] == " " || stripped[idx] == "\t" {
+            idx = stripped.index(after: idx)
         }
-        guard leadingSpaces < 4 else { return false }
         var run = 0
-        while idx < line.endIndex, line[idx] == char {
+        while idx < stripped.endIndex, stripped[idx] == char {
             run += 1
-            idx = line.index(after: idx)
+            idx = stripped.index(after: idx)
         }
         guard run >= count else { return false }
-        return line[idx...].allSatisfy { $0 == " " || $0 == "\t" || $0 == "\r" }
+        return stripped[idx...].allSatisfy { $0 == " " || $0 == "\t" || $0 == "\r" }
     }
 
     private static func consumeInlineFences(_ line: String, opening: inout (char: Character, count: Int)?) -> String? {

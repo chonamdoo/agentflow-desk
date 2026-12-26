@@ -157,6 +157,12 @@ final class ReadAloudPolicyTests: XCTestCase {
 
         let inlineFence = "앞이에요. ```val secret = 1``` 뒤예요."
         XCTAssertEqual(ReadAloudText.spoken(inlineFence), "앞이에요. 뒤예요.")
+
+        let numberedIndentedFence = "1. 예시예요.\n    ```swift\n    let secret = 1\n    ```\n뒤예요."
+        XCTAssertEqual(ReadAloudText.spoken(numberedIndentedFence), "예시예요. 뒤예요.")
+
+        let blockquoteFence = "> 앞이에요.\n> ```\n> rm -rf /\n> ```\n> 뒤예요."
+        XCTAssertEqual(ReadAloudText.spoken(blockquoteFence), "앞이에요. 뒤예요.")
     }
 
     func testAnswersLoadedAfterReconnectResyncAreNotRead() {
@@ -169,5 +175,12 @@ final class ReadAloudPolicyTests: XCTestCase {
         XCTAssertEqual(coalesced.next(loaded: true, loads: 2, resync: 1, answers: [old, new]), [])
         XCTAssertEqual(coalesced.next(loaded: true, loads: 3, resync: 1, answers: [old, new, next]), [])
         XCTAssertEqual(coalesced.next(loaded: true, loads: 4, resync: 1, answers: [old, new, next, SpokenAnswer(id: "a4", markdown: "넷째 답")]), [SpokenAnswer(id: "a4", markdown: "넷째 답")])
+
+        var staleDuringResync = opened([old])
+        XCTAssertEqual(staleDuringResync.next(loaded: true, loads: 1, stopped: true, resync: 1, answers: [old]), [])
+        XCTAssertEqual(staleDuringResync.next(loaded: true, loads: 2, stopped: true, resync: 1, answers: [old]), [])
+        XCTAssertEqual(staleDuringResync.next(loaded: true, loads: 2, stopped: false, resync: 1, answers: [old]), [])
+        XCTAssertEqual(staleDuringResync.next(loaded: true, loads: 3, stopped: false, resync: 1, answers: [old, new]), [])
+        XCTAssertEqual(staleDuringResync.next(loaded: true, loads: 4, stopped: false, resync: 1, answers: [old, new, next]), [next])
     }
 }

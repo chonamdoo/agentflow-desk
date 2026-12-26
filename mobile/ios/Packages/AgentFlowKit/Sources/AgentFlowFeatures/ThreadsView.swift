@@ -657,6 +657,7 @@ public struct BotLiveRunView: View {
     @State private var attachmentError: String?
     @State private var choosingMaterial = false
     @State private var diagnosticsExpanded = false
+    @State private var resyncRefreshTriggeredRevision = 0
     @State private var runStartedAt: Date?
     @State private var lastEventAt: Date?
     @State private var finishedElapsedSeconds: Double = 0
@@ -1518,13 +1519,17 @@ public struct BotLiveRunView: View {
         }
         .modifier(ReadFinishedAnswers(moment: .bot(
             hostId: hostId, botId: botId, conversationId: activeConversationId, messages: chatMessages,
-            loads: chatLoads, stopped: isConversationStopInProgress, resync: state.botResyncRevision
+            loads: chatLoads,
+            stopped: isConversationStopInProgress || state.botResyncRevision > resyncRefreshTriggeredRevision,
+            resync: state.botResyncRevision
         )))
         .task(id: state.botChatRevision) {
             guard state.botChatRevision > 0 else { return }
             try? await Task.sleep(for: .milliseconds(80))
             guard !Task.isCancelled else { return }
+            let pendingResync = state.botResyncRevision
             onRefreshMessages?()
+            resyncRefreshTriggeredRevision = pendingResync
         }
         .task(id: "\(botId)-\(scenePhase == .active)-\(BotChatPollPolicy.activeMessageIds(in: chatMessages).joined(separator: ","))") {
             let activeIds = BotChatPollPolicy.activeMessageIds(in: chatMessages)
