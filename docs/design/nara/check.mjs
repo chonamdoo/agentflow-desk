@@ -555,11 +555,20 @@ const uxPatterns = async ([device, width, height, light]) => {
 
       const waiting = () => $$(".wq").length;
       show("대기 말 3버튼", { ls }); const words = S.wq.J05[0].raw;
-      expect($$(".wqa .lk").map(e => e.textContent).join() === "지금 반영,끝난 뒤,취소", "대기 말 버튼이 다름");
+      expect($$(".wqa .lk").map(e => e.textContent).join() === "지금 보내기,끝난 뒤,취소", "대기 말 버튼이 다름");
+      expect($$(".wq")[0].innerText.includes("지금 보내면 하던 답을 멈춰요") && $$('[data-a="wqn:0"]')[0].getAttribute("aria-describedby") === $$(".wqd")[0].id, "하던 답이 멈춘다는 말이 없음");
       const [bubble, tray] = [$$(".wq .me")[0].getBoundingClientRect(), $$(".wqa")[0].getBoundingClientRect()];
       expect(tray.top >= bubble.bottom && tray.top - bubble.bottom <= 12, `말과 버튼 사이 ${tray.top - bubble.bottom}`);
       click('[data-a="wqh:0"]'); look("끝난 뒤"); expect($$('.wqa [aria-pressed="true"]').length === 1 && waiting() === 1, "끝난 뒤가 안 골라짐");
-      click('[data-a="wqn:0"]'); look("지금 반영"); expect(!waiting() && $$(".log").some(e => e.innerText.includes("하던 일에 바로 반영했어요")), "지금 반영이 안 됨");
+      click('[data-a="wqn:0"]'); look("지금 보내기");
+      expect(!waiting() && $$(".log")[0].innerText.includes("하던 답을 멈추고 보냈어요"), "지금 보내기가 안 됨");
+      const [halted, started] = [$$(".log .run.stop"), $$(".log .ld.run").map(e => e.closest(".rl0"))];
+      expect(halted.length === 1 && halted[0].innerText.includes("멈춤") && !halted[0].querySelector(".spin"), "하던 답이 안 멈춤");
+      expect(started.length === 1 && started[0].innerText.includes("보낸 말에 답하는 중") && started[0].getBoundingClientRect().top > halted[0]?.getBoundingClientRect().bottom, "보낸 말의 답이 다음 턴으로 시작되지 않음");
+      const note = document.createRange();
+      note.selectNodeContents($$(".log > .wqd")[0]);
+      const shift = $$(".log > .me").at(-1).getBoundingClientRect().right - note.getBoundingClientRect().right;
+      expect(Math.abs(shift) <= 1, `보낸 말과 설명의 오른쪽 끝이 다름 ${shift}`);
       show("대기 말 3버튼", { ls }); click('[data-a="wqx:0"]'); expect(!waiting() && document.querySelector("#msg").value === words, "취소하면 쓴 글이 사라짐");
       show("대기 말 3버튼", { ls, wq: {}, wqo: null }); document.querySelector("#msg").value = "하나"; HD.send(); draw(); document.querySelector("#msg").value = "둘"; HD.send(); draw(); look("말 둘");
       expect(waiting() === 1 && $$(".wq")[0].innerText.includes("둘") && $$(".qd")[0].innerText.includes("기다리는 말 3"), "앞의 말이 접히지 않음");

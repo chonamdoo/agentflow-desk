@@ -9,7 +9,7 @@
 | [parts.js](parts.js), [kit.js](kit.js), [states.js](states.js) | 부품을 그리는 코드 |
 | [screens.js](screens.js)와 `screens-2.js`~`screens-4.js` | 화면 |
 | [host.js](host.js) | 컴퓨터 자원 부족 알림과 실행 중인 서버. 예시 값은 계약 필드 그대로 |
-| [ux.js](ux.js) | 대기 말, 목록 거르기, 카드 덱, 턴 요약과 파일 묶음. 검토 중인 새 모양 |
+| [ux.js](ux.js) | 대기 말, 목록 거르기, 카드 덱, 턴 요약과 파일 묶음 |
 | [situations.js](situations.js), [scenarios.js](scenarios.js) | 그 일이 생겼을 때만 나오는 화면, 끝까지 따라가는 시나리오 |
 | [phone-lock.js](phone-lock.js) | 휴대폰에서 보기만 되는 곳 |
 | [ui.css](ui.css) | 모양 |
@@ -129,9 +129,9 @@ servers: [{ port, host, url, label, source: "agent" | "project" | "host", projec
 
 시안 위쪽의 `오른쪽 목록`(휴대폰은 `개요 시트`)에서 CPU 과부하, 메모리 압박, 디스크 부족, 서버 많음 + Pixel 10, 서버 많음 + iPhone 17, 서버 없음을 바로 봅니다. 기기와 다크·라이트를 바꿔도 그 상태가 남습니다. 휴대폰으로 바꾸면 입력창 위 카드 덱의 맨 앞에 알림이 보이고, 카드를 누르면 시트가 열립니다.
 
-## 새 모양 여섯 가지 (검토 중)
+## 새 모양 여섯 가지
 
-아직 승인 전인 미리 보기입니다. 새 부품은 없고, 공통 부품 21개의 모양만 늘렸습니다. 시안 위쪽의 `새 모양`에서 `대기 말 3버튼`, `결과 파일과 실행 가드`, `목록 거르기`, `카드 덱 접음`, `카드 덱 펼침`, `가로폰`을 다섯 기기와 다크·라이트로 봅니다. 색은 모두 무채색입니다.
+새 부품은 없고, 공통 부품 21개의 모양만 늘렸습니다. 시안 위쪽의 `새 모양`에서 `대기 말 3버튼`, `결과 파일과 실행 가드`, `목록 거르기`, `카드 덱 접음`, `카드 덱 펼침`, `가로폰`을 다섯 기기와 다크·라이트로 봅니다. 색은 모두 무채색입니다.
 
 ### 답하는 중에 보낸 말
 
@@ -139,11 +139,12 @@ servers: [{ port, host, url, label, source: "agent" | "project" | "host", projec
 
 | 버튼 | 하는 일 | 서버 |
 | --- | --- | --- |
-| `지금 반영` | 하던 일에 바로 넣음 | 계약에 있는 길은 `POST /api/sessions/:id/queue/:messageId/send-now`. 이 길은 도는 턴을 멈추고 이 말을 다음 턴으로 보냄 |
+| `지금 보내기` | 도는 턴을 멈추고 이 말을 바로 다음 턴으로 보냄 | `POST /api/sessions/:id/queue/:messageId/send-now` |
 | `끝난 뒤` | 줄에 그대로 둠 | 보낼 요청 없음. 앞 턴이 끝나면 차례로 나감 |
 | `취소` | 줄에서 빼고 쓴 글을 입력창에 돌려놓음 | `DELETE /api/sessions/:id/queue/:messageId` |
 
-- 이미 줄에 선 말을 턴을 멈추지 않고 넣는 규칙은 계약에서 찾지 못했습니다(`[미확인]`). 앱을 만들기 전에 `지금 반영`이 턴을 멈추는지부터 정합니다.
+- 하던 답이 멈추므로 버튼 아래에 `지금 보내면 하던 답을 멈춰요`를 늘 적습니다. 보낸 뒤에는 하던 줄을 `멈춤`으로 바꾸고, 보낸 말 아래에 새 답을 시작합니다.
+- `지금 보내기`는 어느 프로바이더든 같고, 기다리는 나머지 말은 순서를 지킵니다. 이미 나갔거나 지운 말은 서버가 `409 already_sent`로 알립니다([CONTRACTS.md](../../../design/SPEC/CONTRACTS.md) §7.4의 줄 선 말).
 - 서버와 연결이 끊기면 버튼 셋을 잠그고 말은 그대로 둡니다. 휴대폰에서 막힌 말은 서버의 `403`을 따릅니다.
 
 ### 목록 거르기
@@ -158,7 +159,9 @@ servers: [{ port, host, url, label, source: "agent" | "project" | "host", projec
 
 끝난 턴은 `완료 · 도구 3회`와 `23초 · 4단계`를 한 줄로 접고, 누르면 단계마다 걸린 시간을 폅니다. 한 턴에 만든 파일은 `파일 2개 만듦`처럼 한 상자에 묶습니다.
 
-`.sh`, `.app`, `.command`처럼 실행할 수 있는 파일은 눌러도 바로 열거나 실행하지 않습니다. 알럿으로 이유를 적고, 컴퓨터에는 `Finder에서 보기`, 휴대폰에는 `내용 보기`를 둡니다. 시안은 파일 이름 끝으로 판단합니다. 앱은 이름이 아니라 서버 값으로 판단해야 하는데, 그 값은 계약에서 찾지 못했습니다(`[미확인]`). 계약에 넣은 뒤에 앱을 만듭니다.
+`.sh`, `.app`, `.command`처럼 실행할 수 있는 파일은 눌러도 바로 열거나 실행하지 않습니다. 알럿으로 이유를 적고, 컴퓨터에는 `Finder에서 보기`, 휴대폰에는 `내용 보기`를 둡니다.
+
+실행 파일인지는 1차로 확장자를 보고 막고, 서버가 `isExecutable` 메타를 함께 주도록 계약을 넓힐 예정입니다(아직 `CONTRACTS.md`에 없음).
 
 ### 끝 흐림과 가로로 든 휴대폰
 
@@ -194,7 +197,7 @@ Mac 앱의 왼쪽 목록 맨 윗줄은 높이 40이고, 창 위에서 6 아래�
 
 - 시안의 값은 [ui.css](ui.css)에 있습니다. 앱을 바꿀 때는 [design/tokens](../../../design/tokens)를 먼저 바꾸고 앱은 토큰만 씁니다([ADR-0008](../../adr/0008-design-system-ssot-and-shared-components.md)).
 - 계약 문장은 정했고 아직 만들지 않은 것: 끊은 휴대폰이 보낸 말 멈춰 두기([#3192](https://github.com/chonamdoo/agentflow-desk/issues/3192)), 직접 확인한 결과 저장([#3223](https://github.com/chonamdoo/agentflow-desk/issues/3223)), AI가 만든 결과물을 대화에 묶기([#3224](https://github.com/chonamdoo/agentflow-desk/issues/3224)), 서버가 꺼진 뒤 남은 AI 확인하기([#3258](https://github.com/chonamdoo/agentflow-desk/issues/3258)), 지난 시도 보기([#3289](https://github.com/chonamdoo/agentflow-desk/issues/3289)), AI 카드(A2UI)를 자유롭게 짜 맞추기([#3226](https://github.com/chonamdoo/agentflow-desk/issues/3226)). 서버가 들어간 뒤에 앱을 만듭니다.
-- 계약 문장부터 넣어야 하는 것: `GET /api/host/status`의 `hostResources`와 `servers`, `host.resources.changed` 이벤트, 휴대폰에 보낼 서버를 거르는 규칙, 실행할 수 있는 파일인지 알리는 값.
+- 계약 문장부터 넣어야 하는 것: `GET /api/host/status`의 `hostResources`와 `servers`, `host.resources.changed` 이벤트, 휴대폰에 보낼 서버를 거르는 규칙, 실행할 수 있는 파일인지 알리는 `isExecutable`.
 - 계약 문장을 정하는 중: 사이드 챗에서 본 대화로 전하기([#3296](https://github.com/chonamdoo/agentflow-desk/issues/3296)).
 - 사람이 써 보는 테스트는 하지 않았습니다.
 

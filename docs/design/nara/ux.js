@@ -7,9 +7,11 @@ const cmk=(k,n)=>n?`<em class="n1">${n}</em>`:cst(k,'run')?SPN:cst(k,'new')?'<i 
 
 const WQO=['글자 크기도 봐 줘','끝나면 PR 만들어 줘'],wqM=()=>S.wq?.[S.job]||[]
 const WQL=()=>[...(S.wqo===0?[]:WQO),...wqM().slice(0,-1).map(x=>x.t)]
-const wqB=(x,n)=>sh('msg','대기 말',`<p class="me">${x.t}</p><div class="wqa"><span role="status">${x.h?'답이 끝나면 보내요':'대기 중'}</span>${LK('wqn:'+n,'지금 반영')}<button class="lk" data-a="wqh:${n}" aria-pressed="${!!x.h}">끝난 뒤</button>${LK('wqx:'+n,'취소')}</div>`,'wq')
+const wqB=(x,n)=>sh('msg','대기 말',`<p class="me">${x.t}</p><div class="wqa"><span role="status">${x.h?'답이 끝나면 보내요':'대기 중'}</span><button class="lk" data-a="wqn:${n}" aria-describedby="wqd${n}">지금 보내기</button><button class="lk" data-a="wqh:${n}" aria-pressed="${!!x.h}">끝난 뒤</button>${LK('wqx:'+n,'취소')}</div><p class="wqd" id="wqd${n}">지금 보내면 하던 답을 멈춰요</p>`,'wq')
 const wqS=()=>{const L=wqM();return busy()?L.slice(-1).map(x=>wqB(x,L.length-1)).join(''):L.map(x=>C.me(x.t)).join('')}
-const sdS=()=>(S.said[S.job]||[]).map(x=>x.t?C.me(x.t)+sh('msg','작은 글','하던 일에 바로 반영했어요','mefr cap mt1','p'):C.me(x)).join('')
+const snw=()=>(S.said[S.job]||[]).some(x=>x.t&&x.mo===S.mo)
+const stpH=h=>snw()?h.replace(/class="run (run|team going) ([\s\S]*?)<i class="ld run"><i class="spin"[^>]*><\/i><\/i>([\s\S]*?<time class="num">)/g,(_,k,a,b)=>`class="run ${k=='run'?'stop':'team'} ${a}<i class="ld ok">${i('stop',16)}</i>${b}멈춤 · `):h
+const sdS=()=>(S.said[S.job]||[]).map(x=>x.t?C.me(x.t)+sh('msg','작은 글','하던 답을 멈추고 보냈어요','wqd mt1','p'):C.me(x)).join('')+(snw()?C.run(jj().w,'보낸 말에 답하는 중','방금','run'):'')
 const wqT=n=>S.wq[S.job].splice(+n,1)[0]
 
 const turn=(w,n,time,L)=>C.run(w,`완료 · 도구 ${n}회`,time,'done',L.map(x=>`<div class="sh"><span>${x[0]}</span><b class="num">${x[1]}</b></div>`).join(''))
@@ -18,7 +20,7 @@ const fileR=([n,s,ic])=>{const x=EXE.test(n),a=!x?'pan:out':ph()?al('이 파일�
 const fileG=L=>sh('out','파일 묶음',`<div class="ofh">${i('folder',16)}<b>파일 ${L.length}개 만듦</b></div>${L.map(fileR).join('')}${L.some(x=>EXE.test(x[0]))?`<p class="ofn">실행할 수 있는 파일은 앱에서 바로 실행하지 않아요.${ph()?' 컴퓨터에서 확인해 주세요.':''}</p>`:''}`,'ofl')
 
 const TDX={J05:'걸음 수 기록 바로잡기',J06:'고칠 테스트 98개',J17:'막내에게 다시 묻기',J16:'자막 확인'}
-const runT=()=>logH().match(/class="run (?:run|team going)[^>]*>[\s\S]*?<span class="rt">([^<]+)[\s\S]*?<time class="num">([^<]*)/)
+const runT=()=>(stpH(logH())+sdS()).match(/class="run (?:run|team going)[^>]*>[\s\S]*?<span class="rt">([^<]+)[\s\S]*?<time class="num">([^<]*)/)
 const dkL=()=>{const L=[],h=hostR(),k=hkind(h),j=jj();if(S.cd=='off')return L
 if(k){const[t,,n]=HTX[k](h);L.push(['note','자원 부족 한 줄',i('warn',20),t,(k=='disk'?n.slice(0,1):n).filter(Boolean).join(' · '),'sheet:pan'])}
 if(S.cd||nd())return L
