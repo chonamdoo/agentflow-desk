@@ -173,6 +173,27 @@ const AUTH_LOSS_FORBIDDEN_CODES = new Set([
   "token_revoked",
 ]);
 
+const MOBILE_DEVICE_REFUSAL = "This endpoint is not permitted for this mobile session.";
+
+const READONLY_ONLY_API_PATH =
+  /^\/api\/(?:sessions(?:$|\/)|projects\/empty$|inbox\/dismiss$|bots(?:\/|$)|schedules\/parse$)/;
+
+const CLOSED_DEVICE_API_PATH =
+  /^\/api\/(?:bots\/(?:import|packs|templates|backups)(?:\/|$)|sessions\/[^/]+\/agent-config\/loaded(?:\/|$))/;
+
+function isReadonlyMobileForbiddenResponse(
+  apiPath: string,
+  errCode: string | undefined,
+  errMessage: string | undefined,
+): boolean {
+  if (errCode === "readonly_forbidden" || errCode === "readonly_scope") return true;
+  if (errCode !== "forbidden" || errMessage !== MOBILE_DEVICE_REFUSAL) return false;
+  const normalized = apiPath.startsWith("/") ? apiPath : `/${apiPath}`;
+  const fullPath = normalized.startsWith("/api/") ? normalized : `/api${normalized}`;
+  const pathname = new URL(fullPath, "http://127.0.0.1").pathname;
+  return READONLY_ONLY_API_PATH.test(pathname) && !CLOSED_DEVICE_API_PATH.test(pathname);
+}
+
 export function normalizeConnectionId(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
@@ -302,23 +323,20 @@ export function createFetcher(
           : undefined;
       const conflictBody = res.status === 409 && payload !== null ? payload : undefined;
       const errCode = typeof payload?.error === "string" ? payload.error : payload?.error?.code;
-      if (
-        res.status === 403 &&
-        epoch === getComposerDraftAuthEpoch() &&
-        errCode !== undefined &&
-        AUTH_LOSS_FORBIDDEN_CODES.has(errCode)
-      ) {
-        if (errCode === "readonly_forbidden") {
-          useConnectionStore.getState().setViewOnly(sentInPeriod);
-        }
-        fetcherOpts.onAuthLoss?.(403);
-      }
       const errMessage =
         typeof payload?.error === "string"
           ? payload.error === "feature_disabled" && payload.feature
             ? `Feature "${payload.feature}" is disabled`
             : payload.error
           : payload?.error?.message;
+      if (res.status === 403 && epoch === getComposerDraftAuthEpoch()) {
+        if (isReadonlyMobileForbiddenResponse(path, errCode, errMessage)) {
+          useConnectionStore.getState().setViewOnly(sentInPeriod);
+        }
+        if (errCode !== undefined && AUTH_LOSS_FORBIDDEN_CODES.has(errCode)) {
+          fetcherOpts.onAuthLoss?.(403);
+        }
+      }
       const hasAfResult =
         (typeof payload?.code === "number" || payload?.code === null) &&
         typeof payload.timedOut === "boolean";

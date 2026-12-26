@@ -305,4 +305,69 @@ describe("view-only device", () => {
     await expect(http.raw("POST", "/sessions/s-1/archive")).rejects.toThrow("origin denied");
     expect(useConnectionStore.getState().viewOnly).toBe(false);
   });
+
+  it("latches viewOnly on real-server readonly_scope and whitelisted 403 forbidden mobile refusals", async () => {
+    const onAuthLoss = vi.fn();
+    useConnectionStore.getState().setSocket("open");
+    const http = createFetcher("http://127.0.0.1:4318", { onAuthLoss });
+
+    for (const [path, code, message] of [
+      ["/sessions/s-1/archive", "forbidden", DEVICE],
+      ["/projects/empty", "forbidden", DEVICE],
+      ["/inbox/dismiss", "forbidden", DEVICE],
+      ["/sessions/s-1/messages", "forbidden", DEVICE],
+      [
+        "/projects/p-1/starter-issues/1/revalidate?forSend=true",
+        "readonly_scope",
+        "Read-only sessions cannot start or send a new conversation.",
+      ],
+    ] as const) {
+      useConnectionStore.setState({ viewOnly: false });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ error: { code, message } }), {
+              status: 403,
+              headers: { "content-type": "application/json" },
+            }),
+        ),
+      );
+      await expect(http.raw("POST", path)).rejects.toThrow(message);
+      expect(useConnectionStore.getState().viewOnly, path).toBe(true);
+    }
+    expect(onAuthLoss).not.toHaveBeenCalled();
+  });
+
+  it("does not latch viewOnly on owner-only, closed, or non-mobile 403 forbidden responses", async () => {
+    const onAuthLoss = vi.fn();
+    useConnectionStore.getState().setSocket("open");
+    const http = createFetcher("http://127.0.0.1:4318", { onAuthLoss });
+
+    for (const [path, message] of [
+      ["/settings", DEVICE],
+      ["/network/devices", DEVICE],
+      ["/providers/claude/update", DEVICE],
+      ["/sessions/s-1/agent-config/loaded", DEVICE],
+      ["/bots/packs/preview", DEVICE],
+      ["/sessions/../settings", DEVICE],
+      ["/sessions/s-1/archive", "Local owner only."],
+      ["/projects/empty", "This endpoint is not permitted for a project-scoped mobile session."],
+    ] as const) {
+      useConnectionStore.setState({ viewOnly: false });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ error: { code: "forbidden", message } }), {
+              status: 403,
+              headers: { "content-type": "application/json" },
+            }),
+        ),
+      );
+      await expect(http.raw("POST", path)).rejects.toThrow(message);
+      expect(useConnectionStore.getState().viewOnly, `${path}: ${message}`).toBe(false);
+    }
+    expect(onAuthLoss).not.toHaveBeenCalled();
+  });
 });
