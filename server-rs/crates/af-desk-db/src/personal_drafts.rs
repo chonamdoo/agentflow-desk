@@ -22,7 +22,6 @@ impl DeskDb {
 
     pub fn reserve_personal_draft(
         &self,
-
         scope: &DraftScope,
         client_id: &str,
         input_mac: Option<&str>,
@@ -41,7 +40,6 @@ impl DeskDb {
 
     pub fn finish_personal_draft(
         &self,
-
         job: &DraftJob,
         outcome: DraftCompletion,
         at: i64,
@@ -70,7 +68,6 @@ impl DeskDb {
 
     pub fn purge_personal_draft_session(
         &self,
-
         account: &str,
         session: &str,
     ) -> Result<(), crate::DbError> {
@@ -96,7 +93,6 @@ impl DeskDb {
 
     pub fn reserve_personal_style(
         &self,
-
         scope: &DraftScope,
         id: &str,
         at: i64,
@@ -113,7 +109,6 @@ impl DeskDb {
 
     pub fn read_personal_style(
         &self,
-
         scope: &DraftScope,
         id: &str,
         at: i64,
@@ -123,7 +118,6 @@ impl DeskDb {
 
     pub fn personal_style_pending(
         &self,
-
         job: &DraftJob,
         generation: &str,
         at: i64,
@@ -138,7 +132,6 @@ impl DeskDb {
 
     pub fn finish_personal_style(
         &self,
-
         job: &DraftJob,
         generation: &str,
         completion: DraftCompletion,

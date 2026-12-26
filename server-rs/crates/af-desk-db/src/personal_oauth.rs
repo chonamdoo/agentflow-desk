@@ -17,6 +17,7 @@ impl DeskDb {
         AccessDb(&self.handle).google_source(owner, connector, kind)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn link_personal_google(
         &self,
         owner: &Owner,

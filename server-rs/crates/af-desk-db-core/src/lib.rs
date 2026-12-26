@@ -16,9 +16,9 @@ pub use handle::{
     ensure_bot_exec_host_local_ready_on_conn, estop_epoch_on_conn, get_project_on_conn, has_table,
     inspect_text_clean, is_bot_conversation_unavailable_on_conn, is_estop_on_conn,
     is_known_provider_id, is_skill_script_action, new_uuid, normalize_provider_id,
-    normalize_started_by_value, now_iso, now_millis, resolve_default_bot_conversation_id_on_conn,
-    row_to_project, sha256_lower_hex, stored_provider_preference_on_conn, table_columns,
-    table_exists_on_conn, with_write_tx,
+    normalize_started_by_value, now_iso, now_millis, parse_json_opt,
+    resolve_default_bot_conversation_id_on_conn, row_to_project, sha256_lower_hex,
+    stored_provider_preference_on_conn, table_columns, table_exists_on_conn, with_write_tx,
 };
 pub use models::*;
 pub use qa::{

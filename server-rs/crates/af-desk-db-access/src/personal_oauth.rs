@@ -140,6 +140,7 @@ impl crate::AccessDb<'_> {
         self.with_write_tx(|tx| source_kind(tx, owner, connector, kind))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn link_personal_google(
         &self,
         owner: &Owner,

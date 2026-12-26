@@ -597,12 +597,14 @@ const DYNAMIC_EVENT_SITES: &[(&str, &str)] = &[
     ("af-desk-db/src/bot_browser_db.rs", "event_type"),
     ("af-desk-db/src/bot_capability_switches.rs", "event"),
     ("af-desk-db/src/bot_workflows.rs", "ev_n"),
-    ("af-desk-db/src/channel_tickets.rs", "event_type"),
-    ("af-desk-db/src/connectors.rs", "event_kind"),
+    ("af-desk-db-access/src/channel_tickets.rs", "event_type"),
+    ("af-desk-db-access/src/connectors.rs", "event_kind"),
     (
-        "af-desk-db/src/personal_connections/actions.rs",
+        "af-desk-db-access/src/personal_connections/actions.rs",
         "&format!(\"personal_action.{}\", entry.event_kind)",
     ),
+    ("af-desk-db-core/src/handle.rs", "event_type"),
+    ("af-desk-db-core/src/handle.rs", "event_type"),
     ("af-desk-db/src/workflow_routine_webhook.rs", "event_name"),
     ("af-desk-db/src/write.rs", "&etype"),
     ("af-desk-db/src/write.rs", "ev"),
@@ -769,6 +771,25 @@ fn exhaustive_realtime_events_and_frames_declare_project_scope_policy() {
     let crates = repo_root().join("server-rs/crates");
     let mut files = Vec::new();
     collect_rs_files(&crates.join("af-desk-db/src"), &mut files);
+    if let Ok(entries) = fs::read_dir(&crates) {
+        let mut sibling_dirs: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("af-desk-db-") {
+                    let src = entry.path().join("src");
+                    if src.is_dir() {
+                        return Some(src);
+                    }
+                }
+                None
+            })
+            .collect();
+        sibling_dirs.sort();
+        for dir in sibling_dirs {
+            collect_rs_files(&dir, &mut files);
+        }
+    }
     collect_rs_files(&crates.join("af-desk-server/src"), &mut files);
     files.retain(|file| !file.ends_with("tests.rs"));
     files.sort();

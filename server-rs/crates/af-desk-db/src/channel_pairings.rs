@@ -30,6 +30,7 @@ impl DeskDb {
         AccessDb(&self.handle).revoke_channel_pairing(id)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn verify_channel_pairing_token_hash(
         &self,
         token_hash: &str,

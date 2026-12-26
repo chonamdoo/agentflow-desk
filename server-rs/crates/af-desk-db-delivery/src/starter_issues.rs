@@ -1135,17 +1135,17 @@ fn build_starter_item(
     }
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub fn parse_valid_host_for_test(raw: &str) -> Option<String> {
     parse_valid_host(raw)
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub fn parse_issue_url_for_test(raw: &str) -> Option<(String, String, i64)> {
     parse_issue_url(raw).map(|p| (p.host, p.repo, p.number))
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub fn load_latest_turn_by_linked_session_for_test(
     conn: &Connection,
     project_id: &str,
@@ -1169,7 +1169,7 @@ impl crate::DeliveryDb<'_> {
         )
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn list_starter_issues_at(
         &self,
         project_id: &str,
@@ -1326,7 +1326,7 @@ impl crate::DeliveryDb<'_> {
         )
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn revalidate_starter_issue_at(
         &self,
         project_id: &str,

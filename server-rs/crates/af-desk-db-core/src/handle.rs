@@ -102,10 +102,6 @@ impl DbHandle {
         }
         Ok(conn)
     }
-
-    pub fn conn_arc(&self) -> &Arc<Mutex<Connection>> {
-        &self.conn
-    }
 }
 
 pub fn with_write_tx<T>(
@@ -437,7 +433,7 @@ pub fn ensure_bot_exec_host_local_ready_on_conn(
     }
 }
 
-fn parse_json_opt(raw: Option<String>) -> Option<Value> {
+pub fn parse_json_opt(raw: Option<String>) -> Option<Value> {
     raw.and_then(|s| serde_json::from_str(&s).ok())
 }
 
@@ -634,7 +630,7 @@ mod tests {
         }));
         assert!(panic_res.is_err());
         let conn_guard = handle
-            .conn_arc()
+            .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let count: i64 = conn_guard

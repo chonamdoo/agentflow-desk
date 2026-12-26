@@ -1,9 +1,8 @@
 use super::*;
 use crate::personal_connections::{ReadContext, ReadPrincipal, read_permit};
 
-pub use af_desk_db_access::personal_workflow::{
-    Attempt, check_attempt, current, workflow_changed_error as changed,
-};
+pub use af_desk_db_access::personal_workflow::Attempt;
+pub(crate) use af_desk_db_access::personal_workflow::{current, workflow_changed_error as changed};
 
 #[derive(Clone)]
 pub struct WorkflowServer(pub(crate) String);

@@ -6,7 +6,12 @@ use actions::{
     PersonalActionActor, PersonalActionAuditRecord, PersonalActionKind, PersonalActionSummary,
     ProposePersonalActionInput, ReconcileTarget, RejectPersonalActionInput,
 };
-pub use af_desk_db_access::personal_connections::*;
+pub use af_desk_db_access::personal_connections::{
+    ReadContext, ReadPermit, ReadPrincipal, actions, chat, device, reply_drafts,
+};
+pub(crate) use af_desk_db_access::personal_connections::{
+    ensure_schema, read_permit, verify_connector_owner,
+};
 use chat::{Operation, Slot};
 use device::DeviceQueryPermit;
 use reply_drafts::{

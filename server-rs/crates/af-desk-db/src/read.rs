@@ -65,9 +65,7 @@ pub struct RecordedProviderSession {
     pub status: String,
 }
 
-fn parse_json_opt(raw: Option<String>) -> Option<Value> {
-    raw.and_then(|s| serde_json::from_str(&s).ok())
-}
+use af_desk_db_core::parse_json_opt;
 
 fn parse_json_req(raw: String, fallback: Value) -> Value {
     serde_json::from_str(&raw).unwrap_or(fallback)

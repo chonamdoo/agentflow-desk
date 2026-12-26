@@ -538,7 +538,7 @@ pub(crate) fn record_on_conn(
     })
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub fn suggestion_by_id_for_test(
     conn: &Connection,
     suggestion_id: &str,
@@ -546,7 +546,7 @@ pub fn suggestion_by_id_for_test(
     suggestion_by_id_on_conn(conn, suggestion_id)
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub fn recent_successes_for_test(
     conn: &Connection,
     account_id: &str,
@@ -567,7 +567,7 @@ impl crate::AccessDb<'_> {
         Ok(())
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn record_personal_assist_signal(
         &self,
         ready: bool,

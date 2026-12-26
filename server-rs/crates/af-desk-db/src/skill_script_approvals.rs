@@ -10,7 +10,8 @@ use crate::write_bots::{
     insert_bot_approval_on_tx,
 };
 
-pub use af_desk_db_core::{SKILL_SCRIPT_ACTION_PREFIX as ACTION_PREFIX, is_skill_script_action};
+use af_desk_db_core::SKILL_SCRIPT_ACTION_PREFIX as ACTION_PREFIX;
+pub use af_desk_db_core::is_skill_script_action;
 const ACTION_CLASS: &str = "write_scoped";
 const TOOL_NAME: &str = "skill_script";
 const KEPT_UNTIL: &str = "content_or_policy_change";

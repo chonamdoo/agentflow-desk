@@ -1,6 +1,13 @@
 use crate::models::ProjectRecord;
 use crate::post_merge_watch::LimitsWriter;
-pub use af_desk_db_delivery::factory::*;
+pub(crate) use af_desk_db_delivery::factory::ensure_factory_spot_check_schema;
+pub use af_desk_db_delivery::factory::{
+    FACTORY_AUTONOMY_MODES, FactoryInboxNoticeInput, FactoryItemStateRow, FactoryLoopRow,
+    FactoryPassOutcome, FactoryRevertScan, FactoryReviewGateReportInput,
+    SpotCheckFilingReservation, is_factory_autonomy_mode,
+    migrate_legacy_project_autonomy_mode_on_conn, normalize_factory_autonomy_mode,
+};
+use af_desk_db_delivery::factory::{FactoryCostBreakdown, FactorySessionCostSlice};
 use af_factory_core::{InboxKind, ItemEvent, ItemState};
 use af_protocol::factory::SpotCheckVerdict;
 use serde_json::Value;
@@ -185,6 +192,7 @@ impl DeskDb {
         DeliveryDb(&self.handle).upsert_factory_review_gate_report(input)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn list_factory_review_gate_reports(
         &self,
         project_id: &str,

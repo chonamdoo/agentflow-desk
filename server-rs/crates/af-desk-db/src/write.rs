@@ -76,11 +76,13 @@ pub enum CreateQaRequestOutcome {
     SpecMismatch { existing: Value, message: String },
 }
 
+pub(crate) use af_desk_db_core::{
+    QA_ATTEMPT_COLS, get_qa_attempt_on_conn, is_valid_sha256_hex, load_qa_artifacts_grouped,
+    normalize_qa_verdict, row_to_qa_attempt_json, validate_qa_attempt_number, validate_qa_platform,
+};
 pub use af_desk_db_core::{
-    QA_ATTEMPT_COLS, QaArtifactInput, append_event_on_conn, append_serialized_event_on_conn,
-    get_qa_attempt_on_conn, is_valid_qa_commit_sha, is_valid_sha256_hex, load_qa_artifacts_grouped,
-    new_uuid, normalize_qa_verdict, now_iso, now_millis, row_to_qa_attempt_json, sha256_lower_hex,
-    validate_qa_attempt_number, validate_qa_platform, with_write_tx,
+    QaArtifactInput, append_event_on_conn, append_serialized_event_on_conn, is_valid_qa_commit_sha,
+    new_uuid, now_iso, now_millis, sha256_lower_hex, with_write_tx,
 };
 
 pub fn slugify(input: &str) -> String {

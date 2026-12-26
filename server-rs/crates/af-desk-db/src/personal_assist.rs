@@ -11,7 +11,6 @@ impl DeskDb {
     #[cfg(any(test, feature = "test-support"))]
     pub fn record_personal_assist_signal(
         &self,
-
         account_id: &str,
         request_id: &str,
         task_kind: &str,
@@ -31,7 +30,6 @@ impl DeskDb {
 
     pub fn evaluate_and_claim_reply_style(
         &self,
-
         account_id: &str,
         device_id: &str,
         request_id: &str,
@@ -48,7 +46,6 @@ impl DeskDb {
 
     pub fn mark_personal_assist_suggestion_shown(
         &self,
-
         account_id: &str,
         suggestion_id: &str,
         device_id: &str,
@@ -65,7 +62,6 @@ impl DeskDb {
 
     pub fn record_personal_assist_feedback(
         &self,
-
         account_id: &str,
         suggestion_id: &str,
         device_id: &str,
@@ -84,7 +80,6 @@ impl DeskDb {
 
     pub fn opt_in_personal_assist_reply_style(
         &self,
-
         account_id: &str,
         now_ms: i64,
     ) -> Result<FeaturePrefs, crate::DbError> {
@@ -97,7 +92,6 @@ impl DeskDb {
 
     pub fn personal_assist_reply_style_prefs(
         &self,
-
         account_id: &str,
     ) -> Result<FeaturePrefs, crate::DbError> {
         AccessDb(&self.handle)
@@ -106,7 +100,6 @@ impl DeskDb {
 
     pub fn add_personal_style_example(
         &self,
-
         account_id: &str,
         text: &str,
         now_ms: i64,
@@ -121,7 +114,6 @@ impl DeskDb {
 
     pub fn list_personal_style_examples(
         &self,
-
         account_id: &str,
     ) -> Result<Vec<StyleExample>, crate::DbError> {
         AccessDb(&self.handle).list_personal_style_examples(self.personal_assist_ready, account_id)
@@ -129,7 +121,6 @@ impl DeskDb {
 
     pub fn delete_personal_style_example(
         &self,
-
         account_id: &str,
         example_id: &str,
     ) -> Result<(), crate::DbError> {
@@ -142,7 +133,6 @@ impl DeskDb {
 
     pub fn revoke_personal_style(
         &self,
-
         account_id: &str,
         now_ms: i64,
     ) -> Result<usize, crate::DbError> {
@@ -152,7 +142,6 @@ impl DeskDb {
     #[cfg(any(test, feature = "test-support"))]
     pub fn personal_style_prompt_examples(
         &self,
-
         account_id: &str,
     ) -> Result<Option<Vec<String>>, crate::DbError> {
         AccessDb(&self.handle)

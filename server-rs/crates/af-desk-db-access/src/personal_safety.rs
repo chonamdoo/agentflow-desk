@@ -946,12 +946,12 @@ pub(crate) fn without_new_examples<T>(
     without_new_examples_inner(conn, true, true, action)
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub fn duplicate_execution_for_test() -> DbError {
     duplicate_execution()
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub fn without_new_examples_for_test<T>(
     conn: &mut Connection,
     action: impl FnOnce(&mut Transaction<'_>) -> Result<T, DbError>,

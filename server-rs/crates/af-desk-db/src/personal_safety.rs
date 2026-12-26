@@ -1,4 +1,14 @@
-pub use af_desk_db_access::personal_safety::*;
+pub(crate) use af_desk_db_access::personal_safety::disable_feature_state_on_conn;
+pub use af_desk_db_access::personal_safety::{
+    BootFeatureVerdict, PersonalSafetyResolution, PersonalSafetyStop, PersonalViolation,
+    ReleaseEvidence, ResolvedRecoveryEvidence, ResolvedStopEvidence, SafetyAccessVerdict,
+    SafetyPolicyBlock, is_safety_error, observed_violation, reply_style_unavailable,
+};
+#[cfg(test)]
+pub(crate) use af_desk_db_access::personal_safety::{
+    Definition, INSTALLED, STATE, STOPS, duplicate_execution_for_test,
+    without_new_examples_for_test,
+};
 
 use crate::migrate::DeskDb;
 use af_desk_db_access::AccessDb;

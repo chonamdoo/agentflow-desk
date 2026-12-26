@@ -1,4 +1,11 @@
-pub use af_desk_db_delivery::qa_nodes_leases::*;
+pub use af_desk_db_delivery::qa_nodes_leases::{
+    CANONICAL_QA_REASON_CODES, DEFAULT_QA_LEASE_TTL_MS, QA_NODE_ONLINE_WINDOW_SECS,
+    QA_REPORT_ARTIFACT_PREFIX, QA_SUMMARY_JSON_ARTIFACT_ID, normalize_qa_reason_code, now_mono_ms,
+    rearm_qa_leases_on_conn,
+};
+pub(crate) use af_desk_db_delivery::qa_nodes_leases::{
+    is_any_qa_node_online_for_request, sweep_expired_qa_leases_on_conn,
+};
 use serde_json::Value;
 use std::path::Path;
 
