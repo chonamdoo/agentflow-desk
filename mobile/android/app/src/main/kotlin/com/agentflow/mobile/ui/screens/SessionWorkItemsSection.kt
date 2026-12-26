@@ -341,6 +341,15 @@ private fun SessionWorkItemRow(
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         ) {
             MonoTag("r${item.revision}")
+            if (item.pinned) {
+                MonoTag("고정")
+            }
+            if (item.humanProtected) {
+                MonoTag("사용자 보호")
+            }
+            item.lastEditor?.let { actor ->
+                MonoTag("최근 편집:${actor.labelKo}")
+            }
             item.assignee?.takeIf { it.isNotBlank() }?.let { MonoTag("담당:$it") }
             if (item.dependsOn.isNotEmpty()) {
                 MonoTag("의존:${item.dependsOn.joinToString(",")}")

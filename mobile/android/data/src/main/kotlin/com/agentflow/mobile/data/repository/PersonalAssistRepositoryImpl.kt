@@ -42,6 +42,8 @@ import com.agentflow.mobile.domain.repository.SessionExpiry
 import java.io.IOException
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.SerializationException
@@ -114,52 +116,75 @@ class PersonalAssistRepositoryImpl @Inject constructor(
     override suspend fun fetchOverview(): PersonalAssistResult<PersonalAssistOverview> {
         val bound = resolveBoundHost() ?: return PersonalAssistResult.Offline("연결된 호스트가 없습니다.")
         return try {
-            val snapshotResp = api.getSnapshot(bound.binding)
-            if (!isStillBound(bound)) return PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
-            if (snapshotResp.code() == 401) {
-                expiry.expire(bound.profile)
-                return PersonalAssistResult.Forbidden("unauthorized", "기기 세션 인증이 만료되었습니다.")
-            }
-            if (!snapshotResp.isSuccessful) {
-                return mapErrorResponse(snapshotResp)
-            }
-            val snapBody = snapshotResp.body()
-                ?: return PersonalAssistResult.Failure("호스트 상태 응답이 비어 있습니다.")
-            val capabilities = mapCapabilities(snapBody.capabilities)
-            val hostMode = HostMode.fromWire(snapBody.hostMode)
+            coroutineScope {
+                val snapshotDeferred = async { api.getSnapshot(bound.binding) }
+                val statusDeferred = async {
+                    runSuspendCatching {
+                        val statusResp = api.getBotsStatus(bound.binding)
+                        if (statusResp.isSuccessful) statusResp.body()?.estop == true else false
+                    }.getOrDefault(false)
+                }
+                val connectorsDeferred = async {
+                    runSuspendCatching {
+                        val connResp = api.getConnectors(bound.binding)
+                        if (connResp.isSuccessful) connResp.body()?.connectors.orEmpty() else emptyList()
+                    }.getOrDefault(emptyList())
+                }
+                val snapshotResp = snapshotDeferred.await()
+                if (!isStillBound(bound)) {
+                    statusDeferred.cancel()
+                    connectorsDeferred.cancel()
+                    return@coroutineScope PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
+                }
+                if (snapshotResp.code() == 401) {
+                    expiry.expire(bound.profile)
+                    statusDeferred.cancel()
+                    connectorsDeferred.cancel()
+                    return@coroutineScope PersonalAssistResult.Forbidden("unauthorized", "기기 세션 인증이 만료되었습니다.")
+                }
+                if (!snapshotResp.isSuccessful) {
+                    statusDeferred.cancel()
+                    connectorsDeferred.cancel()
+                    return@coroutineScope mapErrorResponse(snapshotResp)
+                }
+                val snapBody = snapshotResp.body() ?: run {
+                    statusDeferred.cancel()
+                    connectorsDeferred.cancel()
+                    return@coroutineScope PersonalAssistResult.Failure("호스트 상태 응답이 비어 있습니다.")
+                }
+                val capabilities = mapCapabilities(snapBody.capabilities)
+                val hostMode = HostMode.fromWire(snapBody.hostMode)
+                val estopActive = statusDeferred.await()
+                if (!isStillBound(bound)) {
+                    connectorsDeferred.cancel()
+                    return@coroutineScope PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
+                }
+                val connectors = connectorsDeferred.await()
+                if (!isStillBound(bound)) {
+                    return@coroutineScope PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
+                }
 
-            val estopActive = runCatching {
-                val statusResp = api.getBotsStatus(bound.binding)
-                if (statusResp.isSuccessful) statusResp.body()?.estop == true else false
-            }.getOrDefault(false)
-            if (!isStillBound(bound)) return PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
-
-            val connectors = runCatching {
-                val connResp = api.getConnectors(bound.binding)
-                if (connResp.isSuccessful) connResp.body()?.connectors.orEmpty() else emptyList()
-            }.getOrDefault(emptyList())
-            if (!isStillBound(bound)) return PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
-
-            val scope = bound.profile.scope
-            val mappedConnections = connectors.map { dto ->
-                mapConnectionStatus(
-                    dto = dto,
-                    scope = scope,
-                    capabilities = capabilities,
-                    estopActive = estopActive,
-                    hostMode = hostMode,
+                val scope = bound.profile.scope
+                val mappedConnections = connectors.map { dto ->
+                    mapConnectionStatus(
+                        dto = dto,
+                        scope = scope,
+                        capabilities = capabilities,
+                        estopActive = estopActive,
+                        hostMode = hostMode,
+                    )
+                }
+                PersonalAssistResult.Success(
+                    PersonalAssistOverview(
+                        capabilities = capabilities,
+                        connections = mappedConnections,
+                        activeScope = scope,
+                        estopActive = estopActive,
+                        hostMode = hostMode,
+                        webHandoffStatus = PersonalAccessPolicy.defaultMobileHandoffStatus(capabilities),
+                    ),
                 )
             }
-            PersonalAssistResult.Success(
-                PersonalAssistOverview(
-                    capabilities = capabilities,
-                    connections = mappedConnections,
-                    activeScope = scope,
-                    estopActive = estopActive,
-                    hostMode = hostMode,
-                    webHandoffStatus = PersonalAccessPolicy.defaultMobileHandoffStatus(capabilities),
-                ),
-            )
         } catch (_: IOException) {
             PersonalAssistResult.Offline("호스트에 연결할 수 없습니다.")
         } catch (_: SerializationException) {

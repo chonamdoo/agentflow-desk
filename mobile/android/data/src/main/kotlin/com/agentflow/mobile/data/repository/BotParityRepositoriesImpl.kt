@@ -32,6 +32,8 @@ import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 
@@ -92,65 +94,74 @@ class BotOperationsRepositoryImpl @Inject constructor(
     private val api: AgentFlowApiService,
 ) : BotOperationsRepository {
 
-    override suspend fun loadBotDetail(botId: String): Result<BotDetailSummary> = runCatching {
+    override suspend fun loadBotDetail(botId: String): Result<BotDetailSummary> = runSuspendCatching {
         hostRepository.requireConnectedHost()
-        val detailRes = api.getBotDetail(botId)
-        if (detailRes.code() == 401) throw UnauthorizedSessionException()
-        val detailBody = detailRes.body()
-        if (!detailRes.isSuccessful || detailBody == null) {
-            val err = parseApiError(detailRes.errorBody()?.string())
-            throw IllegalStateException(
-                err?.message?.takeIf { it.isNotBlank() }
-                    ?: "봇 정보를 불러오지 못했습니다 (HTTP ${detailRes.code()})",
+        coroutineScope {
+            val detailDeferred = async { api.getBotDetail(botId) }
+            val defsDeferred = async { runSuspendCatching { api.getBotWorkflowDefinitions(botId) }.getOrNull() }
+            val runsDeferred = async {
+                runSuspendCatching {
+                    api.getWorkflowRuns(botId = botId, limit = BoundedPaging.clampLimit(20))
+                }.getOrNull()
+            }
+            val integrationsDeferred = async {
+                runSuspendCatching { loadBotIntegrations(botId).getOrNull() }.getOrNull().orEmpty().toImmutableList()
+            }
+            val automationsDeferred = async {
+                runSuspendCatching { loadBotAutomations(botId).getOrNull() }.getOrNull().orEmpty().toImmutableList()
+            }
+
+            val detailRes = detailDeferred.await()
+            if (detailRes.code() == 401) throw UnauthorizedSessionException()
+            val detailBody = detailRes.body()
+            if (!detailRes.isSuccessful || detailBody == null) {
+                val err = parseApiError(detailRes.errorBody()?.string())
+                throw IllegalStateException(
+                    err?.message?.takeIf { it.isNotBlank() }
+                        ?: "봇 정보를 불러오지 못했습니다 (HTTP ${detailRes.code()})",
+                )
+            }
+            val browserCap = DeskMappers.mapBrowserCapability(detailBody.capabilities)
+            val bot = DeskMappers.mapBot(
+                dto = detailBody.bot,
+                fallbackExecutionMode = detailBody.executionMode,
+            ).copy(browserCapability = browserCap)
+            val routines = detailBody.routines.map { DeskMappers.mapBotRoutine(it, botId) }.toImmutableList()
+
+            val rawRuns = runsDeferred.await()?.body()?.workflows.orEmpty()
+            val runStepsDeferreds = rawRuns.map { runDto ->
+                val status = WorkflowRunStatus.fromWire(runDto.status)
+                if (status.requiresOwnerAction) {
+                    async {
+                        val stepsRes = runSuspendCatching { api.getWorkflowRunSteps(runDto.workflowRunId) }.getOrNull()
+                        stepsRes?.body()?.handoffs
+                            ?.map(DeskMappers::mapWorkflowHandoff)
+                            ?.firstOrNull { it.isPending }
+                    }
+                } else {
+                    null
+                }
+            }
+            val namesByWorkflowId = defsDeferred.await()?.body()?.workflows.orEmpty()
+                .associate { it.workflowId to it.name.ifBlank { it.workflowId } }
+            val runs = rawRuns.mapIndexed { index, runDto ->
+                DeskMappers.mapWorkflowRun(
+                    dto = runDto,
+                    namesByWorkflowId = namesByWorkflowId,
+                    pendingHandoff = runStepsDeferreds[index]?.await(),
+                )
+            }.toImmutableList()
+
+            BotDetailSummary(
+                bot = bot,
+                browserCapability = browserCap,
+                routines = routines,
+                workflows = runs,
+                estopActive = detailBody.estopActive,
+                integrations = integrationsDeferred.await(),
+                automations = automationsDeferred.await(),
             )
         }
-        val browserCap = DeskMappers.mapBrowserCapability(detailBody.capabilities)
-        val bot = DeskMappers.mapBot(
-            dto = detailBody.bot,
-            fallbackExecutionMode = detailBody.executionMode,
-        ).copy(browserCapability = browserCap)
-        val routines = detailBody.routines.map { DeskMappers.mapBotRoutine(it, botId) }.toImmutableList()
-
-        val defsRes = runCatching { api.getBotWorkflowDefinitions(botId) }.getOrNull()
-        val namesByWorkflowId = defsRes?.body()?.workflows.orEmpty()
-            .associate { it.workflowId to it.name.ifBlank { it.workflowId } }
-
-        val runsRes = runCatching {
-            api.getWorkflowRuns(botId = botId, limit = BoundedPaging.clampLimit(20))
-        }.getOrNull()
-        val runs = runsRes?.body()?.workflows.orEmpty().map { runDto ->
-            val status = WorkflowRunStatus.fromWire(runDto.status)
-            val pendingHandoff = if (status.requiresOwnerAction) {
-                val stepsRes = runCatching { api.getWorkflowRunSteps(runDto.workflowRunId) }.getOrNull()
-                stepsRes?.body()?.handoffs
-                    ?.map(DeskMappers::mapWorkflowHandoff)
-                    ?.firstOrNull { it.isPending }
-            } else {
-                null
-            }
-            DeskMappers.mapWorkflowRun(
-                dto = runDto,
-                namesByWorkflowId = namesByWorkflowId,
-                pendingHandoff = pendingHandoff,
-            )
-        }.toImmutableList()
-
-        val integrations = runCatching {
-            loadBotIntegrations(botId).getOrNull()
-        }.getOrNull().orEmpty().toImmutableList()
-        val automations = runCatching {
-            loadBotAutomations(botId).getOrNull()
-        }.getOrNull().orEmpty().toImmutableList()
-
-        BotDetailSummary(
-            bot = bot,
-            browserCapability = browserCap,
-            routines = routines,
-            workflows = runs,
-            estopActive = detailBody.estopActive,
-            integrations = integrations,
-            automations = automations,
-        )
     }
 
     override suspend fun toggleBotPaused(botId: String, paused: Boolean): Result<BotSummary> = runCatching {

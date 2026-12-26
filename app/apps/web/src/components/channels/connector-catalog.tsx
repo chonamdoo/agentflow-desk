@@ -135,6 +135,13 @@ export function ConnectorCatalog({
   const [mcpName, setMcpName] = useState("");
   const [mcpProvider, setMcpProvider] = useState<string | null>(null);
   const mcpProviderChoices = useProviderChoices({});
+  const snapshotProviders = useOptionalSnapshotData((s) => s.providers, undefined) ?? [];
+  const sseProviderIds = snapshotProviders
+    .filter((provider) => provider.capabilities?.mcpSse === true)
+    .map((provider) => provider.id);
+  const sseUnsupported = selectedPreset?.transport === "sse" && sseProviderIds.length === 0;
+  const effectiveSseProvider =
+    mcpProvider && sseProviderIds.includes(mcpProvider) ? mcpProvider : (sseProviderIds[0] ?? "");
   const mcpProviderId = mcpProvider ?? mcpProviderChoices.first;
   const [mcpUrl, setMcpUrl] = useState("");
   const [mcpCommand, setMcpCommand] = useState("");
@@ -276,7 +283,14 @@ export function ConnectorCatalog({
       setMcpFormError(copy.mcpFormInvalidUrl);
       return;
     }
-    const effectiveProvider = selectedPreset.transport === "sse" ? "claude" : mcpProviderId;
+    const effectiveProvider =
+      selectedPreset.transport === "sse" ? effectiveSseProvider : mcpProviderId;
+    if (!effectiveProvider) {
+      if (selectedPreset.transport === "sse") {
+        setMcpFormError(copy.mcpFormNoSseProvider);
+      }
+      return;
+    }
     upsertMutation.mutate({
       name: trimmedName,
       provider: effectiveProvider,
@@ -744,18 +758,31 @@ export function ConnectorCatalog({
                   <select
                     id="catalog-mcp-provider"
                     data-testid="catalog-mcp-provider-select"
-                    value={selectedPreset.transport === "sse" ? "claude" : mcpProviderId}
+                    disabled={sseUnsupported}
+                    value={
+                      selectedPreset.transport === "sse" ? effectiveSseProvider : mcpProviderId
+                    }
                     onChange={(e) => setMcpProvider(e.target.value)}
-                    className="h-9 rounded-md border border-line bg-bg px-2.5 text-xs text-fg"
+                    className="h-9 rounded-md border border-line bg-bg px-2.5 text-xs text-fg disabled:opacity-60"
                   >
-                    {(selectedPreset.transport === "sse" ? ["claude"] : mcpProviderChoices.ids).map(
-                      (id) => (
-                        <option key={id} value={id}>
-                          {id}
-                        </option>
-                      ),
-                    )}
+                    {(selectedPreset.transport === "sse"
+                      ? sseProviderIds
+                      : mcpProviderChoices.ids
+                    ).map((id) => (
+                      <option key={id} value={id}>
+                        {id}
+                      </option>
+                    ))}
                   </select>
+                  {sseUnsupported ? (
+                    <p
+                      role="alert"
+                      data-testid="catalog-mcp-sse-unsupported"
+                      className="text-2xs text-[var(--failed)]"
+                    >
+                      {copy.mcpFormNoSseProvider}
+                    </p>
+                  ) : null}
                 </div>
               </div>
 
@@ -812,7 +839,7 @@ export function ConnectorCatalog({
                   type="button"
                   size="sm"
                   data-testid="catalog-mcp-save-btn"
-                  disabled={upsertMutation.isPending}
+                  disabled={upsertMutation.isPending || sseUnsupported}
                   onClick={handleSavePreset}
                 >
                   {copy.mcpFormSaveButton}

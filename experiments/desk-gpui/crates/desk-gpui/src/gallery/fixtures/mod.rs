@@ -31,6 +31,7 @@ pub mod mcp_marketplace;
 pub mod media_preview;
 pub mod mobile_pairing_view;
 pub mod model_picker;
+pub mod nara_chat_inbox;
 pub mod nara_parts;
 pub mod nara_projects_bots_rooms;
 pub mod new_session_modal;

@@ -101,6 +101,127 @@ package struct WorkspaceClient: Sendable {
         }
     }
 
+    package struct CreatedEmptyProject: Sendable, Equatable {
+        package let id: String
+        package let path: String
+
+        package init(id: String, path: String) {
+            self.id = id
+            self.path = path
+        }
+    }
+
+    package static let emptyProjectFallbackMessage = "빈 프로젝트를 만들지 못했어요. 잠시 후 다시 시도해 주세요."
+
+    package static func isProjectFolderExists(_ error: Error) -> Bool {
+        guard case DomainError.serverRefused(let code, _) = error else { return false }
+        return code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "project_folder_exists"
+    }
+
+    package static func emptyProjectErrorMessage(for error: Error) -> String {
+        switch error {
+        case DomainError.serverRefused(let rawCode, let message):
+            let code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            switch code {
+            case "invalid_request":
+                return "입력한 요청 형식이 올바르지 않아요. 프로젝트 이름과 저장 위치를 다시 확인해 주세요."
+            case "invalid_project_name":
+                return "프로젝트 이름을 다시 정해 주세요. 비우거나 점(.)으로 시작하거나 /, \\, .., 줄바꿈을 넣을 수 없고 255바이트까지 쓸 수 있어요."
+            case "project_folder_unavailable":
+                return "이 자리에 폴더를 만들 수 없어요. 홈 폴더와 저장 위치를 확인하거나 다른 폴더를 정해 주세요."
+            case "project_folder_exists":
+                return "같은 이름의 폴더가 이미 있어요. 목록을 다시 읽어 이미 생겼는지 확인해 주세요."
+            case "git_not_found":
+                return "Desk 컴퓨터에 Git이 없어 프로젝트를 만들 수 없어요. Git을 설치한 뒤 다시 시도해 주세요."
+            case "git_init_failed":
+                return "빈 폴더의 Git 저장소를 준비하지 못했어요. 저장 위치 권한과 Git 상태를 확인한 뒤 다시 시도해 주세요."
+            case "project_add_restricted":
+                return "이 기기는 정해진 프로젝트만 쓸 수 있어 새 프로젝트를 만들 수 없어요. 컴퓨터에서 추가해 주세요."
+            case "mobile_readonly", "readonly_forbidden":
+                return "보기 전용으로 연결된 기기에서는 빈 프로젝트를 만들 수 없어요. 권한이 있는 기기에서 다시 시도해 주세요."
+            case "forbidden", "owner_approval_required":
+                return "권한이 없어 빈 프로젝트를 만들 수 없어요. 읽기 전용이 아닌 연결인지 확인해 주세요."
+            case "project_add_failed", "kit_upgrade_blocked":
+                let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? emptyProjectFallbackMessage : trimmed
+            default:
+                return emptyProjectFallbackMessage
+            }
+        case DomainError.transportFailure:
+            return "Desk와 연결이 끊어져 결과를 확인하지 못했어요. 이미 만들어졌을 수 있으니 목록을 확인하거나 다시 시도해 주세요."
+        case DomainError.unauthorized:
+            return "연결 인증이 만료되었어요. 다시 연결한 뒤 시도해 주세요."
+        case DomainError.noActiveProfile:
+            return "연결된 Desk가 없어요. 기기를 먼저 연결해 주세요."
+        default:
+            return emptyProjectFallbackMessage
+        }
+    }
+
+    package func createEmpty(name: String, parentDir: String? = nil) async throws -> CreatedEmptyProject {
+        try await execute(write: true) { context in
+            struct Body: Encodable, Sendable {
+                let name: String
+                let parentDir: String?
+            }
+            struct Receipt: Decodable, Sendable {
+                struct Registration: Decodable, Sendable {
+                    struct Project: Decodable, Sendable {
+                        let id: String
+                        let path: String
+                    }
+                    struct Kit: Decodable, Sendable {
+                        let action: String
+                    }
+                    let project: Project
+                    let kit: Kit?
+                }
+                let code: Int?
+                let stdout: String?
+                let stderr: String?
+                let timedOut: Bool?
+                let error: ApiErrorEnvelope.Detail?
+                let registration: Registration?
+            }
+            let trimmedParent = parentDir?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedParent = trimmedParent?.isEmpty == false ? trimmedParent : nil
+            let receipt: Receipt = try await api.post(
+                baseURL: context.profile.baseURL,
+                path: "/api/projects/empty",
+                body: Body(name: name, parentDir: normalizedParent),
+                bearerToken: context.token
+            )
+            if receipt.timedOut == true {
+                throw DomainError.serverRefused(
+                    code: "project_add_failed",
+                    message: "시간 안에 끝나지 않았어요. 목록을 다시 확인해 주세요."
+                )
+            }
+            guard receipt.code == 0 else {
+                let reason = [receipt.error?.message, receipt.stderr, receipt.stdout]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first(where: { !$0.isEmpty })
+                    ?? (receipt.code.map { "프로젝트를 등록하지 못했어요. (종료 코드 \($0))" }
+                        ?? "프로젝트 등록 결과를 확인하지 못했어요.")
+                let rawCode = receipt.error?.code?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let code = (rawCode?.isEmpty == false ? rawCode : nil) ?? "project_add_failed"
+                throw DomainError.serverRefused(code: code, message: reason)
+            }
+            guard let registration = receipt.registration,
+                  !registration.project.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !registration.project.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw Self.mismatch
+            }
+            guard registration.kit?.action != "blocked" else {
+                throw DomainError.serverRefused(
+                    code: "kit_upgrade_blocked",
+                    message: "끝나지 않은 작업이 있어 프로젝트를 준비할 수 없어요."
+                )
+            }
+            return CreatedEmptyProject(id: registration.project.id, path: registration.project.path)
+        }
+    }
+
     private static let mismatch = DomainError.invalidInput("변경 결과를 확인하지 못했습니다. 새로고침 후 다시 확인하세요.")
 
     package enum ProjectChange: Sendable {
@@ -246,16 +367,20 @@ package struct WorkspaceClient: Sendable {
         }
     }
 
-    package func addAccount(_ provider: AccountFailoverProvider, label: String) async throws {
+    package func addAccount(_ provider: ProviderId, label: String) async throws {
         try await execute(write: true) { context in
-            let body: [String: JsonValue] = ["providerKind": .string(provider.rawValue), "label": .string(label), "authMode": .string("subscription_cli"), "profileIsolation": .string("isolated_dir"), "enabled": .bool(false)]
+            let body: [String: JsonValue] = ["providerKind": .string(provider.wire), "label": .string(label), "authMode": .string("subscription_cli"), "profileIsolation": .string("isolated_dir"), "enabled": .bool(false)]
             let receipt: ProviderAccountEnvelopeDTO = try await api.post(baseURL: context.profile.baseURL, path: "/api/provider-accounts", body: body, bearerToken: context.token)
-            guard let account = receipt.account, account.providerKind == provider.rawValue, account.label == label, account.enabled == false else { throw Self.mismatch }
+            guard let account = receipt.account, account.providerKind == provider.wire, account.label == label, account.enabled == false else { throw Self.mismatch }
         }
     }
 
     package func workItemsRepository() -> LiveSessionWorkItemsRepository {
         LiveSessionWorkItemsRepository(api: api, profileStore: profiles, boundHost: host)
+    }
+
+    package func liveSurfaceClient() -> LiveSurfaceClient {
+        LiveSurfaceClient(api: api, profileStore: profiles, boundHost: host)
     }
 
     package func botDashboardMemoryClient() -> LiveBotDashboardMemoryClient {

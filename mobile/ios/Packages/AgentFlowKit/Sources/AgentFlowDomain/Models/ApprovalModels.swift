@@ -112,6 +112,7 @@ public struct OutboundSendPreview: Codable, Sendable, Equatable, Hashable {
     public let attachmentSha256s: [String]
     public let threadId: String?
     public let payloadSha256: String
+    public let wireJson: String?
 
     public init(
         connectorId: String,
@@ -123,7 +124,8 @@ public struct OutboundSendPreview: Codable, Sendable, Equatable, Hashable {
         attachmentCount: Int = 0,
         attachmentSha256s: [String] = [],
         threadId: String? = nil,
-        payloadSha256: String
+        payloadSha256: String,
+        wireJson: String? = nil
     ) {
         self.connectorId = connectorId
         self.kind = kind
@@ -135,6 +137,7 @@ public struct OutboundSendPreview: Codable, Sendable, Equatable, Hashable {
         self.attachmentSha256s = attachmentSha256s
         self.threadId = threadId
         self.payloadSha256 = payloadSha256
+        self.wireJson = wireJson
     }
 
     public var kindDisplayLabelKo: String {
@@ -151,6 +154,44 @@ public struct OutboundSendPreview: Codable, Sendable, Equatable, Hashable {
         }
         let prefixes = attachmentSha256s.map { String($0.prefix(8)) }.joined(separator: ", ")
         return "\(attachmentCount)건 (\(prefixes))"
+    }
+}
+
+public struct SkillScriptFile: Codable, Sendable, Equatable, Hashable {
+    public let relPath: String
+    public let sha256: String
+    public let bytes: Int64
+
+    public init(relPath: String, sha256: String, bytes: Int64) {
+        self.relPath = relPath
+        self.sha256 = sha256
+        self.bytes = bytes
+    }
+
+    public var formattedBytes: String {
+        ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
+    }
+}
+
+public struct SkillScriptApproval: Codable, Sendable, Equatable, Hashable {
+    public let skillId: String
+    public let skillName: String
+    public let treeSha256: String
+    public let files: [SkillScriptFile]
+    public let keptUntil: String?
+
+    public init(
+        skillId: String,
+        skillName: String,
+        treeSha256: String,
+        files: [SkillScriptFile],
+        keptUntil: String? = nil
+    ) {
+        self.skillId = skillId
+        self.skillName = skillName
+        self.treeSha256 = treeSha256
+        self.files = files
+        self.keptUntil = keptUntil
     }
 }
 
@@ -182,6 +223,10 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
     public let summary: ApprovalSummary?
     /// Structured external send details authored by the server when confirming an outbound message.
     public let sendPreview: OutboundSendPreview?
+    public let skillScript: SkillScriptApproval?
+    public let runAction: RunActionTarget?
+    public let needsRunScreen: Bool
+    public let awaitingSend: Bool
 
     public init(
         id: String,
@@ -204,7 +249,11 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         expiresAt: Date,
         summary: ApprovalSummary? = nil,
         sendPreview: OutboundSendPreview? = nil,
-        sessionTool: SessionToolBinding? = nil
+        skillScript: SkillScriptApproval? = nil,
+        sessionTool: SessionToolBinding? = nil,
+        runAction: RunActionTarget? = nil,
+        needsRunScreen: Bool = false,
+        awaitingSend: Bool = false
     ) {
         self.id = id
         self.cardId = cardId
@@ -227,10 +276,19 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         self.expiresAt = expiresAt
         self.summary = summary
         self.sendPreview = sendPreview
+        self.skillScript = skillScript
+        self.runAction = runAction
+        self.needsRunScreen = needsRunScreen
+        self.awaitingSend = awaitingSend
     }
 
     /// The text iOS shows in the Face ID sheet. With a recorded amount it names the amount.
     public func biometricReason(for decision: ApprovalResolution) -> String {
+        if let script = skillScript {
+            return decision == .deny
+                ? "\(script.skillName) 스킬 스크립트 거절을 보냅니다"
+                : "\(script.skillName) 스킬 스크립트를 승인하고 씁니다"
+        }
         if decision == .deny {
             return "\(authorityTool) → \(authorityTarget) 거절을 보냅니다"
         }
@@ -256,7 +314,7 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
     }
 
     public func isExpired(at now: Date) -> Bool {
-        now >= expiresAt
+        runAction == nil && now >= expiresAt
     }
 
     public func isIdentical(to other: ApprovalRequest) -> Bool {

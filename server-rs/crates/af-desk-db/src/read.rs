@@ -43,6 +43,7 @@ const HISTORY_FILES_MAX: usize = 64;
 const HISTORY_PATCH_BYTES_MAX: usize = 16_384;
 const CANONICAL_WIRE_ROLE_SQL: &str = "TRIM(role) IN ('orchestrator', 'pm', 'agent', 'worker')";
 const PROJECT_ARCHIVED_WIRE_ROLE_SQL: &str = "TRIM(role) IN ('agent', 'pm', 'worker')";
+const PROJECT_ARCHIVED_NOT_SIDE_CHAT_SQL: &str = "COALESCE(CASE WHEN forked_from IS NOT NULL AND json_valid(forked_from) THEN json_extract(forked_from, '$.kind') END, '') != 'side_chat'";
 
 pub(crate) use af_desk_db_core::{PROJECT_SELECT, get_project_on_conn, row_to_project};
 
@@ -491,7 +492,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             let sql = format!(
                 "SELECT project_id, COUNT(*) FROM sessions
-                 WHERE {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL AND deleted_at IS NULL AND project_id IS NOT NULL
+                 WHERE {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND {PROJECT_ARCHIVED_NOT_SIDE_CHAT_SQL} AND archived_at IS NOT NULL AND deleted_at IS NULL AND project_id IS NOT NULL
                  GROUP BY project_id"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -547,7 +548,7 @@ impl DeskDb {
             let limit_param = args.len();
             let sql = format!(
                 "{SESSION_SELECT}
-                 WHERE project_id = ?1 AND {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL AND deleted_at IS NULL{cursor_clause}
+                 WHERE project_id = ?1 AND {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND {PROJECT_ARCHIVED_NOT_SIDE_CHAT_SQL} AND archived_at IS NOT NULL AND deleted_at IS NULL{cursor_clause}
                  ORDER BY archived_at DESC, id DESC LIMIT ?{limit_param}"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -1631,7 +1632,7 @@ impl DeskDb {
             source: parse_usage_source_filter(filters.source),
         };
 
-        self.with_conn(|conn| {
+        self.with_search_conn(|conn| {
             let rows = load_ledger_report_rows(conn, &range, &effective_filters)?;
 
             let mut project_names = HashMap::new();
@@ -2136,7 +2137,7 @@ impl DeskDb {
             })
             .unwrap_or_default();
 
-        self.with_conn(|conn| {
+        self.with_search_conn(|conn| {
             let mut project_names = HashMap::new();
             let mut project_paths = HashMap::new();
             {
@@ -2488,7 +2489,8 @@ impl DeskDb {
         }
 
         let range = resolve_usage_date_range(from, to, tz_offset_minutes)?;
-        self.with_conn(|conn| {
+        let overrides = load_price_overrides(self.data_dir());
+        self.with_search_conn(|conn| {
             let (where_sql, args) = build_usage_where(&range, project_id, allowed_project_ids);
             let sql = format!(
                 "SELECT ts, session_id, turn_id, project_id, provider, model, role, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, source, thread_id, turn_kind, api_request_count, last_context_tokens, cache_write_5m_tokens, cache_write_1h_tokens, idle_gap_ms, prefix_sha256, peak_context_tokens, started_at
@@ -2523,7 +2525,6 @@ impl DeskDb {
                     started_at: r.get(23)?,
                 })
             })?;
-            let overrides = load_price_overrides(self.data_dir());
             let mut out = String::from(
                 "ts,sessionId,turnId,projectId,provider,model,role,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,reasoningTokens,reportedCostUsd,costUsd,costSource,source,threadId,turnKind,apiRequestCount,lastContextTokens,cacheWrite5mTokens,cacheWrite1hTokens,idleGapMs,prefixSha256,peakContextTokens,startedAt\n",
             );

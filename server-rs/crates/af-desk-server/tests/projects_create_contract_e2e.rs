@@ -500,3 +500,71 @@ async fn git_import_without_a_path_is_named_after_the_repository() {
     }
     restarted.shutdown().await;
 }
+
+#[tokio::test]
+async fn post_projects_rejects_incomplete_github_and_stores_complete_github() {
+    let root = temp_dir("github-validation");
+    let _guard = TempDirGuard(root.clone());
+    let server = start_test_server(&root).await;
+    let port = server.port();
+
+    let repo_dir = root.join("gh-validation-repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+
+    for invalid_github in [
+        json!({ "owner": "acme", "repo": "demo" }),
+        json!({
+            "owner": "acme",
+            "repo": "demo",
+            "remoteUrl": "https://github.com/acme/demo.git",
+            "defaultBranch": "   ",
+        }),
+        json!("acme/demo"),
+    ] {
+        let (st, body) = send_post_json(
+            port,
+            "/api/projects",
+            &json!({
+                "name": "Invalid GitHub",
+                "path": repo_dir.display().to_string(),
+                "kind": "github",
+                "github": invalid_github,
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+        assert_eq!(body["error"]["code"], json!("invalid_request"));
+    }
+
+    let (st_list, list) = send_get_json(port, "/api/projects").await;
+    assert_eq!(st_list, StatusCode::OK, "list={list}");
+    assert_eq!(list, json!([]));
+
+    let complete_github = json!({
+        "owner": "acme",
+        "repo": "complete",
+        "remoteUrl": "https://github.com/acme/complete.git",
+        "defaultBranch": "main",
+    });
+    let (st_ok, body_ok) = send_post_json(
+        port,
+        "/api/projects",
+        &json!({
+            "name": "Complete GitHub",
+            "path": repo_dir.display().to_string(),
+            "kind": "github",
+            "github": complete_github,
+        }),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::CREATED, "ok={body_ok}");
+    assert_eq!(body_ok["created"], json!(true));
+    assert_eq!(body_ok["project"]["github"], complete_github);
+
+    let project_id = body_ok["project"]["id"].as_str().expect("project id");
+    let (st_get, body_get) = send_get_json(port, &format!("/api/projects/{project_id}")).await;
+    assert_eq!(st_get, StatusCode::OK, "get={body_get}");
+    assert_eq!(body_get["github"], complete_github);
+
+    server.shutdown().await;
+}

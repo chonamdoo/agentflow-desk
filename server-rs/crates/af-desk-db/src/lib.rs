@@ -72,6 +72,7 @@ pub mod self_improvement;
 pub mod session_cli_processes;
 pub mod session_lifecycle;
 pub mod session_purge;
+pub mod session_todos;
 pub mod session_tool_approvals;
 #[path = "settings_facade.rs"]
 pub mod settings;
@@ -253,6 +254,13 @@ pub use projection_writer::{ProjectionApplyReport, ProjectionWriter};
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
 pub use read_bots::{BotOwned, WorkflowDelegationProgress};
 pub use rusqlite;
+pub use session_todos::{
+    ERR_TODO_IDEMPOTENCY_MISMATCH, ERR_TODO_INVALID_INTEGER, ERR_TODO_INVALID_PERSISTED_STATE,
+    ERR_TODO_PARENT_NOT_FOUND, ERR_TODO_REVISION_CONFLICT, ERR_TODO_SESSION_ARCHIVED,
+    ERR_TODO_SINGLE_WRITER_CONFLICT, ERR_TODO_SPLIT_PARENT_CHILD_OVERLAP,
+    ERR_TODO_TOO_MANY_ENTRIES, ERR_TODO_WRITE_DISABLED, SessionTodoEntryTimestamps,
+    SessionTodoHistoryEntry, SessionTodoState, SessionTodosStore, TodoPlanApplyOutcome,
+};
 pub use session_tool_approvals::{
     ConsumeSessionToolApprovalInput, CreateSessionToolApprovalInput,
     DecideSessionToolApprovalInput, SessionToolApprovalRecord, TOOL_APPROVAL_DECISION_APPROVE,
@@ -302,8 +310,9 @@ pub use work_items::{
     ERR_EVIDENCE_REQUIRED_FOR_COMPLETION, ERR_MCP_CONSTRAINT_IMMUTABLE,
     ERR_MCP_TERMINAL_STATUS_LOCKED, ERR_MCP_USER_CONFIRMED_FORBIDDEN, ERR_MCP_USER_ONLY_STATUS,
     ERR_SESSION_ARCHIVED, ERR_WORK_ITEM_CONSTRAINT_TOO_LONG, ERR_WORK_ITEM_EVIDENCE_TOO_LONG,
-    ERR_WORK_ITEM_LIMIT_EXCEEDED, ERR_WORK_ITEM_TITLE_TOO_LONG, ERR_WORK_ITEMS_BATCH_EMPTY,
-    MAX_WORK_ITEMS_PER_SESSION, SessionWorkItemRecord, TransitionSessionWorkItemInput,
+    ERR_WORK_ITEM_HUMAN_PROTECTED, ERR_WORK_ITEM_LIMIT_EXCEEDED, ERR_WORK_ITEM_REVISION_CONFLICT,
+    ERR_WORK_ITEM_TITLE_TOO_LONG, ERR_WORK_ITEMS_BATCH_EMPTY, MAX_WORK_ITEMS_PER_SESSION,
+    SessionWorkItemProtectionRecord, SessionWorkItemRecord, TransitionSessionWorkItemInput,
     UpsertSessionWorkItemInput, UpsertSessionWorkItemOutcome, WORK_ITEM_STATUS_BLOCKED,
     WORK_ITEM_STATUS_DROPPED_BY_USER, WORK_ITEM_STATUS_IN_PROGRESS, WORK_ITEM_STATUS_OPEN,
     WORK_ITEM_STATUS_VERIFIED_DONE, WORK_ITEM_USER_CONFIRMED_EVIDENCE, WorkItemActor,

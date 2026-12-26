@@ -1,4 +1,4 @@
-use af_desk_db::DeskDb;
+use af_desk_db::{DbError, DeskDb};
 use af_protocol::live_surface::{
     CreateLiveSurfaceRequest, LIVE_SURFACE_ERROR_FORBIDDEN, LIVE_SURFACE_ERROR_INVALID_INPUT,
 };
@@ -94,7 +94,11 @@ async fn check_session_accessible(
     let scope = request_read_scope(ctx);
     let sid = session_id.to_string();
     let db_res = run_db(ctx.db, move |db: &DeskDb| {
-        db.get_session(&sid)?;
+        match db.get_session(&sid) {
+            Ok(_) => {}
+            Err(DbError::NotFound { .. }) => return Ok(false),
+            Err(err) => return Err(err),
+        }
         if scope.is_restricted() {
             let aliases = Registry::aliases(db)?;
             session_in_scope(db, &aliases, &scope, &sid)
@@ -110,6 +114,14 @@ async fn check_session_accessible(
             Err(db_error_response(err, &b1))
         }
     }
+}
+
+fn session_not_found(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+    ctx.err(
+        StatusCode::NOT_FOUND,
+        "session_not_found",
+        &format!("No such session {session_id}"),
+    )
 }
 
 async fn surface_in_caller_scope(session_id: &str, ctx: &Batch3Context<'_>) -> bool {
@@ -137,11 +149,7 @@ async fn handle_list(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Full
     match check_session_accessible(session_id, ctx).await {
         Ok(true) => {}
         Ok(false) => {
-            return ctx.err(
-                StatusCode::NOT_FOUND,
-                "session_not_found",
-                "Session not found",
-            );
+            return session_not_found(session_id, ctx);
         }
         Err(resp) => return resp,
     }
@@ -166,11 +174,7 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
     match check_session_accessible(session_id, ctx).await {
         Ok(true) => {}
         Ok(false) => {
-            return ctx.err(
-                StatusCode::NOT_FOUND,
-                "session_not_found",
-                "Session not found",
-            );
+            return session_not_found(session_id, ctx);
         }
         Err(resp) => return resp,
     }

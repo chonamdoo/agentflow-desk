@@ -71,13 +71,17 @@ impl DeskDb {
             let ready = init_connection(&conn, migrations_dir, data_dir)?;
             (conn, ready)
         };
+        let path = conn
+            .path()
+            .is_some_and(|file| !file.is_empty())
+            .then(|| db_path.to_path_buf());
         Ok(Self {
             personal_assist_ready,
             personal_boot_cleanup_done: false,
             handle: DbHandle::new(conn, Some(db_path.to_path_buf())),
             search_conn: Arc::new(Mutex::new(None)),
             search_closed: Arc::new(AtomicBool::new(false)),
-            path: Some(db_path.to_path_buf()),
+            path,
             migrations_dir: migrations_dir.map(Path::to_path_buf),
             protected_login_dirs: None,
         })
@@ -152,13 +156,17 @@ impl DeskDb {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if self.search_closed.load(Ordering::Acquire) {
+            drop(slot);
             return self.with_conn(f);
         }
         let conn = match slot.take() {
             Some(conn) => conn,
             None => match open_search_connection(path) {
                 Ok(conn) => conn,
-                Err(_) => return self.with_conn(f),
+                Err(_) => {
+                    drop(slot);
+                    return self.with_conn(f);
+                }
             },
         };
         self.touch_access_time();

@@ -27,6 +27,7 @@ import { approveAndCommitPackInstall } from "../src/components/bots/bots-api";
 import { RoutineEditor } from "../src/components/bots/routine-editor";
 import { WorkBoardPanel } from "../src/components/bots/work-board-panel";
 import { BotsPage } from "../src/routes/bots";
+import { useLocaleStore } from "../src/stores/locale";
 import { ClientWrapper } from "./utils";
 
 const PROHIBITED_PRIMARY_UI_RE =
@@ -1126,9 +1127,10 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
         ],
         nextCursor: null,
       });
+      useLocaleStore.setState({ language: "ko" });
       render(<WorkBoardPanel projection={proj} />);
       const sealedRow = screen.getByTestId("work-board-row-bot:run-sealed-1");
-      expect(sealedRow.textContent).toContain("봇 작업 · DONE");
+      expect(sealedRow.textContent).toContain("봇 작업 · 완료");
       expect(sealedRow.innerHTML).toContain("--done");
     } finally {
       fetchSpy.mockRestore();

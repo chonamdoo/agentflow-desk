@@ -614,6 +614,8 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
     public let observedSubagents: [SessionObservedSubagent]
     public let userQuestions: [SessionUserQuestion]
     public let queuedMessages: [QueuedSessionMessage]
+    public let completionChecks: [CompletionCheck]
+    public let automaticReturns: [AutomaticReturn]
 
     public init(
         session: ProjectSessionSummary,
@@ -623,7 +625,9 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         activeTodoPlan: ActiveTodoPlan? = nil,
         observedSubagents: [SessionObservedSubagent] = [],
         userQuestions: [SessionUserQuestion] = [],
-        queuedMessages: [QueuedSessionMessage] = []
+        queuedMessages: [QueuedSessionMessage] = [],
+        completionChecks: [CompletionCheck] = [],
+        automaticReturns: [AutomaticReturn] = []
     ) {
         self.session = session
         self.messages = messages
@@ -633,6 +637,8 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         self.observedSubagents = observedSubagents
         self.userQuestions = userQuestions
         self.queuedMessages = queuedMessages
+        self.completionChecks = completionChecks
+        self.automaticReturns = automaticReturns
     }
 }
 

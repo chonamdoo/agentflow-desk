@@ -10,5 +10,7 @@ mod pm_swarm_db;
 mod pm_swarm_tests;
 mod pm_swarm_work_tests;
 mod restart_cut_tests;
+mod session_todos_db;
 mod session_work_key_conflicts;
 mod subagent_stop_tests;
+mod work_items_protection_db;

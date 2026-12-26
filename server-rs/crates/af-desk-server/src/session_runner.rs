@@ -2481,25 +2481,43 @@ pub fn calls_a_bot(db: &DeskDb, message: &Value) -> Result<bool, DbError> {
 pub const CHAT_ACCOUNT_UNAVAILABLE: &str =
     "이 대화에서 쓰던 계정을 사용할 수 없습니다. 사용할 계정을 골라 주세요.";
 
+pub fn effective_chat_account_id(
+    db: &DeskDb,
+    session_id: &str,
+    provider: &str,
+    chosen_account: Option<&str>,
+) -> Result<Option<String>, DbError> {
+    if let Some(id) = chosen_account.map(str::trim).filter(|id| !id.is_empty()) {
+        return Ok(Some(id.to_string()));
+    }
+    let norm_provider = af_protocol::policy::normalize_provider_key(provider);
+    if norm_provider.is_empty() {
+        return Ok(None);
+    }
+    Ok(db
+        .session_login_in_use(session_id, &norm_provider)?
+        .flatten())
+}
+
 pub fn chat_account_is_unavailable(
     db: &DeskDb,
     session_id: &str,
     provider: &str,
     chosen_account: Option<&str>,
 ) -> Result<bool, DbError> {
-    let Ok(provider) = SupportedProvider::from_id(provider) else {
+    let norm_provider = af_protocol::policy::normalize_provider_key(provider);
+    if norm_provider.is_empty() {
+        return Ok(false);
+    }
+    let Some(used) = effective_chat_account_id(db, session_id, &norm_provider, chosen_account)?
+    else {
         return Ok(false);
     };
-    let used = match chosen_account.map(str::trim).filter(|id| !id.is_empty()) {
-        Some(id) => Some(id.to_string()),
-        None => db
-            .session_login_in_use(session_id, provider.id())?
-            .flatten(),
-    };
-    let Some(used) = used.filter(|id| !names_host_login(provider, id)) else {
-        return Ok(false);
-    };
-    Ok(usable_account(&db.list_provider_accounts()?, provider, &used).is_none())
+    Ok(!crate::policy_shadow::is_requested_account_ready_on_db(
+        db,
+        &norm_provider,
+        Some(&used),
+    )?)
 }
 
 #[cfg(test)]
@@ -2867,32 +2885,79 @@ pub(crate) fn is_home_or_root_folder(folder: &Path, home: Option<&Path>) -> bool
         || home.and_then(resolve_path_for_policy_strict).as_ref() == Some(&folder)
 }
 
+async fn unlocated_folder_message(
+    db: &Arc<DeskDb>,
+    session: &SessionRecord,
+    folder: &str,
+) -> &'static str {
+    let project = match session
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    {
+        Some(pid) => run_db(db, move |d| d.get_project(&pid)).await.ok(),
+        None => None,
+    };
+    if project.is_some_and(|project| normalized_session_path_eq(folder, &project.path)) {
+        crate::providers::drivers::UNLOCATED_PROJECT_FOLDER_MESSAGE
+    } else {
+        crate::providers::drivers::UNLOCATED_SESSION_FOLDER_MESSAGE
+    }
+}
+
 async fn located_session_folder(
     db: &Arc<DeskDb>,
     session: &SessionRecord,
     folder: String,
 ) -> Result<String, (&'static str, String)> {
     if resolve_path_for_policy_strict(Path::new(folder.trim())).is_none() {
-        let project = match session
-            .project_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-        {
-            Some(pid) => run_db(db, move |d| d.get_project(&pid)).await.ok(),
-            None => None,
-        };
-        let message = if project
-            .is_some_and(|project| normalized_session_path_eq(&folder, &project.path))
-        {
-            "이 프로젝트 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 프로젝트를 다시 추가해 주세요."
-        } else {
-            "이 세션 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 폴더를 다시 골라 주세요."
-        };
+        let message = unlocated_folder_message(db, session, &folder).await;
         return Err(("invalid_session_cwd", message.to_string()));
     }
     Ok(folder)
+}
+
+pub fn require_start_folder(db: &DeskDb, role: &str, input: &Value) -> Result<(), DbError> {
+    let text = |key: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    if role.eq_ignore_ascii_case("pm") || text("worktreePath").is_some() {
+        return Ok(());
+    }
+    let (folder, is_project_folder) =
+        match text("cwd").filter(|cwd| !is_placeholder_session_cwd(cwd)) {
+            Some(cwd) => {
+                let is_project_folder = text("projectId")
+                    .and_then(|id| db.get_project(id).ok())
+                    .is_some_and(|project| normalized_session_path_eq(cwd, &project.path));
+                (cwd.to_string(), is_project_folder)
+            }
+            None => {
+                let Some(project) = text("projectId").and_then(|id| db.get_project(id).ok()) else {
+                    return Ok(());
+                };
+                if is_placeholder_session_cwd(&project.path) {
+                    return Ok(());
+                }
+                (project.path, true)
+            }
+        };
+    crate::providers::drivers::require_working_folder(Path::new(&folder)).map_err(|err| {
+        DbError::Conflict {
+            code: err.code,
+            message: if is_project_folder {
+                crate::providers::drivers::UNLOCATED_PROJECT_FOLDER_MESSAGE.to_string()
+            } else {
+                err.message
+            },
+        }
+    })
 }
 
 fn normalize_session_path_str(raw: &str) -> &str {
@@ -6224,7 +6289,15 @@ async fn run_session_bot_handoff(
     let (text, files) = match bot_turn {
         Some(bot_turn) => {
             let file_sink = Arc::clone(&bot_turn.file_sink);
-            let text = Box::pin(execute_bot_turn(runtime, &bot_turn, Some(cancel))).await?;
+            let text = match Box::pin(execute_bot_turn(runtime, &bot_turn, Some(cancel))).await {
+                Ok(text) => text,
+                Err(error) if error.code == "invalid_session_cwd" => {
+                    let message =
+                        unlocated_folder_message(&runtime.db, turn.session, &cwd_str).await;
+                    return Err(CliTurnError::new(error.code, message));
+                }
+                Err(error) => return Err(error),
+            };
             let files = std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner()))
                 .finish(false);
             (text, files)
@@ -7083,6 +7156,11 @@ async fn run_gated_session_turn_attempt(
                 &fresh_session,
                 gate_provenance,
             );
+        let account_ready = crate::policy_shadow::is_requested_account_ready_on_db(
+            d,
+            &gate_provider,
+            gate_account.as_deref(),
+        )?;
         Ok(crate::policy_shadow::enforce_provider_policy_with_stop(
             crate::policy_shadow::ProviderPolicyStopParams {
                 stop: af_protocol::policy::StopInput {
@@ -7100,7 +7178,7 @@ async fn run_gated_session_turn_attempt(
                 requested_provider: &gate_provider,
                 requested_model: gate_model.as_deref(),
                 requested_account: gate_account.as_deref(),
-                account_ready: true,
+                account_ready,
                 backup_accounts: Vec::new(),
                 write_targets,
                 autonomy: fresh_autonomy,
@@ -8950,6 +9028,16 @@ pub fn spawn_session_turn_with_provenance(
                     &policy_session,
                     provenance,
                 );
+            let requested_account = crate::policy_shadow::precheck_account(
+                d,
+                &policy_provider,
+                policy_session.account_id.as_deref(),
+            );
+            let account_ready = crate::policy_shadow::is_requested_account_ready_on_db(
+                d,
+                &policy_provider,
+                requested_account,
+            )?;
             let enforced = crate::policy_shadow::enforce_provider_policy_with_stop(
                 crate::policy_shadow::ProviderPolicyStopParams {
                     stop: af_protocol::policy::StopInput {
@@ -8966,12 +9054,8 @@ pub fn spawn_session_turn_with_provenance(
                     ),
                     requested_provider: &policy_provider,
                     requested_model: policy_session.model.as_deref(),
-                    requested_account: crate::policy_shadow::precheck_account(
-                        d,
-                        &policy_provider,
-                        policy_session.account_id.as_deref(),
-                    ),
-                    account_ready: true,
+                    requested_account,
+                    account_ready,
                     backup_accounts: Vec::new(),
                     write_targets,
                     autonomy: autonomy_input,
@@ -9159,19 +9243,18 @@ pub fn spawn_session_turn_with_provenance(
                     .await
             }
             Err(error) => {
+                let message = if error.code == "invalid_session_cwd" {
+                    unlocated_folder_message(&db, &session, &preferred_cwd)
+                        .await
+                        .to_string()
+                } else {
+                    error.message
+                };
                 let session_lock = state.session_lock(&session.id);
                 let _session_guard = session_lock.lock().await;
                 if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    fail_turn_and_notify(
-                        &db,
-                        &realtime,
-                        &turn,
-                        error.code,
-                        &error.message,
-                        None,
-                        None,
-                    )
-                    .await;
+                    fail_turn_and_notify(&db, &realtime, &turn, error.code, &message, None, None)
+                        .await;
                     drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                 }
                 return;
@@ -15283,6 +15366,92 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 expected
             );
         }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_account_unavailable_applies_to_unseen_local_provider() {
+        let dir =
+            std::env::temp_dir().join(format!("af-chat-unseen-local-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir temp");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = af_desk_db::DeskDb::open(&dir.join("agentflow.db"), Some(&migrations))
+            .expect("open db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO provider_accounts \
+                 (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+                  profile_dir, created_at, updated_at, archived_at) \
+                 VALUES ('acc-acme-ready', 'acme-local', 'Ready', 'local_none', 1, 'host_default', \
+                         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO provider_accounts \
+                 (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+                  profile_dir, created_at, updated_at, archived_at) \
+                 VALUES ('acc-acme-off', 'acme-local', 'Off', 'local_none', 0, 'host_default', \
+                         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO provider_accounts \
+                 (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+                  profile_dir, created_at, updated_at, archived_at) \
+                 VALUES ('acc-acme-arch', 'acme-local', 'Arch', 'local_none', 1, 'host_default', \
+                         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed unseen local accounts");
+
+        assert!(
+            !super::chat_account_is_unavailable(&db, "sid-acme", "acme-local", None)
+                .expect("default host login")
+        );
+        assert!(
+            !super::chat_account_is_unavailable(
+                &db,
+                "sid-acme",
+                "acme-local",
+                Some("default:acme-local"),
+            )
+            .expect("own default alias")
+        );
+        assert!(
+            !super::chat_account_is_unavailable(
+                &db,
+                "sid-acme",
+                "acme-local",
+                Some("acc-acme-ready"),
+            )
+            .expect("ready local_none account")
+        );
+        for unavailable in [
+            "acc-acme-off",
+            "acc-acme-arch",
+            "acc-acme-deleted",
+            "default:codex",
+        ] {
+            assert!(
+                super::chat_account_is_unavailable(
+                    &db,
+                    "sid-acme",
+                    "acme-local",
+                    Some(unavailable),
+                )
+                .expect("unavailable account"),
+                "expected unavailable for {unavailable}"
+            );
+        }
+        db.set_session_login_in_use("sid-acme", "acme-local", Some("acc-acme-off"))
+            .expect("record login in use");
+        assert!(
+            super::chat_account_is_unavailable(&db, "sid-acme", "acme-local", None)
+                .expect("unavailable from login in use")
+        );
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

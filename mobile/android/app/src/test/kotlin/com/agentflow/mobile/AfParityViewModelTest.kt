@@ -1,5 +1,6 @@
 package com.agentflow.mobile
 
+import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectAddReceipt
@@ -9,15 +10,19 @@ import com.agentflow.mobile.core.model.ReviewFloorValue
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.repository.AfParityRepository
 import com.agentflow.mobile.viewmodel.AfParityViewModel
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -58,6 +63,8 @@ class AfParityViewModelTest {
                 )
             override suspend fun addProject(host: HostProfile, path: String): Result<ProjectAddReceipt> =
                 Result.success(ProjectAddReceipt(0, "", "", false, "p1", path, "Repo", true))
+            override suspend fun createEmptyProject(host: HostProfile, name: String, parentDir: String?): Result<EmptyProjectOutcome> =
+                error("unused")
         }
         val vm = AfParityViewModel(repo)
         vm.bind(host)
@@ -80,6 +87,8 @@ class AfParityViewModelTest {
                 error("unused")
             override suspend fun addProject(host: HostProfile, path: String): Result<ProjectAddReceipt> =
                 Result.success(ProjectAddReceipt(0, "", "", false, "proj-42", path, "App", true))
+            override suspend fun createEmptyProject(host: HostProfile, name: String, parentDir: String?): Result<EmptyProjectOutcome> =
+                error("unused")
         }
         val vm = AfParityViewModel(repo)
         vm.bind(host)
@@ -87,5 +96,48 @@ class AfParityViewModelTest {
         assertTrue(result.isSuccess)
         assertEquals("proj-42", result.getOrThrow())
         assertEquals("proj-42", vm.state.value.lastAddedProject?.projectId)
+    }
+
+    @Test
+    fun createEmptyProjectBlocksDuplicateAndReportsAlreadyExists() = runTest {
+        val gate = CompletableDeferred<Result<EmptyProjectOutcome>>()
+        var calls = 0
+        val repo = object : AfParityRepository {
+            override suspend fun setReviewFloor(host: HostProfile, projectId: String, floor: ReviewFloorValue, confirm: Boolean): Result<ReviewFloorOutcome> =
+                error("unused")
+            override suspend fun addProject(host: HostProfile, path: String): Result<ProjectAddReceipt> =
+                error("unused")
+            override suspend fun createEmptyProject(host: HostProfile, name: String, parentDir: String?): Result<EmptyProjectOutcome> {
+                calls++
+                return gate.await()
+            }
+        }
+        val vm = AfParityViewModel(repo)
+        vm.bind(host)
+        val first = async { vm.createEmptyProjectAwait("demo") }
+        runCurrent()
+        assertEquals(1, calls)
+        assertTrue(vm.state.value.addingProject)
+
+        val second = vm.createEmptyProjectAwait("demo")
+        assertTrue(second.isFailure)
+        assertEquals(1, calls)
+
+        val exists = EmptyProjectOutcome.AlreadyExists(
+            message = "이미 있는 프로젝트예요",
+            existingProjectId = "p-dup",
+            existingProjectName = "demo",
+            existingProjectPath = "/Users/dev/AgentFlow/demo",
+            snapshotChecked = true,
+        )
+        gate.complete(Result.success(exists))
+        val firstResult = first.await()
+        assertTrue(firstResult.isSuccess)
+        assertEquals("p-dup", vm.state.value.lastEmptyProjectConflict?.existingProjectId)
+        assertNull(vm.state.value.lastAddedProject)
+        assertEquals(false, vm.state.value.addingProject)
+
+        vm.bind(host.copy(id = "h2"))
+        assertNull(vm.state.value.lastEmptyProjectConflict)
     }
 }
