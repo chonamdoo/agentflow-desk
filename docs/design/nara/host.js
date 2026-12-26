@@ -18,5 +18,5 @@ const srvG=()=>{const L=srvs(),n=3,mine=L.some(s=>s.projectId&&s.projectId==SVP[
 return`<div class="ovg sg1">${pt('row',hd(L.length,i('d',16)),'rw svh','button',`data-shape="펼치는 줄" data-a="open:srv" aria-expanded="${op}"`)}${op?L.slice(0,n).map(srow).join('')+(L.length>n?`<button class="rw ovm" data-part="row" data-shape="펼치는 줄" data-a="open:srvm" aria-expanded="${all}"><i class="ld">${i('d',16)}</i><span class="tx"><b>${all?'접기':`더 보기 ${L.length-n}`}</b></span></button>`:'')+(all?L.slice(n).map(srow).join(''):''):''}</div>`}
 const hostS=()=>`<section class="hsec">${hnote()}${srvG()}</section>`
 const srvF=p=>srvs().find(s=>s.port==p)
-const srvO=p=>{const s=srvF(p);if(ph()||s.projectId&&s.projectId==SVP[S.job]){S.lv='web';to('x_live');return}toast(`브라우저에서 ${s.host}:${s.port} 화면을 열었어요`)}
+const srvO=p=>{const s=srvF(p);if(ph()||s.projectId&&s.projectId==SVP[S.job]){S.mdv=[...new Set([...opn(),'web'])];S.lv='web';to('x_live');return}toast(`브라우저에서 ${s.host}:${s.port} 화면을 열었어요`)}
 const srvC=p=>toast(`${srvF(p).url} 주소를 복사했어요`)
