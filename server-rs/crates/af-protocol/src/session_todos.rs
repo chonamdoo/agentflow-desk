@@ -693,7 +693,7 @@ fn has_unsafe_control_or_bidi(text: &str) -> bool {
         .any(|c| (c.is_control() && !matches!(c, '\n' | '\t')) || is_bidi_or_format_control(c))
 }
 
-fn is_valid_id(raw: &str, max_chars: usize) -> bool {
+pub fn is_valid_id(raw: &str, max_chars: usize) -> bool {
     let trimmed = raw.trim();
     !trimmed.is_empty()
         && trimmed == raw

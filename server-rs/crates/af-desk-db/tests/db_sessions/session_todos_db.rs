@@ -1655,3 +1655,411 @@ fn create_session_rejects_malformed_started_by_and_is_non_user_fails_closed() {
     })));
     assert!(!af_desk_db::is_non_user_started_by(&Value::Null));
 }
+
+#[test]
+fn session_todos_write_with_recheck_aborts_atomically_on_permission_change() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    seed_session(&db, "s-toctou");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET plan_mode = 1 WHERE id = 's-toctou'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("flip plan_mode before write tx");
+
+    let err = db
+        .apply_session_todo_change_with_recheck(
+            &make_env(
+                "s-toctou",
+                "op-toctou-1",
+                0,
+                TodoPlanChangeSemantics::ReplaceComplete,
+                TodoPlanSource::NativeTool,
+                vec![entry(
+                    "e1",
+                    0,
+                    "Should not commit",
+                    TodoStepStatus::Pending,
+                    TodoPlanSource::NativeTool,
+                    None,
+                )],
+            ),
+            TodoTrackingMode::NativeStructuredPlanTool,
+            |_tx, current| {
+                if current.plan_mode {
+                    return Err(DbError::Conflict {
+                        code: af_desk_db::session_todos::ERR_TODO_PERMISSION_CHANGED,
+                        message: "plan_mode changed before todo write".to_string(),
+                    });
+                }
+                Ok(())
+            },
+        )
+        .expect_err("recheck must reject concurrent permission change");
+    assert!(matches!(
+        err,
+        DbError::Conflict {
+            code: af_desk_db::session_todos::ERR_TODO_PERMISSION_CHANGED,
+            ..
+        }
+    ));
+    assert_eq!(table_count(&db, "session_todos", "s-toctou"), 0);
+    assert_eq!(table_count(&db, "session_todo_plans", "s-toctou"), 0);
+    assert!(todo_events(&db, "s-toctou").is_empty());
+}
+
+#[test]
+fn session_todos_write_with_recheck_observes_external_tables_in_same_write_tx() {
+    let setup = |sid: &str, with_project: bool| {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        seed_session(&db, sid);
+        if with_project {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO projects (id, kind, name, slug, path, autonomy, autonomy_mode, created_at, updated_at)
+                     VALUES ('p-toctou', 'local', 'Toctou', 'toctou', '/tmp/toctou', 'auto', 'auto', '2026-12-26T00:00:00Z', '2026-12-26T00:00:00Z')",
+                    [],
+                )?;
+                conn.execute(
+                    "UPDATE sessions SET project_id = 'p-toctou' WHERE id = ?1",
+                    [sid],
+                )?;
+                Ok(())
+            })
+            .expect("seed project");
+        }
+        db
+    };
+
+    let db_proj = setup("s-ext-proj", true);
+    db_proj
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE projects SET autonomy = 'read_only' WHERE id = 'p-toctou'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("downgrade project autonomy");
+    let err_proj = db_proj
+        .apply_session_todo_change_with_recheck(
+            &make_env(
+                "s-ext-proj",
+                "op-project-autonomy",
+                0,
+                TodoPlanChangeSemantics::ReplaceComplete,
+                TodoPlanSource::NativeTool,
+                vec![entry(
+                    "e1",
+                    0,
+                    "Should not commit",
+                    TodoStepStatus::Pending,
+                    TodoPlanSource::NativeTool,
+                    None,
+                )],
+            ),
+            TodoTrackingMode::NativeStructuredPlanTool,
+            |tx, current| {
+                let autonomy: Option<String> = tx.query_row(
+                    "SELECT autonomy FROM projects WHERE id = ?1",
+                    [current.project_id.as_deref().unwrap_or("")],
+                    |r| r.get(0),
+                )?;
+                if autonomy.as_deref() == Some("read_only") {
+                    return Err(DbError::Conflict {
+                        code: af_desk_db::session_todos::ERR_TODO_PERMISSION_CHANGED,
+                        message: "project autonomy changed".to_string(),
+                    });
+                }
+                Ok(())
+            },
+        )
+        .expect_err("project autonomy change must abort");
+    assert!(matches!(
+        err_proj,
+        DbError::Conflict {
+            code: af_desk_db::session_todos::ERR_TODO_PERMISSION_CHANGED,
+            ..
+        }
+    ));
+    assert_eq!(table_count(&db_proj, "session_todos", "s-ext-proj"), 0);
+
+    let db_auto = setup("s-ext-auto", false);
+    db_auto
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO automations (id, name, enabled, source, trigger, action, target, guards, created_at, updated_at)
+                 VALUES ('auto-ext', 'Auto', 1, 'manual', '{}', '{}', '{}', '{}', '2026-12-26T00:00:00Z', '2026-12-26T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO automation_runs (id, automation_id, status, triggered_by, started_by, purpose, work_key, scope, session_id, started_at)
+                 VALUES ('ar-ext', 'auto-ext', 'running', 'schedule', '{\"kind\":\"automation\"}', 'p', 'wk-ext', 'write', 's-ext-auto', '2026-12-26T00:01:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("attach automation_run");
+    let err_auto = db_auto
+        .apply_session_todo_change_with_recheck(
+            &make_env(
+                "s-ext-auto",
+                "op-automation-run",
+                0,
+                TodoPlanChangeSemantics::ReplaceComplete,
+                TodoPlanSource::NativeTool,
+                vec![entry(
+                    "e1",
+                    0,
+                    "Should not commit",
+                    TodoStepStatus::Pending,
+                    TodoPlanSource::NativeTool,
+                    None,
+                )],
+            ),
+            TodoTrackingMode::NativeStructuredPlanTool,
+            |tx, current| {
+                let run_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM automation_runs WHERE session_id = ?1",
+                    [current.id.as_str()],
+                    |r| r.get(0),
+                )?;
+                if run_count > 0 {
+                    return Err(DbError::Conflict {
+                        code: af_desk_db::session_todos::ERR_TODO_PERMISSION_CHANGED,
+                        message: "automation run attached".to_string(),
+                    });
+                }
+                Ok(())
+            },
+        )
+        .expect_err("automation run attachment must abort");
+    assert!(matches!(
+        err_auto,
+        DbError::Conflict {
+            code: af_desk_db::session_todos::ERR_TODO_PERMISSION_CHANGED,
+            ..
+        }
+    ));
+    assert_eq!(table_count(&db_auto, "session_todos", "s-ext-auto"), 0);
+
+    let db_wt = setup("s-ext-wt", true);
+    db_wt
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO pm_swarm_notes
+                     (note_id, project_id, kind, body_json, plan_id, plan_sha, approved_at, consumed_at,
+                      created_at, updated_at)
+                     VALUES ('note-ext', 'p-toctou', 'plan', '{}', 'plan-ext', 'sha-ext',
+                             '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+                 INSERT INTO pm_swarm_slices
+                     (slice_id, project_id, mode, state, provenance, declared_owned_paths_json, plan_id,
+                      plan_sha, authorized_estop_epoch, request_id, pinned_provider, pinned_model,
+                      executor, completion_kind, parent_session_id, session_id, stopped_at, stop_reason,
+                      created_at, updated_at)
+                     VALUES ('slice-ext', 'p-toctou', 'single', 'approved', 'user', '[]', 'plan-ext',
+                             'sha-ext', 999, 'plan-ext:a', 'claude', 'm', 'desk_session', 'human_approval',
+                             's-ext-wt', 's-ext-wt', NULL, NULL, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');"
+            )?;
+            Ok(())
+        })
+        .expect("attach pm_swarm_slice");
+    let err_wt = db_wt
+        .apply_session_todo_change_with_recheck(
+            &make_env(
+                "s-ext-wt",
+                "op-pm-swarm-slice",
+                0,
+                TodoPlanChangeSemantics::ReplaceComplete,
+                TodoPlanSource::NativeTool,
+                vec![entry(
+                    "e1",
+                    0,
+                    "Should not commit",
+                    TodoStepStatus::Pending,
+                    TodoPlanSource::NativeTool,
+                    None,
+                )],
+            ),
+            TodoTrackingMode::NativeStructuredPlanTool,
+            |tx, current| {
+                let slice_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM pm_swarm_slices WHERE session_id = ?1",
+                    [current.id.as_str()],
+                    |r| r.get(0),
+                )?;
+                if slice_count > 0 {
+                    return Err(DbError::Conflict {
+                        code: af_desk_db::session_todos::ERR_TODO_PERMISSION_CHANGED,
+                        message: "work task attached".to_string(),
+                    });
+                }
+                Ok(())
+            },
+        )
+        .expect_err("pm_swarm_slice attachment must abort");
+    assert!(matches!(
+        err_wt,
+        DbError::Conflict {
+            code: af_desk_db::session_todos::ERR_TODO_PERMISSION_CHANGED,
+            ..
+        }
+    ));
+    assert_eq!(table_count(&db_wt, "session_todos", "s-ext-wt"), 0);
+}
+
+#[test]
+fn session_todos_single_tx_reads_history_limits_and_permission_cap_lookup() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    seed_session(&db, "s-read");
+    seed_session(&db, "s-other-plan");
+    seed_session(&db, "s-archived-read");
+    seed_session(&db, "s-deleted-cap");
+
+    assert_eq!(af_desk_db::SESSION_TODO_HISTORY_DEFAULT_LIMIT, 100);
+    assert_eq!(af_desk_db::SESSION_TODO_HISTORY_MAX_LIMIT, 500);
+    assert!(af_protocol::session_todos::is_valid_id("valid-id_1", 32));
+    assert!(!af_protocol::session_todos::is_valid_id(" bad ", 32));
+
+    let apply_step = |sid: &str, op: &str, base: u64, text: &str| {
+        db.apply_session_todo_change(
+            &make_env(
+                sid,
+                op,
+                base,
+                TodoPlanChangeSemantics::ReplaceComplete,
+                TodoPlanSource::NativeTool,
+                vec![entry(
+                    "e1",
+                    0,
+                    text,
+                    TodoStepStatus::Pending,
+                    TodoPlanSource::NativeTool,
+                    None,
+                )],
+            ),
+            TodoTrackingMode::NativeStructuredPlanTool,
+        )
+        .expect("apply step")
+    };
+    apply_step("s-read", "op-r1", 0, "Step 1");
+    apply_step("s-read", "op-r2", 1, "Step 2");
+    apply_step("s-read", "op-r3", 2, "Step 3");
+    apply_step("s-other-plan", "op-o1", 0, "Other session step");
+    apply_step("s-archived-read", "op-a1", 0, "Archived session step");
+
+    let checked = db
+        .get_session_todos_checked("s-read")
+        .expect("checked read")
+        .expect("state present");
+    assert_eq!(checked.snapshot.plan_revision, 3);
+
+    let limited = db
+        .list_session_todo_history_limited("s-read", Some("plan-s-read"), 2)
+        .expect("limited history");
+    assert_eq!(limited.len(), 2);
+    assert_eq!(limited[0].plan_revision, 1);
+    assert_eq!(limited[1].plan_revision, 2);
+
+    let isolated = db
+        .list_session_todo_history_limited("s-read", Some("plan-s-other-plan"), 10)
+        .expect("isolated plan history");
+    assert!(isolated.is_empty());
+
+    let clamped = db
+        .list_session_todo_history_limited(
+            "s-read",
+            None,
+            af_desk_db::SESSION_TODO_HISTORY_MAX_LIMIT + 50,
+        )
+        .expect("clamped history");
+    assert_eq!(clamped.len(), 3);
+
+    let err_read = db
+        .read_session_todos_with_conn("s-read", |_conn, _session| {
+            Err(DbError::Conflict {
+                code: af_desk_db::ERR_TODO_READ_DISABLED,
+                message: "read blocked".to_string(),
+            })
+        })
+        .expect_err("auth failure must block read");
+    assert!(matches!(
+        err_read,
+        DbError::Conflict {
+            code: af_desk_db::ERR_TODO_READ_DISABLED,
+            ..
+        }
+    ));
+
+    let err_hist = db
+        .read_session_todo_history_with_conn("s-read", None, 10, |_conn, _session| {
+            Err(DbError::Conflict {
+                code: af_desk_db::ERR_TODO_READ_DISABLED,
+                message: "history blocked".to_string(),
+            })
+        })
+        .expect_err("auth failure must block history read");
+    assert!(matches!(
+        err_hist,
+        DbError::Conflict {
+            code: af_desk_db::ERR_TODO_READ_DISABLED,
+            ..
+        }
+    ));
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET archived_at = '2026-12-27T00:00:00Z' WHERE id = 's-archived-read'",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE sessions SET deleted_at = '2026-12-27T00:00:00Z' WHERE id = 's-deleted-cap'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("archive and soft-delete sessions");
+
+    let archived_read_err = db
+        .get_session_todos_checked("s-archived-read")
+        .expect_err("archived session read must fail");
+    assert!(matches!(
+        archived_read_err,
+        DbError::Conflict {
+            code: ERR_TODO_SESSION_ARCHIVED,
+            ..
+        }
+    ));
+    let archived_hist_err = db
+        .list_session_todo_history_limited("s-archived-read", None, 10)
+        .expect_err("archived session history must fail");
+    assert!(matches!(
+        archived_hist_err,
+        DbError::Conflict {
+            code: ERR_TODO_SESSION_ARCHIVED,
+            ..
+        }
+    ));
+
+    db.with_conn(|conn| {
+        let missing = af_desk_db::session_todos::get_session_on_conn(conn, "s-deleted-cap")
+            .expect_err("soft-deleted session must be hidden from normal lookup");
+        assert!(matches!(
+            missing,
+            DbError::NotFound {
+                code: "session_not_found",
+                ..
+            }
+        ));
+        let found = af_desk_db::session_todos::get_session_for_permission_cap_on_conn(
+            conn,
+            "s-deleted-cap",
+        )
+        .expect("permission cap lookup must still see soft-deleted session");
+        assert_eq!(found.id, "s-deleted-cap");
+        Ok(())
+    })
+    .expect("permission cap lookup check");
+}

@@ -292,3 +292,17 @@ pub fn get_session_on_conn(conn: &Connection, id: &str) -> Result<SessionRecord,
             message: format!("No such session {id}"),
         })
 }
+
+pub fn get_session_for_permission_cap_on_conn(
+    conn: &Connection,
+    id: &str,
+) -> Result<SessionRecord, DbError> {
+    let any_session = SESSION_SELECT.replacen(" WHERE deleted_at IS NULL", "", 1);
+    let sql = format!("{any_session} WHERE id = ?1 LIMIT 1");
+    conn.query_row(&sql, [id], row_to_session)
+        .optional()?
+        .ok_or_else(|| DbError::NotFound {
+            code: "session_not_found",
+            message: format!("No such session {id}"),
+        })
+}

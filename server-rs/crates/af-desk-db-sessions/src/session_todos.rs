@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::SessionsDb;
-use crate::session_read::get_session_on_conn;
+pub use crate::session_read::{get_session_for_permission_cap_on_conn, get_session_on_conn};
 
 pub const ERR_TODO_REVISION_CONFLICT: &str = "todo_revision_conflict";
 pub const ERR_TODO_IDEMPOTENCY_MISMATCH: &str = "todo_idempotency_mismatch";
@@ -20,8 +20,12 @@ pub const ERR_TODO_SPLIT_PARENT_CHILD_OVERLAP: &str = "todo_split_parent_child_o
 pub const ERR_TODO_TOO_MANY_ENTRIES: &str = "too_many_entries";
 pub const ERR_TODO_SESSION_ARCHIVED: &str = "session_archived";
 pub const ERR_TODO_WRITE_DISABLED: &str = "todo_write_disabled";
+pub const ERR_TODO_READ_DISABLED: &str = "todo_read_disabled";
+pub const ERR_TODO_PERMISSION_CHANGED: &str = "todo_permission_changed";
 pub const ERR_TODO_INVALID_INTEGER: &str = "todo_invalid_integer";
 pub const ERR_TODO_INVALID_PERSISTED_STATE: &str = "todo_invalid_persisted_state";
+pub const SESSION_TODO_HISTORY_DEFAULT_LIMIT: usize = 100;
+pub const SESSION_TODO_HISTORY_MAX_LIMIT: usize = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -118,10 +122,22 @@ pub fn is_non_user_started_by(started_by: &serde_json::Value) -> bool {
 pub trait SessionTodosStore {
     fn get_session_todos(&self, session_id: &str) -> Result<Option<SessionTodoState>, DbError>;
 
+    fn get_session_todos_checked(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SessionTodoState>, DbError>;
+
     fn list_session_todo_history(
         &self,
         session_id: &str,
         plan_id: Option<&str>,
+    ) -> Result<Vec<SessionTodoHistoryEntry>, DbError>;
+
+    fn list_session_todo_history_limited(
+        &self,
+        session_id: &str,
+        plan_id: Option<&str>,
+        limit: usize,
     ) -> Result<Vec<SessionTodoHistoryEntry>, DbError>;
 
     fn apply_session_todo_change(
@@ -664,6 +680,7 @@ fn list_history_on_conn(
     conn: &Connection,
     session_id: &str,
     plan_id: Option<&str>,
+    limit: Option<usize>,
 ) -> Result<Vec<SessionTodoHistoryEntry>, DbError> {
     let mut rows = Vec::new();
     let collect_row = |r: &rusqlite::Row<'_>| {
@@ -688,28 +705,61 @@ fn list_history_on_conn(
             r.get::<_, String>(17)?,
         ))
     };
-    let raw_rows = if let Some(pid) = plan_id {
-        let mut stmt = conn.prepare(
-            "SELECT id, session_id, plan_id, plan_revision, operation_id, payload_sha256,
-                    semantics, source, tracking_mode, turn_id, attempt_id, generation,
-                    correlation_id, changed, active_count, entries_json, remove_json, created_at
-             FROM session_todo_history
-             WHERE session_id = ?1 AND plan_id = ?2
-             ORDER BY plan_revision ASC, id ASC",
-        )?;
-        stmt.query_map(params![session_id, pid], collect_row)?
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        let mut stmt = conn.prepare(
-            "SELECT id, session_id, plan_id, plan_revision, operation_id, payload_sha256,
-                    semantics, source, tracking_mode, turn_id, attempt_id, generation,
-                    correlation_id, changed, active_count, entries_json, remove_json, created_at
-             FROM session_todo_history
-             WHERE session_id = ?1
-             ORDER BY plan_revision ASC, id ASC",
-        )?;
-        stmt.query_map([session_id], collect_row)?
-            .collect::<Result<Vec<_>, _>>()?
+    let raw_rows = match (plan_id, limit) {
+        (Some(pid), Some(max_rows)) => {
+            let clamped = i64::try_from(max_rows.min(SESSION_TODO_HISTORY_MAX_LIMIT))
+                .unwrap_or(SESSION_TODO_HISTORY_MAX_LIMIT as i64);
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, plan_id, plan_revision, operation_id, payload_sha256,
+                        semantics, source, tracking_mode, turn_id, attempt_id, generation,
+                        correlation_id, changed, active_count, entries_json, remove_json, created_at
+                 FROM session_todo_history
+                 WHERE session_id = ?1 AND plan_id = ?2
+                 ORDER BY plan_revision ASC, id ASC
+                 LIMIT ?3",
+            )?;
+            stmt.query_map(params![session_id, pid, clamped], collect_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        (Some(pid), None) => {
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, plan_id, plan_revision, operation_id, payload_sha256,
+                        semantics, source, tracking_mode, turn_id, attempt_id, generation,
+                        correlation_id, changed, active_count, entries_json, remove_json, created_at
+                 FROM session_todo_history
+                 WHERE session_id = ?1 AND plan_id = ?2
+                 ORDER BY plan_revision ASC, id ASC",
+            )?;
+            stmt.query_map(params![session_id, pid], collect_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        (None, Some(max_rows)) => {
+            let clamped = i64::try_from(max_rows.min(SESSION_TODO_HISTORY_MAX_LIMIT))
+                .unwrap_or(SESSION_TODO_HISTORY_MAX_LIMIT as i64);
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, plan_id, plan_revision, operation_id, payload_sha256,
+                        semantics, source, tracking_mode, turn_id, attempt_id, generation,
+                        correlation_id, changed, active_count, entries_json, remove_json, created_at
+                 FROM session_todo_history
+                 WHERE session_id = ?1
+                 ORDER BY plan_revision ASC, id ASC
+                 LIMIT ?2",
+            )?;
+            stmt.query_map(params![session_id, clamped], collect_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        (None, None) => {
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, plan_id, plan_revision, operation_id, payload_sha256,
+                        semantics, source, tracking_mode, turn_id, attempt_id, generation,
+                        correlation_id, changed, active_count, entries_json, remove_json, created_at
+                 FROM session_todo_history
+                 WHERE session_id = ?1
+                 ORDER BY plan_revision ASC, id ASC",
+            )?;
+            stmt.query_map([session_id], collect_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        }
     };
     for (
         id,
@@ -783,7 +833,7 @@ pub fn is_session_or_project_archived_on_conn(
     Ok(false)
 }
 
-fn ensure_session_writable_for_todos(
+pub fn ensure_session_not_archived_on_conn(
     conn: &Connection,
     session: &af_desk_db_core::models::SessionRecord,
 ) -> Result<(), DbError> {
@@ -797,6 +847,13 @@ fn ensure_session_writable_for_todos(
         });
     }
     Ok(())
+}
+
+fn ensure_session_writable_for_todos(
+    conn: &Connection,
+    session: &af_desk_db_core::models::SessionRecord,
+) -> Result<(), DbError> {
+    ensure_session_not_archived_on_conn(conn, session)
 }
 
 fn apply_change_on_tx(
@@ -1158,24 +1215,52 @@ fn apply_change_on_tx(
     })
 }
 
-impl SessionTodosStore for SessionsDb<'_> {
-    fn get_session_todos(&self, session_id: &str) -> Result<Option<SessionTodoState>, DbError> {
-        self.with_conn(|conn| load_session_todo_state_on_conn(conn, session_id))
+impl SessionsDb<'_> {
+    pub fn read_session_todos_with_conn<F>(
+        &self,
+        session_id: &str,
+        authorize: F,
+    ) -> Result<Option<SessionTodoState>, DbError>
+    where
+        F: FnOnce(&Connection, &af_desk_db_core::models::SessionRecord) -> Result<(), DbError>,
+    {
+        self.with_conn(|conn| {
+            let read = conn.unchecked_transaction()?;
+            let session = get_session_on_conn(&read, session_id)?;
+            session.validate_wire_role()?;
+            authorize(&read, &session)?;
+            load_session_todo_state_on_conn(&read, session_id)
+        })
     }
 
-    fn list_session_todo_history(
+    pub fn read_session_todo_history_with_conn<F>(
         &self,
         session_id: &str,
         plan_id: Option<&str>,
-    ) -> Result<Vec<SessionTodoHistoryEntry>, DbError> {
-        self.with_conn(|conn| list_history_on_conn(conn, session_id, plan_id))
+        limit: usize,
+        authorize: F,
+    ) -> Result<Vec<SessionTodoHistoryEntry>, DbError>
+    where
+        F: FnOnce(&Connection, &af_desk_db_core::models::SessionRecord) -> Result<(), DbError>,
+    {
+        self.with_conn(|conn| {
+            let read = conn.unchecked_transaction()?;
+            let session = get_session_on_conn(&read, session_id)?;
+            session.validate_wire_role()?;
+            authorize(&read, &session)?;
+            list_history_on_conn(&read, session_id, plan_id, Some(limit))
+        })
     }
 
-    fn apply_session_todo_change(
+    pub fn apply_session_todo_change_with_recheck<F>(
         &self,
         envelope: &TodoPlanChangeEnvelope,
         tracking_mode: TodoTrackingMode,
-    ) -> Result<TodoPlanApplyOutcome, DbError> {
+        recheck: F,
+    ) -> Result<TodoPlanApplyOutcome, DbError>
+    where
+        F: FnOnce(&Connection, &af_desk_db_core::models::SessionRecord) -> Result<(), DbError>,
+    {
         envelope.validate().map_err(|err| DbError::InvalidInput {
             code: err.code(),
             message: err.to_string(),
@@ -1184,8 +1269,54 @@ impl SessionTodosStore for SessionsDb<'_> {
         let payload_sha256 = compute_payload_sha256(envelope, tracking_mode)?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let current = get_session_on_conn(tx, &envelope.session_id)?;
+                current.validate_wire_role()?;
+                recheck(tx, &current)?;
                 apply_change_on_tx(tx, envelope, tracking_mode, &payload_sha256)
             })
         })
+    }
+}
+
+impl SessionTodosStore for SessionsDb<'_> {
+    fn get_session_todos(&self, session_id: &str) -> Result<Option<SessionTodoState>, DbError> {
+        self.with_conn(|conn| load_session_todo_state_on_conn(conn, session_id))
+    }
+
+    fn get_session_todos_checked(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SessionTodoState>, DbError> {
+        self.read_session_todos_with_conn(session_id, ensure_session_not_archived_on_conn)
+    }
+
+    fn list_session_todo_history(
+        &self,
+        session_id: &str,
+        plan_id: Option<&str>,
+    ) -> Result<Vec<SessionTodoHistoryEntry>, DbError> {
+        self.with_conn(|conn| list_history_on_conn(conn, session_id, plan_id, None))
+    }
+
+    fn list_session_todo_history_limited(
+        &self,
+        session_id: &str,
+        plan_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SessionTodoHistoryEntry>, DbError> {
+        self.read_session_todo_history_with_conn(
+            session_id,
+            plan_id,
+            limit,
+            ensure_session_not_archived_on_conn,
+        )
+    }
+
+    fn apply_session_todo_change(
+        &self,
+        envelope: &TodoPlanChangeEnvelope,
+        tracking_mode: TodoTrackingMode,
+    ) -> Result<TodoPlanApplyOutcome, DbError> {
+        self.apply_session_todo_change_with_recheck(envelope, tracking_mode, |_, _| Ok(()))
     }
 }
