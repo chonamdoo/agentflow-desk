@@ -739,6 +739,7 @@ public struct RootView: View {
                 connectionStore: stores.connection,
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
                 hostResourcesStore: stores.hostResources,
+                hasPendingApproval: stores.inbox.state.approvals.contains { $0.source == .sessionTool && $0.botId == sessionId },
                 liveSurfaceClient: stores.connection.state.workspace?.liveSurfaceClient()
             )
             .followingMovedSession { movedId in

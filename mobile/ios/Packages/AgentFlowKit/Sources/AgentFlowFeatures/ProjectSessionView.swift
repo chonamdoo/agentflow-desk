@@ -35,6 +35,8 @@ public struct ProjectSessionView: View {
     private let connectionStore: ConnectionStore?
     private let recallClient: (any ConversationRecallClientProtocol)?
     private let hostResourcesStore: HostResourcesStore?
+    private let followupsSettings: FollowupsSettings?
+    private let hasPendingApproval: Bool
     private let liveSurfaceClient: (any LiveSurfaceClientProtocol)?
     @FocusState private var composerFocused: Bool
 
@@ -58,6 +60,8 @@ public struct ProjectSessionView: View {
         connectionStore: ConnectionStore? = nil,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
         hostResourcesStore: HostResourcesStore? = nil,
+        followupsSettings: FollowupsSettings? = nil,
+        hasPendingApproval: Bool = false,
         liveSurfaceClient: (any LiveSurfaceClientProtocol)? = nil
     ) {
         self.sessionId = sessionId
@@ -79,6 +83,8 @@ public struct ProjectSessionView: View {
         self.connectionStore = connectionStore
         self.recallClient = recallClient
         self.hostResourcesStore = hostResourcesStore
+        self.followupsSettings = followupsSettings
+        self.hasPendingApproval = hasPendingApproval
         self.liveSurfaceClient = liveSurfaceClient
     }
 
@@ -99,6 +105,8 @@ public struct ProjectSessionView: View {
     @State private var activeRecallSheetId: String?
     @State private var isVerifyingQuotes = false
     @State private var choosingMaterial = false
+    @State private var loadedFollowupsSettings: FollowupsSettings?
+    @State private var hasProposedSwarmBatch = false
     @State private var activeMaterialSheetId: String?
     @State private var cardDeckExpanded = false
     @State private var earlierQueueExpanded = false
@@ -316,7 +324,8 @@ public struct ProjectSessionView: View {
                             isOffline: disconnected
                         ),
                         refreshTrigger: workItemsRefreshToken,
-                        repository: swarmBatchRepository
+                        repository: swarmBatchRepository,
+                        onProposedChange: { hasProposedSwarmBatch = $0 }
                     )
                 }
 
@@ -443,7 +452,7 @@ public struct ProjectSessionView: View {
                     }
                     .padding(.horizontal, AgentFlowSpace.u4)
                 }
-                composerBar(state: state, palette: palette)
+                composerBar(state: state, disconnected: disconnected, palette: palette)
             }
         }
         .task(id: "\(sessionId)-\(hostId ?? "offline")-\(sessionScope?.rawValue ?? "none")-\(projectsStore?.state.serverCapabilities.liveSurface.surface == true)") {
@@ -505,6 +514,14 @@ public struct ProjectSessionView: View {
         .onAppear {
             store.send(.open(sessionId: sessionId, projectName: projectName, cachedSession: cachedSession))
         }
+        .task(id: "\(hostId ?? "")|\(sessionId)|\(connectionStore?.state.pairedGeneration ?? 0)|\(disconnected)") {
+            guard followupsSettings == nil,
+                  !disconnected,
+                  let workspace = connectionStore?.state.workspace else { return }
+            let fetched = try? await workspace.fetchFollowupsSettings()
+            guard !Task.isCancelled else { return }
+            loadedFollowupsSettings = fetched
+        }
         .onDisappear {
             liveSurfaceModel.disconnect()
             dismissStopConfirmation()
@@ -531,6 +548,7 @@ public struct ProjectSessionView: View {
             closeMaterialPicker()
             dismissStopConfirmation()
             isVerifyingQuotes = false
+            loadedFollowupsSettings = nil
             store.send(.clearSubagentControls)
         }
         .onChange(of: choosingMaterial) { _, presented in
@@ -618,6 +636,8 @@ public struct ProjectSessionView: View {
             onRefresh?()
         case .subagentUpdated(let eventSessionId, let subagent):
             store.send(.realtimeSubagentUpdated(sessionId: eventSessionId, subagent: subagent))
+        case .followupsUpdated(let eventSessionId, let followups):
+            store.send(.realtimeFollowupsUpdated(sessionId: eventSessionId, followups: followups))
         case .disconnected(let eventSessionId):
             store.send(.realtimeDisconnected(sessionId: eventSessionId))
         }
@@ -754,6 +774,19 @@ public struct ProjectSessionView: View {
                 ),
                 send: { store.send($0) }
             )
+        }
+    }
+
+    static func hasActiveDecisionCard(
+        messages: [ProjectSessionMessage],
+        submittedChoiceBlockIds: Set<String>
+    ) -> Bool {
+        guard let offset = messages.lastIndex(where: { $0.role == .assistant }) else { return false }
+        guard !messages[(offset + 1)...].contains(where: { $0.role == .user }) else { return false }
+        let latest = messages[offset]
+        guard !submittedChoiceBlockIds.contains(latest.id) else { return false }
+        return GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: latest.genuiBlocksJson, agentName: "어시스턴트").contains { core in
+            core.isSelectable || core.canSubmitForm
         }
     }
 
@@ -1072,7 +1105,7 @@ public struct ProjectSessionView: View {
     }
 
     @ViewBuilder
-    private func composerBar(state: ProjectSessionState, palette: AgentFlowPalette) -> some View {
+    private func composerBar(state: ProjectSessionState, disconnected: Bool, palette: AgentFlowPalette) -> some View {
         let trimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         let canSend = canCompose && !state.accessState.isUnavailable && !state.isSendBusy && (!trimmed.isEmpty || !state.attachments.isEmpty)
 
@@ -1137,6 +1170,35 @@ public struct ProjectSessionView: View {
                 let canOpenRecallSearch = projectsStore != nil
                     && connectionStore != nil
                     && (recallClient != nil || connectionStore?.state.workspace != nil)
+                let hasPendingDecisionCard = Self.hasActiveDecisionCard(
+                    messages: state.messages,
+                    submittedChoiceBlockIds: submittedChoiceBlockIds
+                )
+                let effectiveFollowupsSettings = followupsSettings ?? loadedFollowupsSettings ?? FollowupsSettings(enabled: false, sendOnClick: false)
+                let followupConfig: ComposerFollowupSuggestionConfig? = state.visibleFollowupSuggestion(
+                    settings: effectiveFollowupsSettings,
+                    canCompose: canCompose && !disconnected,
+                    hasPendingApproval: hasPendingApproval,
+                    hasPendingDecisionCard: hasPendingDecisionCard || hasProposedSwarmBatch
+                ).map { visible in
+                    ComposerFollowupSuggestionConfig(
+                        suggestion: visible.suggestion,
+                        index: visible.index,
+                        total: visible.total,
+                        sendOnClick: effectiveFollowupsSettings.sendOnClick,
+                        busy: state.isSendBusy || isVerifyingQuotes,
+                        onCycle: { delta in store.send(.cycleFollowupSuggestion(delta: delta)) },
+                        onApply: { forceInsertOnly in
+                            store.send(.updateComposer(visible.suggestion.prompt))
+                            if forceInsertOnly || !effectiveFollowupsSettings.sendOnClick {
+                                composerFocused = true
+                            } else {
+                                store.send(.sendMessage)
+                            }
+                        },
+                        onDismiss: { store.send(.dismissFollowupSuggestion) }
+                    )
+                }
                 UnifiedChatComposer(
                     text: Binding(
                         get: { state.composerText },
@@ -1175,6 +1237,7 @@ public struct ProjectSessionView: View {
                             isDisabled: state.isSending || isVerifyingQuotes
                         )
                     },
+                    followupSuggestion: followupConfig,
                     textFieldIdentifier: "project-composer-field",
                     sendButtonIdentifier: "project-composer-send",
                     onSubmit: {
