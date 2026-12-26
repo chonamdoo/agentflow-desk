@@ -458,3 +458,57 @@ test('mutation selection keeps the full default and rechecks restored targets', 
   assert.equal(git('status', '--short'), '')
   assert.ok(!existsSync(join(cwd, 'target')))
 })
+
+test('stale or conflicting probe reports, invalid timeouts and cancelled signals never pass', async t => {
+  const head = 'a'.repeat(40), stale = 'b'.repeat(40)
+  for (const [reason, extra] of [
+    ['stale_report', { head: stale }],
+    ['stale_report', { build: stale }],
+    ['conflicting_report', { verdict: 'blocked' }],
+    ['conflicting_report', { ok: false }],
+    ['conflicting_report', { exit: 1 }],
+    ['conflicting_report', { status: 'failed' }],
+    ['conflicting_report', { executed: 0 }]
+  ]) {
+    const { options } = mutationCase(t, {
+      expectedHead: head,
+      run: async path => ({ ...(await guardRun(path)), ...extra })
+    })
+    const res = await verifyMutation(options)
+    assert.deepEqual([res.verdict, res.reason], ['blocked', reason], JSON.stringify(extra))
+  }
+  const normal = { freshness: true, lockAll: false }, rules = { safety: ['stale', 'duplicate'], recovery: ['recovery'] }
+  const conflictModel = await verifyModel({
+    normal, defect: { ...normal, freshness: false }, rules, expectedHead: head,
+    intended: [{ rule: 'stale', kind: 'reopened' }],
+    run: model => ({ ...withoutTrace(model), head: stale })
+  })
+  assert.deepEqual([conflictModel.verdict, conflictModel.reason], ['blocked', 'stale_report'])
+  const controller = new AbortController()
+  controller.abort()
+  const phases = []
+  const cancelledPair = await observePair({
+    rule: 'cancel',
+    subjects: { s: (_input, _sig, phase) => { phases.push(phase); return { ok: true } } },
+    positive: { input: 1, expected: { ok: true } },
+    negative: { input: 0, expected: { ok: false } },
+    signal: controller.signal
+  })
+  assert.deepEqual([cancelledPair.verdict, cancelledPair.gaps[0].reason, phases], ['blocked', 'cancelled', []])
+  const badTimeout = await observePair({
+    rule: 'timeout',
+    subjects: { s: input => ({ ok: input === 1 }) },
+    positive: { input: 1, expected: { ok: true } },
+    negative: { input: 0, expected: { ok: false } },
+    timeoutMs: 0
+  })
+  assert.deepEqual([badTimeout.verdict, badTimeout.gaps[0].reason], ['blocked', 'invalid_timeout'])
+  const seenPhases = []
+  const goodPair = await observePair({
+    rule: 'phase',
+    subjects: { s: (input, _sig, phase) => { seenPhases.push(phase); return { ok: input === 1 } } },
+    positive: { input: 1, expected: { ok: true } },
+    negative: { input: 0, expected: { ok: false } }
+  })
+  assert.deepEqual([goodPair.verdict, seenPhases], ['green', ['positive', 'negative', 'positive-again']])
+})

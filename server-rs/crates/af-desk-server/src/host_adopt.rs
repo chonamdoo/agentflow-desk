@@ -4142,13 +4142,14 @@ mod tests {
         .expect("sanitize");
 
         let conn = Connection::open(&staged).expect("reopen");
-        let row: (
+        type CheckProcessIdentityRow = (
             Option<i64>,
             Option<String>,
             Option<String>,
             Option<String>,
             Option<String>,
-        ) = conn
+        );
+        let row: CheckProcessIdentityRow = conn
             .query_row(
                 "SELECT check_pgid, check_boot_id, check_leader_lstart, \
                         check_restore_generation, check_unverified_since \

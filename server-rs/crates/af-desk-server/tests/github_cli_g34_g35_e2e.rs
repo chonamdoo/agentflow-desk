@@ -2357,7 +2357,7 @@ async fn mismatch_stays_while_the_board_cannot_be_read_and_leaves_with_the_card(
     let id = ObservedPrs::notice_id(1, "merge_mismatch");
     let (mut observer, shown) = fx.observer_with_notices();
     observer.run_round(0, &stop).await;
-    assert_eq!(notice_ids(&shown), [id.clone()]);
+    assert_eq!(notice_ids(&shown), std::slice::from_ref(&id));
 
     let unreadable = json!({ "projects": [
         { "id": "af-demo", "path": fx.repo, "error": "locked" }
