@@ -66,7 +66,6 @@ public struct RootView: View {
     @State private var projectDrawerPresented = false
     @State private var projectDrawerSearch = false
     @State private var keyboardVisible = false
-    @State private var hasStartedWorkspaceStream = false
     @AppStorage("desk.appearance") private var appearance = "system"
     private let stores: AppStores
 

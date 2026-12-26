@@ -686,6 +686,7 @@ private struct ChannelTicketsSectionView: View {
         guard expectedScope.profile != nil,
               let client = connection.state.workspace?.wave3ParityClient() else {
             if loadGeneration == generation {
+                isLoading = false
                 errorMessage = "등록된 기기를 확인하세요."
             }
             return
