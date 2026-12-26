@@ -32,3 +32,6 @@ pub mod subagent_stop;
 pub mod tool_call_items;
 pub mod work_items;
 pub mod worktree_claims;
+
+#[cfg(test)]
+mod memory_scope_tests;

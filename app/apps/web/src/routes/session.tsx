@@ -10,6 +10,7 @@ import {
 import { useEffect } from "react";
 import { EmptyState } from "@/components/common/bits";
 import { LiveSurfaceSessionEntry } from "@/components/live-surface/live-surface-mirror";
+import { PmWorkTasksPanel } from "@/components/orchestration/pm-work-tasks-panel";
 import { ThreadView } from "@/components/thread/thread-view";
 import { forkOriginText, isHandoff, isReview, isSideChat } from "@/lib/fork-origin";
 import { useFocusedTranscript, useSession } from "@/lib/queries";
@@ -128,6 +129,7 @@ export function SessionPage({
       key={sessionId}
       sessionId={sessionId}
       focusItemId={focusItemId}
+      belowHeader={session?.role === "pm" ? <PmWorkTasksPanel sessionId={sessionId} /> : undefined}
       aboveComposer={<LiveSurfaceSessionEntry sessionId={sessionId} />}
       empty={
         forkedFrom ? (

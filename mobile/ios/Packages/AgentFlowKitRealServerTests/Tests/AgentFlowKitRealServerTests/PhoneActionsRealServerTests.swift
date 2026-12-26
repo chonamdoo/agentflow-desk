@@ -880,5 +880,90 @@ final class PhoneActionsRealServerTests: XCTestCase {
         }
         await serverHandle.stop()
     }
+
+    func testSessionDetailIsolatesInitialTodoPlanAndWorkItemsTransitionUsesExpectedRevision() async throws {
+        let folder = try workFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try await withServer { server in
+            _ = try await owner(server, "POST", "/api/setup/complete", [:])
+            let project = try await owner(server, "POST", "/api/projects", [
+                "name": "할일 실서버 시험",
+                "path": folder.path
+            ])
+            let projectId = try XCTUnwrap((project["project"] as? [String: Any])?["id"] as? String ?? project["id"] as? String)
+            let createdSession = try await owner(server, "POST", "/api/sessions", [
+                "projectId": projectId,
+                "cwd": folder.path,
+                "title": "할일 대화",
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "supervised"
+            ])
+            let sessionId = try XCTUnwrap((createdSession["session"] as? [String: Any])?["id"] as? String ?? createdSession["id"] as? String)
+
+            let phone = try await pair(server, scope: .standard)
+            let viewer = try await pair(server, scope: .readonly)
+
+            let initialDetail = try await phone.repository.fetchSessionDetail(sessionId: sessionId)
+            XCTAssertNil(initialDetail.activeTodoPlan)
+
+            let workItemsRepo = LiveSessionWorkItemsRepository(api: phone.api, profileStore: phone.profiles)
+            let viewerWorkItemsRepo = LiveSessionWorkItemsRepository(api: viewer.api, profileStore: viewer.profiles)
+
+            let initialItems = try await workItemsRepo.fetchWorkItems(sessionId: sessionId)
+            XCTAssertTrue(initialItems.workItems.isEmpty)
+            XCTAssertFalse(initialItems.isRunDoneTruth)
+
+            let created = try await workItemsRepo.createWorkItem(
+                sessionId: sessionId,
+                input: SessionWorkItemCreateInput(
+                    title: "실서버 체크리스트",
+                    assignee: "ios",
+                    verbatimConstraint: "run.done 분리"
+                )
+            )
+            XCTAssertEqual(created.workItem.status, .open)
+            XCTAssertEqual(created.workItem.revision, 1)
+            XCTAssertFalse(created.isRunDoneTruth)
+
+            let transitioned = try await workItemsRepo.transitionWorkItem(
+                sessionId: sessionId,
+                workItemId: created.workItem.id,
+                input: SessionWorkItemTransitionInput(
+                    status: .inProgress,
+                    expectedRevision: created.workItem.revision
+                )
+            )
+            XCTAssertEqual(transitioned.workItem.status, .inProgress)
+            XCTAssertEqual(transitioned.workItem.revision, 2)
+            XCTAssertFalse(transitioned.isRunDoneTruth)
+
+            var caughtConflict = false
+            do {
+                _ = try await workItemsRepo.transitionWorkItem(
+                    sessionId: sessionId,
+                    workItemId: created.workItem.id,
+                    input: SessionWorkItemTransitionInput(
+                        status: .blocked,
+                        expectedRevision: 1
+                    )
+                )
+            } catch {
+                caughtConflict = SessionWorkItemsPolicy.isStaleRevisionConflict(error)
+            }
+            XCTAssertTrue(caughtConflict)
+
+            let viewerRefusal = try await refusalCode {
+                _ = try await viewerWorkItemsRepo.createWorkItem(
+                    sessionId: sessionId,
+                    input: SessionWorkItemCreateInput(title: "보기 전용 차단")
+                )
+            }
+            XCTAssertEqual(viewerRefusal, "mobile_readonly")
+
+            let afterDetail = try await phone.repository.fetchSessionDetail(sessionId: sessionId)
+            XCTAssertNil(afterDetail.activeTodoPlan)
+        }
+    }
 }
 #endif

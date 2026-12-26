@@ -19,6 +19,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { isMockMode } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { isWorkTaskSession } from "@/lib/pm-work-tasks";
 import { useSnapshot } from "@/lib/queries";
 import { runnerStatusText } from "@/lib/runner-status";
 import { shellMetrics } from "@/lib/shell-metrics";
@@ -53,7 +54,9 @@ function RecentSessions({ close }: { close: () => void }) {
   const { data, isError } = useSnapshot();
   const { t } = useI18n();
   const recent = data?.sessions
-    .filter((session) => session.role === "agent" && !session.archivedAt)
+    .filter(
+      (session) => session.role === "agent" && !session.archivedAt && !isWorkTaskSession(session),
+    )
     .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
     .slice(0, 10);
   return (

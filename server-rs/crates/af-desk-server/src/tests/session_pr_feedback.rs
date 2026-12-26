@@ -2160,3 +2160,273 @@ fn post_turn_reconcile_throttles_and_shares_rate_limit() {
     assert!(!state.try_begin_project_reconcile("acme/third", 110_000));
     assert!(state.try_begin_project_reconcile("acme/third", 220_001));
 }
+
+#[test]
+fn parse_retry_after_secs_supports_reset_timestamp_and_clamps_safely() {
+    let now_ms = 1_700_000_000_000;
+    assert_eq!(
+        parse_retry_after_secs_at(
+            "HTTP 429 Retry-After: 900; X-RateLimit-Reset: 1700000300",
+            now_ms
+        ),
+        900
+    );
+    assert_eq!(
+        parse_retry_after_secs_at(
+            "HTTP 403 rate limit exceeded; X-RateLimit-Reset: 1700000450",
+            now_ms
+        ),
+        450
+    );
+    assert_eq!(
+        parse_retry_after_secs_at(
+            "HTTP 403 rate limit exceeded; X-RateLimit-Reset: 1700010000",
+            now_ms
+        ),
+        3_600
+    );
+    assert_eq!(
+        parse_retry_after_secs_at(
+            "HTTP 403 rate limit exceeded; X-RateLimit-Reset: 1699999900",
+            now_ms
+        ),
+        600
+    );
+    assert_eq!(
+        parse_retry_after_secs_at("connection reset: 104 rate limit", now_ms),
+        600
+    );
+    assert_eq!(
+        parse_retry_after_secs_at("HTTP 429 Retry-After: 0; reset: 1700000120", now_ms),
+        120
+    );
+}
+
+#[test]
+fn shared_rate_limit_preserves_newer_and_longer_waits_and_resets_after_success() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!(
+        "af-pr-fb-shared-wait-{}-{nanos}",
+        std::process::id()
+    ));
+    let data_dir = root.join("data");
+    let state_file = data_dir.join(GITHUB_RATE_LIMIT_STATE_FILE);
+
+    let shared = Arc::new(Mutex::new(PrFeedbackPollerState::default()));
+    let mut observer =
+        PrFeedbackPollerState::with_shared_rate_limit(Arc::clone(&shared), data_dir.clone());
+    let mut poller =
+        PrFeedbackPollerState::with_shared_rate_limit(Arc::clone(&shared), data_dir.clone());
+
+    observer.record_rate_limit("acme/demo", 1, 600, 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = fs::metadata(&data_dir)
+            .expect("dir meta")
+            .permissions()
+            .mode();
+        assert_eq!(dir_mode & 0o077, 0, "dir mode={dir_mode:o}");
+        let file_mode = fs::metadata(&state_file)
+            .expect("file meta")
+            .permissions()
+            .mode();
+        assert_eq!(file_mode & 0o077, 0, "file mode={file_mode:o}");
+    }
+    let tmp_count = fs::read_dir(&data_dir)
+        .expect("read data_dir")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+        .count();
+    assert_eq!(tmp_count, 0);
+    assert_eq!(
+        load_persisted_rate_limit(&state_file, 10_000),
+        GlobalRateLimitState {
+            until_ms: 600_000,
+            backoff_ms: 600_000,
+        }
+    );
+
+    let observed_gen = observer
+        .rate_limit_generation_if_allowed(605_000)
+        .expect("allowed after expiry");
+    poller.record_rate_limit("acme/demo", 2, 600, 605_100);
+    observer.record_success_since("acme/demo", 1, observed_gen, 605_200);
+
+    assert!(observer.is_globally_rate_limited(605_200));
+    assert_eq!(
+        observer.global_rate_limited_until_ms_for(605_200),
+        1_805_100
+    );
+    assert!(state_file.is_file());
+    assert_eq!(
+        load_persisted_rate_limit(&state_file, 605_200),
+        GlobalRateLimitState {
+            until_ms: 1_805_100,
+            backoff_ms: 1_200_000,
+        }
+    );
+
+    observer.record_rate_limit("acme/demo", 3, 600, 605_300);
+    assert_eq!(poller.global_rate_limited_until_ms_for(605_300), 1_805_100);
+    assert_eq!(
+        load_persisted_rate_limit(&state_file, 605_300),
+        GlobalRateLimitState {
+            until_ms: 1_805_100,
+            backoff_ms: 1_200_000,
+        }
+    );
+
+    poller.record_rate_limit("acme/demo", 4, 1_800, 605_400);
+    assert_eq!(
+        observer.global_rate_limited_until_ms_for(605_400),
+        2_405_400
+    );
+    assert_eq!(
+        load_persisted_rate_limit(&state_file, 605_400),
+        GlobalRateLimitState {
+            until_ms: 2_405_400,
+            backoff_ms: 1_800_000,
+        }
+    );
+
+    let recover_gen = observer
+        .rate_limit_generation_if_allowed(2_410_000)
+        .expect("allowed after 2_405_400");
+    observer.record_success_since("acme/demo", 1, recover_gen, 2_410_000);
+    assert!(!poller.is_globally_rate_limited(2_410_000));
+    assert!(!state_file.exists());
+
+    observer.record_rate_limit("acme/demo", 2, 600, 2_410_100);
+    assert_eq!(
+        poller.global_rate_limited_until_ms_for(2_410_100),
+        3_010_100
+    );
+    assert_eq!(
+        load_persisted_rate_limit(&state_file, 2_410_100),
+        GlobalRateLimitState {
+            until_ms: 3_010_100,
+            backoff_ms: 600_000,
+        }
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shared_rate_limit_discards_far_future_state_and_isolates_other_data_dir() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!(
+        "af-pr-fb-far-future-{}-{nanos}",
+        std::process::id()
+    ));
+    let data_dir_a = root.join("data-a");
+    let data_dir_b = root.join("data-b");
+    fs::create_dir_all(&data_dir_a).expect("mkdir data_dir_a");
+    fs::create_dir_all(&data_dir_b).expect("mkdir data_dir_b");
+    let state_file_a = data_dir_a.join(GITHUB_RATE_LIMIT_STATE_FILE);
+    fs::write(
+        &state_file_a,
+        r#"{"version":1,"recordedAtMs":9000000000000,"untilMs":9000000600000,"backoffMs":600000}"#,
+    )
+    .expect("write far-future state");
+
+    let shared = Arc::new(Mutex::new(PrFeedbackPollerState::default()));
+    let mut observer =
+        PrFeedbackPollerState::with_shared_rate_limit(Arc::clone(&shared), data_dir_a.clone());
+    let mut poller =
+        PrFeedbackPollerState::with_shared_rate_limit(Arc::clone(&shared), data_dir_a.clone());
+
+    assert!(!observer.is_globally_rate_limited(20_000));
+    assert_eq!(observer.global_rate_limited_until_ms_for(20_000), 0);
+
+    observer.record_rate_limit("acme/demo", 1, 600, 20_000);
+    assert!(poller.is_globally_rate_limited(100_000));
+    assert_eq!(poller.global_rate_limited_until_ms_for(100_000), 620_000);
+    assert_eq!(
+        load_persisted_rate_limit(&state_file_a, 100_000),
+        GlobalRateLimitState {
+            until_ms: 620_000,
+            backoff_ms: 600_000,
+        }
+    );
+
+    observer.record_rate_limit("acme/demo", 1, 600, 10_000_000);
+    assert!(poller.is_globally_rate_limited(10_100_000));
+    assert!(!poller.is_globally_rate_limited(1_000_000));
+    poller.record_rate_limit("acme/demo", 2, 600, 1_000_000);
+    assert!(observer.is_globally_rate_limited(1_100_000));
+    assert_eq!(
+        observer.global_rate_limited_until_ms_for(1_100_000),
+        1_600_000
+    );
+
+    let mut other =
+        PrFeedbackPollerState::with_shared_rate_limit(Arc::clone(&shared), data_dir_b.clone());
+    {
+        let mut guard = shared.lock().expect("lock shared");
+        assert!(!guard.attach_data_dir_if_unset(&data_dir_b, 1_100_000));
+    }
+    other.record_rate_limit("acme/other", 9, 1_800, 1_100_000);
+    assert_eq!(
+        observer.global_rate_limited_until_ms_for(1_100_000),
+        1_600_000
+    );
+    assert_eq!(
+        load_persisted_rate_limit(&state_file_a, 1_100_000),
+        GlobalRateLimitState {
+            until_ms: 1_600_000,
+            backoff_ms: 600_000,
+        }
+    );
+    assert!(!data_dir_b.join(GITHUB_RATE_LIMIT_STATE_FILE).exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn load_persisted_rate_limit_rejects_oversized_and_symlink_files() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root =
+        std::env::temp_dir().join(format!("af-pr-fb-hardening-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&root).expect("mkdir root");
+
+    let oversized = root.join("oversized.json");
+    let pad = " ".repeat(5_000);
+    fs::write(
+        &oversized,
+        format!(r#"{{"version":1,"recordedAtMs":0,"untilMs":600000,"backoffMs":600000}}{pad}"#),
+    )
+    .expect("write oversized");
+    assert_eq!(
+        load_persisted_rate_limit(&oversized, 10_000),
+        GlobalRateLimitState::default()
+    );
+
+    #[cfg(unix)]
+    {
+        let real = root.join("real.json");
+        fs::write(
+            &real,
+            r#"{"version":1,"recordedAtMs":0,"untilMs":600000,"backoffMs":600000}"#,
+        )
+        .expect("write real");
+        let link = root.join("link.json");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert_eq!(
+            load_persisted_rate_limit(&link, 10_000),
+            GlobalRateLimitState::default()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
