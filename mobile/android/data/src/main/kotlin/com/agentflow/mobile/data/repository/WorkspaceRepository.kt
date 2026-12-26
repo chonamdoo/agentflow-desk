@@ -45,7 +45,7 @@ class WorkspaceRepository @Inject constructor(
     private val sessionExpiry: SessionExpiry,
     private val notes: Lazy<WorkspaceNotes>,
 ) : Workspace {
-    private class Rejected(message: String) : Exception(message)
+    private class Rejected(message: String?) : Exception(message)
 
     private suspend fun <T> request(host: HostProfile, write: Boolean = false, call: suspend (HostBinding) -> T): Result<T> {
         val endpoint = registry.snapshot()
@@ -226,6 +226,17 @@ class WorkspaceRepository @Inject constructor(
     override suspend fun archiveSession(host: HostProfile, session: String) = request(host, write = true) { binding ->
         api.archiveSession(binding, session).value().toSessionArchive()
     }
+
+    override suspend fun refreshProviderModels(host: HostProfile, providerId: String): Result<Unit> =
+        request(host, write = true) { binding ->
+            val id = providerId.trim()
+            if (id.isEmpty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') || id.any { it.isWhitespace() || it == '\u0000' }) {
+                throw Rejected("프로바이더를 확인할 수 없습니다.")
+            }
+            val payload = api.refreshProviderModels(binding, id).value()
+            if (payload.status == "failed") throw Rejected(payload.error?.trim()?.ifEmpty { null })
+            if (payload.status != "live") throw Rejected("서버 응답을 확인할 수 없습니다. 목록을 새로 고치세요.")
+        }
 
     override suspend fun edit(host: HostProfile, change: WorkspaceEdit) = request(host, write = true) { binding ->
         when (change) {

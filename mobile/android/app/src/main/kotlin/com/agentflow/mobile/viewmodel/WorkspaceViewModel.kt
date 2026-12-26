@@ -16,7 +16,10 @@ import com.agentflow.mobile.prefs.DevicePrefs
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.sync.Mutex
@@ -122,6 +125,19 @@ class WorkspaceViewModel @Inject constructor(
             expectedRepo = repo,
             forSend = true,
         )
+
+    suspend fun refreshProviderModels(
+        host: HostProfile,
+        providerIds: List<String>,
+        providerNames: Map<String, String>,
+    ): List<Pair<String, String?>> = coroutineScope {
+        providerIds.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct().map { id ->
+            async {
+                val result = repository.refreshProviderModels(host, id)
+                result.exceptionOrNull()?.let { (providerNames[id] ?: id) to it.message?.trim()?.ifEmpty { null } }
+            }
+        }.awaitAll().filterNotNull()
+    }
 
     suspend fun generalSettings(host: HostProfile) = repository.generalSettings(host)
 

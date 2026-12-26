@@ -653,6 +653,14 @@ fun AgentFlowAppShell(
             effectiveHostStatus?.mode != com.agentflow.mobile.core.model.HostMode.QUARANTINE &&
             effectiveHostStatus?.mode != com.agentflow.mobile.core.model.HostMode.ADOPTING
     }
+    val refreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? =
+        remember(activeHost, allowEdit, workspace) {
+            if (activeHost != null && allowEdit) {
+                { ids, names -> workspace.refreshProviderModels(activeHost, ids, names) }
+            } else {
+                null
+            }
+        }
     val composerDirectorySource = remember(directoryHost, usageViewModel) {
         directoryHost?.let { host ->
             com.agentflow.mobile.ui.components.ComposerDirectorySource(
@@ -816,6 +824,7 @@ fun AgentFlowAppShell(
                             onReadMaterialResult = briefingViewModel::recentProjectMaterialResult,
                             onCachedMaterial = briefingViewModel::cachedProjectMaterial,
                             onSelectModel = briefingViewModel::selectModel,
+                            onRefreshModels = refreshModels,
                             projects = activeProjects,
                             onSelectProjectTarget = { targetId ->
                                 engageHome()
@@ -1077,6 +1086,7 @@ fun AgentFlowAppShell(
                         onInterrupt = { projectSessionViewModel.interruptTurn(key.sessionId) },
                         onLoadModels = projectSessionViewModel::loadModels,
                         onSelectModel = projectSessionViewModel::selectModel,
+                        onRefreshModels = refreshModels,
                         onRetry = {
                             homeViewModel.refresh()
                             projectSessionViewModel.refresh()
@@ -1622,6 +1632,7 @@ fun AgentFlowAppShell(
                         onToggleDeepDrill = botLiveViewModel::toggleDeepDrill,
                         onLoadModels = botLiveViewModel::loadChatModels,
                         onSelectModel = botLiveViewModel::selectChatModel,
+                        onRefreshModels = refreshModels,
                         canToggleMcp = allowEdit,
                         onToggleMcpInstall = onToggleMcp,
                         onOpenApproval = onOpenApproval,

@@ -88,6 +88,7 @@ public struct RootView: View {
         #endif
         .environment(projectNotes)
         .environment(\.naraSheetCoordinator, router.sheetCoordinator)
+        .environment(\.searchHitHost, SearchHitHost(stores: stores))
         .environment(
             \.projectWorkspaceContext,
             ProjectWorkspaceContext(
@@ -1052,12 +1053,6 @@ public struct RootView: View {
                 pendingApprovals: stores.inbox.state.approvals,
                 onOpenApproval: { router.push(.approval(approvalId: $0)) },
                 onDismiss: router.dismissal(for: route)
-            )
-        case .stopHandoff(let runId, let exitCode):
-            RemoteStopHandoffView(
-                runId: runId,
-                exitCode: exitCode,
-                onOpenGlobalHalt: { router.push(.halt) }
             )
         case .notifications:
             NotificationsView(

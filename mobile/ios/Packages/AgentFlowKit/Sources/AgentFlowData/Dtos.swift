@@ -614,7 +614,7 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         return try decode(stored?.envelope ?? data).keepingGenuiSources(stored?.sources ?? [])
     }
 
-    private func keepingGenuiSources(_ sources: [String?]) -> SessionDetailResponseDTO {
+    func keepingGenuiSources(_ sources: [String?]) -> SessionDetailResponseDTO {
         guard var items, items.contains(where: { $0.item?.objectValue?["genuiBlocks"] != nil }) else { return self }
         let isAligned = sources.count == items.count
         for index in items.indices { items[index].genuiSource = .response(isAligned ? sources[index] : nil) }
@@ -2672,9 +2672,10 @@ public struct DeskSettingsDTO: Codable, Sendable {
 }
 
 public struct ProviderAccountDetailDTO: Decodable, Sendable {
-    public let id, providerKind, label, authMode, archivedAt, displayAlias: String?
+    public let id, providerKind, providerDisplayName, label, authMode, archivedAt, displayAlias: String?
     public let enabled: Bool?
     public let priority, defaultDisplayNumber: Int?
+    public let capabilities: ProviderAccountCapabilities?
 }
 
 public struct ProviderAccountUsageMetaDTO: Decodable, Sendable {
@@ -2704,6 +2705,8 @@ public struct ProviderAccountEnvelopeDTO: Decodable, Sendable {
 
 public struct ProviderAccountsResponseDTO: Decodable, Sendable {
     public let accounts: [ProviderAccountEnvelopeDTO]?
+    public let providerCapabilities: [String: ProviderAccountCapabilities]?
+    public let providerDisplayNames: [String: String]?
 }
 
 public struct AccountFailoverPatchRequestDTO: Encodable, Sendable {

@@ -107,7 +107,8 @@ internal fun WorkspaceScreen(
     lastReadEpochMs: Long,
 ) {
     val tokens = AgentFlowTokens.colors
-    val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
+    val canRefreshModels = MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
+    val writable = online && canRefreshModels
     var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
     var managing by rememberSaveable { mutableStateOf(false) }
     var showTools by rememberSaveable { mutableStateOf(false) }
@@ -660,6 +661,11 @@ internal fun WorkspaceScreen(
                 selectedNewChatAccounts = if (writable) selectedNewChatAccounts else emptyMap(),
                 onLoadStarterIssues = workspace::starterIssues,
                 onRevalidateStarterIssue = workspace::revalidateStarterIssue,
+                onRefreshModels = if (canRefreshModels) {
+                    { ids, names -> workspace.refreshProviderModels(host, ids, names) }
+                } else {
+                    null
+                },
                 onCreateEmptyProject = if (onCreateEmptyProject != null) ::createEmptyProject else null,
                 emptyProjectConflict = emptyConflict,
                 onOpenExistingProject = ::openExistingProject,
