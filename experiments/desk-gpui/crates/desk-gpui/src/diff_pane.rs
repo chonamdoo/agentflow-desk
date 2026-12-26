@@ -3272,17 +3272,6 @@ impl DiffPane {
                     .text_color(danger_fg)
                     .child(err.clone()),
             );
-        } else if self.file_loading && self.loaded_file.is_none() {
-            viewer_body = viewer_body.child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(type_scale::legacy::T12))
-                    .text_color(rgb(palette.fg3))
-                    .child("파일 불러오는 중…"),
-            );
         } else if let Some(file) = &self.loaded_file {
             if file.binary {
                 viewer_body = viewer_body.child(

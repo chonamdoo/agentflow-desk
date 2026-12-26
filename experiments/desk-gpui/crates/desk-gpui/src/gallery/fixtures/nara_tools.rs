@@ -30,7 +30,7 @@ const LONG_TITLE: &str =
 pub const TOOLS_ENTRIES: &[GalleryEntry] = gallery_entries!(NaraTools, TOOLS_SOURCES;
     "typical", Typical, tools_typical, || sv(&["작업 도구", "src/lib.rs", "정기 점검", "자동 실행 켜짐"]), None;
     "empty", Empty, tools_empty, || sv(&["작업 도구", "볼 것이 없어요."]), None;
-    "dense", Dense, tools_dense, || sv(&["작업 도구", "deploy.sh", "스크립트 · 4 KB · 실행 주의", "빌드 점검", "야간 회귀"]), None;
+    "dense", Dense, tools_dense, || sv(&["작업 도구", "deploy.sh", "4 KB · 실행 주의", "빌드 점검", "야간 회귀"]), None;
     "long-text", LongText, tools_long_text, || sv(&[LONG_TITLE, "작업 도구"]), None;
     "blocked", Blocked, tools_blocked, || sv(&["전체 정지 상태", "전체 정지 해제"]), None;
     "busy", Busy, tools_busy, || sv(&["터미널 출력", "테스트 실행 중", "전체 정지 요청 중"]), None;

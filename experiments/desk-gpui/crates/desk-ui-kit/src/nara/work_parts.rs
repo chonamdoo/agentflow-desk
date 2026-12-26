@@ -139,6 +139,7 @@ pub fn nara_view_with_slots(
     let mut header = div()
         .w_full()
         .min_w(px(nara_layout::ZERO_PX))
+        .flex_shrink_0()
         .flex()
         .items_center()
         .justify_between()

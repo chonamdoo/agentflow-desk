@@ -720,6 +720,7 @@ fn describe_session_meta(
 }
 
 struct JourneyEnv {
+    window: gpui::AnyWindowHandle,
     backend_ctrl: Arc<BackendController>,
     ui_tx: async_channel::Sender<BackendMsg>,
     rt: Arc<tokio::runtime::Runtime>,
@@ -736,6 +737,7 @@ async fn run_connected_journey(
     env: JourneyEnv,
 ) -> Result<(), String> {
     let JourneyEnv {
+        window,
         backend_ctrl,
         ui_tx,
         rt,
@@ -2639,30 +2641,132 @@ async fn run_connected_journey(
                 ));
             }
         }
-
-        let diff = a.diff_pane.clone();
-        let expected_tabs = [
-            crate::diff_pane::InspectorTab::Files,
-            crate::diff_pane::InspectorTab::Changes,
-            crate::diff_pane::InspectorTab::Browser,
-            crate::diff_pane::InspectorTab::Workbench,
-            crate::diff_pane::InspectorTab::Files,
-        ];
-        for tab in expected_tabs {
-            diff.update(cx, |pane, cx| {
-                pane.set_tab(tab, cx);
-            });
-            let actual = diff.read(cx).active_tab;
-            if actual != tab {
-                return Err(format!(
-                    "diff_pane tab transition failed: expected {tab:?}, got {actual:?}"
-                ));
-            }
-        }
         cx.notify();
         Ok::<(), String>(())
     })
     .map_err(|e| format!("verify nara tools/usage real-server wiring: {e}"))??;
+
+    let diff_probe: crate::bots_pane::LayoutProbe =
+        Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+    let browser_probe: crate::bots_pane::LayoutProbe =
+        Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+    let workbench_probe: crate::ui_components::ChildLayoutProbe =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (diff, browser, workbench) = app
+        .update(cx, |a, cx| {
+            a.center_mode = crate::CenterMode::Home;
+            a.right_panel.close_image_preview();
+            a.right_panel.set_diff_open(true);
+            let diff = a.diff_pane.clone();
+            let (browser, workbench) = diff.update(cx, |pane, cx| {
+                pane.session_id = Some(live_session_sid.clone());
+                pane.layout_probe = Some(Arc::clone(&diff_probe));
+                pane.browser.update(cx, |b, _| {
+                    b.layout_probe = Some(Arc::clone(&browser_probe));
+                });
+                pane.workbench_git.update(cx, |w, _| {
+                    w.layout_probe = Some(std::rc::Rc::clone(&workbench_probe));
+                });
+                (pane.browser.clone(), pane.workbench_git.clone())
+            });
+            cx.notify();
+            (diff, browser, workbench)
+        })
+        .map_err(|e| format!("prepare diff_pane probes: {e}"))?;
+
+    let expected_tabs = [
+        crate::diff_pane::InspectorTab::Files,
+        crate::diff_pane::InspectorTab::Changes,
+        crate::diff_pane::InspectorTab::Browser,
+        crate::diff_pane::InspectorTab::Workbench,
+        crate::diff_pane::InspectorTab::Files,
+    ];
+    for tab in expected_tabs {
+        diff_probe.lock().expect("clear diff probe").clear();
+        browser_probe.lock().expect("clear browser probe").clear();
+        workbench_probe.borrow_mut().clear();
+        app.update(cx, |a, cx| {
+            a.diff_pane.update(cx, |pane, cx| {
+                pane.set_tab(tab, cx);
+            });
+            cx.notify();
+        })
+        .map_err(|e| format!("switch diff_pane tab to {tab:?}: {e}"))?;
+        window
+            .update(cx, |_, win, cx| {
+                win.draw(cx).clear();
+                win.draw(cx).clear();
+            })
+            .map_err(|e| format!("draw window for diff_pane tab {tab:?}: {e}"))?;
+        wait_for(
+            cx,
+            &format!("diff_pane rendered view for tab {tab:?}"),
+            Duration::from_secs(5),
+            |cx| {
+                let active_matches = app
+                    .read_with(cx, |a, cx| a.diff_pane.read(cx).active_tab == tab)
+                    .unwrap_or(false);
+                if !active_matches {
+                    return false;
+                }
+                let dp = diff_probe.lock().expect("lock diff probe");
+                let has_shell = dp.contains_key("diff-header") && dp.contains_key("diff-body");
+                if !has_shell {
+                    return false;
+                }
+                let has_status = dp.contains_key("diff-status-left");
+                let has_changes_bar =
+                    dp.contains_key("diff-toolbar-picker") && dp.contains_key("diff-toolbar-mode");
+                let has_browser = !browser_probe.lock().expect("lock browser probe").is_empty();
+                let has_workbench = !workbench_probe.borrow().is_empty();
+                match tab {
+                    crate::diff_pane::InspectorTab::Files => {
+                        has_status && !has_changes_bar && !has_browser && !has_workbench
+                    }
+                    crate::diff_pane::InspectorTab::Changes => {
+                        has_status && has_changes_bar && !has_browser && !has_workbench
+                    }
+                    crate::diff_pane::InspectorTab::Browser => {
+                        !has_status && !has_changes_bar && has_browser && !has_workbench
+                    }
+                    crate::diff_pane::InspectorTab::Workbench => {
+                        !has_status && !has_changes_bar && !has_browser && has_workbench
+                    }
+                }
+            },
+            |cx| {
+                let active = app
+                    .read_with(cx, |a, cx| a.diff_pane.read(cx).active_tab)
+                    .ok();
+                let diff_keys: Vec<&'static str> = diff_probe
+                    .lock()
+                    .expect("lock diff probe")
+                    .keys()
+                    .copied()
+                    .collect();
+                let browser_keys: Vec<&'static str> = browser_probe
+                    .lock()
+                    .expect("lock browser probe")
+                    .keys()
+                    .copied()
+                    .collect();
+                let wb_keys: Vec<String> = workbench_probe
+                    .borrow()
+                    .iter()
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                format!(
+                    "tab={tab:?}, active={active:?}, diff_keys={diff_keys:?}, browser_keys={browser_keys:?}, workbench_keys={wb_keys:?}"
+                )
+            },
+        )
+        .await?;
+    }
+    let _ = app.update(cx, |_, cx| {
+        diff.update(cx, |p, _| p.layout_probe = None);
+        browser.update(cx, |b, _| b.layout_probe = None);
+        workbench.update(cx, |w, _| w.layout_probe = None);
+    });
 
     rt.block_on(realtime.shutdown());
     println!(
@@ -2825,7 +2929,8 @@ pub fn run() {
             let args_win = args.clone();
             let ui_rx_win = ui_rx.clone();
 
-            cx.open_window(
+            let window_handle = cx
+                .open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(platform_titlebar_options()),
@@ -2878,6 +2983,7 @@ pub fn run() {
                     cx,
                     app_entity,
                     JourneyEnv {
+                        window: window_handle.into(),
                         backend_ctrl: backend_flow,
                         ui_tx,
                         rt: rt_flow,

@@ -484,7 +484,7 @@ pub fn nara_out_with_slots(
     };
     let mut meta_parts: Vec<&str> = Vec::new();
     let creator = out.creator.trim();
-    if !creator.is_empty() {
+    if !executable && !creator.is_empty() {
         meta_parts.push(creator);
     }
     let size_label = out.size_label.trim();
