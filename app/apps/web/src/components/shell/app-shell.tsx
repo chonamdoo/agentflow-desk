@@ -34,7 +34,7 @@ import {
   useLayoutStore,
 } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
-import { AmbientStatusFooter, AmbientTopBar } from "./ambient-bar";
+import { AmbientStatusFooter, AmbientTopBar, UnifiedHeaderProvider } from "./ambient-bar";
 import { CommandPalette } from "./command-palette";
 import { HostDisconnectBanner, HostModeBanner } from "./host-mode-banner";
 import { LiveEffects } from "./live-effects";
@@ -188,9 +188,13 @@ function Workspace() {
   const sideChatFallback =
     panel && hasSideChat && (!hasWorkbench || layout.rightTab === "side-chat") ? panel : undefined;
 
+  const [unifiedHeaderCount, setUnifiedHeaderCount] = useState(0);
+  const handleUnifiedHeaderCount = useCallback((delta: 1 | -1) => {
+    setUnifiedHeaderCount((prev) => Math.max(0, prev + delta));
+  }, []);
   const effectiveBottomChrome =
     isSettingsRoute && !shellChrome.isPhone ? "route-footer" : shellChrome.bottomChrome;
-  const hasUnifiedThreadHeader = Boolean(sessionId);
+  const hasUnifiedThreadHeader = unifiedHeaderCount > 0;
 
   return (
     <div
@@ -259,7 +263,9 @@ function Workspace() {
             <AfHoldBanner globalOnly />
             <AfUnregisteredScopesBanner />
             <div key="shell-outlet" className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              <Outlet />
+              <UnifiedHeaderProvider onCountChange={handleUnifiedHeaderCount}>
+                <Outlet />
+              </UnifiedHeaderProvider>
             </div>
             {effectiveBottomChrome === "desktop-footer" ? (
               pmProject ? null : (

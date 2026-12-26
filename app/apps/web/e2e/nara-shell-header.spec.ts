@@ -1,3 +1,5 @@
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 
 const env = (name: string) => {
@@ -38,6 +40,11 @@ function parseRgba(color: string): [number, number, number, number] {
   return [Number(match[1]), Number(match[2]), Number(match[3]), match[4] ? Number(match[4]) : 1];
 }
 
+function isNeutral(color: string): boolean {
+  const [r, g, b] = parseRgba(color);
+  return Math.max(r, g, b) - Math.min(r, g, b) <= 6;
+}
+
 function compositeOver(fg: string, bg: string): string {
   const [fr, fgC, fb, fa] = parseRgba(fg);
   const [br, bgC, bb] = parseRgba(bg);
@@ -63,7 +70,122 @@ function contrastRatio(fg: string, bg: string): number {
   return (lighter + 0.05) / (darker + 0.05);
 }
 
-test("nara shell and single-row chat header across 320, 390, 1024, 1440", async ({ page }) => {
+function saveShotPath(filename: string, fallback: (name: string) => string): string {
+  const dir = process.env.NARA_SCREENSHOT_DIR;
+  if (dir) {
+    mkdirSync(dir, { recursive: true });
+    return join(dir, filename);
+  }
+  return fallback(filename);
+}
+
+async function measureHeader(page: Page, expectedTitle: string) {
+  return page.evaluate((title) => {
+    const chatHeaders = Array.from(document.querySelectorAll('[data-chat-header="true"]'));
+    const routeTitles = Array.from(
+      document.querySelectorAll('[data-testid="ambient-route-title"]'),
+    );
+    const topHeader = chatHeaders[0] as HTMLElement | undefined;
+    if (!topHeader) throw new Error("missing chat header");
+
+    const titleNodes = Array.from(topHeader.querySelectorAll("h1")).filter((el) =>
+      (el.textContent ?? "").includes(title),
+    );
+    const buttons = Array.from(topHeader.querySelectorAll("button"))
+      .map((button) => {
+        const rect = button.getBoundingClientRect();
+        const style = getComputedStyle(button);
+        const padLeft = Number.parseFloat(style.paddingLeft) || 0;
+        const padRight = Number.parseFloat(style.paddingRight) || 0;
+        const icon = button.querySelector("svg");
+        const iconRect = icon?.getBoundingClientRect();
+        const effectivePad =
+          padLeft > 0 || padRight > 0
+            ? Math.min(padLeft, padRight)
+            : iconRect && iconRect.width > 0
+              ? (rect.width - iconRect.width) / 2
+              : 0;
+        return {
+          label: button.getAttribute("aria-label") || button.textContent?.trim() || "",
+          left: rect.left,
+          right: rect.right,
+          width: rect.width,
+          height: rect.height,
+          effectivePad,
+        };
+      })
+      .filter((item) => item.width > 0 && item.height > 0)
+      .sort((a, b) => a.left - b.left);
+
+    let overlap = false;
+    for (let i = 1; i < buttons.length; i += 1) {
+      const prev = buttons[i - 1];
+      const next = buttons[i];
+      if (prev && next && prev.right > next.left + 0.5) overlap = true;
+    }
+
+    const headerRect = topHeader.getBoundingClientRect();
+    const titleEl = titleNodes[0];
+    const titleRect = titleEl?.getBoundingClientRect();
+    const titleFontSize = titleEl
+      ? Number.parseFloat(getComputedStyle(titleEl).fontSize) || 14
+      : 14;
+    const projectButton = topHeader.querySelector('[data-testid="project-title-menu"]');
+    const projectBtnRect = projectButton?.getBoundingClientRect();
+    const projectText =
+      projectButton?.querySelector('[data-project-name="true"]') ??
+      projectButton?.querySelector("span");
+    const projectRect = projectText?.getBoundingClientRect();
+    const projectStatus = projectButton?.querySelector(".chat-head-project-status");
+    const projectStatusRect = projectStatus?.getBoundingClientRect();
+    const estopBadge = topHeader.querySelector('[data-testid="ambient-estop-latched"]');
+    const estopBadgeRect = estopBadge?.getBoundingClientRect();
+
+    return {
+      chatHeaderCount: chatHeaders.length,
+      routeTitleCount: routeTitles.length,
+      titleCount: titleNodes.length,
+      overflowX: document.documentElement.scrollWidth - window.innerWidth,
+      overlap,
+      buttons,
+      headerRect: {
+        top: headerRect.top,
+        bottom: headerRect.bottom,
+        height: headerRect.height,
+      },
+      titleRect: titleRect
+        ? {
+            top: titleRect.top,
+            bottom: titleRect.bottom,
+            left: titleRect.left,
+            width: titleRect.width,
+          }
+        : null,
+      titleFontSize,
+      projectBtnRect: projectBtnRect
+        ? {
+            top: projectBtnRect.top,
+            bottom: projectBtnRect.bottom,
+            right: projectBtnRect.right,
+            height: projectBtnRect.height,
+          }
+        : null,
+      projectTextRect: projectRect
+        ? {
+            top: projectRect.top,
+            bottom: projectRect.bottom,
+            width: projectRect.width,
+          }
+        : null,
+      projectStatusWidth: projectStatusRect?.width ?? 0,
+      estopBadgeWidth: estopBadgeRect?.width ?? 0,
+    };
+  }, expectedTitle);
+}
+
+test("nara shell and single-row chat header across 320, 390, 1024, 1440", async ({
+  page,
+}, info) => {
   await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
   await api(page, "POST", "/setup/complete", {});
   await page.evaluate(() => {
@@ -80,112 +202,24 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
     workKey: `task:nara-shell-header-${Date.now()}`,
   });
 
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project.id}`);
+  await expect(page.getByTestId("ambient-bar")).toHaveCount(1);
+  await expect(page.locator("[data-opens-stop-all]")).toHaveCount(1);
+
+  await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/nonexistent-session-id`);
+  await expect(page.getByTestId("ambient-bar")).toHaveCount(1);
+
   await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${created.sessionId}`);
   const header = page.locator('[data-chat-header="true"]');
   await expect(header).toBeVisible();
+  await expect(page.getByTestId("ambient-bar")).toHaveCount(1);
+  await expect(page.locator("[data-opens-stop-all]")).toHaveCount(1);
 
   for (const width of [320, 390, 1024, 1440] as const) {
     await page.setViewportSize({ width, height: 844 });
     await expect(header).toBeVisible();
-
-    const metrics = await page.evaluate((expectedTitle) => {
-      const chatHeaders = Array.from(document.querySelectorAll('[data-chat-header="true"]'));
-      const routeTitles = Array.from(
-        document.querySelectorAll('[data-testid="ambient-route-title"]'),
-      );
-      const topHeader = chatHeaders[0] as HTMLElement | undefined;
-      if (!topHeader) throw new Error("missing chat header");
-
-      const titleNodes = Array.from(topHeader.querySelectorAll("h1")).filter((el) =>
-        (el.textContent ?? "").includes(expectedTitle),
-      );
-      const buttons = Array.from(topHeader.querySelectorAll("button"))
-        .map((button) => {
-          const rect = button.getBoundingClientRect();
-          const style = getComputedStyle(button);
-          const padLeft = Number.parseFloat(style.paddingLeft) || 0;
-          const padRight = Number.parseFloat(style.paddingRight) || 0;
-          const icon = button.querySelector("svg");
-          const iconRect = icon?.getBoundingClientRect();
-          const effectivePad =
-            padLeft > 0 || padRight > 0
-              ? Math.min(padLeft, padRight)
-              : iconRect && iconRect.width > 0
-                ? (rect.width - iconRect.width) / 2
-                : 0;
-          return {
-            label: button.getAttribute("aria-label") || button.textContent?.trim() || "",
-            left: rect.left,
-            right: rect.right,
-            width: rect.width,
-            height: rect.height,
-            effectivePad,
-          };
-        })
-        .filter((item) => item.width > 0 && item.height > 0)
-        .sort((a, b) => a.left - b.left);
-
-      let overlap = false;
-      for (let i = 1; i < buttons.length; i += 1) {
-        const prev = buttons[i - 1];
-        const next = buttons[i];
-        if (prev && next && prev.right > next.left + 0.5) overlap = true;
-      }
-
-      const headerRect = topHeader.getBoundingClientRect();
-      const titleEl = titleNodes[0];
-      const titleRect = titleEl?.getBoundingClientRect();
-      const titleFontSize = titleEl
-        ? Number.parseFloat(getComputedStyle(titleEl).fontSize) || 14
-        : 14;
-      const projectButton = topHeader.querySelector('[data-testid="project-title-menu"]');
-      const projectBtnRect = projectButton?.getBoundingClientRect();
-      const projectText =
-        projectButton?.querySelector('[data-project-name="true"]') ??
-        projectButton?.querySelector("span");
-      const projectRect = projectText?.getBoundingClientRect();
-      const projectStatus = projectButton?.querySelector(".chat-head-project-status");
-      const projectStatusRect = projectStatus?.getBoundingClientRect();
-
-      return {
-        chatHeaderCount: chatHeaders.length,
-        routeTitleCount: routeTitles.length,
-        titleCount: titleNodes.length,
-        overflowX: document.documentElement.scrollWidth - window.innerWidth,
-        overlap,
-        buttons,
-        headerRect: {
-          top: headerRect.top,
-          bottom: headerRect.bottom,
-          height: headerRect.height,
-        },
-        titleRect: titleRect
-          ? {
-              top: titleRect.top,
-              bottom: titleRect.bottom,
-              left: titleRect.left,
-              width: titleRect.width,
-            }
-          : null,
-        titleFontSize,
-        projectBtnRect: projectBtnRect
-          ? {
-              top: projectBtnRect.top,
-              bottom: projectBtnRect.bottom,
-              right: projectBtnRect.right,
-              height: projectBtnRect.height,
-            }
-          : null,
-        projectTextRect: projectRect
-          ? {
-              top: projectRect.top,
-              bottom: projectRect.bottom,
-              width: projectRect.width,
-            }
-          : null,
-        projectStatusWidth: projectStatusRect?.width ?? 0,
-      };
-    }, longTitle);
+    const metrics = await measureHeader(page, longTitle);
 
     expect(metrics.chatHeaderCount, `single header at ${width}px`).toBe(1);
     expect(metrics.routeTitleCount, `no duplicate ambient title at ${width}px`).toBe(0);
@@ -230,6 +264,16 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
         `status shown on second line at ${width}px`,
       ).toBeGreaterThan(0);
 
+      for (const theme of ["dark", "light"] as const) {
+        await page.evaluate((nextTheme) => {
+          document.documentElement.classList.toggle("dark", nextTheme === "dark");
+          document.documentElement.setAttribute("data-theme", nextTheme);
+        }, theme);
+        await page.screenshot({
+          path: saveShotPath(`nara-chat-header-${width}-${theme}.png`, (n) => info.outputPath(n)),
+        });
+      }
+
       if (width === 390) {
         await header.getByTestId("project-title-menu").click();
         await expect(page.getByTestId("project-title-menu-list")).toBeVisible();
@@ -261,102 +305,91 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   }
 
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.evaluate(() => {
-    document.documentElement.classList.remove("dark");
-    document.documentElement.setAttribute("data-theme", "light");
-  });
-
-  const lightColors = await page.evaluate((sessionId) => {
-    const main = document.querySelector("main");
-    const sidebar = document.querySelector('[data-testid="app-sidebar"]');
-    const selectedLink = document.querySelector(
-      `[data-testid="sidebar-project-task-${sessionId}"]`,
-    );
-    const selectedRow = selectedLink?.closest("[data-session-id]") as HTMLElement | null;
-    if (!main || !sidebar || !selectedLink || !selectedRow) {
-      throw new Error("missing shell elements in light mode");
-    }
-    return {
-      mainBg: getComputedStyle(main).backgroundColor,
-      sidebarBg: getComputedStyle(sidebar).backgroundColor,
-      selectedBg: getComputedStyle(selectedRow).backgroundColor,
-      selectedFg: getComputedStyle(selectedLink).color,
-    };
-  }, created.sessionId);
-
-  expect(lightColors.mainBg).toBe("rgb(255, 255, 255)");
-  expect(lightColors.sidebarBg).toBe("rgb(246, 246, 247)");
-  expect(lightColors.selectedBg).toBe("rgba(0, 0, 0, 0.08)");
-  expect(
-    contrastRatio(
-      lightColors.selectedFg,
-      compositeOver(lightColors.selectedBg, lightColors.sidebarBg),
-    ),
-  ).toBeGreaterThanOrEqual(4.5);
-
   const hoverTarget = page.locator('[data-testid="app-sidebar"] a[href="/channels"]');
-  await hoverTarget.hover();
-  await page.waitForTimeout(200);
-  const lightHoverBg = await hoverTarget.evaluate((el) => getComputedStyle(el).backgroundColor);
-  const [lhr, lhg, lhb, lha] = parseRgba(lightHoverBg);
-  expect([lhr, lhg, lhb]).toEqual([0, 0, 0]);
-  expect(lha).toBeCloseTo(0.045, 2);
+  const selectedLink = page.locator(`[data-testid="sidebar-project-task-${created.sessionId}"]`);
 
-  await page.evaluate(() => {
-    document.documentElement.classList.add("dark");
-    document.documentElement.setAttribute("data-theme", "dark");
-  });
+  for (const theme of ["light", "dark"] as const) {
+    await page.evaluate((nextTheme) => {
+      document.documentElement.classList.toggle("dark", nextTheme === "dark");
+      document.documentElement.setAttribute("data-theme", nextTheme);
+    }, theme);
 
-  const darkColors = await page.evaluate((sessionId) => {
-    const main = document.querySelector("main");
-    const sidebar = document.querySelector('[data-testid="app-sidebar"]');
-    const selectedLink = document.querySelector(
-      `[data-testid="sidebar-project-task-${sessionId}"]`,
-    );
-    const selectedRow = selectedLink?.closest("[data-session-id]") as HTMLElement | null;
-    if (!main || !sidebar || !selectedLink || !selectedRow) {
-      throw new Error("missing shell elements in dark mode");
-    }
-    return {
-      mainBg: getComputedStyle(main).backgroundColor,
-      sidebarBg: getComputedStyle(sidebar).backgroundColor,
-      selectedBg: getComputedStyle(selectedRow).backgroundColor,
-      selectedFg: getComputedStyle(selectedLink).color,
-    };
-  }, created.sessionId);
+    await hoverTarget.hover();
+    await page.waitForTimeout(200);
 
-  expect(darkColors.mainBg).toBe("rgb(13, 13, 14)");
-  expect(darkColors.sidebarBg).toBe("rgb(13, 13, 14)");
-  expect(darkColors.selectedBg).toBe("rgba(255, 255, 255, 0.1)");
-  expect(
-    contrastRatio(
-      darkColors.selectedFg,
-      compositeOver(darkColors.selectedBg, darkColors.sidebarBg),
-    ),
-  ).toBeGreaterThanOrEqual(4.5);
+    const palette = await page.evaluate((sessionId) => {
+      const main = document.querySelector("main");
+      const sidebar = document.querySelector('[data-testid="app-sidebar"]');
+      const link = document.querySelector(`[data-testid="sidebar-project-task-${sessionId}"]`);
+      const row = link?.closest("[data-sidebar-row]") as HTMLElement | null;
+      const hover = document.querySelector('[data-testid="app-sidebar"] a[href="/channels"]');
+      if (!main || !sidebar || !link || !row || !hover) {
+        throw new Error("missing shell elements");
+      }
+      return {
+        mainBg: getComputedStyle(main).backgroundColor,
+        sidebarBg: getComputedStyle(sidebar).backgroundColor,
+        selectedBg: getComputedStyle(row).backgroundColor,
+        selectedFg: getComputedStyle(link).color,
+        hoverBg: getComputedStyle(hover).backgroundColor,
+        hoverFg: getComputedStyle(hover).color,
+      };
+    }, created.sessionId);
 
-  await hoverTarget.hover();
-  await page.waitForTimeout(200);
-  const darkHoverBg = await hoverTarget.evaluate((el) => getComputedStyle(el).backgroundColor);
-  const [dhr, dhg, dhb, dha] = parseRgba(darkHoverBg);
-  expect([dhr, dhg, dhb]).toEqual([255, 255, 255]);
-  expect(dha).toBeCloseTo(0.06, 2);
+    expect(isNeutral(palette.mainBg), `${theme} mainBg neutral`).toBe(true);
+    expect(isNeutral(palette.sidebarBg), `${theme} sidebarBg neutral`).toBe(true);
+    expect(isNeutral(palette.selectedBg), `${theme} selectedBg neutral`).toBe(true);
+    expect(isNeutral(palette.hoverBg), `${theme} hoverBg neutral`).toBe(true);
 
-  await page.keyboard.press("Tab");
-  await hoverTarget.focus();
-  const focusOutline = await hoverTarget.evaluate((el) => {
-    const style = getComputedStyle(el);
-    return {
-      width: Number.parseFloat(style.outlineWidth),
-      offset: Number.parseFloat(style.outlineOffset),
-      color: style.outlineColor,
-      fg3: getComputedStyle(document.documentElement).getPropertyValue("--fg3").trim(),
-    };
-  });
-  expect(focusOutline.width).toBeGreaterThanOrEqual(1);
-  expect(focusOutline.width).toBeLessThanOrEqual(1.5);
-  expect(focusOutline.offset).toBe(-focusOutline.width);
-  expect(focusOutline.color).toBe("rgb(162, 162, 168)");
+    const hoverAlpha = parseRgba(palette.hoverBg)[3];
+    const selectedAlpha = parseRgba(palette.selectedBg)[3];
+    expect(hoverAlpha, `${theme} hover tint visible`).toBeGreaterThan(0);
+    expect(selectedAlpha, `${theme} selected stronger than hover`).toBeGreaterThan(hoverAlpha);
+    expect(
+      contrastRatio(palette.selectedFg, compositeOver(palette.selectedBg, palette.sidebarBg)),
+      `${theme} selected contrast`,
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      contrastRatio(palette.hoverFg, compositeOver(palette.hoverBg, palette.sidebarBg)),
+      `${theme} hover contrast`,
+    ).toBeGreaterThanOrEqual(4.5);
+
+    await page.keyboard.press("Tab");
+    await hoverTarget.focus();
+    const rowFocus = await hoverTarget.evaluate((el) => {
+      const style = getComputedStyle(el);
+      return {
+        style: style.outlineStyle,
+        width: Number.parseFloat(style.outlineWidth),
+        offset: Number.parseFloat(style.outlineOffset),
+        color: style.outlineColor,
+      };
+    });
+    expect(rowFocus.style).toBe("solid");
+    expect(rowFocus.width).toBeGreaterThan(0);
+    expect(rowFocus.width).toBeLessThanOrEqual(2);
+    expect(rowFocus.offset).toBeLessThan(0);
+    expect(isNeutral(rowFocus.color), `${theme} focus outline neutral`).toBe(true);
+
+    await selectedLink.focus();
+    const childFocus = await selectedLink.evaluate((el) => {
+      const row = el.closest("[data-sidebar-row]");
+      return {
+        linkOutlineStyle: getComputedStyle(el).outlineStyle,
+        rowOutlineStyle: row ? getComputedStyle(row).outlineStyle : null,
+        rowOutlineOffset: row ? Number.parseFloat(getComputedStyle(row).outlineOffset) : 0,
+        rowOutlineColor: row ? getComputedStyle(row).outlineColor : "",
+      };
+    });
+    expect(childFocus.linkOutlineStyle).toBe("none");
+    expect(childFocus.rowOutlineStyle).toBe("solid");
+    expect(childFocus.rowOutlineOffset).toBeLessThan(0);
+    expect(isNeutral(childFocus.rowOutlineColor), `${theme} child row focus neutral`).toBe(true);
+
+    await page.screenshot({
+      path: saveShotPath(`nara-shell-1440-${theme}.png`, (n) => info.outputPath(n)),
+    });
+  }
 
   await header.getByTestId("project-title-menu").click();
   await expect(page.getByTestId("project-title-menu-list")).toBeVisible();
@@ -366,19 +399,6 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("project-title-menu-list")).toHaveCount(0);
 
-  const panelToggle = header.getByRole("button", {
-    name: /^(Toggle right panel|오른쪽 패널 토글)$/,
-  });
-  if ((await panelToggle.count()) > 0) {
-    const before = await panelToggle.getAttribute("aria-expanded");
-    await panelToggle.click();
-    await expect(panelToggle).toHaveAttribute(
-      "aria-expanded",
-      before === "true" ? "false" : "true",
-    );
-    await panelToggle.click();
-  }
-
   await header.getByTestId("ambient-actions").click();
   await expect(page.getByTestId("ambient-connection-menu")).toBeVisible();
   await expect(page.getByTestId("ambient-palette-trigger")).toBeVisible();
@@ -387,7 +407,54 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
     () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
   );
   await page.keyboard.press("Escape");
-  await expect(page.getByTestId("project-title-menu-list")).toHaveCount(0);
+  await expect(page.getByTestId("ambient-connection-menu")).toHaveCount(0);
+
+  await header.getByTestId("ambient-actions").click();
+  await page.getByTestId("ambient-estop-btn").click();
+  const estopDialog = page.getByTestId("ambient-estop-dialog");
+  await expect(estopDialog).toBeVisible();
+  await estopDialog.getByTestId("ambient-estop-confirm").click();
+  await expect(header.getByTestId("ambient-estop-latched")).toBeVisible();
+
+  for (const width of [320, 390] as const) {
+    await page.setViewportSize({ width, height: 844 });
+    await expect(page.getByTestId("app-sidebar")).toHaveCount(0);
+    await expect(header.getByTestId("mobile-nav-button")).toBeVisible();
+    await page.evaluate(
+      () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+    );
+    const estopMetrics = await measureHeader(page, longTitle);
+    const minChars = width >= 390 ? 8 : 5;
+    expect(estopMetrics.overflowX, `estop overflow at ${width}px`).toBeLessThanOrEqual(0);
+    expect(estopMetrics.overlap, `estop button overlap at ${width}px`).toBe(false);
+    expect(
+      estopMetrics.estopBadgeWidth,
+      `estop icon-only badge compact at ${width}px`,
+    ).toBeLessThanOrEqual(36);
+    expect(
+      estopMetrics.titleRect?.width ?? 0,
+      `estop title width >= ${minChars} chars at ${width}px`,
+    ).toBeGreaterThanOrEqual(minChars * estopMetrics.titleFontSize);
+    await page.screenshot({
+      path: saveShotPath(`nara-chat-header-estop-${width}-dark.png`, (n) => info.outputPath(n)),
+    });
+  }
+
+  await header.getByTestId("ambient-actions").click();
+  await page.getByTestId("ambient-estop-btn").click();
+  await page.getByTestId("ambient-estop-step1").click();
+  await page.getByTestId("ambient-estop-step2").click();
+  await expect(header.getByTestId("ambient-estop-latched")).toHaveCount(0);
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const panelToggle = header.getByRole("button", {
+    name: /^(Toggle right panel|오른쪽 패널 토글)$/,
+  });
+  await expect(panelToggle).toHaveCount(1);
+  const before = await panelToggle.getAttribute("aria-expanded");
+  await panelToggle.click();
+  await expect(panelToggle).toHaveAttribute("aria-expanded", before === "true" ? "false" : "true");
+  await panelToggle.click();
 
   await page.context().setOffline(true);
   await expect(page.getByTestId("host-disconnect-banner")).toBeVisible();

@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, PauseCircle, Play, RefreshCw, ShieldAlert, WifiOff } from "lucide-react";
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useEffect, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import type { HostMode } from "@/generated/contracts";
 import { useClient } from "@/lib/api";
@@ -13,6 +13,52 @@ import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 
 const hostStatusQueryKey = ["host", "status"] as const;
+const SOCKET_CLOSED_GRACE_MS = 400;
+let socketClosedGraceSettled = false;
+let socketClosedGraceTimer: ReturnType<typeof setTimeout> | null = null;
+const socketGraceListeners = new Set<() => void>();
+
+function notifySocketGrace() {
+  for (const listener of socketGraceListeners) listener();
+}
+
+function syncSocketGrace(closed: boolean) {
+  if (!closed) {
+    if (socketClosedGraceTimer !== null) {
+      clearTimeout(socketClosedGraceTimer);
+      socketClosedGraceTimer = null;
+    }
+    if (socketClosedGraceSettled) {
+      socketClosedGraceSettled = false;
+      notifySocketGrace();
+    }
+    return;
+  }
+  if (socketClosedGraceSettled || socketClosedGraceTimer !== null) return;
+  socketClosedGraceTimer = setTimeout(() => {
+    socketClosedGraceTimer = null;
+    if (useConnectionStore.getState().socket !== "closed") return;
+    socketClosedGraceSettled = true;
+    notifySocketGrace();
+  }, SOCKET_CLOSED_GRACE_MS);
+}
+
+function subscribeSocketClosedGrace(listener: () => void) {
+  socketGraceListeners.add(listener);
+  syncSocketGrace(useConnectionStore.getState().socket === "closed");
+  const unsubscribeStore = useConnectionStore.subscribe((state) => {
+    syncSocketGrace(state.socket === "closed");
+  });
+  return () => {
+    unsubscribeStore();
+    socketGraceListeners.delete(listener);
+    if (socketGraceListeners.size === 0) syncSocketGrace(false);
+  };
+}
+
+function getSocketClosedGraceSnapshot() {
+  return socketClosedGraceSettled;
+}
 
 export interface HostControlLocks {
   readonly hostMode: HostMode;
@@ -45,8 +91,13 @@ export function HostDisconnectBanner() {
   const lastHealthyAt = useConnectionStore((s) => s.lastHealthyAt);
   const [checking, setChecking] = useState(false);
   const [retryFailed, setRetryFailed] = useState(false);
+  const socketClosedSettled = useSyncExternalStore(
+    subscribeSocketClosedGrace,
+    getSocketClosedGraceSnapshot,
+    () => false,
+  );
 
-  if (!offline && socket !== "closed") return null;
+  if (!offline && !(socket === "closed" && socketClosedSettled)) return null;
 
   const stamp = formatDisconnectClock(disconnectedAt ?? lastHealthyAt ?? Date.now());
   const onRetry = async () => {
@@ -79,8 +130,9 @@ export function HostDisconnectBanner() {
           </p>
         ) : (
           <p className="mt-0.5 hidden text-3xs text-[var(--fg3)] md:block">
-            VM과 돌던 작업은 영향받지 않습니다. 정리는 VM 안의 타이머가 이어 가며, 다시 연결될
-            때까지 상태 변경 버튼이 잠깁니다.
+            {offline
+              ? "VM과 돌던 작업은 영향받지 않습니다. 정리는 VM 안의 타이머가 이어 가며, 다시 연결될 때까지 상태 변경 버튼이 잠깁니다."
+              : "VM과 돌던 작업은 영향받지 않습니다. 실시간 연결을 다시 확인하는 중입니다."}
           </p>
         )}
       </div>

@@ -28,12 +28,16 @@ import {
   Workflow,
   X,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Hotkey } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { RoleBadge } from "@/components/orchestration/role-badge";
 import { useStartFresh } from "@/components/orchestration/start-fresh";
-import { TodayUsageLink, useWorkspaceBarState } from "@/components/shell/ambient-bar";
+import {
+  TodayUsageLink,
+  useRegisterUnifiedThreadHeader,
+  useWorkspaceBarState,
+} from "@/components/shell/ambient-bar";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { ProjectTitleMenu } from "@/components/shell/project-title-menu";
 import { Button } from "@/components/ui/button";
@@ -153,6 +157,12 @@ export function ThreadHeader({
   const togglePanel = useToggleRightPanel();
   const actions = useSessionActions(session);
   const fresh = useStartFresh(session, running);
+  const registerUnifiedHeader = useRegisterUnifiedThreadHeader();
+  useLayoutEffect(() => {
+    if (!registerUnifiedHeader) return;
+    registerUnifiedHeader(1);
+    return () => registerUnifiedHeader(-1);
+  }, [registerUnifiedHeader]);
   const openPalette = useUiStore((s) => s.setPaletteOpen);
   const openStopAll = useUiStore((s) => s.setStopAllOpen);
   const { socket, runner, estopActive, confirmCount, runningCount, afHold, limitedGrade } =
@@ -234,11 +244,14 @@ export function ThreadHeader({
 
       {estopActive && (
         <span
+          role="status"
           data-testid="ambient-estop-latched"
-          className="inline-flex shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-pill)] border border-[var(--halt-line)] bg-[var(--halt-bg)] px-[var(--s2_5u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] font-semibold text-[var(--halt-ink)]"
+          aria-label={t("ambient.estopLatched")}
+          title={t("ambient.estopLatched")}
+          className="inline-flex shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-pill)] border border-[var(--halt-line)] bg-[var(--halt-bg)] px-[var(--s2_5u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] font-semibold text-[var(--halt-ink)] max-md:px-[var(--s1_5u)] max-md:py-[var(--s1u)]"
         >
-          <AlertTriangle className="size-3.5 shrink-0" />
-          <span>{t("ambient.estopLatched")}</span>
+          <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
+          <span className="max-md:sr-only">{t("ambient.estopLatched")}</span>
         </span>
       )}
 
@@ -277,10 +290,12 @@ export function ThreadHeader({
       </div>
 
       <div className="ml-auto flex shrink-0 items-center gap-[var(--s1u)]">
-        <SessionCostChip
-          sessionId={session.id}
-          className="hidden shrink-0 px-[var(--s2u)] @[23rem]:inline-flex"
-        />
+        {!estopActive && (
+          <SessionCostChip
+            sessionId={session.id}
+            className="hidden shrink-0 px-[var(--s2u)] @[23rem]:inline-flex"
+          />
+        )}
         {everyday && <EverydayPromoteMenu session={session} />}
         {(hasRightPanel(session) || layout.sideChat?.parentSessionId === session.id) && (
           <Tooltip>

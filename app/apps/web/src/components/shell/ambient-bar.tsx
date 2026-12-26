@@ -22,7 +22,15 @@ import {
   ShieldCheck,
   Square,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  createContext,
+  type ReactNode,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { AfGlobalHoldButton } from "@/components/af/af-hold-banner";
 import { Hotkey } from "@/components/common/bits";
 import { useNow } from "@/components/factory-view/hooks";
@@ -55,6 +63,26 @@ import { resolveShellRouteTitle, useShellRoute } from "./shell-routes";
 import { useConfirmCount } from "./sidebar/sidebar-bots";
 
 const REMAINING_WARN_THRESHOLD = 20;
+
+const UnifiedHeaderRegisterContext = createContext<((delta: 1 | -1) => void) | null>(null);
+
+export function UnifiedHeaderProvider({
+  onCountChange,
+  children,
+}: {
+  onCountChange: (delta: 1 | -1) => void;
+  children: ReactNode;
+}) {
+  return (
+    <UnifiedHeaderRegisterContext.Provider value={onCountChange}>
+      {children}
+    </UnifiedHeaderRegisterContext.Provider>
+  );
+}
+
+export function useRegisterUnifiedThreadHeader() {
+  return useContext(UnifiedHeaderRegisterContext);
+}
 
 export function useDisplayedSocket() {
   const socket = useConnectionStore((s) => s.socket);

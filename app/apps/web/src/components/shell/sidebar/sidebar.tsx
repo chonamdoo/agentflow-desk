@@ -324,7 +324,7 @@ export function Sidebar({
               <button
                 type="button"
                 data-sidebar-row=""
-                className={cn(rowBase, "text-[length:var(--t-ui)] text-[var(--e810-accent)]")}
+                className={cn(rowBase, "text-[length:var(--t-ui)]")}
                 aria-expanded={showProjects}
                 onClick={() => setShowProjects((open) => !open)}
               >
@@ -339,7 +339,7 @@ export function Sidebar({
                 type="button"
                 data-sidebar-row=""
                 onClick={() => openAddProject(true)}
-                className={cn(rowBase, "text-muted-foreground")}
+                className={rowBase}
               >
                 <FolderPlus className="size-4" /> {t("nav.addFirstProject")}
               </button>
