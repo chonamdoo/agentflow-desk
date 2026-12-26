@@ -8761,3 +8761,167 @@ async fn archived_and_deleted_session_events_carry_public_project_id() {
     srv_task.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn host_status_and_resources_ws_respect_auth_and_mobile_project_scope() {
+    use af_protocol::host_mode::{
+        HostLocalServer, HostPressureKind, HostResourcesSnapshot, HostServerSource,
+    };
+
+    let fx = start_scope_fixture("host-resources").await;
+    let snapshot = HostResourcesSnapshot {
+        host_name: Some("DeskHost".to_string()),
+        cpu_cores: 12,
+        load_avg_1m: Some(22.6),
+        cpu_busy_ratio: Some(0.94),
+        overloaded: true,
+        pressure_kind: Some(HostPressureKind::Cpu),
+        memory_total_bytes: Some(34_359_738_368),
+        memory_used_bytes: Some(19_541_101_445),
+        disk_total_bytes: Some(994_662_584_320),
+        disk_free_bytes: Some(212_400_000_000),
+        disk_low: false,
+        waiting_tasks_count: 2,
+        sampled_at: "2026-12-26T14:52:00+09:00".to_string(),
+    };
+    let servers = vec![
+        HostLocalServer {
+            port: 5173,
+            host: "localhost".to_string(),
+            url: "http://localhost:5173".to_string(),
+            label: "Alpha Web".to_string(),
+            source: HostServerSource::Project,
+            project_id: Some("proj-alpha".to_string()),
+        },
+        HostLocalServer {
+            port: 5174,
+            host: "localhost".to_string(),
+            url: "http://localhost:5174".to_string(),
+            label: "Bravo Secret Web".to_string(),
+            source: HostServerSource::Project,
+            project_id: Some("proj-bravosecret".to_string()),
+        },
+        HostLocalServer {
+            port: 4226,
+            host: "localhost".to_string(),
+            url: "http://localhost:4226".to_string(),
+            label: "sccache".to_string(),
+            source: HostServerSource::Agent,
+            project_id: None,
+        },
+        HostLocalServer {
+            port: 5432,
+            host: "localhost".to_string(),
+            url: "http://localhost:5432".to_string(),
+            label: "PostgreSQL".to_string(),
+            source: HostServerSource::Host,
+            project_id: None,
+        },
+    ];
+    fx.state
+        .host_resources
+        .set_test_snapshot_override(Some(snapshot));
+    fx.state
+        .host_resources
+        .set_test_servers_override(Some(servers));
+
+    let (unauth_status, unauth_bytes) = fx
+        .http_pool
+        .send_raw(None, "GET", "/api/host/status", None)
+        .await;
+    let unauth_raw = String::from_utf8_lossy(&unauth_bytes).into_owned();
+    let unauth_body: Value = serde_json::from_slice(&unauth_bytes).unwrap_or(Value::Null);
+    assert_eq!(unauth_status, StatusCode::UNAUTHORIZED, "{unauth_raw}");
+    assert!(unauth_body.get("hostResources").is_none(), "{unauth_raw}");
+    assert!(unauth_body.get("servers").is_none(), "{unauth_raw}");
+
+    let (owner_status, owner_body, owner_raw) = fx.get(TEST_TOKEN, "/api/host/status").await;
+    assert_eq!(owner_status, StatusCode::OK, "{owner_raw}");
+    assert_eq!(owner_body["hostResources"]["pressureKind"], "cpu");
+    assert_eq!(owner_body["hostResources"]["waitingTasksCount"], 2);
+    let owner_servers = owner_body["servers"].as_array().expect("owner servers");
+    assert_eq!(owner_servers.len(), 4, "{owner_raw}");
+
+    let (mobile_status, mobile_body, mobile_raw) =
+        fx.get("cds_2616_alpha_std", "/api/host/status").await;
+    assert_eq!(mobile_status, StatusCode::OK, "{mobile_raw}");
+    assert_eq!(mobile_body["hostResources"]["pressureKind"], "cpu");
+    let mobile_servers = mobile_body["servers"].as_array().expect("mobile servers");
+    assert_eq!(mobile_servers.len(), 1, "{mobile_raw}");
+    assert_eq!(mobile_servers[0]["source"], "project");
+    assert_eq!(mobile_servers[0]["projectId"], "proj-alpha");
+    assert!(!mobile_raw.contains("sccache"), "{mobile_raw}");
+    assert!(!mobile_raw.contains("PostgreSQL"), "{mobile_raw}");
+    assert!(!mobile_raw.contains("proj-bravosecret"), "{mobile_raw}");
+
+    let mut owner_ws = deletion_socket(fx.port, TEST_TOKEN, false).await;
+    let mut mobile_ws = deletion_socket(fx.port, "cds_2616_alpha_std", false).await;
+
+    let emitted = fx
+        .state
+        .host_resources
+        .publish_if_changed(fx.state.db.as_ref(), &fx.state.batch4_state)
+        .await;
+    assert!(emitted, "first publish must emit host.resources.changed");
+    let emitted_again = fx
+        .state
+        .host_resources
+        .publish_if_changed(fx.state.db.as_ref(), &fx.state.batch4_state)
+        .await;
+    assert!(!emitted_again, "identical snapshot must not spam WS");
+
+    async fn recv_host_event(ws: &mut PhoneSocket) -> Option<Value> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Ok(Some(Ok(msg))) = tokio::time::timeout(remain, ws.next()).await else {
+                break;
+            };
+            let Ok(txt) = msg.to_text() else {
+                continue;
+            };
+            let Ok(frame) = serde_json::from_str::<Value>(txt) else {
+                continue;
+            };
+            if frame["type"] != "events" {
+                continue;
+            }
+            for ev in frame["events"].as_array().into_iter().flatten() {
+                if ev["type"].as_str() == Some("host.resources.changed") {
+                    return Some(ev["payload"].clone());
+                }
+            }
+        }
+        None
+    }
+
+    let (owner_ev, mobile_ev) = tokio::join!(
+        recv_host_event(&mut owner_ws),
+        recv_host_event(&mut mobile_ws),
+    );
+    let owner_payload = owner_ev.expect("owner host.resources.changed event");
+    assert_eq!(
+        owner_payload["servers"]
+            .as_array()
+            .expect("owner ws servers")
+            .len(),
+        4,
+        "{owner_payload}"
+    );
+    let mobile_payload = mobile_ev.expect("mobile host.resources.changed event");
+    let mobile_ws_servers = mobile_payload["servers"]
+        .as_array()
+        .expect("mobile ws servers");
+    assert_eq!(mobile_ws_servers.len(), 1, "{mobile_payload}");
+    assert_eq!(mobile_ws_servers[0]["source"], "project");
+    assert_eq!(mobile_ws_servers[0]["projectId"], "proj-alpha");
+    let mobile_ev_raw = mobile_payload.to_string();
+    assert!(!mobile_ev_raw.contains("sccache"), "{mobile_ev_raw}");
+    assert!(!mobile_ev_raw.contains("PostgreSQL"), "{mobile_ev_raw}");
+    assert!(
+        !mobile_ev_raw.contains("proj-bravosecret"),
+        "{mobile_ev_raw}"
+    );
+
+    fx.stop().await;
+}

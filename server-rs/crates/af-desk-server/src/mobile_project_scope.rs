@@ -42,6 +42,7 @@ pub enum RealtimeEventScopePolicy {
     BotOrRoomBound,
     FilterAutomationIdList,
     FilterSettings(&'static str),
+    FilterHostResources,
     ChannelTicketBound,
     ConflictBound,
     RunnerBound,
@@ -310,7 +311,7 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/host/status",
         "/api/host/status",
-        MobileReadScopePolicy::GlobalSafeNoProjectData,
+        MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
         "/readyz",
@@ -979,6 +980,10 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
     event_policy(
         "personal_assist.capability_changed",
         RealtimeEventScopePolicy::GlobalSafe,
+    ),
+    event_policy(
+        "host.resources.changed",
+        RealtimeEventScopePolicy::FilterHostResources,
     ),
     event_policy(
         "project.created",
@@ -2597,6 +2602,14 @@ pub fn filter_persisted_ws_event(
             filter_settings_value(aliases, scope, settings);
             true
         }
+        RealtimeEventScopePolicy::FilterHostResources => {
+            crate::host_resources::filter_host_resources_payload_value(
+                &mut event.payload,
+                scope,
+                aliases,
+            );
+            true
+        }
         RealtimeEventScopePolicy::SessionBound => check_session_bound(
             db,
             aliases,
@@ -2637,23 +2650,41 @@ pub async fn ephemeral_event_in_scope(
     scope: &RecallProjectScope,
     event: &EphemeralEvent,
 ) -> bool {
+    let mut cloned = event.clone();
+    filter_ephemeral_event_in_scope(db, scope, &mut cloned).await
+}
+
+pub async fn filter_ephemeral_event_in_scope(
+    db: &Arc<DeskDb>,
+    scope: &RecallProjectScope,
+    event: &mut EphemeralEvent,
+) -> bool {
     if !scope.is_restricted() {
         return true;
     }
-    let (scope, event) = (scope.clone(), event.clone());
-    run_db(db, move |db| {
+    let (scope, mut owned_event) = (scope.clone(), event.clone());
+    match run_db(db, move |db| {
         let aliases = Registry::aliases(db)?;
-        Ok(filter_ephemeral_ws_event(db, &aliases, &scope, &event))
+        let allowed = filter_ephemeral_ws_event(db, &aliases, &scope, &mut owned_event);
+        Ok((allowed, owned_event))
     })
     .await
-    .unwrap_or(false)
+    {
+        Ok((allowed, updated)) => {
+            if allowed {
+                event.payload = updated.payload;
+            }
+            allowed
+        }
+        Err(_) => false,
+    }
 }
 
 fn filter_ephemeral_ws_event(
     db: &DeskDb,
     aliases: &Registry,
     scope: &RecallProjectScope,
-    event: &EphemeralEvent,
+    event: &mut EphemeralEvent,
 ) -> bool {
     if !scope.is_restricted() {
         return true;
@@ -2663,6 +2694,14 @@ fn filter_ephemeral_ws_event(
     };
     match policy {
         RealtimeEventScopePolicy::GlobalSafe => true,
+        RealtimeEventScopePolicy::FilterHostResources => {
+            crate::host_resources::filter_host_resources_payload_value(
+                &mut event.payload,
+                scope,
+                aliases,
+            );
+            true
+        }
         RealtimeEventScopePolicy::ChannelTicketBound => {
             check_channel_ticket_bound(db, aliases, scope, &event.payload).unwrap_or(false)
         }

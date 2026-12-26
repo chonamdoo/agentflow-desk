@@ -61,7 +61,9 @@ pub use feature_discovery::{
     FeatureStatusResponse, LspInstallMode, LspServerAvailability, LspUnavailableCode,
 };
 pub use host_mode::{
-    HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse, ParseHostModeError,
+    HostLocalServer, HostMode, HostModeChangedPayload, HostPressureKind,
+    HostResourcesChangedPayload, HostResourcesSnapshot, HostResumeResponse, HostServerSource,
+    HostStatusResponse, ParseHostModeError,
 };
 pub use policy::{
     AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,

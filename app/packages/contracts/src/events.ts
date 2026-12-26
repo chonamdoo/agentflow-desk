@@ -34,7 +34,7 @@ import { Project } from "./entities/project";
 import { Session } from "./entities/session";
 import { FACTORY_EVENT_PAYLOADS } from "./factory-api";
 import { GITHUB_EVENT_PAYLOADS } from "./github";
-import { HostModeChangedPayload } from "./host-mode";
+import { HostModeChangedPayload, HostResourcesChangedPayload } from "./host-mode";
 import { ConflictRecord, Notice } from "./orchestration";
 import { PageVisibilitySchema } from "./p45-pages";
 import { ProviderAccountId } from "./provider-accounts";
@@ -1245,6 +1245,7 @@ const EventEnvelopeUnion = z.discriminatedUnion("type", [
   globalEvent("bot.routine.deleted", BOT_EVENT_PAYLOADS["bot.routine.deleted"]),
   globalEvent("bot.routine.wake_claimed", BOT_EVENT_PAYLOADS["bot.routine.wake_claimed"]),
   globalEvent("host.mode_changed", HostModeChangedPayload),
+  globalEvent("host.resources.changed", HostResourcesChangedPayload),
   globalEvent("qa.result", QaResultEvent),
   globalEvent("provider.failover", ProviderFailoverPayload),
   globalEvent("provider.limit_reached", ProviderLimitReachedPayload),

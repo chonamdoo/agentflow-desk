@@ -36,6 +36,7 @@ pub mod harness_issue_tool;
 pub mod hill_climb_value;
 pub mod home_text;
 pub mod host_adopt;
+pub mod host_resources;
 pub mod http1;
 pub mod http_primitives;
 pub mod incident_store;

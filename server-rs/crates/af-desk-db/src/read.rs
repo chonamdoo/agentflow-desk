@@ -809,6 +809,21 @@ impl DeskDb {
         self.with_conn(|conn| crate::write_sessions::load_queued_messages_on_conn(conn, session_id))
     }
 
+    pub fn count_waiting_tasks(&self) -> Result<u32, DbError> {
+        self.with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM turns t
+                 JOIN sessions s ON s.id = t.session_id
+                 WHERE t.status = 'queued'
+                   AND s.archived_at IS NULL
+                   AND s.deleted_at IS NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
+        })
+    }
+
     pub fn list_threads(&self, session_id: &str) -> Result<Vec<ThreadRecord>, DbError> {
         self.with_conn(|conn| list_threads_on_conn(conn, session_id))
     }

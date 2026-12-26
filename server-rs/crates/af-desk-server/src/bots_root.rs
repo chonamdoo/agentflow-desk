@@ -59,6 +59,7 @@ pub use af_desk_factory::hill_climb_value;
 pub use af_desk_factory::hold_gate_scalars;
 pub use af_desk_factory::home_text;
 pub use af_desk_factory::host_adopt;
+pub use af_desk_factory::host_resources;
 pub use af_desk_factory::http_primitives;
 pub use af_desk_factory::http1;
 pub use af_desk_factory::incident_store;

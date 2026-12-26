@@ -336,6 +336,7 @@ pub struct Wave0Context<'a> {
     pub skip_csp: bool,
     pub proxy_only: bool,
     pub has_upstream: bool,
+    pub host_resources: Option<crate::host_resources::HostResourcesBundle>,
 }
 
 pub async fn try_handle_wave0(
@@ -366,12 +367,21 @@ pub async fn try_handle_wave0(
 
     if (*method == Method::GET || *method == Method::HEAD) && path == "/api/host/status" {
         let mode = ctx.host_state.current_mode();
+        let (host_resources, servers) = match &ctx.host_resources {
+            Some(bundle) => (
+                Some(bundle.host_resources.clone()),
+                Some(bundle.servers.clone()),
+            ),
+            None => (None, None),
+        };
         let body = HostStatusResponse {
             mode,
             headless_host: ctx.headless_host,
             can_resume: mode == HostMode::BootHold,
             instance_id: ctx.instance_id.to_string(),
             reason: None,
+            host_resources,
+            servers,
         };
         return Some(json_response_opts(
             StatusCode::OK,
