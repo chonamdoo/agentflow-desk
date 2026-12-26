@@ -80,12 +80,18 @@ public final class AppRouter {
     public let sheetCoordinator = NaraSheetCoordinator()
     private var startupRestoredHostIds: Set<String> = []
     private let lastSessionDefaults: UserDefaults
+    public var activeHostId: String?
 
-    public var isPairingPresented: Bool = false {
-        didSet {
-            if isPairingPresented {
-                _ = sheetCoordinator.presentSheet(id: "pairing")
+    private var _isPairingPresented: Bool = false
+    public var isPairingPresented: Bool {
+        get { _isPairingPresented }
+        set {
+            if newValue {
+                guard !_isPairingPresented else { return }
+                guard sheetCoordinator.presentSheet(id: "pairing") else { return }
+                _isPairingPresented = true
             } else {
+                _isPairingPresented = false
                 sheetCoordinator.dismissSheet(id: "pairing")
             }
         }
@@ -120,11 +126,15 @@ public final class AppRouter {
     }
 
     public func resolveStartupSession(hostId: String?, projects: [ProjectSummary]) -> AppRoute? {
-        let activeSessionsByProject: [(ProjectSummary, ProjectSessionSummary)] = projects.flatMap { project in
-            project.sessions
-                .filter { $0.status.lowercased() != "archived" }
-                .map { (project, $0) }
-        }
+        let activeSessionsByProject: [(ProjectSummary, ProjectSessionSummary)] = projects
+            .flatMap { project in
+                project.sessions
+                    .filter { !$0.isArchived && ($0.projectId.isEmpty || $0.projectId == project.id) }
+                    .map { (project, $0) }
+            }
+            .sorted {
+                ($0.1.updatedAt ?? .distantPast) > ($1.1.updatedAt ?? .distantPast)
+            }
         if let saved = lastProjectSession(hostId: hostId) {
             if let match = activeSessionsByProject.first(where: { $0.0.id == saved.projectId && $0.1.id == saved.sessionId }) {
                 return .projectSession(
@@ -164,12 +174,17 @@ public final class AppRouter {
               !isPairingPresented else {
             return false
         }
-        startupRestoredHostIds.insert(hostId)
         guard let route = resolveStartupSession(hostId: hostId, projects: projects) else {
             return false
         }
+        startupRestoredHostIds.insert(hostId)
         homePath.append(route)
         return true
+    }
+
+    public func resetStartupRestore(for hostId: String?) {
+        guard let hostId, !hostId.isEmpty else { return }
+        startupRestoredHostIds.remove(hostId)
     }
 
     private static func lastSessionKey(hostId: String) -> String {
@@ -252,11 +267,17 @@ public final class AppRouter {
     }
 
     public func push(_ route: AppRoute) {
+        if case .projectSession(let projectId, let sessionId, _, _) = route {
+            recordLastProjectSession(hostId: activeHostId, projectId: projectId, sessionId: sessionId)
+        }
         self[keyPath: selectedPath].append(route)
     }
 
     func replace(_ expected: AppRoute, with route: AppRoute) {
         guard self[keyPath: selectedPath].last == expected else { return }
+        if case .projectSession(let projectId, let sessionId, _, _) = route {
+            recordLastProjectSession(hostId: activeHostId, projectId: projectId, sessionId: sessionId)
+        }
         let index = self[keyPath: selectedPath].count - 1
         self[keyPath: selectedPath][index] = route
     }

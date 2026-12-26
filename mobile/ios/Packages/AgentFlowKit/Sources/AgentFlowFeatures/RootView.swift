@@ -87,8 +87,11 @@ public struct RootView: View {
         }
         #endif
         .environment(projectNotes)
+        .environment(\.naraSheetCoordinator, router.sheetCoordinator)
         .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
-            if previous != scope { router.reconcileProjects([]) }
+            if previous != scope, !DirectoryScope.isInitialInstanceFill(from: previous, to: scope) {
+                router.reconcileProjects([])
+            }
             projectNotes.select(scope)
         }
     }
@@ -330,12 +333,20 @@ public struct RootView: View {
             }
         }
         .screenBackground(palette, surface: router.selectedTab == .home ? palette.homeCanvas : palette.bg, regions: .all)
-        .onChange(of: stores.projects.state.projects.map(\.id)) { _, ids in
-            router.reconcileProjects(Set(ids))
+        .onChange(of: stores.projects.state.projects, initial: true) { _, projects in
+            router.reconcileProjects(Set(projects.map(\.id)))
             router.openLastProjectSessionIfNeeded(
                 hostId: stores.connection.state.activeProfile?.id,
-                projects: stores.projects.state.projects
+                projects: projects
             )
+        }
+        .onChange(of: router.selectedTab) { _, tab in
+            if tab == .home {
+                router.openLastProjectSessionIfNeeded(
+                    hostId: stores.connection.state.activeProfile?.id,
+                    projects: stores.projects.state.projects
+                )
+            }
         }
         .environment(\.composerUsageSource, stores.connection.state.activeProfile.map {
             ComposerUsageSource(
@@ -435,12 +446,20 @@ public struct RootView: View {
                 stores.bots.send(.load)
             }
         }
-        .onChange(of: stores.connection.state.activeProfile?.id) { previousProfileId, nextProfileId in
-            if previousProfileId != nil { router.leavePreviousComputer() }
-            stores.projects.send(.loaded([]))
-            if nextProfileId != nil { stores.projects.send(.load) }
+        .onChange(of: stores.connection.state.activeProfile?.id, initial: true) { previousProfileId, nextProfileId in
+            router.activeHostId = nextProfileId
+            if previousProfileId != nil, previousProfileId != nextProfileId {
+                router.leavePreviousComputer()
+                router.resetStartupRestore(for: nextProfileId)
+            }
+            if previousProfileId != nextProfileId {
+                stores.projects.send(.loaded([]))
+            }
+            if nextProfileId != nil, previousProfileId != nextProfileId {
+                stores.projects.send(.load)
+            }
             stores.syncConnectionBoundary()
-            if nextProfileId != nil {
+            if nextProfileId != nil, previousProfileId != nextProfileId {
                 stores.orchestrator.send(.load)
                 stores.bots.send(.load)
                 stores.bots.send(.loadResumableSessions)
@@ -532,6 +551,7 @@ public struct RootView: View {
                     )
                     .padding(.horizontal, AgentFlowSpace.u3)
                     .padding(.vertical, AgentFlowSpace.u1_5)
+                    .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("connection-expired-note")
                 } else if !stores.networkReachability.isOnline && stores.connection.state.activeProfile != nil {
                     NaraNote(
@@ -543,6 +563,7 @@ public struct RootView: View {
                     )
                     .padding(.horizontal, AgentFlowSpace.u3)
                     .padding(.vertical, AgentFlowSpace.u1_5)
+                    .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("connection-offline-note")
                 }
                 HostModeBannerView(

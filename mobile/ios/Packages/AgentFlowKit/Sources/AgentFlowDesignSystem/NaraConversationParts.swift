@@ -170,9 +170,13 @@ public struct NaraInput: View {
     @Environment(\.colorScheme) private var colorScheme
     @Binding private var text: String
     private let placeholder: String
+    private let recipient: String?
+    private let model: String?
     private let isRunning: Bool
     private let isOffline: Bool
     private let suggestion: String?
+    private let onRecipient: (() -> Void)?
+    private let onModel: (() -> Void)?
     private let onAttach: (() -> Void)?
     private let onVoice: (() -> Void)?
     private let onSend: () -> Void
@@ -181,9 +185,13 @@ public struct NaraInput: View {
     public init(
         text: Binding<String>,
         placeholder: String,
+        recipient: String? = nil,
+        model: String? = nil,
         isRunning: Bool = false,
         isOffline: Bool = false,
         suggestion: String? = nil,
+        onRecipient: (() -> Void)? = nil,
+        onModel: (() -> Void)? = nil,
         onAttach: (() -> Void)? = nil,
         onVoice: (() -> Void)? = nil,
         onSend: @escaping () -> Void,
@@ -191,9 +199,13 @@ public struct NaraInput: View {
     ) {
         self._text = text
         self.placeholder = placeholder
+        self.recipient = recipient
+        self.model = model
         self.isRunning = isRunning
         self.isOffline = isOffline
         self.suggestion = suggestion
+        self.onRecipient = onRecipient
+        self.onModel = onModel
         self.onAttach = onAttach
         self.onVoice = onVoice
         self.onSend = onSend
@@ -233,7 +245,13 @@ public struct NaraInput: View {
                         .buttonStyle(TactilePillButtonStyle())
                         .accessibilityLabel("첨부 및 도구")
                     }
+                    if let recipient, !recipient.isEmpty {
+                        chipButton(label: recipient, palette: palette, action: onRecipient)
+                    }
                     Spacer(minLength: AgentFlowSpace.u1)
+                    if let model, !model.isEmpty {
+                        chipButton(label: model, palette: palette, action: onModel)
+                    }
                     if let onVoice {
                         Button(action: onVoice) {
                             Image(systemName: "mic")
@@ -271,6 +289,24 @@ public struct NaraInput: View {
             .padding(AgentFlowSpace.u3)
             .background(shape.fill(palette.s1))
             .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+        }
+    }
+
+    @ViewBuilder
+    private func chipButton(label: String, palette: AgentFlowPalette, action: (() -> Void)?) -> some View {
+        let chip = Text(verbatim: label)
+            .font(AgentFlowFont.xxs.weight(.medium))
+            .foregroundStyle(palette.fg2)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .padding(.horizontal, AgentFlowSpace.u2)
+            .frame(minHeight: AgentFlowComponentSize.controlMd)
+            .background(Capsule(style: .continuous).fill(palette.s2))
+        if let action {
+            Button(action: action) { chip }
+                .buttonStyle(.plain)
+        } else {
+            chip
         }
     }
 }

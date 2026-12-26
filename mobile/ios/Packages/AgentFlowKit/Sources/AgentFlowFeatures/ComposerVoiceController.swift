@@ -1164,8 +1164,10 @@ struct ComposerVoiceToolbar: View {
     @ScaledMetric(relativeTo: .footnote) private var statusSize = AgentFlowLegacyTypeSize.v14
     let finishing: Bool
     let running: Bool
+    let stopping: Bool
     let onCancel: () -> Void
     let onFinish: (Bool) -> Void
+    let onStop: (() -> Void)?
 
     var body: some View {
         let palette = ComposerVoicePalette(scheme: colorScheme)
@@ -1240,7 +1242,17 @@ struct ComposerVoiceToolbar: View {
                 .accessibilityLabel("녹음 정지 후 초안에 넣기")
                 .accessibilityIdentifier("composer-voice-stop")
             }
-            if !running && !finishing {
+            if running, let onStop {
+                Button(action: onStop) {
+                    ComposerCircleFace(fill: palette.fg) {
+                        ShellActionSymbol("stop.fill", size: AgentFlowTypeSize.xxxs, weight: .semibold)
+                            .foregroundStyle(palette.panel)
+                    }
+                }
+                .disabled(stopping)
+                .accessibilityLabel("멈추기")
+                .accessibilityIdentifier("composer-stop-button")
+            } else if !running && !finishing {
                 Button { onFinish(true) } label: {
                     ComposerCircleFace(fill: palette.fg) {
                         ShellActionSymbol("arrow.up", size: AgentFlowTypeSize.body, weight: .medium)

@@ -57,35 +57,61 @@ public enum NaraShellDepth {
 }
 
 public enum NaraPhoneLock {
-    private static let lockedSections: [String: Set<String>] = [
-        "acct1": ["켜기", "이름", "순서", "로그인과 한도", "로그아웃", "API 키", "로그인 명령", "계정 삭제"],
+    private static let lockedEntries: [String: Set<String>] = [
+        "c_queue": ["고치기"],
+        "pjset": ["계정", "권한", "#AI마다 쓸 계정"],
+        "acct1": ["켜기", "이름", "순서", "로그인과 한도", "로그아웃", "보기만 하는", "시작 전에", "이 계정만", "API 키", "로그인 명령", "계정 삭제"],
+        "ac_cmd": ["다시 확인"],
+        "conv": ["다른 대화에서", "승인한 기억 쓰기"],
+        "mem": ["승인한 기억을"],
+        "b_skill": ["쓰기", "아니요", "스킬 넣기", "빼기", "파일에서", "검증된", "테스트 문제로"],
+        "skill1": ["새 모델로", "스킬 개선"],
+        "botadd": ["봇 묶음", "링크나 글로 가져오기"],
+        "b_link": ["은행", "메일", "일정", "다른 연결"],
         "conn": ["다시 연결"],
         "connr": ["다시 연결", "테스트", "커넥터 넣기"],
+        "chan": ["#켜기", "#다른 메신저", "#지금 상태", "보내 보기", "받기 테스트", "말 걸 수"],
+        "ch_hook": ["답을"],
+        "mcp": ["목록에서", "직접", "모두 테스트"],
         "dev": ["모든 기기", "기기 연결하기", "다른 Mac"],
-        "dev1": ["이름", "할 수 있는 것", "볼 프로젝트", "개인 비서"],
-        "me": ["켜기", "메일 보내기", "모두 끊기"],
-        "pjset": ["계정", "권한"],
+        "dev1": ["이름", "할 수 있는 것", "볼 프로젝트", "개인 비서", "내 메일", "내 일정", "내 Slack", "봇이 일정"],
+        "askph": ["물어보기"],
+        "me": ["켜기", "메일과", "메일 보내기", "내 말투로", "정해진", "다른 서버", "모두 끊기", "다른 메일", "읽어도"],
+        "me_dr": ["보내기 요청", "고치기", "다시 쓰기", "초안만"],
+        "inc_res": ["테스트 공간"],
+        "studio": ["백업 확인"],
+        "old_1": ["남은 변경", "폴더 지우기"],
         "keys": ["바꾸기", "삭제"],
         "acct": ["계정 추가"],
+        "model": ["직접 호출"],
+        "pjrule": ["고치기", "세 도구"],
+        "modlist": ["허용한"],
+        "safe": ["새 대화", "내가 없을", "가장 높은", "열린 대화"],
+        "b_back": ["되돌리기", "지금 백업", "되살린"],
         "tools": ["다시 점검", "설치 명령"]
     ]
 
     private static let fullyLockedScreens: Set<String> = [
         "acctown", "ac_key", "ac_del", "mdef", "key_add", "watch",
-        "sk_try", "sk_zip", "b_in", "b_pack", "cn_1", "ch_key",
-        "ch_pair", "ch_tk", "ch_in", "mcp_ls", "mcpin", "pr_edit",
-        "pr_sync", "mc_wr", "hook", "tl_cmd", "pair", "me_ac",
-        "me_web", "acctadd", "net"
+        "sk_try", "sk_zip", "b_in", "b_pack", "cn_1", "conn_im",
+        "conn_sl", "conn_w", "ch_key", "ch_pair", "ch_tk", "ch_in",
+        "mcp_ls", "mcpin", "pr_edit", "pr_sync", "mc_wr", "hook",
+        "tl_cmd", "pair", "me_ac", "me_web", "acctadd", "net"
     ]
 
-    public static func isLocked(screen: String, actionLabel: String) -> Bool {
+    public static func isLocked(screen: String, actionLabel: String, section: String? = nil) -> Bool {
         if fullyLockedScreens.contains(screen) {
             return true
         }
-        guard let labels = lockedSections[screen] else {
+        guard let entries = lockedEntries[screen] else {
             return false
         }
-        return labels.contains { actionLabel.hasPrefix($0) }
+        return entries.contains { entry in
+            if entry.hasPrefix("#") {
+                return section == String(entry.dropFirst())
+            }
+            return actionLabel.hasPrefix(entry)
+        }
     }
 }
 
@@ -196,6 +222,17 @@ public final class NaraSheetCoordinator {
     }
 }
 
+private struct NaraSheetCoordinatorKey: EnvironmentKey {
+    static let defaultValue: NaraSheetCoordinator? = nil
+}
+
+public extension EnvironmentValues {
+    var naraSheetCoordinator: NaraSheetCoordinator? {
+        get { self[NaraSheetCoordinatorKey.self] }
+        set { self[NaraSheetCoordinatorKey.self] = newValue }
+    }
+}
+
 public struct NaraShell<TopBanner: View, Content: View, BottomBar: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     private let topBanner: TopBanner
@@ -303,6 +340,7 @@ public struct NaraHead: View {
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel(NaraCopy.moreAction)
+                .accessibilityIdentifier("nara-head-overflow")
             }
         }
         .padding(.horizontal, AgentFlowSpace.u3)
@@ -529,6 +567,7 @@ public enum NaraRowState: Sendable, Equatable {
     case waiting
     case selected
     case focused
+    case selectedFocused
     case done
     case failed
 }
@@ -603,7 +642,7 @@ public struct NaraRow<Leading: View>: View {
                 .fill(backgroundColor(palette))
         )
         .overlay {
-            if state == .focused {
+            if state == .focused || state == .selectedFocused {
                 RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
                     .strokeBorder(palette.fg3, lineWidth: AgentFlowBorder.focus)
             }
@@ -622,7 +661,7 @@ public struct NaraRow<Leading: View>: View {
 
     private func backgroundColor(_ palette: AgentFlowPalette) -> Color {
         switch state {
-        case .selected: return palette.sel
+        case .selected, .selectedFocused: return palette.sel
         case .focused: return palette.hov
         case .normal, .waiting, .done, .failed: return .clear
         }
@@ -630,11 +669,11 @@ public struct NaraRow<Leading: View>: View {
 
     private func titleColor(_ palette: AgentFlowPalette) -> Color {
         switch state {
-        case .selected, .focused: return palette.fg
+        case .selected, .focused, .selectedFocused: return palette.fg
         case .waiting: return palette.fg2
         case .done: return palette.fg3
         case .failed: return palette.failed
-        case .normal: return palette.fg2
+        case .normal: return palette.fg3
         }
     }
 }

@@ -284,8 +284,8 @@ public struct NaraNum: View {
             HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u1) {
                 Text(verbatim: Self.displayText(value: value, failed: failed))
                     .font(AgentFlowFont.h2)
-                    .foregroundStyle(failed ? palette.failed : (value == nil ? palette.fg3 : palette.fg))
-                if !failed, value != nil, let unit, !unit.isEmpty {
+                    .foregroundStyle(failed ? palette.failed : ((value?.isEmpty ?? true) ? palette.fg3 : palette.fg))
+                if !failed, !(value?.isEmpty ?? true), let unit, !unit.isEmpty {
                     Text(verbatim: unit)
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
