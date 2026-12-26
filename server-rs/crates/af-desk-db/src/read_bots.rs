@@ -12,7 +12,7 @@ pub use af_desk_db_bots::read_bots::{
     StoredProviderPreference, WorkflowDelegationProgress,
     attach_workflow_delegation_progress_on_conn, bot_flag_on_conn,
     bot_owner_only_reason_with_disabled_on_conn, bot_provider_preference_on_conn,
-    bot_references_account_on_conn, bot_uses_auto_or_failover_pool_on_conn,
+    bot_references_account_on_conn, bot_uses_auto_or_failover_pool_on_conn, bot_write_mode,
     canonical_approval_mode, format_memory_pack_entry, get_bot_on_conn, harness_is_direct_api,
     is_room_eligible_bot_fields, is_schedule_only_bot_fields, list_bot_chat_messages_on_conn,
     parse_bot_subagent_config_str, provider_account_is_direct_api_on_conn,

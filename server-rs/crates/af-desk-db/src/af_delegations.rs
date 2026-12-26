@@ -7,6 +7,7 @@ pub use af_desk_db_bots::af_delegations::*;
 use crate::migrate::DeskDb;
 
 impl DeskDb {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn create_af_delegation(
         &self,
         input: &CreateAfDelegationInput,
@@ -131,6 +132,7 @@ impl DeskDb {
         self.bots().list_af_delegations_pending_abort()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn list_af_delegations(
         &self,
         repo_id: Option<&str>,
