@@ -87,9 +87,14 @@ export function buildLiveSurfaceWsUrl(
   ticketResponse: LiveSurfaceTicketResponse,
   origin: string = serverOrigin,
 ): string {
-  const base =
-    origin || (typeof window !== "undefined" ? window.location.origin : "http://localhost");
+  const base = (
+    origin || (typeof window !== "undefined" ? window.location.origin : "http://localhost")
+  ).replace(/\/+$/, "");
   const wsBase = base.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:");
-  const sep = ticketResponse.wsPath.includes("?") ? "&" : "?";
-  return `${wsBase}${ticketResponse.wsPath}${sep}ticket=${encodeURIComponent(ticketResponse.ticket)}`;
+  const parsed = new URL(ticketResponse.wsPath, base);
+  if (!parsed.searchParams.has("surfaceId")) {
+    parsed.searchParams.set("surfaceId", ticketResponse.surfaceId);
+  }
+  parsed.searchParams.set("ticket", ticketResponse.ticket);
+  return `${wsBase}${parsed.pathname}${parsed.search}`;
 }

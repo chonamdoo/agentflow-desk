@@ -1,7 +1,131 @@
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
-test("live-surface REST, ticket scope isolation, and mobile:readonly 403 enforcement against real server", async ({
+function buildWsUrl(origin: string, wsPath: string, surfaceId: string, ticket: string): string {
+  const base = origin.replace(/\/+$/, "");
+  const wsBase = base.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:");
+  const parsed = new URL(wsPath, base);
+  if (!parsed.searchParams.has("surfaceId")) {
+    parsed.searchParams.set("surfaceId", surfaceId);
+  }
+  parsed.searchParams.set("ticket", ticket);
+  return `${wsBase}${parsed.pathname}${parsed.search}`;
+}
+
+async function openLiveSurfaceWs(url: string) {
+  const queue: Record<string, unknown>[] = [];
+  const waiters: Array<(msg: Record<string, unknown>) => void> = [];
+  const closeWaiters: Array<(err: Error) => void> = [];
+  let closedError: Error | null = null;
+  const ws = new WebSocket(url);
+
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`WS open timeout: ${url}`)), 5000);
+    ws.addEventListener(
+      "open",
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      { once: true },
+    );
+    ws.addEventListener(
+      "error",
+      () => {
+        clearTimeout(timer);
+        reject(new Error(`WS open error: ${url}`));
+      },
+      { once: true },
+    );
+  });
+
+  ws.addEventListener("close", (ev) => {
+    closedError = new Error(`WS closed (${ev.code}): ${ev.reason || "no reason"}`);
+    while (closeWaiters.length > 0) {
+      closeWaiters.shift()?.(closedError);
+    }
+  });
+
+  ws.addEventListener("message", (event) => {
+    if (typeof event.data !== "string") return;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(event.data) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    const waiter = waiters.shift();
+    if (waiter) {
+      waiter(parsed);
+    } else {
+      queue.push(parsed);
+    }
+  });
+
+  const nextEvent = (
+    predicate: (msg: Record<string, unknown>) => boolean,
+    timeoutMs = 5000,
+  ): Promise<Record<string, unknown>> =>
+    new Promise((resolve, reject) => {
+      const deadline = Date.now() + timeoutMs;
+      const step = () => {
+        while (queue.length > 0) {
+          const item = queue.shift();
+          if (item && predicate(item)) {
+            resolve(item);
+            return;
+          }
+        }
+        if (closedError) {
+          reject(closedError);
+          return;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          reject(new Error("Timed out waiting for matching live-surface WS event"));
+          return;
+        }
+        const cleanup = () => {
+          clearTimeout(timer);
+          const wIdx = waiters.indexOf(onMsg);
+          if (wIdx >= 0) waiters.splice(wIdx, 1);
+          const cIdx = closeWaiters.indexOf(onClose);
+          if (cIdx >= 0) closeWaiters.splice(cIdx, 1);
+        };
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(new Error("Timed out waiting for matching live-surface WS event"));
+        }, remaining);
+        const onClose = (err: Error) => {
+          cleanup();
+          reject(err);
+        };
+        const onMsg = (msg: Record<string, unknown>) => {
+          cleanup();
+          if (predicate(msg)) {
+            resolve(msg);
+          } else {
+            step();
+          }
+        };
+        waiters.push(onMsg);
+        closeWaiters.push(onClose);
+      };
+      step();
+    });
+
+  return {
+    send(payload: Record<string, unknown>) {
+      ws.send(JSON.stringify(payload));
+    },
+    nextEvent,
+    close() {
+      ws.close();
+    },
+  };
+}
+
+test("live-surface fail-closed UI, REST, WS control/input roundtrip, and mobile:readonly 403 enforcement against real server", async ({
   page,
 }) => {
   const server = await startE2eServer({ useAfStub: true });
@@ -29,6 +153,51 @@ test("live-surface REST, ticket scope isolation, and mobile:readonly 403 enforce
     const sessionId = sessJson.sessionId ?? sessJson.session?.id ?? "";
     expect(sessionId).toBeTruthy();
 
+    const snapshotRes = await page.request.get(`${server.url}/api/snapshot`, { headers });
+    expect(snapshotRes.status()).toBe(200);
+    const snapshotJson = (await snapshotRes.json()) as {
+      capabilities?: { schema?: number; items?: Record<string, { state?: string }> };
+    };
+    const liveSurfaceOpen =
+      snapshotJson.capabilities?.schema === 1 &&
+      snapshotJson.capabilities?.items?.["live.surface"]?.state === "available";
+
+    const liveSurfaceRequests: string[] = [];
+    const pageErrors: string[] = [];
+    const unexpectedResponses: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on("request", (req) => {
+      const pathname = new URL(req.url()).pathname;
+      if (pathname.includes("/live-surface")) {
+        liveSurfaceRequests.push(`${req.method()} ${pathname}`);
+      }
+    });
+    page.on("response", (res) => {
+      const pathname = new URL(res.url()).pathname;
+      if (res.status() >= 400 && !(res.status() === 409 && pathname.endsWith("/diff"))) {
+        unexpectedResponses.push(`${res.status()} ${pathname}`);
+      }
+    });
+    page.on("console", (msg) => {
+      if (msg.type() === "error" && !msg.text().includes("409 (Conflict)")) {
+        consoleErrors.push(msg.text());
+      }
+    });
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/sessions/${sessionId}`);
+    await expect(page.getByText("Describe the task.")).toBeVisible();
+    await page.waitForTimeout(400);
+
+    if (!liveSurfaceOpen) {
+      await expect(page.getByTestId("live-surface-chip")).toHaveCount(0);
+      expect(liveSurfaceRequests).toEqual([]);
+      expect(unexpectedResponses).toEqual([]);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    }
+
     const initialList = await page.request.get(
       `${server.url}/api/sessions/${encodeURIComponent(sessionId)}/live-surfaces`,
       { headers },
@@ -53,9 +222,52 @@ test("live-surface REST, ticket scope isolation, and mobile:readonly 403 enforce
       { headers },
     );
     expect(ticketRes.status(), await ticketRes.text()).toBe(200);
-    const ticket = (await ticketRes.json()) as { ticketScope: string; canControl: boolean };
+    const ticket = (await ticketRes.json()) as {
+      ticket: string;
+      wsPath: string;
+      ticketScope: string;
+      canControl: boolean;
+    };
     expect(ticket.ticketScope).toBe("live_surface");
     expect(ticket.canControl).toBe(true);
+
+    const ownerWs = await openLiveSurfaceWs(
+      buildWsUrl(server.url, ticket.wsPath, surface.surfaceId, ticket.ticket),
+    );
+    try {
+      ownerWs.send({
+        type: "hello",
+        surfaceId: surface.surfaceId,
+        viewerMode: "expanded",
+        maxFps: 15,
+      });
+      ownerWs.send({ type: "watch", surfaceId: surface.surfaceId });
+      const ready = await ownerWs.nextEvent((ev) => ev.type === "ready");
+      expect(ready.surfaceId).toBe(surface.surfaceId);
+      expect(ready.canControl).toBe(true);
+
+      ownerWs.send({
+        type: "control.claim",
+        requestId: "e2e-claim-1",
+        expectedEpoch: Number(ready.controlEpoch ?? 0),
+      });
+      const changed = await ownerWs.nextEvent((ev) => ev.type === "control.changed");
+      expect(changed.controlOwner).toBe("user");
+      const epoch = Number(changed.controlEpoch ?? 0);
+
+      ownerWs.send({
+        type: "input",
+        inputId: "e2e-tap-1",
+        controlEpoch: epoch,
+        action: { kind: "tap", point: { x: 0.5, y: 0.5 } },
+      });
+      const inputReply = await ownerWs.nextEvent(
+        (ev) => (ev.type === "input.ack" || ev.type === "error") && ev.inputId === "e2e-tap-1",
+      );
+      expect(inputReply.inputId).toBe("e2e-tap-1");
+    } finally {
+      ownerWs.close();
+    }
 
     const pairRes = await page.request.post(`${server.url}/api/network/mobile-pair`, {
       headers,
@@ -88,12 +300,50 @@ test("live-surface REST, ticket scope isolation, and mobile:readonly 403 enforce
     );
     expect(roDelete.status()).toBe(403);
 
-    const roTicket = await page.request.post(
+    const roTicketRes = await page.request.post(
       `${roBase}/api/live-surfaces/${encodeURIComponent(surface.surfaceId)}/ticket`,
       { headers: roHeaders },
     );
-    expect(roTicket.status()).toBe(200);
-    expect((await roTicket.json()).canControl).toBe(false);
+    expect(roTicketRes.status()).toBe(200);
+    const roTicket = (await roTicketRes.json()) as {
+      ticket: string;
+      wsPath: string;
+      canControl: boolean;
+    };
+    expect(roTicket.canControl).toBe(false);
+
+    const roWs = await openLiveSurfaceWs(
+      buildWsUrl(roBase, roTicket.wsPath, surface.surfaceId, roTicket.ticket),
+    );
+    try {
+      roWs.send({
+        type: "hello",
+        surfaceId: surface.surfaceId,
+        viewerMode: "mobile_single",
+        maxFps: 15,
+      });
+      const roReady = await roWs.nextEvent((ev) => ev.type === "ready");
+      expect(roReady.canControl).toBe(false);
+
+      roWs.send({
+        type: "control.claim",
+        requestId: "e2e-ro-claim",
+        expectedEpoch: Number(roReady.controlEpoch ?? 0),
+      });
+      const roClaimErr = await roWs.nextEvent((ev) => ev.type === "error");
+      expect(roClaimErr.code).toBe("forbidden");
+
+      roWs.send({
+        type: "input",
+        inputId: "e2e-ro-tap",
+        controlEpoch: Number(roReady.controlEpoch ?? 0),
+        action: { kind: "tap", point: { x: 0.5, y: 0.5 } },
+      });
+      const roInputErr = await roWs.nextEvent((ev) => ev.type === "error");
+      expect(roInputErr.code).toBe("forbidden");
+    } finally {
+      roWs.close();
+    }
 
     const secondControllerTicket = await page.request.post(
       `${server.url}/api/live-surfaces/${encodeURIComponent(surface.surfaceId)}/ticket`,

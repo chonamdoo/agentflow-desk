@@ -8,6 +8,7 @@ import {
   type LiveSurfaceGeometry,
   type LiveSurfaceKey,
   type LiveSurfaceKind,
+  type LiveSurfacePauseReason,
   LiveSurfaceServerEvent,
   type LiveSurfaceState,
   type LiveSurfaceViewerMode,
@@ -114,6 +115,15 @@ const AUTH_REVOKED_ERROR_CODES = new Set([
   "permission_revoked",
   "mobile_readonly",
 ]);
+const BLOCKED_DISPLAY_REASON_CODES = new Set([
+  "sensitive_screen",
+  "sensitive_screen_redacted",
+  "device_locked",
+]);
+
+function isBlockedDisplayReason(reasonCode: string | null | undefined): boolean {
+  return typeof reasonCode === "string" && BLOCKED_DISPLAY_REASON_CODES.has(reasonCode);
+}
 
 function extractHttpStatus(err: unknown): number | null {
   if (err instanceof LiveSurfaceApiError) return err.status;
@@ -138,11 +148,15 @@ function makeClientId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function clampNormalizedPoint(point: NormalizedPoint): NormalizedPoint {
-  return {
-    x: Math.max(0, Math.min(1, point.x)),
-    y: Math.max(0, Math.min(1, point.y)),
-  };
+function isNormalizedPoint(point: NormalizedPoint): boolean {
+  return (
+    Number.isFinite(point.x) &&
+    Number.isFinite(point.y) &&
+    point.x >= 0 &&
+    point.x <= 1 &&
+    point.y >= 0 &&
+    point.y <= 1
+  );
 }
 
 export class LiveSurfaceConnection {
@@ -153,6 +167,7 @@ export class LiveSurfaceConnection {
     null;
   private droppedSinceLast = 0;
   private disposed = false;
+  private pausedByThisViewer = false;
   private connectSeq = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
@@ -213,15 +228,16 @@ export class LiveSurfaceConnection {
     if (this.visibilityHandler || typeof document === "undefined") return;
     const handler = () => {
       if (document.visibilityState === "hidden") {
-        if (this.snapshot.connected) {
-          this.pause("backgrounded");
+        if (this.snapshot.connected && this.pause("backgrounded")) {
+          this.pausedByThisViewer = true;
         }
       } else if (document.visibilityState === "visible") {
         if (
           this.snapshot.connected &&
-          this.snapshot.state === "paused" &&
-          this.snapshot.reasonCode !== "sensitive_screen_redacted"
+          this.pausedByThisViewer &&
+          !isBlockedDisplayReason(this.snapshot.reasonCode)
         ) {
+          this.pausedByThisViewer = false;
           this.resume();
         }
         this.callbacks.onVisibilityVisible?.();
@@ -335,6 +351,7 @@ export class LiveSurfaceConnection {
   ): Promise<void> {
     this.closeSocketOnly();
     const seq = ++this.connectSeq;
+    this.pausedByThisViewer = false;
     this.pendingClaimRequestId = null;
     this.pendingTextInputId = null;
     this.inFlightFrame = null;
@@ -468,24 +485,32 @@ export class LiveSurfaceConnection {
           reasonCode: nextReason,
           message: ev.message ?? null,
         };
-        if (nextReason === "sensitive_screen_redacted" || ev.state === "ended") {
+        if (isBlockedDisplayReason(nextReason) || ev.state === "ended") {
+          this.pausedByThisViewer = false;
           this.discardFrame({
             ...patch,
             ...(ev.state === "ended" ? { holdsLocalControlLease: false, connected: false } : {}),
           });
         } else {
+          if (ev.state === "live") {
+            this.pausedByThisViewer = false;
+          }
           this.emit(patch);
         }
         break;
       }
       case "control.changed": {
+        const keepExistingLease =
+          ev.canControl &&
+          ev.controlOwner === "user" &&
+          ev.controlEpoch === this.snapshot.controlEpoch &&
+          this.snapshot.holdsLocalControlLease &&
+          this.snapshot.controlOwner === "user";
         const grantedToLocal =
-          ev.canControl && ev.controlOwner === "user" && this.pendingClaimRequestId !== null;
-        if (ev.controlOwner !== "user" || !ev.canControl) {
-          this.pendingClaimRequestId = null;
-        } else if (grantedToLocal) {
-          this.pendingClaimRequestId = null;
-        }
+          ev.canControl &&
+          ev.controlOwner === "user" &&
+          (this.pendingClaimRequestId !== null || keepExistingLease);
+        this.pendingClaimRequestId = null;
         this.emit({
           controlEpoch: ev.controlEpoch,
           controlOwner: ev.controlOwner,
@@ -530,10 +555,26 @@ export class LiveSurfaceConnection {
       }
       case "error": {
         const authRevoked = AUTH_REVOKED_ERROR_CODES.has(ev.code);
+        const matchesPendingText =
+          this.pendingTextInputId !== null && ev.inputId === this.pendingTextInputId;
+        if (matchesPendingText) {
+          this.pendingTextInputId = null;
+        }
+        const textAckPatch: Partial<LiveSurfaceSnapshot> =
+          matchesPendingText && ev.inputId
+            ? {
+                lastTextAck: {
+                  inputId: ev.inputId,
+                  accepted: false,
+                  message: ev.message,
+                },
+              }
+            : {};
         this.pendingClaimRequestId = null;
         if (authRevoked) {
           this.clearReconnectTimer();
           this.activeOpenArgs = null;
+          this.pausedByThisViewer = false;
           this.discardFrame({
             state: "ended",
             connected: false,
@@ -542,6 +583,7 @@ export class LiveSurfaceConnection {
             reasonCode: ev.code,
             lastErrorCode: ev.code,
             lastErrorMessage: ev.message,
+            ...textAckPatch,
           });
           if (this.snapshot.surfaceId) {
             this.callbacks.onTerminalSurface?.(this.snapshot.surfaceId, 403);
@@ -549,18 +591,21 @@ export class LiveSurfaceConnection {
           this.closeSocketOnly();
           break;
         }
+        const lostControlLease =
+          ev.code === "stale_control_epoch" || ev.code === "control_not_held";
         this.emit({
           lastErrorCode: ev.code,
           lastErrorMessage: ev.message,
-          holdsLocalControlLease:
-            ev.code === "stale_control_epoch" ? false : this.snapshot.holdsLocalControlLease,
+          holdsLocalControlLease: lostControlLease ? false : this.snapshot.holdsLocalControlLease,
           ...(typeof ev.controlEpoch === "number" ? { controlEpoch: ev.controlEpoch } : {}),
+          ...textAckPatch,
         });
         break;
       }
       case "ended":
         this.clearReconnectTimer();
         this.activeOpenArgs = null;
+        this.pausedByThisViewer = false;
         this.pendingClaimRequestId = null;
         this.discardFrame({
           state: "ended",
@@ -594,6 +639,10 @@ export class LiveSurfaceConnection {
   }
 
   private handleBinaryFrame(bytes: Uint8Array) {
+    if (isBlockedDisplayReason(this.snapshot.reasonCode)) {
+      this.droppedSinceLast += 1;
+      return;
+    }
     const decoded = decodeLiveSurfaceFrameHeader(bytes);
     if (!decoded.ok) {
       this.droppedSinceLast += 1;
@@ -654,7 +703,9 @@ export class LiveSurfaceConnection {
   }
 
   claimControl(): boolean {
-    if (!this.snapshot.canControl || this.snapshot.reasonCode === "device_locked") return false;
+    if (!this.snapshot.canControl || isBlockedDisplayReason(this.snapshot.reasonCode)) {
+      return false;
+    }
     const requestId = makeClientId("req-ctrl");
     this.pendingClaimRequestId = requestId;
     const ok = this.sendMessage({
@@ -684,45 +735,60 @@ export class LiveSurfaceConnection {
       this.snapshot.controlOwner === "user" &&
       this.snapshot.holdsLocalControlLease &&
       this.snapshot.state === "live" &&
-      this.snapshot.reasonCode !== "sensitive_screen_redacted" &&
-      this.snapshot.reasonCode !== "device_locked"
+      !isBlockedDisplayReason(this.snapshot.reasonCode)
     );
   }
 
   sendTap(point: NormalizedPoint): boolean {
-    if (!this.canSendInput()) return false;
+    if (!this.canSendInput() || !this.snapshot.actions.tap || !isNormalizedPoint(point)) {
+      return false;
+    }
     return this.sendMessage({
       type: "input",
       inputId: makeClientId("inp-tap"),
       controlEpoch: this.snapshot.controlEpoch,
-      action: { kind: "tap", point: clampNormalizedPoint(point) },
+      action: { kind: "tap", point },
     });
   }
 
   sendSwipe(start: NormalizedPoint, end: NormalizedPoint, durationMs = 280): boolean {
-    if (!this.canSendInput()) return false;
+    if (
+      !this.canSendInput() ||
+      !this.snapshot.actions.swipe ||
+      !isNormalizedPoint(start) ||
+      !isNormalizedPoint(end)
+    ) {
+      return false;
+    }
     return this.sendMessage({
       type: "input",
       inputId: makeClientId("inp-swp"),
       controlEpoch: this.snapshot.controlEpoch,
       action: {
         kind: "swipe",
-        start: clampNormalizedPoint(start),
-        end: clampNormalizedPoint(end),
+        start,
+        end,
         durationMs,
       },
     });
   }
 
   sendScroll(point: NormalizedPoint, deltaX: number, deltaY: number): boolean {
-    if (!this.canSendInput()) return false;
+    if (
+      !this.canSendInput() ||
+      !isNormalizedPoint(point) ||
+      !Number.isFinite(deltaX) ||
+      !Number.isFinite(deltaY)
+    ) {
+      return false;
+    }
     return this.sendMessage({
       type: "input",
       inputId: makeClientId("inp-scr"),
       controlEpoch: this.snapshot.controlEpoch,
       action: {
         kind: "scroll",
-        point: clampNormalizedPoint(point),
+        point,
         deltaX,
         deltaY,
       },
@@ -755,11 +821,12 @@ export class LiveSurfaceConnection {
     });
   }
 
-  pause(reason = "backgrounded"): boolean {
+  pause(reason: LiveSurfacePauseReason = "backgrounded"): boolean {
     return this.sendMessage({ type: "pause", reason });
   }
 
   resume(): boolean {
+    this.pausedByThisViewer = false;
     return this.sendMessage({ type: "resume" });
   }
 
@@ -791,6 +858,7 @@ export class LiveSurfaceConnection {
     this.clearReconnectTimer();
     this.detachVisibilityListener();
     this.activeOpenArgs = null;
+    this.pausedByThisViewer = false;
     this.reconnectAttempts = 0;
     this.pendingClaimRequestId = null;
     this.pendingTextInputId = null;

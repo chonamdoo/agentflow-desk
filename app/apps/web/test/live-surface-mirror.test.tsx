@@ -9,8 +9,9 @@ import {
   formatLiveSurfaceChipText,
   LiveSurfaceChip,
   LiveSurfaceMirrorDialog,
+  mapClientPointToImage,
 } from "@/components/live-surface/live-surface-mirror";
-import { LiveSurfaceApiError } from "@/lib/live-surface-api";
+import { buildLiveSurfaceWsUrl, LiveSurfaceApiError } from "@/lib/live-surface-api";
 import { LiveSurfaceConnection, type LiveSurfaceSocketLike } from "@/lib/live-surface-ws";
 
 function makeSurface(overrides: Partial<LiveSurfaceSummary> = {}): LiveSurfaceSummary {
@@ -148,10 +149,11 @@ describe("LiveSurfaceConnection", () => {
       }),
     );
     expect(conn.getSnapshot().holdsLocalControlLease).toBe(true);
-    expect(conn.sendTap({ x: 1.5, y: -0.2 })).toBe(true);
+    expect(conn.sendTap({ x: 1.5, y: -0.2 })).toBe(false);
+    expect(conn.sendTap({ x: 0.5, y: 0.4 })).toBe(true);
     const tapMsg = JSON.parse(sent.at(-1) ?? "{}");
     expect(tapMsg.controlEpoch).toBe(3);
-    expect(tapMsg.action).toEqual({ kind: "tap", point: { x: 1, y: 0 } });
+    expect(tapMsg.action).toEqual({ kind: "tap", point: { x: 0.5, y: 0.4 } });
 
     expect(conn.sendText("한", true)).toBeNull();
     const sentTextId = conn.sendText("오늘의 운동", false);
@@ -317,6 +319,140 @@ describe("LiveSurfaceConnection", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("handles error text ack, control_not_held, lag resync lease retention, action gating, blocked reasons, and viewer-local resume", async () => {
+    const ticket: LiveSurfaceTicketResponse = {
+      surfaceId: "surf-and-1",
+      ticket: "lst_guard",
+      wsPath: "/ws/live-surface",
+      expiresAt: "2026-12-26T15:00:00Z",
+      ttlSecs: 30,
+      ticketScope: "live_surface",
+      canControl: true,
+    };
+    expect(buildLiveSurfaceWsUrl(ticket, "http://127.0.0.1:4318/")).toBe(
+      "ws://127.0.0.1:4318/ws/live-surface?surfaceId=surf-and-1&ticket=lst_guard",
+    );
+    expect(
+      buildLiveSurfaceWsUrl(
+        { ...ticket, wsPath: "/ws/live-surface?surfaceId=explicit-id" },
+        "https://desk.example",
+      ),
+    ).toBe("wss://desk.example/ws/live-surface?surfaceId=explicit-id&ticket=lst_guard");
+
+    const { socket, sent } = makeMockSocket();
+    const conn = new LiveSurfaceConnection({
+      issueTicket: vi.fn(async () => ticket),
+      createSocket: () => socket,
+      createObjectUrl: () => "blob:guard-1",
+      revokeObjectUrl: () => {},
+      wsOrigin: "http://127.0.0.1:4318",
+    });
+    const unsub = conn.subscribe(() => {});
+    await conn.open("surf-and-1", "expanded", 15);
+    socket.triggerOpen();
+    socket.triggerMessage(
+      JSON.stringify({
+        type: "ready",
+        surfaceId: "surf-and-1",
+        kind: "android",
+        state: "live",
+        generation: 1,
+        controlEpoch: 4,
+        controlOwner: "agent",
+        canControl: true,
+        actions: {
+          tap: false,
+          swipe: false,
+          unicodeText: true,
+          home: true,
+          back: true,
+          enter: true,
+        },
+        maxInFlightFrames: 1,
+      }),
+    );
+
+    expect(conn.claimControl()).toBe(true);
+    socket.triggerMessage(
+      JSON.stringify({
+        type: "control.changed",
+        surfaceId: "surf-and-1",
+        controlEpoch: 5,
+        controlOwner: "user",
+        canControl: true,
+        previousEpoch: 4,
+      }),
+    );
+    expect(conn.getSnapshot().holdsLocalControlLease).toBe(true);
+    expect(conn.sendTap({ x: 0.5, y: 0.5 })).toBe(false);
+    expect(conn.sendSwipe({ x: 0.2, y: 0.8 }, { x: 0.2, y: 0.2 })).toBe(false);
+
+    socket.triggerMessage(
+      JSON.stringify({
+        type: "control.changed",
+        surfaceId: "surf-and-1",
+        controlEpoch: 5,
+        controlOwner: "user",
+        canControl: true,
+      }),
+    );
+    expect(conn.getSnapshot().holdsLocalControlLease).toBe(true);
+
+    const txtId = conn.sendText("거부 테스트", false);
+    expect(txtId).toBeTruthy();
+    socket.triggerMessage(
+      JSON.stringify({
+        type: "error",
+        code: "input_rejected",
+        message: "텍스트 거절",
+        inputId: txtId,
+      }),
+    );
+    expect(conn.getSnapshot().lastTextAck).toEqual({
+      inputId: txtId,
+      accepted: false,
+      message: "텍스트 거절",
+    });
+
+    socket.triggerMessage(
+      JSON.stringify({
+        type: "error",
+        code: "control_not_held",
+        message: "제어권 없음",
+      }),
+    );
+    expect(conn.getSnapshot().holdsLocalControlLease).toBe(false);
+
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(JSON.parse(sent.at(-1) ?? "{}").type).toBe("pause");
+    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(JSON.parse(sent.at(-1) ?? "{}").type).toBe("resume");
+
+    socket.triggerMessage(makeFakeFrameBytes(1, 1));
+    expect(conn.getSnapshot().frameUrl).toBe("blob:guard-1");
+    socket.triggerMessage(
+      JSON.stringify({
+        type: "state",
+        surfaceId: "surf-and-1",
+        state: "paused",
+        generation: 1,
+        reasonCode: "device_locked",
+      }),
+    );
+    expect(conn.getSnapshot().frameUrl).toBeNull();
+
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    const sentAfterHide = sent.length;
+    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(sent.slice(sentAfterHide).map((raw) => JSON.parse(raw).type)).not.toContain("resume");
+
+    unsub();
   });
 });
 
@@ -643,5 +779,146 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
 
     expect(screen.getByTestId("live-surface-device-locked-notice")).toBeTruthy();
     expect(screen.queryByTestId("live-surface-control-toggle")).toBeNull();
+  });
+
+  it("maps object-contain coordinates excluding letterbox margins and resets text state on disconnect, switch, and close", () => {
+    const fakeEl = {
+      getBoundingClientRect: () => ({
+        left: 100,
+        top: 50,
+        width: 400,
+        height: 400,
+      }),
+    } as unknown as HTMLElement;
+    expect(mapClientPointToImage(fakeEl, 120, 250, 100, 200)).toBeNull();
+    expect(mapClientPointToImage(fakeEl, 480, 250, 100, 200)).toBeNull();
+    expect(mapClientPointToImage(fakeEl, 300, 250, 100, 200)).toEqual({ x: 0.5, y: 0.5 });
+
+    const onSendText = vi.fn(() => "inp-pending-1");
+    const android = makeSurface({
+      controlOwner: "user",
+      actions: {
+        tap: true,
+        swipe: true,
+        unicodeText: true,
+        home: true,
+        back: true,
+        enter: true,
+      },
+    });
+    const ios = makeSurface({
+      surfaceId: "surf-ios-2",
+      kind: "ios",
+      displayName: "iPhone 17",
+      controlOwner: "user",
+      actions: android.actions,
+    });
+    const liveSnapshot = {
+      surfaceId: android.surfaceId,
+      kind: "android" as const,
+      state: "live" as const,
+      generation: 1,
+      controlEpoch: 2,
+      controlOwner: "user" as const,
+      controlOwnerLabel: "You",
+      canControl: true,
+      holdsLocalControlLease: true,
+      actions: android.actions,
+      geometry: android.geometry ?? null,
+      frameUrl: null,
+      frameHeader: null,
+      lastFrameAt: null,
+      reasonCode: null,
+      message: null,
+      lastErrorCode: null,
+      lastErrorMessage: null,
+      lastTextAck: null,
+      connected: true,
+    };
+
+    const { rerender } = render(
+      <LiveSurfaceMirrorDialog
+        open
+        surfaces={[android, ios]}
+        activeSurface={android}
+        snapshot={liveSnapshot}
+        readOnly={false}
+        onClose={() => {}}
+        onSelectSurface={() => {}}
+        onClaimControl={() => {}}
+        onReleaseControl={() => {}}
+        onTap={() => {}}
+        onSwipe={() => {}}
+        onScroll={() => {}}
+        onKey={() => {}}
+        onSendText={onSendText}
+        onReconnect={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("live-surface-more"));
+    fireEvent.click(screen.getByTestId("live-surface-text-toggle"));
+    const input = screen.getByTestId("live-surface-text-input") as HTMLInputElement;
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: "임시 글" } });
+    expect((screen.getByTestId("live-surface-text-send") as HTMLButtonElement).disabled).toBe(true);
+
+    rerender(
+      <LiveSurfaceMirrorDialog
+        open
+        surfaces={[android, ios]}
+        activeSurface={ios}
+        snapshot={{ ...liveSnapshot, surfaceId: ios.surfaceId, kind: "ios" }}
+        readOnly={false}
+        onClose={() => {}}
+        onSelectSurface={() => {}}
+        onClaimControl={() => {}}
+        onReleaseControl={() => {}}
+        onTap={() => {}}
+        onSwipe={() => {}}
+        onScroll={() => {}}
+        onKey={() => {}}
+        onSendText={onSendText}
+        onReconnect={() => {}}
+      />,
+    );
+    expect(screen.queryByTestId("live-surface-text-bar")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("live-surface-more"));
+    fireEvent.click(screen.getByTestId("live-surface-text-toggle"));
+    const iosInput = screen.getByTestId("live-surface-text-input") as HTMLInputElement;
+    fireEvent.change(iosInput, { target: { value: "새 입력" } });
+    expect((screen.getByTestId("live-surface-text-send") as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    fireEvent.submit(screen.getByTestId("live-surface-text-bar"));
+    expect(screen.getByTestId("live-surface-text-status").textContent).toBe("전송하는 중");
+
+    rerender(
+      <LiveSurfaceMirrorDialog
+        open
+        surfaces={[android, ios]}
+        activeSurface={ios}
+        snapshot={{
+          ...liveSnapshot,
+          surfaceId: ios.surfaceId,
+          kind: "ios",
+          state: "reconnecting",
+          connected: false,
+        }}
+        readOnly={false}
+        onClose={() => {}}
+        onSelectSurface={() => {}}
+        onClaimControl={() => {}}
+        onReleaseControl={() => {}}
+        onTap={() => {}}
+        onSwipe={() => {}}
+        onScroll={() => {}}
+        onKey={() => {}}
+        onSendText={onSendText}
+        onReconnect={() => {}}
+      />,
+    );
+    expect(screen.queryByTestId("live-surface-text-status")).toBeNull();
   });
 });

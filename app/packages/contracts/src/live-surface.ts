@@ -49,6 +49,16 @@ export const LiveSurfaceControlOwner = z
   .catch("unknown");
 export type LiveSurfaceControlOwner = z.infer<typeof LiveSurfaceControlOwner>;
 
+export const LiveSurfacePauseReason = z.enum([
+  "client_requested",
+  "backgrounded",
+  "collapsed",
+  "sensitive_screen",
+  "device_locked",
+  "no_active_viewers",
+]);
+export type LiveSurfacePauseReason = z.infer<typeof LiveSurfacePauseReason>;
+
 export const LiveSurfaceFrameCodec = z.enum(["jpeg", "png"]);
 export type LiveSurfaceFrameCodec = z.infer<typeof LiveSurfaceFrameCodec>;
 
@@ -99,19 +109,35 @@ export const LiveSurfaceListResponse = z.object({
 });
 export type LiveSurfaceListResponse = z.infer<typeof LiveSurfaceListResponse>;
 
-export const CreateLiveSurfaceRequest = z.strictObject({
-  kind: LiveSurfaceKnownKind,
-  targetId: z.string().min(1).max(LIVE_SURFACE_MAX_ID_LEN).optional(),
-  viewerMode: LiveSurfaceViewerMode.optional(),
-  maxFps: z.number().int().min(LIVE_SURFACE_MIN_FPS).max(LIVE_SURFACE_MAX_FPS).optional(),
-  url: z.string().min(1).max(LIVE_SURFACE_MAX_URL_LEN).optional(),
-});
+export const CreateLiveSurfaceRequest = z
+  .strictObject({
+    kind: LiveSurfaceKnownKind,
+    targetId: z.string().min(1).max(LIVE_SURFACE_MAX_ID_LEN).optional(),
+    viewerMode: LiveSurfaceViewerMode.optional(),
+    maxFps: z.number().int().min(LIVE_SURFACE_MIN_FPS).max(LIVE_SURFACE_MAX_FPS).optional(),
+    url: z.string().min(1).max(LIVE_SURFACE_MAX_URL_LEN).optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.url !== undefined && value.kind !== "chrome") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["url"],
+        message: "url is only allowed for chrome surfaces",
+      });
+    }
+  });
 export type CreateLiveSurfaceRequest = z.infer<typeof CreateLiveSurfaceRequest>;
 
 export const LiveSurfaceTicketResponse = z.object({
   surfaceId: z.string().min(1),
   ticket: z.string().min(1),
-  wsPath: z.string().min(1),
+  wsPath: z
+    .string()
+    .min(1)
+    .refine(
+      (value) => value === LIVE_SURFACE_WS_PATH || value.startsWith(`${LIVE_SURFACE_WS_PATH}?`),
+      { message: "wsPath must target /ws/live-surface" },
+    ),
   expiresAt: z.string(),
   ttlSecs: z.number().int().positive(),
   ticketScope: z.literal(LIVE_SURFACE_TICKET_SCOPE),
@@ -134,7 +160,7 @@ export const LiveSurfaceInputAction = z.discriminatedUnion("kind", [
     kind: z.literal("swipe"),
     start: NormalizedPoint,
     end: NormalizedPoint,
-    durationMs: z.number().int().positive().max(10_000).optional(),
+    durationMs: z.number().int().positive().max(10_000),
   }),
   z.strictObject({
     kind: z.literal("scroll"),
@@ -169,11 +195,11 @@ export const LiveSurfaceClientMessage = z.discriminatedUnion("type", [
     type: z.literal("configure"),
     maxFps: z.number().int().min(LIVE_SURFACE_MIN_FPS).max(LIVE_SURFACE_MAX_FPS).optional(),
     quality: z.number().int().min(1).max(100).optional(),
-    scale: z.number().finite().gt(0).max(1).optional(),
+    scale: z.number().finite().min(0.1).max(1).optional(),
   }),
   z.strictObject({
     type: z.literal("pause"),
-    reason: z.string().optional(),
+    reason: LiveSurfacePauseReason.optional(),
   }),
   z.strictObject({
     type: z.literal("resume"),
@@ -291,6 +317,7 @@ export type LiveSurfaceFrameDecodeError =
   | "unknown_codec"
   | "invalid_rotation"
   | "zero_dimensions"
+  | "empty_payload"
   | "frame_too_large";
 
 export function decodeLiveSurfaceFrameHeader(bytes: Uint8Array):
@@ -302,9 +329,6 @@ export function decodeLiveSurfaceFrameHeader(bytes: Uint8Array):
   | { readonly ok: false; readonly error: LiveSurfaceFrameDecodeError } {
   if (bytes.byteLength < LIVE_SURFACE_FRAME_HEADER_LEN) {
     return { ok: false, error: "short_buffer" };
-  }
-  if (bytes.byteLength > LIVE_SURFACE_MAX_FRAME_BYTES) {
-    return { ok: false, error: "frame_too_large" };
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (
@@ -337,6 +361,13 @@ export function decodeLiveSurfaceFrameHeader(bytes: Uint8Array):
   if (width === 0 || height === 0) {
     return { ok: false, error: "zero_dimensions" };
   }
+  const payload = bytes.subarray(LIVE_SURFACE_FRAME_HEADER_LEN);
+  if (payload.byteLength === 0) {
+    return { ok: false, error: "empty_payload" };
+  }
+  if (payload.byteLength > LIVE_SURFACE_MAX_FRAME_BYTES) {
+    return { ok: false, error: "frame_too_large" };
+  }
   return {
     ok: true,
     header: {
@@ -349,7 +380,7 @@ export function decodeLiveSurfaceFrameHeader(bytes: Uint8Array):
       width,
       height,
     },
-    payload: bytes.subarray(LIVE_SURFACE_FRAME_HEADER_LEN),
+    payload,
   };
 }
 
@@ -379,9 +410,21 @@ export function validateLiveSurfaceClientInput(
 
 export function isLiveSurfaceCapabilityAvailable(
   capabilities:
-    | { readonly items?: Readonly<Record<string, { readonly state: string }>> }
+    | {
+        readonly schema?: number;
+        readonly items?: Readonly<Record<string, { readonly state: string }>>;
+      }
     | undefined,
   key: LiveSurfaceCapabilityKey,
 ): boolean {
-  return capabilities?.items?.[key]?.state === "available";
+  if (capabilities?.schema !== LIVE_SURFACE_CONTRACT_SCHEMA) return false;
+  const isAvailable = (capKey: LiveSurfaceCapabilityKey) =>
+    capabilities.items?.[capKey]?.state === "available";
+  if (!isAvailable(key)) return false;
+  if (key === "live.surface") return true;
+  if (!isAvailable("live.surface")) return false;
+  if (key === "live.remote_control") {
+    return isAvailable("live.android") || isAvailable("live.ios") || isAvailable("live.chrome");
+  }
+  return true;
 }

@@ -7,6 +7,8 @@ import {
   isLiveSurfaceCapabilityAvailable,
   LEGACY_BROWSER_WS_PATH,
   LIVE_SURFACE_CAPABILITY_KEYS,
+  LIVE_SURFACE_FRAME_HEADER_LEN,
+  LIVE_SURFACE_MAX_FRAME_BYTES,
   LIVE_SURFACE_MAX_TEXT_BYTES,
   LIVE_SURFACE_TICKET_SCOPE,
   LIVE_SURFACE_WS_PATH,
@@ -60,6 +62,37 @@ describe("live-surface v1 fixtures (D21 C0)", () => {
 
     const ticket = LiveSurfaceTicketResponse.parse(doc.ticketResponse);
     expect(ticket.ticketScope).toBe(LIVE_SURFACE_TICKET_SCOPE);
+
+    expect(
+      CreateLiveSurfaceRequest.safeParse({
+        kind: "android",
+        url: "http://localhost:5173",
+      }).success,
+    ).toBe(false);
+    expect(
+      CreateLiveSurfaceRequest.safeParse({
+        kind: "ios",
+        url: "http://localhost:5173",
+      }).success,
+    ).toBe(false);
+    expect(
+      LiveSurfaceTicketResponse.safeParse({
+        ...(doc.ticketResponse as Record<string, unknown>),
+        wsPath: "/ws/browser",
+      }).success,
+    ).toBe(false);
+    expect(
+      LiveSurfaceTicketResponse.safeParse({
+        ...(doc.ticketResponse as Record<string, unknown>),
+        wsPath: "/ws/live-surface-evil",
+      }).success,
+    ).toBe(false);
+    expect(
+      LiveSurfaceTicketResponse.safeParse({
+        ...(doc.ticketResponse as Record<string, unknown>),
+        wsPath: "/ws/live-surface",
+      }).success,
+    ).toBe(true);
   });
 
   it("matches 02-ws-control-and-input.json messages and input validation", () => {
@@ -93,6 +126,43 @@ describe("live-surface v1 fixtures (D21 C0)", () => {
     for (const e of doc.serverEvents) {
       expect(LiveSurfaceServerEvent.safeParse(e.event).success, e.name).toBe(true);
     }
+
+    expect(
+      LiveSurfaceClientMessage.safeParse({
+        type: "input",
+        inputId: "inp-swp-no-duration",
+        controlEpoch: 3,
+        action: {
+          kind: "swipe",
+          start: { x: 0.2, y: 0.8 },
+          end: { x: 0.2, y: 0.2 },
+        },
+      }).success,
+    ).toBe(false);
+    expect(
+      LiveSurfaceClientMessage.safeParse({
+        type: "configure",
+        scale: 0.09,
+      }).success,
+    ).toBe(false);
+    expect(
+      LiveSurfaceClientMessage.safeParse({
+        type: "configure",
+        scale: 0.1,
+      }).success,
+    ).toBe(true);
+    expect(
+      LiveSurfaceClientMessage.safeParse({
+        type: "pause",
+        reason: "custom_reason",
+      }).success,
+    ).toBe(false);
+    expect(
+      LiveSurfaceClientMessage.safeParse({
+        type: "pause",
+        reason: "collapsed",
+      }).success,
+    ).toBe(true);
   });
 
   it("matches 03-states-and-fencing.json kinds, viewer modes, and state schema", () => {
@@ -127,6 +197,61 @@ describe("live-surface v1 fixtures (D21 C0)", () => {
         { items: { "live.surface": { state: "available" } } },
         "live.surface",
       ),
+    ).toBe(false);
+    expect(
+      isLiveSurfaceCapabilityAvailable(
+        { schema: 2, items: { "live.surface": { state: "available" } } },
+        "live.surface",
+      ),
+    ).toBe(false);
+    expect(
+      isLiveSurfaceCapabilityAvailable(
+        { schema: 1, items: { "live.surface": { state: "available" } } },
+        "live.surface",
+      ),
+    ).toBe(true);
+    expect(
+      isLiveSurfaceCapabilityAvailable(
+        { schema: 1, items: { "live.android": { state: "available" } } },
+        "live.android",
+      ),
+    ).toBe(false);
+    expect(
+      isLiveSurfaceCapabilityAvailable(
+        {
+          schema: 1,
+          items: {
+            "live.surface": { state: "available" },
+            "live.android": { state: "available" },
+          },
+        },
+        "live.android",
+      ),
+    ).toBe(true);
+    expect(
+      isLiveSurfaceCapabilityAvailable(
+        {
+          schema: 1,
+          items: {
+            "live.surface": { state: "available" },
+            "live.remote_control": { state: "available" },
+          },
+        },
+        "live.remote_control",
+      ),
+    ).toBe(false);
+    expect(
+      isLiveSurfaceCapabilityAvailable(
+        {
+          schema: 1,
+          items: {
+            "live.surface": { state: "available" },
+            "live.ios": { state: "available" },
+            "live.remote_control": { state: "available" },
+          },
+        },
+        "live.remote_control",
+      ),
     ).toBe(true);
   });
 
@@ -153,5 +278,29 @@ describe("live-surface v1 fixtures (D21 C0)", () => {
       const res = decodeLiveSurfaceFrameHeader(hexToBytes(inv.hex));
       expect(res.ok, inv.name).toBe(false);
     }
+
+    const validHeader = hexToBytes(doc.validHeaders[0]?.hex ?? "");
+    expect(validHeader.byteLength).toBe(LIVE_SURFACE_FRAME_HEADER_LEN);
+
+    const emptyPayloadRes = decodeLiveSurfaceFrameHeader(validHeader);
+    expect(emptyPayloadRes).toEqual({ ok: false, error: "empty_payload" });
+
+    const maxValidFrame = new Uint8Array(
+      LIVE_SURFACE_FRAME_HEADER_LEN + LIVE_SURFACE_MAX_FRAME_BYTES,
+    );
+    maxValidFrame.set(validHeader, 0);
+    maxValidFrame[LIVE_SURFACE_FRAME_HEADER_LEN] = 0xff;
+    const maxValidRes = decodeLiveSurfaceFrameHeader(maxValidFrame);
+    expect(maxValidRes.ok).toBe(true);
+    if (maxValidRes.ok) {
+      expect(maxValidRes.payload.byteLength).toBe(LIVE_SURFACE_MAX_FRAME_BYTES);
+    }
+
+    const tooLargeFrame = new Uint8Array(
+      LIVE_SURFACE_FRAME_HEADER_LEN + LIVE_SURFACE_MAX_FRAME_BYTES + 1,
+    );
+    tooLargeFrame.set(validHeader, 0);
+    const tooLargeRes = decodeLiveSurfaceFrameHeader(tooLargeFrame);
+    expect(tooLargeRes).toEqual({ ok: false, error: "frame_too_large" });
   });
 });

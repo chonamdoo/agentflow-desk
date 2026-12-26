@@ -31,6 +31,45 @@ function surfaceKindIcon(kind: LiveSurfaceSummary["kind"]) {
   return <Smartphone className="size-4 shrink-0" />;
 }
 
+function platformCapabilityForKind(kind: LiveSurfaceSummary["kind"]) {
+  if (kind === "android") return "live.android" as const;
+  if (kind === "ios") return "live.ios" as const;
+  if (kind === "chrome") return "live.chrome" as const;
+  return null;
+}
+
+export function mapClientPointToImage(
+  el: HTMLElement,
+  clientX: number,
+  clientY: number,
+  contentWidth: number,
+  contentHeight: number,
+): { x: number; y: number } | null {
+  const rect = el.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0 || contentWidth <= 0 || contentHeight <= 0) {
+    return null;
+  }
+  const containerAspect = rect.width / rect.height;
+  const contentAspect = contentWidth / contentHeight;
+  let renderWidth = rect.width;
+  let renderHeight = rect.height;
+  let offsetX = 0;
+  let offsetY = 0;
+  if (contentAspect > containerAspect) {
+    renderHeight = rect.width / contentAspect;
+    offsetY = (rect.height - renderHeight) / 2;
+  } else if (contentAspect < containerAspect) {
+    renderWidth = rect.height * contentAspect;
+    offsetX = (rect.width - renderWidth) / 2;
+  }
+  const relX = clientX - rect.left - offsetX;
+  const relY = clientY - rect.top - offsetY;
+  if (relX < 0 || relX > renderWidth || relY < 0 || relY > renderHeight) {
+    return null;
+  }
+  return { x: relX / renderWidth, y: relY / renderHeight };
+}
+
 export function formatLiveSurfaceChipText(
   surfaces: readonly LiveSurfaceSummary[],
   activeSurface: LiveSurfaceSummary | null,
@@ -126,8 +165,45 @@ export function LiveSurfaceMirrorDialog({
   const [pendingTextInputId, setPendingTextInputId] = useState<string | null>(null);
   const [composing, setComposing] = useState(false);
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
 
+  const effectiveKind = snapshot.kind !== "unknown" ? snapshot.kind : activeSurface.kind;
+  const effectiveState = snapshot.surfaceId ? snapshot.state : activeSurface.state;
+  const effectiveActions = snapshot.surfaceId ? snapshot.actions : activeSurface.actions;
+  const effectiveCanControl =
+    !readOnly && (snapshot.surfaceId ? snapshot.canControl : activeSurface.canControl);
+  const effectiveOwner = snapshot.surfaceId ? snapshot.controlOwner : activeSurface.controlOwner;
+  const effectiveReasonCode = snapshot.surfaceId ? snapshot.reasonCode : activeSurface.reasonCode;
+  const sensitiveRedacted =
+    effectiveReasonCode === "sensitive_screen" ||
+    effectiveReasonCode === "sensitive_screen_redacted";
+  const deviceLocked = effectiveReasonCode === "device_locked";
+  const disconnected =
+    effectiveState === "reconnecting" || effectiveState === "ended" || effectiveState === "error";
+
+  const [prevSurfaceId, setPrevSurfaceId] = useState(activeSurface.surfaceId);
+  const [prevOpen, setPrevOpen] = useState(open);
+  const [prevDisconnected, setPrevDisconnected] = useState(disconnected);
   if (
+    prevSurfaceId !== activeSurface.surfaceId ||
+    prevOpen !== open ||
+    prevDisconnected !== disconnected
+  ) {
+    const surfaceChanged = prevSurfaceId !== activeSurface.surfaceId;
+    setPrevSurfaceId(activeSurface.surfaceId);
+    setPrevOpen(open);
+    setPrevDisconnected(disconnected);
+    if (surfaceChanged || !open || disconnected) {
+      setPendingTextInputId(null);
+      setTextNotice(null);
+      setComposing(false);
+      setTextBarOpen(false);
+      setMenuMode("none");
+      if (surfaceChanged) {
+        setTextValue("");
+      }
+    }
+  } else if (
     pendingTextInputId !== null &&
     snapshot.lastTextAck &&
     snapshot.lastTextAck.inputId === pendingTextInputId
@@ -141,17 +217,6 @@ export function LiveSurfaceMirrorDialog({
     }
   }
 
-  const effectiveKind = snapshot.kind !== "unknown" ? snapshot.kind : activeSurface.kind;
-  const effectiveState = snapshot.surfaceId ? snapshot.state : activeSurface.state;
-  const effectiveActions = snapshot.surfaceId ? snapshot.actions : activeSurface.actions;
-  const effectiveCanControl =
-    !readOnly && (snapshot.surfaceId ? snapshot.canControl : activeSurface.canControl);
-  const effectiveOwner = snapshot.surfaceId ? snapshot.controlOwner : activeSurface.controlOwner;
-  const effectiveReasonCode = snapshot.surfaceId ? snapshot.reasonCode : activeSurface.reasonCode;
-  const sensitiveRedacted = effectiveReasonCode === "sensitive_screen_redacted";
-  const deviceLocked = effectiveReasonCode === "device_locked";
-  const disconnected =
-    effectiveState === "reconnecting" || effectiveState === "ended" || effectiveState === "error";
   const homeSupported = effectiveActions.home;
   const backSupported = effectiveActions.back;
   const textSupported = effectiveActions.unicodeText;
@@ -162,22 +227,34 @@ export function LiveSurfaceMirrorDialog({
   const isOtherDeviceControlling =
     effectiveCanControl && effectiveOwner === "user" && !snapshot.holdsLocalControlLease;
   const canOperateKeys = isUserControlling && !disconnected && !sensitiveRedacted && !deviceLocked;
-  const canCapture = Boolean(snapshot.frameUrl && onCapture && !sensitiveRedacted && !disconnected);
+  const canCapture = Boolean(
+    snapshot.frameUrl && onCapture && !sensitiveRedacted && !deviceLocked && !disconnected,
+  );
   const lastFrameTimeText = formatLiveSurfaceTime(
     snapshot.lastFrameAt ?? activeSurface.lastFrameAt,
   );
   const geometry = snapshot.geometry ??
     activeSurface.geometry ?? { width: 1080, height: 2400, rotationDeg: 0 };
 
+  const resetTransientInputState = () => {
+    setMenuMode("none");
+    setTextBarOpen(false);
+    setPendingTextInputId(null);
+    setTextNotice(null);
+    setComposing(false);
+    dragStartRef.current = null;
+  };
+
   const normalizeEventPoint = (
     el: HTMLElement,
     clientX: number,
     clientY: number,
-  ): { x: number; y: number } => {
-    const rect = el.getBoundingClientRect();
-    const x = rect.width > 0 ? Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)) : 0;
-    const y = rect.height > 0 ? Math.max(0, Math.min(1, (clientY - rect.top) / rect.height)) : 0;
-    return { x, y };
+  ): { x: number; y: number } | null => {
+    const imgEl = imgRef.current;
+    const targetEl = imgEl ?? el;
+    const contentWidth = imgEl && imgEl.naturalWidth > 0 ? imgEl.naturalWidth : geometry.width;
+    const contentHeight = imgEl && imgEl.naturalHeight > 0 ? imgEl.naturalHeight : geometry.height;
+    return mapClientPointToImage(targetEl, clientX, clientY, contentWidth, contentHeight);
   };
 
   return (
@@ -185,8 +262,7 @@ export function LiveSurfaceMirrorDialog({
       open={open}
       onOpenChange={(nextOpen) => {
         if (!nextOpen) {
-          setMenuMode("none");
-          setTextBarOpen(false);
+          resetTransientInputState();
           onClose();
         }
       }}
@@ -205,8 +281,7 @@ export function LiveSurfaceMirrorDialog({
             data-testid="live-surface-close"
             aria-label="닫기"
             onClick={() => {
-              setMenuMode("none");
-              setTextBarOpen(false);
+              resetTransientInputState();
               onClose();
             }}
           >
@@ -325,7 +400,7 @@ export function LiveSurfaceMirrorDialog({
                   <button
                     type="button"
                     onClick={() => {
-                      setMenuMode("none");
+                      resetTransientInputState();
                       onClose();
                     }}
                     className="flex w-full items-center gap-2 rounded-[var(--r-sm)] px-2.5 py-2 text-left text-xs text-[var(--fg)] hover:bg-[var(--s2)]"
@@ -342,8 +417,8 @@ export function LiveSurfaceMirrorDialog({
                     data-testid={`live-surface-switch-item-${item.surfaceId}`}
                     aria-current={item.surfaceId === activeSurface.surfaceId}
                     onClick={() => {
+                      resetTransientInputState();
                       onSelectSurface(item.surfaceId);
-                      setMenuMode("none");
                     }}
                     className="flex w-full items-center gap-2 rounded-[var(--r-sm)] px-2.5 py-2 text-left text-xs text-[var(--fg)] hover:bg-[var(--s2)]"
                   >
@@ -364,7 +439,8 @@ export function LiveSurfaceMirrorDialog({
             style={{ aspectRatio: `${geometry.width} / ${geometry.height}` }}
             onPointerDown={(e) => {
               if (!isUserControlling || disconnected || sensitiveRedacted || deviceLocked) return;
-              dragStartRef.current = normalizeEventPoint(e.currentTarget, e.clientX, e.clientY);
+              const start = normalizeEventPoint(e.currentTarget, e.clientX, e.clientY);
+              dragStartRef.current = start;
             }}
             onPointerUp={(e) => {
               if (!isUserControlling || disconnected || sensitiveRedacted || deviceLocked) return;
@@ -372,6 +448,7 @@ export function LiveSurfaceMirrorDialog({
               dragStartRef.current = null;
               if (!start) return;
               const end = normalizeEventPoint(e.currentTarget, e.clientX, e.clientY);
+              if (!end) return;
               const dist = Math.hypot(end.x - start.x, end.y - start.y);
               if (dist > 0.04) {
                 onSwipe(start, end);
@@ -379,9 +456,13 @@ export function LiveSurfaceMirrorDialog({
                 onTap(end);
               }
             }}
+            onPointerCancel={() => {
+              dragStartRef.current = null;
+            }}
             onWheel={(e) => {
               if (!isUserControlling || disconnected || sensitiveRedacted || deviceLocked) return;
               const point = normalizeEventPoint(e.currentTarget, e.clientX, e.clientY);
+              if (!point) return;
               onScroll(point, e.deltaX, e.deltaY);
             }}
             className="relative h-[62vh] max-h-[62vh] max-w-full overflow-hidden rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--card)]"
@@ -398,6 +479,7 @@ export function LiveSurfaceMirrorDialog({
               </div>
             ) : !disconnected && snapshot.frameUrl ? (
               <img
+                ref={imgRef}
                 src={snapshot.frameUrl}
                 alt={`${activeSurface.displayName} live frame`}
                 draggable={false}
@@ -687,17 +769,30 @@ export function LiveSurfaceSessionEntry({ sessionId }: { readonly sessionId: str
     queryFn: () => listLiveSurfaces(sessionId),
     enabled: enabled && sessionId.length > 0,
     retry: false,
+    refetchInterval: (query) => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return false;
+      }
+      return (query.state.data?.surfaces.length ?? 0) === 0 ? 5000 : 15_000;
+    },
   });
 
   if (!enabled) return null;
-  const surfaces = listQuery.data?.surfaces ?? [];
+  const remoteControlEnabled = isLiveSurfaceCapabilityAvailable(
+    capabilities,
+    "live.remote_control",
+  );
+  const surfaces = (listQuery.data?.surfaces ?? []).filter((surface) => {
+    const platformKey = platformCapabilityForKind(surface.kind);
+    return platformKey !== null && isLiveSurfaceCapabilityAvailable(capabilities, platformKey);
+  });
   if (surfaces.length === 0) return null;
 
   return (
     <LiveSurfaceSessionBody
       key={sessionId}
       surfaces={surfaces}
-      viewOnly={viewOnly}
+      viewOnly={viewOnly || !remoteControlEnabled}
       onRefreshSurfaces={() => {
         void listQuery.refetch();
       }}
