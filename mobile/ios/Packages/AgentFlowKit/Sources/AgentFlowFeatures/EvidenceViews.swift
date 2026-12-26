@@ -11,6 +11,7 @@ public struct EvidenceListView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.projectWorkspaceContext) private var envWorkspaceContext
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
+    @Environment(\.providerDirectory) private var providers
     private let board: BoardStore
     private let projects: ProjectsStore?
     private let connection: ConnectionStore

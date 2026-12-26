@@ -43,7 +43,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 
 원인 위치:
 
-- X01: `server-rs/crates/af-desk-db/src/bot_workflows.rs:1101-1141`. 본문 내용과 무관하게 `:1126`에서 단계를 `succeeded`로 기록한다. 웹은 `app/apps/web/src/components/bots/workflow-builder.tsx:331`에서 `{ approved }`를 보낸다.
+- X01: `server-rs/crates/af-desk-db-bots/src/bot_workflows.rs:1101-1141`. 본문 내용과 무관하게 `:1126`에서 단계를 `succeeded`로 기록한다. 웹은 `app/apps/web/src/components/bots/workflow-builder.tsx:331`에서 `{ approved }`를 보낸다.
 - X02: `server-rs/crates/af-desk-server/src/session_runner.rs:6214-6215`. 정지 확인이 PM·오케스트레이터 역할에만 걸려 있다. `automation_engine.rs`에는 정지 확인이 없다.
 - X03: `server-rs/crates/af-desk-server/src/automation_engine.rs:1042-1046`, `:1215`. `action.provider`를 그대로 쓴다.
 - X04: `server-rs/crates/af-desk-server/src/bot_chat_runner.rs:879-903`. 꺼진 프로바이더면 `auto_fallback_ids()`의 첫 프로바이더로 바꾸고 모델·계정 지정을 버린다.
@@ -184,7 +184,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 |---|---|---|
 | 워크플로 승인 거절이 진행됨 | X01 | 연결 (P7) |
 | 워크플로의 AI·검토·위임 단계 | 핸드오프를 소비하는 실행기가 없다. `workflow_handoffs`를 읽는 서버 코드는 `host_adopt.rs:1480-1482`, `:1972-1974`(만료·복원 점검)뿐 | 숨김 — 빌더에서 세 단계 종류를 가린다 |
-| 워크플로의 트리거·스킬 지정 | `af-desk-db/src/bot_workflows.rs:895-907`에서 저장, `:250`에서 되읽기만 | 숨김 |
+| 워크플로의 트리거·스킬 지정 | `server-rs/crates/af-desk-db-bots/src/bot_workflows.rs:895-907`에서 저장, `:250`에서 되읽기만 | 숨김 |
 | 자동화가 정지·프로바이더 끄기를 무시 | X02, X03 | 연결 (P1, P3) |
 | 자동화의 요청 본문 권한 승격 | `af-desk-db/src/write.rs:1434`, `automation_engine.rs:1215`, 확인 여정 | 연결 (P6). 그때까지 서버가 이 필드를 무시 |
 | 자동화에 모델이 전달되지 않음 | `automation_engine.rs:1221`의 `None` | 연결 (`resolve_model` 경유) |

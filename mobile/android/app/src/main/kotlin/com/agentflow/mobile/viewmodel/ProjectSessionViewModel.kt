@@ -188,20 +188,29 @@ data class ProjectSessionUiState(
     val recall: ProjectSessionRecallUiState = ProjectSessionRecallUiState(),
     val subagents: SubagentUiState = SubagentUiState(),
     val reportedTodo: ReportedTodoList? = null,
+    val activeTodoPlan: com.agentflow.mobile.core.model.ActiveTodoPlan? = null,
+    val activeTodoPlanOuterTurnState: com.agentflow.mobile.core.model.TodoOuterTurnState? = null,
     val queuedMessages: ImmutableList<com.agentflow.mobile.core.model.QueuedSessionMessage> = persistentListOf(),
     val heldQueuedMessageIds: kotlinx.collections.immutable.ImmutableSet<String> = persistentSetOf(),
     val busyQueuedMessageIds: kotlinx.collections.immutable.ImmutableSet<String> = persistentSetOf(),
     val queueNoticeMessage: String? = null,
+    val followups: com.agentflow.mobile.core.model.FollowupList? = null,
     val errorHttpStatus: Int? = null,
     val errorCode: String? = null,
 ) {
+    val lastSentMessageIndex: Int
+        get() = messages.indexOfLast { it.turnState.isSent }
+
+    val lastSentMessage: ProjectSessionMessage?
+        get() = messages.lastOrNull { it.turnState.isSent }
+
     val canSubmitChoice: Boolean
         get() = !isSending &&
-            messages.lastOrNull()?.messageId != submittedChoiceMessageId &&
+            lastSentMessage?.messageId != submittedChoiceMessageId &&
             session?.isActiveTurn != true &&
             session?.isArchived != true &&
             liveProgressLabel.isNullOrBlank() &&
-            messages.lastOrNull()?.role == BotChatRole.ASSISTANT
+            lastSentMessage?.role == BotChatRole.ASSISTANT
 }
 
 @HiltViewModel
@@ -338,6 +347,7 @@ class ProjectSessionViewModel internal constructor(
     private var subagentStopEpoch: Long = 0L
     private var hasSeenRealtimeDisconnect: Boolean = false
     private var reportedTodoRevision: Long = 0L
+    private var followupsRevision: Long = 0L
 
     val queueActions: ProjectSessionQueueActions = ProjectSessionQueueActions(
         onSendNow = ::sendQueuedNow,
@@ -750,6 +760,12 @@ class ProjectSessionViewModel internal constructor(
                         if (event.sessionId == sessionId) {
                             reportedTodoRevision += 1L
                             mutableState.value = mutableState.value.copy(reportedTodo = event.todoList)
+                        }
+                    }
+                    is DeskRealtimeEvent.SessionFollowupsUpdated -> {
+                        if (event.sessionId == sessionId) {
+                            followupsRevision += 1L
+                            mutableState.value = mutableState.value.copy(followups = event.followups)
                         }
                     }
                     is DeskRealtimeEvent.Disconnected, is DeskRealtimeEvent.PersonalAccessRevoked -> {
@@ -1652,6 +1668,7 @@ class ProjectSessionViewModel internal constructor(
                         queueNoticeMessage = cancelNotice,
                     )
                     saveCurrentSessionDraft()
+                    refresh()
                 }
                 .onFailure { error ->
                     if (error is CancellationException) throw error
@@ -1721,6 +1738,22 @@ class ProjectSessionViewModel internal constructor(
                 loadInternal(sid, forcePoll = false, suppressFailureUi = latest.messages.isNotEmpty())
             }
         }
+    }
+
+    fun sendFollowup(prompt: String) {
+        val trimmed = prompt.trim()
+        val current = mutableState.value
+        if (trimmed.isEmpty() ||
+            current.sessionId.isBlank() ||
+            current.isSending ||
+            current.starter.isRevalidatingForSend ||
+            current.recall.isVerifyingForSend
+        ) {
+            return
+        }
+        followupsRevision += 1L
+        mutableState.value = current.copy(inputText = trimmed, followups = null)
+        sendMessage()
     }
 
     fun sendMessage() {
@@ -3004,7 +3037,7 @@ class ProjectSessionViewModel internal constructor(
         val current = mutableState.value
         if (!current.canSubmitChoice) return
         val answer = optionText.trim()
-        val questionId = current.messages.last().messageId
+        val questionId = (current.lastSentMessage ?: return).messageId
         send(
             sentText = answer,
             sentAttachments = persistentListOf(),
@@ -3041,11 +3074,13 @@ class ProjectSessionViewModel internal constructor(
             submittedExcludeMemoryIds = excludeMemoryIds.toSet(),
         )
         loadGeneration += 1L
+        followupsRevision += 1L
         mutableState.value = current.copy(
             isSending = true,
             sendingAttachmentCount = sentAttachments.size,
             scrollToLatestSignal = current.scrollToLatestSignal + 1,
             errorMessage = null,
+            followups = null,
         )
         val originatingHost = hostRepository?.activeProfile?.value
         viewModelScope.launch {
@@ -3226,6 +3261,7 @@ class ProjectSessionViewModel internal constructor(
         val requestGeneration = ++loadGeneration
         val capturedSubagentEpoch = subagentStopEpoch
         val capturedTodoRevision = reportedTodoRevision
+        val capturedFollowupsRevision = followupsRevision
         val result = repository.loadSession(sessionId)
         if (requestGeneration != loadGeneration ||
             mutableState.value.sessionId != sessionId ||
@@ -3239,6 +3275,7 @@ class ProjectSessionViewModel internal constructor(
                 detail = detail,
                 stripSubagentControls = capturedSubagentEpoch != subagentStopEpoch,
                 keepLiveTodo = capturedTodoRevision != reportedTodoRevision,
+                keepLiveFollowups = capturedFollowupsRevision != followupsRevision,
             )
             outcome = LoadOutcome.APPLIED
         }.onFailure { error ->
@@ -3283,6 +3320,7 @@ class ProjectSessionViewModel internal constructor(
         detail: ProjectSessionDetail,
         stripSubagentControls: Boolean = false,
         keepLiveTodo: Boolean = false,
+        keepLiveFollowups: Boolean = false,
     ) {
         val current = mutableState.value
         val resolvedTitle = detail.session.title.ifBlank {
@@ -3372,8 +3410,15 @@ class ProjectSessionViewModel internal constructor(
             recall = nextRecall,
             subagents = nextSubagents,
             reportedTodo = if (keepLiveTodo) current.reportedTodo else detail.reportedTodo,
+            activeTodoPlan = detail.activeTodoPlan,
+            activeTodoPlanOuterTurnState = detail.activeTodoPlanOuterTurnState,
             queuedMessages = detail.queuedMessages,
             heldQueuedMessageIds = current.heldQueuedMessageIds.intersect(detail.queuedMessages.map { it.messageId }.toSet()).toImmutableSet(),
+            followups = when {
+                turnActive -> null
+                keepLiveFollowups -> current.followups
+                else -> detail.followups
+            },
         )
         if (!shouldClearStarters) {
             val projectId = mergedSession.projectId.trim()

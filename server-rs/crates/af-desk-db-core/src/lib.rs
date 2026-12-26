@@ -12,18 +12,19 @@ pub mod work_item_record;
 pub use error::DbError;
 pub use handle::{
     BOT_TURN_LOGIN_PREFIX, BUDGET_ALERT_SQL, BotProviderPreference, DbHandle,
-    MAINTENANCE_BATCH_ROWS, OwnerOnlyReason, PROJECT_SELECT, QaArtifactInput,
+    MAINTENANCE_BATCH_ROWS, OwnerOnlyReason, PROJECT_SELECT, ProtectedLoginDirs, QaArtifactInput,
     SKILL_SCRIPT_ACTION_PREFIX, StoredProviderPreference, add_column_if_missing,
     allowed_projects_param, append_event_on_conn, append_serialized_event_on_conn,
     bot_flag_on_conn, bot_in_allowed_projects, check_secret_verdict, ct_eq_hex_64,
     ensure_bot_exec_host_local_ready_on_conn, estop_epoch_on_conn, get_project_on_conn, has_table,
     in_allowed_projects, inbox_in_allowed_projects, inspect_text_clean,
     is_bot_conversation_unavailable_on_conn, is_estop_on_conn, is_known_provider_id,
-    is_skill_script_action, listed_in_param, new_uuid, normalize_provider_id,
+    is_skill_script_action, listed_in_param, millis_to_iso_utc, new_uuid, normalize_provider_id,
     normalize_started_by_value, now_iso, now_millis, parse_json_opt,
     resolve_default_bot_conversation_id_on_conn, row_or_session_in_allowed_projects,
-    row_or_session_project, row_to_project, session_in_allowed_projects, sha256_lower_hex,
-    stored_provider_preference_on_conn, table_columns, table_exists_on_conn, with_write_tx,
+    row_or_session_project, row_to_project, session_in_allowed_projects, set_policy_flag_on_tx,
+    sha256_lower_hex, stored_provider_preference_on_conn, table_columns, table_exists_on_conn,
+    with_write_tx,
 };
 pub use models::*;
 pub use qa::{
@@ -40,8 +41,8 @@ pub use settings_rules::{
     validate_completion_checks_setting, validate_idle_compaction_patch,
 };
 pub use types::{
-    BotConversationResumeLease, BotMessagePhase, BotResumeRotation, LimitResumeReason,
-    MATERIAL_REF_KEY, MaterialRef, UsageInitiatorKind,
+    BotConversationResumeLease, BotMessagePhase, BotResumeRotation, BotRuntimeSelection,
+    DirectApiSelection, LimitResumeReason, MATERIAL_REF_KEY, MaterialRef, UsageInitiatorKind,
 };
 pub use validation::{
     MAX_CONCURRENT_JOBS_CAP, MAX_PAGE_LIMIT, build_utf8_safe_snippet, clamp_page_limit,

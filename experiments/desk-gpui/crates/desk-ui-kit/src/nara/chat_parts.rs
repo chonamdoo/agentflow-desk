@@ -550,7 +550,7 @@ pub fn nara_note(note: NaraNote, palette: &ThemePalette) -> Div {
         PartState::Failed => Hsla::from(rgb(palette.failed)),
         _ => Hsla::from(rgb(palette.fg3)),
     };
-    div()
+    let mut row = div()
         .w_full()
         .p(px(space::S3U))
         .rounded(px(radius::MD))
@@ -594,11 +594,14 @@ pub fn nara_note(note: NaraNote, palette: &ThemePalette) -> Div {
                                 .child(note.reason),
                         ),
                 ),
-        )
-        .child(render_action_button(
+        );
+    if !note.action_label.trim().is_empty() {
+        row = row.child(render_action_button(
             &note.action_label,
             false,
             false,
             palette,
-        ))
+        ));
+    }
+    row
 }
