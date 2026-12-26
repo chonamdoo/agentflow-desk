@@ -3,7 +3,9 @@ import { afterEach } from "vitest";
 import { applyLocale, useLocaleStore } from "@/stores/locale";
 
 afterEach(() => {
-  cleanup();
+  if (typeof document !== "undefined") {
+    cleanup();
+  }
   useLocaleStore.setState({ language: "en" });
   applyLocale("en");
   if (typeof window !== "undefined") {
@@ -15,24 +17,24 @@ afterEach(() => {
 configure({ asyncUtilTimeout: 5_000 });
 
 // jsdom lacks these browser APIs used by layout code.
-if (!("ResizeObserver" in globalThis)) {
+if (typeof window !== "undefined" && !("ResizeObserver" in globalThis)) {
   globalThis.ResizeObserver = class {
     observe() {}
     unobserve() {}
     disconnect() {}
   } as unknown as typeof ResizeObserver;
 }
-if (!Element.prototype.scrollIntoView) {
+if (typeof Element !== "undefined" && !Element.prototype.scrollIntoView) {
   Element.prototype.scrollIntoView = () => {};
 }
 // CodeMirror measures text ranges (the prompt editor on full pages).
-if (!Range.prototype.getClientRects) {
+if (typeof Range !== "undefined" && !Range.prototype.getClientRects) {
   Range.prototype.getClientRects = () =>
     Object.assign([], { item: () => null }) as unknown as DOMRectList;
   Range.prototype.getBoundingClientRect = () =>
     ({ x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }) as DOMRect;
 }
-if (!window.matchMedia) {
+if (typeof window !== "undefined" && !window.matchMedia) {
   window.matchMedia = (query: string) =>
     ({
       matches: false,

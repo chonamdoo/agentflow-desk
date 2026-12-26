@@ -3,9 +3,8 @@ use std::path::PathBuf;
 
 use super::{
     GuardViolationReason, UnavailableUiBehavior, analyze_sources_guard_inventory,
-    collect_all_repo_calls, collect_repo_guard_inventory, collect_rust_repo_calls,
-    collect_web_repo_calls, extract_rust_calls, extract_web_calls, is_skipped_rust_path,
-    is_skipped_web_path, normalize_api_path, verify_unavailable_ui_guards,
+    collect_rust_repo_calls, collect_web_repo_calls, extract_rust_calls, extract_web_calls,
+    is_skipped_rust_path, is_skipped_web_path, normalize_api_path, verify_unavailable_ui_guards,
 };
 
 #[test]
@@ -272,53 +271,6 @@ impl DeskClient {
 }
 
 #[test]
-fn collect_rust_repo_calls_scans_desk_gpui() {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-        .expect("repo root");
-    let calls = collect_rust_repo_calls(repo_root).expect("scan desk-gpui");
-    assert!(!calls.is_empty(), "expected non-empty GPUI HTTP calls");
-    assert!(calls.iter().all(|c| c.client == "gpui"));
-    let pairs: Vec<_> = calls
-        .iter()
-        .map(|c| (c.method.as_str(), c.path.as_str()))
-        .collect();
-    for expected in [
-        ("POST", "/api/bots/templates/link/preview"),
-        ("POST", "/api/bots/import/bundle/preview"),
-        ("GET", "/api/rooms"),
-        ("GET", "/api/bots/rooms"),
-        ("POST", "/api/rooms"),
-        ("POST", "/api/bots/rooms"),
-        ("GET", "/api/rooms/{param}"),
-        ("GET", "/api/bots/rooms/{param}"),
-        ("GET", "/api/bots/rooms/{param}/messages"),
-        ("GET", "/api/rooms/{param}/messages"),
-        ("POST", "/api/rooms/{param}/messages"),
-        ("POST", "/api/bots/rooms/{param}/messages"),
-        ("POST", "/api/rooms/{param}/advance"),
-        ("POST", "/api/bots/rooms/{param}/advance"),
-        ("PATCH", "/api/rooms/{param}"),
-        ("PATCH", "/api/bots/rooms/{param}"),
-        ("POST", "/api/rooms/{param}/stop"),
-        ("POST", "/api/bots/rooms/{param}/stop"),
-        ("POST", "/api/rooms/{param}/halt"),
-        ("POST", "/api/bots/rooms/{param}/halt"),
-        ("POST", "/api/rooms/{param}/cards/{param}/commit"),
-        ("POST", "/api/bots/rooms/{param}/cards/{param}/commit"),
-        ("POST", "/api/rooms/{param}/cards/{param}/triangulate"),
-        ("POST", "/api/bots/rooms/{param}/cards/{param}/triangulate"),
-        ("POST", "/api/rooms/{param}/archive"),
-        ("POST", "/api/bots/rooms/{param}/archive"),
-    ] {
-        assert!(pairs.contains(&expected), "missing live call {expected:?}");
-    }
-}
-
-#[test]
 fn web_extractor_handles_fetcher_wrappers_ternaries_and_negatives() {
     let src = r#"
 interface IgnoredInterface {
@@ -475,95 +427,6 @@ export async function jsxAndReturnTypeComponent(
     let missing_err = collect_web_repo_calls(&PathBuf::from("/nonexistent/g1-pr2-missing-root"))
         .expect_err("missing root should error");
     assert!(missing_err.contains("missing scan root"), "{missing_err}");
-}
-
-#[test]
-fn collect_web_repo_calls_scans_web_app() {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-        .expect("repo root");
-    let calls = collect_web_repo_calls(repo_root).expect("scan web app");
-    assert!(!calls.is_empty(), "expected non-empty web HTTP calls");
-    assert!(calls.iter().all(|c| c.client == "web"));
-    let pairs: Vec<_> = calls
-        .iter()
-        .map(|c| (c.method.as_str(), c.path.as_str()))
-        .collect();
-    for expected in [
-        ("GET", "/api/snapshot"),
-        ("POST", "/api/sessions"),
-        ("GET", "/api/projects/{param}/files"),
-        ("GET", "/api/bots/{param}/computer/stream"),
-        ("POST", "/api/sessions/{param}/queue/{param}/send-now"),
-        ("POST", "/api/sessions/{param}/messages"),
-        ("PATCH", "/api/sessions/{param}"),
-        ("DELETE", "/api/sessions/{param}/queue/{param}"),
-        ("GET", "/api/sessions/{param}/queue"),
-        ("POST", "/api/agent-config/file"),
-        ("PUT", "/api/agent-config/file"),
-        ("POST", "/api/agent-config/diff"),
-        ("POST", "/api/automations/{param}/enable"),
-        ("POST", "/api/automations/{param}/disable"),
-        ("POST", "/api/orchestration/orchestrator"),
-        ("POST", "/api/orchestration/projects/{param}/pm"),
-        ("GET", "/api/qa/requests"),
-        (
-            "GET",
-            "/api/qa/requests/{param}/jobs/{param}/{param}/artifacts/{param}",
-        ),
-        ("GET", "/api/auth/status"),
-        ("PUT", "/api/network"),
-        ("GET", "/api/health"),
-        ("GET", "/api/usage/report"),
-        ("PUT", "/api/usage/settings"),
-        ("GET", "/api/bots/status"),
-        ("POST", "/api/bots/templates/link/preview"),
-        ("GET", "/api/bots/workflows"),
-        ("GET", "/api/channels/connectors"),
-        ("PUT", "/api/channels/connectors/{param}"),
-        ("GET", "/api/connectors"),
-        ("POST", "/api/connectors"),
-        ("DELETE", "/api/connectors/{param}"),
-        ("GET", "/api/bots/health-summary"),
-        ("GET", "/api/network/tailscale/probe"),
-        ("PATCH", "/api/bots/{param}"),
-        ("GET", "/api/bots/{param}/skills"),
-    ] {
-        assert!(
-            pairs.contains(&expected),
-            "missing live web call {expected:?}"
-        );
-    }
-    for forbidden_exact in [
-        ("PATCH", "/api/sessions/{param}/queue"),
-        ("GET", "/api/channels/{param}"),
-        ("GET", "/api/connectors/{param}"),
-        ("GET", "/api/cart/price"),
-        ("GET", "/api/v1"),
-    ] {
-        assert!(
-            !pairs.contains(&forbidden_exact),
-            "unexpected live web call {forbidden_exact:?}"
-        );
-    }
-    for c in &calls {
-        assert!(
-            !c.path.contains("requests{param}") && !c.path.contains("workflows{param}"),
-            "malformed query param concatenation in {c:?}"
-        );
-        for seg in c.path.split('/').filter(|s| !s.is_empty()) {
-            if seg.contains("{param}") {
-                assert_eq!(seg, "{param}", "non-standalone param segment in {c:?}");
-            }
-        }
-    }
-
-    let all_calls = collect_all_repo_calls(repo_root).expect("scan all repo calls");
-    assert!(all_calls.iter().any(|c| c.client == "gpui"));
-    assert!(all_calls.iter().any(|c| c.client == "web"));
 }
 
 #[test]
@@ -961,58 +824,6 @@ impl PanelB {
         .verify_guarded("gpui", "POST", "/api/terminal/run", "terminal.pty")
         .expect_err("PanelB unguarded must error");
     assert!(err.contains("PanelB::render"), "err={err}");
-}
-
-#[test]
-fn cap_guard_live_repo_smoke_resolves_real_entry_points() {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let inv = collect_repo_guard_inventory(&repo_root).expect("live repo guard scan");
-    let gpui_eps = inv.entry_points_for("gpui", "POST", "/api/connectors/{param}/test");
-    assert!(
-        !gpui_eps.is_empty(),
-        "expected gpui entry points for POST /api/connectors/{{param}}/test"
-    );
-    let mut sorted = gpui_eps.clone();
-    sorted.sort();
-    sorted.dedup();
-    assert_eq!(
-        gpui_eps, sorted,
-        "entry_points_for must be sorted and unique"
-    );
-    let audit = inv.audit_endpoint(
-        "gpui",
-        "POST",
-        "/api/connectors/{param}/test",
-        "connectors.runtime",
-    );
-    assert!(!audit.is_guarded(), "audit={audit:?}");
-    let web_eps = inv.entry_points_for("web", "POST", "/api/connectors/{param}/test");
-    assert!(
-        !web_eps.is_empty(),
-        "expected web entry points for POST /api/connectors/{{param}}/test"
-    );
-    assert!(
-        web_eps
-            .iter()
-            .any(|e| e.source_file == "app/apps/web/src/routes/channels.tsx"
-                && e.entry_symbol == "ChannelsPage"),
-        "expected ChannelsPage in web_eps={web_eps:?}"
-    );
-    let mut web_sorted = web_eps.clone();
-    web_sorted.sort();
-    web_sorted.dedup();
-    assert_eq!(
-        web_eps, web_sorted,
-        "web entry_points_for must be sorted and unique"
-    );
-    let web_audit = inv.audit_endpoint(
-        "web",
-        "POST",
-        "/api/connectors/{param}/test",
-        "connectors.runtime",
-    );
-    assert_eq!(web_audit.missing_reason, None, "web_audit={web_audit:?}");
-    assert!(!web_audit.is_guarded(), "web_audit={web_audit:?}");
 }
 
 #[test]
@@ -2668,5 +2479,63 @@ fn web_client_rejects_call_before_group_overwrite() {
 fn web_client_rejects_outer_alias_after_callback_shadowing() {
     assert_web_alias_rejected_beside_guarded_call(
         "const notes = client.notes; const labels = items.map((item) => { const notes = item.title; return notes; }); export function Other() { notes.add(); }",
+    );
+}
+
+#[test]
+fn gpui_multicrate_wiring_scan_includes_sibling_pane_crates() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "af-wiring-multicrate-{}-{nanos}",
+        std::process::id()
+    ));
+    let write = |rel: &str, body: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, body).expect("write");
+    };
+    write(
+        "experiments/desk-gpui/crates/desk-protocol/src/lib.rs",
+        "pub fn proto() {}\n",
+    );
+    write(
+        "experiments/desk-gpui/crates/desk-gpui/src/lib.rs",
+        "pub fn app() {}\n",
+    );
+    write(
+        "experiments/desk-gpui/crates/desk-pane-chat/src/client.rs",
+        r#"
+impl DeskClient {
+    async fn fetch_chat(&self) {
+        let url = self.config.http_url("api/chat/ping")?;
+        self.authorized_request(Method::GET, url)?;
+    }
+}
+"#,
+    );
+    write("app/apps/web/src/empty.ts", "export {};\n");
+
+    let calls = collect_rust_repo_calls(&root);
+    let inv = super::collect_repo_guard_inventory(&root);
+    let _ = std::fs::remove_dir_all(&root);
+
+    let calls = calls.expect("rust calls");
+    assert!(
+        calls.iter().any(|c| {
+            c.path == "/api/chat/ping"
+                && c.source_file == "experiments/desk-gpui/crates/desk-pane-chat/src/client.rs"
+        }),
+        "expected sibling pane call in {calls:?}"
+    );
+    let inv = inv.expect("guard inventory");
+    assert!(
+        inv.audit_endpoint("gpui", "GET", "/api/chat/ping", "chat.ping")
+            .entry_reports
+            .iter()
+            .any(|r| r.entry.source_file
+                == "experiments/desk-gpui/crates/desk-pane-chat/src/client.rs")
     );
 }

@@ -5,11 +5,7 @@ use serde_json::{Map, Value, json};
 
 use super::pm_mcp::{PmPlanSlice, PmToolError};
 
-pub(crate) const PM_WORK_TASKS_GUIDANCE: &str = "Parallel work is not the default: do the work in this conversation. \
-     Split it into tasks only when the owner asks for that, in words, with a command, or with a skill, or when you judge that separate tasks are needed. \
-     In every case the only way is plan_slices and then the owner's approval; never hand the split to a provider's built-in swarm or sub-agents. \
-     Give each task a short `title` and `kind`. Set `completion` to `checks` for code with an acceptance command, `human_choice` when the owner picks one of several results, and `human_approval` when the owner approves one result. \
-     Use `dependsOn` for a task that needs the result of another. The host starts, counts, and finishes tasks. Never report a task as complete unless the host counts it as done.";
+pub use crate::role_turn_types::PM_WORK_TASKS_GUIDANCE;
 
 pub(crate) const WORK_FIELDS: [&str; 4] = ["kind", "title", "completion", "dependsOn"];
 pub(crate) const DEPENDENCY_REJECTED: &str = "dependency_rejected";

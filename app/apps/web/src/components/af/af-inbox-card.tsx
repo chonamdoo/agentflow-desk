@@ -233,7 +233,7 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
         </span>
       </div>
 
-      <AuthoritySummary heading="AgentFlow 검증 요약" items={summaryItems}>
+      <AuthoritySummary heading="Nara 검증 요약" items={summaryItems}>
         {conflictFiles.length > 0 && (
           <div
             data-testid="af-inbox-conflict-files"

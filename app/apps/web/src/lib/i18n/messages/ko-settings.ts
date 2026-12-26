@@ -188,7 +188,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.general.themeLight": "라이트",
   "settings.general.themeSystem": "시스템",
   "settings.general.language": "언어",
-  "settings.general.languageHelp": "AgentFlow 인터페이스에 표시할 언어를 선택합니다.",
+  "settings.general.languageHelp": "Nara 인터페이스에 표시할 언어를 선택합니다.",
   "settings.general.languageEn": "English",
   "settings.general.languageKo": "한국어",
   "settings.general.followupsTitle": "후속 프롬프트",
@@ -201,13 +201,13 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.general.followupsSendHelp": "끄면 클릭 시 입력창에 채워져 먼저 수정할 수 있습니다.",
   "settings.general.sessionsTitle": "에이전트 세션",
   "settings.general.sessionsDesc":
-    "에이전트 세션을 자동으로 이어가기 위해 AgentFlow가 수행하는 동작입니다.",
+    "에이전트 세션을 자동으로 이어가기 위해 Nara가 수행하는 동작입니다.",
   "settings.general.prFeedback": "PR 피드백 자동 전달",
   "settings.general.prFeedbackHelp":
     '직접 시작한 세션의 PR에서 체크 실패, 신뢰된 리뷰어의 수정 요청, 병합 충돌이 생기면 확인 탭에 항목을 만들고 "세션의 PR에 수정이 필요할 때" 이벤트로 설정한 자동화를 실행합니다. 커밋당 1회, PR당 최대 3회입니다. 세션에는 메시지를 직접 보내지 않습니다.',
   "settings.general.autoRetry": "일시적 실패 후 자동 재시도",
   "settings.general.autoRetryHelp":
-    "API 과부하나 연결 끊김으로 턴이 실패하면 20초, 90초, 5분 뒤에 자동으로 이어갑니다. 사용 한도가 차면, AgentFlow를 켜 둔 동안 한도가 풀린 뒤 그때 대화에 정해진 계정으로 이어갑니다. 풀리는 시각을 모르거나 이미 멈춘 대화에는 적용되지 않습니다. 모든 에이전트 세션에 적용됩니다.",
+    "API 과부하나 연결 끊김으로 턴이 실패하면 20초, 90초, 5분 뒤에 자동으로 이어갑니다. 사용 한도가 차면, Nara를 켜 둔 동안 한도가 풀린 뒤 그때 대화에 정해진 계정으로 이어갑니다. 풀리는 시각을 모르거나 이미 멈춘 대화에는 적용되지 않습니다. 모든 에이전트 세션에 적용됩니다.",
   "settings.compaction.threshold": "자동 압축 기준",
   "settings.compaction.thresholdHelp": "문맥을 {percent}%까지 쓰면 자동으로 압축해요.",
   "settings.compaction.thresholdDelegated": "지금은 프로바이더의 기본 압축 기준을 따라요.",
@@ -355,7 +355,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.tokenSaver.title": "토큰 절약 모드",
   "settings.tokenSaver.noneLoaded": "로드된 프로바이더 없음",
   "settings.tokenSaver.desc":
-    "각 세션의 시스템 프롬프트에 간결한 응답, 최소한의 코드 작성, 좁은 범위 검색 지침을 추가합니다. 정확한 기술 용어와 부정어, 보안 경고, 되돌릴 수 없는 작업, 외부로 나가는 텍스트는 완전한 문장으로 유지됩니다. Lite가 가장 완만하며 Full과 Ultra는 설명을 더 줄입니다. AgentFlow 자체 규칙은 완화하지 않으며 전체 대화에 시스템 프롬프트가 유지되는 프로바이더({covered})에 적용됩니다. 변경 후 새로 시작하거나 재개하는 세션부터 적용되며 프로젝트 설정에서 재정의할 수 있습니다.",
+    "각 세션의 시스템 프롬프트에 간결한 응답, 최소한의 코드 작성, 좁은 범위 검색 지침을 추가합니다. 정확한 기술 용어와 부정어, 보안 경고, 되돌릴 수 없는 작업, 외부로 나가는 텍스트는 완전한 문장으로 유지됩니다. Lite가 가장 완만하며 Full과 Ultra는 설명을 더 줄입니다. Nara 자체 규칙은 완화하지 않으며 전체 대화에 시스템 프롬프트가 유지되는 프로바이더({covered})에 적용됩니다. 변경 후 새로 시작하거나 재개하는 세션부터 적용되며 프로젝트 설정에서 재정의할 수 있습니다.",
   "settings.tokenSaver.defaultLevel": "기본 수준",
   "settings.tokenSaver.default": "기본값",
   "settings.tokenSaver.off": "끄기",
@@ -406,7 +406,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.updates.checkHelp": "업데이트를 확인하면 설정된 배포 주소에서 새 버전을 조회합니다.",
   "settings.updates.sectionHeading": "앱 업데이트",
   "settings.updates.cardAria": "업데이트 정보",
-  "settings.updates.productWeb": "AgentFlow 웹",
+  "settings.updates.productWeb": "Nara",
   "settings.updates.sourceWebBundle": "웹 번들",
   "settings.updates.sourceOfficial": "공식 배포",
   "settings.updates.sourceSource": "소스 빌드",
@@ -456,7 +456,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.updates.guideClose": "닫기",
   "settings.updates.sidebarNotice": "새 버전 {version}",
   "settings.notifications.title": "알림",
-  "settings.notifications.desc": "확인이 필요한 항목이 생겼을 때 AgentFlow가 알리는 방식입니다.",
+  "settings.notifications.desc": "확인이 필요한 항목이 생겼을 때 Nara가 알리는 방식입니다.",
   "settings.notifications.toasts": "토스트 알림",
   "settings.notifications.toastsHelp":
     "아래 카테고리의 새 받은함 항목에 대해 앱 내 토스트를 표시합니다. 동시에 여러 개가 오면 하나로 묶입니다.",
@@ -479,7 +479,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.notifications.test": "테스트",
   "settings.notifications.browser": "브라우저 알림",
   "settings.notifications.blocked": "브라우저 설정에서 차단되어 있습니다.",
-  "settings.notifications.tabUnfocused": "AgentFlow 탭이 포커스되지 않았을 때 표시됩니다.",
+  "settings.notifications.tabUnfocused": "Nara 탭이 포커스되지 않았을 때 표시됩니다.",
   "settings.notifications.allow": "허용",
   "settings.notifications.sendTest": "테스트 알림 보내기",
   "settings.notifications.testTitle": "확인 필요",
@@ -528,7 +528,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.images.dailyCapHelp":
     "오늘 저장된 이미지가 이 수에 닿으면 시험을 거절해요. 0으로 두면 만들지 않아요.",
   "settings.images.geminiKey": "Gemini API 키",
-  "settings.images.geminiKeyHelp": "Gemini 이미지 모델에 써요. Desk가 실행되는 컴퓨터에 저장돼요.",
+  "settings.images.geminiKeyHelp": "Gemini 이미지 모델에 써요. Nara가 실행되는 컴퓨터에 저장돼요.",
   "settings.images.openaiKey": "OpenAI API 키",
   "settings.images.openaiKeyHelp": "OpenAI 이미지 생성 및 OpenAI 음성 입력에 사용됩니다.",
   "settings.images.testEngine": "활성 엔진 테스트",
@@ -570,11 +570,11 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.voice.browserUnavailableSetup":
     "클라우드 엔진을 선택하세요. 로컬 (Whisper)은 준비가 필요하고, 고르면 준비 방법이 보여요.",
   "settings.voice.localHelp":
-    "AgentFlow 서버를 통해 이 컴퓨터에서 Whisper를 실행하며 오디오가 외부로 전송되지 않습니다.",
+    "Nara 서버를 통해 이 컴퓨터에서 Whisper를 실행하며 오디오가 외부로 전송되지 않습니다.",
   "settings.voice.localSetup":
-    "아직 쓸 수 없어요. whisper-cli를 설치하고, 그 실행 파일의 위치와 SHA-256을 환경 변수 두 개로 알려 준 뒤 AgentFlow를 다시 켜 주세요. 변수 이름과 순서는 README의 ‘이 컴퓨터에서 음성을 글로 바꾸기’에 있어요.",
+    "아직 쓸 수 없어요. whisper-cli를 설치하고, 그 실행 파일의 위치와 SHA-256을 환경 변수 두 개로 알려 준 뒤 Nara를 다시 켜 주세요. 변수 이름과 순서는 README의 ‘이 컴퓨터에서 음성을 글로 바꾸기’에 있어요.",
   "settings.voice.cloudHelp":
-    "말을 잠시 멈출 때마다 AgentFlow 서버를 통해 구절을 변환하여 말하는 동안 텍스트가 표시됩니다.",
+    "말을 잠시 멈출 때마다 Nara 서버를 통해 구절을 변환하여 말하는 동안 텍스트가 표시됩니다.",
   "settings.voice.addKeyHelp": "이 엔진을 사용하려면 아래에 {provider} 키를 추가하세요.",
   "settings.voice.browser": "브라우저",
   "settings.voice.browserUnavailable": "브라우저 (사용 불가)",
@@ -618,7 +618,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.voice.elevenKeyHelp":
     "ElevenLabs 음성 및 음성 입력용 선택 항목입니다. OS 키체인에 저장됩니다.",
   "settings.network.title": "네트워크 접근",
-  "settings.network.desc": "휴대폰과 다른 기기에서 AgentFlow를 여는 방법이에요.",
+  "settings.network.desc": "휴대폰과 다른 기기에서 Nara를 여는 방법이에요.",
   "settings.network.allow": "네트워크 접근 허용",
   "settings.network.allowOffHelp": "비밀번호 접속은 꺼 두었어요. 휴대폰은 Tailscale로 연결하세요.",
   "settings.network.password": "비밀번호",
@@ -636,7 +636,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.pw.copied": "복사됨",
   "settings.network.pw.copiedToast": "비밀번호를 복사했습니다",
   "settings.network.pw.saveNow":
-    "지금 비밀번호 관리자에 저장하세요. AgentFlow는 해시된 사본만 저장하므로 다시 보여 줄 수 없습니다.",
+    "지금 비밀번호 관리자에 저장하세요. Nara는 해시된 사본만 저장하므로 다시 보여 줄 수 없습니다.",
   "settings.network.pw.saved": "저장했어요",
   "settings.network.pw.setToast": "비밀번호를 설정했습니다",
   "settings.network.pw.changedToast": "비밀번호를 바꿨고 모든 기기를 로그아웃했습니다",
@@ -655,7 +655,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.addressesOffDesc":
     "지금은 이 컴퓨터에서만 열 수 있어요. 휴대폰은 Tailscale로 연결하세요.",
   "settings.network.vpnTip":
-    "Tailscale이 켜져 있으면 Tailscale 주소가 여기에 자동으로 표시돼요. 팁: 휴대폰에서 AgentFlow를 열고 '홈 화면에 추가'를 사용하세요.",
+    "Tailscale이 켜져 있으면 Tailscale 주소가 여기에 자동으로 표시돼요. 팁: 휴대폰에서 Nara를 열고 '홈 화면에 추가'를 사용하세요.",
   "settings.network.signedInDevices": "로그인된 기기",
   "settings.network.signedInDevicesDesc":
     "각 기기는 로그아웃하기 전까지 90일간 로그인 상태를 유지합니다.",
@@ -678,19 +678,16 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     "원격 연결에서는 기기 로그아웃을 할 수 없어요. 이 컴퓨터에서 해 주세요.",
   "settings.network.mobileDevicesAbove":
     "모바일 기기가 위 목록에 연결되어 있어요. 아래 단추를 누르면 모두 로그아웃돼요.",
-  "settings.network.unavailable":
-    "이 AgentFlow 서버는 아직 네트워크 접근을 지원하지 않습니다. Tailscale 모바일 페어링을 활성화하려면 AFDESK_TAILSCALE_MOBILE=1 또는 --tailscale-mobile 옵션으로 시작하세요.",
+  "settings.network.unavailable": "이 Nara 서버는 아직 네트워크 접근을 지원하지 않아요.",
   "settings.network.kindLocal": "이 컴퓨터",
   "settings.network.kindLan": "로컬 네트워크",
   "settings.network.kindVpn": "VPN",
   "settings.network.tsTitle": "Tailscale 모바일 페어링",
-  "settings.network.tsRemoteDesc":
-    "개인 Tailscale HTTPS 인그레스를 통해 AgentFlow Mobile을 페어링합니다.",
+  "settings.network.tsRemoteDesc": "개인 Tailscale HTTPS 인그레스를 통해 Nara를 페어링합니다.",
   "settings.network.tsRemoteBody": "호스트 컴퓨터에서 로컬로 Tailscale 페어링을 관리하세요.",
-  "settings.network.tsDisabledBody":
-    "이 서버에서는 Tailscale 모바일 페어링이 비활성화되어 있습니다. 활성화하려면 AFDESK_TAILSCALE_MOBILE=1 또는 --tailscale-mobile 옵션으로 시작하세요.",
+  "settings.network.tsDisabledBody": "이 서버에서는 Tailscale 모바일 페어링이 꺼져 있어요.",
   "settings.network.tsDesc":
-    "일회용 QR 코드를 사용해 Tailscale Serve HTTPS로 AgentFlow Mobile 앱을 페어링합니다.",
+    "일회용 QR 코드를 사용해 Tailscale Serve HTTPS로 Nara 앱을 페어링합니다.",
   "settings.network.tsIngress": "Tailscale 모바일 인그레스",
   "settings.network.tsServingAt": "{url}에서 안전하게 제공 중",
   "settings.network.tsOffHelp":
@@ -706,12 +703,12 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.tsNotConnectedBadge": "연결 안 됨",
   "settings.network.tsPairDevice": "모바일 기기 페어링",
   "settings.network.tsPairDeviceHelp":
-    "휴대폰의 AgentFlow Mobile에서 QR 코드를 읽으세요. 5분 동안 한 번만 쓸 수 있어요.",
+    "휴대폰의 Nara에서 QR 코드를 읽으세요. 5분 동안 한 번만 쓸 수 있어요.",
   "settings.network.tsScopeAria": "페어링 접근 권한",
   "settings.network.tsScopeStandard": "표준 접근",
   "settings.network.tsScopeReadonly": "읽기 전용",
   "settings.network.tsGenerateQr": "페어링 QR 생성",
-  "settings.network.tsScanHeading": "AgentFlow Mobile로 스캔",
+  "settings.network.tsScanHeading": "Nara로 스캔",
   "settings.network.tsHost": "호스트",
   "settings.network.tsVerificationCode": "대조 코드",
   "settings.network.tsCopyUri": "URI 복사",
@@ -771,7 +768,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.secrets.savedToast": "{label} 저장됨",
   "settings.secrets.savedMemoryDesc":
     "사용 가능한 OS 키체인이 없어 서버가 재시작될 때까지만 유지됩니다.",
-  "settings.secrets.savedKeychainDesc": "Desk가 실행되는 컴퓨터에 저장했어요.",
+  "settings.secrets.savedKeychainDesc": "Nara가 실행되는 컴퓨터에 저장했어요.",
   "settings.secrets.saveErrorToast": "{label} 저장 실패",
   "settings.secrets.removedToast": "{label} 삭제됨",
   "settings.httpHosts.title": "HTTP 엔드포인트 허용 호스트",
@@ -809,7 +806,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.providerKeys.savedToast": "{key} 저장됨",
   "settings.providerKeys.saveError": "프로바이더 API 키를 저장하지 못했습니다",
   "settings.providerKeys.keychainUnavailable": "이 컴퓨터에서 OS 키체인을 사용할 수 없습니다.",
-  "settings.providerKeys.networkError": "AgentFlow 서버에 연결할 수 없습니다.",
+  "settings.providerKeys.networkError": "Nara 서버에 연결할 수 없습니다.",
   "settings.personalSuggestions.title": "말투 제안",
   "settings.personalSuggestions.help": "최근 초안을 바탕으로 한 자동 말투 제안을 관리합니다.",
   "settings.personalSuggestions.optIn": "제안 다시 켜기",

@@ -11,7 +11,7 @@ async function assertUnlocked(page: Page) {
   });
   expect(status).toBe(200);
   const txt = await page.evaluate(() => document.body?.textContent ?? "");
-  expect(txt).not.toContain("AgentFlow is locked");
+  expect(txt).not.toContain("Nara is locked");
 }
 
 async function activateControl(locator: Locator, isTouch: boolean) {

@@ -127,11 +127,11 @@ function compactionSourceLabel(compaction: SessionCompactionPolicy, isKo: boolea
     case "desk_bot_window": {
       const keep = compaction.recentMessagesWindow ?? 20;
       return isKo
-        ? `Desk 직접 요약 (최근 ${keep}개 유지)`
-        : `Desk direct summary (last ${keep} messages)`;
+        ? `Nara 직접 요약 (최근 ${keep}개 유지)`
+        : `Nara direct summary (last ${keep} messages)`;
     }
     case "desk_bot_threshold":
-      return isKo ? "Desk 봇 문맥 임계값" : "Desk bot context threshold";
+      return isKo ? "Nara 봇 문맥 임계값" : "Nara bot context threshold";
   }
 }
 
@@ -147,8 +147,8 @@ function compactionCountsText(compaction: SessionCompactionPolicy, isKo: boolean
     const partialSuffix =
       compaction.countStatus === "partial" ? (isKo ? " · 이전 미기록" : " · prior unrecorded") : "";
     return isKo
-      ? `압축 횟수 · Desk ${deskCount} · 프로바이더 ${providerCount} · 합계 ${compaction.totalCompactCount}${partialSuffix}`
-      : `Compactions · Desk ${deskCount} · Provider ${providerCount} · Total ${compaction.totalCompactCount}${partialSuffix}`;
+      ? `압축 횟수 · Nara ${deskCount} · 프로바이더 ${providerCount} · 합계 ${compaction.totalCompactCount}${partialSuffix}`
+      : `Compactions · Nara ${deskCount} · Provider ${providerCount} · Total ${compaction.totalCompactCount}${partialSuffix}`;
   }
   return isKo
     ? `압축 횟수 · 자동 ${compaction.autoCompactCount} · 수동 ${compaction.manualCompactCount} · 합계 ${compaction.totalCompactCount}`
@@ -575,7 +575,7 @@ function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }
             <details key={session.id} className="group pt-(--s0_5u)">
               <summary
                 data-testid="session-compaction-toggle"
-                className="inline-flex cursor-pointer list-none items-center gap-(--s1u) rounded-[var(--r-sm)] text-2xs font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 pointer-coarse:min-h-[var(--sz-control-lg)] [&::-webkit-details-marker]:hidden"
+                className="nara-focus-inset inline-flex cursor-pointer list-none items-center gap-(--s1u) rounded-[var(--r-sm)] text-2xs font-medium text-[var(--fg3)] outline-none hover:text-[var(--fg)] pointer-coarse:min-h-[var(--sz-control-lg)] [&::-webkit-details-marker]:hidden"
               >
                 <ChevronDown
                   aria-hidden="true"

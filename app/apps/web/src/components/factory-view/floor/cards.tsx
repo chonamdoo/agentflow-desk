@@ -161,7 +161,7 @@ function RetryAction({ projectId, item }: { projectId: string; item: FactoryWork
       size="xs"
       disabled={retry.isPending}
       onClick={() => retry.mutate()}
-      aria-label={`Retry ${cardNumber(item)}`}
+      aria-label={`${t("update.retry")} ${cardNumber(item)}`}
     >
       {t("update.retry")}
     </Button>

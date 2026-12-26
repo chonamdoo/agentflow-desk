@@ -625,7 +625,7 @@ export function AfCardList({
       size="sm"
       variant="outline"
       data-testid="af-action-edit-workflows"
-      className="border-[var(--line-2)] bg-[var(--s2)] shadow-[inset_0_1px_0_var(--hl)] hover:bg-[var(--s3)]"
+      className="border-[var(--line-2)] bg-[var(--s2)] shadow-[inset_0_1px_0_var(--hl)] hover:bg-[var(--hov)] max-md:min-h-[var(--sz-control-lg)] max-md:px-[var(--s3u)] pointer-coarse:min-h-[var(--sz-control-lg)] pointer-coarse:px-[var(--s3u)]"
       onClick={() => {
         setWorkflowDialogCompositionId(null);
         setWorkflowDialogOpen(true);
@@ -644,7 +644,7 @@ export function AfCardList({
         variant="outline"
         disabled={effectiveStartLocked}
         data-testid="af-action-new-task"
-        className="border-[var(--line-2)] bg-[var(--s2)] shadow-[inset_0_1px_0_var(--hl)] hover:bg-[var(--s3)]"
+        className="border-[var(--line-2)] bg-[var(--s2)] shadow-[inset_0_1px_0_var(--hl)] hover:bg-[var(--hov)] max-md:min-h-[var(--sz-control-lg)] max-md:px-[var(--s3u)] pointer-coarse:min-h-[var(--sz-control-lg)] pointer-coarse:px-[var(--s3u)]"
         onClick={() => {
           setStartRefusal(null);
           setStartCard(null);
@@ -723,7 +723,7 @@ export function AfCardList({
           data-testid="af-cards-empty"
           className="space-y-3 rounded-[var(--r-lg)] border border-dashed border-[var(--line-2)] bg-[var(--sunk)] px-4 py-8 text-center text-xs text-[var(--fg3)]"
         >
-          <p>등록된 AgentFlow 작업(카드)이 없습니다.</p>
+          <p>등록된 Nara 작업(카드)이 없습니다.</p>
           {capacityBadge && <div className="flex justify-center">{capacityBadge}</div>}
           <div className="flex justify-center">{startButton}</div>
         </div>

@@ -79,8 +79,8 @@ function classifyProjectAddRemediation(
       return {
         code,
         title: isKo
-          ? "AgentFlow 실행 설정(tools.lock.json)이 없습니다"
-          : "AgentFlow tools.lock.json is missing",
+          ? "Nara 실행 설정(tools.lock.json)이 없습니다"
+          : "Nara tools.lock.json is missing",
         description: isKo
           ? "터미널에서 아래 명령으로 tools.lock.json을 생성하거나 AF_BIN 환경 변수를 설정한 뒤 다시 시도해 주세요."
           : "Run the command below to generate tools.lock.json, or set AF_BIN and try again.",
@@ -121,7 +121,7 @@ function classifyProjectAddRemediation(
       return {
         code,
         title: isKo
-          ? "AgentFlow 상태 경로(AGENT_FLOW_STATE_ROOT)를 확인하지 못했습니다"
+          ? "Nara 상태 경로(AGENT_FLOW_STATE_ROOT)를 확인하지 못했습니다"
           : "Failed to resolve AGENT_FLOW_STATE_ROOT",
         description: isKo
           ? "AGENT_FLOW_STATE_ROOT 환경 변수에 올바른 절대 경로를 지정하거나 비운 뒤 다시 시도해 주세요."
@@ -146,7 +146,7 @@ function classifyProjectAddRemediation(
         code,
         title: isKo
           ? "이 저장소는 다른 상태 경로에 등록되어 있습니다"
-          : "Repository belongs to a different AgentFlow state root",
+          : "Repository belongs to a different Nara state root",
         description: isKo
           ? "AGENT_FLOW_STATE_ROOT 환경을 맞추거나 아래 명령으로 저장소 연결을 다시 지정해 주세요."
           : "Match AGENT_FLOW_STATE_ROOT or rebind this repository using the command below.",
@@ -314,7 +314,7 @@ export function ProjectSourcePicker({
         const result = await client.createEmptyProject({ name: input.name });
         throwIfAfResultFailed("project-add", result);
         const { registration } = result;
-        if (!registration) throw new Error("AgentFlow did not return project registration");
+        if (!registration) throw new Error("Nara did not return project registration");
         if (registration.kit.action === "blocked") {
           throw new ApiRequestError(
             409,
@@ -327,7 +327,7 @@ export function ProjectSourcePicker({
       const path =
         input.type === "local" ? input.path : (await client.cloneProject({ url: input.url })).path;
       const { registration } = await client.afOp("project-add", { path });
-      if (!registration) throw new Error("AgentFlow did not return project registration");
+      if (!registration) throw new Error("Nara did not return project registration");
       if (registration.kit.action === "blocked") {
         throw new ApiRequestError(
           409,
@@ -374,7 +374,10 @@ export function ProjectSourcePicker({
         const reason =
           classified ?? (input.type === "empty" ? classifyEmptyProjectError(e, t, lang) : null);
         const known = reason !== null && reason.title !== t("addProject.error.unknownTitle");
-        toast.error(t("addProject.addError"), { description: known ? reason.title : e.message });
+        const description = known
+          ? [reason.title, reason.description, classified?.command].filter(Boolean).join(" — ")
+          : e.message;
+        toast.error(t("addProject.addError"), { description });
         return;
       }
       if (classified) {

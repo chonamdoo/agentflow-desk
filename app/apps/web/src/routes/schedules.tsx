@@ -1,22 +1,23 @@
+import type { Project } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { AlertCircle, Bot, Calendar, FolderKanban, RefreshCw } from "lucide-react";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
-import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { automationKeys } from "@/lib/automations";
 import { useI18n } from "@/lib/i18n";
-import { useSnapshot } from "@/lib/queries";
+import { useSnapshotData } from "@/lib/queries";
 import { fetchScheduleCalendar, scheduleCalendarKey } from "@/lib/schedule-calendar";
 import { PageHeader } from "./page-header";
 import { ScheduleCalendar } from "./schedule-calendar";
 
+const EMPTY_PROJECTS: Project[] = [];
+
 export function SchedulesPage() {
   const client = useClient();
-  const { data: snapshot } = useSnapshot();
+  const projects = useSnapshotData((s) => s.projects, EMPTY_PROJECTS);
   const { lang, t } = useI18n();
-  const projects = snapshot?.projects ?? [];
   const projectById = new Map(projects.map((p) => [p.id, p]));
 
   const upcomingQuery = useQuery({
@@ -66,66 +67,68 @@ export function SchedulesPage() {
           <section className="flex flex-col gap-[var(--s2_5u)]">
             {upcomingQuery.isError ? (
               <div
+                data-part="note"
+                data-tone="failed"
                 role="alert"
                 data-testid="schedules-error"
-                className="flex flex-wrap items-center justify-between gap-[var(--s3u)] rounded-[var(--r-lg)] border border-destructive/40 bg-destructive/5 px-[var(--s4u)] py-[var(--s3_5u)] text-[length:var(--t-body)]"
+                className="flex flex-wrap items-center gap-3 rounded-[var(--r-lg)] bg-[var(--card)] p-3 pl-4 shadow-[var(--lift-1)]"
               >
-                <div className="flex min-w-0 items-start gap-[var(--s2_5u)]">
-                  <AlertCircle className="mt-[var(--s0_5u)] size-4 shrink-0 text-destructive" />
-                  <div className="min-w-0">
-                    <p className="font-medium text-foreground">
-                      {t("schedules.loadUpcomingFailed")}
+                <span className="grid size-5 shrink-0 place-items-center text-[var(--failed)]">
+                  <AlertCircle className="size-4" aria-hidden="true" />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <b className="block truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)]">
+                    {t("schedules.loadUpcomingFailed")}
+                  </b>
+                  {upcomingQuery.error instanceof Error && upcomingQuery.error.message ? (
+                    <p className="truncate text-[length:var(--t-ui)] text-[var(--fg3)]">
+                      {upcomingQuery.error.message}
                     </p>
-                    {upcomingQuery.error instanceof Error && upcomingQuery.error.message ? (
-                      <p className="mt-[var(--s0_5u)] truncate text-[length:var(--t-2xs)] text-muted-foreground">
-                        {upcomingQuery.error.message}
-                      </p>
-                    ) : null}
-                  </div>
+                  ) : null}
                 </div>
-                <Button
+                <button
                   type="button"
-                  size="sm"
-                  variant="outline"
                   data-testid="schedules-retry"
                   disabled={upcomingQuery.isFetching}
                   onClick={() => void upcomingQuery.refetch()}
+                  className="nara-focus-inset inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-[var(--r-md)] bg-[var(--s3)] px-3 text-[length:var(--t-ui)] font-medium text-[var(--fg)] hover:bg-[var(--sel)] disabled:opacity-40 pointer-coarse:min-h-[var(--sz-control-lg)]!"
                 >
-                  <RefreshCw className="size-3.5" />
+                  <RefreshCw className="size-3.5" aria-hidden="true" />
                   {t("update.retry")}
-                </Button>
+                </button>
               </div>
             ) : null}
             {calendarQuery.isError ? (
               <div
+                data-part="note"
+                data-tone="failed"
                 role="alert"
                 data-testid="schedules-bot-error"
-                className="flex flex-wrap items-center justify-between gap-[var(--s3u)] rounded-[var(--r-lg)] border border-destructive/40 bg-destructive/5 px-[var(--s4u)] py-[var(--s3_5u)] text-[length:var(--t-body)]"
+                className="flex flex-wrap items-center gap-3 rounded-[var(--r-lg)] bg-[var(--card)] p-3 pl-4 shadow-[var(--lift-1)]"
               >
-                <div className="flex min-w-0 items-start gap-[var(--s2_5u)]">
-                  <AlertCircle className="mt-[var(--s0_5u)] size-4 shrink-0 text-destructive" />
-                  <div className="min-w-0">
-                    <p className="font-medium text-foreground">
-                      {t("schedules.loadBotCalendarFailed")}
+                <span className="grid size-5 shrink-0 place-items-center text-[var(--failed)]">
+                  <AlertCircle className="size-4" aria-hidden="true" />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <b className="block truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)]">
+                    {t("schedules.loadBotCalendarFailed")}
+                  </b>
+                  {calendarQuery.error instanceof Error && calendarQuery.error.message ? (
+                    <p className="truncate text-[length:var(--t-ui)] text-[var(--fg3)]">
+                      {calendarQuery.error.message}
                     </p>
-                    {calendarQuery.error instanceof Error && calendarQuery.error.message ? (
-                      <p className="mt-[var(--s0_5u)] truncate text-[length:var(--t-2xs)] text-muted-foreground">
-                        {calendarQuery.error.message}
-                      </p>
-                    ) : null}
-                  </div>
+                  ) : null}
                 </div>
-                <Button
+                <button
                   type="button"
-                  size="sm"
-                  variant="outline"
                   data-testid="schedules-bot-retry"
                   disabled={calendarQuery.isFetching}
                   onClick={() => void calendarQuery.refetch()}
+                  className="nara-focus-inset inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-[var(--r-md)] bg-[var(--s3)] px-3 text-[length:var(--t-ui)] font-medium text-[var(--fg)] hover:bg-[var(--sel)] disabled:opacity-40 pointer-coarse:min-h-[var(--sz-control-lg)]!"
                 >
-                  <RefreshCw className="size-3.5" />
+                  <RefreshCw className="size-3.5" aria-hidden="true" />
                   {t("update.retry")}
-                </Button>
+                </button>
               </div>
             ) : null}
             {allLoading ? (
@@ -174,7 +177,7 @@ export function SchedulesPage() {
                     to="/bots/$botId"
                     params={{ botId: routine.botId }}
                     data-testid={`schedules-bot-routine-${routine.routineId}`}
-                    className="flex min-h-11 items-center gap-[var(--s2_5u)] rounded-[var(--r-lg)] border border-border bg-card px-[var(--s3_5u)] py-[var(--s2_5u)] text-[length:var(--t-body)] transition-colors hover:bg-accent/50"
+                    className="nara-focus-inset flex min-h-11 items-center gap-[var(--s2_5u)] rounded-[var(--r-lg)] bg-[var(--card)] px-[var(--s3_5u)] py-[var(--s2_5u)] text-[length:var(--t-body)] shadow-[var(--lift-1)] transition-colors hover:bg-[var(--hov)]"
                   >
                     <Bot className="size-4 shrink-0 text-muted-foreground" />
                     <div className="min-w-0 flex-1">
@@ -207,7 +210,7 @@ export function SchedulesPage() {
                     key={project.id}
                     to="/projects/$projectId/automations"
                     params={{ projectId: project.id }}
-                    className="flex items-center gap-[var(--s2_5u)] rounded-[var(--r-lg)] border border-border bg-card px-[var(--s3_5u)] py-[var(--s2_5u)] text-[length:var(--t-body)] transition-colors hover:bg-accent/50"
+                    className="nara-focus-inset flex items-center gap-[var(--s2_5u)] rounded-[var(--r-lg)] bg-[var(--card)] px-[var(--s3_5u)] py-[var(--s2_5u)] text-[length:var(--t-body)] shadow-[var(--lift-1)] transition-colors hover:bg-[var(--hov)]"
                   >
                     <ProjectTile project={project} className="size-5 text-[length:var(--t-2xs)]" />
                     <span className="min-w-0 flex-1 truncate font-medium">{project.name}</span>

@@ -1,10 +1,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use af_protocol::policy::{path_equals_or_under_folded, resolve_path_for_policy_strict};
+use af_protocol::policy::{
+    collect_protected_login_dirs_with_env, fold_path_case, normalize_lexical_path,
+    normalize_slash_path, path_equals_or_under_folded, resolve_path_for_policy,
+    resolve_path_for_policy_strict, usual_path_spelling,
+};
 
 use super::{IsolationScope, SupportedProvider};
-use crate::policy_shadow::{login_name_key, registered_provider_home_env_vars};
 
 const VAULT_DIR: &str = "vault";
 const PROFILES_DIR: &str = "profiles";
@@ -194,6 +197,211 @@ impl LoginDirs {
     }
 }
 
+pub fn registered_provider_home_env_vars() -> Vec<(&'static str, bool)> {
+    let mut env_vars = Vec::new();
+    for descriptor in super::registered_descriptors() {
+        let entry = (
+            descriptor.account_env.profile_dir.env_var_name(),
+            descriptor.login_store.is_none(),
+        );
+        if !entry.0.is_empty() && !env_vars.contains(&entry) {
+            env_vars.push(entry);
+        }
+    }
+    env_vars
+}
+
+fn is_macos_private_path(folded: &str) -> bool {
+    cfg!(target_os = "macos")
+        && ["/etc", "/tmp", "/var"]
+            .iter()
+            .any(|root| path_equals_or_under_folded(folded, root))
+}
+
+pub fn login_name_key(path: &Path) -> String {
+    let name = normalize_lexical_path(path);
+    let folded = usual_path_spelling(Path::new(&name)).map_or_else(
+        || fold_path_case(&name),
+        |usual| fold_path_case(&normalize_slash_path(&usual.to_string_lossy())),
+    );
+    match folded.strip_prefix("/private") {
+        Some(rest) if is_macos_private_path(rest) => rest.to_string(),
+        _ => folded,
+    }
+}
+
+pub struct LoginGuard {
+    pub resolved_dirs: Vec<String>,
+    login_store_names: Vec<String>,
+}
+
+impl LoginGuard {
+    pub fn for_home(data_dir: &Path, home: Option<&str>) -> Self {
+        let env_vars = registered_provider_home_env_vars();
+        let owned: Vec<(String, bool)> = env_vars
+            .iter()
+            .filter_map(|(key, probe_fs)| {
+                std::env::var(key)
+                    .ok()
+                    .map(|val| val.trim().to_string())
+                    .filter(|val| !val.is_empty())
+                    .map(|val| (val, *probe_fs))
+            })
+            .collect();
+        let refs: Vec<(&str, bool)> = owned
+            .iter()
+            .map(|(val, probe_fs)| (val.as_str(), *probe_fs))
+            .collect();
+        Self::for_home_and_env(data_dir, home, &refs)
+    }
+
+    pub fn for_home_and_env(
+        data_dir: &Path,
+        home: Option<&str>,
+        provider_home_env_values: &[(&str, bool)],
+    ) -> Self {
+        let base_home_dirs = collect_protected_login_dirs_with_env(None, home, &[]);
+        let mut resolved_dirs = base_home_dirs.clone();
+        for dir in
+            collect_protected_login_dirs_with_env(Some(data_dir), None, provider_home_env_values)
+        {
+            if !resolved_dirs.contains(&dir) {
+                resolved_dirs.push(dir);
+            }
+        }
+        for root in LoginDirs::for_data_dir(data_dir).roots() {
+            let dir = normalize_slash_path(&root.to_string_lossy());
+            if !resolved_dirs.contains(&dir) {
+                resolved_dirs.push(dir);
+            }
+        }
+        let base_home_keys: Vec<String> = base_home_dirs
+            .iter()
+            .map(|dir| login_name_key(Path::new(dir)))
+            .collect();
+        let covered_by_base_home = |candidate: &String| {
+            let key = login_name_key(Path::new(candidate));
+            let prefix = format!("{key}/");
+            base_home_keys
+                .iter()
+                .any(|existing| *existing == key || existing.starts_with(&prefix))
+        };
+        let mut login_store_names: Vec<String> = provider_home_env_values
+            .iter()
+            .filter(|(_, probe_fs)| !probe_fs)
+            .map(|(value, _)| normalize_lexical_path(Path::new(value.trim())))
+            .filter(|name| !covered_by_base_home(name))
+            .collect();
+        if let Some(home_raw) = home.map(str::trim).filter(|s| !s.is_empty()) {
+            let home_path = PathBuf::from(home_raw);
+            let home_names = [
+                PathBuf::from(resolve_path_for_policy(&home_path)),
+                PathBuf::from(normalize_lexical_path(&home_path)),
+            ];
+            let home_key = login_name_key(&home_path);
+            login_store_names.retain(|name| {
+                !Path::new(&login_name_key(Path::new(name)))
+                    .strip_prefix(&home_key)
+                    .is_ok_and(|rel| {
+                        let name = home_names[0].join(rel);
+                        covered_by_base_home(&normalize_slash_path(&name.to_string_lossy()))
+                    })
+            });
+            for descriptor in super::registered_descriptors() {
+                let store_dirs = descriptor
+                    .login_store
+                    .map_or(&[][..], |spec| spec.home_dirs);
+                let private_paths = descriptor
+                    .private_home_dirs()
+                    .map(str::to_string)
+                    .chain(descriptor.credential_files());
+                for rel in private_paths {
+                    if store_dirs
+                        .iter()
+                        .any(|dir| Path::new(&rel).starts_with(dir))
+                    {
+                        let names = home_names
+                            .each_ref()
+                            .map(|name| normalize_slash_path(&name.join(&rel).to_string_lossy()));
+                        if !names.iter().any(covered_by_base_home) {
+                            login_store_names.extend(names);
+                        }
+                        continue;
+                    }
+                    let candidate =
+                        normalize_slash_path(&resolve_path_for_policy(&home_path.join(&rel)));
+                    if candidate.is_empty() || candidate == "/" {
+                        continue;
+                    }
+                    let already_protected = resolved_dirs
+                        .iter()
+                        .any(|dir| candidate == *dir || candidate.starts_with(&format!("{dir}/")));
+                    if !covered_by_base_home(&candidate) && !already_protected {
+                        resolved_dirs.push(candidate);
+                    }
+                }
+            }
+        }
+        let linked_stores: Vec<String> = login_store_names
+            .iter()
+            .filter_map(|name| resolve_path_for_policy_strict(Path::new(name)))
+            .map(|place| normalize_slash_path(&place.to_string_lossy()))
+            .filter(|place| {
+                place != "/" && !login_store_names.contains(place) && !covered_by_base_home(place)
+            })
+            .collect();
+        login_store_names.extend(linked_stores);
+        Self {
+            resolved_dirs,
+            login_store_names,
+        }
+    }
+
+    pub fn login_store_name_over(&self, path: &Path) -> Option<&str> {
+        let target = login_name_key(path);
+        self.login_store_names
+            .iter()
+            .find(|dir| path_equals_or_under_folded(&target, &login_name_key(Path::new(dir))))
+            .map(String::as_str)
+    }
+
+    pub fn blocks_by_name(&self, path: &Path) -> bool {
+        usual_path_spelling(path).is_none() || self.login_store_name_over(path).is_some()
+    }
+
+    pub fn into_dirs(self) -> Vec<String> {
+        let mut dirs = self.resolved_dirs;
+        for name in self.login_store_names {
+            let key = login_name_key(Path::new(&name));
+            let private_name = is_macos_private_path(&key).then(|| format!("/private{key}"));
+            let usual_name =
+                (private_name.is_some() || key != fold_path_case(&name)).then_some(key);
+            for dir in private_name.into_iter().chain(usual_name).chain([name]) {
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+        }
+        dirs
+    }
+}
+
+pub fn collect_protected_login_dirs_with_home(data_dir: &Path, home: Option<&str>) -> Vec<String> {
+    LoginGuard::for_home(data_dir, home).into_dirs()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn is_protected_path_for_policy(target: &Path, data_dir: &Path, home: Option<&str>) -> bool {
+    let guard = LoginGuard::for_home(data_dir, home);
+    if guard.blocks_by_name(target) {
+        return true;
+    }
+    let Some(resolved) = resolve_path_for_policy_strict(target) else {
+        return true;
+    };
+    af_protocol::policy::is_protected_write_target(&resolved.to_string_lossy(), &guard.into_dirs())
+}
+
 pub struct LoginDenyRun<'a> {
     pub dirs: &'a LoginDirs,
     pub settings_at: Option<usize>,
@@ -206,13 +414,13 @@ pub struct LoginDenyRun<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
     use crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext;
     use crate::providers::drivers::ProviderCli;
     use crate::providers::{
         AccountRuntimeEnv, EffectiveInstructions, ProcessSpec, ResolvedPermission,
         TurnInstructions, TurnRequest, TurnTransport,
     };
-    use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
     use serde_json::{Value, json};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -451,7 +659,7 @@ done
             ("clones/repo/new", false),
         ] {
             assert_eq!(
-                crate::policy_shadow::is_protected_path_for_policy(&data.join(path), &data, None),
+                is_protected_path_for_policy(&data.join(path), &data, None),
                 protected,
                 "{path}"
             );

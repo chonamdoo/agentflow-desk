@@ -1,5 +1,22 @@
-import type { UiLanguage } from "@codeden/contracts";
+import type { LimitResumeReason, UiLanguage } from "@codeden/contracts";
+import type { MessageKey } from "@/lib/i18n";
 import type { TranscriptState } from "@/lib/transcript/reducer";
+
+const LIMIT_RESUME_REASON_KEYS: Record<LimitResumeReason, MessageKey> = {
+  setting_off: "limit.resume.reason.setting_off",
+  reset_unknown: "limit.resume.reason.reset_unknown",
+  attempts_exhausted: "limit.resume.reason.attempts_exhausted",
+  stopped: "limit.resume.reason.stopped",
+  expired: "limit.resume.reason.expired",
+  account_changed: "limit.resume.reason.account_changed",
+  policy_denied: "limit.resume.reason.policy_denied",
+};
+
+export function limitResumeReasonKey(reason: string): MessageKey {
+  return Object.hasOwn(LIMIT_RESUME_REASON_KEYS, reason)
+    ? LIMIT_RESUME_REASON_KEYS[reason as LimitResumeReason]
+    : "limit.resume.reason.unknown";
+}
 
 export type LimitOutlook = "unknown" | "passed" | "resumes" | "manual" | "unsure";
 

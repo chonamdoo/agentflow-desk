@@ -101,6 +101,55 @@ export interface BotCharacterProps {
   readonly testId?: string;
 }
 
+export interface BotFaceSource {
+  readonly botId: string;
+  readonly name?: string | null;
+  readonly displayName?: string | null;
+  readonly avatarSeed?: string | null;
+}
+
+export function resolveBotAvatarSeed(bot: BotFaceSource): string {
+  const custom = bot.avatarSeed?.trim();
+  if (custom) return custom;
+  const label = (bot.name ?? bot.displayName ?? "").trim();
+  return label ? `${bot.botId}:${label}` : bot.botId;
+}
+
+export interface BotAvatarProps {
+  readonly bot: BotFaceSource;
+  readonly state: BotCharacterState;
+  readonly size?: number;
+  readonly ground?: string;
+  readonly showPip?: boolean;
+  readonly decorative?: boolean;
+  readonly className?: string;
+  readonly testId?: string;
+}
+
+export function BotAvatar({
+  bot,
+  state,
+  size = 24,
+  ground = "var(--s1, var(--card))",
+  showPip = true,
+  decorative = false,
+  className,
+  testId,
+}: BotAvatarProps) {
+  return (
+    <BotCharacter
+      seed={resolveBotAvatarSeed(bot)}
+      state={state}
+      size={size}
+      ground={ground}
+      showPip={showPip}
+      decorative={decorative}
+      className={className}
+      testId={testId}
+    />
+  );
+}
+
 export function BotCharacter({
   seed,
   state,
@@ -126,7 +175,7 @@ export function BotCharacter({
       size={size}
       ground={ground}
       showPip={showPip}
-      label={decorative ? undefined : `AgentFlow bot — ${STATE_ARIA_LABELS[state]}`}
+      label={decorative ? undefined : `Nara bot — ${STATE_ARIA_LABELS[state]}`}
       className={className}
       data-testid={testId}
       data-bot-state={state}

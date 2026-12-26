@@ -4,17 +4,13 @@ use serde_json::{Value, json};
 use crate::migrate::DbError;
 use crate::write::append_event_on_conn;
 
-pub(crate) fn cancel_open_tool_calls_on_conn(
-    conn: &Connection,
-    session_id: Option<&str>,
-    now: &str,
-) -> Result<(), DbError> {
-    let scope = if session_id.is_some() {
+fn cancel_open_tool_calls_sql(scoped: bool) -> String {
+    let scope = if scoped {
         "AND items.session_id = ?2"
     } else {
         ""
     };
-    let mut statement = conn.prepare(&format!(
+    format!(
         "UPDATE items
          SET status = 'cancelled', data = json_set(data, '$.status', 'cancelled'), updated_at = ?1
          WHERE items.kind = 'tool_call' AND items.status = 'in_progress' AND json_valid(items.data)
@@ -25,7 +21,15 @@ pub(crate) fn cancel_open_tool_calls_on_conn(
            )
            {scope}
          RETURNING session_id, thread_id, turn_id, data"
-    ))?;
+    )
+}
+
+pub(crate) fn cancel_open_tool_calls_on_conn(
+    conn: &Connection,
+    session_id: Option<&str>,
+    now: &str,
+) -> Result<(), DbError> {
+    let mut statement = conn.prepare(&cancel_open_tool_calls_sql(session_id.is_some()))?;
     let mut rows = statement.query(rusqlite::params_from_iter(
         std::iter::once(now).chain(session_id),
     ))?;
@@ -157,5 +161,39 @@ mod tests {
             Ok(())
         })
         .expect("start again");
+    }
+
+    #[test]
+    fn both_start_cleanups_read_only_in_progress_items() {
+        let db =
+            DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+        db.with_conn(|conn| {
+            for (name, sql) in [
+                (
+                    "finalize_aborted_subagents",
+                    crate::write_sessions::finalize_aborted_subagents_sql(false),
+                ),
+                ("cancel_open_tool_calls", cancel_open_tool_calls_sql(false)),
+            ] {
+                let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let details = statement
+                    .query_map(params!["2026-12-02T00:00:00Z"], |row| {
+                        row.get::<_, String>(3)
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert!(
+                    details
+                        .iter()
+                        .any(|detail| detail.contains("items_in_progress")),
+                    "{name}: {details:?}"
+                );
+                assert!(
+                    !details.iter().any(|detail| detail.ends_with("SCAN items")),
+                    "{name}: {details:?}"
+                );
+            }
+            Ok(())
+        })
+        .expect("explain start cleanups");
     }
 }

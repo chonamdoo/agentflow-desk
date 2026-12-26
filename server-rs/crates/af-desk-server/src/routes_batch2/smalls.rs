@@ -17,18 +17,17 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use crate::chat_attachments::decode_base64_relaxed;
+pub use crate::chat_attachments::decode_base64_relaxed;
 use crate::features::read_api::system_fs::{artifact_local_date, evaluate_codex_image_engine};
-use crate::model_discovery::read_json_line_matching;
-use crate::providers::SupportedProvider;
-use crate::providers::codex::initialize_codex_metadata;
+pub use crate::model_discovery::read_json_line_matching;
+pub use crate::providers::codex::initialize_codex_metadata;
 use crate::routes_batch1::run_db;
-use crate::routes_batch2::providers_secrets::{has_configured_secret, read_secrets_map};
+pub use crate::routes_batch2::providers_secrets::{has_configured_secret, read_secrets_map};
 use crate::routes_batch2::{
     Batch2Context, Batch2State, parse_json_body, parse_json_body_or_empty_obj,
 };
 use crate::routes_wave0::{json_error_opts, json_response_opts};
-use crate::setup_status::{SetupProbeEnv, find_executable};
+pub use crate::setup_status::{SetupProbeEnv, find_executable};
 
 const CLAUDE_SDK_PACKAGE: &str = "@anthropic-ai/claude-agent-sdk";
 const CLAUDE_SDK_VERSION: &str = "0.3.330";
@@ -38,21 +37,9 @@ const MAX_GENERATED_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub(crate) const CODEX_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const IMAGE_HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Runtime state for on-demand Claude SDK installation under `<data_dir>/deps`.
-#[derive(Default, Clone)]
-pub struct ClaudeSdkRuntimeState {
-    pub installing: bool,
-    pub progress: Option<String>,
-    pub error: Option<String>,
-}
-
-/// Optional test overrides for image connection testing endpoints and Codex binary/env.
+pub use crate::batch2_state::ClaudeSdkRuntimeState;
 #[cfg(any(test, feature = "test-support"))]
-#[derive(Default, Clone)]
-pub struct ImageTestOverrides {
-    pub openai_base_url: Option<String>,
-    pub gemini_base_url: Option<String>,
-}
+pub use crate::batch2_state::ImageTestOverrides;
 
 struct ImageTestParsedRequest {
     engine: Option<String>,
@@ -299,7 +286,7 @@ fn evaluate_all_image_engines(
             )
         };
     [
-        (ImageEngineKind::Codex, codex_avail, codex_reason),
+        (ImageEngineKind::CLI, codex_avail, codex_reason),
         (ImageEngineKind::Gemini, gemini_avail, gemini_reason),
         (ImageEngineKind::OpenAi, openai_avail, openai_reason),
     ]
@@ -507,7 +494,7 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         .map(|s| s.batch3_state.subscribe_estop_sweep());
     let img_host_mode = ctx.host_state.current_mode();
     let img_data_dir = ctx.data_dir.to_path_buf();
-    let img_is_codex = matches!(engine, ImageEngineKind::Codex);
+    let img_is_codex = matches!(engine, ImageEngineKind::CLI);
     let img_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
     let img_policy_check = run_db(ctx.db, move |db| {
         if img_is_codex {
@@ -525,7 +512,7 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
                     host_mode: img_host_mode,
                     scope_paused: false,
                     project_paused: false,
-                    requested_provider: "codex",
+                    requested_provider: ImageEngineKind::CLI.id(),
                     requested_model: None,
                     requested_account: None,
                     account_ready: true,
@@ -562,11 +549,11 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let generated = match engine {
         ImageEngineKind::OpenAi => generate_openai_test_image(ctx, &req.prompt, output).await,
         ImageEngineKind::Gemini => generate_gemini_test_image(ctx, &req.prompt, output).await,
-        ImageEngineKind::Codex => {
+        ImageEngineKind::CLI => {
             let _update_turn_guard = match ctx
                 .state
                 .provider_update
-                .try_acquire_turn_guard(crate::providers::SupportedProvider::Codex)
+                .try_acquire_turn_guard_for_id(ImageEngineKind::CLI.id())
             {
                 Ok(guard) => guard,
                 Err(_) => {
@@ -596,7 +583,7 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
                         },
                         scope_paused: false,
                         project_paused: false,
-                        requested_provider: "codex",
+                        requested_provider: ImageEngineKind::CLI.id(),
                         requested_model: None,
                         requested_account: None,
                         account_ready: true,
@@ -611,7 +598,7 @@ async fn handle_images_test(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
                         actual: crate::policy_shadow::ActualExecution {
                             will_start: true,
                             deny_reason: None,
-                            provider: Some("codex".to_string()),
+                            provider: Some(ImageEngineKind::CLI.id().to_string()),
                             model: shadow_codex_model.clone(),
                             account: None,
                             autonomy: Some(af_protocol::policy::AutonomyLevel::ReadOnly),
@@ -927,7 +914,7 @@ async fn generate_codex_test_image(
     resolved_model: Option<&str>,
     mut estop_rx: Option<tokio::sync::watch::Receiver<u64>>,
 ) -> Result<(Vec<u8>, String, String), (String, String)> {
-    let bin = find_executable(SupportedProvider::Codex.id(), probe_env).ok_or_else(|| {
+    let bin = find_executable(ImageEngineKind::CLI.id(), probe_env).ok_or_else(|| {
         (
             "codex_unavailable".to_string(),
             "Codex CLI is not installed".to_string(),
@@ -1105,7 +1092,7 @@ async fn generate_codex_test_image(
                 .map(str::trim)
                 .filter(|m| !m.is_empty())
                 .map(ToString::to_string)
-                .unwrap_or_else(|| ImageEngineKind::Codex.default_model().to_string()),
+                .unwrap_or_else(|| ImageEngineKind::CLI.default_model().to_string()),
         ))
     });
 

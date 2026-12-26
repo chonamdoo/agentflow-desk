@@ -184,7 +184,7 @@ export function RowMenuButton({
         title="More actions"
         onPointerDown={(e) => e.stopPropagation()}
         className={cn(
-          "flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-sidebar-border hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring data-[state=open]:bg-sidebar-border data-[state=open]:text-foreground",
+          "flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-sidebar-border hover:text-foreground focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] data-[state=open]:bg-sidebar-border data-[state=open]:text-foreground",
           className,
         )}
       >

@@ -167,9 +167,7 @@ fn tracked_app_notices_file_meets_m5_and_web_settings_contract() {
         notices_path.display()
     );
     let notices = fs::read_to_string(&notices_path).expect("read THIRD_PARTY_NOTICES.txt");
-    assert!(
-        notices.starts_with("AgentFlow Third-Party Notices\n==================================\n")
-    );
+    assert!(notices.starts_with("Nara Third-Party Notices\n==================================\n"));
     assert!(notices.contains("CodeDen Upstream Notice\n-----------------------\n"));
     assert!(notices.contains("Copyright (c) 2026 Leon van Zyl"));
     assert!(notices.contains("agentFlow Core Notice\n---------------------\n"));
@@ -193,7 +191,7 @@ fn cli_generates_exact_legacy_format_checks_drift_and_supports_auto_discovery() 
     let desk_dir = tmp.path().join("desk");
 
     let expected = concat!(
-        "AgentFlow Third-Party Notices\n",
+        "Nara Third-Party Notices\n",
         "==================================\n",
         "\n",
         "This distribution incorporates CodeDen (MIT), agentFlow (MIT), and open-source\n",

@@ -130,11 +130,11 @@ function failureText(failure: LspFailure): string {
     case "remote_read_only":
       return "원격 연결에서는 코드 분석을 쓸 수 없습니다. 이 화면은 읽기 전용이며 파일 보기와 검색은 그대로 쓸 수 있습니다.";
     case "disabled":
-      return "코드 분석이 꺼져 있습니다. Desk 서버 설정에서 코드 분석(lsp.enabled)을 켜야 합니다. 파일 보기와 검색은 그대로 쓸 수 있습니다.";
+      return "코드 분석이 꺼져 있습니다. Nara 서버 설정에서 코드 분석(lsp.enabled)을 켜야 합니다. 파일 보기와 검색은 그대로 쓸 수 있습니다.";
     case "not_installed":
       return "언어 서버가 설치되어 있지 않습니다.";
     case "unsupported_server":
-      return "이 Desk 서버 버전은 코드 분석을 지원하지 않습니다. 서버를 업데이트하면 쓸 수 있습니다.";
+      return "이 Nara 서버 버전은 코드 분석을 지원하지 않습니다. 서버를 업데이트하면 쓸 수 있습니다.";
     case "cancelled":
       return "요청을 취소했습니다.";
     case "offline":

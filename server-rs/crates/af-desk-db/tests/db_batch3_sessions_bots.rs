@@ -1,14 +1,19 @@
 #![forbid(unsafe_code)]
 
 use af_desk_db::write_sessions::TurnOrigin;
+use std::cell::Cell;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use af_desk_db::rusqlite::Connection;
+use af_desk_db::write::new_uuid;
 use af_desk_db::write_bots::ConsumeBotApprovalInput;
 use af_desk_db::write_sessions::repair_empty_waiting_sessions_on_conn;
 use af_desk_db::{DbError, DeskDb};
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn migrations_dir() -> PathBuf {
     af_desk_db::test_support::migrations_dir()
@@ -1958,4 +1963,107 @@ fn room_queue_delete_blocks_unknown_cleans_reserved_and_confirmed_executed_clean
         })
         .expect("pin count");
     assert_eq!(pin_count, 0);
+}
+
+const OVERLAP_BOT_ID: &str = "bot-lost-update";
+
+type WriteLockWait = (Sender<()>, Receiver<()>);
+
+thread_local! {
+    static WRITE_LOCK_WAIT: Cell<Option<WriteLockWait>> = const { Cell::new(None) };
+}
+
+fn pause_until_resumed(_attempt: i32) -> bool {
+    WRITE_LOCK_WAIT
+        .take()
+        .is_some_and(|(waiting, resume)| waiting.send(()).is_ok() && resume.recv().is_ok())
+}
+
+fn rename_overlapping(prepare: impl FnOnce(&DeskDb), concurrent: impl FnOnce(&DeskDb)) -> Value {
+    let dir = std::env::temp_dir().join(format!("af-desk-db-overlap-{}", new_uuid()));
+    let db_path = dir.join("desk.sqlite");
+    let other = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open other desk");
+    let renaming = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open renaming desk");
+    other
+        .create_bot(&json!({
+            "botId": OVERLAP_BOT_ID,
+            "slug": OVERLAP_BOT_ID,
+            "displayName": "Before",
+            "autonomyLevel": 3
+        }))
+        .expect("create bot");
+    prepare(&other);
+
+    let writer = Connection::open(&db_path).expect("open writer");
+    writer
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold the write lock");
+    let (waiting_tx, waiting_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let rename = thread::spawn(move || {
+        renaming
+            .with_conn(|conn| {
+                conn.busy_handler(Some(pause_until_resumed))
+                    .map_err(Into::into)
+            })
+            .expect("install busy handler");
+        WRITE_LOCK_WAIT.set(Some((waiting_tx, resume_rx)));
+        let renamed = renaming.update_bot(OVERLAP_BOT_ID, &json!({ "displayName": "After" }));
+        WRITE_LOCK_WAIT.set(None);
+        renamed
+    });
+    waiting_rx
+        .recv()
+        .expect("rename waits for the write lock after its first read");
+    writer
+        .execute_batch("ROLLBACK;")
+        .expect("release the write lock");
+    concurrent(&other);
+    resume_tx.send(()).expect("resume rename");
+    rename.join().expect("join rename").expect("rename bot");
+
+    let bot = other.get_bot(OVERLAP_BOT_ID).expect("read bot");
+    let _ = fs::remove_dir_all(&dir);
+    bot
+}
+
+#[test]
+fn bot_rename_overlapping_pause_and_autonomy_cut_keeps_both_changes() {
+    let paused = rename_overlapping(
+        |_| {},
+        |desk| {
+            desk.update_bot(OVERLAP_BOT_ID, &json!({ "state": "paused" }))
+                .expect("pause bot");
+        },
+    );
+    assert_eq!(paused["displayName"], "After");
+    assert_eq!(paused["state"], "paused");
+
+    let lowered = rename_overlapping(
+        |_| {},
+        |desk| {
+            desk.update_bot(OVERLAP_BOT_ID, &json!({ "autonomyLevel": 1 }))
+                .expect("cut autonomy");
+        },
+    );
+    assert_eq!(lowered["displayName"], "After");
+    assert_eq!(lowered["autonomyLevel"], 1);
+}
+
+#[test]
+fn bot_rename_overlapping_estop_release_does_not_write_estopped_back() {
+    let bot = rename_overlapping(
+        |desk| {
+            desk.set_estop(true).expect("engage estop");
+            assert_eq!(
+                desk.get_bot(OVERLAP_BOT_ID).expect("read bot")["state"],
+                "estopped"
+            );
+        },
+        |desk| {
+            desk.set_estop(false).expect("release estop");
+        },
+    );
+    assert_eq!(bot["displayName"], "After");
+    assert_eq!(bot["state"], "active");
 }

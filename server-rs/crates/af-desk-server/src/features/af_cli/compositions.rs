@@ -15,8 +15,9 @@ use hyper::Response;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
-use crate::routes_batch1::{parse_query_map, run_db};
-use crate::routes_batch2::{Batch2Context, parse_json_body};
+use crate::features::af_cli::context::AfHttpContext;
+use crate::http_primitives::parse_json_body_opts;
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::session_runner::resolve_workflow_models;
 
@@ -457,7 +458,7 @@ const BUILTIN_SEEDS: &[BuiltinSeed] = &[
 pub async fn handle(
     method: &Method,
     path: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     if path == "/af/compositions" && *method == Method::GET {
         let b1 = ctx.as_batch1();
@@ -485,7 +486,7 @@ pub async fn handle(
     }
 
     if path == "/af/compositions/check" && *method == Method::POST {
-        let body = match parse_json_body(ctx.body, ctx) {
+        let body = match parse_json_body_opts(ctx.body, ctx.csp_host, ctx.skip_csp) {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
@@ -493,7 +494,7 @@ pub async fn handle(
     }
 
     if path == "/af/compositions/resolve-models" && *method == Method::POST {
-        let body = match parse_json_body(ctx.body, ctx) {
+        let body = match parse_json_body_opts(ctx.body, ctx.csp_host, ctx.skip_csp) {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
@@ -536,7 +537,7 @@ pub async fn handle(
                 Some(handle_get(project_id, id, ctx).await)
             }
             Method::PUT => {
-                let body = match parse_json_body(ctx.body, ctx) {
+                let body = match parse_json_body_opts(ctx.body, ctx.csp_host, ctx.skip_csp) {
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
@@ -590,14 +591,14 @@ fn comp_error(
     status: StatusCode,
     code: &str,
     message: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Response<Full<Bytes>> {
     json_error_opts(status, code, message, ctx.csp_host, ctx.skip_csp)
 }
 
 pub(super) async fn resolve_project_root(
     raw_project_id: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Result<(String, PathBuf), Response<Full<Bytes>>> {
     let project_id = raw_project_id.trim();
     if !is_valid_project_id(project_id) {
@@ -610,7 +611,7 @@ pub(super) async fn resolve_project_root(
     }
     find_project(ctx.db, ctx.data_dir, project_id)
         .await
-        .map_err(|err| crate::routes_batch1::db_error_response(err, &ctx.as_batch1()))
+        .map_err(|err| crate::batch1_context::db_error_response(err, &ctx.as_batch1()))
 }
 
 pub(crate) async fn find_project(
@@ -1459,7 +1460,7 @@ pub(crate) async fn find_item(
     }
 }
 
-async fn handle_list(project_id: &str, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+async fn handle_list(project_id: &str, ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
     let (pid, real_root) = match resolve_project_root(project_id, ctx).await {
         Ok(pair) => pair,
         Err(resp) => return resp,
@@ -1486,7 +1487,7 @@ async fn handle_list(project_id: &str, ctx: &Batch2Context<'_>) -> Response<Full
     )
 }
 
-async fn handle_get(project_id: &str, id: &str, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+async fn handle_get(project_id: &str, id: &str, ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
     if !is_valid_composition_slug(id) {
         return comp_error(
             StatusCode::BAD_REQUEST,
@@ -1618,7 +1619,7 @@ async fn check_yaml_via_temp_file(
     check_res
 }
 
-async fn handle_check(body: &Value, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+async fn handle_check(body: &Value, ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
     let Some(project_raw) = body.get("project").and_then(Value::as_str) else {
         return comp_error(
             StatusCode::BAD_REQUEST,
@@ -1648,7 +1649,7 @@ async fn handle_check(body: &Value, ctx: &Batch2Context<'_>) -> Response<Full<By
     }
 }
 
-async fn handle_put(id: &str, body: &Value, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+async fn handle_put(id: &str, body: &Value, ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
     if is_builtin_id(id) {
         return comp_error(
             StatusCode::FORBIDDEN,
@@ -1901,7 +1902,7 @@ async fn handle_put(id: &str, body: &Value, ctx: &Batch2Context<'_>) -> Response
 async fn handle_delete(
     project_id: &str,
     id: &str,
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
 ) -> Response<Full<Bytes>> {
     if is_builtin_id(id) {
         return comp_error(
@@ -2007,7 +2008,7 @@ struct CompositionUpdatedEvent<'a> {
 }
 
 async fn emit_composition_updated_event(
-    ctx: &Batch2Context<'_>,
+    ctx: &AfHttpContext<'_>,
     event: &CompositionUpdatedEvent<'_>,
 ) {
     let payload = json!({
@@ -2023,7 +2024,7 @@ async fn emit_composition_updated_event(
     .await;
 }
 
-fn handle_resolve_models(body: &Value, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+fn handle_resolve_models(body: &Value, ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
     let flow_key = body
         .get("flowKey")
         .and_then(Value::as_str)

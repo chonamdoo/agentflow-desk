@@ -1096,7 +1096,7 @@ impl DeskDb {
                 {
                     return Err(DbError::Conflict {
                         code: "estop_epoch_changed",
-                        message: "Desk was stopped after this send was approved".to_string(),
+                        message: "Nara was stopped after this send was approved".to_string(),
                     });
                 }
                 let row = tx

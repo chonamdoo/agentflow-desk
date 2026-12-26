@@ -691,6 +691,8 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 - **줄 선 말 (`#2828`).** 답변 중에 보낸 말은 줄을 서고 앞 턴이 끝나면 차례로 나간다. `POST /api/sessions/:id/queue/:messageId/send-now`는 도는 턴을 멈추고 고른 말을 다음 턴으로 보낸다. 나머지 말은 순서를 지킨다. 어느 프로바이더든 같다(`capabilities.steer`를 보지 않는다). 도는 턴이 없어도 고른 말을 보낸다. 이미 나갔거나 지운 말은 `409 already_sent`다. 그 턴의 권한은 보낸 쪽과 누른 쪽 가운데 좁은 쪽이다. 소유자는 모든 말을 고치고(`PATCH`) 지우고(`DELETE`) 지금 보낼 수 있다. `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 말을 지우고 지금 보낼 수 있다(§7.6). 내용은 소유자만 고친다. 휴대폰의 고치기, 홈 대화와 `af` 작업에 줄 선 말, 봇이나 서버가 넣은 말, 보낸 쪽이 적히지 않은 말은 `403 owner_required`, 다른 프로젝트는 없는 대화와 같은 `404 session_not_found`, `mobile:readonly`는 `403 forbidden`이고 모두 쓰기 0이다.
 
+- **저절로 나가는 줄 선 말의 권한 (`#3409`).** 저절로 나가는 줄 선 말은 그 말의 대기 권한 기록으로만 돈다. 기록이 없으면(멈추기·긴급 정지·정책 중단 등으로 지워진 뒤) 따로 남긴 보낸 사람 기록을 쓰지 않고 가장 좁은 권한으로 돈다(`ElevationGrant::Absent`, 지켜보는 사람 없음). 승인을 묻는 대화에서도 승인 요청 없이 거절될 수 있다. `지금 보내기`는 보낸 쪽과 누른 쪽 가운데 좁은 쪽 권한으로 돈다.
+
 ---
 
 ### 7.5 같은 동작 — "Codex 앱과 Codex CLI처럼" (요구 2의 정의)
@@ -852,6 +854,8 @@ card_state(req, run):
 §26.1의 봇 워크플로 조건식 오류는 Desk DB/HTTP 실행 기록에만 적용한다. 정의 검증 실패는 HTTP `400 invalid_workflow_definition`으로 거절하고 실행이나 인계 소비를 진행하지 않는다. 실행 중 `check`의 거짓 결과는 `E_WORKFLOW_CHECK_FAILED`다. 실행 중 조건식 입력 오류(`PredicateError`)는 `E_WORKFLOW_PREDICATE_INVALID`, `E_WORKFLOW_PREDICATE_STATE_MISSING`, `E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER`로 구분해 해당 단계와 실행을 `failed`/`FAILED`로 기록한다. 기존 CLI 종료 코드는 유지한다.
 
 장애 `link`·`merge`·`reassign`·`tracking`은 필요한 값이 없으면 `400 invalid_request`로 거절하고 아무것도 바꾸지 않는다. `tracking`에서 `assigned`의 `false`와, `coreTrack`·`deskTrack`·트랙 안 `issueRef`·`independentReview`의 `reviewer`·`reviewedSha`의 `null`은 지우는 값으로 받는다. 그 밖의 칸의 `null`은 바꿀 값으로 치지 않는다. 지우기도 기존 기록 보호와 리뷰 판정 검사를 통과해야 한다. 병합된 트랙을 통째로 지우면 `409 immutable_merge_history`(트랙 안 `issueRef`의 `null`은 병합 뒤에도 받는다), 판정에 필요한 리뷰어나 SHA를 비우면 `400 reviewer_required`·`400 review_sha_required`로 거절한다.
+
+`POST /api/prs/:id/merge`는 본문에 비어 있지 않은 `sha` 또는 `headSha`를 필수로 요구한다(둘 다 주면 대소문자를 구분하지 않고 일치해야 한다). 형식 오류·비문자열·불일치는 `400 invalid_request`다. 프로젝트 범위·권한과 PR 조회를 통과한 뒤 두 값이 모두 없거나 `null`·빈 문자열·공백이면 `gh`를 호출하지 않고 `400 missing_head_sha`로 거절한다. 실시간 PR head SHA가 다르면 `409 head_sha_mismatch`, PR이 열려 있지 않으면 `409 github_merge_conflict`다. 병합 실행 시에는 검증된 SHA를 `--match-head-commit`으로 그대로 전달한다.
 
 ---
 
@@ -2329,7 +2333,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
   1. **초기화 시각 기록.** 한도로 실패한 턴의 `turns[].error`와 같은 턴의 `error` 항목은 `resetsAt`(RFC 3339 문자열 또는 `null`)을 싣고 DB에 저장한다. 값은 그 실패를 낸 한도의 초기화 시각이다. 모르면 `null`이고, 다른 한도 창의 시각으로 채우지 않는다. 이 항목이 없는 예전 기록은 모르는 것으로 본다.
   2. **이어 하기 상태.** `GET /api/sessions/:id`의 `session`은 `limitResume`을 싣는다. 값은 `null`이거나 `{ state, failedTurnId, resumeAt, reason }`이다. `state`는 `"scheduled"` 또는 `"not_scheduled"`이고, `resumeAt`은 `scheduled`일 때만 있다. `reason`은 `not_scheduled`일 때 `"setting_off"`, `"reset_unknown"`, `"attempts_exhausted"`, `"stopped"`, `"expired"`, `"account_changed"`, `"policy_denied"` 가운데 하나다. 마지막 턴이 한도로 실패한 턴이 아니면 `null`이다. 화면은 `scheduled`일 때만 저절로 이어서 한다고 말한다.
   3. **재기동 뒤 이어 하기.** 서버는 한도 재시도 예약을 DB에 저장하고, `normal`로 켜지면 되살린다. 보내기 직전에 `sessions.autoRetry`, 마지막 턴, 연속 실패 상한, 계정과 인증 세대, 정지 상태와 `estop_epoch`(`af`에 묶인 세션은 `estop_epoch` 비교 제외), `effective_policy`를 다시 확인하고, 최초 요청의 주체와 권한 범위를 넘지 않는다. 보낼 시각이 24시간 넘게 지난 예약은 보내지 않고 `expired`로 닫는다. `boot-hold`에서는 보내지 않는다.
-  4. **한 번만 보냄.** 예약을 지우는 것과 새 턴 접수는 한 쓰기 트랜잭션이다. 사람의 메시지 접수, 중단, 전체 정지는 같은 트랜잭션에서 예약을 지운다. 접수 뒤 서버가 꺼진 턴은 다시 보내지 않는다. 다른 계정·프로바이더·모델로 보내지 않는다.
+  4. **한 번만 보냄.** 예약을 지우는 것과 새 턴 접수는 한 쓰기 트랜잭션이다. 사람의 메시지 접수, 중단, 전체 정지는 같은 트랜잭션에서 예약을 지운다. 접수 뒤 서버가 꺼진 턴은 자동으로 다시 보내지 않는다. 사람이 누르는 이어 하기는 §30.9를 따른다. 다른 계정·프로바이더·모델로 보내지 않는다.
 - **직접 API 호출마다 판정과 고정 (`P1`, `P3`, `P20`, `#2418`).** 직접 API 턴 한 번이 여러 번의 HTTP 호출이면(최초 호출과 도구 결과를 보내는 모든 후속 호출 포함) 호출마다 시작 직전에 최신 입력(소유자, 고정 공식 HTTPS 호스트·리디렉션 0건·헤더 전용 인증, 계정 상태, `key_generation`, `binding_generation`, `estop_epoch`, E-stop 활성 여부)을 다시 읽어 `effective_policy`를 부르고, 허용 직후 실행 지점에서 봇 누적 정수 비용 예약을 수행한다(§26.6, §30.2 순서 9). 정지·프로바이더 끄기·런타임 표지·허용 목록·소유자 설정·예산이 바뀌어 거부가 되면 해당 호출의 HTTP 전송은 0건이며 턴을 그 거부 코드로 닫는다. 서버는 첫 호출에서 `binding_generation`·`runtime`·`model`·`account_id`·`key_generation`·`estop_epoch`·`rate_revision`을 그 턴과 예약 행에 고정하고, 후속 호출은 고정값 전부를 현재 값과 비교한다. 현재 선택이 설치형으로 바뀐 경우, 키 교체·폐기·동일 ID 재등록, 세대 증가, E-stop 발동 후 해제(`estop_epoch` 불일치)를 포함해 하나라도 다르면 새 선택이 정책을 통과해도 이어 가지 않고 도구 결과를 보내기 전에 턴을 `binding_changed`(409)로 닫고 사용자에게 다시 확인한다. 이미 전송한 호출의 확정 비용은 유지하고 결과 불명 호출은 `UNKNOWN_OUTCOME`으로 보존한다(§26.6).
 - **`af start`.** 정지 판정은 그대로 적용한다. 프로바이더·모델 판정은 Desk가 `--provider`, `--model`을 넘길 때 그 값에 적용하고, 넘기지 않으면 `af`의 pin이 정한다. Desk가 `af start`에 싣는 작업자 권한 인자는 프로젝트 권한(봇 위임은 봇 등급)과 `settings.autonomy.ownerCap` 중 작은 값으로 만든다. 사람이 직접 시작하지 않은 작업(PM, 봇 위임, 자동화)에는 `settings.autonomy.unattendedCap`도 함께 적용한다(§30.5). 결과가 `supervised` 이하이면 지금의 `supervised` 프로젝트와 똑같이 권한 인자 없이 시작하고, 시작을 거부하지 않는다. 설정을 읽지 못하면 권한 인자 없이 시작한다. 이미 시작한 작업의 인자는 바꾸지 않는다. 줄 서 있는 요청의 권한이 상한보다 높으면, 서버는 시작 직전에 그 요청을 `af abort --request`로 취소하고 낮춘 인자와 새 `request_id`로 다시 적는다. 그 사이 서버가 꺼지면 요청은 취소된 채 남고 사람이 다시 시작한다. 그 밖의 권한 결과는 `af`에 넘기지 않는다(코딩 run 안의 권한은 §4). `af status`, `af abort`, `af hold`와 보드의 `actions[].argv`(§7.2)는 실행 지점이 아니며 정지 중에도 그대로 부른다.
 
@@ -2428,6 +2432,25 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **권한 승격은 거부가 아니다.** 부모 상한을 넘는 권한 요청은 순서 2a에서 거부하지 않고 순서 8(§30.5)에서 부모 실행의 유효 권한 이하로 좁힌다(`P25`). `permission_escalation_denied`는 (3)의 다른 부모 소유자 위반에만 쓴다.
 - **계약을 지키는 제공자.** 네 조건이 모두 성립하지 않으면 결과는 순서 2a가 없을 때와 같다(`P25`). 프로바이더·모델만 바꿔 같은 요청을 다시 보내면 허용·거부와 부작용 수는 각 제공자의 계약과 이 표만으로 정해진다.
 - **부작용.** 거부는 프로바이더 프로세스 0개로 닫는다. 동기 요청의 거부는 턴 레코드를 만들기 전에 돌려준다. 이미 접수된 턴(큐 소진·재시도·재개)의 거부는 그 턴의 종결 사유에 같은 코드를 남기고 재시도 불가로 표시한다. 거부된 대화 턴은 예약된 한도 재시도를 취소하지 않는다.
+
+### 30.9 서버가 꺼져 끊긴 대화 이어 하기 (#3210)
+
+- **① 기록.** 서버를 켤 때 `running`·`starting` 턴을 `interrupted`로 바꾸며, `turns.error`가 비었으면 `{"code":"server_restarted","message":…}`를 저장한다. 새 열은 없다. 사용자 중단과 한도 정지에는 붙이지 않는다. 옛 기록은 소급하지 않는다.
+- **② 목록.** `GET /api/sessions/resumable`은 기존 보관·역할·프로젝트 조건에 더해, 실행 중 턴이 없고 `queued`가 아닌 최근 턴이 `server_restarted`인 대화를 한 번 싣는다. 이때 `status`와 `reason`은 `interrupted`다. 이어 하기 접수, 새 턴 시작, 보관이면 빠진다. 시작하지 않고 지운 대기 말은 최근 턴으로 치지 않는다.
+- **③ 겹침.** 대기 말이 먼저다(원문 그대로, 안내 없음). 한도 예약(§30.1)은 `failed` 턴에만 있다. 완료 검사(§51.3)는 기동 복구가 연쇄를 먼저 닫고, 이어 하기는 다시 열지 않는다.
+- **④ 글.** 대기 말이 없으면 이어 하기는 아래 글을 보낸다. 첨부는 지금처럼 보낸다.
+
+  ```text
+  The server stopped before the previous turn finished. Some of the work may already be done. Check the files and current state first, then continue without repeating completed work.
+
+  Last request:
+  <마지막 사용자 글>
+  ```
+
+  마지막 사용자 글은 그 대화가 마지막으로 접수한 글이다(사람, PM이 넘긴 말, 자동화 모두). 취소된 글, 서버가 꺼질 때 기다리다가 시작하지 않고 버려진 말, 한도 재시도 안내는 건너뛴다. 그런 글이 없으면 `Last request:`를 뺀다.
+- **⑤ 권한.** 보낸 사람 확인 → 권한 좁히기 → 정책 재판정을 그대로 쓴다. 마지막 접수 글을 건너뛰고 앞 글을 쓰면 두 보낸 사람의 권한 중 좁은 쪽을 쓴다. 자동으로 시작하지 않는다.
+- **⑥ 끄기.** `AFDESK_B_OFF=1`이면 ②·④를 끈다(이 절 이전 동작). ①은 남는다.
+- **⑦ 떼기.** 모든 CLI가 첫 턴 중 끊겨도 한 일을 스스로 알려 주면 ④를 지운다(실측은 소유자 승인 필요).
 
 ## 31. 프로바이더 깨진 설치와 남은 shim 진단 (`GET /api/setup/status`, #727)
 
@@ -4019,7 +4042,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - `stoppedBy`: `reason`이 `"stopped"`일 때만 §51.3 표의 값(`"user_message"` | `"cancel"` | `"estop"` | `"project_paused"` | `"provider_disabled"` | `"usage_limit"` | `"policy_denied"` | `"approval_changed"` | `"feature_disabled"`), 그 밖에는 `null`.
 - `stopDetail`: `reason`이 `"stopped"`, `"retry_unavailable"`, `"interrupted"`일 때의 세부 사유(예: `"model_not_allowed"`, `"protected_path"`, `"unattended_write_unavailable"`, `"auto_retry_off"`, `"queued_turn_missing"`, `"check_group_unverified"`), 또는 열려 있는 연쇄가 §51.3 규칙 C로 미확인 생존 그룹 때문에 대기 중일 때 `"check_group_unverified"`, 그 밖에는 `null`.
 - `maxReturns`: 이 대화의 상한이다(1–3, §51.4.1). 진행 중에 상한을 낮춰 이미 돌려준 횟수보다 작아지면 `returnedCount`와 같은 값을 보낸다.
-- `autoTurnIds`: 이 연쇄의 자동 턴이다(`completion_check_chains.auto_turn_ids_json`에 저장). 자동 턴의 사용량은 기존 `usage_ledger` 표에 새 열을 더하지 않고 기존 `turn_kind` 열(`server-rs/crates/af-desk-db/migrations/20261204090000_usage_cache_metrics/migration.sql:1`, `server-rs/crates/af-desk-db/src/write_usage.rs:109`·`:612-613`·`:646`·`:666`·`:694`; `server-rs/crates/af-desk-db/src/read.rs:2462`)에 `"completion_check"`를 기록해 따로 합산한다(`usage_ledger`에는 `origin` 열이 없고, 현재 `server-rs/crates/af-desk-server/src/session_runner.rs:6639`는 `turn_kind: None`을 넘긴다). 이 값은 비용 분리 표시 전용이며 `usage_ledger.initiator_kind`(§26.7)나 `effective_policy` 판정 입력을 바꾸지 않는다.
+- `autoTurnIds`: 이 연쇄의 자동 턴이다(`completion_check_chains.auto_turn_ids_json`에 저장). 자동 턴의 사용량은 기존 `usage_ledger` 표에 새 열을 더하지 않고 기존 `turn_kind` 열(`server-rs/crates/af-desk-db/migrations/20261204090000_usage_cache_metrics/migration.sql:1`, `server-rs/crates/af-desk-db-usage/src/write_usage.rs:110`·`:620-621`·`:656`·`:676`·`:704`; `server-rs/crates/af-desk-db/src/read.rs:2462`)에 `"completion_check"`를 기록해 따로 합산한다(`usage_ledger`에는 `origin` 열이 없고, 현재 `server-rs/crates/af-desk-server/src/session_runner.rs:6639`는 `turn_kind: None`을 넘긴다). 이 값은 비용 분리 표시 전용이며 `usage_ledger.initiator_kind`(§26.7)나 `effective_policy` 판정 입력을 바꾸지 않는다.
 - **자동 턴 사용량 조회.** `GET /api/usage/sessions/:sessionId`의 응답에 선택 필드 `completionChecks`를 더한다. 이 대화에서 시작한 자동 턴이 없으면 필드가 없다. 조회 기간(`from`, `to`)을 그대로 따른다. `totals`의 모양은 응답의 최상위 `totals`와 같고, 최상위 합계는 지금처럼 자동 턴도 포함한다.
 
 ```json
@@ -4581,6 +4604,9 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - 응답과 이벤트의 견본은 `design/fixtures/pm-work-tasks/responses.json` 하나다. 서버 시험은 실제 응답이 이 파일과 같은지 본다. Mac, 웹, Android, iOS의 시험은 같은 파일을 읽는다.
 
 - 순서는 계획을 낸 순서, 그 안에서는 항목 순서다. 다시 시작한 작업은 마지막 시도만 보인다. 거절된 계획은 빼고, 승인을 기다리는 계획은 `not_started`로 넣는다.
+- **지난 시도.** 작업 하나를 읽는 응답은 `attempts`를 더한다: `[{"attempt":1,"sessionId":"<작업 세션 또는 null>","status","reason","startedAt","endedAt"}]`. 마지막 시도를 뺀 앞 시도를 오래된 것부터 싣고, 없으면 `[]`이다. 목록 응답과 `revision`은 바뀌지 않는다.
+- 앞 시도의 대화는 읽기만 한다. 새 말, 답, 멈춤, 이어 가기를 받지 않는다. 지우거나 보관한 대화의 `sessionId`는 `null`이다. 허용 프로젝트 검사는 작업과 같다.
+- 필드가 없는 예전 서버에서는 화면이 `지난 시도`를 보이지 않는다.
 - `activity`는 200자 이하의 비밀을 가린 한 줄이다. 없으면 `null`이다. `changedFiles`는 세지 못하면 `null`이고 `0`으로 보이지 않는다. `todo`는 에이전트가 할 일 목록을 낸 적이 없으면 `null`이다.
 - `elapsedMs`는 `startedAt`부터 `endedAt` 또는 응답 시각까지다. `revision`은 `elapsedMs`를 뺀 내용의 지문이다.
 - `pm.answerCount`는 부모 대화의 PM 답 수다. 화면은 마지막으로 본 수와의 차이를 `PM 대화` 줄에 보인다.
@@ -4614,7 +4640,92 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ---
 
+## 56. 턴 중단 사유 구분 (`turns.stop_reason`, `#39`)
+
+- `turns.status = 'interrupted'`는 그대로 유지한다. 기존 상태 전이와 중단 모델(`design/model/src/bin/abort_model.rs`)은 바꾸지 않는다.
+- 추가 이관(`20261226090000_turn_stop_reason`)으로 `turns` 표에 nullable `stop_reason TEXT` 열을 더한다. 기존 행과 비-중단 행은 `NULL`이며 직렬화·역직렬화에서 `null`/생략으로 호환된다.
+- 중단 사유 값은 다음과 같다.
+  - `"user_stop"`: 소유자의 `stop`/`interrupt` 요청 또는 대기 턴 삭제.
+  - `"server_restart"`: 서버 부팅 시 고아 `running`/`starting` 턴 복구(`repair_orphaned_running_turns_on_conn`).
+  - `"policy_stop"`: 호스트가 정책 중지·estop 사유(`reason`)로 턴을 중단한 경우.
+  - `"system_interrupted"`: 세션 보관, 압축, 새 턴 교체, 사유 없는 호스트 중단 등 그 밖의 중단 경로.
+- `TurnRecord`와 `GET /api/sessions/:id`의 턴 객체, `agent.turn.completed`/`agent.turn.cancelled`(`turn.interrupted`) 이벤트의 최상위와 `turn` 객체에 camelCase `stopReason`을 싣는다.
+- `app/packages/contracts`의 `Turn`, `TurnCompletedEvent`, `TurnInterruptedEvent`는 `stopReason: z.string().nullable().optional()`로 하위 호환을 유지한다.
+
+---
+
+## 57. 호스트 자원 부족 알림과 실행 중인 로컬 서버 (`hostResources`·`servers`, `#45-be`)
+
+- 기준 시안은 `docs/design/nara/README.md`와 `docs/design/nara/host.js`다. 네 앱은 서버가 보낸 값만 그리고 주소를 직접 조합하지 않는다.
+- `GET /api/host/status` 응답(`HostStatusResponse`)에 선택 필드 `hostResources`와 `servers`를 더한다. 두 필드는 `Option`이며 값이 없으면 JSON에서 생략해 기존 응답과 하위 호환을 유지한다.
+- `hostResources`(`HostResourcesSnapshot`):
+  - `hostName: string | null`: OS 호스트 이름(macOS `scutil --get ComputerName` 캐시, 실패 시 `hostname`; Linux `/proc/sys/kernel/hostname`, 실패 시 `hostname`).
+  - `cpuCores: number`: 논리 CPU 수(`available_parallelism`).
+  - `loadAvg1m: number | null`: 1분 load average.
+  - `cpuBusyRatio: number | null`: `(loadAvg1m / cpuCores)`를 `0.0..=1.0`으로 자른 값.
+  - `overloaded: boolean`: `cpuBusyRatio >= 0.85 || loadAvg1m >= cpuCores`.
+  - `pressureKind: "cpu" | "memory" | "disk" | null`: 결정적 우선순위는 `cpu`(`overloaded`) > `memory`(`memoryUsedBytes / memoryTotalBytes >= 0.90`) > `disk`(`diskLow`) > `null`.
+  - `memoryTotalBytes: number | null`, `memoryUsedBytes: number | null`.
+  - `diskTotalBytes: number | null`, `diskFreeBytes: number | null`: `diskFreeBytes`는 서버 `DiskGuard` 값을 재사용한다(테스트 override 포함).
+  - `diskLow: boolean`: `diskFreeBytes < MIN_FREE_DISK_BYTES`(2 GiB).
+  - `waitingTasksCount: number`: 현재 서버에 대기(`turns.status = 'queued'`, 미보관 세션) 중인 턴 수.
+  - `sampledAt: string`: RFC 3339 표본 시각.
+- `servers`(`HostLocalServer[]`):
+  - `{ port, host, url, label, source: "project" | "agent" | "host", projectId? }`.
+  - 서버 자체 리스닝 포트는 제외하고, 4초 TTL 캐시와 `spawn_blocking`으로 가볍게 수집한다.
+  - `source` 분류: `"project"`는 등록된 프로젝트 경로와 프로세스 `cwd`를 최장 경계 일치로 먼저 대조하고 `cwd`가 없을 때만 명령줄 인자 경로 토큰 경계 일치로 판별한다(`projectId` 포함, 파일 경로 미노출). 알려진 에이전트·빌드 도우미(`sccache` 등)면 `"agent"`, 그 밖의 로컬 개발·DB 서버는 `"host"`.
+  - 정렬: `source` 순위(`project` → `agent` → `host`) 다음 오름차순 `port`.
+  - `host`는 `"localhost"`, `url`은 `"http://localhost:{port}"`.
+- **표본 시각(`sampledAt`)과 연결 끊김**: `sampledAt`은 정보성 RFC 3339 표본 시각이다. `docs/design/nara/README.md` 기준에 따라 클라이언트는 서버와 연결이 끊기거나 오프라인일 때 자원 부족 알림을 숨긴다(연결이 유지되는 동안 `sampledAt` 경과만으로 알림을 자동 숨기지 않는다).
+- **실시간 이벤트**: `host.resources.changed`는 비영속(ephemeral) WebSocket 도메인 이벤트이며 페이로드는 `{ hostResources, servers? }`(`HostResourcesChangedPayload`)다. `servers`는 선택 필드이며 `pressureKind`, `overloaded`, `diskLow`, `waitingTasksCount`, `servers` 가운데 하나라도 실제로 바뀔 때만 발행해 동일 페이로드 반복 전송을 막는다. 일시적인 포트 스캔 실패 시 직전 정상 `servers`가 있으면 압박 상태가 바뀔 때만 이를 유지해 발행한다. 직전 정상 표본이 없을 때 초기 유휴 상태(`pressureKind == null`, `!overloaded`, `!diskLow`, `waitingTasksCount == 0`)면 빈 `servers: []` 이벤트를 발행하지 않고, 압박 상태가 활성 상태이거나 바뀌면 `servers` 필드를 생략(JSON 미포함)해 압박 알림만 발행한다.
+- **인증 및 모바일 프로젝트 스코프 필터**:
+  - 비인증 호출자: 라이브 HTTP `GET /api/host/status`는 기존과 동일하게 `401`을 반환하며, 어떤 비인증 경로에서도 `hostResources`와 `servers`를 생략한다(호스트·프로세스 정보 노출 0건).
+  - 인증된 소유자·데스크톱·웹·무제한 호출자: 전체 `hostResources`와 모든 `servers`를 받는다.
+  - 프로젝트 제한 모바일 토큰: 비민감 `hostResources`와 **`source == "project"`이면서 `projectId`가 허용 목록에 있는 서버만** 받는다. `agent`·`host` 서버, 파일 경로, 원본 프로세스 이름은 절대 포함하지 않는다.
+  - `host.resources.changed` WebSocket 브로드캐스트는 소켓별로 같은 모바일 프로젝트 스코프 필터를 적용한다. 페이로드에 `servers` 필드가 없으면 그대로 생략을 유지하고(빈 배열을 주입하지 않음), 배열이 있을 때만 허용된 프로젝트 서버만 남긴다.
+
+---
+
+## 58. 실행 가능 파일 표시 메타 (`isExecutable`, `#46-exec`)
+
+- 기준 시안은 `docs/design/nara/README.md`의 "턴 요약과 만든 파일"이다. 실행할 수 있는 파일은 눌러도 바로 열거나 실행하지 않고 알럿으로 이유를 보여 주며, 컴퓨터는 `Finder에서 보기`, 휴대폰은 `내용 보기`를 제공한다.
+- 판정 함수는 `af-protocol::file_guard` 한 곳에 둔다(`EXECUTABLE_EXTENSIONS`, `is_executable_name_and_mode`, `is_executable_file`).
+- **확장자·번들 검사(OS 무관, 대소문자 무시, 파일이 없거나 심볼릭 링크가 막혀도 항상 수행)**:
+  - `.sh`, `.command`, `.app`, `.bash`, `.zsh`, `.csh`, `.ksh`, `.fish`, `.tool`, `.pkg`, `.dmg`, `.mpkg`, `.action`, `.workflow`, `.terminal`, `.scpt`, `.jar`, `.exe`, `.bat`, `.cmd`, `.com`, `.msi`, `.ps1`, `.vbs`, `.scr`, `.appimage`, `.run`, `.bin`, `.deb`, `.rpm`.
+  - 경로 구성 요소 중 어느 하나라도 `.app`으로 끝나면(예: `Foo.app/Contents/MacOS/Foo`) 실행 가능으로 본다.
+- **OS 실행 권한 비트 검사(Unix, containment·비추적 `symlink_metadata`)**:
+  - 안전한 containment 검사를 통과한 `resolved_disk_path`가 있고 `symlink_metadata`로 일반 파일(`is_file() == true`)임이 확인될 때만 `(mode & 0o111) != 0`을 검사한다.
+  - 디렉터리는 `.app` 번들이 아니면 항상 `false`로 본다. `stat` 실패는 요청을 실패시키지 않고 확장자 검사 결과로 폴백하며, containment 밖 심볼릭 링크는 따라가지 않는다.
+- **HTTP 응답(하위 호환 추가 필드 `isExecutable: boolean`)**:
+  - `GET /api/artifacts`, `GET /api/artifacts/:id/meta`: 기존 `ArtifactRecord` 필드를 유지하고 `isExecutable`을 추가한다(`artifact.name`·`artifact.path` 및 안전한 `data_dir` containment 경로 기준).
+  - `GET /api/files`: `exists` 여부와 관계없이 `isExecutable`을 추가한다. 기존 `403 forbidden_file`·`400 invalid_path` 응답은 바꾸지 않는다.
+  - `GET /api/sessions/:id/files/content`: `isExecutable`을 추가한다.
+  - `GET /api/sessions/:id/files`, `GET /api/projects/:id/files`: 각 항목(`FolderFileEntry` / `SessionFileEntry`)에 `isExecutable`을 추가한다. 일반 파일은 이미 조회한 `metadata()`의 Unix `+x` 비트를 재사용하고, 디렉터리와 심볼릭 링크는 추가 `stat` 없이 이름·번들 검사만 수행한다.
+- `app/packages/contracts`의 `Artifact`, `FileContent`, `SessionFileEntry`, `SessionFileContent`는 `isExecutable: z.boolean().optional()`로 하위 호환을 유지한다.
+
+---
+
 ## 변경 기록
+
+### 2026-12-26 · #46-exec 실행 가능 파일 표시 메타 (`isExecutable`)
+
+`docs/design/nara/README.md` 기준에 맞춰 `§58`을 신설했다. `af-protocol`의 `file_guard`에 단일 판정 함수(`is_executable_name_and_mode`, `is_executable_file`)를 두고 `GET /api/artifacts`, `GET /api/artifacts/:id/meta`, `GET /api/files`, `GET /api/sessions/:id/files`, `GET /api/projects/:id/files`, `GET /api/sessions/:id/files/content` 응답에 하위 호환 `isExecutable: boolean` 필드를 더했다. `app/packages/contracts`의 `Artifact`, `FileContent`, `SessionFileEntry`, `SessionFileContent`에는 선택 필드 `isExecutable?: boolean`을 추가했다. DB 스키마와 `Cargo.toml`·`Cargo.lock`은 바꾸지 않는다.
+
+### 2026-12-26 · #45-be 호스트 자원 부족 알림과 실행 중인 로컬 서버 (`hostResources`·`servers`)
+
+`docs/design/nara/README.md`·`host.js` 기준에 맞춰 `§57`을 신설했다. `GET /api/host/status`에 하위 호환 선택 필드 `hostResources`·`servers`를 추가하고, 변경 시에만 발행하는 `host.resources.changed` 비영속 WebSocket 이벤트, 연결 끊김 시 숨김 규칙(`sampledAt`은 정보성 RFC 3339 표본 시각), 비인증 생략 및 모바일 프로젝트 스코프 서버 필터(`source == "project"` && 허용 `projectId`)를 계약으로 고정했다. 영향 범위는 `af-protocol`, `desk-protocol`, `af-desk-server`, `af-desk-tools`, `app/packages/contracts`다.
+
+### 2026-12-26 · #39 턴 중단 사유 구분 (`turns.stop_reason`)
+
+소유자 승인("전체다 하자")에 따라 `turns` 표에 nullable `stop_reason TEXT` 열(`20261226090000_turn_stop_reason`)을 더하고, `turns.status = 'interrupted'` 전이와 `abort_model`을 바꾸지 않은 채 `"user_stop"`, `"server_restart"`, `"policy_stop"`, `"system_interrupted"`를 기록·노출한다. `TurnRecord`, `GET /api/sessions/:id`, `agent.turn.completed`/`agent.turn.cancelled` 이벤트, `app/packages/contracts`의 `Turn`/`TurnCompletedEvent`/`TurnInterruptedEvent`에 선택적 `stopReason` 필드를 더했다. 적용 대상은 `af-desk-db`, `af-desk-server`, `app/packages/contracts`다.
+
+### 2026-12-26 · #38 PR 병합 시 `sha`/`headSha` 필수화
+
+`§11`에 `POST /api/prs/:id/merge`의 `sha`/`headSha` 필수 계약을 추가했다. 프로젝트 권한·PR 조회 뒤 두 값이 모두 없거나 `null`·빈 문자열·공백이면 `gh`를 호출하지 않고 `400 missing_head_sha`로 거절한다. 권한 없는 호출자의 `403 project_forbidden`, 불일치·형식 오류의 `400 invalid_request`, 오래된 head SHA의 `409 head_sha_mismatch`는 유지한다. 소유자 승인("전체다 하자")을 받았다. 영향 범위는 `af-desk-server`, `app/packages/contracts`, `app/apps/web`이다.
+
+### 2026-12-25 · #3409 저절로 나가는 줄 선 말의 권한 (§7.4)
+
+§7.4에 저절로 나가는 줄 선 말의 권한 항목을 더했다. 까닭: `#671`에서 정한 규칙(`§30.5`: 출처를 모르는 턴은 가장 좁은 값(`Absent`·무인)으로 판정한다)이 줄 선 말에도 적용되는데 §7.4에는 적혀 있지 않았다. 코드와 동작은 바꾸지 않았다. 닿는 패키지는 `af-desk-server`다.
 
 ### 2026-12-25 · #2714 스킬 화면에서 켜기 (§26.2)
 

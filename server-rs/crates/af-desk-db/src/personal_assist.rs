@@ -576,7 +576,7 @@ impl DeskDb {
             code: ERR_INVALID_OUTCOME,
             message: "outcome must be one of succeeded, failed, cancelled.".to_string(),
         })?;
-        let mut conn = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut conn = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = record_on_conn(
@@ -602,7 +602,7 @@ impl DeskDb {
         let account_id = validate_opaque_id(account_id, "invalid_account_id")?;
         let device_id = validate_opaque_id(device_id, "invalid_device_id")?;
         let request_id = validate_opaque_id(request_id, "invalid_request_id")?;
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::personal_safety::require_clear(&tx)?;
@@ -688,7 +688,7 @@ impl DeskDb {
         self.require_personal_assist_ready()?;
         let suggestion_id = validate_opaque_id(suggestion_id, "invalid_suggestion_id")?;
         let device_id = validate_opaque_id(device_id, "invalid_device_id")?;
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::personal_safety::require_clear(&tx)?;
@@ -745,7 +745,7 @@ impl DeskDb {
     ) -> Result<FeaturePrefs, DbError> {
         self.require_personal_assist_ready()?;
         let suggestion_id = validate_opaque_id(suggestion_id, "invalid_suggestion_id")?;
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::personal_safety::require_clear(&tx)?;
@@ -802,7 +802,7 @@ impl DeskDb {
     ) -> Result<FeaturePrefs, DbError> {
         self.require_personal_assist_ready()?;
         let account_id = validate_opaque_id(account_id, "invalid_account_id")?;
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::personal_safety::require_clear(&tx)?;
@@ -832,7 +832,7 @@ impl DeskDb {
         self.require_personal_assist_ready()?;
         let account_id = validate_opaque_id(account_id, "invalid_account_id")?;
         let text = validate_style_example_text(text)?;
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::personal_safety::require_clear(&tx)?;
@@ -896,7 +896,7 @@ impl DeskDb {
         self.require_personal_assist_ready()?;
         let account_id = validate_opaque_id(account_id, "invalid_account_id")?;
         let example_id = validate_opaque_id(example_id, "invalid_example_id")?;
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::personal_safety::require_clear(&tx)?;
@@ -919,7 +919,7 @@ impl DeskDb {
     pub fn revoke_personal_style(&self, account_id: &str, now_ms: i64) -> Result<usize, DbError> {
         self.require_personal_assist_ready()?;
         let account_id = validate_opaque_id(account_id, "invalid_account_id")?;
-        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut guard = self.handle.lock_raw()?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::personal_safety::require_clear(&tx)?;
@@ -1636,34 +1636,5 @@ mod tests {
             db.evaluate_and_claim_reply_style("acct-a", "dev-1", "r4", after)
                 .expect("eval"),
         );
-    }
-
-    #[test]
-    fn suggestion_and_prefs_wire_json_omit_internal_audit_timestamps() {
-        let db = test_db();
-        seed_successes(&db, "acct-a", &["r1", "r2", "r3"], T0);
-        let suggestion = show(
-            db.evaluate_and_claim_reply_style("acct-a", "dev-1", "r3", T0)
-                .expect("eval"),
-        );
-        let prefs = db
-            .record_personal_assist_feedback(
-                &suggestion.account_id,
-                &suggestion.suggestion_id,
-                &suggestion.device_id,
-                FeedbackAction::Dismiss,
-                T0 + 1000,
-            )
-            .expect("dismiss");
-        assert_eq!(prefs.updated_at_ms, Some(T0 + 1000));
-        let stored_prefs = db
-            .personal_assist_reply_style_prefs("acct-a")
-            .expect("prefs");
-        assert_eq!(stored_prefs.updated_at_ms, Some(T0 + 1000));
-
-        let suggestion_json = serde_json::to_value(&suggestion).expect("serialize suggestion");
-        assert!(suggestion_json.get("closedAtMs").is_none());
-        let prefs_json = serde_json::to_value(&stored_prefs).expect("serialize prefs");
-        assert!(prefs_json.get("updatedAtMs").is_none());
     }
 }

@@ -1,6 +1,6 @@
-# AgentFlow Desk GCP Compute Engine Deployment (`asia-northeast3` Seoul)
+# Nara GCP Compute Engine Deployment (`asia-northeast3` Seoul)
 
-Provisioning, VPC zero-ingress firewall, encrypted `/data` snapshot scheduling, RPO checks, and snapshot-to-disk restore scripts for running AgentFlow Desk on a single Ubuntu 24.04 Compute Engine VM in Seoul (`asia-northeast3`), reusing [`../provision.sh`](../provision.sh), [`../afdesk-hostctl`](../afdesk-hostctl), [`../systemd/`](../systemd/), and [`../firewall/nftables-afdesk.conf`](../firewall/nftables-afdesk.conf).
+Provisioning, VPC zero-ingress firewall, encrypted `/data` snapshot scheduling, RPO checks, and snapshot-to-disk restore scripts for running Nara on a single Ubuntu 24.04 Compute Engine VM in Seoul (`asia-northeast3`), reusing [`../provision.sh`](../provision.sh), [`../afdesk-hostctl`](../afdesk-hostctl), [`../systemd/`](../systemd/), and [`../firewall/nftables-afdesk.conf`](../firewall/nftables-afdesk.conf).
 
 Spec reference: [`design/SPEC/notes/cloud-desk-final.md`](../../../design/SPEC/notes/cloud-desk-final.md) (§3.3–3.6, §5.1–5.3, §6.3, §7.1–7.4, §11.2 BK-1, §11.3 EV-3).
 

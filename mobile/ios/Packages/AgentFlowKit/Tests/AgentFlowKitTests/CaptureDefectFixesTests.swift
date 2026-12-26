@@ -21,7 +21,7 @@ final class CaptureDefectFixesTests: XCTestCase {
         XCTAssertEqual(AgentFlowFont.monoSmall, Font.system(.caption, design: .monospaced, weight: .medium))
         XCTAssertEqual(AgentFlowFont.monoXxs, Font.system(.caption2, design: .monospaced, weight: .semibold))
         #else
-        XCTAssertEqual(AgentFlowTypeSize.hero, 34)
+        XCTAssertEqual(AgentFlowTypeSize.hero, 24)
         XCTAssertEqual(AgentFlowTypeSize.body, 16)
         XCTAssertEqual(AgentFlowTypeSize.ui, 15)
         XCTAssertEqual(AgentFlowTypeSize.xxs, 13)

@@ -180,7 +180,8 @@ const FORBIDDEN_APPROVAL_WORDS: [&str; 12] = [
     "자동 설치",
 ];
 
-const FORBIDDEN_TITLE_PHRASES: [&str; 2] = ["agentflow 검증 요약", "actiondescriptor"];
+const FORBIDDEN_TITLE_PHRASES: [&str; 3] =
+    ["nara 검증 요약", "agentflow 검증 요약", "actiondescriptor"];
 
 const FORBIDDEN_TRUST_FIELD_KEYS: [&str; 12] = [
     "surfacetrust",

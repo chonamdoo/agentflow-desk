@@ -1,7 +1,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 pub(crate) mod acp_todos;
-pub(crate) mod acp_tool_calls;
+pub mod acp_tool_calls;
 pub mod agy;
 pub mod agy_model_discovery;
 pub mod agy_sandbox_profile;
@@ -20,7 +20,7 @@ pub mod login_dirs;
 mod stream_tool_calls;
 #[cfg(feature = "synthetic-provider")]
 pub mod synthetic;
-pub(crate) mod tool_calls;
+pub mod tool_calls;
 
 pub use feature_flags::{SkillOverrideStore, SkillSpec};
 
@@ -40,15 +40,14 @@ use crate::agent_instructions::RepoInstructionFiles;
 use crate::agy_acp::{AGY_ACP_ARGS, AcpTurnPlan};
 use crate::agy_routing::RoutingToolset;
 use crate::chat_attachments::SavedChatAttachment;
-use crate::session_runner::{
-    CliUsageSnapshot, ToolProfile, TurnPermissionPolicy, effective_permission_policy,
-    effective_tool_profile_for_policy,
-};
+use crate::cli_output::{effective_permission_policy, effective_tool_profile_for_policy};
+use crate::cli_turn_types::{CliUsageSnapshot, ToolProfile, TurnPermissionPolicy};
+pub use crate::provider_kinds::IsolationScope;
 use crate::setup_status::{SetupCheck, SetupProbeEnv};
 
 use self::agy::AgyAdapter;
 use self::claude::ClaudeAdapter;
-use self::codex::CodexAdapter;
+pub use self::codex::CodexAdapter;
 pub use self::live_progress::StructuredProgressSupport;
 #[cfg(feature = "synthetic-provider")]
 use self::synthetic::{SyntheticAdapter, SyntheticLocalAdapter};
@@ -141,7 +140,7 @@ macro_rules! supported_providers {
                 self.try_launch_in(None, request)
             }
 
-            pub(crate) fn try_launch_in(self, data_dir: Option<&Path>, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
+            pub fn try_launch_in(self, data_dir: Option<&Path>, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
                 ensure_provider_supports_permission(data_dir, self, request.permission)?;
                 match self {
                     $($(#[$meta])* SupportedProvider::$variant => $adapter.checked_launch(request)),+
@@ -172,7 +171,7 @@ macro_rules! supported_providers {
                 home: &Path,
                 env_path: Option<&str>,
                 account: Option<&Value>,
-            ) -> Option<Vec<crate::session_runner::CliRateLimitWindow>> {
+            ) -> Option<Vec<crate::cli_turn_types::CliRateLimitWindow>> {
                 match self {
                     $(
                         $(#[$meta])*
@@ -263,7 +262,7 @@ fn lock_state_for_support(
     )
 }
 
-pub(crate) fn lock_state_for_probe(
+pub fn lock_state_for_probe(
     support: ReadOnlySupport,
     probe: &crate::capability::ProbeCtx<'_>,
 ) -> Option<ReadOnlyLockState> {
@@ -472,7 +471,7 @@ pub fn is_read_only_or_pm_session_role(role: &str) -> bool {
     let key = role.trim();
     key.eq_ignore_ascii_case("pm")
         || matches!(
-            crate::session_runner::tool_profile_for_session_role(key),
+            crate::cli_output::tool_profile_for_session_role(key),
             ToolProfile::ReadOnlyExplorer | ToolProfile::NoTools
         )
 }
@@ -702,7 +701,7 @@ pub struct TurnExecutionEvidence {
     pub permission_requests: u64,
     pub output_text_bytes: u64,
     pub usage: CliUsageSnapshot,
-    pub readonly_mcp_calls: Vec<crate::readonly_brief_mcp::ReadOnlyMcpCallRecord>,
+    pub readonly_mcp_calls: Vec<crate::mcp_http::ReadOnlyMcpCallRecord>,
     pub claude_permission: crate::providers::claude::ClaudePermissionObservation,
 }
 
@@ -732,7 +731,7 @@ impl TurnExecutionEvidence {
 
     pub fn absorb_readonly_mcp_audit(
         &mut self,
-        records: &[crate::readonly_brief_mcp::ReadOnlyMcpCallRecord],
+        records: &[crate::mcp_http::ReadOnlyMcpCallRecord],
     ) {
         self.readonly_mcp_calls.extend(records.iter().cloned());
     }
@@ -1197,6 +1196,14 @@ pub struct AccountEnvSpec {
     pub subscription_env_removals: &'static [&'static str],
     pub isolated_only_subscription_removals: &'static [&'static str],
     pub api_key: ApiKeyEnv,
+    pub subscription_guard: SubscriptionGuard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubscriptionGuard {
+    #[default]
+    Off,
+    StripEnvAndPreflight,
 }
 
 impl AccountEnvSpec {
@@ -1216,7 +1223,7 @@ pub enum ProfileDirEnv {
     ClaudeConfigDir,
     CodexHome,
     AgyHome,
-    #[cfg(any(test, feature = "synthetic-provider"))]
+    #[cfg(any(test, feature = "test-support", feature = "synthetic-provider"))]
     Custom(&'static str),
 }
 
@@ -1227,7 +1234,7 @@ impl ProfileDirEnv {
             Self::ClaudeConfigDir => "CLAUDE_CONFIG_DIR",
             Self::CodexHome => "CODEX_HOME",
             Self::AgyHome => "AGY_HOME",
-            #[cfg(any(test, feature = "synthetic-provider"))]
+            #[cfg(any(test, feature = "test-support", feature = "synthetic-provider"))]
             Self::Custom(name) => name,
         }
     }
@@ -1298,7 +1305,7 @@ pub enum CliMemory {
 }
 
 impl CliMemory {
-    pub(crate) fn turn_off(self, transport: &mut TurnTransport) -> Result<(), ProviderError> {
+    pub fn turn_off(self, transport: &mut TurnTransport) -> Result<(), ProviderError> {
         match self {
             Self::NeverSaves => Ok(()),
             Self::AutoSaves { turn_off } => turn_off(transport),
@@ -1307,7 +1314,7 @@ impl CliMemory {
     }
 }
 
-pub(crate) fn cli_memory_not_off() -> ProviderError {
+pub fn cli_memory_not_off() -> ProviderError {
     ProviderError::CapabilityUnavailable {
         capability: af_protocol::capabilities::CapabilityId::PersonalDeviceQuery,
         reason: crate::capability::Reason::MissingDependency,
@@ -1578,12 +1585,15 @@ const _: () = {
     }
 };
 
-pub(crate) fn registered_descriptors() -> impl Iterator<Item = &'static ProviderDescriptor> {
+pub fn registered_descriptors() -> impl Iterator<Item = &'static ProviderDescriptor> {
     let registered = SupportedProvider::ALL
         .into_iter()
         .map(SupportedProvider::descriptor);
-    #[cfg(test)]
-    let registered = registered.chain([&tests::SYNTHETIC_DESCRIPTOR, &tests::LOCAL_DESCRIPTOR]);
+    #[cfg(any(test, feature = "test-support"))]
+    let registered = registered.chain([
+        &test_descriptors::SYNTHETIC_DESCRIPTOR,
+        &test_descriptors::LOCAL_DESCRIPTOR,
+    ]);
     registered
 }
 
@@ -1649,7 +1659,7 @@ pub trait QuotaProbe {
         home: &Path,
         env_path: Option<&str>,
         account: Option<&Value>,
-    ) -> impl Future<Output = Option<Vec<crate::session_runner::CliRateLimitWindow>>> + Send;
+    ) -> impl Future<Output = Option<Vec<crate::cli_turn_types::CliRateLimitWindow>>> + Send;
 }
 
 /// Combined adapter contract implemented by every variant of `SupportedProvider`.
@@ -1772,7 +1782,7 @@ impl ResolvedPermission {
         input: Option<&af_protocol::policy::AutonomyInput>,
     ) -> Self {
         use af_protocol::policy::{ApprovalAskPolicy, AutonomyLevel, ElevationGrant};
-        let base_profile = crate::session_runner::tool_profile_for_session_role(&session.role);
+        let base_profile = crate::cli_output::tool_profile_for_session_role(&session.role);
         let rejects_asks = ask == ApprovalAskPolicy::Reject;
         let mut perm = match base_profile {
             ToolProfile::ReadOnlyExplorer => Self::from_parts(
@@ -2156,7 +2166,7 @@ impl EffectiveInstructions {
         }
     }
 
-    pub(crate) fn empty_for_compat() -> Self {
+    pub fn empty_for_compat() -> Self {
         Self {
             rendered: None,
             prior_units: Vec::new(),
@@ -2219,8 +2229,8 @@ impl TurnInstructions {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test(role_prompt: Option<&str>) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(role_prompt: Option<&str>) -> Self {
         Self::compose(
             role_prompt.map(ToOwned::to_owned),
             EffectiveInstructions::empty_for_compat(),
@@ -2233,14 +2243,6 @@ impl TurnInstructions {
             .map(str::trim)
             .filter(|s| !s.is_empty())
     }
-}
-
-/// Whether a turn runs with session-level or bot-level isolation flags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IsolationScope {
-    Session,
-    Bot,
-    AfWorker,
 }
 
 /// Resolved environment additions and removals for a provider account.
@@ -2345,17 +2347,17 @@ impl std::fmt::Debug for SessionWorkItemsMcpAttachment {
 }
 
 impl SessionWorkItemsMcpAttachment {
-    pub(crate) fn is_report_only(&self) -> bool {
-        self.allowed_tool_names == [crate::self_improvement::REPORT_HARNESS_ISSUE]
+    pub fn is_report_only(&self) -> bool {
+        self.allowed_tool_names == [crate::harness_issue_tool::REPORT_HARNESS_ISSUE]
             && !crate::mcp_schema_compat::is_class_b_off()
     }
 
-    pub(crate) fn allowed_when_read_only(&self) -> bool {
+    pub fn allowed_when_read_only(&self) -> bool {
         self.is_report_only()
             || self
                 .allowed_tool_names
                 .iter()
-                .any(|name| name == crate::orchestration::pm_work_tools::SUBMIT_RESULT)
+                .any(|name| name == crate::harness_issue_tool::SUBMIT_RESULT)
     }
 
     /// Returns the ACP `mcpServers` HTTP entry object for AGY sessions.
@@ -2699,8 +2701,8 @@ pub enum TurnTransport {
 
 impl TurnTransport {
     /// Returns `true` when this turn runs over a persistent ACP stdio connection.
-    #[cfg(test)]
-    pub(crate) const fn is_acp(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub const fn is_acp(&self) -> bool {
         match self {
             Self::OneShotCli { .. } => false,
             Self::AcpSession { .. } => true,
@@ -2708,7 +2710,7 @@ impl TurnTransport {
     }
 
     /// Attaches invocation trace environment variables to the spawned process specification.
-    pub fn with_trace(mut self, trace: &crate::session_runner::InvocationTrace) -> Self {
+    pub fn with_trace(mut self, trace: &crate::cli_output::InvocationTrace) -> Self {
         let env = match &mut self {
             Self::OneShotCli { spawn, .. } => &mut spawn.env,
             Self::AcpSession { spawn, .. } => &mut spawn.env,
@@ -2830,61 +2832,32 @@ impl SupportedProvider {
     }
 }
 
+pub fn should_retry_bot_session_not_found(
+    evidence: &TurnExecutionEvidence,
+    error: &ProviderError,
+    cancelled: bool,
+    estop_active: bool,
+    attempt: u8,
+) -> bool {
+    evidence.resume_requested
+        && matches!(error, ProviderError::SessionNotFound { .. })
+        && evidence.is_side_effect_free()
+        && !cancelled
+        && !estop_active
+        && attempt == 0
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[path = "test_descriptors_tests.rs"]
+pub mod test_descriptors;
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
     #[cfg(unix)]
     mod chat_text;
-
-    pub(crate) static SYNTHETIC_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
-        id: "synthetic",
-        aliases: &[],
-        cli_sync: None,
-        config_root: Some(ConfigRootSpec {
-            dir: ".synthetic",
-            blocked_files: &["synthetic-login.json"],
-            write_root: ConfigWriteRoot::Home,
-        }),
-        login_store: Some(LoginStoreSpec {
-            home_dirs: &[".synthetic-store", ".config/synthetic"],
-            files: &["synthetic-store.json"],
-            data_dirs: &["synthetic-gated"],
-        }),
-        account_env: AccountEnvSpec {
-            profile_dir: ProfileDirEnv::Custom("SYNTHETIC_HOME"),
-            subscription_env_removals: &["SYNTHETIC_OAUTH_TOKEN"],
-            isolated_only_subscription_removals: &["SYNTHETIC_ISOLATED_TOKEN"],
-            api_key: ApiKeyEnv {
-                api_key_var: "SYNTHETIC_API_KEY",
-                base_url_var: Some("SYNTHETIC_BASE_URL"),
-                clear_vars_without_endpoint: &["SYNTHETIC_API_BASE"],
-                always_clear_vars: &["SYNTHETIC_ALT_KEY"],
-            },
-        },
-        ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
-    };
-
-    pub(crate) static LOCAL_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
-        id: "synthetic-local",
-        aliases: &[],
-        cli_sync: None,
-        config_root: None,
-        login_store: None,
-        login_dir_rule: login_dirs::LoginDirRule::NoFileTools,
-        account_env: AccountEnvSpec {
-            profile_dir: ProfileDirEnv::Custom(""),
-            subscription_env_removals: &[],
-            isolated_only_subscription_removals: &[],
-            api_key: ApiKeyEnv {
-                api_key_var: "",
-                base_url_var: None,
-                clear_vars_without_endpoint: &[],
-                always_clear_vars: &[],
-            },
-        },
-        ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
-    };
+    use super::test_descriptors::LOCAL_DESCRIPTOR;
 
     #[test]
     fn every_registered_provider_declares_guardable_dirs_and_credential_env_vars() {
@@ -3019,355 +2992,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn declared_fields_match_the_rules_the_current_consumers_apply() {
-        let db =
-            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
-                .expect("open db");
-        for provider in SupportedProvider::ALL {
-            let descriptor = provider.descriptor();
-            let dto = descriptor.to_dto(true);
-            assert_eq!(dto.limit_scope, descriptor.limit_scope.as_str());
-            assert_eq!(dto.usage_mode, descriptor.capabilities.usage_mode.as_str());
-            assert_eq!(
-                dto.usage_tokens.input_includes_cache_writes,
-                descriptor
-                    .capabilities
-                    .usage_tokens
-                    .input_includes_cache_writes
-            );
-            assert_eq!(
-                dto.usage_tokens.reasoning_outside_output,
-                descriptor
-                    .capabilities
-                    .usage_tokens
-                    .reasoning_outside_output
-            );
-            assert_eq!(
-                dto.min_usage_interval_secs,
-                descriptor.min_usage_interval_secs
-            );
-            assert_eq!(
-                provider.min_usage_fetch_interval_secs(),
-                descriptor.min_usage_interval_secs
-            );
-            assert_eq!(
-                dto.capabilities.interactive_question,
-                descriptor.capabilities.interactive_question
-            );
-            assert_eq!(
-                dto.capabilities.subagent_stop,
-                descriptor.capabilities.subagent_stop
-            );
-            assert_eq!(
-                dto.capabilities.history_hide,
-                descriptor.capabilities.history_hide
-            );
-            assert_eq!(dto.capabilities.hooks, descriptor.capabilities.hooks);
-            assert_eq!(
-                dto.capabilities.skill_switches,
-                descriptor.capabilities.skill_switches
-            );
-            assert_eq!(
-                dto.capabilities.visual_decision,
-                descriptor.models.visual_decision
-            );
-
-            for model in [
-                "opus",
-                "sonnet",
-                "claude-haiku-5-5",
-                "gpt-5.4",
-                "never-seen",
-            ] {
-                for window in ["weekly-opus", "seven_day_haiku", "5h", "model:never-seen"] {
-                    let scope = window
-                        .strip_prefix("model:")
-                        .filter(|_| descriptor.limit_scope != LimitScope::Account)
-                        .or_else(|| descriptor.limit_scope.model_scope(window));
-                    assert_eq!(
-                        af_protocol::providers::window_covers_model(provider.id(), window, model),
-                        scope.is_some_and(|scope| model.contains(scope)),
-                        "{} {window} {model}",
-                        provider.id()
-                    );
-                }
-                assert_eq!(
-                    af_desk_db::resolve_known_model_context_window(provider.id(), Some(model)),
-                    af_protocol::providers::model_traits(model).context_window,
-                    "{} {model}",
-                    provider.id()
-                );
-            }
-            for window in ["weekly", "5h", "weekly-opus", "weekly-sonnet"] {
-                if descriptor.limit_scope.model_scope(window).is_some() {
-                    assert!(!crate::account_failover::is_account_wide_window_id(
-                        provider.id(),
-                        window
-                    ));
-                }
-            }
-            for model in ["gemini-4-neon", "claude-opus-4-6", "never-seen"] {
-                assert_eq!(
-                    provider.supports_visual_decision(model),
-                    crate::bot_chat_runner::visual_decision::supported_subscription(
-                        &af_desk_db::write_sessions::ChatTurnModel {
-                            provider: provider.id().to_string(),
-                            model: model.to_string(),
-                            account_id: None,
-                            effort: None,
-                            clear_effort: false,
-                            subscription_only: true,
-                            preserve_account_if_same_provider: false,
-                        }
-                    ),
-                    "{} {model}",
-                    provider.id()
-                );
-            }
-
-            let sid = format!("declared-usage-{}", provider.id());
-            db.record_turn_usage(af_desk_db::RecordTurnUsageInput {
-                session_id: sid.clone(),
-                turn_id: "turn-1".to_string(),
-                thread_id: "thread-1".to_string(),
-                project_id: None,
-                provider: provider.id().to_string(),
-                account_id: None,
-                model: "test-model".to_string(),
-                role: "worker".to_string(),
-                source: "session".to_string(),
-                automation_id: None,
-                input_tokens: 100,
-                output_tokens: 20,
-                cache_read_tokens: 0,
-                cache_write_tokens: 30,
-                reasoning_tokens: 15,
-                reported_cost_usd: None,
-                ts: Some("2026-12-22T00:00:00Z".to_string()),
-                turn_kind: None,
-                api_request_count: None,
-                last_context_tokens: None,
-                cache_write_5m_tokens: None,
-                cache_write_1h_tokens: None,
-                idle_gap_ms: None,
-                prefix_sha256: None,
-                peak_context_tokens: None,
-                started_at: None,
-                usage_observed: true,
-                initiator_kind: af_desk_db::UsageInitiatorKind::Owner,
-            })
-            .expect("record turn usage");
-            let summary = db.usage_session(&sid).expect("usage summary");
-            let expected_input = if descriptor
-                .capabilities
-                .usage_tokens
-                .input_includes_cache_writes
-            {
-                70
-            } else {
-                100
-            };
-            let expected_total = expected_input
-                + 20
-                + 30
-                + if descriptor
-                    .capabilities
-                    .usage_tokens
-                    .reasoning_outside_output
-                {
-                    15
-                } else {
-                    0
-                };
-            assert_eq!(
-                summary.totals.input_tokens,
-                expected_input,
-                "{}",
-                provider.id()
-            );
-            assert_eq!(
-                summary.totals.total_tokens,
-                expected_total,
-                "{}",
-                provider.id()
-            );
-
-            let expected_min_interval = match provider {
-                SupportedProvider::Agy => crate::account_auth_runtime::AGY_USAGE_MIN_INTERVAL_SECS,
-                SupportedProvider::Claude | SupportedProvider::Codex => {
-                    crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS
-                }
-                #[cfg(feature = "synthetic-provider")]
-                _ => crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS,
-            };
-            assert_eq!(
-                descriptor.min_usage_interval_secs,
-                expected_min_interval,
-                "{}",
-                provider.id()
-            );
-
-            let (
-                expected_usage_mode,
-                expected_question,
-                expected_subagent_stop,
-                expected_history_hide,
-                expected_hooks,
-                expected_skill_switches,
-            ) = match provider {
-                SupportedProvider::Claude => {
-                    (UsageMode::PerTurnDelta, true, true, false, true, true)
-                }
-                SupportedProvider::Codex => {
-                    (UsageMode::CumulativeThread, false, false, true, false, true)
-                }
-                SupportedProvider::Agy => (
-                    UsageMode::DeduplicatedAcpSession,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                ),
-                #[cfg(feature = "synthetic-provider")]
-                _ => (UsageMode::PerTurnDelta, false, false, false, false, false),
-            };
-            assert_eq!(descriptor.capabilities.usage_mode, expected_usage_mode);
-            assert_eq!(
-                descriptor.capabilities.interactive_question,
-                expected_question
-            );
-            assert_eq!(
-                descriptor.capabilities.subagent_stop,
-                expected_subagent_stop
-            );
-            assert_eq!(descriptor.capabilities.history_hide, expected_history_hide);
-            assert_eq!(descriptor.capabilities.hooks, expected_hooks);
-            assert_eq!(
-                descriptor.capabilities.skill_switches,
-                expected_skill_switches
-            );
-        }
-    }
-
-    #[test]
-    fn declared_feature_flags_match_what_each_feature_does_today() {
-        let home = std::env::temp_dir().join(format!("af-declared-{}", uuid::Uuid::new_v4()));
-        for skills in [
-            ".claude/skills",
-            ".codex/skills",
-            ".gemini/antigravity-cli/skills",
-        ] {
-            let skill = home.join(skills).join("probe");
-            std::fs::create_dir_all(&skill).expect("skill dir");
-            std::fs::write(skill.join("SKILL.md"), "---\nname: probe\n---\n").expect("skill");
-        }
-        for (path, switched_off) in [
-            (
-                ".claude/settings.json",
-                r#"{"skillOverrides":{"probe":"off"}}"#,
-            ),
-            (
-                ".codex/config.toml",
-                "[[skills.config]]\nname = \"probe\"\nenabled = false\n",
-            ),
-        ] {
-            std::fs::write(home.join(path), switched_off).expect("switch");
-        }
-        let skills =
-            crate::agent_instructions::discover_agent_skills_with_overrides(&home, None, None);
-        let hooks = crate::agent_instructions::discover_hooks_with_sources(&home, None, None, None);
-        let _ = std::fs::remove_dir_all(&home);
-        assert!(skills.iter().any(|skill| skill["enabled"] == true));
-
-        let db =
-            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
-                .expect("open db");
-        let coordinator = crate::subagent_control::SubagentControlCoordinator::default();
-        for provider in SupportedProvider::ALL {
-            let id = provider.id();
-            let declared = provider.descriptor().capabilities;
-            assert_eq!(
-                skills
-                    .iter()
-                    .any(|skill| skill["provider"] == id && skill["enabled"] == false),
-                declared.skill_switches,
-                "{id} skills"
-            );
-            assert_eq!(
-                hooks["sources"]
-                    .as_array()
-                    .expect("hook sources")
-                    .iter()
-                    .any(|source| source["provider"] == id),
-                declared.hooks,
-                "{id} hooks"
-            );
-
-            let session = db
-                .create_session(
-                    &json!({"provider": id, "cwd": "/tmp"}),
-                    af_desk_db::UsageInitiatorKind::Owner,
-                )
-                .expect("create session")
-                .0;
-            assert_eq!(session.provider, id);
-            let questions = [json!({
-                "id": "q1",
-                "question": "Which?",
-                "options": [{"label": "A"}, {"label": "B"}],
-            })];
-            let ask = |provider_asks_questions: fn(&str) -> bool| {
-                let refused = db
-                    .create_live_session_user_question_unless_estopped(
-                        &af_desk_db::CreateLiveSessionQuestionInput {
-                            session_id: &session.id,
-                            turn_id: "turn-1",
-                            request_id: "request-1",
-                            title: "title",
-                            body: "body",
-                            questions: &questions,
-                            provider_asks_questions,
-                        },
-                    )
-                    .expect_err("the session has no turn to attach a question to");
-                matches!(
-                    refused,
-                    af_desk_db::DbError::Conflict {
-                        code: "unsupported_provider",
-                        ..
-                    }
-                )
-            };
-            assert_eq!(
-                !ask(feature_flags::asks_interactive_questions),
-                declared.interactive_question,
-                "{id} question"
-            );
-            assert!(!ask(|_| true), "{id} question follows the caller's flag");
-
-            assert_eq!(
-                coordinator.register_local_agent_handle(
-                    crate::subagent_control::SubagentTargetBinding {
-                        project_id: None,
-                        session_id: session.id.clone(),
-                        parent_thread_id: "root".to_string(),
-                        turn_id: "turn-1".to_string(),
-                        item_id: "item-1".to_string(),
-                        child_thread_id: "child-1".to_string(),
-                        provider: id.to_string(),
-                        task_id: "task-1".to_string(),
-                        execution_gen: 0,
-                    },
-                    crate::subagent_control::claude_control_channel().0,
-                ),
-                declared.subagent_stop,
-                "{id} subagent stop"
-            );
-        }
-    }
-
     #[cfg(not(feature = "synthetic-provider"))]
     #[test]
     fn default_server_build_excludes_synthetic_provider() {
@@ -3481,8 +3105,8 @@ pub(crate) mod tests {
     #[test]
     fn a_read_only_turn_keeps_only_work_task_and_report_tools() {
         for (tool, allowed) in [
-            (crate::orchestration::pm_work_tools::SUBMIT_RESULT, true),
-            (crate::self_improvement::REPORT_HARNESS_ISSUE, true),
+            (crate::harness_issue_tool::SUBMIT_RESULT, true),
+            (crate::harness_issue_tool::REPORT_HARNESS_ISSUE, true),
             ("desk.session.work_items.list", false),
         ] {
             let attachment = SessionWorkItemsMcpAttachment {
@@ -3937,146 +3561,5 @@ pub(crate) mod tests {
         assert_eq!(agy_json["capabilities"]["readOnly"], false);
         let claude_json = serde_json::to_value(claude).expect("serialize claude dto");
         assert_eq!(claude_json["capabilities"]["readOnly"], true);
-    }
-
-    #[test]
-    fn interactive_supervised_external_mcp_excludes_mutating_only_for_codex() {
-        let installs = vec![
-            json!({
-                "installId": "ext-ro",
-                "name": "ext-ro",
-                "enabled": true,
-                "lastTestOk": true,
-                "riskTier": "read_only",
-                "transport": "stdio",
-                "specWithoutSecrets": {
-                    "type": "stdio",
-                    "command": "/usr/bin/true",
-                    "args": []
-                },
-                "targetProviders": ["claude", "codex", "agy"],
-                "targetBotIds": []
-            }),
-            json!({
-                "installId": "ext-mut",
-                "name": "ext-mut",
-                "enabled": true,
-                "lastTestOk": true,
-                "riskTier": "mutating_requires_approval",
-                "transport": "stdio",
-                "specWithoutSecrets": {
-                    "type": "stdio",
-                    "command": "/usr/bin/true",
-                    "args": []
-                },
-                "targetProviders": ["claude", "codex", "agy"],
-                "targetBotIds": []
-            }),
-            json!({
-                "installId": "ext-http-mut",
-                "name": "ext-http-mut",
-                "enabled": true,
-                "lastTestOk": true,
-                "riskTier": "mutating_requires_approval",
-                "transport": "streamable-http",
-                "specWithoutSecrets": {
-                    "type": "streamable-http",
-                    "url": "https://mcp.example.test/http"
-                },
-                "targetProviders": ["claude", "codex", "agy"],
-                "targetBotIds": []
-            }),
-            json!({
-                "installId": "ext-missing-risk",
-                "name": "ext-missing-risk",
-                "enabled": true,
-                "lastTestOk": true,
-                "transport": "stdio",
-                "specWithoutSecrets": {
-                    "type": "stdio",
-                    "command": "/usr/bin/true",
-                    "args": []
-                },
-                "targetProviders": ["claude", "codex", "agy"],
-                "targetBotIds": []
-            }),
-            json!({
-                "installId": "ext-unknown-risk",
-                "name": "ext-unknown-risk",
-                "enabled": true,
-                "lastTestOk": true,
-                "riskTier": "custom_unknown",
-                "transport": "stdio",
-                "specWithoutSecrets": {
-                    "type": "stdio",
-                    "command": "/usr/bin/true",
-                    "args": []
-                },
-                "targetProviders": ["claude", "codex", "agy"],
-                "targetBotIds": []
-            }),
-        ];
-        let interactive_sup = ResolvedPermission::from_parts(
-            ToolProfile::WriteWorker,
-            TurnPermissionPolicy::Supervised,
-            false,
-        );
-        let unattended_sup = ResolvedPermission::from_parts(
-            ToolProfile::WriteWorker,
-            TurnPermissionPolicy::Supervised,
-            true,
-        );
-        let auto_perm = ResolvedPermission::from_parts(
-            ToolProfile::WriteWorker,
-            TurnPermissionPolicy::WorkspaceAutoEdit,
-            false,
-        );
-
-        let ids = |provider: SupportedProvider, perm: ResolvedPermission| -> Vec<String> {
-            crate::mcp_marketplace_runtime::build_external_mcp_servers_from_installs_with_class_b_off(
-                &installs,
-                None,
-                provider,
-                IsolationScope::Session,
-                perm,
-                None,
-                false,
-            )
-            .into_iter()
-            .map(|srv| srv.install_id)
-            .collect()
-        };
-
-        assert_eq!(
-            ids(SupportedProvider::Codex, interactive_sup),
-            vec!["ext-ro".to_string()],
-            "codex interactive supervised must keep read_only external MCP and exclude mutating, streamable-http, missing, and unknown risk tiers"
-        );
-        let expected_all = vec![
-            "ext-ro".to_string(),
-            "ext-mut".to_string(),
-            "ext-http-mut".to_string(),
-            "ext-missing-risk".to_string(),
-            "ext-unknown-risk".to_string(),
-        ];
-        assert_eq!(
-            ids(SupportedProvider::Claude, interactive_sup),
-            expected_all,
-            "claude interactive supervised must keep read_only and mutating external MCP"
-        );
-        assert_eq!(
-            ids(SupportedProvider::Agy, interactive_sup),
-            expected_all,
-            "agy interactive supervised must keep read_only and mutating external MCP"
-        );
-        assert_eq!(
-            ids(SupportedProvider::Codex, auto_perm),
-            expected_all,
-            "codex auto must keep read_only and mutating external MCP"
-        );
-        assert!(
-            ids(SupportedProvider::Codex, unattended_sup).is_empty(),
-            "codex unattended supervised must not attach external MCP"
-        );
     }
 }

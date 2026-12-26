@@ -12,12 +12,221 @@ fi
 
 RAW_TMP_BASE="${TMPDIR:-/tmp}"
 TMP_DIR="$(CDPATH= cd -- "$(mktemp -d "${RAW_TMP_BASE%/}/af-check-adr-ci-ssot.XXXXXX")" && pwd -P)"
+kill_tree() {
+  local root_pid="$1"
+  local pids pid
+  pids="$(ps -e -o pid= -o ppid= 2>/dev/null | awk -v root="$root_pid" '
+    {
+      if ($2 == "" || $1 == "") next
+      if (children[$2] == "") {
+        children[$2] = $1
+      } else {
+        children[$2] = children[$2] " " $1
+      }
+    }
+    END {
+      q[0] = root
+      head = 0
+      tail = 1
+      while (head < tail) {
+        cur = q[head++]
+        if (cur in children) {
+          n = split(children[cur], arr, " ")
+          for (i = 1; i <= n; i++) {
+            q[tail++] = arr[i]
+          }
+        }
+      }
+      for (i = tail - 1; i >= 0; i--) {
+        print q[i]
+      }
+    }
+  ' || true)"
+  for pid in $pids; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+}
+
+WORKER_PIDS=()
 cleanup() {
+  trap '' INT TERM
+  local pid
+  if [ "${#WORKER_PIDS[@]}" -gt 0 ]; then
+    for pid in "${WORKER_PIDS[@]}"; do
+      kill -TERM "$pid" 2>/dev/null || true
+    done
+    for pid in "${WORKER_PIDS[@]}"; do
+      wait "$pid" 2>/dev/null || true
+    done
+    WORKER_PIDS=()
+  fi
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 mkdir "$TMP_DIR/tmpdir"
 export TMPDIR="$TMP_DIR/tmpdir"
+
+detect_jobs() {
+  local ncpu=""
+  if command -v nproc >/dev/null 2>&1; then
+    ncpu="$(nproc 2>/dev/null || true)"
+  fi
+  case "$ncpu" in
+    ""|*[!0-9]*|0*)
+      ncpu=""
+      if command -v sysctl >/dev/null 2>&1; then
+        ncpu="$(sysctl -n hw.ncpu 2>/dev/null || true)"
+      fi
+      ;;
+  esac
+  case "$ncpu" in
+    ""|*[!0-9]*|0*) ncpu=4 ;;
+  esac
+  if [ "${#ncpu}" -gt 4 ] || [ "$ncpu" -gt 8 ]; then
+    echo 8
+  else
+    echo "$ncpu"
+  fi
+}
+
+SSOT_TEST_JOBS="${SSOT_TEST_JOBS:-$(detect_jobs)}"
+case "$SSOT_TEST_JOBS" in
+  ""|*[!0-9]*|0*)
+    echo "FAIL: SSOT_TEST_JOBS must be a positive integer (1..1024), got '$SSOT_TEST_JOBS'" >&2
+    exit 1
+    ;;
+esac
+if [ "${#SSOT_TEST_JOBS}" -gt 4 ] || [ "$SSOT_TEST_JOBS" -gt 1024 ]; then
+  echo "FAIL: SSOT_TEST_JOBS must be a positive integer (1..1024), got '$SSOT_TEST_JOBS'" >&2
+  exit 1
+fi
+
+USE_CP_CLONE=0
+mkdir "$TMP_DIR/.clone-src"
+printf 'ok\n' > "$TMP_DIR/.clone-src/f"
+if cp -cR "$TMP_DIR/.clone-src" "$TMP_DIR/.clone-dst" 2>/dev/null; then
+  USE_CP_CLONE=1
+fi
+rm -rf "$TMP_DIR/.clone-src" "$TMP_DIR/.clone-dst"
+
+copy_tree() {
+  local src="$1"
+  local dst="$2"
+  rm -rf "$dst"
+  if [ "$USE_CP_CLONE" -eq 1 ]; then
+    cp -cR "$src" "$dst"
+  else
+    cp -R "$src" "$dst"
+  fi
+}
+
+worker_stop() {
+  local sig_rc="$1"
+  set +e
+  if [ "${active_child_pid:-}" != "" ]; then
+    kill_tree "$active_child_pid"
+    wait "$active_child_pid" 2>/dev/null || true
+    active_child_pid=""
+  fi
+  exit "$sig_rc"
+}
+
+worker_loop() {
+  local claim_dir="$1"
+  local pool_dir="$2"
+  local total="$3"
+  local worker_fn="$4"
+  local i rc
+  local active_child_pid=""
+  trap 'worker_stop 130' INT
+  trap 'worker_stop 143' TERM
+  i=0
+  while [ "$i" -lt "$total" ]; do
+    if mkdir "$claim_dir/$i" 2>/dev/null; then
+      set +e
+      (
+        set -euo pipefail
+        "$worker_fn" "$i" "$pool_dir/$i"
+      ) >"$pool_dir/$i.out" 2>&1 &
+      active_child_pid=$!
+      wait "$active_child_pid"
+      rc=$?
+      active_child_pid=""
+      set -e
+      printf '%s\n' "$rc" > "$pool_dir/$i.rc"
+    fi
+    i=$((i + 1))
+  done
+}
+
+run_job_pool() {
+  local pool_name="$1"
+  local total="$2"
+  local worker_fn="$3"
+  local pool_dir="$TMP_DIR/pool-${pool_name}"
+  local claim_dir="$pool_dir/claims"
+  local workers="$SSOT_TEST_JOBS"
+  local i w pid rc label fail_count pass_count
+
+  rm -rf "$pool_dir"
+  mkdir -p "$claim_dir"
+
+  if [ "$workers" -gt "$total" ]; then
+    workers="$total"
+  fi
+
+  WORKER_PIDS=()
+  w=0
+  while [ "$w" -lt "$workers" ]; do
+    worker_loop "$claim_dir" "$pool_dir" "$total" "$worker_fn" &
+    WORKER_PIDS+=("$!")
+    w=$((w + 1))
+  done
+  for pid in "${WORKER_PIDS[@]}"; do
+    wait "$pid" || true
+  done
+  WORKER_PIDS=()
+
+  fail_count=0
+  pass_count=0
+  i=0
+  while [ "$i" -lt "$total" ]; do
+    label="case_${i}"
+    if [ -f "$pool_dir/$i.label" ]; then
+      label="$(cat "$pool_dir/$i.label")"
+    fi
+    if [ ! -f "$pool_dir/$i.rc" ]; then
+      echo "FAIL ($label): worker exited without recording status" >&2
+      if [ -f "$pool_dir/$i.out" ]; then
+        cat "$pool_dir/$i.out" >&2
+      fi
+      fail_count=$((fail_count + 1))
+    else
+      rc="$(cat "$pool_dir/$i.rc")"
+      if [ "$rc" -ne 0 ]; then
+        echo "FAIL ($label): exit=$rc" >&2
+        if [ -f "$pool_dir/$i.out" ]; then
+          cat "$pool_dir/$i.out" >&2
+        fi
+        fail_count=$((fail_count + 1))
+      elif [ ! -f "$pool_dir/$i.pass" ]; then
+        echo "FAIL ($label): worker exited 0 without recording pass marker" >&2
+        fail_count=$((fail_count + 1))
+      else
+        pass_count=$((pass_count + 1))
+      fi
+    fi
+    i=$((i + 1))
+  done
+
+  if [ "$fail_count" -ne 0 ]; then
+    echo "FAIL: ${pool_name} failed (${fail_count}/${total} cases)" >&2
+    exit 1
+  fi
+  POOL_PASS_COUNT="$pass_count"
+}
 
 shells=(bash)
 if ! [ "$(command -v bash)" -ef /bin/bash ]; then
@@ -36,22 +245,32 @@ STAGE|4|clippy_server_rs|run_stage_4|cargo clippy (server-rs workspace)|server-r
 STAGE|5|clippy_desk_protocol|run_stage_5|cargo clippy (desk-protocol)|experiments/desk-gpui/Cargo.toml:desk-protocol
 STAGE|6|gate_g1|run_stage_6|Gate G1: Rust release sizes, Rust < Bun/Node bench, and server budgets|server-rs/Cargo.toml:af-desk-server+af-desk-tools+af-journey-runner
 STAGE|7|repo_guards|run_stage_7|Rust repo guards|tools/lint-diff.sh
-STAGE|8|provider_conformance|run_stage_8|provider conformance + bot permission e2e suites|server-rs/Cargo.toml:af-desk-server::provider_conformance+agy_ro_failclosed_e2e+agy_review_home_e2e+agy_multi_login_e2e+bot_resume_reseed_e2e+bot_compaction_source_e2e+bot_write_scope_e2e+af_delegation_and_room_reply_target_e2e+af_delegation_completion_seal+fix_rust_sessions_audit+mcp_codemode_contract_e2e+pm_swarm_home_routing_e2e+pm_swarm_mcp_e2e+pm_work_tasks_e2e+room_skill_mcp_e2e+agy_pm_sandbox_e2e+dc3_grounding_wiring_e2e+dc4_session_turn_origin+project_agent_ci_env_e2e+dc4_decision_metrics_e2e+conversation_recall_cr1_e2e+mobile_project_scope_e2e+policy_shadow_e2e+policy_stop_enforce_e2e+policy_provider_model_enforce_e2e+policy_api_e2e+policy_autonomy_enforce_e2e+policy_reject_and_protected_path_e2e+session_git_permissions_e2e+qa_lease_evidence_session_approver_e2e+oncall_repro_class_b_off_claim_e2e+qa_node_report_evidence_real_node_e2e+af_projection_recovery_e2e+projection_hot_journal_e2e+response_style_redelivery_e2e+turn_error_retryable_e2e+chat_text_delivery_e2e+setup_status_auth_invalidation_e2e+mcp_filesystem_risk_tier_e2e+git_dir_isolation+git_status_provider_dirs_e2e+af_op_permissions_e2e+pr_merge_permissions_e2e+af_start_model_selection+af_cli_dynamic_capabilities_e2e+usage_af_run_breakdown_e2e+provider_cli_update_e2e+claude_multi_login_e2e+cli_auto_update_e2e+multi_account_session_retention_e2e+c51_todo_subagent_lifecycle+fork_started_by_contract_e2e+bot_upload_redesign_e2e+starter_issues_e2e+c37_usage_unknown_vs_zero_e2e+aborted_run_token_usage_e2e+session_role_policy_e2e+session_delete_e2e+provider_contract_n02_e2e+provider_contract_execution_e2e+room_n02_policy_order_e2e+direct_api_binding_gate_e2e+c48_project_agents_hooks_compaction_e2e+lsp_manager_ls1_e2e+lsp_manager_ls2_e2e+lsp_manager_ls3_e2e+lsp_manager_ls4_e2e+lsp_swarm_advisory_ls8_e2e+incidents_c36_e2e+bot_dashboard_n01_e2e+routine_boundaries_n03_e2e+c53_swarm_parallel_retry_e2e+review_quota_db_adapter+project_materials_e2e+review_entitlement_race+review_round_parallel_merge_gate+lsp_manager_ls7_e2e+personal_connector_read+personal_oauth_lifecycle+personal_gmail_read+personal_workflow_read+personal_chat_read+personal_calendar_availability+personal_management+personal_slack_read+personal_imap_read+personal_browser_read+personal_browser_handoff+personal_device_query+personal_action_approval+personal_calendar_create+personal_reply_send+personal_host_recovery+personal_assistant_e2e+personal_assist_e2e+personal_assist_release_e2e+bot_delete_resend_e2e+codex_multi_login_e2e+provider_headroom_e2e+cache_prefix_hygiene+decision_card_hostile_fixtures+ui_design_skill_e2e::creating_a_plan_closes_repro_requests+resolve_bot_turn_permission+resolved_permission_for_bot_turn+classify_bot_cwd+classify_executed_cwd+repo_cwd+turn_failover_history+ensure_provider_supports_permission+bot_workspace_write+decision_grounding+session_genui+file_line_check+owner_input+decision_metrics+conversation_grounding+prompt_compaction+routes_batch3::room_summary::tests::+room_runner::tests::summary_+room_runner::tests::shared_transcript_drops_pre_summary+room_runner::tests::repeated_compaction+policy_shadow+classify_cli_turn_error_auth_fixtures+parses_logged_out_claude_2_1_345+routes_personal_assist::tests::+worktree_identity+worktree_retirement+worktree_removal+retire_by_identity+every_registered_provider_declares_guardable_dirs_and_credential_env_vars+every_provider_settings_dir_is_protected_and_lookalikes_stay_allowed+every_provider_settings_dir_is_hidden_and_lookalikes_stay_visible+skill_probe_child_keeps_plain_env_and_drops_every_provider_credential+session_isolation_denies_every_other_provider_settings_dir_but_not_its_own+default_policy_refuses_a_turn_without_other_provider_dirs+external_mcp_env_cannot_redirect_any_provider_profile_dir+hard_deny_blocks_every_provider_credential_file_only+protected_scope_blocks_every_registered_provider_settings_dir_under_home+providers::tests::chat_text::+headless_worker_receives_the_first_input+legacy_subagent_pass_sends_chat_text_as_written+role_scope_wrap_keeps_the_turn_input+claude_prompt_is_delivered_once_by_stdin
+STAGE|8|provider_conformance|run_stage_8|provider conformance + bot permission e2e suites|server-rs/Cargo.toml:af-desk-server::agy_pm_sandbox_e2e+git_dir_isolation+af_op_permissions_e2e+lsp_manager_ls2_e2e+lsp_swarm_advisory_ls8_e2e+s8_bundle_1+s8_bundle_2+s8_bundle_3+s8_bundle_4+s8_bundle_5::creating_a_plan_closes_repro_requests+decision_metrics+conversation_grounding+policy_shadow+worktree_retirement+tests::core::empty_or_missing_quote_is_rejected+tests::core::t_ref_corpus_server_side_matches_shared_fixture+tests::routes3::real_http_router_returns_503_by_default+tests::sessions::running_server_guards_every_provider_login_path+tests::sessions::every_provider_keeps_sessions_out_of_the_home_folder
 STAGE|9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|server-rs/Cargo.toml:af-arch-lint,.agent-flow/arch-rules.toml
-STAGE|10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,server-rs/Cargo.toml:af-desk-tools+af-journey-runner+af-policy+af-protocol+af-desk-db+af-vault+af-tamper-verdict+af-arch-lint+af-desk-server+af-review-gate+af-factory-core+af-redact+af-skills-sync+af-factory-eval+af-shadow-verifier+af-skill-bundle+af-skills-mcp+af-qa-node,server-rs/Cargo.toml:af-journey-runner::j09_fake_cost+journey_l1_core+journey_l1_sandbox,server-rs/Cargo.toml:af-desk-server::account_failover_bot_e2e+account_failover_session_e2e+af_abort_target+af_review_q2_e2e+agent_config_unified_api+agy_model_discovery+agy_usage_probe+artifact_security+automations_engine_g05_g59_e2e+automations_starter_templates_upcoming_e2e+batch1_reads+batch2_control_crud+batch3_sessions_bots+batch4_realtime_cutover+bot_approvals_g10_e2e+bot_browser_switch_e2e+bot_tool_approval_execute_e2e+bot_channel_owner_only+bot_genui_g66_e2e+bot_message_phase_e2e+bot_runner_mcp_4axis+bot_runtime_4axis_routes+bot_skill_health_api+bot_skills_g4_e2e+bot_skills_g67_e2e+bot_subagents_e2e+bot_templates_g15_e2e+bot_workflows_g11_g39_e2e+bots_backup_onboarding_e2e+bots_fail_closed+bots_library_integrity+browser_core_w14+browser_live_e2e+capability_contract+channel_pairings_security+channels_connectors_p3_e2e+channels_ops_tickets_inbound_g32_e2e+claude_session_isolation+login_dirs_read_deny_e2e+codebase_gardener_bot_e2e+codeden_678_685_http+codeden_679_provider_disable+codeden_684_project_config_http+completion_checks_e2e+combo_e2e_matrix+dark_factory_integration+decision_evidence_e2e+deep_drill_bot_e2e+derived_sessions_e2e+desk_doctor_cli+desk_ux_reliability_wave_b+everyday_think_sessions+external_mcp_installs_e2e+factory_admit_issue_key+factory_followups_set_type_e2e+factory_loop_e2e+fix_rust_agy_codex_audit+fix_rust_effort_validation+gap_closure_integration+github_cli_g34_g35_e2e+history_paging+host_boot_hold_and_adopt+host_cli+idle_compaction_e2e+leader_ro_pm_e2e+market_research_skill_e2e+mcp_endpoint_spec+mcp_p1_runtime_and_diff_e2e+mcp_png_boundary+mcp_security_p0+mobile_auth_surface+mobile_bot_chat_tailscale_e2e+mobile_pair_e2e+mobile_parity_e2e+mobile_qa_contract+model_switch_and_realtime_fixes+no_comment_policy_e2e+pm_session_perf_and_display+proc_profiles_hardening+progress_heartbeats_e2e+project_add_diagnostic+project_brief_mcp_e2e+project_settings_clone_e2e+projects_create_contract_e2e+provider_account_probe_e2e+publish_credential+qa_arm_b_synthetic_verdicts+qa_browser_cdp+qa_build_binding_regression+qa_commit_sha_and_artifact_g4+qa_evidence_strict_contract+qa_mobile_local_e2e+qa_node_lease_and_room_dedup+qa_node_security_and_artifacts+qa_summary_e2e+runtime_reliability_hardening+schedule_calendar+security_fs_cors_repairing+self_improvement_api+session_chat_runner+session_tool_approval_e2e+settings_g48_e2e+settings_g49_e2e+setup_onboarding_api+skills_auto_loader_e2e+slash_commands_g54_e2e+smalls_parity_e2e+ssh_attach_security+stream_drain_resilience+tailscale_desired+tailscale_serve_pairing+usage_initiator_kind_journey_e2e+usage_ledger_e2e+user_regression_cases+vault_crypto_opt_a+voice_g55_e2e+w7c_tier1_e2e+w8_ux_2b_e2e+wave0_integration+work_items_compaction_e2e+workbench_git_ahead_behind_and_turns+workbench_git_write_lease,experiments/desk-gpui/Cargo.toml:desk-protocol::property_client+bots_protocol+cloud_remote_qa+decision_card_hostile_fixtures+genui_protocol+health_studio_protocol+protocol_integration+protocol_unit+realtime_sync_regressions,app:vitest@codeden/web+@codeden/contracts,app/apps/web/e2e/property-marketplace.journey.ts,app/apps/web/e2e/bots-c55-memory-live.spec.ts,app/apps/web/src/generated/contracts,design/tokens/spacing.json,design/tokens/colors.json,design/tokens/primitives.json,design/model/Cargo.toml:check_model_drift
+STAGE|10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,server-rs/Cargo.toml:af-desk-tools+af-journey-runner+af-policy+af-protocol+af-desk-core+af-desk-qa-browser+af-desk-direct-api+af-desk-providers+af-desk-sessions+af-desk-factory+af-desk-bots+af-desk-routes+af-desk-db-core+af-desk-db-usage+af-desk-db+af-vault+af-tamper-verdict+af-arch-lint+af-desk-server+af-review-gate+af-factory-core+af-redact+af-skills-sync+af-factory-eval+af-shadow-verifier+af-skill-bundle+af-skills-mcp+af-qa-node,server-rs/Cargo.toml:af-journey-runner::j09_fake_cost+journey_l1_core+journey_l1_sandbox,server-rs/Cargo.toml:af-desk-server::account_failover_bot_e2e+account_failover_session_e2e+af_abort_target+af_review_q2_e2e+agent_config_unified_api+agy_model_discovery+agy_usage_probe+artifact_security+automations_engine_g05_g59_e2e+automations_starter_templates_upcoming_e2e+batch1_reads+batch2_control_crud+batch3_sessions_bots+batch4_realtime_cutover+bot_approvals_g10_e2e+bot_browser_switch_e2e+bot_tool_approval_execute_e2e+bot_channel_owner_only+bot_genui_g66_e2e+bot_message_phase_e2e+bot_runner_mcp_4axis+bot_runtime_4axis_routes+bot_skill_health_api+bot_skills_g4_e2e+bot_skills_g67_e2e+bot_subagents_e2e+bot_templates_g15_e2e+bot_workflows_g11_g39_e2e+bots_backup_onboarding_e2e+bots_fail_closed+bots_library_integrity+browser_core_w14+browser_live_e2e+capability_contract+channel_pairings_security+channels_connectors_p3_e2e+channels_ops_tickets_inbound_g32_e2e+claude_session_isolation+login_dirs_read_deny_e2e+codebase_gardener_bot_e2e+codeden_678_685_http+codeden_679_provider_disable+codeden_684_project_config_http+completion_checks_e2e+combo_e2e_matrix+dark_factory_integration+decision_evidence_e2e+deep_drill_bot_e2e+derived_sessions_e2e+desk_doctor_cli+desk_ux_reliability_wave_b+everyday_think_sessions+external_mcp_installs_e2e+factory_admit_issue_key+factory_followups_set_type_e2e+factory_loop_e2e+fix_rust_agy_codex_audit+fix_rust_effort_validation+gap_closure_integration+github_cli_g34_g35_e2e+history_paging+host_boot_hold_and_adopt+host_cli+idle_compaction_e2e+leader_ro_pm_e2e+market_research_skill_e2e+mcp_endpoint_spec+mcp_p1_runtime_and_diff_e2e+mcp_png_boundary+mcp_security_p0+mobile_auth_surface+mobile_bot_chat_tailscale_e2e+mobile_pair_e2e+mobile_parity_e2e+mobile_qa_contract+model_switch_and_realtime_fixes+no_comment_policy_e2e+pm_session_perf_and_display+proc_profiles_hardening+progress_heartbeats_e2e+project_add_diagnostic+project_brief_mcp_e2e+project_settings_clone_e2e+projects_create_contract_e2e+provider_account_probe_e2e+publish_credential+qa_arm_b_synthetic_verdicts+qa_browser_cdp+qa_build_binding_regression+qa_commit_sha_and_artifact_g4+qa_evidence_strict_contract+qa_mobile_local_e2e+qa_node_lease_and_room_dedup+qa_node_security_and_artifacts+qa_summary_e2e+runtime_reliability_hardening+schedule_calendar+security_fs_cors_repairing+self_improvement_api+session_chat_runner+session_tool_approval_e2e+settings_g48_e2e+settings_g49_e2e+setup_onboarding_api+skills_auto_loader_e2e+slash_commands_g54_e2e+smalls_parity_e2e+ssh_attach_security+stream_drain_resilience+tailscale_desired+tailscale_serve_pairing+usage_initiator_kind_journey_e2e+usage_ledger_e2e+user_regression_cases+vault_crypto_opt_a+voice_g55_e2e+w7c_tier1_e2e+w8_ux_2b_e2e+wave0_integration+work_items_compaction_e2e+workbench_git_ahead_behind_and_turns+workbench_git_write_lease,experiments/desk-gpui/Cargo.toml:desk-protocol::property_client+bots_protocol+cloud_remote_qa+decision_card_hostile_fixtures+genui_protocol+health_studio_protocol+protocol_integration+protocol_unit+realtime_sync_regressions,app:vitest@codeden/web+@codeden/contracts,app/apps/web/e2e/property-marketplace.journey.ts,app/apps/web/e2e/bots-c55-memory-live.spec.ts,app/apps/web/src/generated/contracts,design/tokens/spacing.json,design/tokens/colors.json,design/tokens/primitives.json,design/model/Cargo.toml:check_model_drift
 STAGE|11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release) + desk-protocol real-server e2e|server-rs/Cargo.toml:af-desk-server::g1_wiring_gate+af-desk-tools,experiments/desk-gpui/Cargo.toml:desk-protocol::lib+bots_write_scope_real_server_e2e+setup_broken_real_server_e2e+provider_cli_update_real_server_e2e+c22_subagent_projection+personal_management_real_server+connectors_real_server_journey+github_sdk_real_server_e2e+project_add_real_server_e2e+routine_dry_run_server_e2e+think_session_real_server_e2e
 STAGE|12|journeys_and_redlist|run_stage_12|Journeys (report-only) & red-list --expect-fail gate|server-rs/Cargo.toml:af-journey-runner+af-desk-server,tests/journeys,tests/journeys-redlist
 EXPLICIT_STAGE|pinned-af|server-rs/Cargo.toml:af-desk-server::pinned_af_capability_contract
 TEST|server-rs/Cargo.toml|af-adr-lint|flags:
-TEST|server-rs/Cargo.toml|af-desk-server|flags:--features+test-support+--test+provider_conformance+--test+agy_ro_failclosed_e2e+--test+agy_review_home_e2e+--test+agy_multi_login_e2e+--test+bot_resume_reseed_e2e+--test+bot_compaction_source_e2e+--test+bot_write_scope_e2e+--test+af_delegation_and_room_reply_target_e2e+--test+af_delegation_completion_seal+--test+fix_rust_sessions_audit+--test+mcp_codemode_contract_e2e+--test+pm_swarm_home_routing_e2e+--test+pm_swarm_mcp_e2e+--test+pm_work_tasks_e2e+--test+room_skill_mcp_e2e+--test+agy_pm_sandbox_e2e+--test+dc3_grounding_wiring_e2e+--test+dc4_session_turn_origin+--test+project_agent_ci_env_e2e+--test+dc4_decision_metrics_e2e+--test+conversation_recall_cr1_e2e+--test+mobile_project_scope_e2e+--test+policy_shadow_e2e+--test+policy_stop_enforce_e2e+--test+policy_provider_model_enforce_e2e+--test+policy_api_e2e+--test+policy_autonomy_enforce_e2e+--test+policy_reject_and_protected_path_e2e+--test+session_git_permissions_e2e+--test+qa_lease_evidence_session_approver_e2e+--test+oncall_repro_class_b_off_claim_e2e+--test+qa_node_report_evidence_real_node_e2e+--test+af_projection_recovery_e2e+--test+projection_hot_journal_e2e+--test+response_style_redelivery_e2e+--test+turn_error_retryable_e2e+--test+chat_text_delivery_e2e+--test+setup_status_auth_invalidation_e2e+--test+mcp_filesystem_risk_tier_e2e+--test+git_dir_isolation+--test+git_status_provider_dirs_e2e+--test+af_op_permissions_e2e+--test+pr_merge_permissions_e2e+--test+af_start_model_selection+--test+af_cli_dynamic_capabilities_e2e+--test+usage_af_run_breakdown_e2e+--test+provider_cli_update_e2e+--test+claude_multi_login_e2e+--test+cli_auto_update_e2e+--test+multi_account_session_retention_e2e+--test+c51_todo_subagent_lifecycle+--test+fork_started_by_contract_e2e+--test+bot_upload_redesign_e2e+--test+starter_issues_e2e+--test+c37_usage_unknown_vs_zero_e2e+--test+aborted_run_token_usage_e2e+--test+session_role_policy_e2e+--test+session_delete_e2e+--test+provider_contract_n02_e2e+--test+provider_contract_execution_e2e+--test+room_n02_policy_order_e2e+--test+direct_api_binding_gate_e2e+--test+c48_project_agents_hooks_compaction_e2e+--test+lsp_manager_ls1_e2e+--test+lsp_manager_ls2_e2e+--test+lsp_manager_ls3_e2e+--test+lsp_manager_ls4_e2e+--test+lsp_swarm_advisory_ls8_e2e+--test+incidents_c36_e2e+--test+bot_dashboard_n01_e2e+--test+routine_boundaries_n03_e2e+--test+c53_swarm_parallel_retry_e2e+--test+review_quota_db_adapter+--test+project_materials_e2e+--test+review_entitlement_race+--test+review_round_parallel_merge_gate+--test+lsp_manager_ls7_e2e+--test+personal_connector_read+--test+personal_oauth_lifecycle+--test+personal_gmail_read+--test+personal_workflow_read+--test+personal_chat_read+--test+personal_calendar_availability+--test+personal_management+--test+personal_slack_read+--test+personal_imap_read+--test+personal_browser_read+--test+personal_browser_handoff+--test+personal_device_query+--test+personal_action_approval+--test+personal_calendar_create+--test+personal_reply_send+--test+personal_host_recovery+--test+personal_assistant_e2e+--test+personal_assist_e2e+--test+personal_assist_release_e2e+--test+bot_delete_resend_e2e+--test+codex_multi_login_e2e+--test+provider_headroom_e2e+--test+cache_prefix_hygiene+--test+decision_card_hostile_fixtures+--test+ui_design_skill_e2e
-TEST|server-rs/Cargo.toml|af-desk-server|flags:--features+test-support+--lib+--+creating_a_plan_closes_repro_requests+resolve_bot_turn_permission+resolved_permission_for_bot_turn+classify_bot_cwd+classify_executed_cwd+repo_cwd+turn_failover_history+ensure_provider_supports_permission+bot_workspace_write+decision_grounding+session_genui+file_line_check+owner_input+decision_metrics+conversation_grounding+prompt_compaction+routes_batch3::room_summary::tests::+room_runner::tests::summary_+room_runner::tests::shared_transcript_drops_pre_summary+room_runner::tests::repeated_compaction+policy_shadow+classify_cli_turn_error_auth_fixtures+parses_logged_out_claude_2_1_345+routes_personal_assist::tests::+worktree_identity+worktree_retirement+worktree_removal+retire_by_identity+every_registered_provider_declares_guardable_dirs_and_credential_env_vars+every_provider_settings_dir_is_protected_and_lookalikes_stay_allowed+every_provider_settings_dir_is_hidden_and_lookalikes_stay_visible+skill_probe_child_keeps_plain_env_and_drops_every_provider_credential+session_isolation_denies_every_other_provider_settings_dir_but_not_its_own+default_policy_refuses_a_turn_without_other_provider_dirs+external_mcp_env_cannot_redirect_any_provider_profile_dir+hard_deny_blocks_every_provider_credential_file_only+protected_scope_blocks_every_registered_provider_settings_dir_under_home+providers::tests::chat_text::+headless_worker_receives_the_first_input+legacy_subagent_pass_sends_chat_text_as_written+role_scope_wrap_keeps_the_turn_input+claude_prompt_is_delivered_once_by_stdin
+TEST|server-rs/Cargo.toml|af-desk-server|flags:--features+test-support+--test+agy_pm_sandbox_e2e+--test+git_dir_isolation+--test+af_op_permissions_e2e+--test+lsp_manager_ls2_e2e+--test+lsp_swarm_advisory_ls8_e2e+--test+s8_bundle_1+--test+s8_bundle_2+--test+s8_bundle_3+--test+s8_bundle_4+--test+s8_bundle_5
+TEST|server-rs/Cargo.toml|af-desk-server|flags:--features+test-support+--lib+--+creating_a_plan_closes_repro_requests+decision_metrics+conversation_grounding+policy_shadow+worktree_retirement+tests::core::empty_or_missing_quote_is_rejected+tests::core::t_ref_corpus_server_side_matches_shared_fixture+tests::routes3::real_http_router_returns_503_by_default+tests::sessions::running_server_guards_every_provider_login_path+tests::sessions::every_provider_keeps_sessions_out_of_the_home_folder
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--features+test-support+--features+synthetic-provider+--test+fourth_provider_e2e
 TEST|server-rs/Cargo.toml|af-desk-server|flags:--features+test-support+--test+pinned_af_capability_contract
 TEST|server-rs/Cargo.toml|af-desk-tools|flags:
 TEST|server-rs/Cargo.toml|af-journey-runner|flags:--lib+--bins
 TEST|server-rs/Cargo.toml|af-policy|flags:
 TEST|server-rs/Cargo.toml|af-protocol|flags:
-TEST|server-rs/Cargo.toml|af-desk-db|flags:--lib+--test+pm_swarm_db+--test+post_merge_watch_db+--test+af_delegate_tool_gate+--test+project_brief_read+--test+dc4_conversation_refs+--test+provider_allowlist_seed+--test+property_storage+--test+direct_api_harness_binding+--test+bot_answer_source+--test+qa_oncall_repro_db+--test+qa_cancel_ack_db+--test+provider_account_key_generation+--test+qa_report_evidence_db+--test+qa_oncall_repro_followups_db+--test+direct_api_owner_only_chat+--test+session_work_key_conflicts+--test+bot_genui_db+--test+bot_home_skills+--test+bot_message_phase+--test+bot_policy_decide+--test+bot_resume_reseed+--test+bot_runtime_4axis+--test+bot_skill_health+--test+bot_templates_db+--test+bot_turn_context+--test+channel_pairings_db+--test+codeden_678_685+--test+completion_checks_db+--test+db_batch2_writes+--test+db_batch3_sessions_bots+--test+db_migrations_and_reads+--test+desk_retention+--test+doctor_probe+--test+factory_schema+--test+global_search_pagination+--test+migrations_location+--test+no_comment_policy_db+--test+project_agent_ci_env_db+--test+project_config_684+--test+qa_lease_and_room_db+--test+qa_summary_skills_p0+--test+self_improvement_redaction+--test+tool_guardrails_and_computer_scope+--test+usage_cache_metrics+--test+usage_initiator_kind+--test+idle_compaction
+TEST|server-rs/Cargo.toml|af-desk-core|flags:--lib
+TEST|server-rs/Cargo.toml|af-desk-qa-browser|flags:--lib
+TEST|server-rs/Cargo.toml|af-desk-direct-api|flags:--lib
+TEST|server-rs/Cargo.toml|af-desk-providers|flags:--lib
+TEST|server-rs/Cargo.toml|af-desk-sessions|flags:--lib
+TEST|server-rs/Cargo.toml|af-desk-factory|flags:--lib
+TEST|server-rs/Cargo.toml|af-desk-bots|flags:--lib
+TEST|server-rs/Cargo.toml|af-desk-routes|flags:--lib
+TEST|server-rs/Cargo.toml|af-desk-db-core|flags:--lib
+TEST|server-rs/Cargo.toml|af-desk-db-usage|flags:--lib
+TEST|server-rs/Cargo.toml|af-desk-db|flags:--lib+--test+all
 TEST|server-rs/Cargo.toml|af-vault|flags:--test+keychain_file+--test+vault_opt_a
 TEST|server-rs/Cargo.toml|af-tamper-verdict|flags:
 TEST|server-rs/Cargo.toml|af-arch-lint|flags:--test+execution_sites_policy_matrix+--test+agy_terms_rules_matrix+--test+arch_lint+--test+routing_boundary+--test+rust_module_graph_adapter+--test+secret_prefix_ssot_matrix
@@ -84,13 +303,19 @@ EOF
 done
 
 STAGE8_TARGET_SUMMARY="$(printf '%s\n' "$EXPECTED_SSOT" | awk -F'|' '$1 == "STAGE" && $2 == "8" { split($6, parts, "::"); print parts[2] }')"
+STAGE8_LIB_FILTER_SUMMARY="$(printf '%s\n' "$EXPECTED_SSOT" | awk -F'|' '$1 == "TEST" && $3 == "af-desk-server" && index($4, "--lib+--+") > 0 { s=$4; sub(/^.*--lib+--\+/, "", s); print s }')"
 if [ -z "$STAGE8_TARGET_SUMMARY" ]; then
   echo "FAIL: could not extract Stage 8 server test targets from EXPECTED_SSOT" >&2
   exit 1
 fi
 IFS='+' read -r -a STAGE8_SERVER_TEST_TARGETS <<< "$STAGE8_TARGET_SUMMARY"
+IFS='+' read -r -a STAGE8_LIB_TEST_FILTERS <<< "$STAGE8_LIB_FILTER_SUMMARY"
 if [ "${#STAGE8_SERVER_TEST_TARGETS[@]}" -eq 0 ]; then
   echo "FAIL: extracted empty Stage 8 server test target list" >&2
+  exit 1
+fi
+if [ "${#STAGE8_LIB_TEST_FILTERS[@]}" -eq 0 ]; then
+  echo "FAIL: extracted empty Stage 8 lib test filter list" >&2
   exit 1
 fi
 for t in "${STAGE8_SERVER_TEST_TARGETS[@]}"; do
@@ -237,6 +462,7 @@ build_sandbox() {
     "$box/tools" \
     "$box/bin" \
     "$box/src" \
+    "$box/server-rs/target/dist" \
     "$box/server-rs/target/release" \
     "$box/.agent-flow" \
     "$box/app/apps/web/src/generated/contracts" \
@@ -282,8 +508,8 @@ fi
 exit 0
 EOF
 
-  printf '#!/bin/sh\nexit 0\n' > "$box/server-rs/target/release/af-desk-server"
-  chmod +x "$box/server-rs/target/release/af-desk-server"
+  printf '#!/bin/sh\nexit 0\n' > "$box/server-rs/target/dist/af-desk-server"
+  chmod +x "$box/server-rs/target/dist/af-desk-server"
 
   cat > "$box/server-rs/target/release/af-journey-runner" <<'EOF'
 #!/bin/sh
@@ -335,7 +561,7 @@ exit 0
 EOF
 
   {
-    printf '#!/bin/sh\nset -eu\nSTAGE8_MOCK_TARGETS="%s"\n' "${STAGE8_SERVER_TEST_TARGETS[*]}"
+    printf '#!/bin/sh\nset -eu\nSTAGE8_MOCK_TARGETS="%s"\nSTAGE8_MOCK_FILTERS="%s"\n' "${STAGE8_SERVER_TEST_TARGETS[*]}" "${STAGE8_LIB_TEST_FILTERS[*]}"
     cat <<'EOF'
 log="${MOCK_LOG:?}"
 cmd="$1"
@@ -363,6 +589,44 @@ case "$cmd" in
         printf '#!/bin/sh\nexit 0\n' > "$manifest_dir/target/debug/af-desk-server"
         chmod +x "$manifest_dir/target/debug/af-desk-server"
         ;;
+      *" --release "*)
+        ;;
+      *" -p af-desk-tools "*)
+        manifest_dir=$(dirname "$4")
+        mkdir -p "$manifest_dir/target/debug"
+        case " $* " in
+          *" --bin af-desk-tools "*)
+            cat > "$manifest_dir/target/debug/af-desk-tools" <<'TOOL_EOF'
+#!/bin/sh
+set -eu
+echo "desk-tools:$*" >> "${MOCK_LOG:?}"
+case " $* " in
+  *" gen-ts-contracts "*) [ "${MOCK_FAIL_STAGE:-}" != "10" ] || exit 42 ;;
+  *" gen-spacing-tokens "*) [ "${MOCK_FAIL_STAGE:-}" != "10_spacing" ] || exit 42 ;;
+  *" gen-design-tokens "*) [ "${MOCK_FAIL_STAGE:-}" != "10_design_tokens" ] || exit 42 ;;
+  *" contract-parity-gate "*) [ "${MOCK_FAIL_STAGE:-}" != "10_parity" ] || exit 42 ;;
+  *" completion-report "*) [ "${MOCK_FAIL_STAGE:-}" != "10_completion_report" ] || exit 42 ;;
+  *" settings-effect-gate "*) [ "${MOCK_FAIL_STAGE:-}" != "11_g3" ] || exit 42 ;;
+  *" release-audit-gate "*) [ "${MOCK_FAIL_STAGE:-}" != "11_g5" ] || exit 42 ;;
+esac
+exit 0
+TOOL_EOF
+            chmod +x "$manifest_dir/target/debug/af-desk-tools"
+            ;;
+        esac
+        case " $* " in
+          *" --bin af-feature-map-check "*)
+            cat > "$manifest_dir/target/debug/af-feature-map-check" <<'FM_EOF'
+#!/bin/sh
+set -eu
+echo "feature-map-check:$*" >> "${MOCK_LOG:?}"
+[ "${MOCK_FAIL_STAGE:-}" != "10_feature_map" ] || exit 42
+exit 0
+FM_EOF
+            chmod +x "$manifest_dir/target/debug/af-feature-map-check"
+            ;;
+        esac
+        ;;
     esac
     exit 0
     ;;
@@ -372,7 +636,11 @@ case "$cmd" in
         [ "${MOCK_FAIL_STAGE:-}" != "pinned-af" ] || exit 42
         ;;
       *" --list "*)
-        [ "${MOCK_FAIL_STAGE:-}" = "8_empty_list" ] || echo "mock::listed_test: test"
+        if [ "${MOCK_FAIL_STAGE:-}" != "8_empty_list" ]; then
+          for mock_filter in $STAGE8_MOCK_FILTERS; do
+            echo "mock::${mock_filter}: test"
+          done
+        fi
         exit 0
         ;;
     esac
@@ -555,6 +823,11 @@ EOF
 exit 0
 EOF
 
+  cat > "$box/bin/sleep" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+
   cat > "$box/bin/git" <<'EOF'
 #!/bin/sh
 set -eu
@@ -615,12 +888,15 @@ EOF
     "$box/bin/node" \
     "$box/bin/pnpm" \
     "$box/bin/bun" \
+    "$box/bin/sleep" \
     "$box/bin/git"
 }
 
 echo "==> [2/4] Full 12-stage mocked positive execution"
+TEMPLATE_BOX="$TMP_DIR/template"
+build_sandbox "$TEMPLATE_BOX"
 POS_BOX="$TMP_DIR/pos"
-build_sandbox "$POS_BOX"
+copy_tree "$TEMPLATE_BOX" "$POS_BOX"
 for shell_bin in "${shells[@]}"; do
   POS_LOG="$TMP_DIR/pos.log"
   : > "$POS_LOG"
@@ -668,44 +944,28 @@ for shell_bin in "${shells[@]}"; do
     "rustfmt:--edition 2024 --check" \
     "cargo:clippy --manifest-path $POS_BOX/server-rs/Cargo.toml --workspace --tests --features af-desk-server/test-support -- -D warnings" \
     "cargo:clippy --manifest-path $POS_BOX/experiments/desk-gpui/Cargo.toml -p desk-protocol --tests -- -D warnings" \
-    "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server -p af-desk-tools -p af-journey-runner --release" \
-    "gate:size-speed-gate --repo-root $POS_BOX --server-target-dir $POS_BOX/server-rs/target --strict" \
+    "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --profile dist" \
+    "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -p af-journey-runner --bin af-journey-runner --release" \
+    "gate:size-speed-gate --repo-root $POS_BOX --server-target-dir $POS_BOX/server-rs/target --server-profile dist --strict" \
     "lint-diff-stage7:--repo-root $POS_BOX --check-repo-guards --repo-guards-base main" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- resolve_bot_turn_permission --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- resolved_permission_for_bot_turn --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- classify_bot_cwd --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- classify_executed_cwd --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- repo_cwd --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- turn_failover_history --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- ensure_provider_supports_permission --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- bot_workspace_write --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- worktree_identity --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- worktree_retirement --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- worktree_removal --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- retire_by_identity --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- every_registered_provider_declares_guardable_dirs_and_credential_env_vars --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- every_provider_settings_dir_is_protected_and_lookalikes_stay_allowed --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- every_provider_settings_dir_is_hidden_and_lookalikes_stay_visible --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- skill_probe_child_keeps_plain_env_and_drops_every_provider_credential --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- session_isolation_denies_every_other_provider_settings_dir_but_not_its_own --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- default_policy_refuses_a_turn_without_other_provider_dirs --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- external_mcp_env_cannot_redirect_any_provider_profile_dir --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- hard_deny_blocks_every_provider_credential_file_only --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- protected_scope_blocks_every_registered_provider_settings_dir_under_home --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- providers::tests::chat_text:: --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- headless_worker_receives_the_first_input --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- legacy_subagent_pass_sends_chat_text_as_written --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- role_scope_wrap_keeps_the_turn_input --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- claude_prompt_is_delivered_once_by_stdin --list" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --test provider_conformance --test agy_ro_failclosed_e2e --test agy_review_home_e2e --test agy_multi_login_e2e --test bot_resume_reseed_e2e --test bot_compaction_source_e2e --test bot_write_scope_e2e --test af_delegation_and_room_reply_target_e2e --test af_delegation_completion_seal --test fix_rust_sessions_audit --test mcp_codemode_contract_e2e --test pm_swarm_home_routing_e2e --test pm_swarm_mcp_e2e --test pm_work_tasks_e2e --test room_skill_mcp_e2e --test agy_pm_sandbox_e2e --test dc3_grounding_wiring_e2e --test dc4_session_turn_origin --test project_agent_ci_env_e2e --test dc4_decision_metrics_e2e --test conversation_recall_cr1_e2e --test mobile_project_scope_e2e --test policy_shadow_e2e --test policy_stop_enforce_e2e --test policy_provider_model_enforce_e2e --test policy_api_e2e --test policy_autonomy_enforce_e2e --test policy_reject_and_protected_path_e2e --test session_git_permissions_e2e --test qa_lease_evidence_session_approver_e2e --test oncall_repro_class_b_off_claim_e2e --test qa_node_report_evidence_real_node_e2e --test af_projection_recovery_e2e --test projection_hot_journal_e2e --test response_style_redelivery_e2e --test turn_error_retryable_e2e --test chat_text_delivery_e2e --test setup_status_auth_invalidation_e2e --test mcp_filesystem_risk_tier_e2e --test git_dir_isolation --test git_status_provider_dirs_e2e --test af_op_permissions_e2e --test pr_merge_permissions_e2e --test af_start_model_selection --test af_cli_dynamic_capabilities_e2e --test usage_af_run_breakdown_e2e --test provider_cli_update_e2e --test claude_multi_login_e2e --test cli_auto_update_e2e --test multi_account_session_retention_e2e --test c51_todo_subagent_lifecycle --test fork_started_by_contract_e2e --test bot_upload_redesign_e2e --test starter_issues_e2e --test c37_usage_unknown_vs_zero_e2e --test aborted_run_token_usage_e2e --test session_role_policy_e2e --test session_delete_e2e --test provider_contract_n02_e2e --test provider_contract_execution_e2e --test room_n02_policy_order_e2e --test direct_api_binding_gate_e2e --test c48_project_agents_hooks_compaction_e2e --test lsp_manager_ls1_e2e --test lsp_manager_ls2_e2e --test lsp_manager_ls3_e2e --test lsp_manager_ls4_e2e --test lsp_swarm_advisory_ls8_e2e --test incidents_c36_e2e --test bot_dashboard_n01_e2e --test routine_boundaries_n03_e2e --test c53_swarm_parallel_retry_e2e --test review_quota_db_adapter --test project_materials_e2e --test review_entitlement_race --test review_round_parallel_merge_gate --test lsp_manager_ls7_e2e --test personal_connector_read --test personal_oauth_lifecycle --test personal_gmail_read --test personal_workflow_read --test personal_chat_read --test personal_calendar_availability --test personal_management --test personal_slack_read --test personal_imap_read --test personal_browser_read --test personal_browser_handoff --test personal_device_query --test personal_action_approval --test personal_calendar_create --test personal_reply_send --test personal_host_recovery --test personal_assistant_e2e --test personal_assist_e2e --test personal_assist_release_e2e --test bot_delete_resend_e2e --test codex_multi_login_e2e --test provider_headroom_e2e --test cache_prefix_hygiene --test decision_card_hostile_fixtures --test ui_design_skill_e2e" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- creating_a_plan_closes_repro_requests resolve_bot_turn_permission resolved_permission_for_bot_turn classify_bot_cwd classify_executed_cwd repo_cwd turn_failover_history ensure_provider_supports_permission bot_workspace_write decision_grounding session_genui file_line_check owner_input decision_metrics conversation_grounding prompt_compaction routes_batch3::room_summary::tests:: room_runner::tests::summary_ room_runner::tests::shared_transcript_drops_pre_summary room_runner::tests::repeated_compaction policy_shadow classify_cli_turn_error_auth_fixtures parses_logged_out_claude_2_1_345 routes_personal_assist::tests:: worktree_identity worktree_retirement worktree_removal retire_by_identity every_registered_provider_declares_guardable_dirs_and_credential_env_vars every_provider_settings_dir_is_protected_and_lookalikes_stay_allowed every_provider_settings_dir_is_hidden_and_lookalikes_stay_visible skill_probe_child_keeps_plain_env_and_drops_every_provider_credential session_isolation_denies_every_other_provider_settings_dir_but_not_its_own default_policy_refuses_a_turn_without_other_provider_dirs external_mcp_env_cannot_redirect_any_provider_profile_dir hard_deny_blocks_every_provider_credential_file_only protected_scope_blocks_every_registered_provider_settings_dir_under_home providers::tests::chat_text:: headless_worker_receives_the_first_input legacy_subagent_pass_sends_chat_text_as_written role_scope_wrap_keeps_the_turn_input claude_prompt_is_delivered_once_by_stdin" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- --list" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --test agy_pm_sandbox_e2e --test git_dir_isolation --test af_op_permissions_e2e --test lsp_manager_ls2_e2e --test lsp_swarm_advisory_ls8_e2e --test s8_bundle_1 --test s8_bundle_2 --test s8_bundle_3 --test s8_bundle_4 --test s8_bundle_5" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- creating_a_plan_closes_repro_requests decision_metrics conversation_grounding policy_shadow worktree_retirement tests::core::empty_or_missing_quote_is_rejected tests::core::t_ref_corpus_server_side_matches_shared_fixture tests::routes3::real_http_router_returns_503_by_default tests::sessions::running_server_guards_every_provider_login_path tests::sessions::every_provider_keeps_sessions_out_of_the_home_folder" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --features synthetic-provider --test fourth_provider_e2e" \
     "cargo:run --quiet --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-arch-lint --bin af-arch-lint -- check --repo-root $POS_BOX --config $POS_BOX/.agent-flow/arch-rules.toml --base main" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-journey-runner --lib --bins" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-policy" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-protocol" \
-    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-db --lib --test pm_swarm_db --test post_merge_watch_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs --test provider_allowlist_seed --test property_storage --test direct_api_harness_binding --test bot_answer_source --test qa_oncall_repro_db --test qa_cancel_ack_db --test provider_account_key_generation --test qa_report_evidence_db --test qa_oncall_repro_followups_db --test direct_api_owner_only_chat --test session_work_key_conflicts --test bot_genui_db --test bot_home_skills --test bot_message_phase --test bot_policy_decide --test bot_resume_reseed --test bot_runtime_4axis --test bot_skill_health --test bot_templates_db --test bot_turn_context --test channel_pairings_db --test codeden_678_685 --test completion_checks_db --test db_batch2_writes --test db_batch3_sessions_bots --test db_migrations_and_reads --test desk_retention --test doctor_probe --test factory_schema --test global_search_pagination --test migrations_location --test no_comment_policy_db --test project_agent_ci_env_db --test project_config_684 --test qa_lease_and_room_db --test qa_summary_skills_p0 --test self_improvement_redaction --test tool_guardrails_and_computer_scope --test usage_cache_metrics --test usage_initiator_kind --test idle_compaction" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-core --lib" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-qa-browser --lib" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-direct-api --lib" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-providers --lib" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-sessions --lib" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-factory --lib" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-bots --lib" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-routes --lib" \
+    "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-db --lib --test all" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-vault --test keychain_file --test vault_opt_a" \
     "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --bin af-desk-server" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-journey-runner --test j09_fake_cost --test journey_l1_core --test journey_l1_sandbox" \
@@ -729,20 +989,21 @@ for shell_bin in "${shells[@]}"; do
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-skill-bundle --lib --test auto_resolve_and_verify --test publish_gate --test signing --test skill_bundle --test store" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-skills-mcp --test auto_search_and_verify --test catalog_overlap --test local_http --test native_sep2640 --test skills_mcp --test store" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-qa-node --test qa_node_cli_e2e" \
-    "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- contract-parity-gate --repo-root $POS_BOX --base main" \
+    "cargo:build --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools --bin af-feature-map-check" \
+    "desk-tools:contract-parity-gate --repo-root $POS_BOX --base main" \
     "cargo:run --locked --manifest-path $POS_BOX/design/model/Cargo.toml --bin check_model_drift -- --repo-root $POS_BOX --strict" \
-    "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- gen-ts-contracts --out $POS_BOX/app/apps/web/src/generated/contracts --check" \
-    "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- gen-spacing-tokens --repo-root $POS_BOX --check" \
-    "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- gen-design-tokens --repo-root $POS_BOX --check --strict-wiring" \
+    "desk-tools:gen-ts-contracts --out $POS_BOX/app/apps/web/src/generated/contracts --check" \
+    "desk-tools:gen-spacing-tokens --repo-root $POS_BOX --check" \
+    "desk-tools:gen-design-tokens --repo-root $POS_BOX --check --strict-wiring" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --test g1_wiring_gate" \
-    "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- settings-effect-gate --repo-root $POS_BOX" \
-    "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- release-audit-gate --repo-root $POS_BOX --release" \
-    "env:AF_DESK_SERVER_BIN=$POS_BOX/server-rs/target/release/af-desk-server" \
-    "env:AFDESK_SERVER_BIN=$POS_BOX/server-rs/target/release/af-desk-server" \
+    "desk-tools:settings-effect-gate --repo-root $POS_BOX" \
+    "desk-tools:release-audit-gate --repo-root $POS_BOX --release" \
+    "env:AF_DESK_SERVER_BIN=$POS_BOX/server-rs/target/dist/af-desk-server" \
+    "env:AFDESK_SERVER_BIN=$POS_BOX/server-rs/target/dist/af-desk-server" \
     "cargo:test --locked --manifest-path $POS_BOX/experiments/desk-gpui/Cargo.toml -p desk-protocol --lib --test bots_write_scope_real_server_e2e --test setup_broken_real_server_e2e --test provider_cli_update_real_server_e2e --test c22_subagent_projection --test personal_management_real_server --test connectors_real_server_journey --test github_sdk_real_server_e2e --test project_add_real_server_e2e --test routine_dry_run_server_e2e --test think_session_real_server_e2e" \
-    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/release/af-desk-server --only tests/journeys/regression/x01.journey.json" \
-    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/release/af-desk-server --only tests/journeys/smoke/s01.journey.json" \
-    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/release/af-desk-server --expect-fail --only tests/journeys-redlist/x01.journey.json"; do
+    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/dist/af-desk-server --only tests/journeys/regression/x01.journey.json" \
+    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/dist/af-desk-server --only tests/journeys/smoke/s01.journey.json" \
+    "journey-runner:run --tier fake --server-bin $POS_BOX/server-rs/target/dist/af-desk-server --expect-fail --only tests/journeys-redlist/x01.journey.json"; do
     if ! grep -Fqx "$expected_call" "$POS_LOG"; then
       echo "FAIL ($shell_bin): positive run missing expected target execution: $expected_call" >&2
       cat "$POS_LOG" >&2
@@ -754,7 +1015,7 @@ for shell_bin in "${shells[@]}"; do
     cat "$POS_LOG" >&2
     exit 1
   fi
-  EXPECTED_NODE_CALLS="node:$POS_BOX/docs/design/agentflow-1215/generate-tokens.mjs --check
+  EXPECTED_NODE_CALLS="node:$POS_BOX/tools/generate-mobile-tokens.mjs --check
 node:$POS_BOX/tools/local-verification/check-fixture-list.mjs --check"
   if [ "$(grep '^node:' "$POS_LOG" || true)" != "$EXPECTED_NODE_CALLS" ]; then
     echo "FAIL ($shell_bin): expected exactly the Stage 10 design token check then the fixture-sensitive list check" >&2
@@ -762,7 +1023,17 @@ node:$POS_BOX/tools/local-verification/check-fixture-list.mjs --check"
     exit 1
   fi
 
-  STAGE10_REPORT_LINE="$(grep -F "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- completion-report --repo-root $POS_BOX --base main --out " "$POS_LOG" || true)"
+  LIST_COUNT="$(grep -Fc -- " --list" "$POS_LOG" || true)"
+  if [ "$LIST_COUNT" != "1" ]; then
+    echo "FAIL ($shell_bin): expected exactly 1 --list call in Stage 8, got $LIST_COUNT" >&2
+    exit 1
+  fi
+  TOOLS_BUILD_COUNT="$(awk '/ -p af-desk-tools --bin / && !/ --release$/ { c++ } END { print c + 0 }' "$POS_LOG")"
+  if [ "$TOOLS_BUILD_COUNT" != "1" ]; then
+    echo "FAIL ($shell_bin): expected exactly 1 af-desk-tools build across all stages, got $TOOLS_BUILD_COUNT" >&2
+    exit 1
+  fi
+  STAGE10_REPORT_LINE="$(grep -F "desk-tools:completion-report --repo-root $POS_BOX --base main --out " "$POS_LOG" || true)"
   if [ -z "$STAGE10_REPORT_LINE" ]; then
     echo "FAIL ($shell_bin): Stage 10 did not generate completion-report" >&2
     cat "$POS_LOG" >&2
@@ -774,13 +1045,31 @@ node:$POS_BOX/tools/local-verification/check-fixture-list.mjs --check"
     cat "$POS_LOG" >&2
     exit 1
   fi
-  EXPECTED_FEATURE_MAP_CALL="cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-feature-map-check -- --repo-root $POS_BOX --ledger-mode warn --base main --completion-report $STAGE10_REPORT_PATH"
+  EXPECTED_FEATURE_MAP_CALL="feature-map-check:--repo-root $POS_BOX --ledger-mode warn --base main --completion-report $STAGE10_REPORT_PATH"
   if ! grep -Fqx "$EXPECTED_FEATURE_MAP_CALL" "$POS_LOG"; then
     echo "FAIL ($shell_bin): Stage 10 did not pass generated --completion-report to af-feature-map-check: expected '$EXPECTED_FEATURE_MAP_CALL'" >&2
     cat "$POS_LOG" >&2
     exit 1
   fi
 done
+
+SUBSTEPS_LOG="$TMP_DIR/substeps.log"
+: > "$SUBSTEPS_LOG"
+PATH="$POS_BOX/bin:/usr/bin:/bin" \
+  CI=true \
+  MOCK_LOG="$SUBSTEPS_LOG" \
+  env -u CARGO_TARGET_DIR \
+  /bin/bash "$POS_BOX/tools/check-adr-ci.sh" --base main --stage 10 --stage10-substeps zero_python,fixture_list >/dev/null
+if ! grep -Fqx "node:$POS_BOX/tools/local-verification/check-fixture-list.mjs --check" "$SUBSTEPS_LOG"; then
+  echo "FAIL: --stage10-substeps did not run fixture_list" >&2
+  cat "$SUBSTEPS_LOG" >&2
+  exit 1
+fi
+if grep -Fq "cargo:" "$SUBSTEPS_LOG" || grep -Fq "pnpm:" "$SUBSTEPS_LOG"; then
+  echo "FAIL: --stage10-substeps zero_python,fixture_list unexpectedly invoked cargo or pnpm" >&2
+  cat "$SUBSTEPS_LOG" >&2
+  exit 1
+fi
 
 EXPLICIT_REPORT_LOG="$TMP_DIR/explicit-report.log"
 : > "$EXPLICIT_REPORT_LOG"
@@ -796,7 +1085,7 @@ if grep -Fq " completion-report " "$EXPLICIT_REPORT_LOG"; then
   cat "$EXPLICIT_REPORT_LOG" >&2
   exit 1
 fi
-if ! grep -Fqx "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-feature-map-check -- --repo-root $POS_BOX --ledger-mode warn --base main --completion-report $EXPLICIT_REPORT_FILE" "$EXPLICIT_REPORT_LOG"; then
+if ! grep -Fqx "feature-map-check:--repo-root $POS_BOX --ledger-mode warn --base main --completion-report $EXPLICIT_REPORT_FILE" "$EXPLICIT_REPORT_LOG"; then
   echo "FAIL: Stage 10 did not forward explicit --completion-report path to af-feature-map-check" >&2
   cat "$EXPLICIT_REPORT_LOG" >&2
   exit 1
@@ -815,7 +1104,7 @@ if grep -Fq " completion-report " "$DIRTY_LOCAL_LOG"; then
   cat "$DIRTY_LOCAL_LOG" >&2
   exit 1
 fi
-if ! grep -Fqx "cargo:run --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools --bin af-feature-map-check -- --repo-root $POS_BOX --ledger-mode warn --base main" "$DIRTY_LOCAL_LOG"; then
+if ! grep -Fqx "feature-map-check:--repo-root $POS_BOX --ledger-mode warn --base main" "$DIRTY_LOCAL_LOG"; then
   echo "FAIL: non-strict local dirty tree did not still run af-feature-map-check in warn mode" >&2
   cat "$DIRTY_LOCAL_LOG" >&2
   exit 1
@@ -918,18 +1207,20 @@ NEG_COUNT=0
 assert_fails() {
   local label="$1"
   local box="$2"
-  local fail_stage="$3"
-  local reached_stage="$4"
-  local stop_before_stage="$5"
-  local expected_substr="$6"
-  shift 6
+  local log="$3"
+  local case_tmpdir="$4"
+  local fail_stage="$5"
+  local reached_stage="$6"
+  local stop_before_stage="$7"
+  local expected_substr="$8"
+  shift 8
 
-  local log="$TMP_DIR/${label}.log"
   : > "$log"
   set +e
   local out
   out="$(
     PATH="$box/bin:/usr/bin:/bin" \
+    TMPDIR="$case_tmpdir" \
     CI=true \
     MOCK_LOG="$log" \
     MOCK_FAIL_STAGE="$fail_stage" \
@@ -980,175 +1271,575 @@ assert_fails() {
         ;;
     esac
   fi
-  NEG_COUNT=$((NEG_COUNT + 1))
 }
 
-MUT_BOX="$TMP_DIR/mut"
+apply_neg_mutation() {
+  local mut_kind="$1"
+  local box="$2"
+  local arr
+  case "$mut_kind" in
+    none)
+      ;;
+    removed_stage_entry)
+      grep -v '"8|provider_conformance|' "$box/tools/check-adr-ci.sh" > "$box/tools/check-adr-ci.sh.tmp"
+      mv "$box/tools/check-adr-ci.sh.tmp" "$box/tools/check-adr-ci.sh"
+      ;;
+    duplicate_stage_entry)
+      awk '{ print } /"1\|af_adr_lint\|/ { print }' "$box/tools/check-adr-ci.sh" > "$box/tools/check-adr-ci.sh.tmp"
+      mv "$box/tools/check-adr-ci.sh.tmp" "$box/tools/check-adr-ci.sh"
+      ;;
+    orphan_stage_fn_with_broken_awk)
+      awk '/^main "\$@"$/ { print "run_stage_13() {\n  :\n}" } { print }' "$box/tools/check-adr-ci.sh" > "$box/tools/check-adr-ci.sh.tmp"
+      mv "$box/tools/check-adr-ci.sh.tmp" "$box/tools/check-adr-ci.sh"
+      printf '#!/bin/sh\nexit 127\n' > "$box/bin/awk"
+      chmod +x "$box/bin/awk"
+      ;;
+    missing_runner_fn)
+      sed 's/|run_stage_5|/|run_stage_missing|/' "$box/tools/check-adr-ci.sh" > "$box/tools/check-adr-ci.sh.tmp"
+      mv "$box/tools/check-adr-ci.sh.tmp" "$box/tools/check-adr-ci.sh"
+      ;;
+    non_prefix_runner_fn)
+      sed 's/|run_stage_5|/|custom_stage_5|/' "$box/tools/check-adr-ci.sh" > "$box/tools/check-adr-ci.sh.tmp"
+      mv "$box/tools/check-adr-ci.sh.tmp" "$box/tools/check-adr-ci.sh"
+      ;;
+    empty_list:*)
+      arr="${mut_kind#empty_list:}"
+      awk -v arr="$arr" '
+        $0 ~ "^" arr "=\\(" { in_arr=1; print arr "=()"; next }
+        in_arr && /^\)/ { in_arr=0; next }
+        !in_arr { print }
+      ' "$box/tools/check-adr-ci.sh" > "$box/tools/check-adr-ci.sh.tmp"
+      mv "$box/tools/check-adr-ci.sh.tmp" "$box/tools/check-adr-ci.sh"
+      ;;
+    removed_stage10_spec)
+      grep -v 'JOURNEY_RUNNER_PKG|--lib --bins' "$box/tools/check-adr-ci.sh" > "$box/tools/check-adr-ci.sh.tmp"
+      mv "$box/tools/check-adr-ci.sh.tmp" "$box/tools/check-adr-ci.sh"
+      ;;
+    empty_stage10_pkg)
+      sed 's/"\$JOURNEY_RUNNER_PKG|--lib --bins"/"|--lib --bins"/' "$box/tools/check-adr-ci.sh" > "$box/tools/check-adr-ci.sh.tmp"
+      mv "$box/tools/check-adr-ci.sh.tmp" "$box/tools/check-adr-ci.sh"
+      ;;
+    whitespace_stage10_flags)
+      sed 's/"\$DESK_TOOLS_PKG|"/"\$DESK_TOOLS_PKG|   "/' "$box/tools/check-adr-ci.sh" > "$box/tools/check-adr-ci.sh.tmp"
+      mv "$box/tools/check-adr-ci.sh.tmp" "$box/tools/check-adr-ci.sh"
+      ;;
+    missing_lint_diff)
+      rm -f "$box/tools/lint-diff.sh"
+      ;;
+    missing_server_bin)
+      rm -f "$box/server-rs/target/dist/af-desk-server"
+      ;;
+    missing_gate_bin)
+      rm -f "$box/server-rs/target/release/af-desk-tools"
+      ;;
+    missing_journey_runner_bin)
+      rm -f "$box/server-rs/target/release/af-journey-runner"
+      ;;
+    python_listed_file_missing)
+      rm "$box/tools/dev-check.py"
+      grep -vx 'tools/dev-check.py' "$box/tracked-py.txt" > "$box/tracked-py.txt.tmp"
+      mv "$box/tracked-py.txt.tmp" "$box/tracked-py.txt"
+      ;;
+    python_listed_file_untracked)
+      grep -vx 'tools/dev-check.py' "$box/tracked-py.txt" > "$box/tracked-py.txt.tmp"
+      mv "$box/tracked-py.txt.tmp" "$box/tracked-py.txt"
+      ;;
+    *)
+      echo "FAIL: unknown negative control mutation '$mut_kind'" >&2
+      exit 1
+      ;;
+  esac
+}
 
-build_sandbox "$MUT_BOX"
-grep -v '"8|provider_conformance|' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-assert_fails "neg_removed_stage_entry" "$MUT_BOX" "" "" "1" "expected stage 8, got 9" --print-ssot
+run_neg_spec() {
+  local spec="$1"
+  local prefix="$2"
+  local label mut_kind fail_stage reached_stage stop_before_stage expected_substr raw_args
+  local case_dir case_box case_log case_tmpdir mut_ssot_out pw_calls
+  local -a cli_args
 
-build_sandbox "$MUT_BOX"
-awk '{ print } /"1\|af_adr_lint\|/ { print }' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-assert_fails "neg_duplicate_stage_entry" "$MUT_BOX" "" "" "1" "expected stage 2, got 1" --print-ssot
+  IFS='|' read -r label mut_kind fail_stage reached_stage stop_before_stage expected_substr raw_args <<< "$spec"
+  printf '%s\n' "$label" > "${prefix}.label"
 
-build_sandbox "$MUT_BOX"
-awk '/^main "\$@"$/ { print "run_stage_13() {\n  :\n}" } { print }' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-printf '#!/bin/sh\nexit 127\n' > "$MUT_BOX/bin/awk"
-chmod +x "$MUT_BOX/bin/awk"
-assert_fails "neg_orphan_stage_fn_with_broken_awk" "$MUT_BOX" "" "" "1" "orphan stage function not in CI_STAGE_INVENTORY: run_stage_13" --print-ssot
+  case_dir="${prefix}.work"
+  case_box="$case_dir/box"
+  case_log="$case_dir/mock.log"
+  case_tmpdir="$case_dir/tmpdir"
+  mkdir -p "$case_tmpdir"
+  copy_tree "$TEMPLATE_BOX" "$case_box"
+  apply_neg_mutation "$mut_kind" "$case_box"
 
-build_sandbox "$MUT_BOX"
-sed 's/|run_stage_5|/|run_stage_missing|/' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-assert_fails "neg_missing_runner_fn" "$MUT_BOX" "" "" "1" "missing runner function: run_stage_missing" --print-ssot
+  if [ "$mut_kind" = "removed_stage10_spec" ]; then
+    mut_ssot_out="$(TMPDIR="$case_tmpdir" /bin/bash "$case_box/tools/check-adr-ci.sh" --print-ssot)"
+    if [ "$mut_ssot_out" = "$EXPECTED_SSOT" ]; then
+      echo "FAIL ($label): --print-ssot still matched canonical SSOT after dropping Stage 10 target" >&2
+      rm -rf "$case_dir"
+      exit 1
+    fi
+  else
+    read -r -a cli_args <<< "$raw_args"
+    assert_fails "$label" "$case_box" "$case_log" "$case_tmpdir" "$fail_stage" "$reached_stage" "$stop_before_stage" "$expected_substr" "${cli_args[@]}"
+    if [ "$label" = "neg_stage_10_web_browser" ]; then
+      pw_calls="$(grep -c 'exec playwright install chromium' "$case_log" || true)"
+      if [ "$pw_calls" -ne 3 ]; then
+        echo "FAIL ($label): expected 3 playwright install attempts, got ${pw_calls}" >&2
+        rm -rf "$case_dir"
+        exit 1
+      fi
+    fi
+  fi
 
-build_sandbox "$MUT_BOX"
-sed 's/|run_stage_5|/|custom_stage_5|/' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-assert_fails "neg_non_prefix_runner_fn" "$MUT_BOX" "" "" "1" "runner_fn must start with run_stage_: custom_stage_5" --print-ssot
+  rm -rf "$case_dir"
+  printf 'ok\n' > "${prefix}.pass"
+}
 
-build_sandbox "$MUT_BOX"
-awk '
-  /^G1_SERVER_PKGS=\(/ { in_arr=1; print "G1_SERVER_PKGS=()"; next }
-  in_arr && /^\)/ { in_arr=0; next }
-  !in_arr { print }
-' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-assert_fails "neg_empty_g1_pkgs" "$MUT_BOX" "" "" "1" "SSOT validation failed (empty list: G1_SERVER_PKGS)" --print-ssot
+run_neg_s3_case() {
+  run_neg_spec "${NEG_S3_SPECS[$1]}" "$2"
+}
 
-build_sandbox "$MUT_BOX"
-awk '
-  /^STAGE10_CARGO_TEST_SPECS=\(/ { in_arr=1; print "STAGE10_CARGO_TEST_SPECS=()"; next }
-  in_arr && /^\)/ { in_arr=0; next }
-  !in_arr { print }
-' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-assert_fails "neg_empty_stage10_specs" "$MUT_BOX" "" "" "1" "SSOT validation failed (empty list: STAGE10_CARGO_TEST_SPECS)" --print-ssot
+run_neg_s4_case() {
+  run_neg_spec "${NEG_S4_SPECS[$1]}" "$2"
+}
 
-build_sandbox "$MUT_BOX"
-grep -v 'JOURNEY_RUNNER_PKG|--lib --bins' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-MUT_SSOT_OUT="$(/bin/bash "$MUT_BOX/tools/check-adr-ci.sh" --print-ssot)"
-if [ "$MUT_SSOT_OUT" = "$EXPECTED_SSOT" ]; then
-  echo "FAIL (neg_removed_stage10_spec): --print-ssot still matched canonical SSOT after dropping Stage 10 target" >&2
-  exit 1
-fi
-NEG_COUNT=$((NEG_COUNT + 1))
-
-build_sandbox "$MUT_BOX"
-sed 's/"\$JOURNEY_RUNNER_PKG|--lib --bins"/"|--lib --bins"/' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-assert_fails "neg_empty_stage10_pkg" "$MUT_BOX" "" "" "1" "invalid Stage 10 package" --print-ssot
-
-build_sandbox "$MUT_BOX"
-sed 's/"\$DESK_TOOLS_PKG|"/"\$DESK_TOOLS_PKG|   "/' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-assert_fails "neg_whitespace_stage10_flags" "$MUT_BOX" "" "" "1" "whitespace-only flags" --print-ssot
-
-build_sandbox "$MUT_BOX"
-rm -f "$MUT_BOX/tools/lint-diff.sh"
-assert_fails "neg_missing_lint_diff" "$MUT_BOX" "" "2" "3" "Stage 2 failed (missing" --base main
-
-build_sandbox "$MUT_BOX"
-rm -f "$MUT_BOX/server-rs/target/release/af-desk-server"
-assert_fails "neg_missing_server_bin" "$MUT_BOX" "" "11" "" "Stage 11 failed (missing executable" --base main
-
+NEG_S3_SPECS=(
+  "neg_removed_stage_entry|removed_stage_entry|||1|expected stage 8, got 9|--print-ssot"
+  "neg_duplicate_stage_entry|duplicate_stage_entry|||1|expected stage 2, got 1|--print-ssot"
+  "neg_orphan_stage_fn_with_broken_awk|orphan_stage_fn_with_broken_awk|||1|orphan stage function not in CI_STAGE_INVENTORY: run_stage_13|--print-ssot"
+  "neg_missing_runner_fn|missing_runner_fn|||1|missing runner function: run_stage_missing|--print-ssot"
+  "neg_non_prefix_runner_fn|non_prefix_runner_fn|||1|runner_fn must start with run_stage_: custom_stage_5|--print-ssot"
+  "neg_empty_g1_pkgs|empty_list:G1_SERVER_PKGS|||1|SSOT validation failed (empty list: G1_SERVER_PKGS)|--print-ssot"
+  "neg_empty_stage10_specs|empty_list:STAGE10_CARGO_TEST_SPECS|||1|SSOT validation failed (empty list: STAGE10_CARGO_TEST_SPECS)|--print-ssot"
+  "neg_removed_stage10_spec|removed_stage10_spec|||||--print-ssot"
+  "neg_empty_stage10_pkg|empty_stage10_pkg|||1|invalid Stage 10 package|--print-ssot"
+  "neg_whitespace_stage10_flags|whitespace_stage10_flags|||1|whitespace-only flags|--print-ssot"
+  "neg_missing_lint_diff|missing_lint_diff||2|3|Stage 2 failed (missing|--base main"
+  "neg_missing_server_bin|missing_server_bin||11||Stage 11 failed (missing executable|--base main"
+)
 for arr in SERVER_TEST_TARGETS SERVER_LIB_TEST_FILTERS STAGE10_JOURNEY_RUNNER_E2E_TARGETS STAGE10_DESK_PROTOCOL_UNIT_TARGETS STAGE10_SERVER_ISOLATED_E2E_TARGETS; do
-  build_sandbox "$MUT_BOX"
-  awk -v arr="$arr" '
-    $0 ~ "^" arr "=\\(" { in_arr=1; print arr "=()"; next }
-    in_arr && /^\)/ { in_arr=0; next }
-    !in_arr { print }
-  ' "$MUT_BOX/tools/check-adr-ci.sh" > "$MUT_BOX/tools/check-adr-ci.sh.tmp"
-  mv "$MUT_BOX/tools/check-adr-ci.sh.tmp" "$MUT_BOX/tools/check-adr-ci.sh"
-  assert_fails "neg_empty_$arr" "$MUT_BOX" "" "" "1" "SSOT validation failed (empty list: $arr)" --print-ssot
+  NEG_S3_SPECS+=("neg_empty_${arr}|empty_list:${arr}|||1|SSOT validation failed (empty list: ${arr})|--print-ssot")
 done
+NEG_S3_SPECS+=(
+  "neg_missing_gate_bin|missing_gate_bin||6|7|Stage 6 failed (missing executable|--base main"
+  "neg_missing_journey_runner_bin|missing_journey_runner_bin||12||Stage 12 failed (missing executable|--base main"
+  "neg_unknown_stage_selector|none|||1|unknown stage selector: nonexistent|--stage nonexistent"
+  "neg_unknown_stage10_substep|none|||1|unknown stage 10 substep: bogus|--stage 10 --stage10-substeps bogus"
+)
 
-build_sandbox "$MUT_BOX"
-rm -f "$MUT_BOX/server-rs/target/release/af-desk-tools"
-assert_fails "neg_missing_gate_bin" "$MUT_BOX" "" "6" "7" "Stage 6 failed (missing executable" --base main
-
-build_sandbox "$MUT_BOX"
-rm -f "$MUT_BOX/server-rs/target/release/af-journey-runner"
-assert_fails "neg_missing_journey_runner_bin" "$MUT_BOX" "" "12" "" "Stage 12 failed (missing executable" --base main
-
-build_sandbox "$MUT_BOX"
-assert_fails "neg_unknown_stage_selector" "$MUT_BOX" "" "" "1" "unknown stage selector: nonexistent" --stage nonexistent
+run_job_pool "neg_s3" "${#NEG_S3_SPECS[@]}" run_neg_s3_case
+NEG_COUNT=$((NEG_COUNT + POOL_PASS_COUNT))
 
 echo "==> [4/4] Negative controls: per-stage failure propagation (stages 1..12)"
-build_sandbox "$MUT_BOX"
-assert_fails "neg_stage_1" "$MUT_BOX" "1" "1" "2" "[stage 1/12]" --base main
-assert_fails "neg_stage_2" "$MUT_BOX" "2" "2" "3" "[stage 2/12]" --base main
-assert_fails "neg_stage_3" "$MUT_BOX" "3" "3" "4" "Diff in sample.rs at line 1:" --base main
-assert_fails "neg_stage_4" "$MUT_BOX" "4" "4" "5" "[stage 4/12]" --base main
-assert_fails "neg_stage_5" "$MUT_BOX" "5" "5" "6" "[stage 5/12]" --base main
-assert_fails "neg_stage_6_gate" "$MUT_BOX" "6" "6" "7" "[stage 6/12]" --base main
-assert_fails "neg_stage_7_guards" "$MUT_BOX" "7_guards" "7" "8" "[stage 7/12]" --base main
+NEG_S4_SPECS=(
+  "neg_stage_1|none|1|1|2|[stage 1/12]|--base main"
+  "neg_stage_2|none|2|2|3|[stage 2/12]|--base main"
+  "neg_stage_3|none|3|3|4|Diff in sample.rs at line 1:|--base main"
+  "neg_stage_4|none|4|4|5|[stage 4/12]|--base main"
+  "neg_stage_5|none|5|5|6|[stage 5/12]|--base main"
+  "neg_stage_6_gate|none|6|6|7|[stage 6/12]|--base main"
+  "neg_stage_7_guards|none|7_guards|7|8|[stage 7/12]|--base main"
+)
 for t in "${STAGE8_SERVER_TEST_TARGETS[0]}" "${STAGE8_SERVER_TEST_TARGETS[${#STAGE8_SERVER_TEST_TARGETS[@]}-1]}"; do
-  assert_fails "neg_stage_8_$t" "$MUT_BOX" "8_$t" "8" "9" "[stage 8/12]" --base main
+  NEG_S4_SPECS+=("neg_stage_8_${t}|none|8_${t}|8|9|[stage 8/12]|--base main")
 done
-assert_fails "neg_pinned_af" "$MUT_BOX" "pinned-af" "" "" "[pinned-af]" --stage pinned-af
-assert_fails "neg_stage_8_lib" "$MUT_BOX" "8_lib" "8" "9" "[stage 8/12]" --base main
-assert_fails "neg_stage_8_fourth_provider" "$MUT_BOX" "8_fourth_provider" "8" "9" "[stage 8/12]" --base main
-assert_fails "neg_stage_8_empty_list" "$MUT_BOX" "8_empty_list" "8" "9" "lib test filter matches no test" --base main
-assert_fails "neg_stage_9" "$MUT_BOX" "9" "9" "10" "[stage 9/12]" --base main
-assert_fails "neg_stage_9_badref" "$MUT_BOX" "9_badref" "9" "10" "Stage 9 failed (invalid --base ref" --base main
-assert_fails "neg_stage_10_contracts" "$MUT_BOX" "10" "10" "11" "generated TS contracts drifted" --base main
-assert_fails "neg_stage_10_spacing" "$MUT_BOX" "10_spacing" "10" "11" "generated spacing tokens drifted" --base main
-assert_fails "neg_stage_10_design_tokens" "$MUT_BOX" "10_design_tokens" "10" "11" "generated design tokens drifted" --base main
-assert_fails "neg_stage_10_desk_tools" "$MUT_BOX" "10_desk_tools" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_journey" "$MUT_BOX" "10_journey" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_journey_e2e" "$MUT_BOX" "10_journey_e2e" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_server_isolated_e2e" "$MUT_BOX" "10_server_isolated_e2e" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_qa_node" "$MUT_BOX" "10_qa_node" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_policy" "$MUT_BOX" "10_policy" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_protocol" "$MUT_BOX" "10_protocol" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_server_build" "$MUT_BOX" "10_server_build" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_web_journey" "$MUT_BOX" "10_web_journey" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_web_unit" "$MUT_BOX" "10_web_unit" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_web_build" "$MUT_BOX" "10_web_build" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_web_browser" "$MUT_BOX" "10_web_browser" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_web_e2e" "$MUT_BOX" "10_web_e2e" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_desk_db" "$MUT_BOX" "10_desk_db" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_vault" "$MUT_BOX" "10_vault" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_tamper" "$MUT_BOX" "10_tamper" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_arch_lint" "$MUT_BOX" "10_arch_lint" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_review_gate" "$MUT_BOX" "10_review_gate" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_factory_core" "$MUT_BOX" "10_factory_core" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_redact" "$MUT_BOX" "10_redact" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_skills_sync" "$MUT_BOX" "10_skills_sync" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_factory_eval" "$MUT_BOX" "10_factory_eval" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_shadow_verifier" "$MUT_BOX" "10_shadow_verifier" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_skill_bundle" "$MUT_BOX" "10_skill_bundle" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_skills_mcp" "$MUT_BOX" "10_skills_mcp" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_desk_protocol_unit" "$MUT_BOX" "10_desk_protocol_unit" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_parity" "$MUT_BOX" "10_parity" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_completion_report" "$MUT_BOX" "10_completion_report" "10" "11" "completion-report generation failed" --base main
-assert_fails "neg_stage_10_feature_map" "$MUT_BOX" "10_feature_map" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_drift" "$MUT_BOX" "10_drift" "10" "11" "[stage 10/12]" --base main
-assert_fails "neg_stage_10_python" "$MUT_BOX" "10_py" "10" "11" "tracked Python files found" --base main
-build_sandbox "$MUT_BOX"
-rm "$MUT_BOX/tools/dev-check.py"
-grep -vx 'tools/dev-check.py' "$MUT_BOX/tracked-py.txt" > "$MUT_BOX/tracked-py.txt.tmp"
-mv "$MUT_BOX/tracked-py.txt.tmp" "$MUT_BOX/tracked-py.txt"
-assert_fails "neg_stage_10_python_listed_file_missing" "$MUT_BOX" "" "10" "11" "allowlist names missing files" --base main
-build_sandbox "$MUT_BOX"
-grep -vx 'tools/dev-check.py' "$MUT_BOX/tracked-py.txt" > "$MUT_BOX/tracked-py.txt.tmp"
-mv "$MUT_BOX/tracked-py.txt.tmp" "$MUT_BOX/tracked-py.txt"
-assert_fails "neg_stage_10_python_listed_file_untracked" "$MUT_BOX" "" "10" "11" "allowlist names missing files" --base main
-build_sandbox "$MUT_BOX"
-assert_fails "neg_stage_10_untracked" "$MUT_BOX" "10_untracked" "10" "11" "untracked generated contract files detected" --base main
-assert_fails "neg_stage_11_g1" "$MUT_BOX" "11_g1" "11" "12" "[stage 11/12]" --base main
-assert_fails "neg_stage_11_g3" "$MUT_BOX" "11_g3" "11" "12" "[stage 11/12]" --base main
-assert_fails "neg_stage_11_g5" "$MUT_BOX" "11_g5" "11" "12" "[stage 11/12]" --base main
-assert_fails "neg_stage_11_e2e" "$MUT_BOX" "11_e2e" "11" "12" "[stage 11/12]" --base main
-assert_fails "neg_stage_12_redlist_pass" "$MUT_BOX" "12_redlist_pass" "12" "" "red-list unexpected pass" --base main
-assert_fails "neg_stage_12_redlist_harness" "$MUT_BOX" "12_redlist_harness" "12" "" "red-list harness error" --base main
-assert_fails "neg_stage_12_regression_fail" "$MUT_BOX" "12_regression" "12" "" "regression journey floor failure" --base main
+NEG_S4_SPECS+=(
+  "neg_pinned_af|none|pinned-af|||[pinned-af]|--stage pinned-af"
+  "neg_stage_8_lib|none|8_lib|8|9|[stage 8/12]|--base main"
+  "neg_stage_8_fourth_provider|none|8_fourth_provider|8|9|[stage 8/12]|--base main"
+  "neg_stage_8_empty_list|none|8_empty_list|8|9|lib test filter matches no test|--base main"
+  "neg_stage_9|none|9|9|10|[stage 9/12]|--base main"
+  "neg_stage_9_badref|none|9_badref|9|10|Stage 9 failed (invalid --base ref|--base main"
+  "neg_stage_10_contracts|none|10|10|11|generated TS contracts drifted|--base main"
+  "neg_stage_10_spacing|none|10_spacing|10|11|generated spacing tokens drifted|--base main"
+  "neg_stage_10_design_tokens|none|10_design_tokens|10|11|generated design tokens drifted|--base main"
+  "neg_stage_10_desk_tools|none|10_desk_tools|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_journey|none|10_journey|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_journey_e2e|none|10_journey_e2e|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_server_isolated_e2e|none|10_server_isolated_e2e|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_qa_node|none|10_qa_node|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_policy|none|10_policy|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_protocol|none|10_protocol|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_server_build|none|10_server_build|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_web_journey|none|10_web_journey|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_web_unit|none|10_web_unit|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_web_build|none|10_web_build|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_web_browser|none|10_web_browser|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_web_e2e|none|10_web_e2e|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_desk_db|none|10_desk_db|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_vault|none|10_vault|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_tamper|none|10_tamper|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_arch_lint|none|10_arch_lint|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_review_gate|none|10_review_gate|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_factory_core|none|10_factory_core|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_redact|none|10_redact|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_skills_sync|none|10_skills_sync|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_factory_eval|none|10_factory_eval|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_shadow_verifier|none|10_shadow_verifier|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_skill_bundle|none|10_skill_bundle|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_skills_mcp|none|10_skills_mcp|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_desk_protocol_unit|none|10_desk_protocol_unit|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_parity|none|10_parity|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_completion_report|none|10_completion_report|10|11|completion-report generation failed|--base main"
+  "neg_stage_10_feature_map|none|10_feature_map|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_drift|none|10_drift|10|11|[stage 10/12]|--base main"
+  "neg_stage_10_python|none|10_py|10|11|tracked Python files found|--base main"
+  "neg_stage_10_python_listed_file_missing|python_listed_file_missing||10|11|allowlist names missing files|--base main"
+  "neg_stage_10_python_listed_file_untracked|python_listed_file_untracked||10|11|allowlist names missing files|--base main"
+  "neg_stage_10_untracked|none|10_untracked|10|11|untracked generated contract files detected|--base main"
+  "neg_stage_11_g1|none|11_g1|11|12|[stage 11/12]|--base main"
+  "neg_stage_11_g3|none|11_g3|11|12|[stage 11/12]|--base main"
+  "neg_stage_11_g5|none|11_g5|11|12|[stage 11/12]|--base main"
+  "neg_stage_11_e2e|none|11_e2e|11|12|[stage 11/12]|--base main"
+  "neg_stage_12_redlist_pass|none|12_redlist_pass|12||red-list unexpected pass|--base main"
+  "neg_stage_12_redlist_harness|none|12_redlist_harness|12||red-list harness error|--base main"
+  "neg_stage_12_regression_fail|none|12_regression|12||regression journey floor failure|--base main"
+)
 
-echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT}"
+run_job_pool "neg_s4" "${#NEG_S4_SPECS[@]}" run_neg_s4_case
+NEG_COUNT=$((NEG_COUNT + POOL_PASS_COUNT))
+
+echo "==> [5/5] Workflow SSOT stage union & changed-only planner regression check"
+PLAN_JSON="$("$CI_SCRIPT" --print-plan)"
+WORKFLOW_ADR="$REPO_ROOT/.github/workflows/adr-dev-guide-ci.yml"
+WORKFLOW_SKILLS="$REPO_ROOT/.github/workflows/skills-overlap-ci.yml"
+node -e '
+  const fs = require("node:fs");
+  const ssotText = process.argv[1];
+  const planText = process.argv[2];
+  const adrYml = fs.readFileSync(process.argv[3], "utf8");
+  const skillsYml = fs.readFileSync(process.argv[4], "utf8");
+
+  const ssotStages = ssotText
+    .split("\n")
+    .filter((l) => l.startsWith("STAGE|"))
+    .map((l) => l.split("|")[1]);
+  const planMap = {};
+  for (const line of planText.split("\n")) {
+    const idx = line.indexOf("=");
+    if (idx > 0) planMap[line.slice(0, idx)] = line.slice(idx + 1);
+  }
+  const planStages = planMap.stages.split(",");
+  if (JSON.stringify(ssotStages) !== JSON.stringify(planStages)) {
+    console.error("FAIL: --print-plan stages mismatch SSOT:", ssotStages, planStages);
+    process.exit(1);
+  }
+
+  const covered = new Set();
+  for (const m of adrYml.matchAll(/for s in ([0-9 ]+); do/g)) {
+    for (const s of m[1].trim().split(/\s+/)) covered.add(s);
+  }
+  for (const m of adrYml.matchAll(/--stage ([0-9]+)/g)) {
+    covered.add(m[1]);
+  }
+  for (const m of adrYml.matchAll(/has_stage ([0-9]+)/g)) {
+    covered.add(m[1]);
+  }
+  if (adrYml.includes("RUN_STAGE8")) covered.add("8");
+  if (adrYml.includes("RUN_STAGE12")) covered.add("12");
+  for (const s of ssotStages) {
+    if (!covered.has(s)) {
+      console.error("FAIL: workflow does not cover SSOT stage", s);
+      process.exit(1);
+    }
+  }
+
+  const allSubsteps = planMap.stage10_substeps.split(",");
+  const staticSubsteps = planMap.static_stage10_substeps.split(",");
+  if (staticSubsteps.includes("feature_map")) {
+    console.error("FAIL: feature_map must not be in static_stage10_substeps");
+    process.exit(1);
+  }
+  const coveredSubsteps = new Set(staticSubsteps);
+  if (adrYml.includes("run_rust_crates")) coveredSubsteps.add("server_crates");
+  if (adrYml.includes("desk_protocol_unit")) coveredSubsteps.add("desk_protocol_unit");
+  if (adrYml.includes("web_unit,web_build,web_server_e2e")) {
+    coveredSubsteps.add("web_unit");
+    coveredSubsteps.add("web_build");
+    coveredSubsteps.add("web_server_e2e");
+  }
+  if (adrYml.includes("RUN_STAGE10_E2E")) coveredSubsteps.add("server_e2e");
+  if (adrYml.includes("RUN_FEATURE_MAP") && adrYml.includes("--stage10-substeps feature_map")) {
+    coveredSubsteps.add("feature_map");
+  }
+  for (const sub of allSubsteps) {
+    if (!coveredSubsteps.has(sub)) {
+      console.error("FAIL: workflow does not cover Stage 10 substep", sub);
+      process.exit(1);
+    }
+  }
+
+  if (adrYml.includes("property_routes::")) {
+    console.error("FAIL: dead property_routes:: branch still present");
+    process.exit(1);
+  }
+  const requiredAdrSnippets = [
+    "fs.mkdirSync(extractDir, { recursive: true })",
+    "--extract-to server-rs",
+    "--extract-overwrite",
+    "--no-tests fail",
+    "af-desk-server-default",
+    "filterset.txt is missing or empty",
+    "!cancelled()",
+    "needs.plan.result == \x27success\x27",
+  ];
+  for (const snippet of requiredAdrSnippets) {
+    if (!adrYml.includes(snippet)) {
+      console.error("FAIL: adr-dev-guide-ci.yml missing required safeguard:", snippet);
+      process.exit(1);
+    }
+  }
+  const cratesSection = adrYml.split("rust-crates:")[1]?.split("rust-test-build:")[0] || "";
+  if (!cratesSection.includes("components: rustfmt")) {
+    console.error("FAIL: rust-crates missing components: rustfmt");
+    process.exit(1);
+  }
+  const assertRetryStep = (label, stepText, cmd, extra = []) => {
+    const required = [
+      cmd,
+      "|| rc=$?",
+      "[ \"$attempt\" -ge 3 ]",
+      "exit \"$rc\"",
+      "sleep $((attempt * 5))",
+      ...extra,
+    ];
+    for (const token of required) {
+      if (!stepText.includes(token)) {
+        console.error(`FAIL: ${label} missing required retry/fail-closed clause: ${token}`);
+        process.exit(1);
+      }
+    }
+  };
+  const webSection = adrYml.split("web-and-e2e:")[1]?.split("release-and-journeys:")[0] || "";
+  for (const [name, sec] of [["rust-crates", cratesSection], ["web-and-e2e", webSection]]) {
+    const steps = sec.split(/\n\s*-\s+name:\s*/);
+    const cacheStep = steps.find((s) => s.startsWith("Setup pnpm cache")) || "";
+    const installStep = steps.find((s) => s.startsWith("Install app dependencies")) || "";
+    assertRetryStep(`${name} Setup pnpm cache`, cacheStep, "pnpm --dir app store path --silent", [
+      "shell: bash",
+      "[ -n \"$store_dir\" ]",
+      "rc=1\n",
+    ]);
+    assertRetryStep(`${name} Install app dependencies`, installStep, "pnpm install --frozen-lockfile", [
+      "shell: bash",
+    ]);
+  }
+  const shardSection = adrYml.split("rust-test-shard:")[1]?.split("web-and-e2e:")[0] || "";
+  if (!shardSection.includes("dtolnay/rust-toolchain@")) {
+    console.error("FAIL: rust-test-shard missing dtolnay/rust-toolchain");
+    process.exit(1);
+  }
+  if (!shardSection.includes("AFDESK_JOURNEY_RUNNER_BIN") || !shardSection.includes("AFDESK_QA_NODE_BIN")) {
+    console.error("FAIL: rust-test-shard missing helper bin env vars");
+    process.exit(1);
+  }
+  if (!skillsYml.includes("~/.local/share/uv/python")) {
+    console.error("FAIL: skills-overlap-ci.yml missing ~/.local/share/uv/python cache path");
+    process.exit(1);
+  }
+  if (!skillsYml.includes("skillevaluator\" --version")) {
+    console.error("FAIL: skills-overlap-ci.yml missing skillevaluator --version guard");
+    process.exit(1);
+  }
+  const skillsSteps = skillsYml.split(/\n\s*-\s+name:\s*/);
+  const gitleaksStep = skillsSteps.find((s) => s.startsWith("Install Gitleaks")) || "";
+  if (!gitleaksStep.includes("curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 120") || !gitleaksStep.includes("sha256sum -c -")) {
+    console.error("FAIL: skills-overlap-ci.yml gitleaks step missing retry flags or sha256sum verification");
+    process.exit(1);
+  }
+  const skillEvalStep = skillsSteps.find((s) => s.startsWith("Install pinned NVIDIA SkillEvaluator CLI")) || "";
+  assertRetryStep("skills-overlap-ci.yml SkillEvaluator", skillEvalStep, "uv tool install --python 3.13 --force \"skillevaluator==1.2.1\"", [
+    "skillevaluator\" --version",
+  ]);
+  const ciSh = fs.readFileSync(process.argv[5], "utf8");
+  for (const token of [
+    "playwright install chromium",
+    "|| pw_rc=$?",
+    "[ \"$pw_attempt\" -ge 3 ]",
+    "return \"$pw_rc\"",
+    "sleep $((pw_attempt * 5))",
+  ]) {
+    if (!ciSh.includes(token)) {
+      console.error(`FAIL: check-adr-ci.sh missing playwright retry/fail-closed clause: ${token}`);
+      process.exit(1);
+    }
+  }
+' "$EXPECTED_SSOT" "$PLAN_JSON" "$WORKFLOW_ADR" "$WORKFLOW_SKILLS" "$CI_SCRIPT"
+
+PLAN_BOX="$TMP_DIR/plan-box"
+mkdir -p \
+  "$PLAN_BOX/tools" \
+  "$PLAN_BOX/.github/workflows" \
+  "$PLAN_BOX/docs/handoff" \
+  "$PLAN_BOX/docs/design" \
+  "$PLAN_BOX/app/apps/web/src/components" \
+  "$PLAN_BOX/mobile/android/app" \
+  "$PLAN_BOX/server-rs/src" \
+  "$PLAN_BOX/experiments" \
+  "$PLAN_BOX/tests" \
+  "$PLAN_BOX/.agent-flow" \
+  "$PLAN_BOX/design/model"
+cp "$CI_SCRIPT" "$PLAN_BOX/tools/check-adr-ci.sh"
+echo "base" > "$PLAN_BOX/tools/helper.sh"
+echo "base" > "$PLAN_BOX/.github/workflows/adr-dev-guide-ci.yml"
+echo "base" > "$PLAN_BOX/docs/handoff/isolated-note-zz.md"
+echo "base" > "$PLAN_BOX/docs/handoff/ref-note-zz.md"
+echo "base" > "$PLAN_BOX/docs/design/sample.md"
+echo "base" > "$PLAN_BOX/app/apps/web/src/components/IsolatedZz.tsx"
+echo "base" > "$PLAN_BOX/mobile/android/app/IsolatedZz.kt"
+echo "fn main() { let _ = \"ref-note-zz.md\"; }" > "$PLAN_BOX/server-rs/src/main.rs"
+echo "ok" > "$PLAN_BOX/experiments/.keep"
+echo "ok" > "$PLAN_BOX/tests/.keep"
+echo "ok" > "$PLAN_BOX/.agent-flow/.keep"
+echo "ok" > "$PLAN_BOX/design/model/.keep"
+git -C "$PLAN_BOX" init -q -b main
+git -C "$PLAN_BOX" add -A
+git -C "$PLAN_BOX" -c user.email=t@t -c user.name=t commit -q -m init
+
+plan_val() {
+  local plan="$1" key="$2"
+  printf '%s\n' "$plan" | awk -F= -v k="$key" '$1 == k { print $2; exit }'
+}
+
+assert_plan_field() {
+  local label="$1" plan="$2" key="$3" expected="$4"
+  local actual
+  actual="$(plan_val "$plan" "$key")"
+  if [ "$actual" != "$expected" ]; then
+    echo "FAIL ($label): expected ${key}=${expected}, got '${actual}'" >&2
+    printf '%s\n' "$plan" >&2
+    exit 1
+  fi
+}
+
+run_plan_case() {
+  local idx="$1"
+  local prefix="$2"
+  local spec="${PLAN_SPECS[$idx]}"
+  local case_dir case_box case_tmpdir plan fallback_path
+  case_dir="${prefix}.work"
+  case_box="$case_dir/plan-box"
+  case_tmpdir="$case_dir/tmpdir"
+  mkdir -p "$case_tmpdir"
+  copy_tree "$PLAN_TEMPLATE" "$case_box"
+
+  case "$spec" in
+    docs_only)
+      printf '%s\n' "docs_only" > "${prefix}.label"
+      echo "change" >> "$case_box/docs/handoff/isolated-note-zz.md"
+      plan="$(TMPDIR="$case_tmpdir" bash "$case_box/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+      assert_plan_field "docs_only" "$plan" "full_run" "false"
+      assert_plan_field "docs_only" "$plan" "categories" "docs"
+      assert_plan_field "docs_only" "$plan" "stages" "2,7,9,10"
+      assert_plan_field "docs_only" "$plan" "static_stage10_substeps" "zero_python,fixture_list"
+      assert_plan_field "docs_only" "$plan" "run_feature_map" "false"
+      assert_plan_field "docs_only" "$plan" "run_release_journeys" "false"
+      assert_plan_field "docs_only" "$plan" "run_rust_test_build" "false"
+      assert_plan_field "docs_only" "$plan" "run_rust_test_shard" "false"
+      assert_plan_field "docs_only" "$plan" "run_web_e2e" "false"
+      assert_plan_field "docs_only" "$plan" "run_clippy_gpui" "false"
+      assert_plan_field "docs_only" "$plan" "run_rust_crates" "false"
+      ;;
+    web_only)
+      printf '%s\n' "web_only" > "${prefix}.label"
+      echo "change" >> "$case_box/app/apps/web/src/components/IsolatedZz.tsx"
+      plan="$(TMPDIR="$case_tmpdir" bash "$case_box/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+      assert_plan_field "web_only" "$plan" "full_run" "false"
+      assert_plan_field "web_only" "$plan" "categories" "web"
+      assert_plan_field "web_only" "$plan" "stages" "1,2,6,7,8,9,10,11"
+      assert_plan_field "web_only" "$plan" "run_feature_map" "true"
+      assert_plan_field "web_only" "$plan" "run_web_e2e" "true"
+      assert_plan_field "web_only" "$plan" "run_stage8" "true"
+      assert_plan_field "web_only" "$plan" "run_stage10_e2e" "false"
+      assert_plan_field "web_only" "$plan" "run_stage12" "false"
+      ;;
+    mobile_only)
+      printf '%s\n' "mobile_only" > "${prefix}.label"
+      echo "change" >> "$case_box/mobile/android/app/IsolatedZz.kt"
+      plan="$(TMPDIR="$case_tmpdir" bash "$case_box/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+      assert_plan_field "mobile_only" "$plan" "full_run" "false"
+      assert_plan_field "mobile_only" "$plan" "categories" "mobile"
+      assert_plan_field "mobile_only" "$plan" "stages" "2,6,7,9,10,11"
+      assert_plan_field "mobile_only" "$plan" "run_feature_map" "true"
+      assert_plan_field "mobile_only" "$plan" "run_release_journeys" "true"
+      assert_plan_field "mobile_only" "$plan" "run_web_e2e" "false"
+      assert_plan_field "mobile_only" "$plan" "run_rust_test_build" "false"
+      ;;
+    web_ts)
+      printf '%s\n' "web_ts" > "${prefix}.label"
+      mkdir -p "$case_box/app/apps/web/src/components"
+      echo "export const x = 1;" > "$case_box/app/apps/web/src/components/example.ts"
+      git -C "$case_box" add app/apps/web/src/components/example.ts
+      plan="$(TMPDIR="$case_tmpdir" bash "$case_box/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+      assert_plan_field "web_ts" "$plan" "full_run" "false"
+      assert_plan_field "web_ts" "$plan" "categories" "web"
+      ;;
+    fallback:*)
+      fallback_path="${spec#fallback:}"
+      printf '%s\n' "fallback_${fallback_path}" > "${prefix}.label"
+      if [ -f "$case_box/$fallback_path" ]; then
+        echo "change" >> "$case_box/$fallback_path"
+      else
+        mkdir -p "$(dirname "$case_box/$fallback_path")"
+        echo "new" > "$case_box/$fallback_path"
+        git -C "$case_box" add "$fallback_path"
+      fi
+      plan="$(TMPDIR="$case_tmpdir" bash "$case_box/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+      assert_plan_field "fallback_${fallback_path}" "$plan" "full_run" "true"
+      ;;
+    fallback_delete)
+      printf '%s\n' "fallback_delete" > "${prefix}.label"
+      git -C "$case_box" rm -q docs/handoff/isolated-note-zz.md
+      plan="$(TMPDIR="$case_tmpdir" bash "$case_box/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+      assert_plan_field "fallback_delete" "$plan" "full_run" "true"
+      ;;
+    fallback_rename_to_tools)
+      printf '%s\n' "fallback_rename_to_tools" > "${prefix}.label"
+      git -C "$case_box" mv docs/handoff/isolated-note-zz.md tools/moved-note-zz.md
+      plan="$(TMPDIR="$case_tmpdir" bash "$case_box/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+      assert_plan_field "fallback_rename_to_tools" "$plan" "full_run" "true"
+      ;;
+    fallback_rename_referenced_doc)
+      printf '%s\n' "fallback_rename_referenced_doc" > "${prefix}.label"
+      git -C "$case_box" mv docs/handoff/ref-note-zz.md docs/handoff/moved-ref-note-zz.md
+      plan="$(TMPDIR="$case_tmpdir" bash "$case_box/tools/check-adr-ci.sh" --base main --changed-only --print-plan)"
+      assert_plan_field "fallback_rename_referenced_doc" "$plan" "full_run" "true"
+      ;;
+    *)
+      echo "FAIL: unknown plan case '$spec'" >&2
+      rm -rf "$case_dir"
+      exit 1
+      ;;
+  esac
+
+  rm -rf "$case_dir"
+  printf 'ok\n' > "${prefix}.pass"
+}
+
+PLAN_TEMPLATE="$PLAN_BOX"
+PLAN_SPECS=(
+  "docs_only"
+  "web_only"
+  "mobile_only"
+  "web_ts"
+  "fallback:tools/helper.sh"
+  "fallback:.github/workflows/adr-dev-guide-ci.yml"
+  "fallback:docs/design/sample.md"
+  "fallback:docs/design/a/b.mjs"
+  "fallback:docs/sub/script.ts"
+  "fallback:docs/handoff/new.mjs"
+  "fallback:docs/handoff/new.js"
+  "fallback:docs/handoff/new.ts"
+  "fallback:docs/handoff/new.sh"
+  "fallback:docs/handoff/new.py"
+  "fallback:docs/handoff/new.json"
+  "fallback:docs/handoff/new.toml"
+  "fallback:docs/handoff/new.yml"
+  "fallback:docs/handoff/new.yaml"
+  "fallback_delete"
+  "fallback_rename_to_tools"
+  "fallback_rename_referenced_doc"
+)
+
+run_job_pool "plan_cases" "${#PLAN_SPECS[@]}" run_plan_case
+PLAN_CASES="$POOL_PASS_COUNT"
+
+echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT} changed_only_cases=${PLAN_CASES}"

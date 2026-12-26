@@ -23,11 +23,12 @@ use crate::bot_chat_runner::{
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::factory::github_gh::GhCli;
+use crate::http_primitives::RouteRequest;
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::lsp_manager::LspManager;
 use crate::power_gate::{BeforeDeliveryGate, PowerGate};
-use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
-use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
+use crate::runtime_state::BotRuntimeState;
 #[cfg(test)]
 use crate::timezone::budget_periods;
 pub use crate::timezone::resolve_timezone_offset;
@@ -322,43 +323,6 @@ fn last_day_of_month(year: i32, month: u32) -> Option<u32> {
     NaiveDate::from_ymd_opt(ny, nm, 1)?
         .pred_opt()
         .map(|d| d.day())
-}
-
-impl CronTimezone {
-    fn components(self, dt_utc: DateTime<Utc>) -> (usize, u32, u32, usize, usize) {
-        match self {
-            Self::Iana(tz) => {
-                let local = dt_utc.with_timezone(&tz);
-                (
-                    local.month() as usize,
-                    local.day(),
-                    local.weekday().num_days_from_sunday(),
-                    local.hour() as usize,
-                    local.minute() as usize,
-                )
-            }
-            Self::Local => {
-                let local = dt_utc.with_timezone(&chrono::Local);
-                (
-                    local.month() as usize,
-                    local.day(),
-                    local.weekday().num_days_from_sunday(),
-                    local.hour() as usize,
-                    local.minute() as usize,
-                )
-            }
-            Self::Fixed(offset) => {
-                let local = dt_utc.with_timezone(&offset);
-                (
-                    local.month() as usize,
-                    local.day(),
-                    local.weekday().num_days_from_sunday(),
-                    local.hour() as usize,
-                    local.minute() as usize,
-                )
-            }
-        }
-    }
 }
 
 impl ParsedCron {
@@ -1416,7 +1380,8 @@ pub(crate) fn build_schedule_calendar(
 /// Handles `GET /api/schedules/calendar` behind the standard API authentication gate.
 pub async fn handle_calendar_route(
     method: &Method,
-    ctx: &Batch3Context<'_>,
+    ctx: &RouteRequest<'_>,
+    read_scope: &(dyn Fn() -> crate::approved_recall::RecallProjectScope + Sync),
 ) -> Option<Response<Full<Bytes>>> {
     if *method != Method::GET {
         return None;
@@ -1464,12 +1429,11 @@ pub async fn handle_calendar_route(
         upcoming_limit,
         now_ms,
     };
-    let scope = crate::mobile_project_guard::request_read_scope(ctx);
-    let b1 = ctx.as_batch1();
+    let scope = read_scope();
     let res = run_db(ctx.db, move |db| build_schedule_calendar(db, query, &scope)).await;
     Some(match res {
         Ok(payload) => json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp),
-        Err(err) => db_error_response(err, &b1),
+        Err(err) => ctx.db_error(err),
     })
 }
 
@@ -1971,7 +1935,7 @@ fn derive_title_and_prompt(original: &str, cleaned: &str) -> (String, String) {
 /// Handles `POST /api/schedules/parse` to convert a natural-language schedule sentence into routine fields.
 pub async fn handle_parse_schedule_route(
     method: &Method,
-    ctx: &Batch3Context<'_>,
+    ctx: &RouteRequest<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     if *method != Method::POST {
         return None;
@@ -2551,7 +2515,7 @@ pub fn run_scheduler_tick_sync(
     Ok(started)
 }
 
-pub(crate) struct RoutineRunRequestOptions {
+pub struct RoutineRunRequestOptions {
     pub dry_run: bool,
     pub prompt_override: Option<String>,
     pub tz_offset_minutes: i32,
@@ -2571,7 +2535,7 @@ fn parse_optional_bool_field(
     }
 }
 
-pub(crate) fn parse_routine_run_request(
+pub fn parse_routine_run_request(
     body: &Value,
 ) -> Result<RoutineRunRequestOptions, (&'static str, String)> {
     let Some(obj) = body.as_object() else {
@@ -3195,7 +3159,7 @@ pub fn evaluate_bot_routine_dry_run_at(
     }))
 }
 
-pub(crate) async fn preview_bot_routine_dry_run(
+pub async fn preview_bot_routine_dry_run(
     db: &Arc<DeskDb>,
     bot_id: String,
     routine_id: String,
@@ -3216,7 +3180,7 @@ pub(crate) async fn preview_bot_routine_dry_run(
     .await
 }
 
-pub(crate) async fn dispatch_bot_routine_run(
+pub async fn dispatch_bot_routine_run(
     runtime: BotChatRuntime,
     bot_id: String,
     routine_id: String,
@@ -3242,7 +3206,7 @@ pub(crate) async fn dispatch_bot_routine_run(
     .await
 }
 
-pub(crate) async fn dispatch_bot_routine_run_inner(
+pub async fn dispatch_bot_routine_run_inner(
     runtime: BotChatRuntime,
     bot_id: String,
     routine_id: String,
@@ -3279,7 +3243,7 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
     let source_owned = trigger_source.to_string();
     let host_mode_dispatch = runtime.state.current_host_mode();
     let data_dir_dispatch = runtime.data_dir.clone();
-    let provider_update_dispatch = Arc::clone(&runtime.state.provider_update);
+    let provider_update_dispatch = Arc::clone(&runtime.state.env.provider_update);
     let (
         run,
         bid,
@@ -3651,12 +3615,12 @@ async fn wait_for_queued_routine_promotion(
 }
 
 struct ActiveRoutineRunGuard {
-    state: Arc<crate::routes_batch3::Batch3State>,
+    state: Arc<BotRuntimeState>,
     run_id: String,
 }
 
 impl ActiveRoutineRunGuard {
-    fn try_register(state: &Arc<crate::routes_batch3::Batch3State>, run_id: &str) -> Option<Self> {
+    fn try_register(state: &Arc<BotRuntimeState>, run_id: &str) -> Option<Self> {
         let inserted = state
             .active_routine_run_ids
             .lock()
@@ -4287,7 +4251,7 @@ struct WorktreeCleanupTimer {
 }
 
 impl WorktreeCleanupTimer {
-    fn new(now_ms: i64) -> Self {
+    pub fn new(now_ms: i64) -> Self {
         Self {
             last_started_ms: now_ms,
             running: None,
@@ -4317,7 +4281,7 @@ impl WorktreeCleanupTimer {
 
 pub fn spawn_routine_scheduler(
     db: Arc<DeskDb>,
-    state: Arc<Batch3State>,
+    state: Arc<BotRuntimeState>,
     realtime: Arc<Batch4State>,
     data_dir: PathBuf,
     power_gate: Arc<PowerGate>,
@@ -4402,11 +4366,10 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        ActiveRoutineRunGuard, Batch3State, Batch4State, BotChatRuntime, ParsedCron,
-        ScheduleCalendarQuery, WORKTREE_CLEANUP_INTERVAL_MS, WorktreeCleanupTimer,
-        build_schedule_calendar, dispatch_bot_routine_run, expand_routine_occurrences,
-        format_schedule_summary, parse_natural_language_schedule, resolve_timezone_offset,
-        select_due_slots,
+        ActiveRoutineRunGuard, Batch4State, BotChatRuntime, ParsedCron, ScheduleCalendarQuery,
+        WORKTREE_CLEANUP_INTERVAL_MS, WorktreeCleanupTimer, build_schedule_calendar,
+        dispatch_bot_routine_run, expand_routine_occurrences, format_schedule_summary,
+        parse_natural_language_schedule, resolve_timezone_offset, select_due_slots,
     };
 
     #[tokio::test]
@@ -4731,13 +4694,14 @@ mod tests {
             dispatch_bot_routine_run,
         };
         use crate::event_hub::Batch4State;
-        use crate::routes_batch3::Batch3State;
 
         let dir = std::env::temp_dir().join(format!("sched-dispatch-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
 
         let count_file = dir.join("cli-count.txt");
@@ -4754,7 +4718,7 @@ mod tests {
         )
         .expect("write cli");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         let bot = db
             .create_bot(&json!({
@@ -4871,13 +4835,14 @@ mod tests {
 
         use super::{BotChatRuntime, dispatch_bot_routine_run};
         use crate::event_hub::Batch4State;
-        use crate::routes_batch3::Batch3State;
 
         let dir = std::env::temp_dir().join(format!("sched-perm-deny-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
 
         let log = dir.join("sched-agy.log");
@@ -4910,7 +4875,7 @@ mod tests {
         )
         .expect("write cli");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         let bot = db
             .create_bot(&json!({
@@ -5082,9 +5047,11 @@ mod tests {
         fs::set_permissions(&fake_codex, perms).expect("chmod");
 
         let db = Arc::new(DeskDb::open(&dir.join("desk.db"), None).expect("open db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
-        *state.test_provider_bin.lock().expect("lock") = Some(fake_codex);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(fake_codex);
 
         let bot = db
             .create_bot(&json!({
@@ -5537,13 +5504,14 @@ mod tests {
         use crate::power_gate::{
             BeforeDeliveryGate, FakePowerStateProvider, PowerGate, PowerStateProvider,
         };
-        use crate::routes_batch3::Batch3State;
 
         let dir = std::env::temp_dir().join(format!("sched-power-gate-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
 
         let count_file = dir.join("cli-calls.txt");
@@ -5560,7 +5528,7 @@ mod tests {
         )
         .expect("write cli");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod cli");
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
 
         let bot = db
             .create_bot(&json!({
@@ -5963,13 +5931,14 @@ mod tests {
         use crate::power_gate::{
             BeforeDeliveryGate, FakePowerStateProvider, PowerGate, PowerStateProvider,
         };
-        use crate::routes_batch3::Batch3State;
 
         let dir = std::env::temp_dir().join(format!("sched-q-cancel-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
 
         let bot = db
@@ -6300,7 +6269,6 @@ mod tests {
         use super::{BotChatRuntime, RoutineSchedulerState, run_routine_scheduler_tick};
         use crate::event_hub::Batch4State;
         use crate::power_gate::{FakePowerStateProvider, PowerGate, PowerStateProvider};
-        use crate::routes_batch3::Batch3State;
 
         let dir = std::env::temp_dir().join(format!(
             "af-sched-multi-wake-{}-{}",
@@ -6314,7 +6282,9 @@ mod tests {
             DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir()))
                 .expect("open db"),
         );
-        let state = Arc::new(Batch3State::default());
+        let state = Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+            crate::runtime_state::ExecEnvState::default(),
+        )));
         let realtime = Arc::new(Batch4State::default());
         let bot = db
             .create_bot(&json!({ "displayName": "Multi Wake Bot", "role": "assistant" }))

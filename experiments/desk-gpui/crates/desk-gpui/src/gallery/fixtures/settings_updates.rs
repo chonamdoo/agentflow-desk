@@ -13,11 +13,11 @@ use crate::ui_components::render_block_scroll_viewport;
 const SOURCES: &[&str] = &["app_updates.rs", "settings_pane.rs"];
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(SettingsUpdates, SOURCES;
-    "updates", Typical, updates_available, || sv(&["AgentFlow · Mac", "새 버전이 있습니다", "설치 방법 보기", "나중에", "id:mac-update-guide-btn", "id:mac-update-later-btn"]), None;
-    "release", Dense, release_expanded, || sv(&["AgentFlow · Mac", "변경 내용", "id:mac-update-notes-list", "설치 방법 보기"]), None;
+    "updates", Typical, updates_available, || sv(&["Nara · Mac", "새 버전이 있습니다", "설치 방법 보기", "나중에", "id:mac-update-guide-btn", "id:mac-update-later-btn"]), None;
+    "release", Dense, release_expanded, || sv(&["Nara · Mac", "변경 내용", "id:mac-update-notes-list", "설치 방법 보기"]), None;
     "install", Typical, install_guide, || sv(&["Mac 앱 설치", "id:mac-update-guide-modal", "id:mac-update-guide-confirm"]), None;
-    "current", Empty, current_version, || sv(&["AgentFlow · Mac", "최신 버전입니다", "업데이트 확인", "!id:mac-update-guide-btn"]), None;
-    "updateerror", Blocked, update_error, || sv(&["AgentFlow · Mac", "버전을 확인하지 못했어요", "다시 시도", "id:mac-update-retry-btn"]), None;
+    "current", Empty, current_version, || sv(&["Nara · Mac", "최신 버전입니다", "업데이트 확인", "!id:mac-update-guide-btn"]), None;
+    "updateerror", Blocked, update_error, || sv(&["Nara · Mac", "버전을 확인하지 못했어요", "다시 시도", "id:mac-update-retry-btn"]), None;
 );
 
 fn fixture_installed(version: &str) -> InstalledMacAppBuild {

@@ -1,4 +1,5 @@
 import { defineConfig, devices } from "@playwright/test";
+import { resolvePlaywrightWorkers } from "./e2e/support/playwright-workers";
 
 /**
  * End-to-end tests against a real server + runner with the Fake provider (`e2e/`). Run with
@@ -9,7 +10,7 @@ export default defineConfig({
   testMatch: process.env.AF_SEAM_BIN ? ["**/*.spec.ts", "**/af-c13-real.seam.ts"] : "**/*.spec.ts",
   globalSetup: "./e2e/support/global-setup.ts",
   fullyParallel: false,
-  workers: 1,
+  workers: resolvePlaywrightWorkers(process.env.PLAYWRIGHT_WORKERS),
   timeout: 60_000,
   expect: { timeout: 15_000 },
   retries: process.env.CI ? 1 : 0,

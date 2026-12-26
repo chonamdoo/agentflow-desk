@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
-use af_protocol::providers::{PRICE_CATALOGS, ProviderId, usage_token_overlap};
+use af_protocol::providers::{
+    PRICE_CATALOGS, ProviderId, provider_display_name, usage_token_overlap,
+};
 use af_redact::redact_sensitive_text_untruncated;
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use rusqlite::{
@@ -271,6 +273,7 @@ pub(crate) fn row_to_turn(row: &Row<'_>) -> rusqlite::Result<TurnRecord> {
         error: parse_json_opt(row.get(6)?),
         fork_point: row.get(7)?,
         kind: row.get(8)?,
+        stop_reason: row.get(9)?,
     })
 }
 
@@ -729,11 +732,18 @@ impl DeskDb {
     pub fn list_resumable_sessions(
         &self,
         allowed_project_ids: Option<&[String]>,
+        include_restart_cut: bool,
     ) -> Result<Vec<ResumableSessionItem>, DbError> {
         self.with_conn(|conn| {
             let in_projects = in_allowed_projects("project_id", 1);
+            let restart_cut = if include_restart_cut {
+                crate::restart_cut::CUT_BY_RESTART_SQL
+            } else {
+                "0"
+            };
             let sql = format!(
-                "SELECT id, project_id, title, role, status, provider, account_id, updated_at
+                "SELECT id, project_id, title, role, status, provider, account_id, updated_at,
+                        {restart_cut} AS cut_by_restart
                  FROM sessions
                  WHERE archived_at IS NULL
                    AND status != 'archived'
@@ -749,13 +759,19 @@ impl DeskDb {
                                  AND turns.status IN ('running', 'starting', 'queued')
                            )
                        )
+                       OR cut_by_restart
                    )
                  ORDER BY updated_at DESC, created_at DESC
                  LIMIT 200"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([allowed_projects_param(allowed_project_ids)], |r| {
-                let status: String = r.get(4)?;
+                let cut_by_restart: bool = r.get(8)?;
+                let status: String = if cut_by_restart {
+                    "interrupted".to_string()
+                } else {
+                    r.get(4)?
+                };
                 let reason = if status == "interrupted" {
                     "interrupted".to_string()
                 } else {
@@ -804,6 +820,21 @@ impl DeskDb {
         session_id: &str,
     ) -> Result<Vec<QueuedMessageRecord>, DbError> {
         self.with_conn(|conn| crate::write_sessions::load_queued_messages_on_conn(conn, session_id))
+    }
+
+    pub fn count_waiting_tasks(&self) -> Result<u32, DbError> {
+        self.with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM turns t
+                 JOIN sessions s ON s.id = t.session_id
+                 WHERE t.status = 'queued'
+                   AND s.archived_at IS NULL
+                   AND s.deleted_at IS NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
+        })
     }
 
     pub fn list_threads(&self, session_id: &str) -> Result<Vec<ThreadRecord>, DbError> {
@@ -1569,7 +1600,7 @@ impl DeskDb {
             });
         }
 
-        self.with_conn(|conn| {
+        self.with_search_conn(|conn| {
             let mut clauses = vec![
                 "TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string(),
                 "s.deleted_at IS NULL".to_string(),
@@ -1599,8 +1630,9 @@ impl DeskDb {
             };
 
             let sql = format!(
-                "SELECT i.rowid, i.session_id, i.id, isrc.text, i.data, i.thread_id, i.kind,
-                        json_extract(i.data, '$.toolKind'), i.created_at, s.root_thread_id, s.project_id
+                "SELECT i.rowid, i.session_id, i.id, isrc.text,
+                        CASE WHEN isrc.text IS NULL THEN i.data END,
+                        i.thread_id, i.kind, s.root_thread_id, s.project_id
                  FROM items i
                  JOIN sessions s ON s.id = i.session_id
                  LEFT JOIN item_search isrc
@@ -1609,6 +1641,11 @@ impl DeskDb {
                  ORDER BY i.rowid DESC"
             );
             let mut stmt = conn.prepare(&sql)?;
+            let mut meta_stmt = conn.prepare_cached(
+                "SELECT json_extract(i.data, '$.toolKind'), i.created_at
+                 FROM items i
+                 WHERE i.rowid = ?1",
+            )?;
             let mut hits = Vec::new();
             let mut owners = HashMap::new();
             let mut last_seen_id: Option<i64> = None;
@@ -1619,35 +1656,24 @@ impl DeskDb {
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, Option<String>>(3)?,
-                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
                     r.get::<_, Option<String>>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, Option<String>>(9)?,
-                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, Option<String>>(8)?,
                 ))
             })?;
             for row in rows {
-                let (
-                    rowid,
-                    sid,
-                    iid,
-                    indexed_text,
-                    raw_data,
-                    tid,
-                    kind,
-                    tool_kind,
-                    created_at,
-                    root,
-                    project_id,
-                ) = row?;
+                let (rowid, sid, iid, indexed_text, raw_data, tid, kind, root, project_id) = row?;
                 if !project_visible(project_id.as_deref()) {
                     continue;
                 }
                 let text = match indexed_text {
                     Some(t) => t,
-                    None => extract_item_search_text_from_raw(&kind, &raw_data),
+                    None => extract_item_search_text_from_raw(
+                        &kind,
+                        raw_data.as_deref().unwrap_or_default(),
+                    ),
                 };
                 if !matcher.matches(&text) {
                     continue;
@@ -1656,6 +1682,8 @@ impl DeskDb {
                     has_more = true;
                     break;
                 }
+                let (tool_kind, created_at): (Option<String>, String) =
+                    meta_stmt.query_row(params![rowid], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 last_seen_id = Some(rowid);
                 let snippet = build_search_snippet(&text, &q, 160);
                 let anchor_item_id = if root.as_deref() == Some(&tid) {
@@ -3857,7 +3885,7 @@ fn load_root_turn_window(
                 .optional()?
                 .ok_or_else(invalid_turn_cursor)?;
             let mut stmt = conn.prepare_cached(
-                "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, rowid
+                "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, stop_reason, rowid
                  FROM turns
                  WHERE session_id = ?1 AND thread_id = ?2
                    AND (started_at, rowid) < (?3, ?4)
@@ -3872,7 +3900,7 @@ fn load_root_turn_window(
                     cursor_rowid,
                     fetch_limit
                 ],
-                |r| Ok((r.get::<_, i64>(9)?, row_to_turn(r)?)),
+                |r| Ok((r.get::<_, i64>(10)?, row_to_turn(r)?)),
             )?;
             let mut out = Vec::new();
             for row in mapped {
@@ -3882,14 +3910,14 @@ fn load_root_turn_window(
         }
         None => {
             let mut stmt = conn.prepare_cached(
-                "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, rowid
+                "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, stop_reason, rowid
                  FROM turns
                  WHERE session_id = ?1 AND thread_id = ?2
                  ORDER BY started_at DESC, rowid DESC
                  LIMIT ?3",
             )?;
             let mapped = stmt.query_map(params![session_id, root_id, fetch_limit], |r| {
-                Ok((r.get::<_, i64>(9)?, row_to_turn(r)?))
+                Ok((r.get::<_, i64>(10)?, row_to_turn(r)?))
             })?;
             let mut out = Vec::new();
             for row in mapped {
@@ -3913,12 +3941,12 @@ fn load_root_turn_by_id(
     turn_id: &str,
 ) -> Result<Option<(i64, TurnRecord)>, DbError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, rowid
+        "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, stop_reason, rowid
          FROM turns
          WHERE session_id = ?1 AND thread_id = ?2 AND id = ?3 LIMIT 1",
     )?;
     stmt.query_row(params![session_id, root_id, turn_id], |r| {
-        Ok((r.get::<_, i64>(9)?, row_to_turn(r)?))
+        Ok((r.get::<_, i64>(10)?, row_to_turn(r)?))
     })
     .optional()
     .map_err(Into::into)
@@ -3983,7 +4011,7 @@ impl TranscriptWindow<'_> {
                     .collect::<Vec<_>>()
                     .join(",");
                 let sql = format!(
-                    "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, rowid
+                    "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, stop_reason, rowid
                      FROM turns WHERE session_id = ?1 AND thread_id IN ({placeholders})"
                 );
                 let mut args: Vec<SqlValue> = Vec::with_capacity(chunk.len() + 1);
@@ -3991,7 +4019,7 @@ impl TranscriptWindow<'_> {
                 args.extend(chunk.iter().map(|id| SqlValue::Text((*id).to_owned())));
                 let mut stmt = self.conn.prepare(&sql)?;
                 let rows = stmt.query_map(params_from_iter(args), |r| {
-                    Ok((r.get::<_, i64>(9)?, row_to_turn(r)?))
+                    Ok((r.get::<_, i64>(10)?, row_to_turn(r)?))
                 })?;
                 for row in rows {
                     turn_rows.push(row?);
@@ -4066,7 +4094,7 @@ impl TranscriptWindow<'_> {
 
 fn list_turns_on_conn(conn: &Connection, session_id: &str) -> Result<Vec<TurnRecord>, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind
+        "SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, stop_reason
          FROM turns WHERE session_id = ?1 ORDER BY started_at ASC, rowid ASC",
     )?;
     let rows = stmt.query_map([session_id], row_to_turn)?;
@@ -4943,13 +4971,7 @@ fn normalize_usage_source(raw: &str, automation_id: Option<&str>) -> &'static st
 }
 
 fn usage_provider_label(provider: &str) -> &str {
-    match provider {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "gemini" => "Gemini",
-        "agy" => "Antigravity",
-        _ => provider,
-    }
+    provider_display_name(provider)
 }
 
 fn usage_role_label(role: &str) -> &str {
@@ -6262,459 +6284,13 @@ fn bundled_prices_json() -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::path::PathBuf;
 
-    use chrono::{Datelike, Duration};
-
     use super::*;
-    use crate::write_usage::{RecordRateLimitWindowInput, RecordTurnUsageInput};
+    use crate::write_usage::RecordTurnUsageInput;
 
     fn migrations_dir() -> PathBuf {
         crate::test_support::migrations_dir()
-    }
-
-    #[test]
-    fn usage_report_csv_session_and_budgets_respect_tz_offset_unassigned_and_effective_cost() {
-        let dir = std::env::temp_dir().join(format!("af-db-read-usage-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).expect("temp dir");
-        let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations_dir())).expect("db");
-
-        db.record_turn_usage(RecordTurnUsageInput {
-            session_id: "s-kst".to_string(),
-            turn_id: "t-1".to_string(),
-            thread_id: "th-1".to_string(),
-            project_id: None,
-            provider: "codex".to_string(),
-            account_id: None,
-            model: "gpt-6.2-astra".to_string(),
-            role: "bot".to_string(),
-            source: "bot".to_string(),
-            automation_id: None,
-            input_tokens: 1_000,
-            output_tokens: 500,
-            cache_read_tokens: 0,
-            cache_write_tokens: 300,
-            reasoning_tokens: 100,
-            reported_cost_usd: None,
-            ts: Some("2026-11-29T15:30:00Z".to_string()),
-            ..Default::default()
-        })
-        .expect("insert unassigned kst row");
-
-        let report_kst = db
-            .usage_report_with_tz("2026-11-30", "2026-11-30", None, 540)
-            .expect("kst report");
-        assert_eq!(report_kst.totals.turns, 1);
-        assert_eq!(report_kst.totals.total_tokens, 1_500);
-        assert_eq!(report_kst.totals.input_tokens, 700);
-        assert_eq!(report_kst.totals.cache_write_tokens, 300);
-        assert_eq!(report_kst.by_day.len(), 1);
-        assert_eq!(report_kst.by_day[0].key, "2026-11-30");
-        assert_eq!(report_kst.by_project.len(), 1);
-        assert_eq!(report_kst.by_project[0].key, "unassigned");
-        assert_eq!(report_kst.by_project[0].label, "홈 · 봇");
-
-        let report_utc = db
-            .usage_report_with_tz("2026-11-30", "2026-11-30", None, 0)
-            .expect("utc report");
-        assert_eq!(report_utc.totals.turns, 0);
-
-        let csv = db
-            .usage_csv_with_tz("2026-11-30", "2026-11-30", None, 540)
-            .expect("csv");
-        assert!(csv.contains("costUsd,costSource"));
-        assert!(csv.contains(",700,500,0,300,100,,0.028600,estimated"));
-
-        let sess_kst = db
-            .usage_session_in_range("s-kst", Some("2026-11-30"), Some("2026-11-30"), 540)
-            .expect("sess kst");
-        assert_eq!(sess_kst.turns, 1);
-        assert_eq!(sess_kst.totals.total_tokens, 1_500);
-        let sess_utc = db
-            .usage_session_in_range("s-kst", Some("2026-11-30"), Some("2026-11-30"), 0)
-            .expect("sess utc");
-        assert_eq!(sess_utc.turns, 0);
-
-        assert!(
-            db.usage_report_with_tz("2026-11-30", "2026-11-30", None, 900)
-                .is_err()
-        );
-
-        drop(db);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn legacy_codex_cache_creation_counts_as_input_once() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        db.record_turn_usage(RecordTurnUsageInput {
-            session_id: "legacy".into(),
-            turn_id: "one".into(),
-            thread_id: "thread".into(),
-            project_id: None,
-            provider: "codex".into(),
-            account_id: None,
-            model: "gpt-5.5".into(),
-            role: "agent".into(),
-            source: "user".into(),
-            automation_id: None,
-            input_tokens: 1_000,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_write_tokens: 1_000,
-            reasoning_tokens: 0,
-            reported_cost_usd: None,
-            ts: Some("2026-11-30T12:00:00Z".into()),
-            ..Default::default()
-        })
-        .expect("record turn");
-        let csv = db
-            .usage_csv_with_tz("2026-11-30", "2026-11-30", None, 0)
-            .expect("export");
-        assert!(csv.contains(",0,0,0,1000,0,,0.005000,estimated"));
-    }
-
-    #[test]
-    fn usage_limits_marks_past_reset_as_expired_while_preserving_observed_metadata() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        let past_reset =
-            (Utc::now() - Duration::minutes(15)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let obs =
-            (Utc::now() - Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        db.upsert_rate_limit_window(RecordRateLimitWindowInput {
-            account_id: "default:claude".to_string(),
-            provider: "claude".to_string(),
-            window_id: "5h".to_string(),
-            status: "limited".to_string(),
-            used_percent: Some(100.0),
-            resets_at: Some(past_reset.clone()),
-            observed_at: Some(obs.clone()),
-            session_id: Some("s-exp".to_string()),
-        })
-        .expect("insert window");
-
-        let limits = db.usage_limits().expect("limits");
-        assert_eq!(limits.windows.len(), 1);
-        assert_eq!(limits.windows[0].status, "expired");
-        assert_eq!(limits.windows[0].used_percent, Some(100.0));
-        assert_eq!(
-            limits.windows[0].resets_at.as_deref(),
-            Some(past_reset.as_str())
-        );
-        assert_eq!(limits.windows[0].observed_at, obs);
-    }
-
-    #[test]
-    fn usage_budgets_computes_per_window_spent_usd() {
-        let dir = std::env::temp_dir().join(format!("af-db-budgets-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).expect("temp dir");
-        let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations_dir())).expect("db");
-        let today = Utc::now().format("%Y-%m-%d").to_string();
-        let now_ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let month_day = if Utc::now().day() > 1 {
-            (Utc::now() - Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-        } else {
-            now_ts.clone()
-        };
-
-        db.record_turn_usage(RecordTurnUsageInput {
-            session_id: "s-b1".to_string(),
-            turn_id: "t-today".to_string(),
-            thread_id: "th-1".to_string(),
-            project_id: Some("p1".to_string()),
-            provider: "claude".to_string(),
-            account_id: None,
-            model: "claude-sonnet-5-5".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 100,
-            output_tokens: 50,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            reasoning_tokens: 0,
-            reported_cost_usd: Some(2.5),
-            ts: Some(now_ts),
-            ..Default::default()
-        })
-        .expect("insert today");
-
-        if Utc::now().day() > 1 {
-            db.record_turn_usage(RecordTurnUsageInput {
-                session_id: "s-b1".to_string(),
-                turn_id: "t-yesterday".to_string(),
-                thread_id: "th-1".to_string(),
-                project_id: Some("p1".to_string()),
-                provider: "claude".to_string(),
-                account_id: None,
-                model: "claude-sonnet-5-5".to_string(),
-                role: "agent".to_string(),
-                source: "user".to_string(),
-                automation_id: None,
-                input_tokens: 100,
-                output_tokens: 50,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                reasoning_tokens: 0,
-                reported_cost_usd: Some(7.5),
-                ts: Some(month_day),
-                ..Default::default()
-            })
-            .expect("insert yesterday");
-        }
-
-        fs::write(
-            dir.join("usage-settings.json"),
-            serde_json::to_string(&json!({
-                "budgets": [
-                    { "id": "b-daily", "projectId": null, "period": "daily", "limitUsd": 10.0, "warnAtPercent": 80, "enabled": true },
-                    { "id": "b-monthly", "projectId": "p1", "period": "monthly", "limitUsd": 10.0, "warnAtPercent": 80, "enabled": true },
-                    { "id": "b-disabled-over", "projectId": null, "period": "daily", "limitUsd": 1.0, "warnAtPercent": 80, "enabled": false },
-                    { "id": "b-enabled-over", "projectId": null, "period": "daily", "limitUsd": 1.0, "warnAtPercent": 80, "enabled": true }
-                ]
-            }))
-            .expect("json"),
-        )
-        .expect("write settings");
-
-        let resp = db
-            .usage_budgets_with_tz(Some(&dir), 0, &HashMap::new())
-            .expect("budgets");
-        assert_eq!(resp.budgets.len(), 4);
-        assert_eq!(resp.budgets[0]["periodStart"], today);
-        assert_eq!(resp.budgets[0]["spentUsd"], 2.5);
-        assert_eq!(resp.budgets[0]["budget"]["spentUsd"], 2.5);
-        assert_eq!(resp.budgets[0]["state"], "ok");
-
-        let expected_monthly = if Utc::now().day() > 1 { 10.0 } else { 2.5 };
-        assert_eq!(resp.budgets[1]["spentUsd"], expected_monthly);
-        assert_eq!(resp.budgets[1]["budget"]["spentUsd"], expected_monthly);
-
-        assert_eq!(resp.budgets[2]["budget"]["id"], "b-disabled-over");
-        assert_eq!(resp.budgets[2]["budget"]["enabled"], false);
-        assert_eq!(resp.budgets[2]["spentUsd"], 2.5);
-        assert_eq!(resp.budgets[2]["state"], "ok");
-
-        assert_eq!(resp.budgets[3]["budget"]["id"], "b-enabled-over");
-        assert_eq!(resp.budgets[3]["budget"]["enabled"], true);
-        assert_eq!(resp.budgets[3]["state"], "exceeded");
-
-        drop(db);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn agy_and_gemini_thinking_tokens_are_added_to_total_tokens_and_estimated_cost() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        db.record_turn_usage(RecordTurnUsageInput {
-            session_id: "s-agy-think".to_string(),
-            turn_id: "t-agy-1".to_string(),
-            thread_id: "th-1".to_string(),
-            project_id: Some("p-think".to_string()),
-            provider: "agy".to_string(),
-            account_id: None,
-            model: "gemini-4-neon".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 600,
-            output_tokens: 150,
-            cache_read_tokens: 300,
-            cache_write_tokens: 0,
-            reasoning_tokens: 40,
-            reported_cost_usd: None,
-            ts: Some("2026-11-30T03:00:00Z".to_string()),
-            ..Default::default()
-        })
-        .expect("insert agy row");
-
-        let report = db
-            .usage_report("2026-11-30", "2026-11-30", None)
-            .expect("report");
-        assert_eq!(report.totals.total_tokens, 1_090);
-        assert_eq!(report.totals.reasoning_tokens, 40);
-        assert!((report.totals.cost_usd - 0.0026875).abs() < 1e-9);
-
-        let sess = db.usage_session("s-agy-think").expect("session usage");
-        assert_eq!(sess.totals.total_tokens, 1_090);
-        assert!((sess.totals.cost_usd - 0.0026875).abs() < 1e-9);
-
-        let proj = db.usage_project("p-think").expect("project usage");
-        assert_eq!(proj.totals.total_tokens, 1_090);
-        assert!((proj.totals.cost_usd - 0.0026875).abs() < 1e-9);
-    }
-
-    #[test]
-    fn usage_session_populates_latest_turn_context_tokens_without_cumulative_fallback() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-
-        db.record_turn_usage(RecordTurnUsageInput {
-            session_id: "s-ctx".to_string(),
-            turn_id: "t-1".to_string(),
-            thread_id: "th-1".to_string(),
-            project_id: None,
-            provider: "claude".to_string(),
-            account_id: None,
-            model: "claude-sonnet-5-5".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 10_000,
-            output_tokens: 1_000,
-            cache_read_tokens: 75_000,
-            cache_write_tokens: 5_000,
-            reasoning_tokens: 0,
-            reported_cost_usd: None,
-            ts: Some("2026-11-30T10:00:00Z".to_string()),
-            last_context_tokens: Some(90_000),
-            ..Default::default()
-        })
-        .expect("insert turn 1");
-
-        db.record_turn_usage(RecordTurnUsageInput {
-            session_id: "s-ctx".to_string(),
-            turn_id: "t-2".to_string(),
-            thread_id: "th-1".to_string(),
-            project_id: None,
-            provider: "codex".to_string(),
-            account_id: None,
-            model: "gpt-5.4".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 20_000,
-            output_tokens: 2_000,
-            cache_read_tokens: 145_000,
-            cache_write_tokens: 0,
-            reasoning_tokens: 0,
-            reported_cost_usd: None,
-            ts: Some("2026-11-30T10:05:00Z".to_string()),
-            last_context_tokens: Some(165_000),
-            ..Default::default()
-        })
-        .expect("insert turn 2");
-
-        db.record_turn_usage(RecordTurnUsageInput {
-            session_id: "s-ctx".to_string(),
-            turn_id: "t-3".to_string(),
-            thread_id: "th-1".to_string(),
-            project_id: None,
-            provider: "agy".to_string(),
-            account_id: None,
-            model: "gemini-4-neon".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 400_000,
-            output_tokens: 5_000,
-            cache_read_tokens: 1_600_000,
-            cache_write_tokens: 0,
-            reasoning_tokens: 0,
-            reported_cost_usd: None,
-            ts: Some("2026-11-30T10:10:00Z".to_string()),
-            last_context_tokens: None,
-            ..Default::default()
-        })
-        .expect("insert turn 3 without context");
-
-        let with_ctx = db.usage_session("s-ctx").expect("session with context");
-        assert_eq!(with_ctx.turns, 3);
-        assert_eq!(with_ctx.latest_turn_context_tokens, Some(165_000));
-        let with_ctx_json = serde_json::to_value(&with_ctx).expect("serialize");
-        assert_eq!(with_ctx_json["latestTurnContextTokens"], 165_000);
-
-        let out_of_range = db
-            .usage_session_in_range("s-ctx", Some("2026-12-01"), Some("2026-12-01"), 0)
-            .expect("empty date range");
-        assert_eq!(out_of_range.turns, 0);
-        assert_eq!(out_of_range.latest_turn_context_tokens, None);
-
-        db.record_turn_usage(RecordTurnUsageInput {
-            session_id: "s-legacy-zero".to_string(),
-            turn_id: "t-1".to_string(),
-            thread_id: "th-2".to_string(),
-            project_id: None,
-            provider: "agy".to_string(),
-            account_id: None,
-            model: "gemini-4-neon".to_string(),
-            role: "agent".to_string(),
-            source: "user".to_string(),
-            automation_id: None,
-            input_tokens: 500_000,
-            output_tokens: 10_000,
-            cache_read_tokens: 1_500_000,
-            cache_write_tokens: 0,
-            reasoning_tokens: 0,
-            reported_cost_usd: None,
-            ts: Some("2026-11-30T11:00:00Z".to_string()),
-            last_context_tokens: None,
-            ..Default::default()
-        })
-        .expect("insert legacy zero-context row");
-
-        let without_ctx = db
-            .usage_session("s-legacy-zero")
-            .expect("session without context");
-        assert_eq!(without_ctx.turns, 1);
-        assert_eq!(without_ctx.totals.total_tokens, 2_010_000);
-        assert_eq!(without_ctx.latest_turn_context_tokens, None);
-        let without_ctx_json = serde_json::to_value(&without_ctx).expect("serialize");
-        assert!(without_ctx_json.get("latestTurnContextTokens").is_none());
-    }
-
-    #[test]
-    fn default_model_without_reported_cost_is_unpriced_and_zero_estimated() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        for (idx, provider) in ProviderId::ALL.iter().map(|p| p.id()).enumerate() {
-            let details = resolve_turn_cost_details(
-                &TurnCostInput {
-                    provider,
-                    model: "default",
-                    input_tokens: 100_000,
-                    output_tokens: 10_000,
-                    cache_read_tokens: 0,
-                    cache_write_tokens: 0,
-                    cache_write_5m_tokens: 0,
-                    cache_write_1h_tokens: 0,
-                    reasoning_tokens: 0,
-                    reported_cost_usd: None,
-                },
-                &[],
-            );
-            assert_eq!(details, (None, "unpriced"), "provider={provider}");
-
-            let sid = format!("s-default-unpriced-{idx}");
-            db.record_turn_usage(RecordTurnUsageInput {
-                session_id: sid.clone(),
-                turn_id: format!("t-{idx}"),
-                thread_id: format!("th-{idx}"),
-                project_id: None,
-                provider: provider.to_string(),
-                account_id: None,
-                model: "default".to_string(),
-                role: "agent".to_string(),
-                source: "user".to_string(),
-                automation_id: None,
-                input_tokens: 100_000,
-                output_tokens: 10_000,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                reasoning_tokens: 0,
-                reported_cost_usd: None,
-                ts: Some("2026-12-10T10:00:00Z".to_string()),
-                last_context_tokens: None,
-                ..Default::default()
-            })
-            .expect("insert default-model turn");
-
-            let summary = db.usage_session(&sid).expect("usage session");
-            assert_eq!(summary.totals.unpriced_turns, 1, "provider={provider}");
-            assert_eq!(
-                summary.totals.estimated_cost_usd, 0.0,
-                "provider={provider}"
-            );
-        }
     }
 
     fn record_cost_probe_turn(
@@ -6791,63 +6367,6 @@ mod tests {
                 csv_cost_cells(&csv, &tid),
                 (String::new(), "unpriced".to_string()),
                 "{provider}/{model}"
-            );
-        }
-    }
-
-    #[test]
-    fn known_model_turn_keeps_estimated_cost_and_zero_unpriced() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        record_cost_probe_turn(&db, "s-known", "t-known", "codex", "gpt-5.4");
-
-        let summary = db.usage_session("s-known").expect("usage session");
-        assert_eq!(summary.totals.turns, 1);
-        assert_eq!(summary.totals.unpriced_turns, 0);
-        assert_eq!(summary.totals.cost_usd, 0.4);
-        assert_eq!(summary.totals.estimated_cost_usd, 0.4);
-
-        let csv = db
-            .usage_csv_with_tz("2026-12-10", "2026-12-10", None, 0)
-            .expect("csv");
-        assert_eq!(
-            csv_cost_cells(&csv, "t-known"),
-            ("0.400000".to_string(), "estimated".to_string())
-        );
-    }
-
-    #[test]
-    fn mixed_known_and_unpriced_turns_sum_known_cost_and_count_unpriced() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        record_cost_probe_turn(&db, "s-mixed", "t-mixed-known", "codex", "gpt-5.4");
-        record_cost_probe_turn(&db, "s-mixed", "t-mixed-default", "codex", "default");
-        record_cost_probe_turn(&db, "s-mixed", "t-mixed-unknown", "agy", "mystery-model-9");
-
-        let summary = db.usage_session("s-mixed").expect("usage session");
-        assert_eq!(summary.totals.turns, 3);
-        assert_eq!(summary.totals.unpriced_turns, 2);
-        assert_eq!(summary.totals.cost_usd, 0.4);
-        assert_eq!(summary.totals.estimated_cost_usd, 0.4);
-
-        let report = db
-            .usage_report_with_tz("2026-12-10", "2026-12-10", None, 0)
-            .expect("report");
-        assert_eq!(report.totals.turns, 3);
-        assert_eq!(report.totals.unpriced_turns, 2);
-        assert_eq!(report.totals.cost_usd, 0.4);
-        assert_eq!(report.totals.estimated_cost_usd, 0.4);
-
-        let csv = db
-            .usage_csv_with_tz("2026-12-10", "2026-12-10", None, 0)
-            .expect("csv");
-        assert_eq!(
-            csv_cost_cells(&csv, "t-mixed-known"),
-            ("0.400000".to_string(), "estimated".to_string())
-        );
-        for tid in ["t-mixed-default", "t-mixed-unknown"] {
-            assert_eq!(
-                csv_cost_cells(&csv, tid),
-                (String::new(), "unpriced".to_string()),
-                "{tid}"
             );
         }
     }
@@ -7014,779 +6533,6 @@ mod tests {
         assert_eq!(empty_bd.summary.tokens_per_completed_task, None);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn af_run_breakdown_scopes_tasks_per_run_projects_by_path_and_reads_start_meta() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("af-run-r2-test-{}", uuid::Uuid::new_v4()));
-        let repo_a = temp_dir.join("repo-a");
-        let repo_b = temp_dir.join("repo-b");
-        std::fs::create_dir_all(&repo_a).expect("mkdir repo-a");
-        std::fs::create_dir_all(&repo_b).expect("mkdir repo-b");
-        let db =
-            DeskDb::open(&temp_dir.join("desk.db"), Some(&migrations_dir())).expect("open desk db");
-
-        let proj_conn =
-            Connection::open(temp_dir.join("projection.db")).expect("open projection.db");
-        proj_conn
-            .execute_batch(&format!(
-                "CREATE TABLE projects (id TEXT PRIMARY KEY, path TEXT, kit_json TEXT);
-                 CREATE TABLE runs (project TEXT, run TEXT, origin TEXT, card_state TEXT, desired TEXT, row_json TEXT, PRIMARY KEY (project, run));
-                 CREATE TABLE cards (project TEXT, key TEXT, origin TEXT, title TEXT, provider TEXT, host TEXT, request_id TEXT, run TEXT, card_state TEXT, exec_args_json TEXT, PRIMARY KEY (project, key));
-                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
-                 INSERT INTO projects (id, path, kit_json) VALUES
-                   ('af-repo-a', '{}', NULL),
-                   ('af-repo-b', '{}', NULL);
-                 INSERT INTO runs (project, run, origin, card_state, desired, row_json) VALUES
-                   ('af-repo-a', 'run-a', 'issue:1', 'DONE', 'done', '{{}}'),
-                   ('af-repo-a', 'run-b', 'issue:2', 'DONE', 'live', '{{}}'),
-                   ('af-repo-b', 'run-shared', 'issue:3', 'DONE', 'done', '{{}}'),
-                   ('af-repo-a', 'run-meta', 'issue:4', 'DONE', 'done', '{{}}');
-                 INSERT INTO cards (project, key, origin, title, provider, host, request_id, run, card_state, exec_args_json) VALUES
-                   ('af-repo-a', 'card:only', 'issue:5', 'Card Only', 'codex', 'local', NULL, 'run-card-only', 'DONE', NULL);",
-                repo_a.display(),
-                repo_b.display()
-            ))
-            .expect("seed projection.db");
-        drop(proj_conn);
-
-        db.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO projects (id, kind, name, slug, path, is_git_repo, created_at, updated_at) VALUES
-                 ('desk-proj-a', 'local', 'Repo A', 'repo-a', ?1, 1, '2026-12-10T08:00:00Z', '2026-12-10T08:00:00Z'),
-                 ('desk-proj-b', 'local', 'Repo B', 'repo-b', ?2, 1, '2026-12-10T08:00:00Z', '2026-12-10T08:00:00Z')",
-                params![repo_a.display().to_string(), repo_b.display().to_string()],
-            )?;
-            seed_af_session(conn, "s-a", Some("desk-proj-a"), "done", Some("run-a"), Some("t1"));
-            seed_af_session(conn, "s-b", Some("desk-proj-a"), "done", Some("run-b"), Some("t1"));
-            seed_af_session(
-                conn,
-                "s-shared-a",
-                Some("desk-proj-a"),
-                "done",
-                Some("run-shared"),
-                Some("t-shared"),
-            );
-            seed_af_session(
-                conn,
-                "s-shared-b",
-                Some("desk-proj-b"),
-                "done",
-                Some("run-shared"),
-                Some("t-shared"),
-            );
-            seed_af_session(
-                conn,
-                "s-card-only",
-                Some("desk-proj-a"),
-                "done",
-                Some("run-card-only"),
-                Some("t-card"),
-            );
-            conn.execute(
-                "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, model, autonomy, status, cwd, created_at, updated_at, start_meta, af_run, af_task)
-                 VALUES ('s-meta', 'desk-proj-a', 'agent', 'user', 'meta fallback', 's-meta', 'write', 'codex', 'gpt-5.4', 'standard', 'done', '/tmp', '2026-12-10T09:00:00Z', '2026-12-10T09:00:00Z', '{\"afRun\":\"run-meta\",\"afTask\":\"t-meta\"}', NULL, NULL)",
-                [],
-            )?;
-            Ok(())
-        })
-        .expect("seed sessions");
-
-        record_cost_probe_turn(&db, "s-a", "turn-a", "codex", "gpt-5.4");
-        record_cost_probe_turn(&db, "s-b", "turn-b", "codex", "gpt-5.4");
-        record_cost_probe_turn(&db, "s-shared-a", "turn-sa", "codex", "gpt-5.4");
-        record_cost_probe_turn(&db, "s-shared-b", "turn-sb", "codex", "gpt-5.4");
-        record_cost_probe_turn(&db, "s-card-only", "turn-co", "codex", "gpt-5.4");
-        record_cost_probe_turn(&db, "s-meta", "turn-meta", "codex", "gpt-5.4");
-
-        let bd = db
-            .usage_af_run_breakdown_with_tz("2026-12-10", "2026-12-10", None, 0)
-            .expect("breakdown");
-
-        let t1_rows: Vec<&AfTaskUsageRow> = bd.tasks.iter().filter(|t| t.af_task == "t1").collect();
-        assert_eq!(t1_rows.len(), 2);
-        let t1_a = t1_rows
-            .iter()
-            .find(|t| t.af_run == "run-a")
-            .expect("run-a t1");
-        let t1_b = t1_rows
-            .iter()
-            .find(|t| t.af_run == "run-b")
-            .expect("run-b t1");
-        assert!(t1_a.completed);
-        assert!(!t1_b.completed);
-
-        let r_b = bd.runs.iter().find(|r| r.af_run == "run-b").expect("run-b");
-        assert!(!r_b.completed);
-        assert_eq!(r_b.run_state.as_deref(), Some("live"));
-
-        let shared_a = bd
-            .runs
-            .iter()
-            .find(|r| r.project_id.as_deref() == Some("desk-proj-a") && r.af_run == "run-shared")
-            .expect("proj-a run-shared");
-        let shared_b = bd
-            .runs
-            .iter()
-            .find(|r| r.project_id.as_deref() == Some("desk-proj-b") && r.af_run == "run-shared")
-            .expect("proj-b run-shared");
-        assert!(!shared_a.completed);
-        assert!(shared_b.completed);
-
-        let card_only = bd
-            .runs
-            .iter()
-            .find(|r| r.af_run == "run-card-only")
-            .expect("run-card-only");
-        assert!(!card_only.completed);
-
-        let meta_run = bd
-            .runs
-            .iter()
-            .find(|r| r.af_run == "run-meta")
-            .expect("run-meta");
-        assert!(meta_run.completed);
-        assert_eq!(meta_run.af_task.as_deref(), Some("t-meta"));
-
-        assert_eq!(bd.summary.completed_runs, 3);
-        assert_eq!(bd.summary.completed_tasks, 3);
-        assert_eq!(bd.summary.completed_task_tokens, 330_000);
-        assert_eq!(bd.summary.tokens_per_completed_task, Some(110_000.0));
-
-        let filtered = db
-            .usage_af_run_breakdown_with_filters(
-                "2026-12-10",
-                "2026-12-10",
-                0,
-                UsageReportFilters {
-                    provider: Some("claude"),
-                    ..Default::default()
-                },
-            )
-            .expect("filtered");
-        assert!(filtered.runs.is_empty());
-        assert_eq!(filtered.summary.turns, 0);
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn session_snapshot_windows_focus_cycles_ties_and_long_history() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        let total_turns: usize = 240;
-        db.with_conn(|conn| {
-            conn.execute_batch(
-                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
-                 VALUES ('p1', 'local', 'Alpha', 'alpha', '/tmp/alpha', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
-                 INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, root_thread_id, created_at, updated_at)
-                 VALUES ('s1', 'p1', 'agent', 'user', 'Long', 'wk1', '{}', 'claude', 'assisted', 'idle', '/tmp/alpha', 'th1', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z'),
-                        ('s2', 'p1', 'agent', 'user', 'Other', 'wk2', '{}', 'claude', 'assisted', 'idle', '/tmp/alpha', 'th2', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
-                 INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
-                 VALUES ('s1', 'th1', NULL, NULL, '2026-12-10T00:00:00Z'),
-                        ('s1', 'child-owned', 'th1', 'it-t1-0', '2026-12-10T00:00:01Z'),
-                        ('s1', 'nested-stale', 'child-owned', 'deleted-parent', '2026-12-10T00:00:02Z'),
-                        ('s1', 'child-null-parent', 'th1', NULL, '2026-12-10T00:00:03Z'),
-                        ('s1', 'cyc-a', 'cyc-b', 'cyc-b-it', '2026-12-10T00:00:04Z'),
-                        ('s1', 'cyc-b', 'cyc-a', 'cyc-a-it', '2026-12-10T00:00:05Z'),
-                        ('s1', 'cyc-self', NULL, 'cyc-self-it', '2026-12-10T00:00:06Z'),
-                        ('s2', 'th2', NULL, NULL, '2026-12-10T00:00:00Z');",
-            )?;
-            let mut turn_stmt = conn.prepare(
-                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
-                 VALUES ('s1', ?1, 'th1', 'completed', ?2)",
-            )?;
-            let mut item_stmt = conn.prepare(
-                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
-                 VALUES ('s1', ?1, 'th1', ?2, ?3, 'assistant_message', 'completed', ?4, ?5, ?5)",
-            )?;
-            let pad = "x".repeat(2048);
-            for i in 1..=total_turns {
-                let turn_id = format!("t-{i:03}");
-                let ts = if i == 2 || i == 3 {
-                    "2026-12-10T00:00:02Z".to_string()
-                } else {
-                    format!("2026-12-10T00:{:02}:{:02}Z", i / 60, i % 60)
-                };
-                turn_stmt.execute(params![turn_id, ts])?;
-                for pos in 0..4 {
-                    let item_id = format!("it-t{i}-{pos}");
-                    let data = if i == 1 && pos == 3 {
-                        "{\"text\":\"legacy-no-id\"}".to_string()
-                    } else {
-                        format!(
-                            "{{\"id\":\"{item_id}\",\"kind\":\"assistant_message\",\"text\":\"turn-{i}-{pos}-{pad}\"}}"
-                        )
-                    };
-                    item_stmt.execute(params![item_id, turn_id, (i * 10 + pos) as i64, data, ts])?;
-                }
-            }
-            conn.execute_batch(
-                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
-                 VALUES ('s1', 'child-owned-tu', 'child-owned', 'completed', '2026-12-10T00:00:01Z'),
-                        ('s1', 'nested-stale-tu', 'nested-stale', 'completed', '2026-12-10T00:00:02Z'),
-                        ('s1', 'child-null-tu', 'child-null-parent', 'completed', '2026-12-10T00:00:03Z'),
-                        ('s1', 'cyc-a-tu', 'cyc-a', 'completed', '2026-12-10T00:00:04Z'),
-                        ('s1', 'cyc-b-tu', 'cyc-b', 'completed', '2026-12-10T00:00:05Z'),
-                        ('s1', 'cyc-self-tu', 'cyc-self', 'completed', '2026-12-10T00:00:06Z');
-                 INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
-                 VALUES ('s1', 'bridge-nested', 'child-owned', 'child-owned-tu', 0, 'subagent', 'completed', '{\"id\":\"bridge-nested\",\"kind\":\"subagent\",\"childThreadId\":\"nested-stale\"}', '2026-12-10T00:00:01Z', '2026-12-10T00:00:01Z'),
-                        ('s1', 'deep-nested', 'nested-stale', 'nested-stale-tu', 0, 'assistant_message', 'completed', '{\"id\":\"deep-nested\",\"kind\":\"assistant_message\",\"text\":\"needle-nested-988\"}', '2026-12-10T00:00:02Z', '2026-12-10T00:00:02Z'),
-                        ('s1', 'null-parent-first', 'th1', 't-001', 99, 'subagent', 'completed', '{\"id\":\"null-parent-first\",\"kind\":\"subagent\",\"childThreadId\":\"child-null-parent\"}', '2026-12-10T00:00:01Z', '2026-12-10T00:00:01Z'),
-                        ('s1', 'null-parent-dup', 'th1', 't-240', 9999, 'subagent', 'completed', '{\"id\":\"null-parent-dup\",\"kind\":\"subagent\",\"childThreadId\":\"child-null-parent\"}', '2026-12-10T00:04:00Z', '2026-12-10T00:04:00Z'),
-                        ('s1', 'owned-dup', 'th1', 't-240', 10000, 'subagent', 'completed', '{\"id\":\"owned-dup\",\"kind\":\"subagent\",\"childThreadId\":\"child-owned\"}', '2026-12-10T00:04:00Z', '2026-12-10T00:04:00Z'),
-                        ('s1', 'null-child-msg', 'child-null-parent', 'child-null-tu', 0, 'assistant_message', 'completed', '{\"id\":\"null-child-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-null-parent-988\"}', '2026-12-10T00:00:03Z', '2026-12-10T00:00:03Z'),
-                        ('s1', 'cyc-a-it', 'cyc-a', 'cyc-a-tu', 0, 'assistant_message', 'completed', '{\"id\":\"cyc-a-it\",\"kind\":\"assistant_message\",\"text\":\"needle-cycle-988\"}', '2026-12-10T00:00:04Z', '2026-12-10T00:00:04Z'),
-                        ('s1', 'cyc-b-it', 'cyc-b', 'cyc-b-tu', 0, 'assistant_message', 'completed', '{\"id\":\"cyc-b-it\",\"kind\":\"assistant_message\",\"text\":\"cycle-b\"}', '2026-12-10T00:00:05Z', '2026-12-10T00:00:05Z'),
-                        ('s1', 'cyc-self-it', 'cyc-self', 'cyc-self-tu', 0, 'assistant_message', 'completed', '{\"id\":\"cyc-self-it\",\"kind\":\"assistant_message\",\"text\":\"cycle-self\"}', '2026-12-10T00:00:06Z', '2026-12-10T00:00:06Z');",
-            )?;
-            let plan: String = conn.query_row(
-                "EXPLAIN QUERY PLAN
-                 SELECT session_id, id, thread_id, status, started_at, completed_at, error, fork_point, kind, rowid
-                 FROM turns
-                 WHERE session_id = 's1' AND thread_id = 'th1'
-                   AND (started_at, rowid) < ('2026-12-10T00:04:00Z', 240)
-                 ORDER BY started_at DESC, rowid DESC
-                 LIMIT 11",
-                [],
-                |r| r.get::<_, String>(3),
-            )?;
-            assert!(
-                plan.contains("turns_thread_started"),
-                "expected turns_thread_started index in query plan, got: {plan}"
-            );
-            Ok(())
-        })
-        .expect("seed long transcript");
-
-        let snap = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 5,
-                    before: None,
-                    item: Some("deep-nested"),
-                    count_earlier: false,
-                }),
-            )
-            .expect("focused snapshot");
-        assert_eq!(snap.earlier_turns, 0);
-        assert_eq!(snap.has_more_turns, Some(true));
-        assert_eq!(snap.turns.len(), 5);
-        assert_eq!(snap.turns[0].id, "t-236");
-        assert_eq!(snap.turns[4].id, "t-240");
-        assert_eq!(
-            snap.threads
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["th1"]
-        );
-        assert_eq!(snap.items.len(), 5 * 4 + 2);
-
-        let focused = snap.focused.expect("focused turn");
-        let focused_thread_ids: Vec<&str> = focused.threads.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(
-            focused_thread_ids,
-            vec!["th1", "child-owned", "nested-stale", "child-null-parent"]
-        );
-        assert!(focused.turns.iter().any(|t| t.id == "t-001"));
-        assert!(focused.items.iter().any(|i| i.item["id"] == "deep-nested"));
-        assert!(
-            focused
-                .items
-                .iter()
-                .any(|i| i.item["id"] == "null-child-msg")
-        );
-        assert!(!focused.threads.iter().any(|t| t.id.starts_with("cyc-")));
-
-        let legacy_snap = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 5,
-                    before: None,
-                    item: Some("it-t1-3"),
-                    count_earlier: true,
-                }),
-            )
-            .expect("legacy item focus");
-        assert_eq!(legacy_snap.earlier_turns, (total_turns - 5) as i64);
-        assert!(
-            legacy_snap
-                .focused
-                .expect("legacy focused")
-                .turns
-                .iter()
-                .any(|t| t.id == "t-001")
-        );
-
-        for cyc_item in ["cyc-a-it", "cyc-self-it"] {
-            let cyc_snap = db
-                .session_snapshot(
-                    "s1",
-                    Some(SnapshotQuery {
-                        turns: 5,
-                        before: None,
-                        item: Some(cyc_item),
-                        count_earlier: false,
-                    }),
-                )
-                .expect("cycle snapshot");
-            assert!(cyc_snap.focused.is_none());
-            assert!(!cyc_snap.threads.iter().any(|t| t.id.starts_with("cyc-")));
-        }
-
-        let cyc_hits = db
-            .search_transcripts(
-                "needle-cycle-988",
-                crate::models::TranscriptSearchScope::default(),
-                10,
-                None,
-            )
-            .expect("cycle search");
-        assert_eq!(cyc_hits.hits.len(), 1);
-        assert_eq!(cyc_hits.hits[0].item_id, "cyc-a-it");
-        assert_eq!(cyc_hits.hits[0].anchor_item_id, "cyc-a-it");
-
-        let tie_page = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 2,
-                    before: Some("t-004"),
-                    item: None,
-                    count_earlier: true,
-                }),
-            )
-            .expect("tie page");
-        assert_eq!(
-            tie_page
-                .turns
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["t-002", "t-003"]
-        );
-        assert_eq!(tie_page.earlier_turns, 1);
-        assert_eq!(tie_page.has_more_turns, Some(true));
-
-        let tie_split = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 1,
-                    before: Some("t-003"),
-                    item: None,
-                    count_earlier: true,
-                }),
-            )
-            .expect("tie split");
-        assert_eq!(
-            tie_split
-                .turns
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["t-002"]
-        );
-        assert_eq!(tie_split.earlier_turns, 1);
-        assert_eq!(tie_split.has_more_turns, Some(true));
-
-        db.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
-                 VALUES ('s1', 't-241', 'th1', 'completed', '2026-12-10T00:05:00Z')",
-                [],
-            )?;
-            Ok(())
-        })
-        .expect("append tail turn");
-
-        let after_tail = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 1,
-                    before: Some("t-003"),
-                    item: None,
-                    count_earlier: true,
-                }),
-            )
-            .expect("before unaffected by tail append");
-        assert_eq!(
-            after_tail
-                .turns
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["t-002"]
-        );
-        assert_eq!(after_tail.earlier_turns, 1);
-
-        let exact_boundary = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 2,
-                    before: Some("t-003"),
-                    item: None,
-                    count_earlier: true,
-                }),
-            )
-            .expect("exact first boundary");
-        assert_eq!(
-            exact_boundary
-                .turns
-                .iter()
-                .filter(|t| t.thread_id == "th1")
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["t-001", "t-002"]
-        );
-        assert_eq!(
-            exact_boundary
-                .turns
-                .iter()
-                .filter(|t| t.thread_id != "th1")
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["child-owned-tu", "nested-stale-tu", "child-null-tu"]
-        );
-        assert_eq!(exact_boundary.earlier_turns, 0);
-        assert_eq!(exact_boundary.has_more_turns, Some(false));
-
-        let empty_before_first = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 5,
-                    before: Some("t-001"),
-                    item: None,
-                    count_earlier: true,
-                }),
-            )
-            .expect("before first");
-        assert!(empty_before_first.turns.is_empty());
-        assert!(empty_before_first.items.is_empty());
-        assert_eq!(empty_before_first.threads.len(), 1);
-        assert_eq!(empty_before_first.earlier_turns, 0);
-        assert_eq!(empty_before_first.has_more_turns, Some(false));
-
-        assert!(
-            db.session_snapshot(
-                "s2",
-                Some(SnapshotQuery {
-                    turns: 1,
-                    before: Some("t-002"),
-                    item: None,
-                    count_earlier: true,
-                }),
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn session_snapshot_skips_unattached_subagent_refs_caches_deep_chains_and_guards_limits() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        let chain_depth: usize = 1000;
-        db.with_conn(|conn| {
-            conn.execute_batch(
-                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
-                 VALUES ('p1', 'local', 'Alpha', 'alpha', '/tmp/alpha', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
-                 INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, root_thread_id, created_at, updated_at)
-                 VALUES ('s1', 'p1', 'agent', 'user', 'R3', 'wk1', '{}', 'claude', 'assisted', 'idle', '/tmp/alpha', 'th1', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
-                 INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
-                 VALUES ('s1', 'th1', NULL, NULL, '2026-12-10T00:00:00Z'),
-                        ('s1', 'orphan-a', NULL, NULL, '2026-12-10T00:00:01Z'),
-                        ('s1', 'cyc-x', 'cyc-y', 'cyc-y-it', '2026-12-10T00:00:02Z'),
-                        ('s1', 'cyc-y', 'cyc-x', 'cyc-x-it', '2026-12-10T00:00:03Z'),
-                        ('s1', 'child-fallback', NULL, NULL, '2026-12-10T00:00:04Z'),
-                        ('s1', 'child-explicit-orphan', 'orphan-a', 'orphan-anchor', '2026-12-10T00:00:05Z'),
-                        ('s1', 'mutual-b', NULL, NULL, '2026-12-10T00:00:06Z'),
-                        ('s1', 'mutual-a', NULL, NULL, '2026-12-10T00:00:07Z');
-                 INSERT INTO turns (session_id, id, thread_id, status, started_at)
-                 VALUES ('s1', 'tu1', 'th1', 'completed', '2026-12-10T00:01:00Z'),
-                        ('s1', 'tu2', 'th1', 'completed', '2026-12-10T00:02:00Z'),
-                        ('s1', 'tu3', 'th1', 'completed', '2026-12-10T00:03:00Z'),
-                        ('s1', 'orphan-tu', 'orphan-a', 'completed', '2026-12-10T00:00:01Z'),
-                        ('s1', 'cyc-x-tu', 'cyc-x', 'completed', '2026-12-10T00:00:02Z'),
-                        ('s1', 'cyc-y-tu', 'cyc-y', 'completed', '2026-12-10T00:00:03Z'),
-                        ('s1', 'fallback-tu', 'child-fallback', 'completed', '2026-12-10T00:00:04Z'),
-                        ('s1', 'explicit-orphan-tu', 'child-explicit-orphan', 'completed', '2026-12-10T00:00:05Z'),
-                        ('s1', 'mutual-b-tu', 'mutual-b', 'completed', '2026-12-10T00:00:06Z'),
-                        ('s1', 'mutual-a-tu', 'mutual-a', 'completed', '2026-12-10T00:00:07Z');
-                 INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
-                 VALUES ('s1', 'orphan-anchor', 'orphan-a', 'orphan-tu', 0, 'assistant_message', 'completed', '{\"id\":\"orphan-anchor\",\"kind\":\"assistant_message\",\"text\":\"orphan\"}', '2026-12-10T00:00:01Z', '2026-12-10T00:00:01Z'),
-                        ('s1', 'sub-orphan-first', 'orphan-a', 'orphan-tu', 1, 'subagent', 'completed', '{\"id\":\"sub-orphan-first\",\"kind\":\"subagent\",\"childThreadId\":\"child-fallback\"}', '2026-12-10T00:00:01Z', '2026-12-10T00:00:01Z'),
-                        ('s1', 'cyc-x-it', 'cyc-x', 'cyc-x-tu', 0, 'subagent', 'completed', '{\"id\":\"cyc-x-it\",\"kind\":\"subagent\",\"childThreadId\":\"child-fallback\"}', '2026-12-10T00:00:02Z', '2026-12-10T00:00:02Z'),
-                        ('s1', 'cyc-y-it', 'cyc-y', 'cyc-y-tu', 0, 'assistant_message', 'completed', '{\"id\":\"cyc-y-it\",\"kind\":\"assistant_message\",\"text\":\"cyc-y\"}', '2026-12-10T00:00:03Z', '2026-12-10T00:00:03Z'),
-                        ('s1', 'sub-root-early', 'th1', 'tu1', 0, 'subagent', 'completed', '{\"id\":\"sub-root-early\",\"kind\":\"subagent\",\"childThreadId\":\"child-fallback\"}', '2026-12-10T00:01:00Z', '2026-12-10T00:01:00Z'),
-                        ('s1', 'chain-root-anchor', 'th1', 'tu1', 1, 'assistant_message', 'completed', '{\"id\":\"chain-root-anchor\",\"kind\":\"assistant_message\",\"text\":\"chain-start\"}', '2026-12-10T00:01:01Z', '2026-12-10T00:01:01Z'),
-                        ('s1', 'tu2-msg', 'th1', 'tu2', 0, 'assistant_message', 'completed', '{\"id\":\"tu2-msg\",\"kind\":\"assistant_message\",\"text\":\"mid\"}', '2026-12-10T00:02:00Z', '2026-12-10T00:02:00Z'),
-                        ('s1', 'sub-root-late', 'th1', 'tu3', 0, 'subagent', 'completed', '{\"id\":\"sub-root-late\",\"kind\":\"subagent\",\"childThreadId\":\"child-fallback\"}', '2026-12-10T00:03:00Z', '2026-12-10T00:03:00Z'),
-                        ('s1', 'sub-hijack-explicit', 'th1', 'tu3', 1, 'subagent', 'completed', '{\"id\":\"sub-hijack-explicit\",\"kind\":\"subagent\",\"childThreadId\":\"child-explicit-orphan\"}', '2026-12-10T00:03:01Z', '2026-12-10T00:03:01Z'),
-                        ('s1', 'fallback-msg', 'child-fallback', 'fallback-tu', 0, 'assistant_message', 'completed', '{\"id\":\"fallback-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-fallback-r3\"}', '2026-12-10T00:00:04Z', '2026-12-10T00:00:04Z'),
-                        ('s1', 'explicit-orphan-msg', 'child-explicit-orphan', 'explicit-orphan-tu', 0, 'assistant_message', 'completed', '{\"id\":\"explicit-orphan-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-explicit-orphan-r3\"}', '2026-12-10T00:00:05Z', '2026-12-10T00:00:05Z'),
-                        ('s1', 'mutual-b-to-a', 'mutual-b', 'mutual-b-tu', 0, 'subagent', 'completed', '{\"id\":\"mutual-b-to-a\",\"kind\":\"subagent\",\"childThreadId\":\"mutual-a\"}', '2026-12-10T00:00:06Z', '2026-12-10T00:00:06Z'),
-                        ('s1', 'mutual-a-to-b', 'mutual-a', 'mutual-a-tu', 0, 'subagent', 'completed', '{\"id\":\"mutual-a-to-b\",\"kind\":\"subagent\",\"childThreadId\":\"mutual-b\"}', '2026-12-10T00:00:07Z', '2026-12-10T00:00:07Z'),
-                        ('s1', 'mutual-root-to-a', 'th1', 'tu1', 2, 'subagent', 'completed', '{\"id\":\"mutual-root-to-a\",\"kind\":\"subagent\",\"childThreadId\":\"mutual-a\"}', '2026-12-10T00:01:02Z', '2026-12-10T00:01:02Z'),
-                        ('s1', 'mutual-b-msg', 'mutual-b', 'mutual-b-tu', 1, 'assistant_message', 'completed', '{\"id\":\"mutual-b-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-mutual-r3\"}', '2026-12-10T00:00:08Z', '2026-12-10T00:00:08Z');",
-            )?;
-
-            let mut thread_stmt = conn.prepare(
-                "INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
-                 VALUES ('s1', ?1, ?2, ?3, ?4)",
-            )?;
-            let mut turn_stmt = conn.prepare(
-                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
-                 VALUES ('s1', ?1, ?2, 'completed', '2026-12-10T00:01:05Z')",
-            )?;
-            let mut item_stmt = conn.prepare(
-                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
-                 VALUES ('s1', ?1, ?2, ?3, 0, 'assistant_message', 'completed', ?4, '2026-12-10T00:01:05Z', '2026-12-10T00:01:05Z')",
-            )?;
-
-            for i in 1..=chain_depth {
-                let tid = format!("chain-{i:04}");
-                let (pt, pi) = if i == 1 {
-                    ("th1".to_string(), "chain-root-anchor".to_string())
-                } else {
-                    (format!("chain-{:04}", i - 1), format!("chain-it-{:04}", i - 1))
-                };
-                let created = format!("2026-12-10T01:{:02}:{:02}Z", (chain_depth - i) / 60, (chain_depth - i) % 60);
-                thread_stmt.execute(params![tid, pt, pi, created])?;
-                let turn_id = format!("chain-tu-{i:04}");
-                turn_stmt.execute(params![turn_id, tid])?;
-                let item_id = format!("chain-it-{i:04}");
-                let text = if i == chain_depth {
-                    "needle-chain-1000-r3"
-                } else {
-                    "hop"
-                };
-                let data = format!(
-                    "{{\"id\":\"{item_id}\",\"kind\":\"assistant_message\",\"text\":\"{text}\"}}"
-                );
-                item_stmt.execute(params![item_id, tid, turn_id, data])?;
-            }
-
-            for i in 1..=chain_depth {
-                let tid = format!("dead-{i:04}");
-                let prev = if i == 1 { chain_depth } else { i - 1 };
-                let pt = format!("dead-{prev:04}");
-                let pi = format!("dead-it-{prev:04}");
-                thread_stmt.execute(params![tid, pt, pi, "2026-12-10T02:00:00Z"])?;
-                let turn_id = format!("dead-tu-{i:04}");
-                turn_stmt.execute(params![turn_id, tid])?;
-                let item_id = format!("dead-it-{i:04}");
-                let data = format!(
-                    "{{\"id\":\"{item_id}\",\"kind\":\"assistant_message\",\"text\":\"dead\"}}"
-                );
-                item_stmt.execute(params![item_id, tid, turn_id, data])?;
-            }
-            Ok(())
-        })
-        .expect("seed r3 graph");
-
-        let fallback_hits = db
-            .search_transcripts(
-                "needle-fallback-r3",
-                crate::models::TranscriptSearchScope::default(),
-                10,
-                None,
-            )
-            .expect("search fallback");
-        assert_eq!(fallback_hits.hits.len(), 1);
-        assert_eq!(fallback_hits.hits[0].item_id, "fallback-msg");
-        assert_eq!(fallback_hits.hits[0].anchor_item_id, "sub-root-early");
-
-        let mutual_hits = db
-            .search_transcripts(
-                "needle-mutual-r3",
-                crate::models::TranscriptSearchScope::default(),
-                10,
-                None,
-            )
-            .expect("search mutual");
-        assert_eq!(mutual_hits.hits.len(), 1);
-        assert_eq!(mutual_hits.hits[0].anchor_item_id, "mutual-root-to-a");
-
-        let chain_hits = db
-            .search_transcripts(
-                "needle-chain-1000-r3",
-                crate::models::TranscriptSearchScope::default(),
-                10,
-                None,
-            )
-            .expect("search chain 1000");
-        assert_eq!(chain_hits.hits.len(), 1);
-        assert_eq!(chain_hits.hits[0].item_id, "chain-it-1000");
-        assert_eq!(chain_hits.hits[0].anchor_item_id, "chain-root-anchor");
-
-        let snap_fallback = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 1,
-                    before: None,
-                    item: Some("fallback-msg"),
-                    count_earlier: false,
-                }),
-            )
-            .expect("snapshot fallback focus");
-        assert_eq!(
-            snap_fallback
-                .threads
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["th1"]
-        );
-        assert_eq!(
-            snap_fallback
-                .turns
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["tu3"]
-        );
-        let focused = snap_fallback.focused.expect("focused fallback");
-        assert!(focused.threads.iter().any(|t| t.id == "child-fallback"));
-        assert!(focused.threads.iter().any(|t| t.id == "mutual-a"));
-        assert!(focused.threads.iter().any(|t| t.id == "mutual-b"));
-        assert!(focused.threads.iter().any(|t| t.id == "chain-1000"));
-        assert!(
-            !focused
-                .threads
-                .iter()
-                .any(|t| t.id == "child-explicit-orphan")
-        );
-        assert!(!focused.threads.iter().any(|t| t.id.starts_with("dead-")));
-        assert!(focused.turns.iter().any(|t| t.id == "tu1"));
-        assert!(focused.items.iter().any(|i| i.item["id"] == "fallback-msg"));
-
-        let snap_normal_tu1 = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 1,
-                    before: Some("tu2"),
-                    item: None,
-                    count_earlier: true,
-                }),
-            )
-            .expect("normal page tu1");
-        assert!(
-            snap_normal_tu1
-                .threads
-                .iter()
-                .any(|t| t.id == "child-fallback")
-        );
-        assert!(
-            snap_normal_tu1
-                .items
-                .iter()
-                .any(|i| i.item["id"] == "fallback-msg")
-        );
-        assert!(
-            !snap_normal_tu1
-                .threads
-                .iter()
-                .any(|t| t.id == "child-explicit-orphan")
-        );
-
-        let snap_explicit_orphan = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 1,
-                    before: None,
-                    item: Some("explicit-orphan-msg"),
-                    count_earlier: false,
-                }),
-            )
-            .expect("explicit orphan preserved");
-        assert!(snap_explicit_orphan.focused.is_none());
-        assert_eq!(
-            snap_explicit_orphan
-                .threads
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["th1"]
-        );
-
-        let snap_deep_chain = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 1,
-                    before: None,
-                    item: Some("chain-it-1000"),
-                    count_earlier: false,
-                }),
-            )
-            .expect("deep chain 1000 focus");
-        let deep_focused = snap_deep_chain.focused.expect("deep chain focused");
-        assert!(deep_focused.turns.iter().any(|t| t.id == "tu1"));
-        assert!(
-            deep_focused
-                .items
-                .iter()
-                .any(|i| i.item["id"] == "chain-it-1000")
-        );
-
-        let snap_dead_chain = db
-            .session_snapshot(
-                "s1",
-                Some(SnapshotQuery {
-                    turns: 1,
-                    before: None,
-                    item: Some("dead-it-1000"),
-                    count_earlier: false,
-                }),
-            )
-            .expect("dead chain 1000");
-        assert!(snap_dead_chain.focused.is_none());
-
-        for bad_turns in [0usize, 501, usize::MAX] {
-            let err = db
-                .session_snapshot(
-                    "s1",
-                    Some(SnapshotQuery {
-                        turns: bad_turns,
-                        before: None,
-                        item: None,
-                        count_earlier: true,
-                    }),
-                )
-                .expect_err("invalid turns rejected");
-            assert!(matches!(
-                err,
-                DbError::InvalidInput {
-                    code: "invalid_query",
-                    ..
-                }
-            ));
-        }
-
-        db.with_conn(|conn| {
-            let err = load_root_turn_window(conn, "s1", "th1", 0, None)
-                .expect_err("limit 0 rejected directly");
-            assert!(matches!(
-                err,
-                DbError::InvalidInput {
-                    code: "invalid_query",
-                    ..
-                }
-            ));
-            let (rows, has_more) = load_root_turn_window(conn, "s1", "th1", usize::MAX, None)?;
-            assert_eq!(rows.len(), 3);
-            assert!(!has_more);
-            Ok(())
-        })
-        .expect("direct window limit guards");
     }
 
     #[test]
@@ -8457,414 +7203,5 @@ mod tests {
                 2 * total_edges
             );
         }
-    }
-
-    #[test]
-    fn session_snapshot_parentless_mutual_cycle_1000_nodes_and_51_turn_window() {
-        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
-        let n_cycle = 1000usize;
-        db.with_conn(|conn| {
-            conn.execute_batch(
-                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
-                 VALUES ('p1', 'local', 'Alpha', 'alpha', '/tmp/alpha', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
-                 INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, root_thread_id, created_at, updated_at)
-                 VALUES ('s-cyc', 'p1', 'agent', 'user', 'Cycle', 'wk-c', '{}', 'claude', 'assisted', 'idle', '/tmp/alpha', 'th-cyc', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z'),
-                        ('s-51', 'p1', 'agent', 'user', 'Turns51', 'wk-51', '{}', 'claude', 'assisted', 'idle', '/tmp/alpha', 'th-51', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
-                 INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
-                 VALUES ('s-cyc', 'th-cyc', NULL, NULL, '2026-12-10T00:00:00Z'),
-                        ('s-51', 'th-51', NULL, NULL, '2026-12-10T00:00:00Z');
-                 INSERT INTO turns (session_id, id, thread_id, status, started_at)
-                 VALUES ('s-cyc', 'tu-c1', 'th-cyc', 'completed', '2026-12-10T00:01:00Z'),
-                        ('s-cyc', 'tu-c2', 'th-cyc', 'completed', '2026-12-10T00:02:00Z');",
-            )?;
-
-            let mut th_stmt = conn.prepare(
-                "INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
-                 VALUES ('s-cyc', ?1, NULL, NULL, ?2)",
-            )?;
-            let mut tu_stmt = conn.prepare(
-                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
-                 VALUES ('s-cyc', ?1, ?2, 'completed', '2026-12-10T00:01:10Z')",
-            )?;
-            let mut it_stmt = conn.prepare(
-                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
-                 VALUES ('s-cyc', ?1, ?2, ?3, ?4, ?5, 'completed', ?6, '2026-12-10T00:01:10Z', '2026-12-10T00:01:10Z')",
-            )?;
-
-            for i in 1..=n_cycle {
-                let tid = format!("mc-{i:04}");
-                let created = format!("2026-12-10T01:{:02}:{:02}Z", i / 60, i % 60);
-                th_stmt.execute(params![tid, created])?;
-                tu_stmt.execute(params![format!("mc-tu-{i:04}"), tid])?;
-            }
-            for i in 1..=n_cycle {
-                let child = format!("mc-{i:04}");
-                if i == 1 {
-                    let from_next = format!("mc-{:04}", i + 1);
-                    let from_next_tu = format!("mc-tu-{:04}", i + 1);
-                    let data_next = format!(
-                        "{{\"id\":\"mc-sub-2-1\",\"kind\":\"subagent\",\"childThreadId\":\"{child}\"}}"
-                    );
-                    it_stmt.execute(params![
-                        "mc-sub-2-1",
-                        from_next,
-                        from_next_tu,
-                        0i64,
-                        "subagent",
-                        data_next
-                    ])?;
-                    let data_root = format!(
-                        "{{\"id\":\"mc-sub-root-1\",\"kind\":\"subagent\",\"childThreadId\":\"{child}\"}}"
-                    );
-                    it_stmt.execute(params![
-                        "mc-sub-root-1",
-                        "th-cyc",
-                        "tu-c1",
-                        0i64,
-                        "subagent",
-                        data_root
-                    ])?;
-                } else if i < n_cycle {
-                    let from_next = format!("mc-{:04}", i + 1);
-                    let from_next_tu = format!("mc-tu-{:04}", i + 1);
-                    let sub_next_id = format!("mc-sub-next-{i:04}");
-                    let data_next = format!(
-                        "{{\"id\":\"{sub_next_id}\",\"kind\":\"subagent\",\"childThreadId\":\"{child}\"}}"
-                    );
-                    it_stmt.execute(params![
-                        sub_next_id,
-                        from_next,
-                        from_next_tu,
-                        0i64,
-                        "subagent",
-                        data_next
-                    ])?;
-                    let from_prev = format!("mc-{:04}", i - 1);
-                    let from_prev_tu = format!("mc-tu-{:04}", i - 1);
-                    let sub_prev_id = format!("mc-sub-prev-{i:04}");
-                    let data_prev = format!(
-                        "{{\"id\":\"{sub_prev_id}\",\"kind\":\"subagent\",\"childThreadId\":\"{child}\"}}"
-                    );
-                    it_stmt.execute(params![
-                        sub_prev_id,
-                        from_prev,
-                        from_prev_tu,
-                        1i64,
-                        "subagent",
-                        data_prev
-                    ])?;
-                } else {
-                    let from_prev = format!("mc-{:04}", i - 1);
-                    let from_prev_tu = format!("mc-tu-{:04}", i - 1);
-                    let sub_prev_id = format!("mc-sub-prev-{i:04}");
-                    let data_prev = format!(
-                        "{{\"id\":\"{sub_prev_id}\",\"kind\":\"subagent\",\"childThreadId\":\"{child}\"}}"
-                    );
-                    it_stmt.execute(params![
-                        sub_prev_id,
-                        from_prev,
-                        from_prev_tu,
-                        1i64,
-                        "subagent",
-                        data_prev
-                    ])?;
-                }
-            }
-            it_stmt.execute(params![
-                "mc-msg-1000",
-                "mc-1000",
-                "mc-tu-1000",
-                2i64,
-                "assistant_message",
-                "{\"id\":\"mc-msg-1000\",\"kind\":\"assistant_message\",\"text\":\"needle-mutual-1000-rd988\"}"
-            ])?;
-            it_stmt.execute(params![
-                "mc-latest-msg",
-                "th-cyc",
-                "tu-c2",
-                0i64,
-                "assistant_message",
-                "{\"id\":\"mc-latest-msg\",\"kind\":\"assistant_message\",\"text\":\"latest-cyc\"}"
-            ])?;
-
-            let mut tu51 = conn.prepare(
-                "INSERT INTO turns (session_id, id, thread_id, status, started_at)
-                 VALUES ('s-51', ?1, 'th-51', 'completed', ?2)",
-            )?;
-            let mut it51 = conn.prepare(
-                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
-                 VALUES ('s-51', ?1, 'th-51', ?2, 0, 'assistant_message', 'completed', ?3, ?4, ?4)",
-            )?;
-            for i in 1..=51usize {
-                let turn_id = format!("t51-{i:02}");
-                let item_id = format!("it51-{i:02}");
-                let ts = format!("2026-12-10T02:{:02}:{:02}Z", i / 60, i % 60);
-                let text = if i == 1 {
-                    "needle-51-oldest-db"
-                } else {
-                    "regular-turn"
-                };
-                let data = format!(
-                    "{{\"id\":\"{item_id}\",\"kind\":\"assistant_message\",\"text\":\"{text}\"}}"
-                );
-                tu51.execute(params![turn_id, ts])?;
-                it51.execute(params![item_id, turn_id, data, ts])?;
-            }
-            Ok(())
-        })
-        .expect("seed mutual cycle and 51-turn session");
-
-        let hits = db
-            .search_transcripts(
-                "needle-mutual-1000-rd988",
-                crate::models::TranscriptSearchScope::default(),
-                10,
-                None,
-            )
-            .expect("search 1000 mutual cycle");
-        assert_eq!(hits.hits.len(), 1);
-        assert_eq!(hits.hits[0].item_id, "mc-msg-1000");
-        assert_eq!(hits.hits[0].anchor_item_id, "mc-sub-root-1");
-
-        let cyc_snap = db
-            .session_snapshot(
-                "s-cyc",
-                Some(SnapshotQuery {
-                    turns: 1,
-                    before: None,
-                    item: Some("mc-msg-1000"),
-                    count_earlier: false,
-                }),
-            )
-            .expect("snapshot 1000 mutual cycle");
-        assert_eq!(
-            cyc_snap
-                .threads
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["th-cyc"]
-        );
-        assert_eq!(
-            cyc_snap
-                .turns
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["tu-c2"]
-        );
-        let cyc_focused = cyc_snap.focused.expect("focused 1000 mutual cycle");
-        assert_eq!(cyc_focused.threads.len(), n_cycle + 1);
-        assert!(cyc_focused.turns.iter().any(|t| t.id == "tu-c1"));
-        assert!(!cyc_focused.turns.iter().any(|t| t.id == "tu-c2"));
-        assert!(
-            cyc_focused
-                .items
-                .iter()
-                .any(|i| i.item["id"] == "mc-msg-1000")
-        );
-
-        let snap_51 = db
-            .session_snapshot(
-                "s-51",
-                Some(SnapshotQuery {
-                    turns: 20,
-                    before: None,
-                    item: Some("it51-01"),
-                    count_earlier: false,
-                }),
-            )
-            .expect("51-turn outside 20-turn window");
-        assert_eq!(snap_51.earlier_turns, 0);
-        assert_eq!(snap_51.has_more_turns, Some(true));
-        assert_eq!(snap_51.turns.len(), 20);
-        assert_eq!(snap_51.turns.first().expect("first").id, "t51-32");
-        assert_eq!(snap_51.turns.last().expect("last").id, "t51-51");
-        let focused_51 = snap_51.focused.expect("focused turn 1");
-        assert_eq!(
-            focused_51
-                .turns
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["t51-01"]
-        );
-        assert!(focused_51.items.iter().any(|i| i.item["id"] == "it51-01"));
-
-        let snap_51_latest = db
-            .session_snapshot(
-                "s-51",
-                Some(SnapshotQuery {
-                    turns: 20,
-                    before: None,
-                    item: Some("it51-51"),
-                    count_earlier: true,
-                }),
-            )
-            .expect("51-turn inside latest window");
-        assert!(snap_51_latest.focused.is_none());
-        assert_eq!(snap_51_latest.earlier_turns, 31);
-
-        let page_mid = db
-            .session_snapshot(
-                "s-51",
-                Some(SnapshotQuery {
-                    turns: 20,
-                    before: Some("t51-32"),
-                    item: None,
-                    count_earlier: true,
-                }),
-            )
-            .expect("51-turn page 2");
-        assert_eq!(page_mid.turns.len(), 20);
-        assert_eq!(page_mid.turns.first().expect("first").id, "t51-12");
-        assert_eq!(page_mid.turns.last().expect("last").id, "t51-31");
-        assert_eq!(page_mid.earlier_turns, 11);
-        assert_eq!(page_mid.has_more_turns, Some(true));
-
-        let page_oldest = db
-            .session_snapshot(
-                "s-51",
-                Some(SnapshotQuery {
-                    turns: 20,
-                    before: Some("t51-12"),
-                    item: None,
-                    count_earlier: true,
-                }),
-            )
-            .expect("51-turn page 3");
-        assert_eq!(page_oldest.turns.len(), 11);
-        assert_eq!(page_oldest.turns.first().expect("first").id, "t51-01");
-        assert_eq!(page_oldest.turns.last().expect("last").id, "t51-11");
-        assert_eq!(page_oldest.earlier_turns, 0);
-        assert_eq!(page_oldest.has_more_turns, Some(false));
-
-        db.with_conn(|conn| {
-            conn.execute_batch(
-                "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, root_thread_id, created_at, updated_at)
-                 VALUES ('s-multi', 'p1', 'agent', 'user', 'MultiExit', 'wk-m', '{}', 'claude', 'assisted', 'idle', '/tmp/alpha', 'th-m', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');
-                 INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
-                 VALUES ('s-multi', 'th-m', NULL, NULL, '2026-12-10T00:00:00Z'),
-                        ('s-multi', 'me-a', NULL, NULL, '2026-12-10T00:00:01Z'),
-                        ('s-multi', 'me-b', NULL, NULL, '2026-12-10T00:00:02Z'),
-                        ('s-multi', 'me-c', NULL, NULL, '2026-12-10T00:00:03Z');
-                 INSERT INTO turns (session_id, id, thread_id, status, started_at)
-                 VALUES ('s-multi', 'tu-m1', 'th-m', 'completed', '2026-12-10T00:01:00Z'),
-                        ('s-multi', 'tu-m2', 'th-m', 'completed', '2026-12-10T00:02:00Z'),
-                        ('s-multi', 'me-a-tu', 'me-a', 'completed', '2026-12-10T00:01:01Z'),
-                        ('s-multi', 'me-b-tu', 'me-b', 'completed', '2026-12-10T00:02:01Z'),
-                        ('s-multi', 'me-c-tu', 'me-c', 'completed', '2026-12-10T00:02:02Z');
-                 INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
-                 VALUES ('s-multi', 'me-root-a', 'th-m', 'tu-m1', 0, 'subagent', 'completed', '{\"id\":\"me-root-a\",\"kind\":\"subagent\",\"childThreadId\":\"me-a\"}', '2026-12-10T00:01:00Z', '2026-12-10T00:01:00Z'),
-                        ('s-multi', 'me-c-to-a', 'me-c', 'me-c-tu', 0, 'subagent', 'completed', '{\"id\":\"me-c-to-a\",\"kind\":\"subagent\",\"childThreadId\":\"me-a\"}', '2026-12-10T00:01:01Z', '2026-12-10T00:01:01Z'),
-                        ('s-multi', 'me-root-b', 'th-m', 'tu-m2', 0, 'subagent', 'completed', '{\"id\":\"me-root-b\",\"kind\":\"subagent\",\"childThreadId\":\"me-b\"}', '2026-12-10T00:02:00Z', '2026-12-10T00:02:00Z'),
-                        ('s-multi', 'me-c-to-b', 'me-c', 'me-c-tu', 1, 'subagent', 'completed', '{\"id\":\"me-c-to-b\",\"kind\":\"subagent\",\"childThreadId\":\"me-b\"}', '2026-12-10T00:02:01Z', '2026-12-10T00:02:01Z'),
-                        ('s-multi', 'me-b-to-c', 'me-b', 'me-b-tu', 0, 'subagent', 'completed', '{\"id\":\"me-b-to-c\",\"kind\":\"subagent\",\"childThreadId\":\"me-c\"}', '2026-12-10T00:02:02Z', '2026-12-10T00:02:02Z'),
-                        ('s-multi', 'me-a-to-c', 'me-a', 'me-a-tu', 0, 'subagent', 'completed', '{\"id\":\"me-a-to-c\",\"kind\":\"subagent\",\"childThreadId\":\"me-c\"}', '2026-12-10T00:02:03Z', '2026-12-10T00:02:03Z'),
-                        ('s-multi', 'me-a-msg', 'me-a', 'me-a-tu', 1, 'assistant_message', 'completed', '{\"id\":\"me-a-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-multi-exit-a\"}', '2026-12-10T00:01:02Z', '2026-12-10T00:01:02Z'),
-                        ('s-multi', 'me-c-msg', 'me-c', 'me-c-tu', 2, 'assistant_message', 'completed', '{\"id\":\"me-c-msg\",\"kind\":\"assistant_message\",\"text\":\"needle-multi-exit-c\"}', '2026-12-10T00:02:04Z', '2026-12-10T00:02:04Z');",
-            )?;
-            Ok(())
-        })
-        .expect("seed multi-exit db session");
-
-        let me_a_hits = db
-            .search_transcripts(
-                "needle-multi-exit-a",
-                crate::models::TranscriptSearchScope::default(),
-                10,
-                None,
-            )
-            .expect("search multi-exit a");
-        assert_eq!(me_a_hits.hits.len(), 1);
-        assert_eq!(me_a_hits.hits[0].anchor_item_id, "me-root-a");
-
-        let me_c_hits = db
-            .search_transcripts(
-                "needle-multi-exit-c",
-                crate::models::TranscriptSearchScope::default(),
-                10,
-                None,
-            )
-            .expect("search multi-exit c");
-        assert_eq!(me_c_hits.hits.len(), 1);
-        assert_eq!(me_c_hits.hits[0].anchor_item_id, "me-root-b");
-
-        let me_snap = db
-            .session_snapshot(
-                "s-multi",
-                Some(SnapshotQuery {
-                    turns: 1,
-                    before: None,
-                    item: Some("me-a-msg"),
-                    count_earlier: false,
-                }),
-            )
-            .expect("snapshot multi-exit focus");
-        let latest_threads: Vec<&str> = me_snap.threads.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(latest_threads, vec!["th-m", "me-b", "me-c"]);
-        let me_focused = me_snap.focused.expect("focused me-a");
-        let focused_threads: Vec<&str> = me_focused.threads.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(focused_threads, vec!["th-m", "me-a"]);
-        assert!(me_focused.items.iter().any(|i| i.item["id"] == "me-a-msg"));
-        assert!(!me_focused.items.iter().any(|i| i.item["id"] == "me-c-msg"));
-    }
-
-    #[test]
-    fn every_provider_prices_its_catalogs_and_a_new_one_needs_an_override() {
-        let cost = |provider: &str, model: &str, overrides: &[ModelPriceRate]| {
-            resolve_turn_cost_details(
-                &TurnCostInput {
-                    provider,
-                    model,
-                    input_tokens: 1_000_000,
-                    output_tokens: 0,
-                    cache_read_tokens: 0,
-                    cache_write_tokens: 0,
-                    cache_write_5m_tokens: 0,
-                    cache_write_1h_tokens: 0,
-                    reasoning_tokens: 0,
-                    reported_cost_usd: None,
-                },
-                overrides,
-            )
-        };
-        for provider in ProviderId::ALL {
-            let registration = provider.registration();
-            for catalog in registration.price_catalogs {
-                for price in catalog.models {
-                    assert_eq!(
-                        cost(registration.id, price.model, &[]),
-                        (Some(price.input_per_m_tok), "estimated"),
-                        "{} {}",
-                        registration.id,
-                        price.model
-                    );
-                    assert!(
-                        bundled_price_models_for_provider(registration.id)
-                            .iter()
-                            .any(|model| model == price.model)
-                    );
-                }
-            }
-        }
-
-        assert_eq!(cost("newcli", "opus", &[]), (None, "unpriced"));
-        assert!(bundled_price_models_for_provider("newcli").is_empty());
-        assert_eq!(cost("newcli", "anthropic/opus", &[]).1, "estimated");
-        let own = [ModelPriceRate {
-            provider: "newcli".to_string(),
-            model: "alpha-large".to_string(),
-            input_per_m_tok: 7.0,
-            output_per_m_tok: 0.0,
-            cache_read_per_m_tok: 0.0,
-            cache_write_per_m_tok: 0.0,
-        }];
-        assert_eq!(
-            cost("newcli", "alpha-large", &own),
-            (Some(7.0), "estimated")
-        );
-        assert_eq!(uncached_ledger_input("newcli", 100, 30), 100);
-        assert_eq!(additive_reasoning_tokens("newcli", 5), 0);
     }
 }

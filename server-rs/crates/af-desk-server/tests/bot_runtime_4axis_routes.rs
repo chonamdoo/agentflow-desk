@@ -471,7 +471,7 @@ async fn af_cli_section_7_1_tools_lock_human_surface_redaction_and_timeouts() {
     assert_eq!(lines[1]["human"], true);
 
     let slow_af = temp.join("bin/af-slow");
-    write_executable_script(&slow_af, "#!/bin/sh\nsleep 10\n");
+    write_executable_script(&slow_af, "#!/bin/sh\nexec sleep 10\n");
     fs::write(
         home.join("tools.lock.json"),
         json!({ "schema": 1, "af": { "path": slow_af.display().to_string() } }).to_string(),

@@ -4,6 +4,10 @@ import { toast } from "sonner";
 import { useShallow } from "zustand/react/shallow";
 import { useClient } from "@/lib/api";
 import {
+  createClientMessageId,
+  shouldPreserveClientMessageIdOnError,
+} from "@/lib/client-message-id";
+import {
   canAskForPullRequest,
   latestUserMessage,
   OPEN_PR_PROMPT,
@@ -13,6 +17,10 @@ import {
 } from "@/lib/pull-request";
 import { useProject, useSession } from "@/lib/queries";
 import { queueKey } from "@/lib/queue";
+import {
+  getComposerDraftAuthEpoch,
+  useComposerDraftAuthEpoch,
+} from "@/stores/composer-draft-storage";
 import { usePrRequestsStore } from "@/stores/pr-requests";
 import { useTranscriptsStore } from "@/stores/transcripts";
 
@@ -46,6 +54,15 @@ export function usePullRequestOffer(sessionId: string): PullRequestOffer {
   return pullRequestOffer({ session, project, pr, connected, queue, latest, asked });
 }
 
+const failedPrRequestIds = new Map<
+  string,
+  { epoch: number; after: string | null; clientMessageId: string }
+>();
+
+useComposerDraftAuthEpoch.subscribe(() => {
+  failedPrRequestIds.clear();
+});
+
 /**
  * Ask the session's agent to open a pull request: sent now when the session is idle, queued
  * behind the running turn otherwise. Does nothing while a request is already in progress, from
@@ -55,10 +72,27 @@ export function useAskForPullRequest(sessionId: string): () => void {
   const client = useClient();
   const queryClient = useQueryClient();
   const send = useMutation({
-    mutationFn: () => client.sendMessage(sessionId, { text: OPEN_PR_PROMPT }, "queue"),
-    onSuccess: () => toast.success("Asked the agent to open a pull request"),
-    onError: (e) => {
-      usePrRequestsStore.getState().forget(sessionId);
+    mutationFn: ({
+      targetSessionId,
+      clientMessageId,
+    }: {
+      targetSessionId: string;
+      clientMessageId: string;
+      epoch: number;
+      after: string | null;
+    }) =>
+      client.sendMessage(targetSessionId, { text: OPEN_PR_PROMPT }, "queue", { clientMessageId }),
+    onSuccess: (_data, { targetSessionId }) => {
+      failedPrRequestIds.delete(targetSessionId);
+      toast.success("Asked the agent to open a pull request");
+    },
+    onError: (e, { targetSessionId, clientMessageId, epoch, after }) => {
+      usePrRequestsStore.getState().forget(targetSessionId);
+      if (epoch === getComposerDraftAuthEpoch() && shouldPreserveClientMessageIdOnError(e)) {
+        failedPrRequestIds.set(targetSessionId, { epoch, after, clientMessageId });
+      } else {
+        failedPrRequestIds.delete(targetSessionId);
+      }
       toast.error("Couldn't ask for a pull request", { description: e.message });
     },
   });
@@ -70,7 +104,15 @@ export function useAskForPullRequest(sessionId: string): () => void {
       asked: usePrRequestsStore.getState().asked[sessionId],
     });
     if (inProgress) return;
-    usePrRequestsStore.getState().ask(sessionId, { after: latest?.id ?? null });
-    send.mutate();
+    const epoch = getComposerDraftAuthEpoch();
+    const after = latest?.id ?? null;
+    const existing = failedPrRequestIds.get(sessionId);
+    const clientMessageId =
+      existing && existing.epoch === epoch && existing.after === after
+        ? existing.clientMessageId
+        : createClientMessageId();
+    failedPrRequestIds.delete(sessionId);
+    usePrRequestsStore.getState().ask(sessionId, { after });
+    send.mutate({ targetSessionId: sessionId, clientMessageId, epoch, after });
   };
 }

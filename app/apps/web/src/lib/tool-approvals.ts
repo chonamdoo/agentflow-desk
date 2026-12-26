@@ -7,7 +7,7 @@ import {
   type SessionToolApprovalRecord,
   SessionToolApprovalsListResponseSchema,
 } from "@codeden/contracts";
-import type { QueryClient } from "@tanstack/react-query";
+import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import { isMockMode } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
 import { snapshotKey } from "@/lib/queries";
@@ -39,9 +39,18 @@ const attentionPendingToolApprovalsRootKey = ["attention", "pendingToolApprovals
 export const attentionPendingToolApprovalsKey = (scopeKey: string) =>
   [...attentionPendingToolApprovalsRootKey, scopeKey] as const;
 
+async function reloadApprovalList(queryClient: QueryClient, queryKey: QueryKey): Promise<void> {
+  await queryClient.cancelQueries({ queryKey });
+  await queryClient.invalidateQueries({ queryKey });
+}
+
+export function invalidateSessionToolApprovals(queryClient: QueryClient, sessionId: string): void {
+  void reloadApprovalList(queryClient, sessionToolApprovalsKey(sessionId));
+}
+
 export function invalidatePendingToolApprovals(queryClient: QueryClient): void {
-  void queryClient.invalidateQueries({ queryKey: pendingToolApprovalsKey() });
-  void queryClient.invalidateQueries({ queryKey: attentionPendingToolApprovalsRootKey });
+  void reloadApprovalList(queryClient, pendingToolApprovalsKey());
+  void reloadApprovalList(queryClient, attentionPendingToolApprovalsRootKey);
 }
 
 async function parseToolApprovalResponse<T>(
@@ -184,9 +193,7 @@ export async function submitSessionToolApprovalDecision(
     );
     return updated;
   } finally {
-    void queryClient.invalidateQueries({
-      queryKey: sessionToolApprovalsKey(rec.sessionId),
-    });
+    invalidateSessionToolApprovals(queryClient, rec.sessionId);
     invalidatePendingToolApprovals(queryClient);
     void queryClient.invalidateQueries({ queryKey: snapshotKey });
   }

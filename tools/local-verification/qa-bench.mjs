@@ -3,7 +3,6 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'nod
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { rollupQa } from '../skill-eval-loop/qa-behavior-metrics.mjs'
 import { fixtureList, fixturePath, gitChanges, needsList, planQa } from './qa-scope.mjs'
 import { buildRecord, existingChecks, fastChange, publish, recordFast } from './qa-shadow.mjs'
 
@@ -138,10 +137,6 @@ export function buildTelemetryRun({id,kind,provider,model=null,live=false,verdic
     ...(policy!==null ? {policy} : {}),
     ...(loadedReceipt!==null ? {loadedReceipt} : {})
   }
-}
-
-export function rollupTelemetry(pairs, declared) {
-  return rollupQa(pairs,declared)
 }
 
 export function replayHistory({rev='HEAD',commits=200,thresholdMs=100,listFile=null}, cwd) {

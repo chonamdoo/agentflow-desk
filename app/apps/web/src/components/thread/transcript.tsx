@@ -265,8 +265,8 @@ export function Transcript({
                   <div
                     data-focused={focused || undefined}
                     className={cn(
-                      "rounded-xl transition-[background-color,box-shadow] duration-700",
-                      focused && "bg-primary/[0.06] ring-1 ring-primary/30",
+                      "rounded-[var(--r-lg)] transition-[background-color,box-shadow] duration-700",
+                      focused && "bg-[var(--sel)]",
                     )}
                   >
                     <TimelineRowView
@@ -295,7 +295,7 @@ export function Transcript({
             size="xs"
             variant="secondary"
             data-testid="transcript-latest-btn"
-            className="rounded-full border border-[var(--line,var(--border))] shadow-[var(--lift-1)]"
+            className="nara-focus-inset rounded-full bg-[var(--card)] text-[var(--fg)] shadow-[var(--lift-1)] hover:bg-[var(--hov)]"
             onClick={() => {
               stick.current = true;
               scrollToEnd(true);

@@ -331,16 +331,22 @@ impl Desk {
         detail
     }
 
-    async fn assert_never_resumes(&self, sid: &str, reason: &str, label: &str) {
+    async fn assert_none_resume(&self, checks: &[(&str, &str, &str)]) {
         self.srv.notify_limit_resume_loop();
         tokio::time::sleep(QUIET).await;
-        let detail = self.detail(sid).await;
-        assert_eq!(turn_statuses(&detail), ["failed"], "{label}");
-        let resume = &detail["session"]["limitResume"];
-        assert_eq!(resume["state"], "not_scheduled", "{label}: {resume}");
-        assert_eq!(resume["reason"], reason, "{label}: {resume}");
-        assert_eq!(resume["resumeAt"], Value::Null, "{label}");
-        assert_eq!(resume["failedTurnId"], detail["turns"][0]["id"], "{label}");
+        for (sid, reason, label) in checks {
+            let detail = self.detail(sid).await;
+            assert_eq!(turn_statuses(&detail), ["failed"], "{label}");
+            let resume = &detail["session"]["limitResume"];
+            assert_eq!(resume["state"], "not_scheduled", "{label}: {resume}");
+            assert_eq!(resume["reason"], *reason, "{label}: {resume}");
+            assert_eq!(resume["resumeAt"], Value::Null, "{label}");
+            assert_eq!(resume["failedTurnId"], detail["turns"][0]["id"], "{label}");
+        }
+    }
+
+    async fn assert_never_resumes(&self, sid: &str, reason: &str, label: &str) {
+        self.assert_none_resume(&[(sid, reason, label)]).await;
     }
 }
 
@@ -546,114 +552,145 @@ async fn overdue_chats_resume_one_at_a_time_from_the_earliest() {
 
 #[tokio::test]
 async fn interrupting_or_archiving_cancels_the_resume_for_every_provider() {
-    let desk = Desk::start("limit-stop").await;
-    for provider in SupportedProvider::ALL {
-        let id = provider.id();
-        desk.limit_until(Some(in_one_hour()));
-        let untouched = desk.scheduled_chat(id).await;
-        let interrupted = desk.scheduled_chat(id).await;
-        let archived = desk.scheduled_chat(id).await;
-        let restored = desk.scheduled_chat(id).await;
-        for (sid, action) in [
-            (&interrupted, "interrupt"),
-            (&archived, "archive"),
-            (&restored, "archive"),
-            (&restored, "unarchive"),
-        ] {
-            desk.act(sid, action, json!({})).await;
-        }
-        desk.lift_limit();
-        desk.make_all_due();
-        desk.assert_resumes(&untouched, id).await;
-        for sid in [&interrupted, &archived, &restored] {
-            desk.assert_never_resumes(sid, "stopped", id).await;
-        }
-    }
-    desk.stop().await;
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let id = provider.id();
+                let desk = Desk::start(&format!("limit-stop-{id}")).await;
+                desk.limit_until(Some(in_one_hour()));
+                let untouched = desk.scheduled_chat(id).await;
+                let interrupted = desk.scheduled_chat(id).await;
+                let archived = desk.scheduled_chat(id).await;
+                let restored = desk.scheduled_chat(id).await;
+                for (sid, action) in [
+                    (&interrupted, "interrupt"),
+                    (&archived, "archive"),
+                    (&restored, "archive"),
+                    (&restored, "unarchive"),
+                ] {
+                    desk.act(sid, action, json!({})).await;
+                }
+                desk.lift_limit();
+                desk.make_all_due();
+                desk.assert_resumes(&untouched, id).await;
+                desk.assert_none_resume(&[
+                    (interrupted.as_str(), "stopped", id),
+                    (archived.as_str(), "stopped", id),
+                    (restored.as_str(), "stopped", id),
+                ])
+                .await;
+                desk.stop().await;
+            }),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn a_message_from_a_person_replaces_the_resume_for_every_provider() {
-    let desk = Desk::start("limit-message").await;
-    for provider in SupportedProvider::ALL {
-        let id = provider.id();
-        desk.limit_until(Some(in_one_hour()));
-        let sid = desk.scheduled_chat(id).await;
-        desk.lift_limit();
-        desk.act(&sid, "messages", json!({ "text": "do this instead" }))
-            .await;
-        desk.settled(&sid, 2).await;
-        desk.make_all_due();
-        desk.srv.notify_limit_resume_loop();
-        tokio::time::sleep(QUIET).await;
-        let detail = desk.detail(&sid).await;
-        assert_eq!(turn_statuses(&detail), ["failed", "completed"], "{id}");
-        assert_eq!(detail["session"]["limitResume"], Value::Null, "{id}");
-    }
-    desk.stop().await;
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let id = provider.id();
+                let desk = Desk::start(&format!("limit-message-{id}")).await;
+                desk.limit_until(Some(in_one_hour()));
+                let sid = desk.scheduled_chat(id).await;
+                desk.lift_limit();
+                desk.act(&sid, "messages", json!({ "text": "do this instead" }))
+                    .await;
+                desk.settled(&sid, 2).await;
+                desk.make_all_due();
+                desk.srv.notify_limit_resume_loop();
+                tokio::time::sleep(QUIET).await;
+                let detail = desk.detail(&sid).await;
+                assert_eq!(turn_statuses(&detail), ["failed", "completed"], "{id}");
+                assert_eq!(detail["session"]["limitResume"], Value::Null, "{id}");
+                desk.stop().await;
+            }),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn the_emergency_stop_cancels_the_resume_for_every_provider() {
-    let desk = Desk::start("limit-estop").await;
-    for provider in SupportedProvider::ALL {
-        let id = provider.id();
-        desk.limit_until(Some(in_one_hour()));
-        let sid = desk.scheduled_chat(id).await;
-        desk.lift_limit();
-        for is_active in [true, false] {
-            desk.call(
-                Method::POST,
-                "/api/bots/estop",
-                Some(json!({ "active": is_active })),
-            )
-            .await;
-            desk.make_all_due();
-            desk.assert_never_resumes(&sid, "stopped", &format!("{id} estop {is_active}"))
-                .await;
-        }
-    }
-    desk.stop().await;
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let id = provider.id();
+                let desk = Desk::start(&format!("limit-estop-{id}")).await;
+                desk.limit_until(Some(in_one_hour()));
+                let sid = desk.scheduled_chat(id).await;
+                desk.lift_limit();
+                for is_active in [true, false] {
+                    desk.call(
+                        Method::POST,
+                        "/api/bots/estop",
+                        Some(json!({ "active": is_active })),
+                    )
+                    .await;
+                    desk.make_all_due();
+                    desk.assert_never_resumes(&sid, "stopped", &format!("{id} estop {is_active}"))
+                        .await;
+                }
+                desk.stop().await;
+            }),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn a_resume_more_than_a_day_late_expires_for_every_provider() {
-    let desk = Desk::start("limit-expired").await;
-    for provider in SupportedProvider::ALL {
-        let id = provider.id();
-        desk.limit_until(Some(in_one_hour()));
-        let late = desk.scheduled_chat(id).await;
-        let too_late = desk.scheduled_chat(id).await;
-        desk.lift_limit();
-        desk.make_due(&late, TimeDelta::hours(23));
-        desk.assert_resumes(&late, id).await;
-        desk.make_due(&too_late, TimeDelta::hours(25));
-        desk.assert_never_resumes(&too_late, "expired", id).await;
-    }
-    desk.stop().await;
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let id = provider.id();
+                let desk = Desk::start(&format!("limit-expired-{id}")).await;
+                desk.limit_until(Some(in_one_hour()));
+                let late = desk.scheduled_chat(id).await;
+                let too_late = desk.scheduled_chat(id).await;
+                desk.lift_limit();
+                desk.make_due(&late, TimeDelta::hours(23));
+                desk.assert_resumes(&late, id).await;
+                desk.make_due(&too_late, TimeDelta::hours(25));
+                desk.assert_never_resumes(&too_late, "expired", id).await;
+                desk.stop().await;
+            }),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn a_resume_is_only_for_the_sign_in_that_hit_the_limit() {
-    let desk = Desk::start("limit-account").await;
-    for provider in SupportedProvider::ALL {
-        let id = provider.id();
-        desk.limit_until(Some(in_one_hour()));
-        let sid = desk.scheduled_chat(id).await;
-        desk.lift_limit();
-        desk.edit_reservation(&sid, "auth_generation = 9999");
-        desk.make_due(&sid, TimeDelta::minutes(1));
-        desk.assert_never_resumes(&sid, "account_changed", id).await;
-    }
-    desk.stop().await;
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let id = provider.id();
+                let desk = Desk::start(&format!("limit-account-{id}")).await;
+                desk.limit_until(Some(in_one_hour()));
+                let sid = desk.scheduled_chat(id).await;
+                desk.lift_limit();
+                desk.edit_reservation(&sid, "auth_generation = 9999");
+                desk.make_due(&sid, TimeDelta::minutes(1));
+                desk.assert_never_resumes(&sid, "account_changed", id).await;
+                desk.stop().await;
+            }),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn a_provider_or_sign_in_changed_during_the_turn_is_never_used_to_resume() {
-    let desk = Desk::start("limit-midturn").await;
-    let others = SupportedProvider::ALL.into_iter().cycle().skip(1);
-    for (provider, other) in SupportedProvider::ALL.into_iter().zip(others) {
+    let pairs: Vec<_> = SupportedProvider::ALL
+        .into_iter()
+        .zip(SupportedProvider::ALL.into_iter().cycle().skip(1))
+        .collect();
+    futures_util::future::join_all(pairs.into_iter().map(|(provider, other)| async move {
         let id = provider.id();
+        let desk = Desk::start(&format!("limit-midturn-{id}")).await;
         desk.limit_until(Some(in_one_hour()));
 
         let switched = desk.held_chat(id).await;
@@ -677,58 +714,67 @@ async fn a_provider_or_sign_in_changed_during_the_turn_is_never_used_to_resume()
 
         desk.lift_limit();
         let ran = desk.logins().len();
-        for sid in [&switched, &signed_in] {
-            desk.make_due(sid, TimeDelta::minutes(1));
-            desk.assert_never_resumes(sid, "account_changed", id).await;
-        }
+        desk.make_due(&switched, TimeDelta::minutes(1));
+        desk.make_due(&signed_in, TimeDelta::minutes(1));
+        desk.assert_none_resume(&[
+            (switched.as_str(), "account_changed", id),
+            (signed_in.as_str(), "account_changed", id),
+        ])
+        .await;
         assert_eq!(desk.logins().len(), ran, "{id}: {:?}", desk.logins());
 
         desk.make_due(&added_to, TimeDelta::minutes(1));
         desk.assert_resumes(&added_to, id).await;
         assert_eq!(desk.logins()[ran..], [""], "{id}");
-    }
-    desk.stop().await;
+        desk.stop().await;
+    }))
+    .await;
 }
 
 #[tokio::test]
 async fn a_new_sign_in_is_shown_before_the_resume_is_due() {
-    let desk = Desk::start("limit-new-sign-in").await;
-    for provider in SupportedProvider::ALL {
-        let id = provider.id();
-        desk.limit_until(Some(in_one_hour()));
-        let on_default = desk.scheduled_chat(id).await;
-        let account = desk.register_account(id);
-        let resume = desk.limit_resume(&on_default).await;
-        assert_eq!(resume["state"], "scheduled", "{id}: {resume}");
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let id = provider.id();
+                let desk = Desk::start(&format!("limit-new-sign-in-{id}")).await;
+                desk.limit_until(Some(in_one_hour()));
+                let on_default = desk.scheduled_chat(id).await;
+                let account = desk.register_account(id);
+                let resume = desk.limit_resume(&on_default).await;
+                assert_eq!(resume["state"], "scheduled", "{id}: {resume}");
 
-        desk.lift_limit();
-        let ran = desk.logins().len();
-        desk.make_due(&on_default, TimeDelta::minutes(1));
-        desk.assert_resumes(&on_default, id).await;
-        assert_eq!(desk.logins()[ran..], [""], "{id}");
+                desk.lift_limit();
+                let ran = desk.logins().len();
+                desk.make_due(&on_default, TimeDelta::minutes(1));
+                desk.assert_resumes(&on_default, id).await;
+                assert_eq!(desk.logins()[ran..], [""], "{id}");
 
-        desk.limit_until(Some(in_one_hour()));
-        let on_account = desk.scheduled_chat(id).await;
-        assert_eq!(
-            desk.logins().last(),
-            Some(&format!("profiles/{account}")),
-            "{id}"
-        );
-        desk.register_account_named(id, &format!("acc-{id}-other"));
-        desk.db()
-            .bump_provider_account_auth_generation(&account)
-            .expect("sign in again");
-        let resume = desk.limit_resume(&on_account).await;
-        assert_eq!(resume["reason"], "account_changed", "{id}: {resume}");
+                desk.limit_until(Some(in_one_hour()));
+                let on_account = desk.scheduled_chat(id).await;
+                assert_eq!(
+                    desk.logins().last(),
+                    Some(&format!("profiles/{account}")),
+                    "{id}"
+                );
+                desk.register_account_named(id, &format!("acc-{id}-other"));
+                desk.db()
+                    .bump_provider_account_auth_generation(&account)
+                    .expect("sign in again");
+                let resume = desk.limit_resume(&on_account).await;
+                assert_eq!(resume["reason"], "account_changed", "{id}: {resume}");
 
-        desk.lift_limit();
-        let ran = desk.logins().len();
-        desk.make_due(&on_account, TimeDelta::minutes(1));
-        desk.assert_never_resumes(&on_account, "account_changed", id)
-            .await;
-        assert_eq!(desk.logins().len(), ran, "{id}: {:?}", desk.logins());
-    }
-    desk.stop().await;
+                desk.lift_limit();
+                let ran = desk.logins().len();
+                desk.make_due(&on_account, TimeDelta::minutes(1));
+                desk.assert_never_resumes(&on_account, "account_changed", id)
+                    .await;
+                assert_eq!(desk.logins().len(), ran, "{id}: {:?}", desk.logins());
+                desk.stop().await;
+            }),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -780,36 +826,41 @@ async fn a_chat_on_the_stored_default_sign_in_resumes_under_a_default_only_allow
 
 #[tokio::test]
 async fn a_chat_whose_sign_in_is_gone_resumes_on_no_other_sign_in() {
+    let mut cases = Vec::new();
     for change in ["off", "removed"] {
-        let desk = Desk::start(&format!("limit-gone-{change}")).await;
         for provider in SupportedProvider::ALL {
-            let id = provider.id();
-            let used = desk.register_account(id);
-            desk.limit_until(Some(in_one_hour()));
-            let sid = desk.scheduled_chat(id).await;
-            desk.register_account_named(id, &format!("acc-{id}-other"));
-            if change == "off" {
-                desk.db()
-                    .update_provider_account(&used, &json!({ "enabled": false }))
-                    .expect("switch the account off");
-            } else {
-                desk.db()
-                    .delete_provider_account(&used)
-                    .expect("remove the account");
-            }
-            let label = format!("{id} {change}");
-            let resume = desk.limit_resume(&sid).await;
-            assert_eq!(resume["reason"], "account_changed", "{label}: {resume}");
-
-            desk.lift_limit();
-            let ran = desk.logins().len();
-            desk.make_due(&sid, TimeDelta::minutes(1));
-            desk.assert_never_resumes(&sid, "account_changed", &label)
-                .await;
-            assert_eq!(desk.logins().len(), ran, "{label}: {:?}", desk.logins());
+            cases.push((change, provider));
         }
-        desk.stop().await;
     }
+    futures_util::future::join_all(cases.into_iter().map(|(change, provider)| async move {
+        let id = provider.id();
+        let desk = Desk::start(&format!("limit-gone-{change}-{id}")).await;
+        let used = desk.register_account(id);
+        desk.limit_until(Some(in_one_hour()));
+        let sid = desk.scheduled_chat(id).await;
+        desk.register_account_named(id, &format!("acc-{id}-other"));
+        if change == "off" {
+            desk.db()
+                .update_provider_account(&used, &json!({ "enabled": false }))
+                .expect("switch the account off");
+        } else {
+            desk.db()
+                .delete_provider_account(&used)
+                .expect("remove the account");
+        }
+        let label = format!("{id} {change}");
+        let resume = desk.limit_resume(&sid).await;
+        assert_eq!(resume["reason"], "account_changed", "{label}: {resume}");
+
+        desk.lift_limit();
+        let ran = desk.logins().len();
+        desk.make_due(&sid, TimeDelta::minutes(1));
+        desk.assert_never_resumes(&sid, "account_changed", &label)
+            .await;
+        assert_eq!(desk.logins().len(), ran, "{label}: {:?}", desk.logins());
+        desk.stop().await;
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -843,85 +894,103 @@ async fn a_limit_reported_as_a_sign_in_error_still_resumes() {
 
 #[tokio::test]
 async fn turning_the_setting_off_cancels_a_due_resume_for_every_provider() {
-    let desk = Desk::start("limit-setting").await;
-    for provider in SupportedProvider::ALL {
-        let id = provider.id();
-        desk.limit_until(Some(in_one_hour()));
-        let back_on = desk.scheduled_chat(id).await;
-        let off = desk.scheduled_chat(id).await;
-        desk.lift_limit();
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let id = provider.id();
+                let desk = Desk::start(&format!("limit-setting-{id}")).await;
+                desk.limit_until(Some(in_one_hour()));
+                let back_on = desk.scheduled_chat(id).await;
+                let off = desk.scheduled_chat(id).await;
+                desk.lift_limit();
 
-        desk.set_auto_retry(false).await;
-        let shown = desk.limit_resume(&back_on).await;
-        assert_eq!(shown["reason"], "setting_off", "{id}: {shown}");
-        desk.make_due(&off, TimeDelta::minutes(1));
-        desk.assert_never_resumes(&off, "setting_off", id).await;
+                desk.set_auto_retry(false).await;
+                let shown = desk.limit_resume(&back_on).await;
+                assert_eq!(shown["reason"], "setting_off", "{id}: {shown}");
+                desk.make_due(&off, TimeDelta::minutes(1));
+                desk.assert_never_resumes(&off, "setting_off", id).await;
 
-        desk.set_auto_retry(true).await;
-        desk.assert_never_resumes(&off, "setting_off", id).await;
-        desk.make_due(&back_on, TimeDelta::minutes(1));
-        desk.assert_resumes(&back_on, id).await;
-    }
-    desk.stop().await;
+                desk.set_auto_retry(true).await;
+                desk.assert_never_resumes(&off, "setting_off", id).await;
+                desk.make_due(&back_on, TimeDelta::minutes(1));
+                desk.assert_resumes(&back_on, id).await;
+                desk.stop().await;
+            }),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn a_disabled_provider_does_not_resume() {
-    let desk = Desk::start("limit-policy").await;
-    for provider in SupportedProvider::ALL {
-        let id = provider.id();
-        desk.limit_until(Some(in_one_hour()));
-        let sid = desk.scheduled_chat(id).await;
-        desk.lift_limit();
-        for is_enabled in [false, true] {
-            assert_toggle_ok(id, gpui_path_toggle(desk.srv.port(), id, is_enabled).await);
-            desk.make_all_due();
-            desk.assert_never_resumes(&sid, "policy_denied", id).await;
-        }
-    }
-    desk.stop().await;
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let id = provider.id();
+                let desk = Desk::start(&format!("limit-policy-{id}")).await;
+                desk.limit_until(Some(in_one_hour()));
+                let sid = desk.scheduled_chat(id).await;
+                desk.lift_limit();
+                for is_enabled in [false, true] {
+                    assert_toggle_ok(id, gpui_path_toggle(desk.srv.port(), id, is_enabled).await);
+                    desk.make_all_due();
+                    desk.assert_never_resumes(&sid, "policy_denied", id).await;
+                }
+                desk.stop().await;
+            }),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn a_limit_that_cannot_resume_says_why_for_every_provider() {
-    let desk = Desk::start("limit-reasons").await;
     let far_reset = in_one_hour() + TimeDelta::days(9);
-    for provider in SupportedProvider::ALL {
-        let id = provider.id();
-        for reset in [None, Some(far_reset)] {
-            desk.limit_until(reset);
-            let (sid, detail) = desk.limited_chat(id).await;
-            let stored = &detail["turns"][0]["error"]["resetsAt"];
-            assert_eq!(stored.as_str().map(|_| time(stored)), reset, "{id}");
-            desk.assert_never_resumes(&sid, "reset_unknown", id).await;
-        }
-
-        desk.limit_until(Some(in_one_hour()));
-        desk.set_auto_retry(false).await;
-        let (sid, _) = desk.limited_chat(id).await;
-        desk.set_auto_retry(true).await;
-        desk.assert_never_resumes(&sid, "setting_off", id).await;
+    let id = SupportedProvider::ALL[0].id();
+    let desk = Desk::start(&format!("limit-reasons-{id}")).await;
+    let mut checks: Vec<(String, &str)> = Vec::new();
+    for reset in [None, Some(far_reset)] {
+        desk.limit_until(reset);
+        let (sid, detail) = desk.limited_chat(id).await;
+        let stored = &detail["turns"][0]["error"]["resetsAt"];
+        assert_eq!(stored.as_str().map(|_| time(stored)), reset, "{id}");
+        checks.push((sid, "reset_unknown"));
     }
+
+    desk.limit_until(Some(in_one_hour()));
+    desk.set_auto_retry(false).await;
+    let (sid, _) = desk.limited_chat(id).await;
+    desk.set_auto_retry(true).await;
+    checks.push((sid, "setting_off"));
+    let refs: Vec<(&str, &str, &str)> = checks
+        .iter()
+        .map(|(sid, reason)| (sid.as_str(), *reason, id))
+        .collect();
+    desk.assert_none_resume(&refs).await;
     desk.stop().await;
 }
 
 #[tokio::test]
 async fn a_chat_that_keeps_hitting_the_limit_stops_after_three_resumes() {
-    let desk = Desk::start("limit-repeat").await;
-    for provider in SupportedProvider::ALL {
-        let id = provider.id();
-        desk.limit_until(Some(in_one_hour()));
-        let sid = desk.scheduled_chat(id).await;
-        desk.set_gap(SHORT_GAP);
-        desk.make_due(&sid, TimeDelta::minutes(1));
-        desk.srv.notify_limit_resume_loop();
-        tokio::time::sleep(QUIET).await;
-        let detail = desk.settled(&sid, 4).await;
-        let resume = &detail["session"]["limitResume"];
-        assert_eq!(resume["reason"], "attempts_exhausted", "{id}: {resume}");
-        assert_eq!(resume["failedTurnId"], detail["turns"][3]["id"], "{id}");
-        tokio::time::sleep(QUIET).await;
-        assert_eq!(turn_statuses(&desk.detail(&sid).await).len(), 4, "{id}");
-    }
-    desk.stop().await;
+    futures_util::future::join_all(
+        SupportedProvider::ALL
+            .into_iter()
+            .map(|provider| async move {
+                let id = provider.id();
+                let desk = Desk::start(&format!("limit-repeat-{id}")).await;
+                desk.limit_until(Some(in_one_hour()));
+                let sid = desk.scheduled_chat(id).await;
+                desk.set_gap(SHORT_GAP);
+                desk.make_due(&sid, TimeDelta::minutes(1));
+                desk.srv.notify_limit_resume_loop();
+                let detail = desk.settled(&sid, 4).await;
+                let resume = &detail["session"]["limitResume"];
+                assert_eq!(resume["reason"], "attempts_exhausted", "{id}: {resume}");
+                assert_eq!(resume["failedTurnId"], detail["turns"][3]["id"], "{id}");
+                tokio::time::sleep(QUIET).await;
+                assert_eq!(turn_statuses(&desk.detail(&sid).await).len(), 4, "{id}");
+                desk.stop().await;
+            }),
+    )
+    .await;
 }

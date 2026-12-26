@@ -113,7 +113,7 @@ class PairingFailedException(
     val exchangeRequestSent: Boolean = false,
 ) : IllegalStateException(message)
 
-class HostNotConnectedException : IllegalStateException("연결된 Desk 호스트가 없습니다")
+class HostNotConnectedException : IllegalStateException("연결된 Nara 호스트가 없습니다")
 
 class UnauthorizedSessionException(
     message: String = "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",

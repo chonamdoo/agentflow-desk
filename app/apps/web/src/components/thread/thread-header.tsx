@@ -1,6 +1,7 @@
 import { type ForkOrigin, isEverydaySession, type Session } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import {
+  AlertTriangle,
   Archive,
   ArchiveRestore,
   ArrowRightLeft,
@@ -12,19 +13,31 @@ import {
   FolderTree,
   GitBranch,
   GitFork,
+  Link2,
   MessageSquareText,
+  Monitor,
   MoreHorizontal,
   PanelRight,
   RotateCcw,
   ScanSearch,
+  Search,
+  Shield,
+  ShieldCheck,
+  Square,
   Trash2,
   Workflow,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
+import { Hotkey } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { RoleBadge } from "@/components/orchestration/role-badge";
 import { useStartFresh } from "@/components/orchestration/start-fresh";
+import {
+  TodayUsageLink,
+  useRegisterUnifiedThreadHeader,
+  useWorkspaceBarState,
+} from "@/components/shell/ambient-bar";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { ProjectTitleMenu } from "@/components/shell/project-title-menu";
 import { Button } from "@/components/ui/button";
@@ -32,6 +45,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
@@ -41,6 +55,7 @@ import { copyWithFeedback } from "@/lib/copy";
 import { forkOriginLabel, isHandoff, isReview, isSideChat } from "@/lib/fork-origin";
 import { useI18n } from "@/lib/i18n";
 import { useProject, useSession } from "@/lib/queries";
+import { runnerStatusText } from "@/lib/runner-status";
 import { EXPORT_HINT, useSessionActions } from "@/lib/session-actions";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
@@ -48,6 +63,7 @@ import { useToggleRightPanel } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
 import { resolveRightPanelLayout, useLayoutStore } from "@/stores/layout";
+import { useUiStore } from "@/stores/ui";
 import { DeleteSessionDialog } from "./delete-session-dialog";
 import { EverydayPromoteMenu } from "./promote-everyday";
 import { SessionGithubBadges } from "./session-github-badges";
@@ -139,60 +155,107 @@ export function ThreadHeader({
   });
   const panelOpen = rightPanelLayout.mode === "sheet" ? layout.rightSheetOpen : layout.rightOpen;
   const togglePanel = useToggleRightPanel();
-  // Stop, archive and unarchive are shared with the sidebar's session row menu.
   const actions = useSessionActions(session);
-  // The orchestrator and the PMs start over instead of being archived (§8.1).
   const fresh = useStartFresh(session, running);
+  const registerUnifiedHeader = useRegisterUnifiedThreadHeader();
+  useLayoutEffect(() => {
+    if (hideProjectMenu || !registerUnifiedHeader) return;
+    registerUnifiedHeader(1);
+    return () => registerUnifiedHeader(-1);
+  }, [hideProjectMenu, registerUnifiedHeader]);
+  const openPalette = useUiStore((s) => s.setPaletteOpen);
+  const openStopAll = useUiStore((s) => s.setStopAllOpen);
+  const { socket, runner, estopActive, confirmCount, runningCount, afHold, limitedGrade } =
+    useWorkspaceBarState();
+  const [menuOpen, setMenuOpen] = useState(false);
+  const actionsTriggerRef = useRef<HTMLButtonElement>(null);
+  const openingDialogRef = useRef(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
 
   const everyday = isEverydaySession(session);
-  const projectMenu =
-    viewport.phone && !hideProjectMenu && session.role !== "orchestrator" ? project : undefined;
+  const projectMenu = !hideProjectMenu && session.role !== "orchestrator" ? project : undefined;
   const title =
     session.role === "orchestrator"
       ? t("role.orchestrator")
       : session.role === "pm"
         ? t("role.pm")
         : (session.title ?? session.purpose);
+  const statusLabel = `${t(`details.status.${session.status}`)}${session.archivedAt ? t("thread.archivedSuffix") : ""}`;
+  const connectionText =
+    socket === "closed"
+      ? t("ambient.offline")
+      : socket === "connecting"
+        ? t("ambient.connecting")
+        : runningCount > 0
+          ? t("ambient.workingCount", { count: runningCount })
+          : t("ambient.ready");
+  const connectionDotColor =
+    socket === "closed"
+      ? "var(--failed)"
+      : socket === "connecting"
+        ? "var(--needs)"
+        : runningCount > 0
+          ? "var(--running)"
+          : "var(--done)";
 
   return (
-    <header className="@container flex h-12 shrink-0 items-center gap-2.5 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/80 px-4">
-      <MobileNavButton />
+    <header
+      data-testid={viewport.phone || hideProjectMenu ? undefined : "ambient-bar"}
+      data-chat-header="true"
+      data-estop={estopActive ? "active" : "idle"}
+      className={cn(
+        "@container flex h-[calc(var(--sz-control-lg)+var(--s2u))] shrink-0 items-center gap-[var(--s1u)] border-b px-[var(--s2u)] max-md:h-[calc(var(--sz-control-lg)+var(--s3u))] md:gap-[var(--s2u)] md:pr-[var(--s3u)] md:pl-[var(--s4u)] @[36rem]:pl-[var(--s6u)]",
+        estopActive
+          ? "border-[var(--halt-line)] bg-[var(--halt-bg)]"
+          : "border-[var(--line)] bg-[var(--paper)]",
+      )}
+    >
+      <MobileNavButton className="ml-0" />
       {session.role === "agent" ? (
         <StatusDot status={session.status} />
       ) : (
         <RoleBadge role={session.role} short />
       )}
-      <div className="flex min-w-0 shrink items-baseline gap-2 overflow-hidden sm:min-w-[10rem]">
+      <div className="chat-head-main flex min-w-0 flex-1 items-center gap-[var(--s2u)] overflow-hidden">
         {projectMenu && (
           <ProjectTitleMenu
             project={projectMenu}
-            className={cn(
-              "text-[length:var(--t-ui)]",
-              session.role !== "pm" && "max-w-[45%] shrink-0",
-            )}
+            subLabel={statusLabel}
+            className="chat-head-project max-w-[calc(var(--sz-control-lg)*2+var(--s4u))] shrink-0 text-[length:var(--t-ui)] @[26rem]:max-w-[calc(var(--sz-control-lg)*3+var(--s3u))] @[36rem]:max-w-[calc(var(--sz-control-lg)*5)]"
           />
         )}
-        <h1
-          className={cn(
-            "min-w-0 truncate text-[length:var(--t-body)] font-medium",
-            projectMenu && session.role === "pm" && "sr-only",
-          )}
-        >
-          {title}
-        </h1>
-        <span
-          className={cn(
-            "shrink-0 text-2xs",
-            session.status === "waiting" ? "text-status-waiting" : "text-muted-foreground",
-          )}
-        >
-          {t(`details.status.${session.status}`)}
-          {session.archivedAt && t("thread.archivedSuffix")}
-        </span>
+        <div className="chat-head-title-wrap flex min-w-0 flex-1 items-baseline gap-[var(--s2u)] overflow-hidden">
+          <h1
+            title={title}
+            className="chat-head-title min-w-0 flex-1 truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)]"
+          >
+            {title}
+          </h1>
+          <span
+            className={cn(
+              "chat-head-status sr-only shrink-0 whitespace-nowrap text-[length:var(--t-2xs)] @[26rem]:not-sr-only",
+              session.status === "waiting" ? "text-status-waiting" : "text-muted-foreground",
+            )}
+          >
+            {statusLabel}
+          </span>
+        </div>
       </div>
 
-      <div className="ml-1 hidden min-w-0 shrink items-center gap-1.5 overflow-hidden @[36rem]:flex">
+      {estopActive && !(hideProjectMenu && !viewport.phone) && (
+        <span
+          role="status"
+          data-testid="ambient-estop-latched"
+          aria-label={t("ambient.estopLatched")}
+          title={t("ambient.estopLatched")}
+          className="inline-flex shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-pill)] border border-[var(--halt-line)] bg-[var(--halt-bg)] px-[var(--s2_5u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] font-semibold text-[var(--halt-ink)] max-md:px-[var(--s1_5u)] max-md:py-[var(--s1u)]"
+        >
+          <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
+          <span className="max-md:sr-only">{t("ambient.estopLatched")}</span>
+        </span>
+      )}
+
+      <div className="ml-[var(--s1u)] hidden min-w-0 shrink items-center gap-[var(--s1_5u)] overflow-hidden @[44rem]:flex">
         {session.branch && (
           <Chip
             className="hidden @[54rem]:inline-flex"
@@ -223,23 +286,30 @@ export function ThreadHeader({
         {session.forkedFrom && (
           <ForkedFromChip origin={session.forkedFrom} className="hidden @[48rem]:inline-flex" />
         )}
-        {/* Agents show their model and permissions under the message box; the PM and the
-            orchestrator have no permission picker there, so their read-only badge stays. */}
         <SessionGithubBadges session={session} className="hidden @[44rem]:inline-flex" />
       </div>
 
-      <div className="ml-auto flex shrink-0 items-center gap-0.5">
-        <SessionCostChip sessionId={session.id} className="mr-(--s1u) shrink-0 px-(--s2u)" />
+      <div className="ml-auto flex shrink-0 items-center gap-[var(--s1u)]">
+        {!estopActive && (
+          <SessionCostChip
+            sessionId={session.id}
+            className="hidden shrink-0 px-[var(--s2u)] @[23rem]:inline-flex"
+          />
+        )}
         {everyday && <EverydayPromoteMenu session={session} />}
         {(hasRightPanel(session) || layout.sideChat?.parentSessionId === session.id) && (
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
                 variant="ghost"
-                size="icon-sm"
-                className={cn("text-muted-foreground", panelOpen && "bg-accent text-foreground")}
+                size="icon"
+                className={cn(
+                  "size-[var(--sz-control-md)] text-muted-foreground max-md:size-[var(--sz-control-lg)] pointer-coarse:size-[var(--sz-control-lg)]",
+                  panelOpen && "bg-[var(--s2)] text-[var(--fg)]",
+                )}
                 onClick={() => togglePanel(!panelOpen, session.id)}
                 aria-label={t("thread.toggleRightPanel")}
+                aria-expanded={panelOpen}
               >
                 <PanelRight />
               </Button>
@@ -249,18 +319,111 @@ export function ThreadHeader({
             </TooltipContent>
           </Tooltip>
         )}
-        <DropdownMenu>
+        <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
           <DropdownMenuTrigger asChild>
             <Button
+              ref={actionsTriggerRef}
               variant="ghost"
-              size="icon-sm"
-              className="text-muted-foreground"
+              size="icon"
+              data-testid={hideProjectMenu ? undefined : "ambient-actions"}
+              data-opens-stop-all={hideProjectMenu && !viewport.phone ? undefined : ""}
+              className="size-[var(--sz-control-md)] text-muted-foreground max-md:size-[var(--sz-control-lg)] pointer-coarse:size-[var(--sz-control-lg)]"
               aria-label={t("thread.more")}
             >
               <MoreHorizontal />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-60">
+          <DropdownMenuContent
+            align="end"
+            className="w-64"
+            onCloseAutoFocus={(event) => {
+              if (openingDialogRef.current) {
+                event.preventDefault();
+                openingDialogRef.current = false;
+              }
+            }}
+          >
+            <DropdownMenuLabel
+              data-testid={hideProjectMenu ? undefined : "ambient-connection-menu"}
+              aria-label={t("ambient.connectionMenu")}
+              className="flex flex-col gap-[var(--s1u)] px-[var(--s2u)] py-[var(--s1_5u)] font-normal"
+            >
+              <span className="flex items-center justify-between gap-[var(--s2u)] text-[length:var(--t-2xs)] font-medium text-[var(--fg)]">
+                <span className="inline-flex min-w-0 items-center gap-[var(--s1_5u)]">
+                  <span
+                    className="size-[calc(var(--s2u)-var(--shell-stroke))] shrink-0 rounded-[var(--r-pill)]"
+                    style={{ background: connectionDotColor }}
+                  />
+                  <span className="truncate">{connectionText}</span>
+                </span>
+                <span className="shrink-0 rounded-[var(--r-pill)] bg-[var(--wash)] px-[var(--s2u)] py-[var(--s0_5u)] text-[length:var(--t-3xs)] font-medium text-[var(--on-wash)]">
+                  {runnerStatusText(socket, runner).label}
+                </span>
+              </span>
+              <span className="text-[length:var(--t-3xs)] text-[var(--fg3)]">{statusLabel}</span>
+            </DropdownMenuLabel>
+            <div className="px-[var(--s2u)] pb-[var(--s1_5u)] text-[length:var(--t-2xs)]">
+              <TodayUsageLink
+                enabled={menuOpen}
+                data-testid="connection-today"
+                onSelect={() => setMenuOpen(false)}
+              />
+            </div>
+            <DropdownMenuItem
+              data-testid={hideProjectMenu ? undefined : "ambient-palette-trigger"}
+              onSelect={() => {
+                openingDialogRef.current = true;
+                openPalette(true, actionsTriggerRef.current);
+              }}
+            >
+              <Search />
+              <span className="min-w-0 flex-1">{t("nav.search")}</span>
+              <Hotkey keys={formatCombo(shortcut("palette").combo)} />
+            </DropdownMenuItem>
+            {confirmCount > 0 && (
+              <DropdownMenuItem asChild>
+                <Link to="/inbox" data-testid="ambient-needs-you">
+                  <ShieldCheck />
+                  <span className="min-w-0 flex-1">
+                    {t("ambient.needsYou", { count: confirmCount })}
+                  </span>
+                </Link>
+              </DropdownMenuItem>
+            )}
+            <DropdownMenuItem asChild>
+              <Link to="/settings/$section" params={{ section: "network" }}>
+                <Monitor />
+                <span className="min-w-0 flex-1">{t("ambient.deviceSettings")}</span>
+              </Link>
+            </DropdownMenuItem>
+            <DropdownMenuItem asChild>
+              <Link to="/channels">
+                <Link2 />
+                <span className="min-w-0 flex-1">{t("ambient.channelSettings")}</span>
+              </Link>
+            </DropdownMenuItem>
+            {(afHold || limitedGrade) && (
+              <div className="flex flex-wrap items-center gap-[var(--s1u)] px-[var(--s2u)] py-[var(--s1u)]">
+                {afHold && (
+                  <span
+                    data-testid="ambient-hold-chip"
+                    className="inline-flex items-center gap-[var(--s1u)] rounded-[var(--r-pill)] border border-[var(--warn-line)] bg-[var(--warn-bg)] px-[var(--s2u)] py-[var(--s0_5u)] font-mono text-[length:var(--t-3xs)] font-medium text-[var(--warn)]"
+                  >
+                    {t("ambient.hold", { mode: afHold.mode })}
+                  </span>
+                )}
+                {limitedGrade && (
+                  <span
+                    data-testid="ambient-scope-grade"
+                    className="inline-flex items-center gap-[var(--s1u)] rounded-[var(--r-pill)] border border-[var(--line)] bg-[var(--s2)] px-[var(--s2u)] py-[var(--s0_5u)] font-mono text-[length:var(--t-3xs)] text-[var(--fg3)]"
+                  >
+                    <Shield className="size-3 shrink-0" />
+                    <span>{t("ambient.grade", { grade: limitedGrade })}</span>
+                  </span>
+                )}
+              </div>
+            )}
+            <DropdownMenuSeparator />
             {session.branch && (
               <DropdownMenuItem
                 onSelect={() =>
@@ -359,7 +522,10 @@ export function ThreadHeader({
                 <DropdownMenuItem
                   disabled={fresh.blocked !== null}
                   title={fresh.blocked ?? undefined}
-                  onSelect={fresh.open}
+                  onSelect={() => {
+                    openingDialogRef.current = true;
+                    fresh.open();
+                  }}
                 >
                   <RotateCcw />
                   <span className="flex min-w-0 flex-col">
@@ -383,8 +549,6 @@ export function ThreadHeader({
                     <Archive /> {t("thread.archiveSession")}
                   </DropdownMenuItem>
                 )}
-                {/* Only while a turn runs or a question is open, like the sidebar's row menu:
-                    stopping a finished session would overwrite its outcome. */}
                 {actions.canStop && (
                   <DropdownMenuItem variant="destructive" onSelect={actions.stop}>
                     <X /> {t("thread.stopSession")}
@@ -400,7 +564,10 @@ export function ThreadHeader({
                   disabled={actions.deleteBlocked !== null}
                   title={actions.deleteBlocked ?? undefined}
                   data-testid="thread-delete-session"
-                  onSelect={() => setDeleteOpen(true)}
+                  onSelect={() => {
+                    openingDialogRef.current = true;
+                    setDeleteOpen(true);
+                  }}
                 >
                   <Trash2 />
                   <span className="flex min-w-0 flex-col">
@@ -414,6 +581,18 @@ export function ThreadHeader({
                 </DropdownMenuItem>
               </>
             )}
+            <DropdownMenuSeparator />
+            <DropdownMenuItem
+              data-testid={hideProjectMenu ? undefined : "ambient-estop-btn"}
+              variant="destructive"
+              onSelect={() => {
+                openingDialogRef.current = true;
+                openStopAll(true);
+              }}
+            >
+              <Square className="size-3 fill-current" />
+              {estopActive ? t("ambient.releaseEstop") : t("ambient.estop")}
+            </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
         {deleteOpen ? (

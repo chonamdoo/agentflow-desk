@@ -1,6 +1,4 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::env;
-use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Mutex as StdMutex, OnceLock};
@@ -17,7 +15,9 @@ use super::png_diff::{DEFAULT_PIXEL_THRESHOLD, compare_pngs};
 use super::policy::PNG_MAGIC;
 use super::process::PrivateDirectory;
 use super::{QaError, QaResult};
-use crate::capability::{Capability, Reason};
+use af_desk_core::capability_status::{Capability, Reason};
+use af_desk_core::qa_tooling::tool_path;
+pub use af_desk_core::qa_tooling::{device_tooling_present, ios_input_tooling_present};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const AXE_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -40,7 +40,7 @@ pub(crate) const IOS_BASELINE_BLOCKED_REASON: &str = "iOS 시뮬레이터는 현
 pub(crate) const IOS_FRAMESTATS_BLOCKED_REASON: &str = "iOS 시뮬레이터는 현재 프레임 통계 수집을 지원하지 않습니다. Android 에뮬레이터·기기에서만 사용할 수 있습니다.";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum Platform {
+pub enum Platform {
     Android,
     Ios,
 }
@@ -54,7 +54,7 @@ impl Platform {
         }
     }
 
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Android => "android",
             Self::Ios => "ios",
@@ -179,7 +179,7 @@ pub(crate) struct UiSelector {
 }
 
 impl UiSelector {
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.text.is_none()
             && self.content_desc.is_none()
             && self.resource_id.is_none()
@@ -377,7 +377,7 @@ impl FrameStatsSummary {
     }
 }
 
-pub(crate) async fn devices() -> Value {
+pub async fn devices() -> Value {
     let (android, ios) = tokio::join!(android_devices(), ios_devices());
     let mut all: Vec<Device> = android.into_iter().chain(ios).collect();
     sort_devices(&mut all);
@@ -519,7 +519,7 @@ fn parse_simctl_with_input(raw: &[u8], ios_input_available: bool) -> Vec<Device>
         .collect()
 }
 
-pub(crate) async fn screenshot(platform: Platform, id: &str) -> QaResult<Vec<u8>> {
+pub async fn screenshot(platform: Platform, id: &str) -> QaResult<Vec<u8>> {
     check_id(platform, id)?;
     let png = match platform {
         Platform::Android => tool("adb", &["-s", id, "exec-out", "screencap", "-p"]).await?,
@@ -1515,7 +1515,7 @@ enum BootTarget<'a> {
     IosSimulator(&'a str),
 }
 
-pub(crate) async fn boot(platform: Platform, id: &str) -> QaResult<()> {
+pub async fn boot(platform: Platform, id: &str) -> QaResult<()> {
     match parse_boot_target(platform, id)? {
         BootTarget::AndroidAvd(avd) => boot_android_avd(avd).await,
         BootTarget::IosSimulator(udid) => boot_ios_simulator(udid).await,
@@ -1564,7 +1564,7 @@ async fn boot_ios_simulator(udid: &str) -> QaResult<()> {
 async fn boot_android_avd(avd: &str) -> QaResult<()> {
     let executable = tool_path("emulator");
     let mut cmd = Command::new(executable);
-    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    af_desk_core::publish_credential::strip_publish_credential_env(&mut cmd);
     cmd.args(["-avd", avd])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1635,7 +1635,7 @@ async fn shutdown_android_emulator(serial: &str) -> QaResult<()> {
     Err(QaError::browser("Could not shut down Android emulator"))
 }
 
-pub(crate) fn check_id(platform: Platform, id: &str) -> QaResult<()> {
+pub fn check_id(platform: Platform, id: &str) -> QaResult<()> {
     if platform == Platform::Android && id.starts_with("avd:") {
         return Err(QaError::unavailable(
             Capability::QaMobileTooling,
@@ -1800,8 +1800,8 @@ async fn axe_tool_capture(args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<(
         )));
     }
     let mut cmd = Command::new(executable);
-    crate::publish_credential::strip_publish_credential_env(&mut cmd);
-    cmd.env_remove(crate::config::TOKEN_ENV_VAR);
+    af_desk_core::publish_credential::strip_publish_credential_env(&mut cmd);
+    cmd.env_remove(af_desk_core::config::TOKEN_ENV_VAR);
     cmd.args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1857,7 +1857,7 @@ fn now_ms() -> i64 {
 async fn tool_output(program: &str, args: &[&str]) -> QaResult<std::process::Output> {
     let executable = tool_path(program);
     let mut cmd = Command::new(executable);
-    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    af_desk_core::publish_credential::strip_publish_credential_env(&mut cmd);
     tokio::time::timeout(
         COMMAND_TIMEOUT,
         cmd.args(args)
@@ -1886,61 +1886,6 @@ async fn tool(program: &str, args: &[&str]) -> QaResult<Vec<u8>> {
         return Err(QaError::browser("Mobile device command failed"));
     }
     Ok(output.stdout)
-}
-
-pub(crate) fn device_tooling_present() -> bool {
-    ["adb", "xcrun"]
-        .into_iter()
-        .any(|program| tool_path(program).is_file())
-}
-
-pub(crate) fn ios_input_tooling_present() -> bool {
-    cfg!(target_os = "macos") && tool_path("axe").is_file()
-}
-
-fn tool_path(program: &str) -> PathBuf {
-    let on_path = env::var_os("PATH").and_then(|path| {
-        env::split_paths(&path)
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(program))
-            .find(|path| path.is_file())
-    });
-    if program == "axe" {
-        return on_path
-            .or_else(|| {
-                let disable_host =
-                    env::var_os("AFDESK_DISABLE_HOST_AXE").as_deref() == Some(OsStr::new("1"));
-                if !cfg!(target_os = "macos") || disable_host {
-                    return None;
-                }
-                ["/opt/homebrew/bin/axe", "/usr/local/bin/axe"]
-                    .into_iter()
-                    .map(PathBuf::from)
-                    .find(|path| path.is_file())
-            })
-            .unwrap_or_else(|| PathBuf::from(program));
-    }
-    let sdk_tool = match program {
-        "adb" => "platform-tools/adb",
-        "emulator" => "emulator/emulator",
-        _ => return on_path.unwrap_or_else(|| PathBuf::from(program)),
-    };
-    on_path
-        .or_else(|| {
-            let configured = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
-                .into_iter()
-                .filter_map(env::var_os)
-                .map(PathBuf::from);
-            let defaults = env::home_dir()
-                .into_iter()
-                .flat_map(|home| [home.join("Library/Android/sdk"), home.join("Android/Sdk")]);
-            configured
-                .chain(defaults)
-                .filter(|dir| dir.is_absolute())
-                .map(|dir| dir.join(sdk_tool))
-                .find(|path| path.is_file())
-        })
-        .unwrap_or_else(|| PathBuf::from(program))
 }
 
 #[cfg(test)]

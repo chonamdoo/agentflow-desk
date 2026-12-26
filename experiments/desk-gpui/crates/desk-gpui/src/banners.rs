@@ -1004,7 +1004,7 @@ fn contains_korean(text: &str) -> bool {
 }
 
 fn is_local_server_startup_diagnostic(lower: &str) -> bool {
-    lower.contains("local desk server") || lower.contains("af-desk-server binary")
+    lower.contains("local nara server") || lower.contains("af-desk-server binary")
 }
 
 fn has_raw_tech_marker(lower: &str) -> bool {
@@ -1104,10 +1104,10 @@ fn classify_connection_error_ko(raw: &str) -> Option<&'static str> {
         );
     }
     if lower == "offline"
-        || lower.contains("not connected to desk server")
+        || lower.contains("not connected to nara server")
         || lower.contains("not connected")
     {
-        return Some("Desk 서버에 연결되지 않았습니다. 서버를 실행한 뒤 다시 연결해 주세요.");
+        return Some("Nara 서버에 연결되지 않았습니다. 서버를 실행한 뒤 다시 연결해 주세요.");
     }
     if lower.contains("dns error")
         || lower.contains("failed to lookup")
@@ -1245,8 +1245,8 @@ mod tests {
             ("remote attach session revoked", "인증이 만료"),
             ("http error 403: forbidden", "접근 권한"),
             ("ssh exited with exit status: 255", "원격 SSH 터널"),
-            ("Not connected to Desk server", "Desk 서버에 연결되지"),
-            ("offline", "Desk 서버에 연결되지"),
+            ("Not connected to Nara server", "Nara 서버에 연결되지"),
+            ("offline", "Nara 서버에 연결되지"),
             (
                 "dns error: failed to lookup address information",
                 "서버 주소를 찾거나",
@@ -1276,7 +1276,7 @@ mod tests {
                 "realtime disconnected",
                 "heartbeat timeout",
                 "transport error",
-                "Not connected to Desk server",
+                "Not connected to Nara server",
             ] {
                 assert!(
                     !formatted.contains(forbidden),
@@ -1312,8 +1312,8 @@ mod tests {
             "Session f401a not found",
             "http error 409: Change reply style separately.",
             "http error 404: Session f401a not found",
-            "timed out after 20s waiting for local Desk server in /tmp (log: /tmp/desk.log)",
-            "local Desk server exited early (exit status: 1) before becoming ready (log: /tmp/desk.log) (Connection refused)",
+            "timed out after 20s waiting for local Nara server in /tmp (log: /tmp/desk.log)",
+            "local Nara server exited early (exit status: 1) before becoming ready (log: /tmp/desk.log) (Connection refused)",
             "could not locate af-desk-server binary (checked ../Resources/bin/af-desk-server); build with `cargo build --release`",
         ];
         for msg in preserved {

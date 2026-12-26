@@ -36,13 +36,13 @@ public enum AppDistributionChannel: String, Codable, Sendable, Equatable, CaseIt
         switch self {
         case .appStore:
             return [
-                "App Store에서 AgentFlow를 여세요.",
+                "App Store에서 Nara를 여세요.",
                 "업데이트를 누르고 설치가 끝나면 앱을 다시 여세요.",
                 "버튼이 없다면 이 기기에 아직 배포되지 않았을 수 있어요."
             ]
         case .testFlight:
             return [
-                "TestFlight에서 AgentFlow를 여세요.",
+                "TestFlight에서 Nara를 여세요.",
                 "업데이트를 누르고 설치가 끝나면 앱을 다시 여세요.",
                 "새 빌드가 보이지 않으면 아직 테스트 그룹에 배포되지 않았을 수 있어요."
             ]

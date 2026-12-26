@@ -424,7 +424,7 @@ describe("Settings › Network access", () => {
     expect(screen.getByTestId("network-device")).toBeTruthy();
   });
 
-  it("explains how to enable Tailscale mobile pairing when the feature flag is off", async () => {
+  it("says Tailscale mobile pairing is off when the feature flag is off", async () => {
     const client = createMockClient();
     const disabledClient: CodeDenClient = {
       ...client,
@@ -445,8 +445,8 @@ describe("Settings › Network access", () => {
 
     renderWithClient(<NetworkSettings />, disabledClient);
     const notice = await screen.findByTestId("tailscale-disabled-notice");
-    expect(notice.textContent).toContain("AFDESK_TAILSCALE_MOBILE=1");
-    expect(notice.textContent).toContain("--tailscale-mobile");
+    expect(notice.textContent).toBe("Tailscale mobile pairing is turned off on this server.");
+    expect(notice.textContent).not.toContain("--tailscale-mobile");
   });
 });
 

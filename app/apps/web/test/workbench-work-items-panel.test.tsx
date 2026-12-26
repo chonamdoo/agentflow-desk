@@ -8,6 +8,7 @@ import { WorkItemsPanel } from "@/components/workbench/work-items-panel";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
+import { clearScopedComposerDraftStorage } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -60,6 +61,14 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+const DRAFT_SCOPE = {
+  origin: "http://localhost",
+  hostEnvironmentId: "env-a",
+  accountScope: "account-a",
+  deviceId: null,
+};
+const INITIAL_CONNECTION = useConnectionStore.getInitialState();
+
 describe("WorkItemsPanel (#856 C52)", () => {
   beforeEach(() => {
     useLocaleStore.getState().setLanguage("ko");
@@ -67,13 +76,7 @@ describe("WorkItemsPanel (#856 C52)", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
-    useConnectionStore.setState({
-      viewOnly: false,
-      viewOnlyPeriod: 0,
-      disconnected: false,
-      disconnectedAt: null,
-      missedHeartbeats: 0,
-    });
+    useConnectionStore.setState(INITIAL_CONNECTION, true);
     useTranscriptsStore.setState({
       byId: {},
       lruOrder: [],
@@ -1188,5 +1191,166 @@ describe("WorkItemsPanel (#856 C52)", () => {
     const cardStopped = runningCard.container.querySelector('[data-todo-icon="stopped"]');
     expect(cardStopped).not.toBeNull();
     expect(cardStopped?.getAttribute("class") ?? "").not.toContain("animate-spin");
+  });
+
+  it("keeps drafts in memory per session across remounts without localStorage and clears them only on save success", async () => {
+    window.localStorage.clear();
+    clearScopedComposerDraftStorage();
+    let shouldFail = true;
+    const createKeys: unknown[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/work-items") && method === "GET") {
+        const sessionId = url.includes(SECOND_SESSION.id) ? SECOND_SESSION.id : AGENT_SESSION.id;
+        return jsonResponse({
+          sessionId,
+          workItems: [],
+          completionAuthority: "af_run_done_only",
+          isRunDoneTruth: false,
+        });
+      }
+      if (url.endsWith("/work-items") && method === "POST") {
+        createKeys.push(JSON.parse(String(init?.body ?? "{}")).idempotencyKey);
+        if (shouldFail) {
+          return jsonResponse({ error: { code: "server_error", message: "save failed" } }, 500);
+        }
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        const created: SessionWorkItem = {
+          id: "wi-draft-saved",
+          sessionId: AGENT_SESSION.id,
+          projectId: AGENT_SESSION.projectId,
+          originTurnSeq: 1,
+          title: String(body.title ?? ""),
+          assignee: null,
+          dependsOn: [],
+          verbatimConstraint:
+            typeof body.verbatimConstraint === "string" ? body.verbatimConstraint : null,
+          status: "open",
+          evidenceRef: null,
+          revision: 1,
+          createdAt: "2026-12-25T12:00:00Z",
+          updatedAt: "2026-12-25T12:00:00Z",
+        };
+        return jsonResponse(
+          {
+            sessionId: AGENT_SESSION.id,
+            workItem: created,
+            workItems: [created],
+            seq: 51,
+            deduplicated: false,
+            completionAuthority: "af_run_done_only",
+            isRunDoneTruth: false,
+          },
+          201,
+        );
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const client = await makeHttpTestClient([AGENT_SESSION, SECOND_SESSION]);
+    const first = renderWithClient(
+      <WorkItemsPanel key={AGENT_SESSION.id} sessionId={AGENT_SESSION.id} />,
+      client,
+    );
+    await screen.findByTestId("work-items-empty");
+    fireEvent.change(screen.getByTestId("work-item-title-input"), {
+      target: { value: "폭 경계 초안" },
+    });
+    fireEvent.change(screen.getByTestId("work-item-constraint-input"), {
+      target: { value: "제약 유지" },
+    });
+    first.unmount();
+
+    const stored = Array.from(
+      { length: window.localStorage.length },
+      (_, i) => window.localStorage.getItem(window.localStorage.key(i) ?? "") ?? "",
+    ).join("");
+    expect(stored).not.toContain("폭 경계 초안");
+    expect(stored).not.toContain("제약 유지");
+
+    const second = renderWithClient(
+      <WorkItemsPanel key={SECOND_SESSION.id} sessionId={SECOND_SESSION.id} />,
+      client,
+    );
+    await screen.findByTestId("work-items-empty");
+    expect((screen.getByTestId("work-item-title-input") as HTMLInputElement).value).toBe("");
+    expect((screen.getByTestId("work-item-constraint-input") as HTMLInputElement).value).toBe("");
+    second.unmount();
+
+    const failed = renderWithClient(
+      <WorkItemsPanel key={AGENT_SESSION.id} sessionId={AGENT_SESSION.id} />,
+      client,
+    );
+    await screen.findByTestId("work-items-empty");
+    expect((screen.getByTestId("work-item-title-input") as HTMLInputElement).value).toBe(
+      "폭 경계 초안",
+    );
+    expect((screen.getByTestId("work-item-constraint-input") as HTMLInputElement).value).toBe(
+      "제약 유지",
+    );
+
+    fireEvent.click(screen.getByTestId("work-item-create-btn"));
+    await screen.findByTestId("work-items-error");
+    expect((screen.getByTestId("work-item-title-input") as HTMLInputElement).value).toBe(
+      "폭 경계 초안",
+    );
+    expect((screen.getByTestId("work-item-constraint-input") as HTMLInputElement).value).toBe(
+      "제약 유지",
+    );
+
+    failed.unmount();
+    renderWithClient(
+      <WorkItemsPanel key={AGENT_SESSION.id} sessionId={AGENT_SESSION.id} />,
+      client,
+    );
+    await screen.findByTestId("work-items-empty");
+    shouldFail = false;
+    fireEvent.click(screen.getByTestId("work-item-create-btn"));
+    await screen.findByTestId("work-item-row-wi-draft-saved");
+    expect(createKeys).toHaveLength(2);
+    expect(createKeys[0]).toBeTruthy();
+    expect(createKeys[1]).toBe(createKeys[0]);
+    expect((screen.getByTestId("work-item-title-input") as HTMLInputElement).value).toBe("");
+    expect((screen.getByTestId("work-item-constraint-input") as HTMLInputElement).value).toBe("");
+  });
+
+  it.each([
+    ["the sign-in is refused", () => useConnectionStore.getState().setAuth("unauthorized")],
+    ["the account changes", () => useConnectionStore.getState().setAccountScope("account-b")],
+    [
+      "the computer changes",
+      () =>
+        useConnectionStore.setState({
+          hostInstanceId: "host-b",
+          draftScope: { ...DRAFT_SCOPE, hostEnvironmentId: "env-b" },
+        }),
+    ],
+  ])("drops the draft when %s", async (_name, change) => {
+    act(() => {
+      useConnectionStore.setState({
+        auth: "ok",
+        accountScope: "account-a",
+        hostInstanceId: "host-a",
+        draftScope: DRAFT_SCOPE,
+        checkingDrafts: false,
+      });
+    });
+    const client = await makeHttpTestClient([AGENT_SESSION]);
+    renderWithClient(<WorkItemsPanel sessionId={AGENT_SESSION.id} />, client);
+    const title = (await screen.findByTestId("work-item-title-input")) as HTMLInputElement;
+    const constraint = screen.getByTestId("work-item-constraint-input") as HTMLInputElement;
+    fireEvent.change(title, { target: { value: "앞사람의 할 일" } });
+    fireEvent.change(constraint, { target: { value: "앞사람의 조건" } });
+    expect(title.value).toBe("앞사람의 할 일");
+
+    act(() => useConnectionStore.setState({ hostInstanceId: "host-a-restarted" }));
+    expect(title.value).toBe("앞사람의 할 일");
+    expect(constraint.value).toBe("앞사람의 조건");
+
+    act(change);
+
+    expect(title.value).toBe("");
+    expect(constraint.value).toBe("");
   });
 });

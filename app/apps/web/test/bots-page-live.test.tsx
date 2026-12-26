@@ -15,6 +15,7 @@ import { SidebarRail } from "@/components/shell/sidebar/sidebar-rail";
 import { createMockClient } from "@/lib/api/mock";
 import { startRealtime } from "@/lib/realtime";
 import { BotsPage } from "@/routes/bots";
+import { useConnectionStore } from "@/stores/connection";
 import { useUiStore } from "@/stores/ui";
 import { ClientWrapper, renderWithClient } from "./utils";
 
@@ -326,6 +327,12 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
         });
       }
       if (method === "GET" && path === "/api/bots") {
+        const created = calls.find((c) => c.method === "POST" && c.path === "/api/bots")?.body as
+          | { displayName: string; slug: string; role: string }
+          | undefined;
+        const hasCommittedPack = calls.some(
+          (c) => c.method === "POST" && c.path === "/api/bots/packs/commit",
+        );
         return jsonResponse({
           bots: [
             {
@@ -340,6 +347,38 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
               policyEpoch: 3,
               state: "active",
             },
+            ...(hasCommittedPack
+              ? [
+                  {
+                    botId: "bot-rw-1",
+                    slug: "research-watch",
+                    displayName: "Research & Watch Bot",
+                    kind: "specialist",
+                    role: "Monitors allowlisted feeds",
+                    soulSha256: HEX_B,
+                    autonomyLevel: 0,
+                    execTier: 1,
+                    policyEpoch: 3,
+                    state: "active",
+                  },
+                ]
+              : []),
+            ...(created
+              ? [
+                  {
+                    botId: "bot-new-1",
+                    slug: created.slug,
+                    displayName: created.displayName,
+                    kind: "specialist",
+                    role: created.role,
+                    soulSha256: HEX_B,
+                    autonomyLevel: 0,
+                    execTier: 1,
+                    policyEpoch: 1,
+                    state: "active",
+                  },
+                ]
+              : []),
           ],
         });
       }
@@ -548,7 +587,9 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     });
 
     const onTicketDispatched = vi.fn();
-    const { rerender } = renderWithClient(<BotsPage onTicketDispatched={onTicketDispatched} />);
+    const { rerender } = renderWithClient(
+      <BotsPage routeBotId="bot-chief" onTicketDispatched={onTicketDispatched} />,
+    );
 
     await waitFor(() => {
       expect(screen.getByTestId("bot-inline-approvals")).toBeTruthy();
@@ -556,7 +597,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     });
 
     expect(screen.getByTestId("desk-action-summary-card-appr-1").textContent).toContain(
-      "AgentFlow 검증 요약",
+      "Nara 검증 요약",
     );
     expect(screen.getByTestId("desk-action-summary-card-appr-1").textContent).not.toContain("Desk");
 
@@ -703,6 +744,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       ).toBe(true);
     });
 
+    fireEvent.click(screen.getByTestId("bot-back-to-list-btn"));
     fireEvent.click(screen.getByTestId("install-pack-btn-research_watch"));
     await waitFor(() => {
       expect(screen.getByTestId("bot-pack-installer-modal")).toBeTruthy();
@@ -724,8 +766,10 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       expect(calls.some((c) => c.method === "POST" && c.path === "/api/bots/packs/commit")).toBe(
         true,
       );
+      expect(screen.getByTestId("bot-back-to-list-btn")).toBeTruthy();
     });
 
+    fireEvent.click(screen.getByTestId("bot-back-to-list-btn"));
     fireEvent.click(screen.getByTestId("open-create-bot-btn"));
     const createDialog = screen.getByTestId("bot-create-modal");
     fireEvent.change(within(createDialog).getByLabelText("Bot display name"), {
@@ -746,10 +790,14 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       ).toBe(true);
     });
 
-    expect(screen.queryByText("Daily Ops Report")).toBeNull();
+    await waitFor(() => expect(screen.queryByText("Daily Ops Report")).toBeNull());
     rerender(
       <ClientWrapper>
-        <BotsPage routeBotId="bot-chief" onTicketDispatched={onTicketDispatched} />
+        <BotsPage
+          key="reopen-bot-chief"
+          routeBotId="bot-chief"
+          onTicketDispatched={onTicketDispatched}
+        />
       </ClientWrapper>,
     );
     await waitFor(() => {
@@ -826,11 +874,12 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     expect(onTicketDispatched).toHaveBeenCalled();
   });
 
-  it("reports AgentFlow server unreachable copy without Desk branding when dispatch fails offline", async () => {
+  it("reports Nara server unreachable copy without Desk branding when dispatch fails offline", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
 
     renderWithClient(
       <BotsPage
+        routeBotId="bot-1"
         initialNeedsYouCards={[
           {
             cardId: "card-offline",
@@ -853,7 +902,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     fireEvent.click(screen.getByRole("button", { name: "Take" }));
     await waitFor(() => {
       const errorEl = screen.getByTestId("bots-dispatch-error");
-      expect(errorEl.textContent).toBe("Failed to reach AgentFlow server");
+      expect(errorEl.textContent).toBe("Failed to reach Nara server");
       expect(errorEl.textContent).not.toContain("Desk");
     });
   });
@@ -970,7 +1019,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     };
 
     try {
-      renderWithClient(<BotsPage />);
+      renderWithClient(<BotsPage routeBotId="bot-chief" />);
 
       await waitFor(() => {
         expect(wsListener).not.toBeNull();
@@ -1180,7 +1229,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     };
 
     try {
-      renderWithClient(<BotsPage />);
+      renderWithClient(<BotsPage routeBotId="bot-chief" />);
       const statusBar = await waitFor(() => {
         expect(wsListener).not.toBeNull();
         const bar = screen.getByTestId("bots-status-bar");
@@ -1421,10 +1470,10 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     });
 
     try {
-      renderWithClient(<BotsPage />);
-      const statusBar = await screen.findByTestId("bots-status-bar");
+      renderWithClient(<BotsPage routeBotId="bot-chief" />);
       await waitFor(() => expect(wsListener).not.toBeNull());
       fireEvent.click(await screen.findByTestId("live-computer-toggle-btn"));
+      const statusBar = await screen.findByTestId("bots-status-bar");
       await waitFor(() => {
         expect(FakeEventSource.instances).toHaveLength(1);
       });
@@ -1481,10 +1530,6 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       });
       expect(statusBar.textContent).toContain("정상 동작 중");
       expect(statusBar.textContent).not.toContain("전체 봇 멈춤 활성");
-      expect((screen.getByTestId("open-create-bot-btn") as HTMLButtonElement).disabled).toBe(false);
-      expect((screen.getByTestId("open-create-room-btn") as HTMLButtonElement).disabled).toBe(
-        false,
-      );
       expect(screen.queryByTestId("stop-reason-estop")).toBeNull();
 
       stream.emit("status", {
@@ -1527,6 +1572,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       await act(async () => releaseStatus());
       await waitFor(() => expect(document.body.textContent).toContain("Chief Bot 2"));
       expect(statusBar.textContent).toContain("전체 봇 멈춤 활성");
+      fireEvent.click(screen.getByTestId("bot-back-to-list-btn"));
       expect((screen.getByTestId("open-create-bot-btn") as HTMLButtonElement).disabled).toBe(true);
     } finally {
       stopRealtime();
@@ -1965,5 +2011,109 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     expect(screen.queryByText(/Alpha routine save failed/)).toBeNull();
     expect(within(screen.getByTestId("inspector-panel-routines")).queryByRole("alert")).toBeNull();
     expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
+  });
+
+  it("recovers from /api/bots load error via retry without mounting BotWorkspace", async () => {
+    let botsMode: "error" | "empty" = "error";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
+      if (path === "/api/bots") {
+        if (botsMode === "error") {
+          return jsonResponse({ error: { message: "저장소를 읽지 못했어요" } }, 503);
+        }
+        return jsonResponse({ bots: [] });
+      }
+      if (path === "/api/bots/status") {
+        return jsonResponse({
+          estop: false,
+          estopEpoch: 1,
+          runDriverRunning: true,
+          classBEnabled: false,
+        });
+      }
+      return jsonResponse({ bots: [], cards: [], packs: [], rooms: [], library: [] });
+    });
+
+    renderWithClient(<BotsPage />);
+    const errorBanner = await screen.findByTestId("bots-load-error");
+    expect(errorBanner.textContent).toContain("저장소를 읽지 못했어요");
+    expect(screen.queryByTestId("bot-workspace")).toBeNull();
+
+    botsMode = "empty";
+    fireEvent.click(screen.getByTestId("bots-retry-btn"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("bots-load-error")).toBeNull();
+      expect(screen.getByTestId("bot-empty-state")).toBeTruthy();
+    });
+  });
+
+  it("guards double-click resume and disables resume/create actions when viewOnly is active", async () => {
+    const patchGate = Promise.withResolvers<Response>();
+    const patchCalls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
+      if (init?.method === "PATCH" && path.startsWith("/api/bots/")) {
+        patchCalls.push(path);
+        return patchGate.promise;
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+
+    const pausedBot = {
+      botId: "paused-1",
+      name: "멈춘 봇",
+      role: "일상을 정리해요",
+      isPrimary: false,
+      status: "paused" as const,
+      autonomyLevel: 0 as const,
+      soulSha256: HEX_A,
+      modelLabel: "future-provider-x / model-9",
+      harnessLabel: "tier-1",
+      currentRunId: null,
+      ephemeralSessions: [],
+      computerState: "idle" as const,
+      memoryNotes: [],
+      guards: [],
+      capabilities: [],
+      routines: [],
+      deliverables: [],
+      vaultCredentialRefs: [],
+      usageSummary: { tokens24h: 0, costUsd24h: 0 },
+    };
+
+    try {
+      renderWithClient(<BotsPage initialBots={[pausedBot]} />);
+      const resumeBtn = screen.getByTestId("bots-attention-resume-paused-1");
+      fireEvent.click(resumeBtn);
+      fireEvent.click(resumeBtn);
+      expect(patchCalls).toEqual(["/api/bots/paused-1"]);
+      patchGate.resolve(
+        jsonResponse({
+          bot: {
+            botId: "paused-1",
+            slug: "paused-1",
+            displayName: "멈춘 봇",
+            kind: "specialist",
+            role: "일상을 정리해요",
+            soulSha256: HEX_A,
+            autonomyLevel: 0,
+            execTier: 1,
+            policyEpoch: 1,
+            state: "active",
+          },
+        }),
+      );
+
+      cleanup();
+      useConnectionStore.setState({ viewOnly: true });
+      renderWithClient(<BotsPage initialBots={[pausedBot]} />);
+      expect(
+        (screen.getByTestId("bots-attention-resume-paused-1") as HTMLButtonElement).disabled,
+      ).toBe(true);
+      expect((screen.getByTestId("open-create-bot-btn") as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByTestId("open-create-room-btn") as HTMLButtonElement).disabled).toBe(true);
+    } finally {
+      useConnectionStore.setState({ viewOnly: false });
+    }
   });
 });
