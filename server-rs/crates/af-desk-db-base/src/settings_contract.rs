@@ -4,7 +4,6 @@ use af_protocol::image_engines::ImageEngine;
 use chrono::DateTime;
 use serde_json::{Map, Value, json};
 
-use crate::migrate::DbError;
 use crate::settings::{
     AF_ATTACH_SAFE_INTEGER_MAX, BOTS_OPT_IN_BOOL_KEYS, LSP_OPT_IN_BOOL_KEYS,
     PROVIDERS_OPT_IN_BOOL_KEYS, RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS, SESSIONS_BOOL_KEYS,
@@ -12,6 +11,7 @@ use crate::settings::{
     is_valid_response_style_preset, normalize_autonomy_level, normalize_theme_mode,
     normalize_ui_locale, read_settings_schema_version,
 };
+use af_desk_db_core::DbError;
 
 pub(crate) const ROLE_DEFAULT_KEYS: &[&str] =
     &["orchestrator", "pm", "agent", "reviewer", "proposer"];
@@ -1085,7 +1085,7 @@ pub(crate) fn validate_merged_settings_contract(settings: &Value) -> Result<(), 
     validate_settings_contract_inner(settings, false)
 }
 
-pub(crate) fn normalize_validated_settings_fields_in_place(settings: &mut Value) {
+pub fn normalize_validated_settings_fields_in_place(settings: &mut Value) {
     let Some(root) = settings.as_object_mut() else {
         return;
     };
@@ -1513,7 +1513,7 @@ fn sanitize_voice(root: &mut Map<String, Value>) {
 
 const IMAGE_QUALITY_CHOSEN: &str = "qualityChosen";
 
-pub(crate) fn mark_chosen_image_quality(settings: &mut Value, patch: &Value) {
+pub fn mark_chosen_image_quality(settings: &mut Value, patch: &Value) {
     let Some(picked) = patch.get("imageGeneration") else {
         return;
     };

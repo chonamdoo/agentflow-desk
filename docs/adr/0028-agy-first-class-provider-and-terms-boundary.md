@@ -96,7 +96,7 @@ T4 (5)의 예외를 여는 전제다. **아직 확인하지 않았다.** 아래�
 | ADR-0024의 권한 해석, 3중 방어, 작업 폴더 격리, 단일 쓰기 잠금 | `providers/agy.rs:115-128`, `agy_acp.rs:945-1057`, `:2741-2813` (ADR-0024 §4가 이미 A로 분류) |
 | 닫힌 argv와 환경 목록, 정직한 `clientInfo` (T1, T2, T6) | `agy_acp.rs:36-53`, 새 검사 규칙 |
 | 응답 글로 실행을 정하지 않는 규칙 (T3) | ADR-0011, `agy_routing.rs` |
-| 구독 프로바이더의 소유자 전용 실행, 구독 계정 자동 전환·순환 전면 차단(구형 opt-in 설정 무효화 포함), 신원·격리 검증, 기기 권한 차단, CLI 자격 증명 파일 비접근 (T4, T1) | `server-rs/crates/af-desk-db/src/write_bots.rs`, `server-rs/crates/af-desk-db/src/settings.rs`, `server-rs/crates/af-desk-server/src/session_runner.rs`, `server-rs/crates/af-desk-server/src/bot_chat_runner.rs`, `server-rs/crates/af-desk-server/src/account_failover.rs`의 자동 전환 차단 가드(`#1983`에서 B9 자동 순환 경로 제거 후 차단 가드만 유지) |
+| 구독 프로바이더의 소유자 전용 실행, 구독 계정 자동 전환·순환 전면 차단(구형 opt-in 설정 무효화 포함), 신원·격리 검증, 기기 권한 차단, CLI 자격 증명 파일 비접근 (T4, T1) | `server-rs/crates/af-desk-db/src/write_bots.rs`, `server-rs/crates/af-desk-db-base/src/settings.rs`, `server-rs/crates/af-desk-server/src/session_runner.rs`, `server-rs/crates/af-desk-server/src/bot_chat_runner.rs`, `server-rs/crates/af-desk-server/src/account_failover.rs`의 자동 전환 차단 가드(`#1983`에서 B9 자동 순환 경로 제거 후 차단 가드만 유지) |
 | af의 OS 샌드박스 프로필, 호출자 HOME의 열거 집합, 그룹 정지, 빌드 게이트 | af 코어 (정본 §8.1) |
 | 기능 표지의 관문과 거절 응답 | ADR-0027 §3 |
 

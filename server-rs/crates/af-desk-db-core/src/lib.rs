@@ -4,6 +4,7 @@ pub mod error;
 pub mod handle;
 pub mod models;
 pub mod qa;
+pub mod settings_rules;
 pub mod types;
 pub mod validation;
 pub mod work_item_record;
@@ -22,11 +23,18 @@ pub use handle::{
 };
 pub use models::*;
 pub use qa::{
-    QA_ATTEMPT_COLS, get_qa_attempt_on_conn, is_valid_qa_commit_sha, is_valid_sha256_hex,
-    load_qa_artifacts_grouped, normalize_qa_verdict, row_to_qa_attempt_json,
+    QA_ATTEMPT_COLS, ScopedQaQueryStats, get_qa_attempt_on_conn, is_valid_qa_commit_sha,
+    is_valid_sha256_hex, load_qa_artifacts_grouped, normalize_qa_verdict, row_to_qa_attempt_json,
     validate_qa_attempt_number, validate_qa_platform,
 };
 pub use rusqlite;
+pub use settings_rules::{
+    IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT, IDLE_COMPACTION_MIN_USED_PERCENT_CEILING,
+    IDLE_COMPACTION_MIN_USED_PERCENT_FLOOR, direct_api_fixed_host,
+    effective_idle_compaction_fields, is_map_delete_container, normalize_idle_compaction_fields,
+    settle_idle_compaction_fields, validate_completion_checks_setting,
+    validate_idle_compaction_patch,
+};
 pub use types::{BotConversationResumeLease, BotMessagePhase, BotResumeRotation};
 pub use validation::{
     MAX_CONCURRENT_JOBS_CAP, MAX_PAGE_LIMIT, build_utf8_safe_snippet, clamp_page_limit,

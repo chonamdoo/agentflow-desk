@@ -1646,7 +1646,11 @@ fn collect_dead_setting_keys(
         if file.is_test_file {
             continue;
         }
-        if file.rel == "server-rs/crates/af-desk-db/src/settings.rs" {
+        if matches!(
+            file.rel.as_str(),
+            "server-rs/crates/af-desk-db/src/settings.rs"
+                | "server-rs/crates/af-desk-db-base/src/settings.rs"
+        ) {
             analyze_settings_rs(
                 &file.rel,
                 &file.ast.items,

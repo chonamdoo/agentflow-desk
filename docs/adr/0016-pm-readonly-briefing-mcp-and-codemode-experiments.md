@@ -94,7 +94,7 @@ related: docs/adr/0002-deletable-harness-working-bots-and-rust-core.md
    - 벤치마크 통과 후 채택하더라도 Desk 코어·DB·프로바이더 어댑터·UI가 QuickJS-WASI 런타임(Stage 2a Node 워커 사이드카 또는 Stage 2b `crates/af-codemode`)을 직접 참조하지 않고, 오직 `afdesk_ro`의 단일 도구 심(`run_readonly_codemode`) 뒤로만 연결한다.
    - 업스트림 CLI가 네이티브 MCP Code Mode를 제공하거나 실측 ROI가 음수로 돌아서면 `run_readonly_codemode` 도구 등록과 실행 백엔드만 삭제하고, 4종 읽기 전용 도구(`get_project_brief`, `get_qa_status`, `list_incomplete_items`, `get_af_runs`)는 그대로 유지한다.
 4. **P0 `afdesk_ro` 전송 브리지 vs 순수 `af-desk-db::project_brief_read` 읽기 계약:**
-   - 영속적 자산(Class A 코어)은 `server-rs/crates/af-desk-db/src/project_brief_read.rs`의 순수 읽기 전용 쿼리(lease sweep 없음, `project.read` / `qa.read` 권한 경계, `bot_deliverables` `SEALED` 조회)와 `afdesk.project-brief/1` `outputSchema`·장애 도메인 분리(`qa` / `work` / `afCore`) 계약이다.
+   - 영속적 자산(Class A 코어)은 `server-rs/crates/af-desk-db-base/src/project_brief_read.rs`의 순수 읽기 전용 쿼리(lease sweep 없음, `project.read` / `qa.read` 권한 경계, `bot_deliverables` `SEALED` 조회)와 `afdesk.project-brief/1` `outputSchema`·장애 도메인 분리(`qa` / `work` / `afCore`) 계약이다.
    - `server-rs/crates/af-desk-server/src/readonly_brief_mcp.rs`의 턴 수명 루프백 HTTP MCP 서버와 프로바이더별 연결 어댑터(`claude` 0600 임시 `--mcp-config`, `codex` `-c mcp_servers.afdesk_ro.*`, `agy` ACP `mcpServers`)는 `Option<ReadOnlyMcpAttachment>` 경계 뒤에 격리된 교체 가능 전송 브리지다. 향후 공통 전송 계층으로 대체하거나 긴급 차단(`None`, fail-closed)할 때 순수 DB 읽기 계약과 `outputSchema`를 건드리지 않고 전송 브리지만 독립 교체·삭제한다.
 5. **Unship 실행 규율 (`ADR-0002` §2.3 · §3 승계):**
    - 단순 호출 0회(트래픽 부재)만으로 자동 삭제하지 않고, 벤치마크·관측 증거(`subtool_calls_server`, `verifiedScope` / `unverifiedScope`)를 첨부해 **사람 승인 하에 Unship**한다. 삭제 후에는 코어 빌드·테스트 통과와 미지원 경로 fail-closed 동작을 확인한다.

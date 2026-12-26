@@ -65,12 +65,12 @@ mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/ComposerModelPicker.s
 server-rs/crates/af-adr-lint/src/rules.rs 5
 server-rs/crates/af-arch-lint/src/agy_terms/checks.rs 9
 server-rs/crates/af-desk-db/src/pm_swarm.rs 2
-server-rs/crates/af-desk-db/src/project_config.rs 1
+server-rs/crates/af-desk-db-base/src/project_config.rs 1
 server-rs/crates/af-desk-db/src/read.rs 1
 server-rs/crates/af-desk-db/src/read_bots.rs 2
 server-rs/crates/af-desk-db/src/session_lifecycle.rs 1
-server-rs/crates/af-desk-db/src/settings.rs 10
-server-rs/crates/af-desk-db/src/settings_contract.rs 9
+server-rs/crates/af-desk-db-base/src/settings.rs 10
+server-rs/crates/af-desk-db-base/src/settings_contract.rs 9
 server-rs/crates/af-desk-db/src/write_bots.rs 1
 server-rs/crates/af-desk-db/src/write_sessions.rs 1
 server-rs/crates/af-desk-db/src/write_usage.rs 4

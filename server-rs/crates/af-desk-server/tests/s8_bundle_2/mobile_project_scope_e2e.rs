@@ -610,7 +610,7 @@ const DYNAMIC_EVENT_SITES: &[(&str, &str)] = &[
     ("af-desk-db/src/write.rs", "ev"),
     ("af-desk-db/src/write_bots.rs", "bot_event_type"),
     ("af-desk-db/src/write_bots.rs", "wf_event"),
-    ("af-desk-db/src/write_realtime.rs", "input.event_type"),
+    ("af-desk-db-base/src/write_realtime.rs", "input.event_type"),
     ("af-desk-server/src/event_hub.rs", "&ev.event_type"),
     (
         "af-desk-server/src/policy_shadow.rs",
