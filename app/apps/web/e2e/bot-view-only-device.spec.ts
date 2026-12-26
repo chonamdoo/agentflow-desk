@@ -520,3 +520,84 @@ test("a refused group message keeps the draft and locks the group composer", asy
     await setupResult.server.stop();
   }
 });
+
+test("createFetcher locks viewOnly on a real-server readonly project write refusal and keeps layout intact", async ({
+  browser,
+  request,
+}) => {
+  test.setTimeout(90_000);
+  const setupResult = await setup(request);
+  const evidenceDir = process.env.AF_EVIDENCE_DIR;
+  try {
+    await setupResult.api("PATCH", "/settings", { appearance: { language: "ko" } });
+    const device = await openDevice(browser, request, setupResult, "mobile:readonly", 1440);
+    const { page, writes } = device;
+    await device.open("idle");
+    const addProjectTrigger = page
+      .getByRole("button", { name: /^(프로젝트 추가|Add project)$/ })
+      .first();
+    await addProjectTrigger.click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await dialog.getByLabel(/이름|Name/).fill("blocked-project");
+    writes.length = 0;
+    await dialog.getByRole("button", { name: /빈 프로젝트 만들기|Create empty/ }).click();
+    await expect
+      .poll(() => writes.some((entry) => entry === "POST /api/projects/empty 403"))
+      .toBe(true);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(notice(page)).toHaveText(SEND_REASON);
+    await expect(composer(page)).toBeDisabled();
+
+    for (const width of [320, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      for (const theme of ["light", "dark"] as const) {
+        await page.evaluate((mode) => {
+          document.documentElement.classList.toggle("dark", mode === "dark");
+          document.documentElement.dataset.theme = mode;
+        }, theme);
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth - window.innerWidth,
+        );
+        expect(overflow, `${theme} ${width}px overflow`).toBeLessThanOrEqual(1);
+        if (evidenceDir) {
+          await page.screenshot({
+            path: join(evidenceDir, `readonly-lock-${theme}-${width}.png`),
+            fullPage: false,
+          });
+        }
+      }
+    }
+    await device.context.close();
+  } finally {
+    await setupResult.server.stop();
+  }
+});
+
+test("createFetcher does not lock viewOnly on a real-server mobile:standard denied route", async ({
+  browser,
+  request,
+}) => {
+  test.setTimeout(60_000);
+  const setupResult = await setup(request);
+  try {
+    const device = await openDevice(browser, request, setupResult, "mobile:standard", 1440);
+    const { page, writes } = device;
+    await device.open("idle");
+    const status = await page.evaluate(async () => {
+      const res = await fetch("/api/bots/backups", { method: "POST" });
+      return res.status;
+    });
+    expect(status).toBe(403);
+    await page.goto(`${new URL(page.url()).origin}/settings?section=backups`);
+    await page.waitForLoadState("networkidle");
+    await page.goto(`${new URL(page.url()).origin}/bots/idle`);
+    await expect(composer(page)).toBeEnabled();
+    await expect(notice(page)).toHaveCount(0);
+    expect(writes.some((entry) => entry.startsWith("POST /api/bots/backups 403"))).toBe(true);
+    await device.context.close();
+  } finally {
+    await setupResult.server.stop();
+  }
+});
