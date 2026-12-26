@@ -158,7 +158,7 @@ export function inboxEntryId(itemId: string): string {
 }
 
 export const FOCUSED_ENTRY =
-  "rounded-[var(--r-xl)] bg-[var(--sel)] outline outline-[length:var(--border-focus)] outline-solid outline-[var(--fg3)] outline-offset-[calc(-1*var(--border-focus))]";
+  "relative rounded-[var(--r-xl)] bg-[var(--sel)] after:pointer-events-none after:absolute after:inset-0 after:z-10 after:rounded-[var(--r-xl)] after:shadow-[inset_0_0_0_var(--border-focus)_var(--fg3)]";
 
 export interface InboxKindMeta {
   tone: DsStatusTone;

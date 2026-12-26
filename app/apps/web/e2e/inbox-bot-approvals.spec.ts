@@ -90,7 +90,11 @@ test("the confirm list shows every waiting bot approval its count includes", asy
         const count = width < 768 ? "mobile-tab-inbox-count" : "sidebar-inbox-total-badge";
         await expect(page.getByTestId(count)).toHaveText("4");
         const name = `inbox-ko-${theme}-${width}.png`;
-        await page.screenshot({ path: info.outputPath(name), fullPage: true });
+        await page.screenshot({
+          path: info.outputPath(name),
+          fullPage: true,
+          animations: "disabled",
+        });
       }
     }
 
@@ -167,7 +171,11 @@ test("a run stopped by a move can only be cancelled", async ({ page }, info) => 
           await expect(cards.getByRole("button")).toHaveText([label]);
           expect(await cards.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
           const name = `stopped-run-${language}-${theme}-${width}.png`;
-          await page.screenshot({ path: info.outputPath(name), fullPage: true });
+          await page.screenshot({
+            path: info.outputPath(name),
+            fullPage: true,
+            animations: "disabled",
+          });
         }
       }
     }
