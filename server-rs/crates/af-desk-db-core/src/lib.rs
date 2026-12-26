@@ -50,7 +50,7 @@ pub use validation::{
     validate_clock_time, validate_schedule_payload_dates, validate_strict_datetime,
 };
 pub use work_item_record::{
-    SessionWorkItemRecord, WORK_ITEM_STATUS_BLOCKED, WORK_ITEM_STATUS_DROPPED_BY_USER,
-    WORK_ITEM_STATUS_IN_PROGRESS, WORK_ITEM_STATUS_OPEN, WORK_ITEM_STATUS_VERIFIED_DONE,
-    is_terminal_work_item_status,
+    SessionWorkItemDoneReport, SessionWorkItemRecord, WORK_ITEM_STATUS_BLOCKED,
+    WORK_ITEM_STATUS_DROPPED_BY_USER, WORK_ITEM_STATUS_IN_PROGRESS, WORK_ITEM_STATUS_OPEN,
+    WORK_ITEM_STATUS_VERIFIED_DONE, is_terminal_work_item_status,
 };
