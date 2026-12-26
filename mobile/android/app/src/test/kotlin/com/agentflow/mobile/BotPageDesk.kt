@@ -115,6 +115,7 @@ internal class BotPageDesk : BotParityRepository, DeskRealtimeRepository {
         host: HostProfile,
         botId: String,
         items: List<BotDashboardDecisionDraft>,
+        expectedDecisionsVersion: String?,
     ): Result<List<BotDashboardDecisionItem>> = error("unused")
     override suspend fun loadMemory(host: HostProfile, botId: String, includeInactive: Boolean): Result<List<BotMemoryNote>> =
         Result.success(emptyList())

@@ -520,9 +520,7 @@ pub struct SessionRetryChoice {
     pub max_returns: i64,
 }
 
-pub(crate) fn read_session_checks(raw: Option<String>) -> Option<Value> {
-    raw.map(|text| serde_json::from_str(&text).unwrap_or_else(|_| json!({})))
-}
+pub(crate) use af_desk_db_sessions::session_read::read_session_checks;
 
 pub fn session_retry_choice(checks: Option<&Value>) -> SessionRetryChoice {
     let Some(checks) = checks.filter(|v| !v.is_null()) else {

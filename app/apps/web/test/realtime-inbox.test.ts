@@ -18,6 +18,24 @@ import {
   stubSnapshotFetch,
 } from "./support/realtime";
 
+function serverSnapshotResponse(snapshot: Snapshot): Response {
+  return Response.json({
+    ...snapshot,
+    projects: snapshot.projects.map((p) => ({
+      ...p,
+      factoryLimits: {
+        ...p.factoryLimits,
+        ...(p.factoryLimits.dailyBudget.usd !== undefined
+          ? { dailyBudgetUsd: p.factoryLimits.dailyBudget.usd }
+          : {}),
+        ...(p.factoryLimits.itemBudget.usd !== undefined
+          ? { itemBudgetUsd: p.factoryLimits.itemBudget.usd }
+          : {}),
+      },
+    })),
+  });
+}
+
 let stop: (() => void) | undefined;
 afterEach(() => stop?.());
 
@@ -37,9 +55,9 @@ describe("realtime inbox", () => {
     const degraded = { ...snapshot, seq: 10, inbox: [regular], afInboxVersion: undefined };
     const fetchSnapshot = vi
       .fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json(held))
+      .mockResolvedValueOnce(serverSnapshotResponse(held))
       .mockResolvedValueOnce(new Response(null, { status: 500 }))
-      .mockResolvedValueOnce(Response.json(degraded));
+      .mockResolvedValueOnce(serverSnapshotResponse(degraded));
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     vi.stubGlobal("WebSocket", MockWebSocket);
     stubSnapshotFetch(fetchSnapshot);
@@ -201,10 +219,10 @@ describe("realtime inbox", () => {
     const oldRequest = Promise.withResolvers<Response>();
     const fetchSnapshot = vi
       .fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json(initial))
+      .mockResolvedValueOnce(serverSnapshotResponse(initial))
       .mockReturnValueOnce(oldRequest.promise)
-      .mockResolvedValueOnce(Response.json(restarted))
-      .mockResolvedValueOnce(Response.json(current));
+      .mockResolvedValueOnce(serverSnapshotResponse(restarted))
+      .mockResolvedValueOnce(serverSnapshotResponse(current));
     const client = createHttpClient("http://localhost");
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const cached = () => queryClient.getQueryData<Snapshot>(snapshotKey);
@@ -230,7 +248,7 @@ describe("realtime inbox", () => {
       await expect.poll(() => hook.result.current.data?.seq).toBe(10);
 
       await act(async () => {
-        oldRequest.resolve(Response.json({ ...initial, seq: 1001 }));
+        oldRequest.resolve(serverSnapshotResponse({ ...initial, seq: 1001 }));
         await invalidated;
       });
       expect(cached()).toEqual(restarted);

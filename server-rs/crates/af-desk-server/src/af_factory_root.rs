@@ -62,6 +62,7 @@ pub use af_desk_sessions::host_resources;
 pub use af_desk_sessions::http_primitives;
 pub use af_desk_sessions::http1;
 pub use af_desk_sessions::incident_store;
+pub use af_desk_sessions::inline_report_mcp;
 pub use af_desk_sessions::isolated_git;
 pub mod limit_resume;
 pub use af_desk_sessions::lock;

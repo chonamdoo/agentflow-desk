@@ -10,7 +10,9 @@ pub mod feature_discovery;
 pub mod file_guard;
 pub mod host_mode;
 pub mod inline_report;
+pub mod live_surface;
 pub mod lsp_document;
+pub mod pm_delegation;
 pub mod policy;
 pub mod provider_cli_update;
 pub mod provider_login;
@@ -85,7 +87,40 @@ pub use inline_report::{
     InlineReportTableInput, compile_inline_report_json,
     compile_inline_report_json_with_secret_check, compile_inline_report_value,
     compile_inline_report_value_with_secret_check, has_inline_report_secret,
-    is_inline_report_family, is_inline_report_presentation,
+    inline_report_compact_json_bytes, is_inline_report_family, is_inline_report_presentation,
+};
+pub use live_surface::{
+    CAP_LIVE_ANDROID, CAP_LIVE_CHROME, CAP_LIVE_IOS, CAP_LIVE_REMOTE_CONTROL, CAP_LIVE_SURFACE,
+    ControlAcquire, ControlEpochEvent, ControlInput, ControlRelease, CreateLiveSurfaceRequest,
+    ErrorEvent, FrameAck, FramePacer, LEGACY_BROWSER_WS_PATH, LIVE_SURFACE_CAPABILITY_KEYS,
+    LIVE_SURFACE_CONTRACT_SCHEMA, LIVE_SURFACE_DEFAULT_TICKET_TTL_SECS,
+    LIVE_SURFACE_ERROR_CONTROL_NOT_HELD, LIVE_SURFACE_ERROR_DEVICE_LOCKED,
+    LIVE_SURFACE_ERROR_FORBIDDEN, LIVE_SURFACE_ERROR_INVALID_INPUT,
+    LIVE_SURFACE_ERROR_SENSITIVE_SCREEN, LIVE_SURFACE_ERROR_STALE_CONTROL_EPOCH,
+    LIVE_SURFACE_ERROR_TICKET_INVALID, LIVE_SURFACE_ERROR_VIEWER_LIMIT,
+    LIVE_SURFACE_FRAME_HEADER_LEN, LIVE_SURFACE_FRAME_MAGIC, LIVE_SURFACE_FRAME_VERSION,
+    LIVE_SURFACE_IDLE_CAPTURE_STOP_MS, LIVE_SURFACE_MAX_FPS, LIVE_SURFACE_MAX_FRAME_BYTES,
+    LIVE_SURFACE_MAX_ID_LEN, LIVE_SURFACE_MAX_IN_FLIGHT_FRAMES_PER_VIEWER,
+    LIVE_SURFACE_MAX_TEXT_BYTES, LIVE_SURFACE_MAX_URL_LEN, LIVE_SURFACE_MIN_FPS,
+    LIVE_SURFACE_MOBILE_MAX_OPEN_DEVICES, LIVE_SURFACE_TICKET_SCOPE, LIVE_SURFACE_WS_PATH,
+    LiveSurfaceActionCapabilities, LiveSurfaceClientMessage, LiveSurfaceClose,
+    LiveSurfaceConfigure, LiveSurfaceControlOwnerKind, LiveSurfaceEndedEvent,
+    LiveSurfaceFrameCodec, LiveSurfaceFrameHeader, LiveSurfaceGeometry, LiveSurfaceGeometryEvent,
+    LiveSurfaceHello, LiveSurfaceInputAckEvent, LiveSurfaceInputAction, LiveSurfaceKey,
+    LiveSurfaceKind, LiveSurfaceListResponse, LiveSurfaceNormalizedPoint, LiveSurfacePause,
+    LiveSurfacePauseReason, LiveSurfaceReadyEvent, LiveSurfaceResume, LiveSurfaceServerMessage,
+    LiveSurfaceState, LiveSurfaceSummary, LiveSurfaceTicketResponse, LiveSurfaceViewerMode,
+    LiveSurfaceWatch, SurfaceStateEvent, decode_live_surface_frame,
+};
+pub use pm_delegation::{
+    CONSULT_MAX_EXPECTED_BENEFIT_BYTES, CONSULT_MAX_QUESTION_BYTES, CONSULT_MAX_QUESTIONS,
+    CONSULT_MAX_REF_BYTES, CONSULT_MAX_RESPONSE_BYTES, CONSULT_MAX_SCOPE_REF_BYTES,
+    CONSULT_MAX_SCOPE_REFS, ConsultReadOnlyOutcome, ConsultReadOnlyQuestion,
+    ConsultReadOnlyRequest, ConsultReadOnlyResponse, ModelOrchestrationMode, NativeControlSupport,
+    OrchestrationCapability, OrchestrationEvidenceKind, PM_AUTO_DELEGATION_CAPABILITY_ID,
+    PM_CONSULT_TOOL_NAME, PM_INITIAL_MAX_CHILDREN, PM_MAX_CHILD_AUTONOMY_CAP, PM_MAX_DEPTH,
+    PM_ORCHESTRATION_CONTRACT_SCHEMA, PmCancelScope, PmDelegationReason,
+    PmDelegationValidationError, PmExecutionMode, PmObservability, PmTurnDelegationSummary,
 };
 pub use policy::{
     AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,

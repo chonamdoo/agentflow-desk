@@ -120,9 +120,27 @@ test("real server bot routine appears on /schedules and persists across reload",
       "실제 봇 점검 루틴",
     );
 
+    const liveRes = await page.request.post(`${server.url}/api/bots/schedule-e2e-bot/routines`, {
+      headers,
+      data: {
+        title: "실시간 추가 루틴",
+        scheduleMode: "daily",
+        timeOfDay: "10:00",
+        timezone: "Asia/Seoul",
+        promptMd: "실시간 반영 확인",
+        paused: false,
+      },
+    });
+    expect(liveRes.ok(), await liveRes.text()).toBe(true);
+    const liveRoutineId = ((await liveRes.json()) as { routine: { routineId: string } }).routine
+      .routineId;
+    await expect(page.getByTestId(`schedules-bot-routine-${liveRoutineId}`)).toBeVisible();
+    await expect(page.getByTestId("schedules-bot-routines")).toContainText("실시간 추가 루틴");
+
     await page.reload();
     await expect(page.getByTestId(`schedules-bot-routine-${routineId}`)).toBeVisible();
     await expect(page.getByTestId("schedules-bot-routines")).toContainText("실제 봇 점검 루틴");
+    await expect(page.getByTestId(`schedules-bot-routine-${liveRoutineId}`)).toBeVisible();
   } finally {
     await server.stop();
   }

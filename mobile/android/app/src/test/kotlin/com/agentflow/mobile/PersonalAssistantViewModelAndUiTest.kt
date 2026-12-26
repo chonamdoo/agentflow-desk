@@ -1,12 +1,20 @@
 package com.agentflow.mobile
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.net.Uri
+import android.view.View
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -55,6 +63,8 @@ import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
 import com.agentflow.mobile.viewmodel.DeviceConsentPreview
 import com.agentflow.mobile.viewmodel.PersonalAssistantUiState
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
+import java.io.File
+import java.io.FileOutputStream
 import java.time.Instant
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -78,6 +88,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -155,6 +166,7 @@ class PersonalAssistantViewModelAndUiTest {
         var executeResult: PersonalAssistResult<PersonalActionSummaryModel>? = null
         val reconcileCalls = mutableListOf<String>()
         val reconcileResults = ArrayDeque<PersonalAssistResult<PersonalActionSummaryModel>>()
+        var handoffCalls: Int = 0
         var handoffResult: PersonalAssistResult<PersonalWebHandoffStatusModel> =
             PersonalAssistResult.OwnerHostRequired(PersonalAccessPolicy.OWNER_HOST_HANDOFF_GUIDANCE)
         private val invalidationListeners = mutableListOf<() -> Unit>()
@@ -277,7 +289,10 @@ class PersonalAssistantViewModelAndUiTest {
 
         override suspend fun fetchWebHandoffSessionStatus(
             sessionId: String,
-        ): PersonalAssistResult<PersonalWebHandoffStatusModel> = handoffResult
+        ): PersonalAssistResult<PersonalWebHandoffStatusModel> {
+            handoffCalls += 1
+            return handoffResult
+        }
     }
 
     private fun futureIso(): String = Instant.now().plusSeconds(600).toString()
@@ -443,7 +458,9 @@ class PersonalAssistantViewModelAndUiTest {
     @Test
     fun webHandoffRefreshNeverMarksAuthVerifiedLocally() = runTest {
         val repo = FakePersonalAssistRepository()
-        val vm = PersonalAssistantViewModel(repo, FakeCalendarProvider(), FakeContactReader())
+        val vm = PersonalAssistantViewModel(repo, FakeCalendarProvider(), FakeContactReader()).apply {
+            ioDispatcher = testDispatcher
+        }
         vm.refreshAll()
         advanceUntilIdle()
 
@@ -920,5 +937,198 @@ class PersonalAssistantViewModelAndUiTest {
         assertEquals(DevicePermissionStatus.GRANTED, vm.state.value.calendarPermissionStatus)
         assertEquals(DevicePermissionStatus.EMPTY_NO_TARGET, vm.state.value.contactPermissionStatus)
         composeRule.onAllNodesWithText(DevicePermissionStatus.OFFLINE.labelKo).assertCountEquals(0)
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w360dp-h2000dp-xhdpi")
+    fun webHandoffCardAndRequestFollowServerCapabilityFlag() {
+        val repo = FakePersonalAssistRepository().apply {
+            capabilities = PersonalAssistCapabilities.UNVERIFIED
+            handoffResult = PersonalAssistResult.Offline("호스트에 연결할 수 없습니다.")
+        }
+        val vm = PersonalAssistantViewModel(repo, FakeCalendarProvider(), FakeContactReader()).apply {
+            ioDispatcher = testDispatcher
+        }
+        composeRule.setContent {
+            val state by vm.state.collectAsState()
+            AgentFlowTheme {
+                PersonalAssistantScreen(
+                    state = state,
+                    onRefresh = vm::refreshAll,
+                    onCalendarPermissionResult = {},
+                    onToggleCalendar = {},
+                    onPrepareCalendarPreview = {},
+                    onPrepareContactPreview = { _, _ -> },
+                    onConfirmShareConsent = {},
+                    onCancelConsentPreview = {},
+                    onDenyDeviceQuery = {},
+                    onRequestBiometricForAction = {},
+                    onRejectAction = {},
+                    onExecuteAction = {},
+                    onReconcileAction = {},
+                    onWebHandoffSessionInputChange = vm::updateWebHandoffSessionInput,
+                    onRefreshWebHandoffStatus = { vm.refreshWebHandoffStatus() },
+                    onBack = {},
+                )
+            }
+        }
+        settle()
+        composeRule.onAllNodesWithTag("personal_web_handoff_card").assertCountEquals(0)
+        composeRule.onAllNodesWithText("웹 로그인 인계 상태").assertCountEquals(0)
+        composeRule.onAllNodesWithText("소유자 컴퓨터 화면에서 계속").assertCountEquals(0)
+
+        vm.refreshAll()
+        settle()
+        vm.refreshWebHandoffStatus("ws-1")
+        settle()
+        assertEquals(0, repo.handoffCalls)
+        assertEquals(PersonalWebHandoffState.UNAVAILABLE, vm.state.value.webHandoffStatus.state)
+        assertNull(vm.state.value.notice)
+        composeRule.onAllNodesWithTag("personal_web_handoff_card").assertCountEquals(0)
+
+        repo.capabilities = PersonalAssistCapabilities(
+            verified = true,
+            connectorRead = true,
+            webRead = true,
+            webHandoff = false,
+            deviceQuery = true,
+            action = true,
+        )
+        vm.refreshAll()
+        settle()
+        vm.refreshWebHandoffStatus("ws-1")
+        settle()
+        assertEquals(0, repo.handoffCalls)
+        composeRule.onAllNodesWithTag("personal_web_handoff_card").assertCountEquals(0)
+        composeRule.onAllNodesWithText("소유자 컴퓨터 화면에서 계속").assertCountEquals(0)
+
+        repo.capabilities = repo.capabilities.copy(webHandoff = true)
+        vm.refreshAll()
+        settle()
+        composeRule.onNodeWithTag("personal_web_handoff_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("personal_web_handoff_guidance").assertIsDisplayed()
+
+        vm.updateWebHandoffSessionInput("ws-1")
+        vm.refreshWebHandoffStatus()
+        settle()
+        assertEquals(1, repo.handoffCalls)
+        assertEquals("ws-1", vm.state.value.webHandoffSessionInput)
+        assertEquals(PersonalWebHandoffState.UNAVAILABLE, vm.state.value.webHandoffStatus.state)
+        assertEquals("호스트에 연결할 수 없습니다.", vm.state.value.webHandoffStatus.guidance)
+        composeRule.onNode(
+            hasText("호스트에 연결할 수 없습니다.") and hasAnyAncestor(hasTestTag("personal_web_handoff_guidance")),
+        ).assertIsDisplayed()
+
+        repo.capabilities = repo.capabilities.copy(webHandoff = false)
+        vm.refreshAll()
+        settle()
+        vm.refreshWebHandoffStatus()
+        settle()
+        assertEquals(1, repo.handoffCalls)
+        assertEquals("ws-1", vm.state.value.webHandoffSessionInput)
+        assertEquals(PersonalWebHandoffState.UNAVAILABLE, vm.state.value.webHandoffStatus.state)
+        composeRule.onAllNodesWithTag("personal_web_handoff_card").assertCountEquals(0)
+        composeRule.onAllNodesWithText("소유자 컴퓨터 화면에서 계속").assertCountEquals(0)
+
+        repo.capabilities = repo.capabilities.copy(webHandoff = true)
+        vm.refreshAll()
+        settle()
+        assertEquals(PersonalWebHandoffState.OWNER_HOST_REQUIRED, vm.state.value.webHandoffStatus.state)
+        assertEquals(
+            PersonalAccessPolicy.OWNER_HOST_HANDOFF_GUIDANCE,
+            vm.state.value.webHandoffStatus.guidance,
+        )
+        composeRule.onNodeWithTag("personal_web_handoff_card").assertIsDisplayed()
+
+        repo.handoffResult = PersonalAssistResult.Offline("연결이 끊겼습니다.")
+        vm.refreshWebHandoffStatus()
+        settle()
+        assertEquals(PersonalWebHandoffState.UNAVAILABLE, vm.state.value.webHandoffStatus.state)
+        repo.offline = true
+        vm.refreshAll()
+        settle()
+        assertFalse(vm.state.value.connected)
+        repo.offline = false
+        vm.refreshAll()
+        settle()
+        assertTrue(vm.state.value.connected)
+        assertEquals(PersonalWebHandoffState.OWNER_HOST_REQUIRED, vm.state.value.webHandoffStatus.state)
+        assertEquals(
+            PersonalAccessPolicy.OWNER_HOST_HANDOFF_GUIDANCE,
+            vm.state.value.webHandoffStatus.guidance,
+        )
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(sdk = [34], qualifiers = "w320dp-h1800dp-xhdpi")
+    fun captureWebHandoffCardLightAndDark320() {
+        val outDir = File("build/reports/screenshots/pr-3465")
+        outDir.mkdirs()
+        var dark by mutableStateOf(false)
+        var hostView: View? = null
+        val state = PersonalAssistantUiState(
+            loading = false,
+            connected = true,
+            capabilities = PersonalAssistCapabilities(
+                verified = true,
+                connectorRead = true,
+                webRead = true,
+                webHandoff = true,
+                deviceQuery = true,
+                action = true,
+            ),
+            webHandoffStatus = PersonalAccessPolicy.defaultMobileHandoffStatus(
+                PersonalAssistCapabilities(
+                    verified = true,
+                    connectorRead = true,
+                    webRead = true,
+                    webHandoff = true,
+                    deviceQuery = true,
+                    action = true,
+                ),
+            ),
+        )
+        composeRule.setContent {
+            hostView = LocalView.current
+            AgentFlowTheme(darkTheme = dark) {
+                Box(Modifier.width(320.dp)) {
+                    PersonalAssistantScreen(
+                        state = state,
+                        onRefresh = {},
+                        onCalendarPermissionResult = {},
+                        onToggleCalendar = {},
+                        onPrepareCalendarPreview = {},
+                        onPrepareContactPreview = { _, _ -> },
+                        onConfirmShareConsent = {},
+                        onCancelConsentPreview = {},
+                        onDenyDeviceQuery = {},
+                        onRequestBiometricForAction = {},
+                        onRejectAction = {},
+                        onExecuteAction = {},
+                        onReconcileAction = {},
+                        onWebHandoffSessionInputChange = {},
+                        onRefreshWebHandoffStatus = {},
+                        onBack = {},
+                    )
+                }
+            }
+        }
+        listOf(false to "light", true to "dark").forEach { (isDark, label) ->
+            composeRule.runOnIdle { dark = isDark }
+            composeRule.waitForIdle()
+            composeRule.onNode(hasTestTag("personal_web_handoff_card")).assertIsDisplayed()
+            composeRule.waitForIdle()
+            val bitmap = composeRule.runOnIdle {
+                val view = requireNotNull(hostView)
+                val w = view.width.takeIf { it > 0 } ?: view.measuredWidth
+                val h = view.height.takeIf { it > 0 } ?: view.measuredHeight
+                Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { view.draw(Canvas(it)) }
+            }
+            FileOutputStream(File(outDir, "personal-web-handoff-$label-320.png")).use {
+                assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+            }
+            bitmap.recycle()
+        }
     }
 }

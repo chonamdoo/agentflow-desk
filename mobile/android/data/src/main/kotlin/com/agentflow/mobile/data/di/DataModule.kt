@@ -21,6 +21,7 @@ import com.agentflow.mobile.data.repository.EvidenceImageRepositoryImpl
 import com.agentflow.mobile.data.repository.GenUiRepositoryImpl
 import com.agentflow.mobile.data.repository.HealthStudioRepositoryImpl
 import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
+import com.agentflow.mobile.data.repository.OutboundSendRepositoryImpl
 import com.agentflow.mobile.data.repository.PushRegistrationRepositoryImpl
 import com.agentflow.mobile.data.repository.QuickInstructionRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionRecoveryRepositoryImpl
@@ -44,6 +45,7 @@ import com.agentflow.mobile.data.repository.QaRepositoryImpl
 import com.agentflow.mobile.data.repository.RoomRepositoryImpl
 import com.agentflow.mobile.data.repository.SharedPrefsGenUiHoldArchive
 import com.agentflow.mobile.data.repository.SharedPrefsQaResumeStore
+import com.agentflow.mobile.domain.approval.OutboundSendRepository
 import com.agentflow.mobile.domain.repository.AccountFailoverRepository
 import com.agentflow.mobile.domain.repository.AfActionRepository
 import com.agentflow.mobile.domain.repository.ApprovalRepository
@@ -103,6 +105,10 @@ abstract class DataModule {
     abstract fun bindApprovalRepository(
         impl: ApprovalRepositoryImpl,
     ): ApprovalRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindOutboundSendRepository(impl: OutboundSendRepositoryImpl): OutboundSendRepository
 
     @Binds
     @Singleton

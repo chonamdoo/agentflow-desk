@@ -428,6 +428,14 @@ export const enPages = {
   "channels.pairing.codeOnce":
     "The confirmation code for {name} is shown only once. Enter it in the confirmation code field below to confirm pairing.",
   "channels.pairing.dismissCode": "Dismiss",
+  "channels.receive.on": "Receiving",
+  "channels.receive.off": "Send only",
+  "channels.receive.notNow": "Not receiving right now",
+  "channels.receive.lastError": "Last error: {reason}",
+  "channels.receive.label": "Receive messages",
+  "channels.receive.offHelp": "It's off. Only what the bot sends goes out.",
+  "channels.receive.noBotHelp": "No bot is linked yet, so incoming messages have nowhere to go.",
+  "channels.receive.failed": "Not changed: {reason}",
   "channels.inbound.title": "Webhooks & Test",
   "channels.inbound.endpoints": "Webhook URLs and signatures",
   "channels.inbound.none": "No registered webhooks.",
@@ -455,6 +463,7 @@ export const enPages = {
   "channels.binding.title": "Channel and account links per bot",
   "channels.binding.connector": "Connector",
   "channels.binding.noConnector": "No connected connector",
+  "channels.binding.chooseConnector": "Choose a connector",
   "channels.binding.scope": "Allowed scope",
   "channels.binding.mode.readOnly": "Read only",
   "channels.binding.mode.draftOnly": "Drafts only",
@@ -1042,6 +1051,12 @@ export const enPages = {
   "project.showAria": "Show",
   "project.activeCount": "Active · {count}",
   "project.archivedCount": "Archived · {count}",
+  "project.archivedLoadError": "Couldn't load the archived sessions: {message}",
+  "project.noArchivedSessions":
+    "No archived sessions. Archive one from its menu to tidy the sidebar.",
+  "project.loadMore": "Load more",
+  "project.readOnly": "Read-only",
+  "project.openSession": "Open",
   "project.noActiveSessions":
     "No active sessions. A session is one agent working on one task, in its own worktree and branch.",
   "project.startSession": "Start a session",
@@ -1171,6 +1186,13 @@ export const enPages = {
   "composer.placeholder.running": "Queue a follow-up, or steer the running turn…",
   "composer.boxAria": "Message composer",
   "composer.messageAria": "Message",
+  "composer.followup.insert": "Insert",
+  "composer.followup.send": "Send",
+  "composer.followup.insertAria": "{label} — Insert suggestion into message (Tab)",
+  "composer.followup.sendAria": "{label} — Send suggestion immediately",
+  "composer.followup.cycleAria": "Next suggestion ({current} of {total})",
+  "composer.followup.status":
+    "Suggested message {current} of {total}: {prompt}. Press Tab to insert or Escape to dismiss.",
   "composer.attachImageAria": "Attach image",
   "composer.attachAria": "Attach files",
   "composer.attachTooltip": "Add",
@@ -1186,6 +1208,9 @@ export const enPages = {
   "composer.stopError": "Couldn't stop the turn",
   "composer.archivedProjectReadonly":
     "This project is archived, so its sessions are read-only. Add its folder again to restore it.",
+  "composer.archivedSessionReadonly":
+    "This session is archived and read-only. Unarchive it to continue.",
+  "connection.viewOnlyReadonly": "This connection is view only, so this action is disabled.",
   "composer.voice.unsupported":
     "Dictation isn't available in this browser. Choose a cloud engine in Settings > Voice, or set up Local (Whisper) there.",
   "composer.voice.cancel": "Cancel dictation",
@@ -1487,6 +1512,8 @@ export const enPages = {
   "bots.helpers.providerUnverified":
     "This screen cannot check this provider. The saved setting stays as it is",
   "bots.helpers.accountsFailed": "Could not load your accounts.",
+  "bots.helpers.providersFailed": "Could not load the provider list.",
+  "bots.helpers.providersEmpty": "Loading providers, so helpers cannot be picked yet.",
   "bots.helpers.reset": "Reset",
   "bots.routing.title": "Provider bindings & route steps",
   "bots.routing.loading": "Loading bindings and steps…",
@@ -2736,7 +2763,6 @@ export const enPages = {
   "thread.queue.canceled": "Canceled the queued message.",
   "thread.turn.doneSummary": "Done · {count} tools",
   "thread.turn.stepCount": "{count} steps",
-  "thread.files.bundleTitle": "{count} files created",
   "thread.files.execGuardNote": "Executable files aren't run directly in the app.",
   "thread.files.execBadge": "Executable",
   "thread.files.execAlertTitleDesktop": "This file won't run directly",

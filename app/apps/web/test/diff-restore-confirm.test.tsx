@@ -97,6 +97,7 @@ describe("restoring one file from the diff", () => {
     fireEvent.click(within(second).getByRole("button", { name: "되돌리기" }));
     await waitFor(() => expect(restoreFiles).toHaveBeenCalledTimes(1));
     expect(restoreFiles).toHaveBeenCalledWith("s-two", { index: 0, paths: ["src/kept.ts"] });
+    expect(await screen.findByRole("button", { name: "Commit 안 된 변경" })).toBeTruthy();
   });
 
   it.each([

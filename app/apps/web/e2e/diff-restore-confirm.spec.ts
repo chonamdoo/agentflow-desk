@@ -125,6 +125,9 @@ test("Restore file asks first, keeps the file on No and restores only that file 
     await expect.poll(() => readFileSync(readme, "utf8")).toBe(original);
     expect(restores).toEqual([{ index: 0, paths: ["README.md"] }]);
     expect(existsSync(notes)).toBe(true);
+    await expect(changes.getByRole("button", { name: "Commit 안 된 변경" })).toBeVisible();
+    await expect(changes.getByText("notes.txt").first()).toBeVisible();
+    await expect(changes.getByText("README.md")).toHaveCount(0);
   } finally {
     await server.stop();
   }

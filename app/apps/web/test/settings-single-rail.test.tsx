@@ -1,3 +1,4 @@
+import type { Settings, Snapshot } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
@@ -9,6 +10,7 @@ import {
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NotificationSettings } from "@/components/settings/sections-media";
+import { useSettings } from "@/components/settings/settings-ui";
 import { NotificationsRow } from "@/components/setup/notifications-row";
 import { AppShell } from "@/components/shell/app-shell";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -16,6 +18,7 @@ import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { t } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
+import { snapshotKey } from "@/lib/queries";
 import { SettingsPage } from "@/routes/settings";
 import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
@@ -279,5 +282,117 @@ describe("notification settings patch and permission persistence", () => {
       expect(updateSpy).toHaveBeenCalledWith({ notifications: { browser: true } }),
     );
     expect(await screen.findByText("Allowed")).toBeTruthy();
+  });
+});
+
+function SettingsProbe({
+  onReady,
+}: {
+  onReady: (update: ReturnType<typeof useSettings>["update"]) => void;
+}) {
+  const { update } = useSettings();
+  onReady(update);
+  return null;
+}
+
+describe("useSettings mutation sequence", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("ignores a late settings response from an unmounted caller on the same QueryClient", async () => {
+    const client = createMockClient();
+    const baseSnap = await client.getSnapshot();
+    const koSettings: Settings = {
+      ...baseSnap.settings,
+      appearance: { ...baseSnap.settings.appearance, language: "ko" },
+    };
+    const enSettings: Settings = {
+      ...baseSnap.settings,
+      appearance: { ...baseSnap.settings.appearance, language: "en" },
+    };
+    let currentSettings: Settings = baseSnap.settings;
+    vi.spyOn(client, "getSnapshot").mockImplementation(async () => ({
+      ...baseSnap,
+      settings: currentSettings,
+    }));
+    let releaseFirst: (value: Settings) => void = () => {};
+    let callCount = 0;
+    vi.spyOn(client, "updateSettings").mockImplementation((patch) => {
+      callCount += 1;
+      if (callCount === 1 && patch.appearance?.language === "ko") {
+        return new Promise<Settings>((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      currentSettings = enSettings;
+      return Promise.resolve(enSettings);
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const setQueryDataSpy = vi.spyOn(queryClient, "setQueryData");
+    queryClient.setQueryData<Snapshot>(snapshotKey, baseSnap);
+
+    let firstUpdate: ReturnType<typeof useSettings>["update"] = () => {};
+    const first = render(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <SettingsProbe
+            onReady={(fn) => {
+              firstUpdate = fn;
+            }}
+          />
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+    act(() => {
+      firstUpdate({ appearance: { language: "ko" } });
+    });
+    await waitFor(() => expect(callCount).toBe(1));
+    first.unmount();
+
+    let secondUpdate: ReturnType<typeof useSettings>["update"] = () => {};
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <SettingsProbe
+            onReady={(fn) => {
+              secondUpdate = fn;
+            }}
+          />
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+    act(() => {
+      secondUpdate({ appearance: { language: "en" } });
+    });
+    await waitFor(() => {
+      expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.settings.appearance.language).toBe(
+        "en",
+      );
+    });
+
+    setQueryDataSpy.mockClear();
+    await act(async () => {
+      releaseFirst(koSettings);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.settings.appearance.language).toBe(
+      "en",
+    );
+    expect(
+      setQueryDataSpy.mock.calls.some((args) => {
+        if (JSON.stringify(args[0]) !== JSON.stringify(snapshotKey)) return false;
+        const updater = args[1];
+        if (typeof updater !== "function") return false;
+        const next = (updater as (prev: unknown) => unknown)({
+          ...baseSnap,
+          settings: enSettings,
+        }) as Snapshot | undefined;
+        return next?.settings.appearance.language === "ko";
+      }),
+    ).toBe(false);
   });
 });
