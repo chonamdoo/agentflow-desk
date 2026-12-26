@@ -15,7 +15,7 @@ use af_desk_db::rooms::attach_room_workspace_fields;
 use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
 use af_desk_db::write_bots::{
     AppendMemoryNoteInput, ApproveMemoryProposalInput, ConsumeBotApprovalInput, PinBotSkillInput,
-    ProposeBotToolInput, ProposeMemoryNoteInput, RecordToolReceiptInput, UpdateMemoryNoteInput,
+    ProposeBotToolInput, ProposeMemoryNoteInput, RecordToolReceiptInput, UpdateMemoryNotePatch,
     compute_bot_page_hashes_from_stored_bundle, legacy_bot_page_metadata_sha256,
     validate_stored_bot_page_bundle_for_legacy_upgrade,
 };
@@ -5520,6 +5520,18 @@ fn check_capability_change_access(
     )))
 }
 
+fn memory_patch_field<'v, 'k, T>(
+    body: &'v Value,
+    key: &'k str,
+    read: impl FnOnce(&'v Value) -> Option<T>,
+) -> Result<Option<Option<T>>, &'k str> {
+    match body.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(value) => read(value).map(|read| Some(Some(read))).ok_or(key),
+    }
+}
+
 async fn handle_bot_subroute(
     method: &Method,
     bot_id: String,
@@ -7114,32 +7126,40 @@ async fn handle_bot_subroute(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let pinned = body.get("pinned").and_then(Value::as_bool).unwrap_or(false);
-                let priority = body.get("priority").and_then(Value::as_i64).unwrap_or(0);
-                let expires_at = body.get("expiresAt").and_then(Value::as_i64);
-                let source_ref = body
-                    .get("sourceRef")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                let scope_ref = body
-                    .get("scopeRef")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
+                let fields = (|| {
+                    Ok::<_, &str>((
+                        memory_patch_field(&body, "pinned", Value::as_bool)?,
+                        memory_patch_field(&body, "priority", Value::as_i64)?,
+                        memory_patch_field(&body, "expiresAt", Value::as_i64)?,
+                        memory_patch_field(&body, "sourceRef", Value::as_str)?,
+                        memory_patch_field(&body, "scopeRef", Value::as_str)?,
+                    ))
+                })();
+                let (pinned, priority, expires_at, source_ref, scope_ref) = match fields {
+                    Ok(fields) => fields,
+                    Err(key) => {
+                        return Some(ctx.err(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            &format!("{key} has the wrong type"),
+                        ));
+                    }
+                };
+                let source_ref = source_ref.map(|v| v.map(ToString::to_string));
+                let scope_ref = scope_ref.map(|v| v.map(ToString::to_string));
                 let res = run_db(ctx.db, move |db| {
-                    db.update_bot_memory_note_with_source(
-                        UpdateMemoryNoteInput {
-                            bot_id: &bot_id,
-                            note_id: &nid,
-                            expected_rev,
-                            title: &title,
-                            body: &note_body,
-                            pinned,
-                            priority,
-                            expires_at,
-                            scope_ref: scope_ref.as_deref(),
-                        },
-                        source_ref.as_deref(),
-                    )
+                    db.patch_bot_memory_note(UpdateMemoryNotePatch {
+                        bot_id: &bot_id,
+                        note_id: &nid,
+                        expected_rev,
+                        title: &title,
+                        body: &note_body,
+                        pinned: pinned.map(Option::unwrap_or_default),
+                        priority: priority.map(Option::unwrap_or_default),
+                        expires_at,
+                        source_ref: source_ref.as_ref().map(Option::as_deref),
+                        scope_ref: scope_ref.as_ref().map(Option::as_deref),
+                    })
                 })
                 .await;
                 return Some(match res {
