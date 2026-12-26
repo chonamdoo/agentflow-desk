@@ -531,23 +531,54 @@ struct HomeIdleHero: View {
 struct HomeUserBubble: View {
     @Environment(\.colorScheme) private var colorScheme
     let text: String
+    var turnState: SessionMessageTurnState = .sent
+    var caption: String? = nil
+    var restorableUnsentText: String? = nil
+    var onRestoreUnsent: ((String) -> Void)? = nil
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+        let isQueued = turnState == .queued
+        let isCancelled = turnState == .cancelled
+        let isMuted = isQueued || isCancelled
 
         HStack {
             Spacer(minLength: AgentFlowSpace.u8)
-            Text(verbatim: text)
-                .font(AgentFlowFont.body)
-                .lineSpacing(4)
-                .foregroundStyle(palette.fg)
-                .textSelection(.enabled)
-                .padding(.horizontal, AgentFlowSpace.u3_5)
-                .padding(.vertical, AgentFlowSpace.u2_5)
-                .background(shape.fill(palette.s2))
-                .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.xl, color: palette.hl))
-                .overlay(shape.strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
+            VStack(alignment: .trailing, spacing: AgentFlowSpace.u1) {
+                Text(verbatim: text)
+                    .font(AgentFlowFont.body)
+                    .lineSpacing(4)
+                    .foregroundStyle(isMuted ? palette.fg2 : palette.fg)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, AgentFlowSpace.u3_5)
+                    .padding(.vertical, AgentFlowSpace.u2_5)
+                    .background(shape.fill(isMuted ? palette.s1 : palette.s2))
+                    .overlay {
+                        if !isMuted {
+                            TopHighlightOverlay(cornerRadius: AgentFlowRadius.xl, color: palette.hl)
+                        }
+                    }
+                    .overlay(shape.strokeBorder(isMuted ? palette.line : palette.line2, lineWidth: AgentFlowBorder.hairline))
+                if let caption {
+                    Text(caption)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .multilineTextAlignment(.trailing)
+                        .accessibilityIdentifier(
+                            isQueued ? "home-msg-queued-caption" : "home-msg-cancelled-caption"
+                        )
+                }
+                if isCancelled,
+                   let onRestoreUnsent,
+                   let restorableUnsentText {
+                    Button("입력창에 넣기") {
+                        onRestoreUnsent(restorableUnsentText)
+                    }
+                    .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
+                    .accessibilityIdentifier("home-msg-restore-button")
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
     }

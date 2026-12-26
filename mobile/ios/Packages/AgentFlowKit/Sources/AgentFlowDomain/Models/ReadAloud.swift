@@ -17,7 +17,7 @@ public struct SpokenAnswer: Sendable, Equatable {
     }
 
     public static func all(in messages: [ProjectSessionMessage]) -> [SpokenAnswer] {
-        messages.filter { $0.role == .assistant && !$0.isError }
+        messages.filter { $0.role == .assistant && !$0.isError && $0.turnState.isSent }
             .map { SpokenAnswer(id: $0.id, markdown: $0.content) }
     }
 }

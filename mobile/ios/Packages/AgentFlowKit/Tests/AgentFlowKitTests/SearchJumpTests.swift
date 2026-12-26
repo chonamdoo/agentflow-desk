@@ -381,6 +381,38 @@ final class SearchJumpTests: XCTestCase {
         XCTAssertTrue(result.detail.hasResolvedCardState)
     }
 
+    func testFocusedTurnsPreserveQueuedAndCancelledStatesOutsideLatestWindow() async throws {
+        let desk = try await ScreenActionDesk(scope: .readonly)
+        let body = """
+        {"session":{"id":"s","projectId":"p","title":"회의","status":"running","role":"pm","provider":"unheard-of"},
+         "turns":[
+           {"id":"t120","status":"queued","kind":"messages"},
+           {"id":"t119","status":"completed","kind":"messages"}
+         ],
+         "items":[\(latest().joined(separator: ","))],
+         "focused":{
+           "turns":[
+             {"id":"t3","status":"cancelled","kind":"messages"},
+             {"id":"t4","status":"queued","kind":"messages"},
+             {"id":"t119","status":"queued","kind":"messages"}
+           ],
+           "items":[\(item("m-3", 3)),\(item("m-4", 4))]
+         },
+         "hasMoreTurns":true,"earlierTurns":12}
+        """
+        desk.server.reply(window, body)
+        let result = try await desk.repository.workspace(for: desk.profile).sessionWindow(sessionId: "s", itemId: "m-3")
+        let focusedCancelled = try XCTUnwrap(result.detail.messages.first(where: { $0.id == "m-3" }))
+        let focusedQueued = try XCTUnwrap(result.detail.messages.first(where: { $0.id == "m-4" }))
+        let latestQueued = try XCTUnwrap(result.detail.messages.first(where: { $0.id == "m-120" }))
+        let latestOverridden = try XCTUnwrap(result.detail.messages.first(where: { $0.id == "m-119" }))
+        XCTAssertEqual(focusedCancelled.turnState, .cancelled)
+        XCTAssertEqual(focusedQueued.turnState, .queued)
+        XCTAssertEqual(latestQueued.turnState, .queued)
+        XCTAssertEqual(latestOverridden.turnState, .sent)
+        XCTAssertEqual(result.anchor, .message("m-3"))
+    }
+
     func testQuoteSearchSheetIgnoresInheritedSearchHitHostAndCallsOpen() async throws {
         let desk = try await ScreenActionDesk()
         desk.server.reply(search, #"{"hits":[{"sessionId":"s","itemId":"m-3","snippet":"찾은 글"}],"nextCursor":null}"#)
