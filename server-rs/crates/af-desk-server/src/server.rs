@@ -780,8 +780,13 @@ impl ServerState {
         session.server_token = Some(auth.token.clone());
         session.active_account_turns = Arc::clone(&active_account_turns);
         session.logging_out_accounts = Arc::clone(&logging_out_accounts);
+        let work_board_epoch = match &db {
+            Some(db) if config.legacy_upstream.is_none() => db.advance_work_board_epoch()?,
+            _ => 0,
+        };
         let batch3_state = Arc::new(Batch3State {
             personal_workflow_server,
+            work_board_epoch,
             auth_checks: Arc::clone(&auth_checks),
             usage_cache: Arc::clone(&usage_cache),
             ..Batch3State::assemble(Arc::new(session))

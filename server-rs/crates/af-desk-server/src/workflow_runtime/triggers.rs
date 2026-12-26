@@ -376,20 +376,21 @@ pub async fn replay_workflow_events_from_cursor(
 ) -> Result<Vec<String>, DbError> {
     let since_seq = cursors.last_event_seq;
     let db_load = Arc::clone(db);
-    let events = run_db(&db_load, move |d| {
+    let (max_scanned_seq, events) = run_db(&db_load, move |d| {
         d.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT seq, type, payload, ts \
-                 FROM events \
-                 WHERE seq > ?1 \
-                 ORDER BY seq ASC LIMIT 200",
-            )?;
-            let rows = stmt
-                .query_map([since_seq], |r| {
+            let (mut records, timestamps) = {
+                let mut stmt = conn.prepare(
+                    "SELECT seq, session_id, type, payload, ts \
+                     FROM events \
+                     WHERE seq > ?1 \
+                     ORDER BY seq ASC LIMIT 200",
+                )?;
+                let rows = stmt.query_map([since_seq], |r| {
                     let seq: i64 = r.get(0)?;
-                    let event_type: String = r.get(1)?;
-                    let raw_payload: String = r.get(2)?;
-                    let ts: i64 = match r.get_ref(3)? {
+                    let session_id: Option<String> = r.get(1)?;
+                    let event_type: String = r.get(2)?;
+                    let raw_payload: String = r.get(3)?;
+                    let ts: i64 = match r.get_ref(4)? {
                         af_desk_db::rusqlite::types::ValueRef::Integer(n) => n,
                         af_desk_db::rusqlite::types::ValueRef::Text(bytes) => {
                             let s = std::str::from_utf8(bytes).unwrap_or("");
@@ -406,10 +407,38 @@ pub async fn replay_workflow_events_from_cursor(
                     };
                     let payload: Value =
                         serde_json::from_str(&raw_payload).unwrap_or_else(|_| json!({}));
-                    Ok((seq, event_type, payload, ts))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
+                    Ok((
+                        af_desk_db::models::EventRecord {
+                            seq,
+                            session_id,
+                            event_type,
+                            payload,
+                            ts: String::new(),
+                        },
+                        ts,
+                    ))
+                })?;
+                let mut recs = Vec::new();
+                let mut ts_list = Vec::new();
+                for row in rows {
+                    let (rec, ts) = row?;
+                    recs.push(rec);
+                    ts_list.push(ts);
+                }
+                (recs, ts_list)
+            };
+            let max_seq = records.last().map(|ev| ev.seq).unwrap_or(since_seq);
+            let keep =
+                af_desk_db::write_realtime::hydrate_event_payloads_on_conn(conn, &mut records)?;
+            let hydrated = records
+                .into_iter()
+                .zip(timestamps)
+                .zip(keep)
+                .filter_map(|((ev, ts), retained)| {
+                    retained.then_some((ev.seq, ev.event_type, ev.payload, ts))
+                })
+                .collect::<Vec<_>>();
+            Ok((max_seq, hydrated))
         })
     })
     .await?;
@@ -440,6 +469,9 @@ pub async fn replay_workflow_events_from_cursor(
         )
         .await?;
         started.append(&mut runs);
+    }
+    if max_scanned_seq > cursors.last_event_seq {
+        cursors.last_event_seq = max_scanned_seq;
     }
     Ok(started)
 }

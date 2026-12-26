@@ -40,7 +40,7 @@ use crate::provider_secrets_store::{
 };
 pub use crate::provider_secrets_store::{has_configured_secret, read_secrets_map};
 pub use crate::providers::drivers::isolated_bin_dir_from_env;
-use crate::providers::{ProfileDirEnv, QuotaRefreshPolicy, SupportedProvider};
+use crate::providers::{QuotaRefreshPolicy, SupportedProvider};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
@@ -1570,7 +1570,8 @@ pub async fn handle(
                             let acc_id = acc["id"].as_str().unwrap_or("").to_string();
                             let kind = acc["providerKind"].as_str().unwrap_or("");
                             if rebind
-                                && SupportedProvider::from_id(kind) == Ok(SupportedProvider::Claude)
+                                && let Ok(provider) = SupportedProvider::from_id(kind)
+                                && provider.resets_bound_identity_on_rebind()
                                 && crate::oncall_repro::is_owner_approval_actor(ctx.actor)
                             {
                                 let rebind_id = acc_id.clone();
@@ -1582,12 +1583,11 @@ pub async fn handle(
                                     Ok(g) => g,
                                     Err(err) => return Some(db_error_response(err, &b1)),
                                 };
-                                let _ =
-                                    crate::providers::claude_auth::reset_claude_bound_identity_for_rebind(
-                                        ctx.data_dir,
-                                        &acc_id,
-                                        Some(db_gen),
-                                    );
+                                provider.reset_bound_identity_for_rebind(
+                                    ctx.data_dir,
+                                    &acc_id,
+                                    db_gen,
+                                );
                                 ctx.state.auth_checks.invalidate_account(&acc_id, db_gen);
                                 ctx.state.usage_cache.invalidate_account(&acc_id);
                                 clear_probe_bound_identity(ctx.data_dir, &acc_id, db_gen);
@@ -1690,6 +1690,9 @@ pub async fn handle(
                     "chatTurnAllowed": chat_turn_allowed,
                     "supportsChatTurns": spec.supports_chat_turns,
                     "readOnlySupported": read_only_ok,
+                    "accountCapabilities": crate::providers::account_capabilities_for_provider_id(
+                        spec.id,
+                    ),
                     "auth": {
                         "allowsCliLogin": spec.auth.allows_cli_login,
                         "allowsApiKey": spec.auth.allows_api_key,
@@ -1773,6 +1776,9 @@ pub async fn handle(
                     "disabled": is_disabled,
                     "contractRegistered": contract.is_some(),
                     "contractClass": contract_class,
+                    "accountCapabilities": crate::providers::account_capabilities_for_provider_id(
+                        id,
+                    ),
                 })
             })
             .collect();
@@ -3150,10 +3156,13 @@ async fn probe_subscription_cli_account(
         .get("authGeneration")
         .and_then(Value::as_i64)
         .unwrap_or(1);
-    let profile_dir = ensure_isolated_profile_dir(data_dir, account)
-        .ok()
-        .flatten();
-    if provider.multi_account_capabilities().identity_verification {
+    let profile_dir = match ensure_isolated_profile_dir(data_dir, account) {
+        Ok(dir) => dir,
+        Err(ProfileDirError::Invalid(m) | ProfileDirError::Io(m)) => {
+            return AccountProbeSnapshot::error(redact_sensitive_text(&m));
+        }
+    };
+    if provider.account_capabilities().identity_verification {
         let probe_ctx = crate::providers::AccountIdentityProbeContext {
             data_dir,
             account_id,
@@ -3163,6 +3172,9 @@ async fn probe_subscription_cli_account(
             probe_env: env,
         };
         let outcome = provider.probe_account_identity(&probe_ctx).await;
+        if let Some(snapshot) = outcome.snapshot {
+            return snapshot;
+        }
         let auth_state = match outcome.verification_state {
             crate::account_auth_runtime::AccountVerificationState::Verified => "ready",
             crate::account_auth_runtime::AccountVerificationState::NeedsLogin => "needs_login",
@@ -3256,38 +3268,6 @@ async fn probe_subscription_cli_account(
                 ..AccountProbeSnapshot::default()
             }
         }
-        SupportedProvider::Claude => {
-            let res = crate::providers::claude_auth::probe_claude_subscription_account(
-                account, data_dir, env,
-            )
-            .await;
-            let mut snap = res.snapshot;
-            snap.verification_state = Some(res.record.verification_state.as_str().to_string());
-            snap.isolation_status = Some(res.record.isolation_status.as_str().to_string());
-            snap.identity_source = Some(match res.record.identity_source {
-                crate::providers::claude_auth::ClaudeIdentitySource::CliStatus => {
-                    "official_cli".to_string()
-                }
-                crate::providers::claude_auth::ClaudeIdentitySource::None => "none".to_string(),
-            });
-            snap.identity_subject = res
-                .record
-                .identity_subject_hash
-                .clone()
-                .or_else(|| snap.account_email.clone());
-            snap.identity_org = res.record.identity_org_id.clone();
-            snap.failure_class = res.record.failure_class.map(|c| c.as_str().to_string());
-            if res.record.auth_generation > 0 {
-                snap.auth_generation = Some(res.record.auth_generation as i64);
-            }
-            snap
-        }
-        SupportedProvider::Codex => {
-            probe_codex_subscription_cli_account(account, data_dir, env, None, false)
-                .await
-                .snapshot
-        }
-        #[cfg(feature = "synthetic-provider")]
         _ => AccountProbeSnapshot {
             auth_state: "unknown".to_string(),
             last_checked_at: now_iso(),
@@ -4019,6 +3999,9 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
     json!({
         "id": account_id,
         "account": account,
+        "accountCapabilities": crate::providers::account_capabilities_for_provider_id(
+            provider_kind,
+        ),
         "status": {
             "accountId": account_id,
             "authState": auth_state,
@@ -4056,6 +4039,25 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
     })
 }
 
+fn account_capabilities_by_provider_map() -> serde_json::Map<String, Value> {
+    let mut map = serde_json::Map::new();
+    for provider in SupportedProvider::ALL {
+        let caps = provider.account_capabilities();
+        if let Ok(encoded) = serde_json::to_value(caps) {
+            map.insert(provider.id().to_string(), encoded);
+        }
+    }
+    for id in KNOWN_PROVIDER_IDS {
+        if !map.contains_key(*id)
+            && let Ok(encoded) =
+                serde_json::to_value(crate::providers::account_capabilities_for_provider_id(id))
+        {
+            map.insert((*id).to_string(), encoded);
+        }
+    }
+    map
+}
+
 fn build_provider_accounts_list_response(
     accounts: Vec<Value>,
     status_ctx: &AccountStatusContext,
@@ -4066,6 +4068,7 @@ fn build_provider_accounts_list_response(
         .collect();
     json!({
         "accounts": wrapped,
+        "accountCapabilitiesByProvider": account_capabilities_by_provider_map(),
         "hostKind": detect_current_host_kind(),
         "isBOff": false,
     })
@@ -4882,107 +4885,15 @@ fn build_login_command_payload(
     data_dir: &Path,
     validated_profile_dir: Option<&Path>,
 ) -> Option<Value> {
-    let provider = SupportedProvider::from_id(provider_kind).ok()?;
-    let desc = provider.descriptor();
-    let login_command = desc.setup.sign_in_command()?;
-    let mut argv = Vec::with_capacity(1 + desc.setup.login_args.len());
-    argv.push(desc.binary_name);
-    argv.extend_from_slice(desc.setup.login_args);
-
-    match desc.account_env.profile_dir {
-        ProfileDirEnv::AgyHome => {
-            if let Some(pdir) = validated_profile_dir {
-                let dir = pdir.display().to_string();
-                let env_key = desc.account_env.profile_dir.env_var_name();
-                let env = crate::agy_account::isolated_profile_env(pdir);
-                let args = crate::agy_account::isolated_acp_args(pdir)?;
-                argv.extend(args.iter().map(String::as_str));
-                let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
-                let assignments = env
-                    .iter()
-                    .map(|(key, value)| format!("{key}={}", quote(value)))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let command = format!(
-                    "{} {} {} {} {} {}",
-                    assignments,
-                    login_command,
-                    args[0],
-                    quote(&args[1]),
-                    args[2],
-                    args[3]
-                );
-                return Some(json!({
-                    "accountId": account_id,
-                    "command": command,
-                    "argv": argv,
-                    "envKeys": [env_key],
-                    "env": env,
-                    "cwd": dir,
-                    "profileDir": dir,
-                }));
-            }
-            let home_dir = resolve_user_home_dir(data_dir);
-            let env_agy_home = std::env::var("AGY_HOME").ok();
-            let resolved =
-                resolve_agy_account_env(data_dir, &home_dir, env_agy_home.as_deref(), None);
-            Some(json!({
-                "accountId": account_id,
-                "command": login_command,
-                "argv": argv,
-                "envKeys": [desc.account_env.profile_dir.env_var_name()],
-                "env": resolved.env,
-                "cwd": resolved.agy_home,
-                "profileDir": resolved.agy_home,
-            }))
-        }
-        ProfileDirEnv::ClaudeConfigDir => {
-            let home_dir = resolve_user_home_dir(data_dir);
-            crate::providers::claude_auth::build_claude_login_command_payload(
-                account_id,
-                validated_profile_dir,
-                &home_dir,
-            )
-        }
-        _ => {
-            let env_key = desc.account_env.profile_dir.env_var_name();
-            let mut env = BTreeMap::new();
-            let mut env_keys = Vec::new();
-            let (dir, command) = if let Some(pdir) = validated_profile_dir {
-                let s = pdir.display().to_string();
-                env.insert(env_key.to_string(), s.clone());
-                env_keys.push(env_key.to_string());
-                let cmd = if desc.account_env.profile_dir == ProfileDirEnv::CodexHome {
-                    crate::providers::codex_auth::format_codex_isolated_login_command(
-                        pdir,
-                        login_command,
-                    )
-                } else {
-                    login_command.to_string()
-                };
-                (s, cmd)
-            } else {
-                (
-                    resolve_user_home_dir(data_dir).display().to_string(),
-                    login_command.to_string(),
-                )
-            };
-            Some(json!({
-                "accountId": account_id,
-                "command": command,
-                "argv": argv,
-                "envKeys": env_keys,
-                "env": env,
-                "cwd": dir,
-                "profileDir": dir,
-            }))
-        }
-    }
+    SupportedProvider::from_id(provider_kind)
+        .ok()?
+        .login_command_payload(account_id, data_dir, validated_profile_dir)
 }
 
 fn build_login_spec_from_payload(
     provider: SupportedProvider,
     payload: &Value,
+    data_dir: &Path,
     rebind: bool,
     actor: &str,
 ) -> Option<crate::provider_login_sessions::ProviderLoginSpec> {
@@ -5013,10 +4924,16 @@ fn build_login_spec_from_payload(
                 .collect()
         })
         .unwrap_or_default();
-    let cwd = payload
+    let mut cwd = payload
         .get("cwd")
         .and_then(Value::as_str)
         .map(PathBuf::from)?;
+    if !cwd.is_dir() {
+        let fallback_home = resolve_user_home_dir(data_dir);
+        if fallback_home.is_dir() {
+            cwd = fallback_home;
+        }
+    }
     let interaction = if actor.starts_with("ssh_attach:") {
         af_protocol::provider_login::ProviderLoginInteraction::HostTerminal
     } else {
@@ -5024,7 +4941,7 @@ fn build_login_spec_from_payload(
     };
     Some(crate::provider_login_sessions::ProviderLoginSpec {
         provider_id: provider.id().to_string(),
-        official_login_enabled: provider.multi_account_capabilities().official_login,
+        official_login_enabled: provider.account_capabilities().official_login,
         binary_name,
         login_args,
         env,
@@ -5137,7 +5054,18 @@ async fn handle_provider_login_session(
                         .status_and_code();
                 return json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp);
             };
-            if !provider.multi_account_capabilities().official_login {
+            if !provider.account_capabilities().official_login {
+                let (status, code, msg) =
+                    crate::provider_login_sessions::ProviderLoginError::Unsupported
+                        .status_and_code();
+                return json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp);
+            }
+            if account_opt
+                .as_ref()
+                .and_then(|acc| acc.get("profileIsolation").and_then(Value::as_str))
+                == Some("isolated_dir")
+                && !provider.account_capabilities().isolated_multi_profile
+            {
                 let (status, code, msg) =
                     crate::provider_login_sessions::ProviderLoginError::Unsupported
                         .status_and_code();
@@ -5165,6 +5093,7 @@ async fn handle_provider_login_session(
             let Some(spec) = build_login_spec_from_payload(
                 provider,
                 &payload,
+                ctx.data_dir,
                 rebind.unwrap_or(false),
                 ctx.actor,
             ) else {
@@ -5198,6 +5127,11 @@ async fn handle_provider_login_session(
                             })?;
                             bump_state.auth_checks.invalidate_account(&bump_id, bumped);
                             bump_state.usage_cache.invalidate_account(&bump_id);
+                            provider.reset_bound_identity_for_rebind(
+                                &bump_data_dir,
+                                &bump_id,
+                                bumped,
+                            );
                             clear_probe_bound_identity(&bump_data_dir, &bump_id, bumped);
                             Ok(bumped.max(0) as u64)
                         })
@@ -6925,17 +6859,75 @@ exit 1
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&db_path, Some(&migrations_dir)).expect("open db"),
         );
-        let state = std::sync::Arc::new(crate::batch2_state::Batch2State::default());
+        struct FakeLoginRunner;
+
+        impl crate::provider_login_sessions::ProviderLoginRunner for FakeLoginRunner {
+            fn spawn_login(
+                &self,
+                ctx: &crate::provider_login_sessions::ProviderLoginStartContext,
+            ) -> Result<
+                crate::provider_login_sessions::ProviderLoginSpawned,
+                crate::provider_login_sessions::ProviderLoginError,
+            > {
+                if !ctx.spec.official_login_enabled {
+                    return Err(crate::provider_login_sessions::ProviderLoginError::Unsupported);
+                }
+                Ok(crate::provider_login_sessions::ProviderLoginSpawned {
+                    interaction: ctx.spec.interaction,
+                    verification_state:
+                        af_protocol::provider_login::ProviderLoginVerificationState::NeedsLogin,
+                    device_user_code: None,
+                    pgid: None,
+                    child: None,
+                })
+            }
+
+            fn verify_after_exit(
+                &self,
+                _ctx: &crate::provider_login_sessions::ProviderLoginStartContext,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = crate::provider_login_sessions::ProviderLoginVerificationResult,
+                        > + Send
+                        + '_,
+                >,
+            >{
+                Box::pin(async {
+                    crate::provider_login_sessions::ProviderLoginVerificationResult {
+                        verified: false,
+                        verification_state:
+                            af_protocol::provider_login::ProviderLoginVerificationState::Unverified,
+                        reason_code: Some("verification_required".to_owned()),
+                        message: None,
+                    }
+                })
+            }
+        }
+
+        let state = std::sync::Arc::new(
+            crate::batch2_state::Batch2State::default().with_provider_login_sessions(
+                std::sync::Arc::new(
+                    crate::provider_login_sessions::ProviderLoginSessionManager::new(
+                        std::sync::Arc::new(FakeLoginRunner),
+                        std::time::Duration::from_secs(60),
+                        std::time::Duration::from_millis(200),
+                        1_000,
+                    ),
+                ),
+            ),
+        );
         let host_state =
             crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
         let ingress = crate::auth::IngressMode::Local;
 
-        let call = |actor: &'static str, body: &'static [u8], account_id: &'static str| {
+        let call = |actor: &'static str, body: &[u8], account_id: &'static str| {
             let db = std::sync::Arc::clone(&db);
             let state = std::sync::Arc::clone(&state);
             let dir = dir.clone();
             let host_state = &host_state;
             let ingress = &ingress;
+            let body = body.to_vec();
             async move {
                 let ctx = crate::routes_batch2::Batch2Context {
                     db: &db,
@@ -6961,7 +6953,7 @@ exit 1
                     skip_csp: true,
                     raw_query: None,
                     content_type: Some("application/json"),
-                    body,
+                    body: &body,
                 };
                 let path = format!("/provider-accounts/{account_id}/login-command");
                 super::handle(&http::Method::POST, &path, &ctx)
@@ -7044,13 +7036,31 @@ exit 1
             legacy_alias,
         )
         .await;
-        assert_eq!(start_resp.status(), http::StatusCode::CONFLICT);
+        assert_eq!(start_resp.status(), http::StatusCode::OK);
         let start_bytes = http_body_util::BodyExt::collect(start_resp.into_body())
             .await
             .expect("body")
             .to_bytes();
         let start_json: serde_json::Value = serde_json::from_slice(&start_bytes).expect("json");
-        assert_eq!(start_json["error"]["code"], "login_unsupported");
+        let attempt_id = start_json["attemptId"].as_str().expect("attemptId");
+        assert_eq!(start_json["accountId"], legacy_alias);
+        assert_eq!(start_json["state"], "awaiting_user");
+
+        let status_hit_body = serde_json::to_vec(&serde_json::json!({
+            "action": "status",
+            "attemptId": attempt_id,
+        }))
+        .expect("encode");
+        let status_hit = call("desktop_owner:local-human", &status_hit_body, legacy_alias).await;
+        assert_eq!(status_hit.status(), http::StatusCode::OK);
+
+        let cancel_hit_body = serde_json::to_vec(&serde_json::json!({
+            "action": "cancel",
+            "attemptId": attempt_id,
+        }))
+        .expect("encode");
+        let cancel_hit = call("desktop_owner:local-human", &cancel_hit_body, legacy_alias).await;
+        assert_eq!(cancel_hit.status(), http::StatusCode::OK);
 
         let status_resp = call(
             "desktop_owner:local-human",
@@ -7102,6 +7112,24 @@ exit 1
             .max(0) as u64;
         assert_eq!(gen_reader(), Some(bumped));
         assert!(bumped > initial_gen);
+
+        let missing_cwd = dir.join("does-not-exist-profile-home");
+        let fallback_payload = serde_json::json!({
+            "argv": ["cli", "login"],
+            "env": {},
+            "cwd": missing_cwd.display().to_string(),
+            "profileDir": missing_cwd.display().to_string(),
+        });
+        let spec = super::build_login_spec_from_payload(
+            crate::providers::SupportedProvider::ALL[0],
+            &fallback_payload,
+            &dir,
+            false,
+            "desktop_owner:local-human",
+        )
+        .expect("login spec");
+        assert_eq!(spec.cwd, super::resolve_user_home_dir(&dir));
+        assert_ne!(spec.cwd, missing_cwd);
 
         let _ = db.close();
         let _ = std::fs::remove_dir_all(&dir);

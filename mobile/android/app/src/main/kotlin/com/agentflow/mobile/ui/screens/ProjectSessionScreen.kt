@@ -78,6 +78,7 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.core.model.SessionMessageTurnState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.appendQuotedReply
 import com.agentflow.mobile.core.model.formatReplyQuote
@@ -438,8 +439,15 @@ fun ProjectSessionScreen(
                 val showSideChatEntry = sideChatAvailable && session?.isArchived != true && session?.isSideChat != true
                 val sideChatAllowedNow = canSendRole && providerSupportsReadOnly
                 SessionMessageRow(
-                    state.messages[index],
-                    onChoiceSubmit = if (canSendRole && index == state.messages.lastIndex && state.canSubmitChoice) onChoiceSelected else null,
+                    message = state.messages[index],
+                    onChoiceSubmit = if (canSendRole && index == state.lastSentMessageIndex && state.canSubmitChoice) onChoiceSelected else null,
+                    isSessionActive = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank(),
+                    onRestoreUnsent = if (canSendRole && session?.isArchived != true) { text ->
+                        val nextInput = appendUnsentTextToDraft(state.inputText, text)
+                        onEditInput(nextInput)
+                    } else {
+                        null
+                    },
                     onFollowUpQuote = if (canSendRole && session?.isArchived != true && !effectiveOffline) {
                         { replyText ->
                             onEditInput(appendQuotedReply(state.inputText, replyText))
@@ -811,7 +819,8 @@ fun ProjectSessionScreen(
                 val showSideChatEntry = sideChatAvailable && session?.isArchived != true && session?.isSideChat != true
                 val sideChatAllowed = canSendRole && providerSupportsReadOnly
                 val sideChatSubtitle = when {
-                    !canSendRole -> "보기만 권한에서는 잠깐 물어보기를 쓸 수 없어요."
+                    lockReason == ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 잠깐 물어보기를 쓸 수 없어요."
+                    lockReason != null -> projectSessionLockNoticeText(lockReason)
                     !providerSupportsReadOnly -> "이 AI는 읽기 전용 모드를 지원하지 않아 잠깐 물어보기를 쓸 수 없어요."
                     else -> "원래 대화를 멈추지 않고 읽기 전용으로 따로 물어봅니다"
                 }
@@ -867,10 +876,22 @@ fun ProjectSessionScreen(
     }
 }
 
+internal fun appendUnsentTextToDraft(existingDraft: String, unsentText: String): String {
+    val trimmedUnsent = unsentText.trim()
+    if (trimmedUnsent.isEmpty()) return existingDraft
+    return if (existingDraft.isBlank()) {
+        trimmedUnsent
+    } else {
+        "${existingDraft.trimEnd()}\n$trimmedUnsent"
+    }
+}
+
 @Composable
 internal fun SessionMessageRow(
     message: ProjectSessionMessage,
     onChoiceSubmit: ((String) -> Unit)?,
+    isSessionActive: Boolean = false,
+    onRestoreUnsent: ((String) -> Unit)? = null,
     onFollowUpQuote: ((String) -> Unit)? = null,
     onSideChatQuote: ((String) -> Unit)? = null,
 ) {
@@ -878,22 +899,52 @@ internal fun SessionMessageRow(
     when {
         message.role == BotChatRole.USER -> {
             val bubbleShape = RoundedCornerShape(AgentFlowRadius.xl)
-            Row(
+            val isQueued = message.turnState == SessionMessageTurnState.QUEUED
+            val isCancelled = message.turnState == SessionMessageTurnState.CANCELLED
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
                 Box(
                     modifier = Modifier
                         .widthIn(max = AgentFlowComponentSize.composerPanel)
                         .clip(bubbleShape)
-                        .background(tokens.s2, bubbleShape)
+                        .background(if (isQueued || isCancelled) tokens.s1 else tokens.s2, bubbleShape)
                         .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
                 ) {
                     SelectionContainer {
                         Text(
                             text = message.content,
                             style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.fg,
+                            color = if (isQueued || isCancelled) tokens.fg2 else tokens.fg,
+                        )
+                    }
+                }
+                if (isQueued) {
+                    Text(
+                        text = if (isSessionActive) "답변이 끝나면 이어서 볼게요" else "아직 보내지 않았어요",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.fg3,
+                        modifier = Modifier.testTag("session-msg-queued-caption"),
+                    )
+                } else if (isCancelled) {
+                    Text(
+                        text = if (message.hasAttachments) {
+                            "보내지 않은 말이에요. 첨부는 다시 골라 주세요."
+                        } else {
+                            "보내지 않은 말이에요."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.fg3,
+                        modifier = Modifier.testTag("session-msg-cancelled-caption"),
+                    )
+                    val restoreText = message.rawUserText ?: message.content.takeUnless { message.hasAttachments }
+                    if (onRestoreUnsent != null && !restoreText.isNullOrBlank()) {
+                        SecondaryActionButton(
+                            label = "입력창에 넣기",
+                            onClick = { onRestoreUnsent(restoreText) },
+                            modifier = Modifier.testTag("session-msg-restore-button"),
                         )
                     }
                 }

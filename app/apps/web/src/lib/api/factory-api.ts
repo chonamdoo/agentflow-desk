@@ -38,6 +38,7 @@ import {
   type KillSwitchRequestInit,
   KillSwitchResponse,
   type PipelineStep,
+  PostMergeState,
   ProjectStopSetting,
   type PutVisionRequest,
   PutVisionResponse,
@@ -279,6 +280,12 @@ function rustStopReason(data: Record<string, unknown>): string | null {
   return typeof code === "string" && code.length > 0 ? code : null;
 }
 
+function parseOptionalPostMerge(raw: unknown): PostMergeState | null {
+  if (!isRecord(raw)) return null;
+  const parsed = PostMergeState.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
 function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
   if (!isRecord(entry) || typeof entry.id !== "string" || entry.id.length === 0) return null;
   const stateObj = isRecord(entry.item) ? entry.item : {};
@@ -357,6 +364,7 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
         : rustStopReason(dataObj),
     note: typeof stateObj.note === "string" ? stateObj.note : null,
     specApproval: specState,
+    postMerge: parseOptionalPostMerge(stateObj.postMerge),
     updatedAt: parseOptionalTimestamp(entry.updatedAt) ?? new Date().toISOString(),
   });
   return parsed.success ? parsed.data : null;
@@ -381,6 +389,7 @@ export function adaptFactoryItemResponse(raw: unknown): AdaptedFactoryItemRespon
             ...raw.item,
             stage: mapRustItemStage(raw.item.stage),
             specApproval: adaptSpecApproval(raw.item.specApproval, raw.updatedAt),
+            postMerge: parseOptionalPostMerge(raw.item.postMerge),
           },
         }
       : raw,
@@ -409,6 +418,7 @@ export function adaptFactoryItemResponse(raw: unknown): AdaptedFactoryItemRespon
       runId: typeof run === "string" ? run : null,
       spotCheck: spotCheck.success ? spotCheck.data : null,
       followUps: followUps.success ? followUps.data : [],
+      postMerge: parseOptionalPostMerge(state.postMerge),
       pr,
       builderSessionId: null,
       builderProvider: null,

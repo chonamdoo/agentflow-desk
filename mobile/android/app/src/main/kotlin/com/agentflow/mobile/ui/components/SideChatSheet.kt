@@ -22,7 +22,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.style.TextOverflow
 import com.agentflow.mobile.core.designsystem.components.FilterPill
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
@@ -130,6 +129,7 @@ internal fun SideChatSheetBody(
             ) {
                 messages.forEach { msg ->
                     val isUser = msg.role == BotChatRole.USER
+                    val isErrorMsg = msg.isError || msg.role == BotChatRole.SYSTEM
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -139,16 +139,18 @@ internal fun SideChatSheetBody(
                         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
                     ) {
                         Text(
-                            text = if (isUser) "질문" else "답변",
+                            text = when {
+                                isUser -> "질문"
+                                isErrorMsg -> "오류"
+                                else -> "답변"
+                            },
                             style = MaterialTheme.typography.labelSmall,
-                            color = tokens.fg3,
+                            color = if (isErrorMsg) tokens.failed else tokens.fg3,
                         )
                         Text(
                             text = msg.displayContent,
                             style = MaterialTheme.typography.bodyMedium,
                             color = tokens.fg,
-                            maxLines = 12,
-                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }

@@ -139,6 +139,24 @@ data class ApprovalSummary(
 
 @Immutable
 @Serializable
+data class SkillScriptFile(
+    val relPath: String,
+    val sha256: String,
+    val bytes: Long,
+)
+
+@Immutable
+@Serializable
+data class SkillScriptApproval(
+    val skillId: String,
+    val skillName: String,
+    val treeSha256: String,
+    val files: ImmutableList<SkillScriptFile> = persistentListOf(),
+    val keptUntil: String = "",
+)
+
+@Immutable
+@Serializable
 data class BotApprovalItem(
     val approvalId: String,
     val botId: String,
@@ -153,6 +171,7 @@ data class BotApprovalItem(
     val cardId: String = "",
     val summary: ApprovalSummary? = null,
     val sendPreview: OutboundSendPreview? = null,
+    val skillScript: SkillScriptApproval? = null,
     val stoppedRun: Boolean = false,
     val awaitingSend: Boolean = false,
 )
@@ -920,6 +939,15 @@ data class RegisteredProject(
 )
 
 @Immutable
+enum class SessionMessageTurnState {
+    SENT,
+    QUEUED,
+    CANCELLED;
+
+    val isSent: Boolean get() = this == SENT
+}
+
+@Immutable
 data class ProjectSessionMessage(
     val messageId: String,
     val role: BotChatRole,
@@ -929,6 +957,9 @@ data class ProjectSessionMessage(
     val genuiBlocks: ImmutableList<GenUiGateResult> = persistentListOf(),
     val renderedFenceIndices: ImmutableList<Int> = persistentListOf(),
     val userQuestion: SessionUserQuestion? = null,
+    val turnState: SessionMessageTurnState = SessionMessageTurnState.SENT,
+    val hasAttachments: Boolean = false,
+    val rawUserText: String? = null,
 ) {
     val displayContent: String
         get() = InlineA2UiFences.strip(content, renderedFenceIndices)
