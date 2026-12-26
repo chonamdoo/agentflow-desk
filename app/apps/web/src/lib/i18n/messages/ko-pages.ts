@@ -1483,6 +1483,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.helpers.providerUnverified":
     "이 화면에서 확인할 수 없는 프로바이더예요. 저장한 설정은 그대로 둬요",
   "bots.helpers.accountsFailed": "계정 목록을 불러오지 못했어요.",
+  "bots.helpers.providersFailed": "프로바이더 목록을 불러오지 못했어요.",
+  "bots.helpers.providersEmpty": "프로바이더 목록을 불러오는 중이라 아직 도우미를 고를 수 없어요.",
   "bots.helpers.reset": "처음 값으로 되돌리기",
   "bots.routing.title": "프로바이더 바인딩과 라우트 단계",
   "bots.routing.loading": "바인딩과 라우트 단계를 불러오는 중…",
