@@ -96,7 +96,7 @@ pub fn resolve_desk_home_with(
     }
     let home = user_home.ok_or_else(|| {
         DeskError::InvalidConfig(
-            "cannot resolve Desk home directory: HOME environment variable is unset".to_string(),
+            "cannot resolve Nara home directory: HOME environment variable is unset".to_string(),
         )
     })?;
     let preferred = home.join(".agentflow-desk");
@@ -110,13 +110,15 @@ pub fn resolve_desk_home_with(
 
 /// Discovers a running local Desk server from `<home>/server.json` and `<home>/install-token`
 /// and verifies live reachability via `GET /api/health`.
-pub async fn discover_local_desk(explicit_home: Option<&Path>) -> Result<DiscoveredDesk, DeskError> {
+pub async fn discover_local_desk(
+    explicit_home: Option<&Path>,
+) -> Result<DiscoveredDesk, DeskError> {
     let home_dir = resolve_desk_home(explicit_home)?;
     let lock_path = home_dir.join("server.json");
     let lock_raw = fs::read_to_string(&lock_path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             DeskError::Transport(format!(
-                "no running Desk server found (missing {})",
+                "no running Nara server found (missing {})",
                 lock_path.display()
             ))
         } else {
@@ -151,7 +153,7 @@ pub async fn discover_local_desk(explicit_home: Option<&Path>) -> Result<Discove
     let health = DeskClient::probe_health(&base_url).await?;
     if !health.ok {
         return Err(DeskError::Transport(format!(
-            "Desk server at {base_url} reported ok=false"
+            "Nara server at {base_url} reported ok=false"
         )));
     }
 
@@ -186,7 +188,9 @@ pub fn inspect_process(pid: u32) -> Result<Option<ProcessIdentity>, DeskError> {
         .env("LC_ALL", "C")
         .env("TZ", "UTC")
         .output()
-        .map_err(|err| DeskError::Transport(format!("failed to inspect server PID {pid}: {err}")))?;
+        .map_err(|err| {
+            DeskError::Transport(format!("failed to inspect server PID {pid}: {err}"))
+        })?;
     if !meta_out.status.success() {
         return Ok(None);
     }
@@ -204,7 +208,9 @@ pub fn inspect_process(pid: u32) -> Result<Option<ProcessIdentity>, DeskError> {
         .env("LC_ALL", "C")
         .env("TZ", "UTC")
         .output()
-        .map_err(|err| DeskError::Transport(format!("failed to inspect server PID {pid}: {err}")))?;
+        .map_err(|err| {
+            DeskError::Transport(format!("failed to inspect server PID {pid}: {err}"))
+        })?;
     if !args_out.status.success() {
         return Ok(None);
     }
@@ -254,7 +260,7 @@ fn verify_server_pid_owned(
     let self_uid = resolve_self_uid()?;
     let Some(live) = inspect_process(pid)? else {
         return Err(DeskError::Transport(format!(
-            "Desk server PID {pid} is not running"
+            "Nara server PID {pid} is not running"
         )));
     };
     let backend_record = read_matching_backend_record(home_dir, pid);
@@ -315,12 +321,12 @@ fn verify_server_process_identity(
     }
     if live.state.starts_with('Z') {
         return Err(DeskError::Transport(format!(
-            "Desk server PID {pid} is not running"
+            "Nara server PID {pid} is not running"
         )));
     }
     if live.uid != self_uid {
         return Err(DeskError::Transport(format!(
-            "Desk server PID {pid} is owned by uid {}, expected {self_uid}",
+            "Nara server PID {pid} is owned by uid {}, expected {self_uid}",
             live.uid
         )));
     }
@@ -328,37 +334,37 @@ fn verify_server_process_identity(
     if let Some(rec) = backend_record {
         if normalize_whitespace(&live.start_time) != normalize_whitespace(&rec.start_time) {
             return Err(DeskError::Transport(format!(
-                "Desk server PID {pid} start time does not match desktop/backend.json"
+                "Nara server PID {pid} start time does not match desktop/backend.json"
             )));
         }
         if !rec.command_line.trim().is_empty()
             && normalize_whitespace(&live.command_line) != normalize_whitespace(&rec.command_line)
         {
             return Err(DeskError::Transport(format!(
-                "Desk server PID {pid} command line does not match desktop/backend.json"
+                "Nara server PID {pid} command line does not match desktop/backend.json"
             )));
         }
     }
 
     let lock_secs = parse_iso8601_utc_secs(expected_started_at).ok_or_else(|| {
         DeskError::Transport(format!(
-            "Desk server PID {pid} has invalid startedAt timestamp in server.json"
+            "Nara server PID {pid} has invalid startedAt timestamp in server.json"
         ))
     })?;
     let proc_secs = parse_lstart_utc_secs(&live.start_time).ok_or_else(|| {
         DeskError::Transport(format!(
-            "Desk server PID {pid} reported unparseable process start time"
+            "Nara server PID {pid} reported unparseable process start time"
         ))
     })?;
 
     if proc_secs > lock_secs + MAX_START_TIME_FUTURE_SKEW_SECS {
         return Err(DeskError::Transport(format!(
-            "Desk server PID {pid} started after server.json timestamp (possible PID reuse)"
+            "Nara server PID {pid} started after server.json timestamp (possible PID reuse)"
         )));
     }
     if lock_secs - proc_secs > MAX_START_TIME_LAG_SECS {
         return Err(DeskError::Transport(format!(
-            "Desk server PID {pid} start time predates server.json (possible PID reuse)"
+            "Nara server PID {pid} start time predates server.json (possible PID reuse)"
         )));
     }
 
@@ -373,7 +379,7 @@ fn verify_server_command_line(
     let normalized = normalize_whitespace(command_line);
     if normalized.is_empty() {
         return Err(DeskError::Transport(format!(
-            "Desk server PID {pid} has empty command line"
+            "Nara server PID {pid} has empty command line"
         )));
     }
 
@@ -382,13 +388,13 @@ fn verify_server_command_line(
         && !paths_equivalent(Path::new(&cmd_home), home_dir)
     {
         return Err(DeskError::Transport(format!(
-            "Desk server PID {pid} belongs to a different Desk home"
+            "Nara server PID {pid} belongs to a different Nara home"
         )));
     }
 
     if !has_server_entrypoint_token(&without_home) {
         return Err(DeskError::Transport(format!(
-            "Desk server PID {pid} command line does not match AgentFlow Desk server"
+            "Nara server PID {pid} command line does not match Nara server"
         )));
     }
 
@@ -547,15 +553,11 @@ fn parse_iso8601_utc_secs(raw: &str) -> Option<i64> {
             return None;
         };
 
-    let hms_part = time_with_frac
-        .split('.')
-        .next()
-        .unwrap_or(time_with_frac);
+    let hms_part = time_with_frac.split('.').next().unwrap_or(time_with_frac);
     let (hour, min, sec) = parse_hms(hms_part)?;
     let days = days_from_civil(year, month, day);
-    let utc_secs =
-        days * 86_400 + i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec)
-            - tz_offset_secs;
+    let utc_secs = days * 86_400 + i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec)
+        - tz_offset_secs;
     Some(utc_secs)
 }
 
@@ -569,7 +571,10 @@ fn parse_tz_offset_secs(raw: &str) -> Option<i64> {
     let (hh, mm) = if let Some((h, m)) = rest.split_once(':') {
         (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
     } else if rest.len() == 4 {
-        (rest[..2].parse::<i64>().ok()?, rest[2..].parse::<i64>().ok()?)
+        (
+            rest[..2].parse::<i64>().ok()?,
+            rest[2..].parse::<i64>().ok()?,
+        )
     } else {
         return None;
     };
@@ -625,20 +630,17 @@ mod tests {
     #[test]
     fn verify_server_process_identity_rejects_recycled_pid_and_port_squatting() {
         let home = Path::new("/tmp/My Desk Home");
-        let cmd = "/opt/homebrew/bin/node /app/cli.js --no-open --home /tmp/My Desk Home --port 4317";
+        let cmd =
+            "/opt/homebrew/bin/node /app/cli.js --no-open --home /tmp/My Desk Home --port 4317";
         let live = sample_identity(cmd, "Thu Nov 26 22:20:10 2026");
 
-        verify_server_process_identity(
-            4242,
-            501,
-            home,
-            "2026-11-26T22:20:12.000Z",
-            &live,
-            None,
-        )
-        .expect("matching server process should pass");
+        verify_server_process_identity(4242, 501, home, "2026-11-26T22:20:12.000Z", &live, None)
+            .expect("matching server process should pass");
 
-        let wrong_uid = ProcessIdentity { uid: 502, ..live.clone() };
+        let wrong_uid = ProcessIdentity {
+            uid: 502,
+            ..live.clone()
+        };
         assert!(
             verify_server_process_identity(
                 4242,
@@ -706,10 +708,8 @@ mod tests {
             .is_err()
         );
 
-        let spoofed_home_arg = sample_identity(
-            "/bin/sleep --home /tmp/codeden",
-            "Thu Nov 26 22:20:10 2026",
-        );
+        let spoofed_home_arg =
+            sample_identity("/bin/sleep --home /tmp/codeden", "Thu Nov 26 22:20:10 2026");
         assert!(
             verify_server_process_identity(
                 4242,

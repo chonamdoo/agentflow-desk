@@ -39,6 +39,7 @@ import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.collections.immutable.toImmutableSet
 import android.os.Build
 import com.agentflow.mobile.core.model.ApprovalAlertPolicy
+import com.agentflow.mobile.core.model.stoppedRunTarget
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.GenUiAlreadySubmittedException
 import com.agentflow.mobile.core.model.GenUiGateResult
@@ -111,6 +112,7 @@ import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.DevicePrefsState
 import java.time.LocalTime
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.first
 import androidx.lifecycle.viewModelScope
@@ -125,8 +127,10 @@ import com.agentflow.mobile.core.model.ApprovalLifecycleState
 import com.agentflow.mobile.core.model.BotChatMessage
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.ApprovalScreenReadState
+import com.agentflow.mobile.core.model.OutboundSendResult
 import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
 import com.agentflow.mobile.domain.approval.ApprovalFeedStateStore
+import com.agentflow.mobile.domain.approval.ApproveOutboundSendUseCase
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.BotSummary
@@ -164,6 +168,7 @@ import com.agentflow.mobile.domain.mvi.InboxReducer
 import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
+import com.agentflow.mobile.domain.mvi.hasLeftSendList
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.HostSessionKey
@@ -231,7 +236,7 @@ class HomeViewModel internal constructor(
             if (allowAlerts) notifier.update(snapshot.boardCards) else notifier.clear()
             if (snapshot.isApprovalFeedAuthoritative) {
                 alertNewApprovals(
-                    approvals = snapshot.approvals,
+                    approvals = snapshot.approvals.filterNot { it.awaitingSend },
                     allowAlerts = allowAlerts,
                     devicePrefs = devicePrefs,
                     approvalNotifier = approvalNotifier,
@@ -438,6 +443,7 @@ class InboxViewModel internal constructor(
     private val dispatchLedger: ApprovalDispatchLedger,
     private val hostRepository: HostConnectionRepository,
     private val sessionExpiry: SessionExpiry,
+    private val approveOutboundSend: ApproveOutboundSendUseCase,
     private val clockMs: () -> Long,
 ) : ViewModel() {
     @Inject
@@ -447,7 +453,16 @@ class InboxViewModel internal constructor(
         dispatchLedger: ApprovalDispatchLedger,
         hostRepository: HostConnectionRepository,
         sessionExpiry: SessionExpiry,
-    ) : this(resolveApproval, approvalFeedStore, dispatchLedger, hostRepository, sessionExpiry, System::currentTimeMillis)
+        approveOutboundSend: ApproveOutboundSendUseCase,
+    ) : this(
+        resolveApproval,
+        approvalFeedStore,
+        dispatchLedger,
+        hostRepository,
+        sessionExpiry,
+        approveOutboundSend,
+        System::currentTimeMillis,
+    )
 
     private val mutableState = MutableStateFlow(
         InboxUiState(readState = ApprovalScreenReadState.Loading),
@@ -509,6 +524,8 @@ class InboxViewModel internal constructor(
         reduction.effects.forEach { effect ->
             when (effect) {
                 is InboxUiEffect.ExecuteDecision -> submitDecision(effect.item, effect.scope, effect.rejectionReason)
+                is InboxUiEffect.ExecuteOutboundSend -> submitOutboundSend(effect.item, effect.needsApproval)
+                is InboxUiEffect.CheckOutboundSend -> checkOutboundSend(effect.item)
                 else -> effectChannel.trySend(effect)
             }
         }
@@ -518,35 +535,75 @@ class InboxViewModel internal constructor(
         val sessionKey = lastSessionKey
         viewModelScope.launch {
             if (lastSessionKey != sessionKey) return@launch
-            val host = hostRepository.activeProfile.value
-            val entry = approvalFeedStore.state.value
-            val feed = entry?.feedState as? ApprovalFeedState.Loaded
-            if (host == null || host.toSessionKey() != sessionKey || sessionExpiry.isExpired(host) ||
-                !MobileScope.isMobileOwner(host.scope) || entry?.sessionKey != sessionKey || feed == null ||
-                !InboxReducer.matchesCurrentApproval(state.value, item, feed.items)
-            ) {
-                dispatch(InboxUiIntent.DecisionFailed(item.approvalId, "현재 승인 요청과 권한을 목록에서 다시 확인하세요."))
-                return@launch
-            }
-            if (item.expiresAtEpochMs > 0L && clockMs() >= item.expiresAtEpochMs) {
-                dispatch(InboxUiIntent.DecisionFailed(item.approvalId, "승인 요청이 만료되었습니다. 목록을 새로고침하세요."))
+            decisionBlock(item, sessionKey)?.let { reason ->
+                dispatch(InboxUiIntent.DecisionFailed(item.approvalId, reason))
                 return@launch
             }
             resolveApproval(
                 item = item,
-                decision = ApprovalDecision(
-                    approvalId = item.approvalId,
-                    scope = scope,
-                    rejectionReason = rejectionReason,
-                    cardId = item.cardId.ifBlank { "apr:${item.approvalId}" },
-                    payloadSha256 = item.descriptor.payloadSha256,
-                    policyEpoch = item.descriptor.policyEpoch,
-                ),
+                decision = decisionFor(item, scope, rejectionReason),
             ).onSuccess { outcome ->
                 dispatch(InboxUiIntent.DecisionCompleted(outcome))
             }.onFailure { error ->
                 dispatch(InboxUiIntent.DecisionFailed(item.approvalId, error.message ?: "승인 요청 전송 실패"))
             }
+        }
+    }
+
+    private fun decisionBlock(item: BotApprovalItem, sessionKey: HostSessionKey?, sendsOnly: Boolean = false): String? {
+        val entry = approvalFeedStore.state.value
+        val feed = entry?.feedState as? ApprovalFeedState.Loaded
+        val unconfirmed = "현재 승인 요청과 권한을 목록에서 다시 확인하세요."
+        if (sendingHost(sessionKey) == null || entry?.sessionKey != sessionKey || feed == null) return unconfirmed
+        if (sendsOnly && state.value.hasLeftSendList(item, feed.items)) return null
+        if (!InboxReducer.matchesCurrentApproval(state.value, item, feed.items)) return unconfirmed
+        val isExpired = item.expiresAtEpochMs > 0L && clockMs() >= item.expiresAtEpochMs
+        return if (isExpired) "승인 요청이 만료되었습니다. 목록을 새로고침하세요." else null
+    }
+
+    private fun sendingHost(sessionKey: HostSessionKey?): HostProfile? =
+        hostRepository.activeProfile.value?.takeIf {
+            it.toSessionKey() == sessionKey && !sessionExpiry.isExpired(it) && MobileScope.isMobileOwner(it.scope)
+        }
+
+    private fun decisionFor(item: BotApprovalItem, scope: ApprovalScopeChoice, rejectionReason: String?) =
+        ApprovalDecision(
+            approvalId = item.approvalId,
+            scope = scope,
+            rejectionReason = rejectionReason,
+            cardId = item.cardId.ifBlank { "apr:${item.approvalId}" },
+            payloadSha256 = item.descriptor.payloadSha256,
+            policyEpoch = item.descriptor.policyEpoch,
+            stoppedRun = item.stoppedRunTarget,
+        )
+
+    private fun submitOutboundSend(item: BotApprovalItem, needsApproval: Boolean) {
+        val sessionKey = lastSessionKey
+        viewModelScope.launch {
+            if (lastSessionKey != sessionKey) return@launch
+            val blocked = decisionBlock(item, sessionKey, sendsOnly = !needsApproval)
+            val host = sendingHost(sessionKey)
+            val result = if (blocked != null || host == null) {
+                OutboundSendResult.Refused(blocked.orEmpty())
+            } else {
+                approveOutboundSend(
+                    host = host,
+                    item = item,
+                    decision = if (needsApproval) decisionFor(item, ApprovalScopeChoice.ONCE, null) else null,
+                    onApproved = { if (lastSessionKey == sessionKey) dispatch(InboxUiIntent.OutboundSendApproved(item.approvalId)) },
+                )
+            }
+            if (lastSessionKey == sessionKey) dispatch(InboxUiIntent.OutboundSendSettled(item.approvalId, result))
+        }
+    }
+
+    private fun checkOutboundSend(item: BotApprovalItem) {
+        val sessionKey = lastSessionKey
+        viewModelScope.launch {
+            val host = sendingHost(sessionKey)
+            val answered = host?.let { approveOutboundSend(it, item, decision = null, onApproved = {}) }
+            val result = answered?.takeUnless { it is OutboundSendResult.Refused } ?: OutboundSendResult.Unanswered
+            if (lastSessionKey == sessionKey) dispatch(InboxUiIntent.OutboundSendSettled(item.approvalId, result))
         }
     }
 
@@ -1084,37 +1141,44 @@ class BotLiveViewModel @Inject constructor(
             historyJob?.cancel()
             val generation = botGeneration
             historyJob = viewModelScope.launch {
-                loadHistory(bot.botId)
-                if (generation != botGeneration) return@launch
-                botChat.loadMcpInstalls()
-                    .onSuccess { installs ->
-                        if (generation != botGeneration) return@onSuccess
-                        mutableState.value = BotLiveReducer.reduce(
-                            mutableState.value,
-                            BotLiveUiIntent.McpInstallsLoaded(installs),
-                        ).state
+                supervisorScope {
+                    launch { loadHistory(bot.botId) }
+                    launch {
+                        botChat.loadMcpInstalls()
+                            .onSuccess { installs ->
+                                if (generation != botGeneration) return@onSuccess
+                                mutableState.value = BotLiveReducer.reduce(
+                                    mutableState.value,
+                                    BotLiveUiIntent.McpInstallsLoaded(installs),
+                                ).state
+                            }
+                            .onFailure { error ->
+                                if (error is CancellationException) throw error
+                                if (generation != botGeneration) return@onFailure
+                                val detail = error.message?.takeIf { it.isNotBlank() }
+                                val message = if (detail != null) {
+                                    "MCP 연결 목록을 불러오지 못했습니다: $detail"
+                                } else {
+                                    "MCP 연결 목록을 불러오지 못했습니다"
+                                }
+                                mutableState.value = BotLiveReducer.reduce(
+                                    mutableState.value,
+                                    BotLiveUiIntent.McpLoadFailed(message),
+                                ).state
+                            }
                     }
-                    .onFailure { error ->
-                        if (generation != botGeneration) return@onFailure
-                        val detail = error.message?.takeIf { it.isNotBlank() }
-                        val message = if (detail != null) {
-                            "MCP 연결 목록을 불러오지 못했습니다: $detail"
-                        } else {
-                            "MCP 연결 목록을 불러오지 못했습니다"
-                        }
-                        mutableState.value = BotLiveReducer.reduce(
-                            mutableState.value,
-                            BotLiveUiIntent.McpLoadFailed(message),
-                        ).state
+                    launch {
+                        botChat.loadMcpPreview(botId = bot.botId)
+                            .onSuccess { servers ->
+                                if (generation != botGeneration) return@onSuccess
+                                mutableState.value = BotLiveReducer.reduce(
+                                    mutableState.value,
+                                    BotLiveUiIntent.McpPreviewLoaded(servers),
+                                ).state
+                            }
                     }
-                botChat.loadMcpPreview(botId = bot.botId)
-                    .onSuccess { servers ->
-                        mutableState.value = BotLiveReducer.reduce(
-                            mutableState.value,
-                            BotLiveUiIntent.McpPreviewLoaded(servers),
-                        ).state
-                    }
-                loadDetailInternal(bot.botId)
+                    launch { loadDetailInternal(bot.botId) }
+                }
             }
             hydrateGenUiBlocks(bot.botId, bot.displayName)
         } else {
@@ -2462,6 +2526,7 @@ class GlobalHaltViewModel @Inject constructor(
 @HiltViewModel
 class NotificationsViewModel @Inject constructor(
     private val readStore: NotificationReadStore,
+    private val snapshotRepository: com.agentflow.mobile.domain.repository.DeskSnapshotRepository,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(NotificationsUiState())
     val state: StateFlow<NotificationsUiState> = mutableState.asStateFlow()
@@ -2472,6 +2537,59 @@ class NotificationsViewModel @Inject constructor(
     }
 
     fun markAllRead() = readStore.markAllRead(System.currentTimeMillis())
+
+    fun onSnapshotRefreshed() {
+        val current = mutableState.value
+        if (current.dismissedIds.isNotEmpty()) {
+            mutableState.value = current.copy(dismissedIds = emptySet())
+        }
+    }
+
+    fun dismissNotification(id: String, onSuccess: () -> Unit = {}) {
+        val repo = snapshotRepository
+        val current = mutableState.value
+        if (id in current.dismissingIds || id in current.dismissedIds) return
+        mutableState.value = current.copy(
+            dismissingIds = current.dismissingIds + id,
+            dismissNotice = null,
+        )
+        viewModelScope.launch {
+            repo.dismissInboxItems(listOf(id))
+                .onSuccess { result ->
+                    val latest = mutableState.value
+                    when {
+                        result.updated > 0 && id !in result.skippedAfIds -> {
+                            mutableState.value = latest.copy(
+                                dismissingIds = latest.dismissingIds - id,
+                                dismissedIds = latest.dismissedIds + id,
+                                dismissNotice = "알림을 정리했어요.",
+                            )
+                            onSuccess()
+                        }
+                        id in result.skippedAfIds -> {
+                            mutableState.value = latest.copy(
+                                dismissingIds = latest.dismissingIds - id,
+                                dismissNotice = "치울 수 없는 항목이에요.",
+                            )
+                        }
+                        else -> {
+                            mutableState.value = latest.copy(
+                                dismissingIds = latest.dismissingIds - id,
+                                dismissNotice = "이미 처리됐거나 치울 수 없는 항목이에요.",
+                            )
+                        }
+                    }
+                }
+                .onFailure { error ->
+                    if (error is CancellationException) throw error
+                    val latest = mutableState.value
+                    mutableState.value = latest.copy(
+                        dismissingIds = latest.dismissingIds - id,
+                        dismissNotice = error.message ?: "알림을 정리하지 못했어요.",
+                    )
+                }
+        }
+    }
 }
 
 @HiltViewModel
@@ -2720,6 +2838,15 @@ class BriefingViewModel internal constructor(
     private var preSendMessageCount: Int = 0
     private var lastSessionIsActiveTurn: Boolean = false
     private var loadGeneration: Long = 0L
+    private data class MaterialCacheKey(
+        val hostId: String,
+        val baseUrl: String,
+        val pairedAt: Long,
+        val scope: String,
+        val projectId: String,
+    )
+    private val materialCache = mutableMapOf<MaterialCacheKey, RecentProjectMaterial>()
+    private var materialCacheEpoch: Long = 0L
 
     init {
         viewModelScope.launch {
@@ -2793,6 +2920,8 @@ class BriefingViewModel internal constructor(
         preSendMessageCount = 0
         lastSessionIsActiveTurn = false
         loadGeneration += 1L
+        materialCacheEpoch += 1L
+        materialCache.clear()
         mutableState.value = BriefingUiState()
     }
 
@@ -2806,6 +2935,8 @@ class BriefingViewModel internal constructor(
             activeSendId = null
             preSendMessageCount = 0
             lastSessionIsActiveTurn = false
+            materialCacheEpoch += 1L
+            materialCache.clear()
             mutableState.value = BriefingUiState()
             return
         }
@@ -2841,8 +2972,30 @@ class BriefingViewModel internal constructor(
         }
     }
 
+    fun cachedProjectMaterial(host: HostProfile, projectId: String): RecentProjectMaterial? {
+        if (!isConnected) return null
+        return materialCache[
+            MaterialCacheKey(host.id, host.baseUrl, host.pairedAtEpochMs, host.scope, projectId),
+        ]
+    }
+
+    suspend fun recentProjectMaterialResult(host: HostProfile, projectId: String): Result<RecentProjectMaterial?> {
+        val epoch = materialCacheEpoch
+        val key = MaterialCacheKey(host.id, host.baseUrl, host.pairedAtEpochMs, host.scope, projectId)
+        val result = quickInstruction.recentProjectMaterial(host, projectId)
+        if (result.isSuccess && isConnected && epoch == materialCacheEpoch) {
+            val value = result.getOrNull()
+            if (value != null) {
+                materialCache[key] = value
+            } else {
+                materialCache.remove(key)
+            }
+        }
+        return result
+    }
+
     suspend fun recentProjectMaterial(host: HostProfile, projectId: String): RecentProjectMaterial? =
-        quickInstruction.recentProjectMaterial(host, projectId).getOrNull()
+        recentProjectMaterialResult(host, projectId).getOrNull()
 
     suspend fun recentSessionLogin(host: HostProfile, session: ProjectSessionSummary): RecentSessionLogin? =
         quickInstruction.recentSessionLogin(host, session).getOrNull()
@@ -3370,6 +3523,12 @@ class UsageViewModel @Inject constructor(
         skills: Boolean,
     ): Result<List<String>> = usageRepository.composerDirectory(host, target, skills)
 
+    fun cachedComposerDirectory(
+        host: HostProfile,
+        target: ComposerDirectoryTarget,
+        skills: Boolean,
+    ): List<String>? = usageRepository.cachedComposerDirectory(host, target, skills)
+
     fun subscriptionLimits(host: HostProfile) = usageRepository.subscriptionLimits(host)
 
     private val mutableState = MutableStateFlow<Loadable<UsageSnapshot>>(Loadable.Idle)
@@ -3447,6 +3606,11 @@ class SettingsViewModel @Inject constructor(
 
     private val estopChannel = Channel<Boolean>(Channel.BUFFERED)
     val estopChanges: Flow<Boolean> = estopChannel.receiveAsFlow()
+    private val reconnectResyncChannel = Channel<Unit>(Channel.CONFLATED)
+    val reconnectResyncs: Flow<Unit> = reconnectResyncChannel.receiveAsFlow()
+
+    private val approvalsChangedChannel = Channel<Unit>(Channel.CONFLATED)
+    val approvalsChanges: Flow<Unit> = approvalsChangedChannel.receiveAsFlow()
 
     private var failoverSnapshot = AccountFailoverSnapshot()
     private var providerErrors = emptyMap<ProviderId, String?>()
@@ -3479,6 +3643,8 @@ class SettingsViewModel @Inject constructor(
                     is DeskRealtimeEvent.ProviderFailover -> mutableFailoverToast.value = event
                     is DeskRealtimeEvent.ProviderLimitReached -> mutableLimitNotice.value = event
                     is DeskRealtimeEvent.EstopChanged -> estopChannel.trySend(event.active)
+                    is DeskRealtimeEvent.Reconnected -> reconnectResyncChannel.trySend(Unit)
+                    is DeskRealtimeEvent.BotApprovalsChanged -> approvalsChangedChannel.trySend(Unit)
                     else -> Unit
                 }
             }

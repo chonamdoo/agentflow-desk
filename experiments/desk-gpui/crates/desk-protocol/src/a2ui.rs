@@ -2297,7 +2297,7 @@ pub fn validate_and_classify_a2ui_surface(
             return Err(A2UiValidationError {
                 code: A2UiRejectionCode::RejectedCatalogComponent,
                 message: format!(
-                    "A2UI component '{}' is explicitly rejected by AgentFlow policy",
+                    "A2UI component '{}' is explicitly rejected by Nara policy",
                     node.component
                 ),
                 fallback_text,
@@ -2493,7 +2493,7 @@ pub fn validate_and_classify_a2ui_surface(
 
     Err(A2UiValidationError {
         code: A2UiRejectionCode::InvalidComposition,
-        message: "A2UI component tree does not match any of the 6 allowed AgentFlow compositions"
+        message: "A2UI component tree does not match any of the 6 allowed Nara compositions"
             .to_string(),
         fallback_text,
     })

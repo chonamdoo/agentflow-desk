@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use af_desk_db::InboxItemRecord;
@@ -120,11 +120,12 @@ impl PrObserver {
         publish_credential: Option<Arc<PublishCredentialHandle>>,
         notices: watch::Sender<Vec<InboxItemRecord>>,
     ) -> Self {
+        let waits = PrFeedbackPollerState::with_data_dir(&home_dir);
         Self {
             home_dir,
             gh,
             publish_credential,
-            waits: PrFeedbackPollerState::default(),
+            waits,
             last_read: None,
             mismatched: BTreeMap::new(),
             unread: BTreeMap::new(),
@@ -165,12 +166,12 @@ impl PrObserver {
             .partition(|(run, _)| self.last_read.as_ref().is_none_or(|last| *run > last));
         for (run, pr) in next.into_iter().chain(wrapped) {
             let now_ms = clock.now_ms();
-            if report.read.len() == MAX_READS_PER_ROUND
-                || *stop.borrow()
-                || self.waits.is_globally_rate_limited(now_ms)
-            {
+            if report.read.len() == MAX_READS_PER_ROUND || *stop.borrow() {
                 break;
             }
+            let Some(rate_limit_gen) = self.waits.rate_limit_generation_if_allowed(now_ms) else {
+                break;
+            };
             let repo = pr.repo.slug();
             let number = i64::try_from(pr.number).unwrap_or(i64::MAX);
             if !self.waits.is_due(&repo, number, now_ms) {
@@ -182,7 +183,8 @@ impl PrObserver {
             let now_ms = clock.now_ms();
             let reason = match outcome {
                 Ok(recorded) => {
-                    self.waits.record_success(&repo, number);
+                    self.waits
+                        .record_success_since(&repo, number, rate_limit_gen, now_ms);
                     self.unread.remove(run);
                     self.mismatched.remove(run);
                     if recorded {
@@ -237,7 +239,10 @@ impl PrObserver {
     }
 
     fn follow_board(&mut self, board: &Board, now_ms: i64) {
-        let limited_until_ms = self.waits.global_rate_limited_until_ms().min(now_ms);
+        let limited_until_ms = self
+            .waits
+            .global_rate_limited_until_ms_for(now_ms)
+            .min(now_ms);
         self.mismatched
             .retain(|run, problem| board.still_has(run, &problem.pr));
         self.unread
@@ -319,14 +324,6 @@ impl PrObserver {
         .await
         .map_err(|err| format!("{}: {}", err.code, err.message))
     }
-
-    fn share_rate_limit(&mut self) {
-        let shared: &Mutex<PrFeedbackPollerState> = global_pr_feedback_poller_state();
-        let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
-        self.waits
-            .merge_global_rate_limit(shared.global_rate_limited_until_ms());
-        shared.merge_global_rate_limit(self.waits.global_rate_limited_until_ms());
-    }
 }
 
 /// Observes once per interval until shutdown and refreshes the board projection after `af` recorded a merge.
@@ -343,6 +340,10 @@ pub fn spawn_pr_observer(
     ) else {
         return;
     };
+    observer.waits.use_shared_rate_limit(
+        Arc::clone(global_pr_feedback_poller_state()),
+        observer.home_dir.clone(),
+    );
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(period);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -360,9 +361,7 @@ pub fn spawn_pr_observer(
             if host_mode.current_mode() != HostMode::Normal {
                 continue;
             }
-            observer.share_rate_limit();
             let report = observer.run_round(now_millis(), &shutdown_rx).await;
-            observer.share_rate_limit();
             for (run, reason) in &report.held {
                 eprintln!("af pr observer: run {run} stays PR_OPEN: {reason}");
             }
@@ -385,7 +384,7 @@ fn observe_interval(class_b_off: Option<&str>, test_secs: Option<&str>) -> Optio
 }
 
 impl Problem {
-    fn new(pr: &OpenPr, since_ms: i64) -> Self {
+    pub fn new(pr: &OpenPr, since_ms: i64) -> Self {
         Self {
             pr: pr.clone(),
             since_ms,

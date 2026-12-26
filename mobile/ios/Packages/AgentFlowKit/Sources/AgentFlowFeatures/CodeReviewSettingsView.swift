@@ -20,6 +20,7 @@ public final class CodeReviewSettingsViewModel {
     public private(set) var saveSuccessMessage: String?
     public var pendingFloorConfirmation: ReviewFloor?
     public var canEditWorkspace: Bool
+    public private(set) var providers = ProviderDirectory()
 
     private var contextSeq = 0
     private var statusSeq = 0
@@ -51,7 +52,7 @@ public final class CodeReviewSettingsViewModel {
 
     public var baselineDraft: ReviewPolicyDraft? {
         guard let status else { return nil }
-        return ReviewPolicyLogic.draft(from: status, accounts: accounts)
+        return ReviewPolicyLogic.draft(from: status, accounts: accounts, providers: providers)
     }
 
     public var activeDraft: ReviewPolicyDraft? {
@@ -68,7 +69,7 @@ public final class CodeReviewSettingsViewModel {
 
     public var accountBlockers: [String] {
         guard let status, let activeDraft else { return [] }
-        return ReviewPolicyLogic.accountBlockers(draft: activeDraft, status: status)
+        return ReviewPolicyLogic.accountBlockers(draft: activeDraft, status: status, providers: providers)
     }
 
     public var lockReasons: [String] {
@@ -104,8 +105,13 @@ public final class CodeReviewSettingsViewModel {
             baseline: baselineDraft,
             canEditWorkspace: canEditWorkspace,
             isSaving: isSaving,
-            isLoadingStatus: isLoadingStatus
+            isLoadingStatus: isLoadingStatus,
+            providers: providers
         )
+    }
+
+    public func syncProviders(_ providers: ProviderDirectory) {
+        self.providers = providers
     }
 
     public func syncConnection(canEditWorkspace: Bool) {
@@ -169,7 +175,7 @@ public final class CodeReviewSettingsViewModel {
         } catch {
             guard seq == contextSeq else { return }
             isLoadingContext = false
-            loadError = (error as? DomainError)?.userFacingMessageKo ?? error.localizedDescription
+            loadError = UserFacingCopy.errorMessageKo(error)
             if status != nil {
                 policyError = ReviewPolicyLogic.formatError(error)
             }
@@ -224,7 +230,7 @@ public final class CodeReviewSettingsViewModel {
             guard selectedProjectId == projectId, seq == statusSeq else { return }
             isLoadingStatus = false
             if status == nil {
-                loadError = (error as? DomainError)?.userFacingMessageKo ?? error.localizedDescription
+                loadError = UserFacingCopy.errorMessageKo(error)
             } else {
                 policyError = ReviewPolicyLogic.formatError(error)
             }
@@ -249,7 +255,9 @@ public final class CodeReviewSettingsViewModel {
     public func addSlot() {
         guard let status else { return }
         mutateDraft { draft in
-            draft = ReviewPolicyLogic.addReviewerSlot(to: draft, status: status, accounts: accounts)
+            draft = ReviewPolicyLogic.addReviewerSlot(
+                to: draft, status: status, accounts: accounts, providers: providers
+            )
         }
     }
 
@@ -276,7 +284,8 @@ public final class CodeReviewSettingsViewModel {
                 model: model,
                 effort: effort,
                 status: status,
-                accounts: accounts
+                accounts: accounts,
+                providers: providers
             )
         }
     }
@@ -288,7 +297,8 @@ public final class CodeReviewSettingsViewModel {
                 to: draft,
                 slotIndex: slotIndex,
                 status: status,
-                accounts: accounts
+                accounts: accounts,
+                providers: providers
             )
         }
     }
@@ -312,7 +322,8 @@ public final class CodeReviewSettingsViewModel {
                 model: model,
                 effort: effort,
                 status: status,
-                accounts: accounts
+                accounts: accounts,
+                providers: providers
             )
         }
     }
@@ -488,8 +499,8 @@ struct SettingsCodeReviewGate: View {
                 }
             } else {
                 EmptyStateCard(
-                    title: "연결된 Desk가 없습니다",
-                    detail: "기기를 Desk에 연결하면 프로젝트별 코드 리뷰 정책을 확인하고 설정할 수 있습니다."
+                    title: "연결된 Nara가 없습니다",
+                    detail: "기기를 Nara에 연결하면 프로젝트별 코드 리뷰 정책을 확인하고 설정할 수 있습니다."
                 )
             }
         }
@@ -498,6 +509,7 @@ struct SettingsCodeReviewGate: View {
 
 public struct CodeReviewSettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.providerDirectory) private var providers
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Bindable private var viewModel: CodeReviewSettingsViewModel
     private let client: any ReviewConfigClientProtocol
@@ -542,7 +554,7 @@ public struct CodeReviewSettingsView: View {
                     tone: .idle,
                     icon: "lock",
                     title: "병렬 코드 리뷰 설정이 아직 열려 있지 않습니다",
-                    detail: "연결된 Desk에서 af.parallel_review 기능이 활성화되면 이 화면에서 프로젝트별 리뷰 정책을 구성할 수 있습니다."
+                    detail: "연결된 Nara에서 af.parallel_review 기능이 활성화되면 이 화면에서 프로젝트별 리뷰 정책을 구성할 수 있습니다."
                 )
                 .accessibilityIdentifier("code-review-capability-disabled")
             } else if viewModel.projects.isEmpty {
@@ -568,33 +580,31 @@ public struct CodeReviewSettingsView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("code-review-settings")
-        .confirmationDialog(
-            viewModel.pendingFloorConfirmation == .single
-                ? "독립 승인 하한을 단일(1)로 낮출까요?"
-                : "독립 승인 하한을 교차 제공자(2)로 복구할까요?",
-            isPresented: Binding(
-                get: { viewModel.pendingFloorConfirmation != nil },
-                set: { if !$0 { viewModel.pendingFloorConfirmation = nil } }
-            ),
-            titleVisibility: .visible,
-            presenting: viewModel.pendingFloorConfirmation
-        ) { targetFloor in
-            Button("확인", role: targetFloor == .single ? .destructive : nil) {
+        .onChange(of: providers, initial: true) { _, next in viewModel.syncProviders(next) }
+        .naraManagedAlert(
+            model: viewModel.pendingFloorConfirmation.map { targetFloor in
+                NaraAlertModel(
+                    id: "code-review-floor-\(targetFloor.rawValue)",
+                    title: targetFloor == .single
+                        ? "독립 승인 하한을 단일(1)로 낮출까요?"
+                        : "독립 승인 하한을 교차 제공자(2)로 복구할까요?",
+                    message: targetFloor == .single
+                        ? "단일 하한은 이 프로젝트의 모든 워크플로에 적용되며 1개 제공자 승인만으로 통과 기준이 낮아집니다."
+                        : "교차 제공자 하한은 서로 다른 제공자의 독립 승인 2건을 요구합니다.",
+                    primaryLabel: "확인",
+                    secondaryLabel: "취소",
+                    isDestructive: targetFloor == .single
+                )
+            },
+            onPrimary: {
+                guard let targetFloor = viewModel.pendingFloorConfirmation else { return }
                 viewModel.pendingFloorConfirmation = nil
                 Task { await viewModel.confirmFloorChange(targetFloor, client: client) }
-            }
-            .accessibilityIdentifier("code-review-floor-confirm-btn")
-            Button("취소", role: .cancel) {
+            },
+            onSecondary: {
                 viewModel.pendingFloorConfirmation = nil
             }
-            .accessibilityIdentifier("code-review-floor-cancel-btn")
-        } message: { targetFloor in
-            Text(
-                targetFloor == .single
-                    ? "단일 하한은 이 프로젝트의 모든 워크플로에 적용되며 1개 제공자 승인만으로 통과 기준이 낮아집니다."
-                    : "교차 제공자 하한은 서로 다른 제공자의 독립 승인 2건을 요구합니다."
-            )
-        }
+        )
     }
 
     private func loadingCard(text: String, palette: AgentFlowPalette) -> some View {
@@ -843,7 +853,7 @@ public struct CodeReviewSettingsView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .tint(palette.ember)
+                .tint(palette.fg2)
                 .disabled(!viewModel.canEditPolicy || status.usableCount == 0)
                 .frame(minHeight: 44)
                 .accessibilityLabel("병렬 리뷰 켜기/끄기")
@@ -920,12 +930,15 @@ public struct CodeReviewSettingsView: View {
                         accounts: viewModel.accounts,
                         windows: viewModel.rateWindows,
                         projectHeld: viewModel.isProjectHeld,
-                        activeRunSlots: viewModel.activeRunSlots
+                        activeRunSlots: viewModel.activeRunSlots,
+                        providers: providers
                     )
-                    let options = ReviewPolicyLogic.unitAccountOptions(unit: unit, accounts: viewModel.accounts)
+                    let options = ReviewPolicyLogic.unitAccountOptions(
+                        unit: unit, accounts: viewModel.accounts, providers: providers
+                    )
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                         HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u2) {
-                            Text(ReviewConfigContract.providerDisplayName(unit.provider))
+                            Text(providers.name(for: unit.provider))
                                 .font(AgentFlowFont.ui.weight(.semibold))
                                 .foregroundStyle(palette.fg)
                             Text(
@@ -985,6 +998,14 @@ public struct CodeReviewSettingsView: View {
                 .buttonStyle(SurfaceSecondaryButtonStyle())
                 .disabled(!viewModel.canEditPolicy || status.units.isEmpty)
                 .accessibilityIdentifier("code-review-slot-add-btn")
+
+                if status.units.isEmpty {
+                    Text("연결된 컴퓨터가 리뷰에 쓸 프로바이더를 보내지 않아 리뷰어를 더할 수 없습니다.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("code-review-no-provider-notice")
+                }
 
                 ForEach(Array(draft.slots.enumerated()), id: \.element.id) { slotIndex, slot in
                     slotCard(status: status, draft: draft, slotIndex: slotIndex, slot: slot, palette: palette)
@@ -1088,7 +1109,7 @@ public struct CodeReviewSettingsView: View {
                         .frame(minHeight: 44)
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle((!viewModel.canEditPolicy || status.units.isEmpty) ? palette.fg4 : palette.accent)
+                .foregroundStyle((!viewModel.canEditPolicy || status.units.isEmpty) ? palette.fg4 : palette.fg)
                 .disabled(!viewModel.canEditPolicy || status.units.isEmpty)
                 .accessibilityLabel("\(slot.id) 대체 후보 추가")
                 .accessibilityIdentifier("code-review-backup-add-\(slot.id)")
@@ -1169,13 +1190,17 @@ public struct CodeReviewSettingsView: View {
         onEffortChange: @escaping (String?) -> Void,
         palette: AgentFlowPalette
     ) -> some View {
-        let normalizedProvider = ReviewConfigContract.normalizeProvider(candidate.provider)
+        let normalizedProvider = providers.key(for: candidate.provider)
         let matchedUnit = status.units.first(where: {
-            ReviewConfigContract.normalizeProvider($0.provider) == normalizedProvider
+            providers.key(for: $0.provider) == normalizedProvider
         })
-        let accountOptions = ReviewPolicyLogic.unitAccountOptions(unit: matchedUnit, accounts: viewModel.accounts)
-        let modelOptions = ReviewPolicyLogic.models(for: candidate.provider, in: status)
-        let effortOptions = ReviewPolicyLogic.efforts(for: candidate.provider, modelId: candidate.model, in: status)
+        let accountOptions = ReviewPolicyLogic.unitAccountOptions(
+            unit: matchedUnit, accounts: viewModel.accounts, providers: providers
+        )
+        let modelOptions = ReviewPolicyLogic.models(for: candidate.provider, in: status, providers: providers)
+        let effortOptions = ReviewPolicyLogic.efforts(
+            for: candidate.provider, modelId: candidate.model, in: status, providers: providers
+        )
 
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             pickerRow(title: "제공자", palette: palette) {
@@ -1187,11 +1212,11 @@ public struct CodeReviewSettingsView: View {
                     )
                 ) {
                     if matchedUnit == nil && !candidate.provider.isEmpty {
-                        Text(ReviewConfigContract.providerDisplayName(candidate.provider))
+                        Text(providers.name(for: candidate.provider))
                             .tag(candidate.provider)
                     }
                     ForEach(status.units) { unit in
-                        Text(ReviewConfigContract.providerDisplayName(unit.provider))
+                        Text(providers.name(for: unit.provider))
                             .tag(unit.provider)
                     }
                 }

@@ -107,7 +107,7 @@ mod unix_pty {
     }
 
     impl WsAttachGuard {
-        fn new(registry: Arc<PtySessionRegistry>, pty_id: String, client_id: u64) -> Self {
+        pub fn new(registry: Arc<PtySessionRegistry>, pty_id: String, client_id: u64) -> Self {
             Self {
                 registry,
                 pty_id,
@@ -116,7 +116,7 @@ mod unix_pty {
             }
         }
 
-        fn disarm(&mut self) {
+        pub fn disarm(&mut self) {
             self.armed = false;
         }
     }
@@ -136,7 +136,7 @@ mod unix_pty {
     }
 
     impl PtySessionGuard {
-        fn new(pid: u32, tty: Option<String>) -> Self {
+        pub fn new(pid: u32, tty: Option<String>) -> Self {
             Self {
                 pid,
                 tty,
@@ -144,7 +144,7 @@ mod unix_pty {
             }
         }
 
-        fn disarm(&mut self) {
+        pub fn disarm(&mut self) {
             self.armed = false;
         }
     }
@@ -917,11 +917,8 @@ mod unix_pty {
                             rows,
                         )
                         .await;
-                        if ws
-                            .send(Message::Text(ready.to_string().into()))
-                            .await
-                            .is_err()
-                        {
+                        let ready_frame = control_frame_text(&ready);
+                        if ws.send(Message::Text(ready_frame.into())).await.is_err() {
                             return;
                         }
                         let opened = control_frame_text(&json!({
@@ -968,11 +965,8 @@ mod unix_pty {
                             rows,
                         )
                         .await;
-                        if ws
-                            .send(Message::Text(ready.to_string().into()))
-                            .await
-                            .is_err()
-                        {
+                        let ready_frame = control_frame_text(&ready);
+                        if ws.send(Message::Text(ready_frame.into())).await.is_err() {
                             return;
                         }
                         let opened = control_frame_text(&json!({
@@ -1031,11 +1025,8 @@ mod unix_pty {
                 )
                 .await;
                 let mut ready_env = extract_ready_env(&ready);
-                if ws
-                    .send(Message::Text(ready.to_string().into()))
-                    .await
-                    .is_err()
-                {
+                let ready_frame = control_frame_text(&ready);
+                if ws.send(Message::Text(ready_frame.into())).await.is_err() {
                     return;
                 }
 

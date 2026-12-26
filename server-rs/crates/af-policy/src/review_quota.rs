@@ -3028,4 +3028,74 @@ mod tests {
             CandidateAvailability::Available
         );
     }
+
+    #[test]
+    fn quota_window_classification_covers_every_registered_provider_and_unknown() {
+        use crate::providers::{LimitScope, ProviderId};
+
+        for provider in ProviderId::ALL {
+            let registration = provider.registration();
+            let (kind, scope) = classify_quota_window_id("weekly", None);
+            assert_eq!(kind, ReviewQuotaWindowKind::Weekly, "{}", registration.id);
+            assert_eq!(scope, None, "{}", registration.id);
+            if let LimitScope::AccountAndModel(windows) = registration.limit_scope {
+                for spec in windows {
+                    for &window_id in spec.window_ids {
+                        let (win_kind, win_scope) = classify_quota_window_id(window_id, None);
+                        assert_eq!(
+                            win_kind,
+                            ReviewQuotaWindowKind::ModelScoped,
+                            "{} {window_id}",
+                            registration.id
+                        );
+                        assert_eq!(
+                            win_scope.as_deref(),
+                            Some(spec.model_scope),
+                            "{} {window_id}",
+                            registration.id
+                        );
+                    }
+                }
+            }
+            let catalog = ReviewSupportCatalog {
+                providers: vec![ReviewProviderSupport {
+                    provider: registration.id.to_string(),
+                    usable: true,
+                    unusable_reason: None,
+                    supports_effort: true,
+                    allowed_accounts: vec!["acc-1".to_string()],
+                    models: vec![ReviewModelSupport {
+                        id: "model-a".to_string(),
+                        resolved_id: None,
+                        efforts: Some(vec!["high".to_string()]),
+                    }],
+                    enforce_model_catalog: true,
+                }],
+                allow_agy_review: true,
+                runner_parallel_cap: 1,
+            };
+            let candidate = cand(registration.id, "acc-1", Some("model-a"));
+            let probes = vec![active_sub_probe(registration.id, "acc-1")];
+            let eval = evaluate_candidate_with_catalog(
+                &candidate,
+                &catalog,
+                &probes,
+                &[],
+                T0,
+                DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+            );
+            assert_eq!(
+                eval.availability,
+                CandidateAvailability::Available,
+                "{}",
+                registration.id
+            );
+        }
+        let (unknown_kind, unknown_scope) = classify_quota_window_id("model:alpha", None);
+        assert_eq!(unknown_kind, ReviewQuotaWindowKind::ModelScoped);
+        assert_eq!(unknown_scope.as_deref(), Some("alpha"));
+        let (plain_kind, plain_scope) = classify_quota_window_id("custom-window", None);
+        assert_eq!(plain_kind, ReviewQuotaWindowKind::AccountWide);
+        assert_eq!(plain_scope, None);
+    }
 }

@@ -11,8 +11,7 @@ use af_desk_db::{DeskDb, SessionLatestUsage};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{RunningServer, spawn_server};
 use af_desk_server::session_runner::{
-    PM_SESSION_RESEED_TOKEN_THRESHOLD, RolePromptContext, SessionReseedReason,
-    build_role_system_prompt, evaluate_session_resume_policy,
+    PM_SESSION_RESEED_TOKEN_THRESHOLD, SessionReseedReason, evaluate_session_resume_policy,
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -911,34 +910,6 @@ fi
 }
 
 #[test]
-fn pm_and_orchestrator_role_prompts_bound_exploratory_loops_and_remain_single_line() {
-    let pm = build_role_system_prompt(&RolePromptContext {
-        role: "pm",
-        project_name: Some("AgentFlow"),
-        cwd: "/work/agentflow",
-    })
-    .expect("pm prompt");
-    let orch = build_role_system_prompt(&RolePromptContext {
-        role: "orchestrator",
-        project_name: None,
-        cwd: "/work/home",
-    })
-    .expect("orch prompt");
-
-    for prompt in [&pm, &orch] {
-        assert!(!prompt.contains('\n'), "role prompt must be single-line");
-        assert!(
-            prompt.contains("get_project_brief"),
-            "role prompt must guide get_project_brief usage: {prompt}"
-        );
-        assert!(
-            prompt.contains("exploratory file-read loops"),
-            "role prompt must discourage unnecessary file-read loops: {prompt}"
-        );
-    }
-}
-
-#[test]
 fn evaluate_session_resume_policy_covers_thresholds_legacy_rows_roles_providers_and_failures() {
     let below = SessionLatestUsage {
         last_context_tokens: PM_SESSION_RESEED_TOKEN_THRESHOLD - 1,
@@ -1725,4 +1696,45 @@ async fn schedules_parse_and_calendar_deep_drill_http_contract() {
             .is_some_and(|t| !t.is_empty())
     );
     assert!(patched["routine"]["daysOfWeek"].is_null());
+}
+
+#[tokio::test]
+async fn schedules_parse_reads_day_lists_and_refuses_what_cannot_repeat() {
+    let harness = TestHarness::start("schedule-parse-cycle", "#!/bin/sh\nexit 0\n").await;
+
+    let (status, parsed) = harness
+        .req(
+            Method::POST,
+            "/api/schedules/parse",
+            Some(json!({ "text": "매주 월수금 7시 운동", "tzOffsetMinutes": 540 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{parsed}");
+    assert_eq!(parsed["scheduleMode"].as_str(), Some("weekly"), "{parsed}");
+    assert_eq!(parsed["cron"].as_str(), Some("0 7 * * 1,3,5"), "{parsed}");
+
+    for (text, reason) in [
+        ("내일 오후 3시에 회의 준비", "한 번만"),
+        ("격주 월요일 10시 정리", "격주"),
+    ] {
+        let (status, body) = harness
+            .req(
+                Method::POST,
+                "/api/schedules/parse",
+                Some(json!({ "text": text, "tzOffsetMinutes": 540 })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}: {body}");
+        assert_eq!(
+            body["error"]["code"].as_str(),
+            Some("invalid_schedule_text"),
+            "{text}: {body}"
+        );
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(reason)),
+            "{text}: {body}"
+        );
+    }
 }

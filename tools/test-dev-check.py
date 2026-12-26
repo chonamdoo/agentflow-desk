@@ -50,6 +50,30 @@ class BuildChecks(unittest.TestCase):
         memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
         self.assertEqual(API["LANE_SLOTS"]["rust"], API["rust_slots"](os.cpu_count(), memory))
 
+    def test_adaptive_cargo_build_jobs_caps_parallel_and_preserves_override(self):
+        for parallel, cpus, slots, expected in [
+            (False, 18, 4, "6"),
+            (True, 18, 4, "4"),
+            (True, 32, 4, "6"),
+            (True, 32, 8, "4"),
+            (True, 12, 3, "4"),
+            (True, 4, 2, "2"),
+            (True, 2, 2, "2"),
+            (True, 1, 2, "2"),
+        ]:
+            with self.subTest(parallel=parallel, cpus=cpus, slots=slots):
+                self.assertEqual(API["cargo_build_jobs"](parallel, cpus=cpus, slots=slots), expected)
+        child = "import os, sys; sys.exit(0 if os.environ.get('CARGO_BUILD_JOBS') == sys.argv[1] else 9)"
+        tasks = {"trial": ("rust", None, [sys.executable, "-c", child])}
+        with patch.dict(API, TASKS=tasks, pressure=lambda: 1), patch.dict(API["LANE_SLOTS"], rust=4), \
+                patch.object(API["os"], "cpu_count", return_value=18), contextlib.redirect_stderr(io.StringIO()):
+            with patch.dict(os.environ):
+                os.environ.pop("CARGO_BUILD_JOBS", None)
+                self.assertEqual(RUN("trial", ["4"], 0, True, self.folder), 0)
+                self.assertEqual(RUN("trial", ["6"], 0, False, self.folder), 0)
+            with patch.dict(os.environ, CARGO_BUILD_JOBS="3"):
+                self.assertEqual(RUN("trial", ["3"], 0, True, self.folder), 0)
+
     def test_every_rust_slot_admits_one_run_and_blocks_serial_runs(self):
         with patch.dict(API, pressure=lambda: 1), patch.dict(API["LANE_SLOTS"], rust=4), contextlib.ExitStack() as held:
             for _ in range(4):
@@ -185,11 +209,48 @@ class BuildChecks(unittest.TestCase):
                     self.assertEqual(API["main"](), (task, args, 1800, False, False))
 
     def test_full_server_suite_cannot_enter_parallel_lane(self):
-        for args in [[], ["--workspace", "--lib"], ["--all", "--test", "a"], ["--all-targets", "--lib"], ["--", "--test"]]:
-            with patch.object(sys, "argv", ["dev-check", "--parallel", "server", *args]):
+        for task, args in [
+            ("server", []),
+            ("server", ["--workspace", "--lib"]),
+            ("server", ["--all", "--test", "a"]),
+            ("server", ["--all-targets", "--lib"]),
+            ("server", ["--lib", "--tests"]),
+            ("server", ["--lib", "--bins"]),
+            ("server", ["--lib", "--examples"]),
+            ("server", ["--lib", "--benches"]),
+            ("server", ["--test", "*"]),
+            ("server", ["--test=foo?"]),
+            ("server", ["--test", "a[0]"]),
+            ("server", ["--", "--test"]),
+            ("server-check", []),
+            ("server-check", ["--workspace"]),
+            ("server-check", ["-p", "*"]),
+            ("server-check", ["--package=af-*"]),
+            ("build", []),
+            ("android", ["connectedDebugAndroidTest"]),
+            ("android", [":app:cAT"]),
+            ("android", ["deviceCheck"]),
+            ("android", ["allDevicesCheck"]),
+            ("android", ["installDebug"]),
+            ("android", ["uninstallDebug"]),
+        ]:
+            with self.subTest(task=task, args=args), \
+                    patch.object(sys, "argv", ["dev-check", "--parallel", task, *args]):
                 with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
                     API["main"]()
                 self.assertEqual(error.exception.code, 2)
+
+    def test_parallel_rust_runs_serialize_same_target_dir_and_parallelize_distinct_target_dirs(self):
+        shared = self.folder / "target-shared"
+        other = self.folder / "target-other"
+        with patch.dict(API, pressure=lambda: 1), patch.dict(API["LANE_SLOTS"], rust=4):
+            shared_scope = API["rust_target_scope"]("server", {"CARGO_TARGET_DIR": str(shared)})
+            other_scope = API["rust_target_scope"]("server", {"CARGO_TARGET_DIR": str(other)})
+            with contextlib.ExitStack() as held:
+                self.assertEqual(API["admit"](held, self.folder, "rust", True, 0, scope=shared_scope), (1, True))
+                with contextlib.ExitStack() as dup, self.assertRaisesRegex(TimeoutError, "^rust-target$"):
+                    API["admit"](dup, self.folder, "rust", True, 0, scope=shared_scope)
+                self.assertEqual(API["admit"](held, self.folder, "rust", True, 0, scope=other_scope), (1, True))
 
     def test_parallel_named_test_argument(self):
         args = ["--test=room_summary_e2e", "--", "--nocapture"]
@@ -453,13 +514,17 @@ class ChangeSelection(unittest.TestCase):
             (db / "src").mkdir(parents=True)
             (db / "tests/suite").mkdir(parents=True)
             (db / "Cargo.toml").write_text(
-                '[package]\nname = "af-desk-db"\n[[test]]\nname = "all"\npath = "tests/suite/all.rs"\ntest = false\n'
+                '[package]\nname = "af-desk-db"\nautotests = false\n'
+                '[[test]]\nname = "all"\npath = "tests/suite/all.rs"\n'
+                '[[test]]\nname = "explicit_only"\npath = "tests/explicit_only.rs"\n'
             )
             (db / "src/lib.rs").write_text("pub mod bot_templates;\npub mod work_items;\n")
             (db / "src/bot_templates.rs").write_text("pub fn load() {}\n")
             (db / "src/work_items.rs").write_text("#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok() {}\n}\n")
             (db / "tests/suite/all.rs").write_text('#[path = "../bot_templates_db.rs"]\nmod bot_templates_db;\n')
             (db / "tests/bot_templates_db.rs").write_text("#[test]\nfn ok() {}\n")
+            (db / "tests/explicit_only.rs").write_text("#[test]\nfn ok() {}\n")
+            (db / "tests/unlisted_orphan.rs").write_text("#[test]\nfn ok() {}\n")
             srv = root / "server-rs/crates/af-desk-server"
             (srv / "src/routes_batch3").mkdir(parents=True)
             (srv / "tests/suite").mkdir(parents=True)
@@ -502,6 +567,26 @@ class ChangeSelection(unittest.TestCase):
                     ("server", ["-p", "af-desk-server", "--test", "all", "--", "bot_templates_g15_e2e::"]),
                 ])
 
+                explicit_steps, explicit_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db/tests/explicit_only.rs"]
+                )
+                self.assertEqual(explicit_steps, [
+                    ("server-check", ["-p", "af-desk-db", "-p", "af-desk-server"]),
+                    ("server", ["-p", "af-desk-db", "--test", "explicit_only"]),
+                ])
+                self.assertEqual(explicit_srv["unmatched"], [])
+
+                orphan_steps, orphan_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db/tests/unlisted_orphan.rs"]
+                )
+                self.assertEqual(orphan_steps, [
+                    ("server-check", ["-p", "af-desk-db", "-p", "af-desk-server"]),
+                ])
+                self.assertEqual(
+                    orphan_srv["unmatched"],
+                    ["server-rs/crates/af-desk-db/tests/unlisted_orphan.rs"],
+                )
+
                 feat_steps, _ = API["select_changed"](["server-rs/crates/af-desk-server/tests/skills_sync_e2e.rs"])
                 self.assertEqual(feat_steps, [
                     ("server-check", ["-p", "af-desk-server"]),
@@ -541,31 +626,124 @@ class ChangeSelection(unittest.TestCase):
                 self.assertEqual(full_plan["scope"], "full")
                 self.assertFalse(full_plan["skipped_full_server"])
 
+    def test_changed_matches_sub_binary_modules_and_sibling_src_tests(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "server-rs").mkdir()
+            (root / "server-rs/Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/af-desk-db-bots", "crates/af-desk-db"]\n'
+            )
+            bots = root / "server-rs/crates/af-desk-db-bots"
+            (bots / "src").mkdir(parents=True)
+            (bots / "Cargo.toml").write_text('[package]\nname = "af-desk-db-bots"\n')
+            (bots / "src/lib.rs").write_text(
+                "pub mod bot_policy;\n#[cfg(test)]\nmod bot_policy_tests;\n"
+            )
+            (bots / "src/bot_policy.rs").write_text("pub fn decide() {}\n")
+            (bots / "src/bot_policy_tests.rs").write_text("#[test]\nfn ok() {}\n")
+
+            db = root / "server-rs/crates/af-desk-db"
+            (db / "src").mkdir(parents=True)
+            (db / "tests/suite").mkdir(parents=True)
+            (db / "tests/db_bots").mkdir(parents=True)
+            (db / "Cargo.toml").write_text(
+                '[package]\nname = "af-desk-db"\nautotests = false\n'
+                '[dependencies]\naf-desk-db-bots = { path = "../af-desk-db-bots" }\n'
+                '[[test]]\nname = "all"\npath = "tests/suite/all.rs"\n'
+                '[[test]]\nname = "db_bots"\npath = "tests/db_bots/main.rs"\n'
+            )
+            (db / "src/lib.rs").write_text("pub mod bot_templates;\npub mod write_bots;\n")
+            (db / "src/bot_templates.rs").write_text("pub fn load() {}\n")
+            (db / "src/write_bots.rs").write_text("pub fn save() {}\n")
+            (db / "tests/suite/all.rs").write_text("")
+            (db / "tests/db_bots/main.rs").write_text(
+                "mod bot_templates_db;\nmod write_bots_tests;\n"
+            )
+            (db / "tests/db_bots/bot_templates_db.rs").write_text("#[test]\nfn ok() {}\n")
+            (db / "tests/db_bots/write_bots_tests.rs").write_text("#[test]\nfn ok() {}\n")
+
+            with patch.dict(API, ROOT=root):
+                policy_steps, policy_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db-bots/src/bot_policy.rs"]
+                )
+                self.assertEqual(policy_steps, [
+                    ("server-check", ["-p", "af-desk-db", "-p", "af-desk-db-bots"]),
+                    ("server", ["-p", "af-desk-db-bots", "--lib", "--", "bot_policy_tests::"]),
+                ])
+                self.assertEqual(policy_srv["unmatched"], [])
+
+                tpl_steps, tpl_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db/src/bot_templates.rs"]
+                )
+                self.assertEqual(tpl_steps, [
+                    ("server-check", ["-p", "af-desk-db"]),
+                    ("server", ["-p", "af-desk-db", "--test", "db_bots", "--", "bot_templates_db::"]),
+                ])
+                self.assertEqual(tpl_srv["unmatched"], [])
+
+                wb_steps, wb_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db/src/write_bots.rs"]
+                )
+                self.assertEqual(wb_steps, [
+                    ("server-check", ["-p", "af-desk-db"]),
+                    ("server", ["-p", "af-desk-db", "--test", "db_bots", "--", "write_bots_tests::"]),
+                ])
+                self.assertEqual(wb_srv["unmatched"], [])
+
+                mod_steps, mod_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db/tests/db_bots/bot_templates_db.rs"]
+                )
+                self.assertEqual(mod_steps, [
+                    ("server-check", ["-p", "af-desk-db"]),
+                    ("server", ["-p", "af-desk-db", "--test", "db_bots"]),
+                ])
+                self.assertEqual(mod_srv["unmatched"], [])
+
+                main_steps, main_srv = API["select_changed"](
+                    ["server-rs/crates/af-desk-db/tests/db_bots/main.rs"]
+                )
+                self.assertEqual(main_steps, [
+                    ("server-check", ["-p", "af-desk-db"]),
+                    ("server", ["-p", "af-desk-db", "--test", "db_bots"]),
+                ])
+                self.assertEqual(main_srv["unmatched"], [])
+
     def test_changed_client_only_enables_parallel_and_mixed_keeps_serial(self):
-        for files, expected in [
-            (["app/apps/web/src/main.tsx"], True),
-            (["mobile/android/x.kt"], True),
-            (["mobile/ios/Foo.swift"], True),
-            (["app/apps/web/src/main.tsx", "server-rs/crates/af-protocol/src/lib.rs"], False),
-            (["experiments/desk-gpui/src/main.rs"], False),
+        for files, server_steps, expected in [
+            (["app/apps/web/src/main.tsx"], [], [("web", True), ("web-shared", True)]),
+            (["mobile/android/x.kt"], [], [("android", True)]),
+            (["mobile/ios/Foo.swift"], [], [("ios", True)]),
+            (["app/apps/web/src/main.tsx", "server-rs/crates/af-protocol/src/lib.rs"],
+             [("server-check", ["-p", "af-protocol"])],
+             [("web", True), ("web-shared", True), ("server-check", True)]),
+            (["app/apps/web/src/main.tsx", "server-rs/Cargo.toml"],
+             [("server-check", ["--workspace"])],
+             [("web", True), ("web-shared", True), ("server-check", False)]),
+            (["app/apps/web/src/main.tsx", "server-rs/crates/af-protocol/src/lib.rs"],
+             [("server", ["-p", "af-protocol", "--lib", "--", "a::"]),
+              ("server", ["-p", "af-desk-server", "--test", "all", "--", "b::"]),
+              ("server", [])],
+             [("web", True), ("web-shared", True), ("server", True), ("server", False), ("server", False)]),
+            (["experiments/desk-gpui/src/main.rs"], [], [("gpui", False)]),
         ]:
             calls = []
 
-            def fake(task, args, wait, parallel, force, spent):
+            def fake(task, args, wait, parallel, force, spent, require_passed=False):
                 calls.append((task, parallel))
                 return 0
 
-            with self.subTest(files=files), patch.object(sys, "argv", ["dev-check", "changed"]), \
+            with self.subTest(files=files, server_steps=server_steps), \
+                    patch.object(sys, "argv", ["dev-check", "changed"]), \
                     patch.dict(API, run=fake, changed_files=lambda base, f=files: f), \
-                    patch.dict(API, select_server_steps=lambda f: (
-                        {"steps": [("server-check", ["-p", "af-protocol"])], "check_only": True,
-                         "unmatched": [], "full_reasons": []}
-                        if any(p.startswith("server-rs/") for p in f)
-                        else {"steps": [], "check_only": False, "unmatched": [], "full_reasons": []}
-                    )), contextlib.redirect_stderr(io.StringIO()):
+                    patch.dict(API, select_server_steps=lambda f, s=server_steps: {
+                        "steps": s, "check_only": False, "unmatched": [], "full_reasons": []
+                    }), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(API["main"](), 0)
-            self.assertTrue(calls)
-            self.assertEqual([parallel for _, parallel in calls], [expected] * len(calls))
+            self.assertEqual(calls, expected)
+        self.assertFalse(API["parallel_eligible"]("android", ["connectedDebugAndroidTest"]))
+        self.assertTrue(API["parallel_eligible"]("android", ["testDebugUnitTest", "--tests", "*InstallTest"]))
+        self.assertTrue(API["parallel_eligible"]("android", API["CHANGED_ARGS"]["android"]))
+        self.assertFalse(API["parallel_eligible"]("build", []))
 
     def test_changed_marks_unclassified_files_and_rejects_empty_non_doc_runs(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1015,12 +1193,47 @@ class SameContentRuns(unittest.TestCase):
     def test_whole_environment_is_keyed_except_volatile_names(self):
         self.check()
         for name in ("PWD", "OLDPWD", "SHLVL", "_", "TERM_SESSION_ID", "SSH_TTY", "TMUX_PANE", "COLUMNS", "LINES",
-                     "WINDOWID", "CARGO_INCREMENTAL"):
+                     "WINDOWID", "CARGO_INCREMENTAL", "CARGO_BUILD_JOBS", "CARGO_TARGET_DIR",
+                     "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "CLAUDE_CODE_MESSAGING_SOCKET",
+                     "CODEX_THREAD_ID", "T3_ACP_MCP_ENDPOINT", "T3CODE_THREAD_ID",
+                     "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SESSION_ID",
+                     "OTEL_EXPORTER_OTLP_ENDPOINT", "VSCODE_PID", "ITERM_SESSION_ID", "XPC_SERVICE_NAME"):
             with self.subTest(volatile=name), patch.dict(os.environ, {name: "changed"}):
                 self.assertTrue(self.check()[1]["cached"])
-        for name in ("SOME_UNKNOWN_SETTING", "XDG_STATE_HOME", "TMPDIR", "CI", "CODEX_HOME"):
+        for name in ("SOME_UNKNOWN_SETTING", "XDG_STATE_HOME", "TMPDIR", "CI", "CODEX_HOME",
+                     "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_OAUTH_TOKEN",
+                     "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CODEX_API_KEY", "CLAUDE_BIN", "CODEX_BIN",
+                     "RUSTFLAGS", "CARGO_FEATURES", "AF_TEST_FLAG", "NODE_ENV"):
             with self.subTest(keyed=name), patch.dict(os.environ, {name: "changed"}):
                 self.assertFalse(self.check()[1]["cached"])
+
+    def test_direct_git_resolution_caches_and_respects_path_override(self):
+        real_git = self.folder / "real-git"
+        real_git.write_text("#!/bin/sh\nexit 0\n")
+        real_git.chmod(0o755)
+        fake_xcrun = subprocess.CompletedProcess([API["XCRUN_BIN"], "-f", "git"], 0, stdout=f"{real_git}\n")
+        with patch.dict(API, _DIRECT_GIT=API["_DIRECT_GIT_UNSET"]), \
+                patch.object(API["sys"], "platform", "darwin"), \
+                patch.object(API["shutil"], "which", return_value="/usr/bin/git"), \
+                patch.object(API["os"], "access", return_value=True), \
+                patch.object(API["subprocess"], "run", return_value=fake_xcrun) as run_mock:
+            self.assertEqual(API["resolve_git"](), str(real_git))
+            self.assertEqual(API["resolve_git"](), str(real_git))
+            self.assertEqual(run_mock.call_count, 1)
+        stub_git = self.folder / "stub-git"
+        stub_git.write_text("#!/bin/sh\nexit 0\n")
+        stub_git.chmod(0o755)
+        with patch.dict(API, _DIRECT_GIT=str(real_git)), \
+                patch.object(API["sys"], "platform", "darwin"), \
+                patch.object(API["shutil"], "which", return_value=str(stub_git)), \
+                patch.object(API["subprocess"], "run") as run_mock:
+            self.assertEqual(API["resolve_git"](), "git")
+            run_mock.assert_not_called()
+        with patch.dict(API, _DIRECT_GIT=API["_DIRECT_GIT_UNSET"]), \
+                patch.object(API["sys"], "platform", "darwin"), \
+                patch.object(API["shutil"], "which", return_value="/usr/bin/git"), \
+                patch.object(API["os"], "access", return_value=False):
+            self.assertEqual(API["resolve_git"](), "git")
 
     def test_binaries_named_by_environment_are_keyed_by_size_and_time(self):
         binary = self.folder / "server-bin"
@@ -1454,11 +1667,17 @@ class BuildFolders(unittest.TestCase):
 
     def test_release_and_gallery_profiles_are_cleaned_on_their_own(self):
         root = self.worktree("mixed", 100, "server-rs/target/release")
+        self.fill(root, 100, "server-rs/target/dist")
         gallery = root / "experiments/desk-gpui/target/gallery/observe-target/debug"
         self.fill(root, 100, str(gallery.relative_to(root)))
         (gallery / "deps/new").touch()
         self.sweep()
-        self.assertEqual(((root / "server-rs/target/release/deps").exists(), (gallery / "deps").exists()), (False, True))
+        self.assertEqual(
+            ((root / "server-rs/target/release/deps").exists(),
+             (root / "server-rs/target/dist/deps").exists(),
+             (gallery / "deps").exists()),
+            (False, False, True),
+        )
 
     def test_folder_without_a_cargo_lock_is_kept(self):
         root = self.worktree("plain", 100)
@@ -1687,6 +1906,311 @@ class IncrementalBuilds(unittest.TestCase):
                 self.assertEqual(RUN("trial", [], 0, False, Path(temp)), 0)
 
 
+class SccacheWrapper(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.repo = self.base / "repo"
+        self.locks = self.base / "locks"
+        self.home = self.base / "home"
+        self.sccache_dir = self.base / "sccache-cache"
+        self.bin_dir = self.base / "bin"
+        self.empty_bin = self.base / "empty-bin"
+        for directory in (self.repo / "server-rs", self.repo / "experiments" / "desk-gpui",
+                          self.locks, self.home, self.sccache_dir, self.bin_dir, self.empty_bin):
+            directory.mkdir(parents=True)
+        (self.repo / "server-rs" / "Cargo.toml").write_text('[workspace]\nmembers = []\n')
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "base")
+        self.sccache = self.bin_dir / "sccache"
+        self.sccache.write_text("#!/bin/sh\nexit 0\n")
+        self.sccache.chmod(0o755)
+        self.env_log = self.base / "env.json"
+        self.probe_code = (
+            "import json, os, pathlib, sys; "
+            "keys = ('RUSTC_WRAPPER', 'CARGO_INCREMENTAL', 'CARGO_BUILD_INCREMENTAL', 'SCCACHE_ALLOW_INCREMENTAL', "
+            "'CARGO_PROFILE_DEV_INCREMENTAL', 'CARGO_PROFILE_TEST_INCREMENTAL', "
+            "'CARGO_PROFILE_DEV_CODEGEN_UNITS', 'CARGO_PROFILE_TEST_CODEGEN_UNITS', "
+            "'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_TARGET_DIR'); "
+            "data = {k: os.environ[k] for k in keys if k in os.environ}; "
+            "data['_argv'] = sys.argv[1:]; "
+            "pathlib.Path(os.environ['AF_TEST_ENV_LOG']).write_text(json.dumps(data))"
+        )
+        self.tasks = {
+            "server": ("rust", "server-rs", [sys.executable, "-c", self.probe_code]),
+            "server-check": ("rust", "server-rs", [sys.executable, "-c", self.probe_code]),
+            "gpui": ("rust", "experiments/desk-gpui", [sys.executable, "-c", self.probe_code]),
+            "build": ("rust", None, [sys.executable, "-c", self.probe_code]),
+        }
+        self.clean_env = {
+            "PATH": os.pathsep.join([str(self.bin_dir), "/usr/bin", "/bin"]),
+            "HOME": str(self.home),
+            "SCCACHE_DIR": str(self.sccache_dir),
+            "AF_TEST_ENV_LOG": str(self.env_log),
+        }
+        self.env_patch = patch.dict(os.environ, self.clean_env)
+        self.api_patch = patch.dict(API, ROOT=self.repo, TASKS=self.tasks, READS={},
+                                    TOOLCHAINS={}, pressure=lambda: 1,
+                                    gpui_observe_required=lambda *_: False)
+        self.env_patch.start()
+        self.api_patch.start()
+        for key in ("RUSTC_WRAPPER", "CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL", "SCCACHE_ALLOW_INCREMENTAL",
+                    "CARGO_PROFILE_DEV_INCREMENTAL", "CARGO_PROFILE_TEST_INCREMENTAL",
+                    "CARGO_PROFILE_DEV_CODEGEN_UNITS", "CARGO_PROFILE_TEST_CODEGEN_UNITS",
+                    "AF_LEAF_INCREMENTAL", "AF_RUST_NIGHTLY", "AF_RUST_NIGHTLY_TOOLCHAIN",
+                    "RUSTUP_TOOLCHAIN", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+                    "CARGO_TARGET_DIR", "AF_SCCACHE_OFF", API["CLASS_B_ENV"], API["CLASS_B_ALT_ENV"]):
+            os.environ.pop(key, None)
+        self.addCleanup(self.api_patch.stop)
+        self.addCleanup(self.env_patch.stop)
+
+    def run_task(self, task, args=()):
+        if self.env_log.exists():
+            self.env_log.unlink()
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            code = RUN(task, list(args), 0, False, self.locks)
+        self.assertEqual(code, 0)
+        return json.loads(self.env_log.read_text()), json.loads(output.getvalue())
+
+    def test_sccache_enabled_sets_profile_flags_and_respects_disables(self):
+        expected = str(self.sccache)
+        for task in ("server", "server-check", "gpui", "build"):
+            with self.subTest(task=task), patch.dict(os.environ, {"CARGO_INCREMENTAL": "0"}):
+                env, rec = self.run_task(task)
+                self.assertEqual(env["RUSTC_WRAPPER"], expected)
+                self.assertNotIn("SCCACHE_ALLOW_INCREMENTAL", env)
+                self.assertEqual(env["CARGO_PROFILE_DEV_INCREMENTAL"], "false")
+                self.assertEqual(env["CARGO_PROFILE_TEST_INCREMENTAL"], "false")
+                self.assertEqual(env["CARGO_PROFILE_DEV_CODEGEN_UNITS"], "256")
+                self.assertEqual(env["CARGO_PROFILE_TEST_CODEGEN_UNITS"], "256")
+                self.assertNotIn("CARGO_INCREMENTAL", env)
+                self.assertNotIn("CARGO_TARGET_DIR", env)
+                self.assertTrue(rec["sccache"])
+        with patch.dict(os.environ, {"CARGO_PROFILE_DEV_INCREMENTAL": "true",
+                                     "CARGO_PROFILE_TEST_CODEGEN_UNITS": "16"}):
+            env, rec = self.run_task("server")
+            self.assertEqual(env["RUSTC_WRAPPER"], expected)
+            self.assertEqual(env["CARGO_PROFILE_DEV_INCREMENTAL"], "true")
+            self.assertEqual(env["CARGO_PROFILE_TEST_INCREMENTAL"], "false")
+            self.assertEqual(env["CARGO_PROFILE_DEV_CODEGEN_UNITS"], "256")
+            self.assertEqual(env["CARGO_PROFILE_TEST_CODEGEN_UNITS"], "16")
+            self.assertNotIn("SCCACHE_ALLOW_INCREMENTAL", env)
+            self.assertNotIn("CARGO_INCREMENTAL", env)
+            self.assertTrue(rec["sccache"])
+        for toggle in ({"AF_SCCACHE_OFF": "1"}, {API["CLASS_B_ENV"]: "1"}, {API["CLASS_B_ALT_ENV"]: "1"}):
+            with self.subTest(toggle=toggle), patch.dict(os.environ, toggle):
+                env, rec = self.run_task("server")
+                self.assertEqual(env["RUSTC_WRAPPER"], "")
+                self.assertNotIn("CARGO_INCREMENTAL", env)
+                self.assertNotIn("SCCACHE_ALLOW_INCREMENTAL", env)
+                self.assertNotIn("CARGO_PROFILE_DEV_INCREMENTAL", env)
+                self.assertNotIn("CARGO_PROFILE_TEST_INCREMENTAL", env)
+                self.assertNotIn("CARGO_PROFILE_DEV_CODEGEN_UNITS", env)
+                self.assertNotIn("CARGO_PROFILE_TEST_CODEGEN_UNITS", env)
+                self.assertFalse(rec["sccache"])
+        with patch.dict(os.environ, {"AF_SCCACHE_OFF": "1", "RUSTC_WRAPPER": "/custom/rustc-wrapper"}):
+            env, rec = self.run_task("server")
+            self.assertEqual(env["RUSTC_WRAPPER"], "/custom/rustc-wrapper")
+            self.assertFalse(rec["sccache"])
+        for wrapper in ("/custom/rustc-wrapper", ""):
+            with self.subTest(wrapper=wrapper), patch.dict(os.environ, {"RUSTC_WRAPPER": wrapper}):
+                env, rec = self.run_task("server")
+                self.assertEqual(env["RUSTC_WRAPPER"], wrapper)
+                self.assertNotIn("CARGO_INCREMENTAL", env)
+                self.assertNotIn("SCCACHE_ALLOW_INCREMENTAL", env)
+                self.assertFalse(rec["sccache"])
+        with patch.dict(os.environ, {"PATH": str(self.empty_bin)}):
+            env, rec = self.run_task("server")
+            self.assertNotIn("RUSTC_WRAPPER", env)
+            self.assertNotIn("CARGO_INCREMENTAL", env)
+            self.assertNotIn("SCCACHE_ALLOW_INCREMENTAL", env)
+            self.assertFalse(rec["sccache"])
+
+    def test_leaf_incremental_injects_quoted_config_for_explicit_packages(self):
+        with patch.dict(os.environ, {"AF_LEAF_INCREMENTAL": "1", "CARGO_INCREMENTAL": "0", "CARGO_BUILD_INCREMENTAL": "1"}):
+            env, _ = self.run_task("server-check", ["-p", "af-policy", "--package=af-redact@0.1.0", "--", "-p", "ignored"])
+            self.assertNotIn("CARGO_INCREMENTAL", env)
+            self.assertNotIn("CARGO_BUILD_INCREMENTAL", env)
+            self.assertEqual(env["CARGO_PROFILE_DEV_INCREMENTAL"], "false")
+            self.assertEqual(env["CARGO_PROFILE_TEST_INCREMENTAL"], "false")
+            self.assertEqual(env["_argv"], [
+                "--config", 'profile.dev.package."af-policy".incremental=true',
+                "--config", 'profile.test.package."af-policy".incremental=true',
+                "--config", 'profile.dev.package."af-redact".incremental=true',
+                "--config", 'profile.test.package."af-redact".incremental=true',
+                "-p", "af-policy", "--package=af-redact@0.1.0", "--", "-p", "ignored",
+            ])
+            env_eq, _ = self.run_task("server-check", ["-p=af-policy", "-p", "af-redact:0.1.0"])
+            self.assertEqual(env_eq["_argv"], [
+                "--config", 'profile.dev.package."af-policy".incremental=true',
+                "--config", 'profile.test.package."af-policy".incremental=true',
+                "--config", 'profile.dev.package."af-redact".incremental=true',
+                "--config", 'profile.test.package."af-redact".incremental=true',
+                "-p=af-policy", "-p", "af-redact:0.1.0",
+            ])
+            env_glob, _ = self.run_task("server-check", ["-p", "af-*", "--package", "https://example.com/p#foo"])
+            self.assertEqual(env_glob["_argv"], [
+                "--features", "af-desk-server/test-support",
+                "-p", "af-*", "--package", "https://example.com/p#foo",
+            ])
+            env_build, _ = self.run_task("build", ["-p", "af-policy"])
+            self.assertEqual(env_build["_argv"], ["-p", "af-policy"])
+        with patch.dict(os.environ, {"AF_LEAF_INCREMENTAL": "0"}):
+            env_off, _ = self.run_task("server-check", ["-p", "af-policy"])
+            self.assertEqual(env_off["_argv"], ["-p", "af-policy"])
+
+    def test_rust_nightly_fail_closed_and_inserts_toolchain_and_threads(self):
+        rustup = self.bin_dir / "rustup"
+        rustc = self.bin_dir / "rustc"
+        rustc.write_text("#!/bin/sh\necho 'host: aarch64-apple-darwin'\n")
+        rustc.chmod(0o755)
+        rustup.write_text("#!/bin/sh\necho 'stable-aarch64-apple-darwin (active, default)'\necho 'nightly-2026-01-15-aarch64-apple-darwin'\n")
+        rustup.chmod(0o755)
+        with patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1"}):
+            with self.assertRaisesRegex(ValueError, "rustup toolchain install nightly"):
+                self.run_task("server-check", ["-p", "af-policy"])
+            with self.assertRaisesRegex(ValueError, r"\+toolchain"):
+                self.run_task("server-check", ["+stable", "-p", "af-policy"])
+            with patch.dict(os.environ, {"RUSTUP_TOOLCHAIN": "stable"}), \
+                    self.assertRaisesRegex(ValueError, "RUSTUP_TOOLCHAIN"):
+                self.run_task("server-check", ["-p", "af-policy"])
+            env_rel, _ = self.run_task("server-check", ["--release", "-p", "af-policy"])
+            self.assertNotIn("RUSTFLAGS", env_rel)
+            env_short_rel, _ = self.run_task("server-check", ["-r", "-p", "af-policy"])
+            self.assertNotIn("RUSTFLAGS", env_short_rel)
+            env_dist, _ = self.run_task("server-check", ["--profile", "dist", "-p", "af-policy"])
+            self.assertNotIn("RUSTFLAGS", env_dist)
+        rustup.write_text(
+            "#!/bin/sh\n"
+            "echo 'stable-aarch64-apple-darwin (active, default)'\n"
+            "echo 'nightly-aarch64-apple-darwin'\n"
+            "echo 'nightly-2026-01-15-aarch64-apple-darwin'\n"
+        )
+        rustup.chmod(0o755)
+        fake_cargo = self.bin_dir / "cargo"
+        fake_cargo.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, sys\n"
+            "if len(sys.argv) >= 2 and sys.argv[1].startswith('+') and sys.argv[-1] == '-V':\n"
+            "    print(f'cargo 1.0 ({sys.argv[1]})')\n"
+            "    sys.exit(0)\n"
+            "pathlib.Path(os.environ['AF_TEST_ENV_LOG']).write_text("
+            "json.dumps({'argv': sys.argv[1:], 'rustflags': os.environ.get('RUSTFLAGS', ''), "
+            "'encoded': os.environ.get('CARGO_ENCODED_RUSTFLAGS'), "
+            "'wrapper': os.environ.get('RUSTC_WRAPPER')}))\n"
+        )
+        fake_cargo.chmod(0o755)
+        nightly_tasks = {"server-check": ("rust", "server-rs", [str(fake_cargo), "check", "--locked", "--tests"])}
+        with patch.dict(API, TASKS=nightly_tasks), \
+                patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1", "AF_LEAF_INCREMENTAL": "1", "CARGO_BUILD_JOBS": "12"}):
+            data, _ = self.run_task("server-check", ["-p", "af-policy"])
+            self.assertEqual(data["argv"], [
+                "+nightly", "check", "--locked", "--tests",
+                "--config", 'profile.dev.package."af-policy".incremental=true',
+                "--config", 'profile.test.package."af-policy".incremental=true',
+                "-p", "af-policy",
+            ])
+            self.assertEqual(data["rustflags"], "-Zthreads=8")
+            self.assertIsNone(data["encoded"])
+        with patch.dict(API, TASKS=nightly_tasks), \
+                patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1", "AF_RUST_NIGHTLY_TOOLCHAIN": "nightly-2026-01-15",
+                                        "CARGO_BUILD_JOBS": "4", "RUSTFLAGS": "-Dwarnings"}):
+            data, _ = self.run_task("server-check", ["-p", "af-policy"])
+            self.assertEqual(data["argv"], ["+nightly-2026-01-15", "check", "--locked", "--tests", "-p", "af-policy"])
+            self.assertEqual(data["rustflags"], "-Dwarnings -Zthreads=4")
+        with patch.dict(API, TASKS=nightly_tasks), \
+                patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1", "CARGO_BUILD_JOBS": "4", "RUSTFLAGS": "-Dwarnings -Zthreads=2"}):
+            data, _ = self.run_task("server-check", ["-p", "af-policy"])
+            self.assertEqual(data["rustflags"], "-Dwarnings -Zthreads=2")
+        with patch.dict(API, TASKS=nightly_tasks), \
+                patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1", "CARGO_BUILD_JOBS": "4", "CARGO_ENCODED_RUSTFLAGS": "-Dwarnings"}):
+            data, _ = self.run_task("server-check", ["-p", "af-policy"])
+            self.assertEqual(data["encoded"], "-Dwarnings\x1f-Zthreads=4")
+        with patch.dict(API, TASKS=nightly_tasks), \
+                patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1", "CARGO_BUILD_JOBS": "4", "CARGO_ENCODED_RUSTFLAGS": "-Dwarnings\x1f-Zthreads=2"}):
+            data, _ = self.run_task("server-check", ["-p", "af-policy"])
+            self.assertEqual(data["encoded"], "-Dwarnings\x1f-Zthreads=2")
+        with patch.dict(API, TASKS=nightly_tasks), \
+                patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1", "AF_RUST_NIGHTLY_TOOLCHAIN": "nightly-2026-02-01"}):
+            with self.assertRaisesRegex(ValueError, "rustup toolchain install nightly-2026-02-01"):
+                self.run_task("server-check", ["-p", "af-policy"])
+        rustc.write_text("#!/bin/sh\nexit 1\n")
+        rustc.chmod(0o755)
+        with patch.dict(API, TASKS=nightly_tasks), \
+                patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1"}):
+            with self.assertRaisesRegex(ValueError, "rustup toolchain install nightly"):
+                self.run_task("server-check", ["-p", "af-policy"])
+
+    def test_nightly_toolchain_version_change_invalidates_pass_cache(self):
+        repo = self.base / "nightly-fp-repo"
+        (repo / "server-rs").mkdir(parents=True)
+        (repo / "server-rs" / "Cargo.toml").write_text('[workspace]\nmembers = []\n')
+        git(repo, "init", "-q", "-b", "main")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "base")
+        ver_file = self.base / "nightly-version"
+        ver_file.write_text("rustc 1.98.0-nightly (aaa)\n")
+        rustc = self.bin_dir / "rustc"
+        rustc.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = '+nightly' ]; then\n"
+            f"  cat {ver_file}\n"
+            "else\n"
+            "  echo 'rustc 1.94.1 (stable)'\n"
+            "fi\n"
+        )
+        rustc.chmod(0o755)
+        cargo = self.bin_dir / "cargo"
+        cargo.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = '+nightly' ]; then\n"
+            f"  echo \"cargo $(cat {ver_file})\"\n"
+            "else\n"
+            "  echo 'cargo 1.94.1 (stable)'\n"
+            "fi\n"
+        )
+        cargo.chmod(0o755)
+        with patch.dict(API, ROOT=repo, READS={"server": ("server-rs",)},
+                        TOOLCHAINS={"server": [["rustc", "-vV"], ["cargo", "-V"]]},
+                        TASKS={"server": ("rust", "server-rs", ["cargo", "test", "--locked"])}):
+            with patch.dict(os.environ, {"AF_RUST_NIGHTLY": "1"}):
+                key_a = API["fingerprint"]("server", [])
+                ver_file.write_text("rustc 1.98.0-nightly (bbb)\n")
+                key_b = API["fingerprint"]("server", [])
+                self.assertNotEqual(key_a, key_b)
+
+    def test_volatile_env_narrowed_and_sccache_toggle_invalidates_pass_cache(self):
+        repo = self.base / "fp-repo"
+        (repo / "app").mkdir(parents=True)
+        (repo / "app" / "a.ts").write_text("a")
+        git(repo, "init", "-q", "-b", "main")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "base")
+        with patch.dict(API, ROOT=repo, READS={"trial": ("app",)},
+                        TASKS={"trial": ("client", None, ["true"])}):
+            base_key = API["fingerprint"]("trial", [])
+            for name in ("SCCACHE_DIR", "SCCACHE_CACHE_SIZE", "SCCACHE_IDLE_TIMEOUT",
+                         "SCCACHE_LOG", "SCCACHE_ERROR_LOG", "SCCACHE_SERVER_PORT",
+                         "CARGO_PROFILE_DEV_CODEGEN_UNITS", "CARGO_PROFILE_TEST_CODEGEN_UNITS",
+                         "CARGO_PROFILE_DEV_INCREMENTAL", "CARGO_PROFILE_TEST_INCREMENTAL"):
+                with self.subTest(volatile=name), patch.dict(os.environ, {name: "changed"}):
+                    self.assertEqual(API["fingerprint"]("trial", []), base_key)
+            for name in ("RUSTC_WRAPPER", "AF_SCCACHE_OFF", "AF_RUST_NIGHTLY",
+                         "AF_RUST_NIGHTLY_TOOLCHAIN", API["CLASS_B_ENV"], API["CLASS_B_ALT_ENV"]):
+                with self.subTest(keyed=name), patch.dict(os.environ, {name: "1"}):
+                    self.assertNotEqual(API["fingerprint"]("trial", []), base_key)
+            out1, out2 = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stderr(out1):
+                self.assertEqual(RUN("trial", [], 0, False, self.locks), 0)
+            self.assertFalse(json.loads(out1.getvalue())["cached"])
+            with patch.dict(os.environ, {"AF_SCCACHE_OFF": "1"}), contextlib.redirect_stderr(out2):
+                self.assertEqual(RUN("trial", [], 0, False, self.locks), 0)
+            self.assertFalse(json.loads(out2.getvalue())["cached"])
+
+
 class GpuiObserveGate(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -1784,6 +2308,64 @@ class GpuiObserveGate(unittest.TestCase):
             with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(RUN("server", args, 0, False, self.folder), 0)
                 self.assertEqual(json.loads(self.cargo_log.read_text())["args"], ["test", "--locked", *extra, *args])
+
+    def test_select_server_steps_maps_custom_lib_path_crates_and_roots(self):
+        ws = self.root / "server-rs"
+        core_dir = ws / "crates/af-desk-core"
+        routes_dir = ws / "crates/af-desk-routes"
+        server_dir = ws / "crates/af-desk-server"
+        for d in (core_dir, routes_dir, server_dir / "src/features/af_cli", server_dir / "src/routes_batch3"):
+            d.mkdir(parents=True)
+        (ws / "Cargo.toml").write_text(
+            '[workspace]\nmembers = ["crates/af-desk-core", "crates/af-desk-routes", "crates/af-desk-server"]\n'
+        )
+        (core_dir / "Cargo.toml").write_text(
+            '[package]\nname = "af-desk-core"\n[lib]\nname = "af_desk_core"\npath = "../af-desk-server/src/core_root.rs"\n'
+        )
+        (routes_dir / "Cargo.toml").write_text(
+            '[package]\nname = "af-desk-routes"\n[lib]\nname = "af_desk_routes"\npath = "../af-desk-server/src/routes3_root.rs"\n'
+            '[dependencies]\naf-desk-core = { path = "../af-desk-core" }\n'
+        )
+        (server_dir / "Cargo.toml").write_text(
+            '[package]\nname = "af-desk-server"\n[dependencies]\naf-desk-routes = { path = "../af-desk-routes" }\n'
+        )
+        (server_dir / "src/core_root.rs").write_text("pub mod auth;\n")
+        (server_dir / "src/auth.rs").write_text("#[test]\nfn checks_auth() {}\n")
+        (server_dir / "src/routes3_root.rs").write_text(
+            "pub use af_desk_core::auth;\npub mod features {\n    pub mod af_cli;\n}\npub mod routes_batch3;\n"
+        )
+        (server_dir / "src/features/af_cli/mod.rs").write_text("#[test]\nfn runs_cli() {}\n")
+        (server_dir / "src/routes_batch3/mod.rs").write_text("pub mod room_summary;\n")
+        (server_dir / "src/routes_batch3/room_summary.rs").write_text("#[test]\nfn summarizes() {}\n")
+        (server_dir / "src/lib.rs").write_text("pub use af_desk_routes::auth;\n")
+
+        auth_sel = API["select_server_steps"](["server-rs/crates/af-desk-server/src/auth.rs"])
+        self.assertEqual(auth_sel["unmatched"], [])
+        self.assertEqual(
+            auth_sel["steps"][0],
+            ("server-check", ["-p", "af-desk-core", "-p", "af-desk-routes", "-p", "af-desk-server"]),
+        )
+        self.assertIn(("server", ["-p", "af-desk-core", "--lib", "--", "auth::"]), auth_sel["steps"])
+
+        route_sel = API["select_server_steps"](["server-rs/crates/af-desk-server/src/routes_batch3/room_summary.rs"])
+        self.assertEqual(route_sel["unmatched"], [])
+        self.assertEqual(route_sel["steps"][0], ("server-check", ["-p", "af-desk-routes", "-p", "af-desk-server"]))
+        self.assertIn(
+            ("server", ["-p", "af-desk-routes", "--lib", "--", "routes_batch3::room_summary::"]),
+            route_sel["steps"],
+        )
+
+        cli_sel = API["select_server_steps"](["server-rs/crates/af-desk-server/src/features/af_cli/mod.rs"])
+        self.assertEqual(cli_sel["unmatched"], [])
+        self.assertIn(("server", ["-p", "af-desk-routes", "--lib", "--", "features::af_cli::"]), cli_sel["steps"])
+
+        root_sel = API["select_server_steps"](["server-rs/crates/af-desk-server/src/core_root.rs"])
+        self.assertEqual(root_sel["unmatched"], [])
+        self.assertIn("server-rs/crates/af-desk-server/src/core_root.rs", root_sel["full_reasons"])
+        self.assertEqual(
+            root_sel["steps"][0],
+            ("server-check", ["-p", "af-desk-core", "-p", "af-desk-routes", "-p", "af-desk-server"]),
+        )
 
     def run_gpui(self, args, platform="darwin"):
         for log in (self.patch_log, self.cargo_log):

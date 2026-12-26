@@ -24,7 +24,8 @@ export function VisualDecisionPanel({
   blocked: boolean;
 }) {
   const client = useClient();
-  const ko = useI18n().lang === "ko";
+  const { lang, t } = useI18n();
+  const ko = lang === "ko";
   const [open, setOpen] = useState(false);
   const [mode, setMode] = useState("direction");
   const game = localPage && mode !== "direction";
@@ -56,7 +57,9 @@ export function VisualDecisionPanel({
   });
   const key = (m: { accountId: string; model: string; provider: string }) =>
     [m.provider, m.accountId, m.model].map(encodeURIComponent).join("/");
-  const options = models.data?.filter((m) => (game ? m.provider === "agy" : m.provider !== "agy"));
+  const options = models.data?.filter((m) =>
+    game ? Boolean(m.supportsBoxing) : Boolean(m.supportsHorizontal),
+  );
   const selected = options?.find((m) => key(m) === modelId);
   const busy = phase !== "idle";
   const canRun =
@@ -345,9 +348,7 @@ export function VisualDecisionPanel({
                 >
                   <option value="">
                     {models.isFetching
-                      ? ko
-                        ? "불러오는 중"
-                        : "Loading"
+                      ? t("automations.problem.loading")
                       : ko
                         ? "구독 모델 선택"
                         : "Select subscription"}

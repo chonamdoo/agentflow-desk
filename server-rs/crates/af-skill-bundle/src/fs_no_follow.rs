@@ -144,7 +144,7 @@ fn collect_desk_skill_tree_no_follow(
             if out.len() >= MAX_FILES {
                 return Err(SkillBundleError::rejected(
                     "too_many_files",
-                    format!("Desk skill release exceeds {MAX_FILES} files"),
+                    format!("Nara skill release exceeds {MAX_FILES} files"),
                 ));
             }
             let max_for_file = if rel == "SKILL.md" {
@@ -157,7 +157,7 @@ fn collect_desk_skill_tree_no_follow(
             if *total_bytes > MAX_TOTAL_BYTES {
                 return Err(SkillBundleError::rejected(
                     "release_too_large",
-                    format!("Desk skill release exceeds {MAX_TOTAL_BYTES} bytes"),
+                    format!("Nara skill release exceeds {MAX_TOTAL_BYTES} bytes"),
                 ));
             }
             out.push((rel, bytes));
@@ -378,7 +378,7 @@ fn collect_desk_skill_fd_no_follow(
                 if out.len() >= MAX_FILES {
                     return Err(SkillBundleError::rejected(
                         "too_many_files",
-                        format!("Desk skill release exceeds {MAX_FILES} files"),
+                        format!("Nara skill release exceeds {MAX_FILES} files"),
                     ));
                 }
                 let max_for_file = if rel == "SKILL.md" {
@@ -413,7 +413,7 @@ fn collect_desk_skill_fd_no_follow(
                 if *total_bytes > MAX_TOTAL_BYTES {
                     return Err(SkillBundleError::rejected(
                         "release_too_large",
-                        format!("Desk skill release exceeds {MAX_TOTAL_BYTES} bytes"),
+                        format!("Nara skill release exceeds {MAX_TOTAL_BYTES} bytes"),
                     ));
                 }
                 out.push((rel, bytes));
@@ -1098,27 +1098,6 @@ impl PinnedDirHandle {
             let id = handle.identity()?;
             on_dir(path, id)?;
             Ok((handle, path.to_path_buf()))
-        }
-    }
-
-    pub fn open_exact_no_follow(path: &Path) -> Result<Self, SkillBundleError> {
-        #[cfg(unix)]
-        {
-            let fd = open_dir_fd_no_follow(path)?;
-            Ok(Self { fd })
-        }
-        #[cfg(not(unix))]
-        {
-            let (_, meta) = open_dir_no_follow(path)?;
-            if !meta.file_type().is_dir() {
-                return Err(SkillBundleError::rejected(
-                    "not_a_directory",
-                    format!("Path is not a directory: {}", path.display()),
-                ));
-            }
-            Ok(Self {
-                path: path.to_path_buf(),
-            })
         }
     }
 

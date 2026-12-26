@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.BotChecklistSnapshot
 import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
 import com.agentflow.mobile.core.model.BotDashboardDecisionItem
+import com.agentflow.mobile.core.model.BotDashboardMetricDraft
 import com.agentflow.mobile.core.model.BotDashboardMilestoneDraft
 import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotMemoryDraft
@@ -14,6 +15,7 @@ import com.agentflow.mobile.core.model.BotPageBundle
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.BotPageSummary
 import com.agentflow.mobile.core.model.BotToneSnapshot
+import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.domain.repository.BotParityRepository
@@ -36,12 +38,25 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
+
+internal fun isCrossProjectBot(
+    botProjectId: String?,
+    currentHostProjectId: String?,
+): Boolean {
+    val botProject = botProjectId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+    val currentProject = currentHostProjectId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+    return botProject != currentProject
+}
 
 @Immutable
 data class BotParityUiState(
     val hostId: String? = null,
     val botId: String? = null,
     val writable: Boolean = false,
+    val estopActive: Boolean = false,
+    val crossProjectBlocked: Boolean = false,
+    val hostMode: HostMode = HostMode.NORMAL,
     val loading: Boolean = false,
     val tone: BotToneSnapshot? = null,
     val toneError: String? = null,
@@ -65,7 +80,20 @@ data class BotParityUiState(
     val checklistError: String? = null,
     val busyChecklistItemIds: ImmutableSet<String> = persistentSetOf(),
     val noticeMessage: String? = null,
-)
+) {
+    val dashboardMutationBlockedReason: String?
+        get() = when {
+            !writable -> "보기 권한 연결에서는 대시보드를 바꿀 수 없어요."
+            estopActive -> "긴급 정지가 켜져 있어 대시보드를 바꿀 수 없어요."
+            hostMode == HostMode.BOOT_HOLD -> "컴퓨터가 재개 대기 상태라 대시보드를 바꿀 수 없어요."
+            hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING -> "호스트 점검 중이라 대시보드를 바꿀 수 없어요."
+            crossProjectBlocked -> "다른 프로젝트에 속한 봇의 대시보드는 여기서 바꿀 수 없어요."
+            else -> null
+        }
+
+    val canMutateDashboard: Boolean
+        get() = dashboardMutationBlockedReason == null
+}
 
 @HiltViewModel
 class BotParityViewModel private constructor(
@@ -113,6 +141,9 @@ class BotParityViewModel private constructor(
         pageWatch.stop()
         pendingConfirmPreviewSha = null
         pendingConfirmRequestId = null
+        val sameHost = boundHost == host
+        val carriedEstop = if (sameHost) _state.value.estopActive else false
+        val carriedHostMode = if (sameHost) _state.value.hostMode else HostMode.NORMAL
         boundHost = host
         boundBotId = cleanBot
         val writable = host != null && ParityPermissionPolicy.isWritable(host.scope)
@@ -120,10 +151,32 @@ class BotParityViewModel private constructor(
             hostId = host?.id,
             botId = cleanBot,
             writable = writable,
+            estopActive = carriedEstop,
+            hostMode = carriedHostMode,
             checklistBlockId = cleanBlock,
         )
         if (host != null && cleanBot != null) {
             refreshAll()
+        }
+    }
+
+    fun updateDashboardGuards(
+        estopActive: Boolean,
+        crossProjectBlocked: Boolean = false,
+        hostMode: HostMode = HostMode.NORMAL,
+    ) {
+        if (_state.value.estopActive == estopActive &&
+            _state.value.crossProjectBlocked == crossProjectBlocked &&
+            _state.value.hostMode == hostMode
+        ) {
+            return
+        }
+        _state.update {
+            it.copy(
+                estopActive = estopActive,
+                crossProjectBlocked = crossProjectBlocked,
+                hostMode = hostMode,
+            )
         }
     }
 
@@ -178,67 +231,79 @@ class BotParityViewModel private constructor(
         }
         loadJob = viewModelScope.launch {
             try {
-                val toneRes = repository.loadTone(host, botId)
-                if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
-                toneRes.onSuccess { tone ->
-                    _state.update { it.copy(tone = tone, toneError = null) }
-                }.onFailure { err ->
-                    _state.update { it.copy(toneError = err.message) }
-                }
-
-                val pagesRes = repository.loadPages(host, botId)
-                if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
-                pagesRes.onSuccess { pages ->
-                    _state.update { it.copy(pages = pages.toImmutableList(), pagesError = null) }
-                }.onFailure { err ->
-                    _state.update { it.copy(pagesError = err.message) }
-                }
-
-                val dashRes = repository.loadDashboard(host, botId)
-                if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
-                if (dashboardEdits == editsBefore) dashRes.onSuccess { dash ->
-                    _state.update {
-                        it.copy(dashboard = dash, dashboardError = null, dashboardRevoked = false)
+                supervisorScope {
+                    launch {
+                        val toneRes = repository.loadTone(host, botId)
+                        if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
+                        toneRes.onSuccess { tone ->
+                            _state.update { it.copy(tone = tone, toneError = null) }
+                        }.onFailure { err ->
+                            _state.update { it.copy(toneError = err.message) }
+                        }
                     }
-                }.onFailure { err ->
-                    val gone = (err as? ParityFailureException)?.isGone == true
-                    _state.update {
-                        it.copy(
-                            dashboard = if (gone) null else it.dashboard,
-                            dashboardRevoked = gone,
-                            dashboardError = err.message,
-                        )
+
+                    launch {
+                        val pagesRes = repository.loadPages(host, botId)
+                        if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
+                        pagesRes.onSuccess { pages ->
+                            _state.update { it.copy(pages = pages.toImmutableList(), pagesError = null) }
+                        }.onFailure { err ->
+                            _state.update { it.copy(pagesError = err.message) }
+                        }
                     }
-                }
 
-                val memRes = repository.loadMemory(host, botId, includeInactive = true)
-                if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
-                memRes.onSuccess { notes ->
-                    _state.update { it.copy(memoryNotes = notes.toImmutableList(), memoryError = null) }
-                }.onFailure { err ->
-                    _state.update { it.copy(memoryError = err.message) }
-                }
-
-                if (checklistBlockId != null) {
-                    val checklistRes = repository.loadChecklist(host, botId, checklistBlockId)
-                    if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
-                    if (_state.value.checklistBlockId == checklistBlockId) {
-                        checklistRes.onSuccess { snap ->
+                    launch {
+                        val dashRes = repository.loadDashboard(host, botId)
+                        if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
+                        if (dashboardEdits == editsBefore) dashRes.onSuccess { dash ->
                             _state.update {
-                                it.copy(
-                                    checklist = snap,
-                                    checklistUnavailable = false,
-                                    checklistError = null,
-                                )
+                                it.copy(dashboard = dash, dashboardError = null, dashboardRevoked = false)
                             }
                         }.onFailure { err ->
-                            val capUnavailable = (err as? ParityFailureException)?.isCapabilityUnavailable == true
+                            val gone = (err as? ParityFailureException)?.isGone == true
                             _state.update {
                                 it.copy(
-                                    checklist = if (capUnavailable) null else it.checklist,
-                                    checklistUnavailable = capUnavailable,
-                                    checklistError = err.message,
+                                    dashboard = if (gone) null else it.dashboard,
+                                    dashboardRevoked = gone,
+                                    dashboardError = err.message,
                                 )
+                            }
+                        }
+                    }
+
+                    launch {
+                        val memRes = repository.loadMemory(host, botId, includeInactive = true)
+                        if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
+                        memRes.onSuccess { notes ->
+                            _state.update { it.copy(memoryNotes = notes.toImmutableList(), memoryError = null) }
+                        }.onFailure { err ->
+                            _state.update { it.copy(memoryError = err.message) }
+                        }
+                    }
+
+                    if (checklistBlockId != null) {
+                        launch {
+                            val checklistRes = repository.loadChecklist(host, botId, checklistBlockId)
+                            if (!isCurrentLoad(expectedBinding, expectedLoad, host, botId)) return@launch
+                            if (_state.value.checklistBlockId == checklistBlockId) {
+                                checklistRes.onSuccess { snap ->
+                                    _state.update {
+                                        it.copy(
+                                            checklist = snap,
+                                            checklistUnavailable = false,
+                                            checklistError = null,
+                                        )
+                                    }
+                                }.onFailure { err ->
+                                    val capUnavailable = (err as? ParityFailureException)?.isCapabilityUnavailable == true
+                                    _state.update {
+                                        it.copy(
+                                            checklist = if (capUnavailable) null else it.checklist,
+                                            checklistUnavailable = capUnavailable,
+                                            checklistError = err.message,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -355,6 +420,36 @@ class BotParityViewModel private constructor(
         }
     }
 
+    fun previewDashboardGoalAndFirstMilestone(goal: String, milestoneTitle: String) {
+        val active = _state.value.dashboard as? BotDashboardSnapshot.Active
+        val baseLayout = active?.preview?.layout ?: active?.confirmed?.layout
+        val existingMilestones = baseLayout?.milestones ?: active?.milestones.orEmpty()
+        val nextMilestones = if (existingMilestones.isEmpty()) {
+            listOf(
+                BotDashboardMilestoneDraft(
+                    milestoneId = "ms-1",
+                    title = milestoneTitle,
+                    status = "planned",
+                ),
+            )
+        } else {
+            existingMilestones.mapIndexed { index, item ->
+                BotDashboardMilestoneDraft(
+                    milestoneId = item.milestoneId,
+                    title = if (index == 0) milestoneTitle else item.title,
+                    status = if (item.status == "completed" || item.status == "done") "in_progress" else item.status,
+                    evidenceLinks = item.evidenceLinks,
+                )
+            }
+        }
+        previewDashboard(
+            goal = goal,
+            milestones = nextMilestones,
+            widgets = baseLayout?.widgets?.takeIf { it.isNotEmpty() },
+            staleAfterSec = baseLayout?.staleAfterSec ?: active?.staleAfterSec,
+        )
+    }
+
     fun previewDashboard(
         goal: String,
         milestones: List<BotDashboardMilestoneDraft>,
@@ -363,34 +458,42 @@ class BotParityViewModel private constructor(
     ) {
         val host = boundHost ?: return
         val botId = boundBotId ?: return
-        if (!_state.value.writable || _state.value.mutatingDashboard) return
+        if (!_state.value.canMutateDashboard || _state.value.mutatingDashboard) return
+        val cleanGoal = goal.trim()
+        val cleanMilestones = milestones.mapNotNull { draft ->
+            val title = draft.title.trim()
+            val id = draft.milestoneId.trim().ifBlank { "ms-1" }
+            if (title.isEmpty()) null else draft.copy(milestoneId = id, title = title)
+        }
+        if (cleanGoal.isEmpty() || cleanMilestones.isEmpty()) {
+            _state.update { it.copy(dashboardError = "목표와 단계 제목을 모두 입력해 주세요.") }
+            return
+        }
         val expectedBinding = bindingGeneration
-        _state.update { it.copy(mutatingDashboard = true, dashboardError = null) }
+        dashboardEdits++
+        _state.update { it.copy(mutatingDashboard = true, dashboardError = null, noticeMessage = null) }
         viewModelScope.launch {
             try {
-                repository.previewDashboard(host, botId, goal, milestones, widgets, staleAfterSec)
+                repository.previewDashboard(host, botId, cleanGoal, cleanMilestones, widgets, staleAfterSec)
                     .onSuccess { dash ->
                         if (isCurrentBinding(expectedBinding, host, botId)) {
                             pendingConfirmPreviewSha = null
                             pendingConfirmRequestId = null
                             _state.update {
-                                it.copy(dashboard = dash, dashboardError = null, dashboardRevoked = false)
-                            }
-                        }
-                    }.onFailure { err ->
-                        if (isCurrentBinding(expectedBinding, host, botId)) {
-                            val gone = (err as? ParityFailureException)?.isGone == true
-                            _state.update {
                                 it.copy(
-                                    dashboard = if (gone) null else it.dashboard,
-                                    dashboardRevoked = gone,
-                                    dashboardError = err.message,
+                                    dashboard = dash,
+                                    dashboardError = null,
+                                    dashboardRevoked = false,
+                                    noticeMessage = "대시보드 미리보기를 만들었습니다. 확정해야 반영됩니다.",
                                 )
                             }
                         }
+                    }.onFailure { err ->
+                        showDashboardFailure(expectedBinding, host, botId, err)
                     }
             } finally {
                 if (isCurrentBinding(expectedBinding, host, botId)) {
+                    dashboardEdits++
                     _state.update { it.copy(mutatingDashboard = false) }
                 }
             }
@@ -400,7 +503,7 @@ class BotParityViewModel private constructor(
     fun confirmDashboard(previewSha256: String, requestId: String? = null) {
         val host = boundHost ?: return
         val botId = boundBotId ?: return
-        if (!_state.value.writable || _state.value.mutatingDashboard) return
+        if (!_state.value.canMutateDashboard || _state.value.mutatingDashboard) return
         val expectedBinding = bindingGeneration
         val cleanSha = previewSha256.trim()
         val effectiveRequestId = requestId?.trim()?.takeIf { it.isNotEmpty() }
@@ -412,7 +515,8 @@ class BotParityViewModel private constructor(
                     pendingConfirmRequestId = it
                 }
             }
-        _state.update { it.copy(mutatingDashboard = true, dashboardError = null) }
+        dashboardEdits++
+        _state.update { it.copy(mutatingDashboard = true, dashboardError = null, noticeMessage = null) }
         viewModelScope.launch {
             try {
                 repository.confirmDashboard(host, botId, cleanSha, effectiveRequestId, null)
@@ -437,19 +541,145 @@ class BotParityViewModel private constructor(
                             }
                         }
                     }.onFailure { err ->
-                        if (isCurrentBinding(expectedBinding, host, botId)) {
-                            val gone = (err as? ParityFailureException)?.isGone == true
-                            _state.update {
-                                it.copy(
-                                    dashboard = if (gone) null else it.dashboard,
-                                    dashboardRevoked = gone,
-                                    dashboardError = err.message,
-                                )
-                            }
-                        }
+                        showDashboardFailure(expectedBinding, host, botId, err)
                     }
             } finally {
                 if (isCurrentBinding(expectedBinding, host, botId)) {
+                    dashboardEdits++
+                    _state.update { it.copy(mutatingDashboard = false) }
+                }
+            }
+        }
+    }
+
+    fun recordMetric(
+        metricId: String,
+        label: String,
+        rawValue: String,
+        unit: String,
+    ) {
+        val host = boundHost ?: return
+        val botId = boundBotId ?: return
+        if (!_state.value.canMutateDashboard || _state.value.mutatingDashboard) return
+        val cleanId = metricId.trim()
+        if (cleanId.isEmpty()) {
+            _state.update { it.copy(dashboardError = "지표 ID를 입력해 주세요.") }
+            return
+        }
+        val cleanRawValue = rawValue.trim()
+        val parsedValue: Double? = if (cleanRawValue.isEmpty()) {
+            null
+        } else {
+            val number = cleanRawValue.toDoubleOrNull()
+            if (number == null || !number.isFinite()) {
+                _state.update { it.copy(dashboardError = "지표 값은 숫자로 입력하거나 비워 두세요.") }
+                return
+            }
+            number
+        }
+        val expectedBinding = bindingGeneration
+        dashboardEdits++
+        _state.update { it.copy(mutatingDashboard = true, dashboardError = null, noticeMessage = null) }
+        viewModelScope.launch {
+            try {
+                val draft = BotDashboardMetricDraft(
+                    metricId = cleanId,
+                    label = label.trim().ifBlank { cleanId },
+                    value = parsedValue,
+                    unit = unit.trim(),
+                )
+                repository.recordDashboardMetrics(host, botId, listOf(draft))
+                    .onSuccess { updatedMetrics ->
+                        if (isCurrentBinding(expectedBinding, host, botId)) {
+                            val refreshed = repository.loadDashboard(host, botId)
+                            if (isCurrentBinding(expectedBinding, host, botId)) {
+                                val nextDashboard = refreshed.getOrNull()
+                                    ?: (_state.value.dashboard as? BotDashboardSnapshot.Active)
+                                        ?.copy(metrics = updatedMetrics)
+                                _state.update {
+                                    it.copy(
+                                        dashboard = nextDashboard ?: it.dashboard,
+                                        dashboardError = null,
+                                        dashboardRevoked = false,
+                                        noticeMessage = "지표를 저장했습니다.",
+                                    )
+                                }
+                            }
+                        }
+                    }.onFailure { err ->
+                        showDashboardFailure(expectedBinding, host, botId, err)
+                    }
+            } finally {
+                if (isCurrentBinding(expectedBinding, host, botId)) {
+                    dashboardEdits++
+                    _state.update { it.copy(mutatingDashboard = false) }
+                }
+            }
+        }
+    }
+
+    fun deleteDashboard() {
+        val host = boundHost ?: return
+        val botId = boundBotId ?: return
+        if (!_state.value.canMutateDashboard || _state.value.mutatingDashboard) return
+        val expectedBinding = bindingGeneration
+        dashboardEdits++
+        _state.update { it.copy(mutatingDashboard = true, dashboardError = null, noticeMessage = null) }
+        viewModelScope.launch {
+            try {
+                repository.deleteDashboard(host, botId)
+                    .onSuccess { deleted ->
+                        if (isCurrentBinding(expectedBinding, host, botId)) {
+                            pendingConfirmPreviewSha = null
+                            pendingConfirmRequestId = null
+                            _state.update {
+                                it.copy(
+                                    dashboard = deleted,
+                                    dashboardError = null,
+                                    dashboardRevoked = false,
+                                    noticeMessage = "대시보드를 삭제했습니다. 필요하면 복구할 수 있습니다.",
+                                )
+                            }
+                        }
+                    }.onFailure { err ->
+                        showDashboardFailure(expectedBinding, host, botId, err)
+                    }
+            } finally {
+                if (isCurrentBinding(expectedBinding, host, botId)) {
+                    dashboardEdits++
+                    _state.update { it.copy(mutatingDashboard = false) }
+                }
+            }
+        }
+    }
+
+    fun restoreDashboard() {
+        val host = boundHost ?: return
+        val botId = boundBotId ?: return
+        if (!_state.value.canMutateDashboard || _state.value.mutatingDashboard) return
+        val expectedBinding = bindingGeneration
+        dashboardEdits++
+        _state.update { it.copy(mutatingDashboard = true, dashboardError = null, noticeMessage = null) }
+        viewModelScope.launch {
+            try {
+                repository.restoreDashboard(host, botId)
+                    .onSuccess { restored ->
+                        if (isCurrentBinding(expectedBinding, host, botId)) {
+                            _state.update {
+                                it.copy(
+                                    dashboard = restored,
+                                    dashboardError = null,
+                                    dashboardRevoked = false,
+                                    noticeMessage = "삭제된 대시보드를 복구했습니다.",
+                                )
+                            }
+                        }
+                    }.onFailure { err ->
+                        showDashboardFailure(expectedBinding, host, botId, err)
+                    }
+            } finally {
+                if (isCurrentBinding(expectedBinding, host, botId)) {
+                    dashboardEdits++
                     _state.update { it.copy(mutatingDashboard = false) }
                 }
             }
@@ -459,7 +689,7 @@ class BotParityViewModel private constructor(
     fun confirmDecision(shown: BotDashboardDecisionItem) {
         val host = boundHost ?: return
         val botId = boundBotId ?: return
-        if (!_state.value.writable || _state.value.mutatingDashboard) return
+        if (!_state.value.canMutateDashboard || _state.value.mutatingDashboard) return
         val expectedBinding = bindingGeneration
         dashboardEdits++
         _state.update { it.copy(mutatingDashboard = true, dashboardError = null, noticeMessage = null) }
@@ -477,6 +707,7 @@ class BotParityViewModel private constructor(
                     _state.update { it.copy(dashboardError = whyDecisionCannotBeConfirmed(shown, items)) }
                     return@launch
                 }
+                val expectedVersion = (latest as? BotDashboardSnapshot.Active)?.decisionsVersion
                 val updated = repository.updateDecisions(
                     host,
                     botId,
@@ -489,14 +720,24 @@ class BotParityViewModel private constructor(
                             evidenceLinks = item.evidenceLinks,
                         )
                     },
+                    expectedDecisionsVersion = expectedVersion,
                 ).getOrElse { err ->
-                    showDashboardFailure(expectedBinding, host, botId, err)
+                    if (isDecisionsConflict(err)) {
+                        showDecisionsAgain(expectedBinding, host, botId)
+                    } else {
+                        showDashboardFailure(expectedBinding, host, botId, err)
+                    }
                     return@launch
                 }
                 if (isCurrentBinding(expectedBinding, host, botId)) {
                     _state.update { current ->
                         val active = current.dashboard as? BotDashboardSnapshot.Active
-                        current.copy(dashboard = active?.copy(decisionItems = updated) ?: current.dashboard)
+                        current.copy(
+                            dashboard = active?.copy(
+                                decisionItems = updated,
+                                decisionsVersion = null,
+                            ) ?: current.dashboard,
+                        )
                     }
                 }
             } finally {
@@ -527,6 +768,48 @@ class BotParityViewModel private constructor(
                 "그 사이 정해졌거나 상태가 바뀐 항목이에요. 목록을 새로 불러왔어요."
             else -> "그 사이 내용이 바뀐 항목이에요. 새 내용을 보고 다시 눌러 주세요."
         }
+    }
+
+    private suspend fun showDecisionsAgain(expectedBinding: Long, host: HostProfile, botId: String) {
+        if (!isCurrentBinding(expectedBinding, host, botId)) return
+        val latest = repository.loadDashboard(host, botId).getOrElse { err ->
+            if (!isCurrentBinding(expectedBinding, host, botId)) return
+            val gone = (err as? ParityFailureException)?.isGone == true
+            _state.update {
+                it.copy(
+                    dashboard = if (gone) null else it.dashboard,
+                    dashboardRevoked = gone,
+                    dashboardError = when {
+                        gone -> err.message
+                        isLostOnTheWay(err) -> DECISION_CONFLICT_NOT_READ_AGAIN
+                        else -> err.message
+                    },
+                )
+            }
+            return
+        }
+        if (!isCurrentBinding(expectedBinding, host, botId)) return
+        _state.update {
+            it.copy(
+                dashboard = latest,
+                dashboardRevoked = false,
+                dashboardError = DECISION_CONFLICT_SHOWN_AGAIN,
+            )
+        }
+    }
+
+    private fun isDecisionsConflict(err: Throwable): Boolean {
+        val failure = err as? ParityFailureException ?: return false
+        return (failure.httpStatus == 409 || failure.isConflict) &&
+            failure.code.trim().lowercase() == "dashboard_decisions_conflict"
+    }
+
+    private fun isLostOnTheWay(err: Throwable): Boolean {
+        val failure = err as? ParityFailureException ?: return false
+        val status = failure.httpStatus
+        return failure.code == "network_error" ||
+            (status != null && status in 500..599) ||
+            failure.code.lowercase() in DECISION_SERVER_FAILURE_CODES
     }
 
     private fun showDashboardFailure(expectedBinding: Long, host: HostProfile, botId: String, err: Throwable) {
@@ -810,3 +1093,16 @@ class BotParityViewModel private constructor(
         }
     }
 }
+
+private const val DECISION_CONFLICT_SHOWN_AGAIN =
+    "그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 보고 다시 눌러 주세요."
+private const val DECISION_CONFLICT_NOT_READ_AGAIN =
+    "그 사이 다른 곳에서 목록이 바뀌어 저장하지 않았어요. 새 목록을 불러오지 못했으니 새로 고친 뒤 다시 눌러 주세요."
+private val DECISION_SERVER_FAILURE_CODES = setOf(
+    "database_error",
+    "internal_error",
+    "http_500",
+    "http_502",
+    "http_503",
+    "http_504",
+)

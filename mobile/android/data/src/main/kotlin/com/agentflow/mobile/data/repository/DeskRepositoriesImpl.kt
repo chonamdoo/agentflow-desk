@@ -29,6 +29,8 @@ import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.data.mapper.OutboundSendMapper
+import com.agentflow.mobile.data.mapper.approvalsWithStoppedRuns
 import com.agentflow.mobile.data.mapper.ParallelReviewMapper
 import com.agentflow.mobile.data.mapper.mapProviderDirectory
 import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
@@ -42,6 +44,7 @@ import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.EstopRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import com.agentflow.mobile.domain.repository.InboxDismissResult
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.usecase.GenUiThread
@@ -50,6 +53,8 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChangedBy
@@ -75,6 +80,29 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
         approvalFeedStore = ApprovalFeedStateStore(),
         dispatchLedger = ApprovalDispatchLedger(),
     )
+
+    override suspend fun dismissInboxItems(ids: List<String>): Result<InboxDismissResult> = runSuspendCatching {
+        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (!MobileScope.isMobileOwner(active.scope)) {
+            throw IllegalStateException("보기만 권한에서는 알림을 정리할 수 없어요.")
+        }
+        val cleanIds = ids.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanIds.isEmpty()) return@runSuspendCatching InboxDismissResult(updated = 0)
+        val response = apiService.dismissInboxItems(
+            com.agentflow.mobile.core.network.dto.DismissInboxRequestDto(ids = cleanIds),
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            val fallback = when (response.code()) {
+                403 -> "이 알림을 정리할 권한이 없어요."
+                else -> "알림을 정리하지 못했어요 (HTTP ${response.code()})"
+            }
+            throw IllegalStateException(err?.message?.takeIf { it.isNotBlank() } ?: fallback)
+        }
+        InboxDismissResult(updated = body.updated, skippedAfIds = body.skippedAfIds)
+    }
 
     override suspend fun fetchSnapshot(): Result<DeskSnapshot> {
         val requestHost = hostRepository.activeProfile.value
@@ -155,20 +183,31 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                 )
                 throw IllegalStateException(message)
             }
-            val botsRes = runCatching { apiService.getBots() }.getOrNull()
-            val (approvalFeedState, approvalsBody) = readApprovalFeed(requestHost, sessionKey)
-            val approvals = (approvalFeedState as? ApprovalFeedState.Loaded)?.items.orEmpty()
-            if (isStillActiveHost(requestHost)) {
-                approvalFeedStore.record(sessionKey, generation, approvalFeedState)
-                if (approvalFeedState is ApprovalFeedState.Loaded) {
-                    dispatchLedger.reconcileAuthoritativePending(
-                        pendingIds = approvals.mapTo(mutableSetOf()) { it.approvalId },
-                        expectedGeneration = ledgerGeneration,
-                    )
+            val (botsRes, approvalFeedState, approvalsBody, statusRes, roomsRes) = coroutineScope {
+                val botsDeferred = async { runSuspendCatching { apiService.getBots() }.getOrNull() }
+                val approvalsDeferred = async { readApprovalFeed(requestHost, sessionKey) }
+                val statusDeferred = async { runSuspendCatching { apiService.getBotsStatus() }.getOrNull() }
+                val roomsDeferred = async { runSuspendCatching { apiService.getRooms() }.getOrNull() }
+                val (feedState, feedBody) = approvalsDeferred.await()
+                val loadedApprovals = (feedState as? ApprovalFeedState.Loaded)?.items.orEmpty()
+                if (isStillActiveHost(requestHost)) {
+                    approvalFeedStore.record(sessionKey, generation, feedState)
+                    if (feedState is ApprovalFeedState.Loaded) {
+                        dispatchLedger.reconcileAuthoritativePending(
+                            pendingIds = loadedApprovals.mapTo(mutableSetOf()) { it.approvalId },
+                            expectedGeneration = ledgerGeneration,
+                        )
+                    }
                 }
+                SnapshotReads(
+                    botsRes = botsDeferred.await(),
+                    approvalFeedState = feedState,
+                    approvalsBody = feedBody,
+                    statusRes = statusDeferred.await(),
+                    roomsRes = roomsDeferred.await(),
+                )
             }
-            val statusRes = runCatching { apiService.getBotsStatus() }.getOrNull()
-            val roomsRes = runCatching { apiService.getRooms() }.getOrNull()
+            val approvals = (approvalFeedState as? ApprovalFeedState.Loaded)?.items.orEmpty()
             val status = statusRes?.body()
             val estopActive = status?.estop ?: approvalsBody?.estop ?: false
             val bots = botsRes?.body()?.bots.orEmpty()
@@ -180,6 +219,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                 }
 
             val parallelReviewAvailable = ParallelReviewMapper.isParallelReviewAvailable(snapBody.capabilities)
+            val sideChatAvailable = snapBody.capabilities?.items?.get("sessions.side_chat")?.state == "available"
             Result.success(
                 DeskSnapshot(
                     serverVersion = snapBody.serverVersion,
@@ -209,10 +249,16 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     orchestratorSessionId = snapBody.roleSessions?.orchestrator,
                     hostMode = HostMode.fromWire(snapBody.hostMode),
                     projects = DeskMappers.mapRegisteredProjects(snapBody.projects, snapBody.sessions, snapBody.af),
+                    followupsEnabled = snapBody.settings?.followups?.enabled ?: true,
+                    followupsSendOnClick = snapBody.settings?.followups?.sendOnClick ?: false,
                     approvalFeedState = approvalFeedState,
                     parallelReviewAvailable = parallelReviewAvailable,
+                    sideChatAvailable = sideChatAvailable,
                     projectMaterialsAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
                         ?.items?.get("projects.materials")?.state == "available",
+                    liveSurfaceAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
+                        ?.items?.get(com.agentflow.mobile.core.model.LiveSurfaceConstants.CAPABILITY_SURFACE)
+                        ?.state == "available",
                     providers = mapProviderDirectory(snapBody.providers),
                 ),
             )
@@ -225,6 +271,14 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
             Result.failure(t)
         }
     }
+
+    private data class SnapshotReads(
+        val botsRes: retrofit2.Response<com.agentflow.mobile.core.network.dto.BotsListResponseDto>?,
+        val approvalFeedState: ApprovalFeedState,
+        val approvalsBody: BotApprovalsResponseDto?,
+        val statusRes: retrofit2.Response<com.agentflow.mobile.core.network.dto.BotsStatusDto>?,
+        val roomsRes: retrofit2.Response<com.agentflow.mobile.core.network.dto.RoomsResponseDto>?,
+    )
 
     private fun fetchFailureFeedState(error: Throwable): ApprovalFeedState.Error = when (error) {
         is SerializationException, is IllegalArgumentException -> ApprovalFeedState.Error(
@@ -311,9 +365,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                 httpStatus = httpCode,
             ) to null
         }
-        val cardsById = body.cards.associateBy { it.approvalId }
-        val items = body.approvals.map { dto -> DeskMappers.mapApproval(dto, cardsById[dto.approvalId]) }
-        return ApprovalFeedState.Loaded(items) to body
+        return ApprovalFeedState.Loaded(approvalsWithStoppedRuns(body) + OutboundSendMapper.approvedButUnsent(body)) to body
     }
 }
 
@@ -351,7 +403,7 @@ class ApprovalRepositoryImpl @Inject constructor(
             return Result.success(
                 refused(
                     decision.approvalId,
-                    "거부 — 연결된 Desk 호스트가 없어 승인 동사를 전송하지 않았습니다",
+                    "거부 — 연결된 Nara 호스트가 없어 승인 동사를 전송하지 않았습니다",
                 ),
             )
         }
@@ -371,6 +423,7 @@ class ApprovalRepositoryImpl @Inject constructor(
                 ),
             )
         }
+        decision.stoppedRun?.let { return cancelStoppedRun(apiService, dispatchLedger, decision, it) }
         val normalizedDigest = decision.payloadSha256.trim().lowercase()
         if (!SHA256_HEX_REGEX.matches(normalizedDigest) || decision.policyEpoch < 1) {
             dispatchLedger.recordBlockedBeforeDispatch(
@@ -686,6 +739,7 @@ class ApprovalRepositoryImpl @Inject constructor(
                 exitCode = AfExitCode.REFUSED,
                 awaitingSnapshot = false,
                 detail = detail,
+                errorCode = code,
             )
         }
         423, 429 -> ApprovalOutcome(
@@ -709,7 +763,10 @@ class ApprovalRepositoryImpl @Inject constructor(
         private const val MAX_REASON_CHARS = 2000
         private val TERMINAL_CONFLICT_CODES = setOf(
             "approval_not_pending",
+            "approval_not_pending_or_expired",
             "approval_already_consumed",
+            "approval_already_consumed_or_mismatched",
+            "approval_epoch_mismatch",
             "ticket_already_consumed",
             "approval_expired",
             "approval_not_found",
@@ -762,7 +819,7 @@ class BotStreamRepositoryImpl @Inject constructor(
                     val (key, profile) = pair ?: run {
                         emit(
                             AgUiStreamSignal.StreamError(
-                                message = "연결된 Desk 호스트가 없습니다. 연결 탭에서 Tailscale 호스트를 연결하세요.",
+                                message = "연결된 Nara 호스트가 없습니다. 연결 탭에서 Tailscale 호스트를 연결하세요.",
                                 willRetry = false,
                             ),
                         )
@@ -881,7 +938,7 @@ class EstopRepositoryImpl @Inject constructor(
 
     private fun requireHostSession(): Pair<HostProfile, com.agentflow.mobile.core.network.interceptor.ActiveHostEndpoint?> {
         val active = hostRepository.activeProfile.value
-            ?: throw IllegalStateException("연결된 Desk 호스트가 없어 전체 봇 멈춤 상태를 변경할 수 없습니다")
+            ?: throw IllegalStateException("연결된 Nara 호스트가 없어 전체 봇 멈춤 상태를 변경할 수 없습니다")
         if (sessionExpiry.isExpired(active)) throw UnauthorizedSessionException()
         val endpoint = registry.snapshot()?.takeIf { it.baseUrl == active.baseUrl }
         return active to endpoint

@@ -156,6 +156,25 @@ private final class BotHttpStubRecorder: @unchecked Sendable {
     }
 }
 
+private actor UnauthorizedRecallClientStub: ConversationRecallClientProtocol {
+    func loadCapabilities() async throws -> ConversationRecallCapabilities { throw DomainError.unauthorized }
+    func searchOwnerTranscripts(
+        query: String,
+        projectId: String?,
+        sessionId: String?,
+        role: String?,
+        includeArchived: Bool,
+        limit: Int,
+        cursor: String?
+    ) async throws -> OwnerTranscriptSearchResponse { throw DomainError.unauthorized }
+    func fetchItemSource(sessionId: String, itemId: String) async throws -> OwnerItemSource { throw DomainError.unauthorized }
+    func listMemories(projectId: String?, excludeMemoryIds: [String]) async throws -> RecallMemoryListResponse { throw DomainError.unauthorized }
+    func getMemory(memoryId: String) async throws -> RecallMemoryResponse { throw DomainError.unauthorized }
+    func approveMemory(_ request: ApproveRecallMemoryRequest) async throws -> ApproveRecallMemoryResponse { throw DomainError.unauthorized }
+    func revokeMemory(memoryId: String) async throws -> RevokeRecallMemoryResponse { throw DomainError.unauthorized }
+    func listAudit(limit: Int) async throws -> RecallAuditListResponse { throw DomainError.unauthorized }
+}
+
 private actor FakeBotDashboardMemoryClient: BotDashboardMemoryClientProtocol {
     var dashboardResult: Result<BotDashboardSnapshot, Error> = .success(BotDashboardSnapshot(botId: "bot-1"))
     var toneResult: Result<BotToneFile?, Error> = .success(nil)
@@ -267,16 +286,6 @@ private actor FakeBotDashboardMemoryClient: BotDashboardMemoryClientProtocol {
 
     func fetchTone(botId: String) async throws -> BotToneFile? {
         try toneResult.get()
-    }
-
-    func saveTone(botId: String, fileName: String, content: String) async throws -> BotToneFile {
-        writeCallCount += 1
-        return BotToneFile(fileName: fileName, content: content, sha256: "abc1234567890", bytes: content.utf8.count, updatedAt: 100)
-    }
-
-    func deleteTone(botId: String) async throws -> Bool {
-        writeCallCount += 1
-        return true
     }
 
     func listPages(botId: String) async throws -> [BotPageSummary] {
@@ -859,8 +868,8 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
         }
         """
         let botDeskUsage = try JSONDecoder().decode(ComposerUsage.self, from: Data(botDeskJson.utf8))
-        XCTAssertEqual(botDeskUsage.compaction?.ownerLabelKo, "Desk 직접 관리")
-        XCTAssertEqual(botDeskUsage.compaction?.sourceLabelKo, "Desk 직접 요약 (최근 20개)")
+        XCTAssertEqual(botDeskUsage.compaction?.ownerLabelKo, "Nara 직접 관리")
+        XCTAssertEqual(botDeskUsage.compaction?.sourceLabelKo, "Nara 직접 요약 (최근 20개)")
         XCTAssertEqual(botDeskUsage.compaction?.deskCompactCount, 2)
         XCTAssertEqual(botDeskUsage.compaction?.providerCompactCount, 1)
         XCTAssertEqual(botDeskUsage.compaction?.countStatus, "exact")
@@ -960,10 +969,10 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
             json: #"{"botId":"bot-1","confirmedVersion":1,"requestId":"req-1","idempotentReplay":false,"codingComplete":false}"#
         )
         recorder.setRoute(
-            method: "PUT",
-            path: "/api/bots/bot-1/tone",
+            method: "PATCH",
+            path: "/api/bots/bot-1/memory/n1",
             status: 200,
-            json: #"{"ok":true,"botId":"bot-1","tone":{"fileName":"tone.md","content":"간결하게","sha256":"abcd","bytes":12,"updatedAt":10}}"#
+            json: #"{"note":{"botId":"bot-1","noteId":"n1","rev":3,"title":"새 규칙","body":"간결하게","bodySha256":"s2","provenance":"owner","status":"active","pinned":true,"priority":4,"expiresAt":9000,"createdAt":1,"updatedAt":3,"expiryNoticeEmitted":false}}"#
         )
         recorder.setRoute(
             method: "GET",
@@ -1030,8 +1039,15 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
         )
         XCTAssertEqual(confirmed.confirmedVersion, 1)
 
-        let savedTone = try await client.saveTone(botId: "bot-1", fileName: "tone.md", content: "간결하게")
-        XCTAssertEqual(savedTone.fileName, "tone.md")
+        let original = BotMemoryNote(
+            botId: "bot-1", noteId: "n1", rev: 2, title: "규칙", body: "내용",
+            sourceRef: "session:s-1", scopeRef: "team-a", pinned: true, priority: 4, expiresAt: 9000
+        )
+        var edit = BotMemoryNoteEdit(note: original)
+        edit.title = "새 규칙"
+        edit.body = "간결하게"
+        let updated = try await client.updateMemoryNote(botId: "bot-1", noteId: "n1", input: edit.input)
+        XCTAssertEqual(updated.rev, 3)
 
         do {
             _ = try await client.fetchPageBundle(botId: "bot-1", pageId: "pg-1")
@@ -1076,6 +1092,15 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
         XCTAssertTrue(requests.contains { $0.method == "GET" && $0.path == "/api/bots/bot-1/memory" && $0.cachePolicy == .reloadIgnoringLocalCacheData })
         XCTAssertTrue(requests.contains { $0.method == "GET" && $0.path == "/api/bots/bot-1/memory/pack" && $0.query == "scopeRef=team-a" && $0.cachePolicy == .reloadIgnoringLocalCacheData })
         XCTAssertTrue(requests.contains { $0.method == "DELETE" && $0.path == "/api/bots/bot-1/memory/n1" && $0.query == "expectedRev=2" })
+        let updates = requests.filter { $0.method == "PATCH" && $0.path == "/api/bots/bot-1/memory/n1" }
+        XCTAssertEqual(updates.count, 1)
+        let sent = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(XCTUnwrap(updates.first?.bodyString).utf8)) as? NSDictionary
+        )
+        XCTAssertEqual(sent, [
+            "expectedRev": 2, "title": "새 규칙", "body": "간결하게", "pinned": true, "priority": 4,
+            "sourceRef": "session:s-1", "scopeRef": "team-a", "expiresAt": 9000
+        ])
         XCTAssertTrue(requests.contains { $0.method == "PATCH" && $0.path == "/api/sessions/sess-9" && ($0.bodyString?.contains("\"autoCompactThresholdPercent\":60") == true) })
         XCTAssertTrue(requests.contains { $0.method == "PATCH" && $0.path == "/api/sessions/sess-9" && ($0.bodyString?.contains("\"autoCompactMode\":\"provider\"") == true) && ($0.bodyString?.contains("autoCompactThresholdPercent") == false) })
         XCTAssertTrue(requests.contains { $0.method == "POST" && $0.path == "/api/sessions/sess-9/compact" })
@@ -1091,7 +1116,11 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
 
         let liveClient = LiveBotDashboardMemoryClient(api: api, profileStore: store, boundHost: readonlyHost)
         do {
-            _ = try await liveClient.saveTone(botId: "bot-1", fileName: "tone.md", content: "차단")
+            _ = try await liveClient.updateMemoryNote(
+                botId: "bot-1",
+                noteId: "n1",
+                input: BotMemoryUpdateInput(expectedRev: 1, title: "차단", body: "차단")
+            )
             XCTFail("Expected readonly rejection")
         } catch {
             XCTAssertTrue(BotDashboardMemoryPolicy.userFacingError(error).contains("보기 전용"))
@@ -1108,9 +1137,10 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
             mutationDisabledReason: "보기 전용 연결에서는 변경할 수 없습니다.",
             client: fakeClient
         )
-        let saved = await vm.saveTone(fileName: "tone.md", content: "시도", client: fakeClient)
+        let note = BotMemoryNote(botId: "bot-1", noteId: "n1", title: "규칙", body: "내용")
+        let saved = await vm.updateMemoryNote(BotMemoryNoteEdit(note: note), client: fakeClient)
         XCTAssertFalse(saved)
-        XCTAssertEqual(vm.toneError, "보기 전용 연결에서는 변경할 수 없습니다.")
+        XCTAssertEqual(vm.memoryError, "보기 전용 연결에서는 변경할 수 없습니다.")
         let writesAfterReadonly = await fakeClient.writeCallCount
         XCTAssertEqual(writesAfterReadonly, 0)
 
@@ -1375,9 +1405,10 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
             mutationDisabledReason: "전체 정지(E-STOP) 상태에서는 변경할 수 없습니다."
         )
         XCTAssertFalse(vm.canMutate)
-        let saved = await vm.saveTone(fileName: "tone.md", content: "차단 대상", client: fakeClient)
+        let note = BotMemoryNote(botId: "bot-1", noteId: "n1", title: "규칙", body: "내용")
+        let saved = await vm.updateMemoryNote(BotMemoryNoteEdit(note: note), client: fakeClient)
         XCTAssertFalse(saved)
-        XCTAssertEqual(vm.toneError, "전체 정지(E-STOP) 상태에서는 변경할 수 없습니다.")
+        XCTAssertEqual(vm.memoryError, "전체 정지(E-STOP) 상태에서는 변경할 수 없습니다.")
         let writes = await fakeClient.writeCallCount
         XCTAssertEqual(writes, 0)
     }
@@ -1606,5 +1637,108 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
             }
         }
         #endif
+    }
+
+    @MainActor
+    func testParallelLoadAllKeepsOtherResultsWhenDashboardFails() async {
+        let fakeClient = FakeBotDashboardMemoryClient()
+        let sampleTone = BotToneFile(fileName: "tone.md", content: "간결하게 답합니다.", sha256: "1234567890", bytes: 24, updatedAt: 1)
+        let samplePage = BotPageSummary(pageId: "pg-1", botId: "bot-1", title: "리포트", sourceKind: "markdown")
+        let sampleNote = BotMemoryNote(botId: "bot-1", noteId: "n-1", title: "메모", body: "본문", status: .active)
+        let samplePack = BotMemoryPackSnapshot(botId: "bot-1", memoryGeneration: 3)
+
+        await fakeClient.setDashboard(.failure(DomainError.networkFailure("dashboard failed")))
+        await fakeClient.setTone(.success(sampleTone))
+        await fakeClient.setPages(.success([samplePage]))
+        await fakeClient.setNotes(.success([sampleNote]))
+        await fakeClient.setPack(.success(samplePack))
+
+        let vm = BotDashboardMemoryViewModel()
+        await vm.loadAll(
+            botId: "bot-1",
+            hostId: "desk-rw",
+            authContextKey: "desk-rw:rw",
+            canMutate: true,
+            mutationDisabledReason: nil,
+            client: fakeClient
+        )
+
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertNotNil(vm.dashboardError)
+        XCTAssertNil(vm.dashboard)
+        XCTAssertEqual(vm.tone, sampleTone)
+        XCTAssertNil(vm.toneError)
+        XCTAssertEqual(vm.pages, [samplePage])
+        XCTAssertNil(vm.pagesError)
+        XCTAssertEqual(vm.memoryNotes, [sampleNote])
+        XCTAssertNil(vm.memoryError)
+        XCTAssertEqual(vm.memoryPack, samplePack)
+    }
+
+    @MainActor
+    func testParallelLoadAllCallsUnauthorizedOnceAndPreservesClearedState() async {
+        @MainActor final class UnauthorizedCounter {
+            var count = 0
+        }
+
+        let fakeClient = FakeBotDashboardMemoryClient()
+        let sampleTone = BotToneFile(fileName: "tone.md", content: "간결하게 답합니다.", sha256: "1234567890", bytes: 24, updatedAt: 1)
+        let samplePage = BotPageSummary(pageId: "pg-1", botId: "bot-1", title: "리포트", sourceKind: "markdown")
+        let sampleNote = BotMemoryNote(botId: "bot-1", noteId: "n-1", title: "메모", body: "본문", status: .active)
+        let samplePack = BotMemoryPackSnapshot(botId: "bot-1", memoryGeneration: 3)
+
+        await fakeClient.setDashboard(.success(BotDashboardSnapshot(botId: "bot-1", state: .confirmed, goal: "기존 목표")))
+        await fakeClient.setTone(.success(sampleTone))
+        await fakeClient.setPages(.success([samplePage]))
+        await fakeClient.setNotes(.success([sampleNote]))
+        await fakeClient.setPack(.success(samplePack))
+
+        let vm = BotDashboardMemoryViewModel()
+        await vm.loadAll(
+            botId: "bot-1",
+            hostId: "desk-rw",
+            authContextKey: "desk-rw:rw",
+            canMutate: true,
+            mutationDisabledReason: nil,
+            client: fakeClient
+        )
+        XCTAssertEqual(vm.dashboard?.goal, "기존 목표")
+
+        await fakeClient.setDashboard(.failure(DomainError.unauthorized))
+        await fakeClient.setTone(.failure(DomainError.unauthorized))
+        await fakeClient.setPages(.failure(DomainError.unauthorized))
+        await fakeClient.setNotes(.failure(DomainError.unauthorized))
+        await fakeClient.setPack(.failure(DomainError.unauthorized))
+
+        let unauthorized = UnauthorizedCounter()
+        await vm.loadAll(
+            botId: "bot-1",
+            hostId: "desk-rw",
+            authContextKey: "desk-rw:rw",
+            canMutate: true,
+            mutationDisabledReason: nil,
+            client: fakeClient,
+            recallClient: UnauthorizedRecallClientStub(),
+            onUnauthorized: {
+                unauthorized.count += 1
+                vm.resetForConnectionChange(hostId: nil, canMutate: false)
+            }
+        )
+
+        XCTAssertEqual(unauthorized.count, 1)
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertNil(vm.dashboard)
+        XCTAssertNil(vm.dashboardError)
+        XCTAssertFalse(vm.dashboardRevoked)
+        XCTAssertNil(vm.tone)
+        XCTAssertNil(vm.toneError)
+        XCTAssertTrue(vm.pages.isEmpty)
+        XCTAssertNil(vm.pagesError)
+        XCTAssertTrue(vm.memoryNotes.isEmpty)
+        XCTAssertNil(vm.memoryPack)
+        XCTAssertNil(vm.memoryError)
+        XCTAssertTrue(vm.globalApprovedMemories.isEmpty)
+        XCTAssertTrue(vm.recallAuditEntries.isEmpty)
+        XCTAssertNil(vm.globalRecallNotice)
     }
 }

@@ -97,7 +97,7 @@ test("a comment keeps its entry and line when the same file is edited again", as
       whenBusy: "queue",
     });
     await answered("Edited twice.");
-    await page.getByRole("button", { name: "Refresh diff" }).click();
+    await page.getByRole("button", { name: /Refresh diff|Diff 새로고침/ }).click();
 
     await expect(cards).toHaveCount(2);
     await expect(cards.nth(0).getByText("Name the month.")).toBeVisible();

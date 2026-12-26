@@ -2,7 +2,454 @@ import AgentFlowData
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import Factory
+import Foundation
 import SwiftUI
+
+public struct ProjectWorkspaceContext: Sendable, Equatable {
+    public let notifications: [NotificationItem]
+    public let readNotificationIds: Set<String>
+    public let lastReadAt: Date?
+    public let approvals: [ApprovalRequest]
+    public let estopActive: Bool
+
+    public init(
+        notifications: [NotificationItem] = [],
+        readNotificationIds: Set<String> = [],
+        lastReadAt: Date? = nil,
+        approvals: [ApprovalRequest] = [],
+        estopActive: Bool = false
+    ) {
+        self.notifications = notifications
+        self.readNotificationIds = readNotificationIds
+        self.lastReadAt = lastReadAt
+        self.approvals = approvals
+        self.estopActive = estopActive
+    }
+
+    public static let empty = ProjectWorkspaceContext()
+}
+
+private struct ProjectWorkspaceContextKey: EnvironmentKey {
+    static let defaultValue = ProjectWorkspaceContext.empty
+}
+
+public extension EnvironmentValues {
+    var projectWorkspaceContext: ProjectWorkspaceContext {
+        get { self[ProjectWorkspaceContextKey.self] }
+        set { self[ProjectWorkspaceContextKey.self] = newValue }
+    }
+}
+
+public enum ProjectConversationFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case running
+    case waiting
+    case unread
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .all: return "전체"
+        case .running: return "진행 중"
+        case .waiting: return "답 기다림"
+        case .unread: return "안 읽음"
+        }
+    }
+}
+
+public struct ProjectConversationFilterCounts: Sendable, Equatable {
+    public let all: Int
+    public let running: Int
+    public let waiting: Int
+    public let unread: Int
+
+    public init(all: Int, running: Int, waiting: Int, unread: Int) {
+        self.all = all
+        self.running = running
+        self.waiting = waiting
+        self.unread = unread
+    }
+
+    public func count(for filter: ProjectConversationFilter) -> Int {
+        switch filter {
+        case .all: return all
+        case .running: return running
+        case .waiting: return waiting
+        case .unread: return unread
+        }
+    }
+}
+
+public struct PrioritizedProjectSession: Identifiable, Sendable, Equatable {
+    public let project: ProjectSummary
+    public let session: ProjectSessionSummary
+    public let requestTitle: String?
+    public let needsYou: Bool
+    public let isRunning: Bool
+    public let isUnread: Bool
+
+    public var id: String { "\(project.id)::\(session.id)" }
+
+    public init(
+        project: ProjectSummary,
+        session: ProjectSessionSummary,
+        requestTitle: String?,
+        needsYou: Bool,
+        isRunning: Bool,
+        isUnread: Bool
+    ) {
+        self.project = project
+        self.session = session
+        self.requestTitle = requestTitle
+        self.needsYou = needsYou
+        self.isRunning = isRunning
+        self.isUnread = isUnread
+    }
+}
+
+public struct ProjectSessionProjection: Sendable, Equatable {
+    public static let priorityGroupLimit = 5
+    private static let waitingStatuses: Set<String> = ["waiting", "needs_you", "waiting_approval"]
+
+    public let counts: ProjectConversationFilterCounts
+    public let needsYou: [PrioritizedProjectSession]
+    public let running: [PrioritizedProjectSession]
+    public let items: [PrioritizedProjectSession]
+
+    public var matchedCount: Int { items.count }
+
+    public static func isUnread(
+        _ item: NotificationItem,
+        readIds: Set<String>,
+        lastReadAt: Date?
+    ) -> Bool {
+        guard item.isOpen, !readIds.contains(item.id) else { return false }
+        if let lastReadAt, let createdAt = item.createdAt {
+            return createdAt > lastReadAt
+        }
+        return true
+    }
+
+    public static func build(
+        projects: [ProjectSummary],
+        notifications: [NotificationItem] = [],
+        approvals: [ApprovalRequest] = [],
+        query: String = "",
+        filter: ProjectConversationFilter = .all,
+        readNotificationIds: Set<String> = [],
+        lastReadAt: Date? = nil
+    ) -> ProjectSessionProjection {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        var openNeedsBySession: [String: NotificationItem] = [:]
+        var unreadSessionIds = Set<String>()
+
+        for item in notifications {
+            guard let sessionId = item.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !sessionId.isEmpty else { continue }
+            if item.isOpen && item.kind.cardState == .needsYou {
+                if let existing = openNeedsBySession[sessionId] {
+                    if (item.createdAt ?? .distantPast) > (existing.createdAt ?? .distantPast) {
+                        openNeedsBySession[sessionId] = item
+                    }
+                } else {
+                    openNeedsBySession[sessionId] = item
+                }
+            }
+            if isUnread(item, readIds: readNotificationIds, lastReadAt: lastReadAt) {
+                unreadSessionIds.insert(sessionId)
+            }
+        }
+
+        var approvalByRun: [String: ApprovalRequest] = [:]
+        for approval in approvals {
+            let runId = approval.runId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !runId.isEmpty else { continue }
+            if let existing = approvalByRun[runId] {
+                if approval.createdAt > existing.createdAt {
+                    approvalByRun[runId] = approval
+                }
+            } else {
+                approvalByRun[runId] = approval
+            }
+        }
+
+        var allItems: [PrioritizedProjectSession] = []
+        for project in projects {
+            for session in project.sessions where !session.isArchived && session.projectId == project.id {
+                let needEntry = openNeedsBySession[session.id]
+                let runApproval = session.afRun.flatMap { approvalByRun[$0] }
+                let approvalTitle: String? = {
+                    guard let runApproval else { return nil }
+                    let candidates = [runApproval.title, runApproval.summary?.target ?? "", runApproval.authorityTarget]
+                    return candidates.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                }()
+                let matchesQuery: Bool = {
+                    guard !trimmed.isEmpty else { return true }
+                    if project.name.localizedStandardContains(trimmed) { return true }
+                    if session.title.localizedStandardContains(trimmed) { return true }
+                    if let needTitle = needEntry?.title, needTitle.localizedStandardContains(trimmed) { return true }
+                    if let approvalTitle, approvalTitle.localizedStandardContains(trimmed) { return true }
+                    if let target = runApproval?.authorityTarget, target.localizedStandardContains(trimmed) { return true }
+                    return false
+                }()
+                guard matchesQuery else { continue }
+
+                let normalizedStatus = session.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let needsYou = needEntry != nil
+                    || runApproval != nil
+                    || session.linkedCardState == .needsYou
+                    || waitingStatuses.contains(normalizedStatus)
+                let isRunning = session.isActiveTurn
+                let isUnread = unreadSessionIds.contains(session.id)
+                let requestTitle = needEntry?.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                    ? needEntry?.title
+                    : approvalTitle
+
+                allItems.append(
+                    PrioritizedProjectSession(
+                        project: project,
+                        session: session,
+                        requestTitle: needsYou ? requestTitle : nil,
+                        needsYou: needsYou,
+                        isRunning: isRunning,
+                        isUnread: isUnread
+                    )
+                )
+            }
+        }
+
+        allItems.sort { ($0.session.updatedAt ?? .distantPast) > ($1.session.updatedAt ?? .distantPast) }
+
+        let counts = ProjectConversationFilterCounts(
+            all: allItems.count,
+            running: allItems.filter(\.isRunning).count,
+            waiting: allItems.filter(\.needsYou).count,
+            unread: allItems.filter(\.isUnread).count
+        )
+
+        let filtered: [PrioritizedProjectSession]
+        switch filter {
+        case .all:
+            filtered = allItems
+        case .running:
+            filtered = allItems.filter(\.isRunning)
+        case .waiting:
+            filtered = allItems.filter(\.needsYou)
+        case .unread:
+            filtered = allItems.filter(\.isUnread)
+        }
+
+        return ProjectSessionProjection(
+            counts: counts,
+            needsYou: filtered.filter(\.needsYou),
+            running: filtered.filter { $0.isRunning && !$0.needsYou },
+            items: filtered
+        )
+    }
+
+    public static func visibleSlice(
+        _ group: [PrioritizedProjectSession],
+        expanded: Bool,
+        limit: Int = priorityGroupLimit
+    ) -> (items: [PrioritizedProjectSession], hiddenCount: Int, showsToggle: Bool) {
+        guard group.count > limit else {
+            return (group, 0, false)
+        }
+        if expanded {
+            return (group, 0, true)
+        }
+        return (Array(group.prefix(limit)), group.count - limit, true)
+    }
+}
+
+struct NaraConversationFilterCapsules: View {
+    @Environment(\.colorScheme) private var scheme
+    @Binding var selected: ProjectConversationFilter
+    let counts: ProjectConversationFilterCounts
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: scheme)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: AgentFlowSpace.u1_5) {
+                ForEach(ProjectConversationFilter.allCases) { filter in
+                    let isSelected = selected == filter
+                    let count = counts.count(for: filter)
+                    Button {
+                        selected = filter
+                    } label: {
+                        HStack(spacing: AgentFlowSpace.u1) {
+                            Text(filter.label)
+                                .font(AgentFlowFont.xxs.weight(isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? palette.fg : palette.fg2)
+                                .lineLimit(1)
+                            Text("\(count)")
+                                .font(AgentFlowFont.xxxs)
+                                .foregroundStyle(isSelected ? palette.fg2 : palette.fg3)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, AgentFlowSpace.u2_5)
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(isSelected ? palette.sel : palette.s1)
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(palette.line, lineWidth: isSelected ? 0 : AgentFlowBorder.hairline)
+                        )
+                        .contentShape(Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    .accessibilityIdentifier("project-filter-\(filter.rawValue)")
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("project-filter-capsules")
+    }
+}
+
+struct NaraPrioritySessionGroupsView<RowFooter: View>: View {
+    @Environment(\.colorScheme) private var scheme
+    let projection: ProjectSessionProjection
+    @Binding var needsYouExpanded: Bool
+    @Binding var runningExpanded: Bool
+    let onOpen: (ProjectSessionSummary, ProjectSummary) -> Void
+    let onResetFilter: (() -> Void)?
+    let rowFooter: (PrioritizedProjectSession) -> RowFooter
+
+    init(
+        projection: ProjectSessionProjection,
+        needsYouExpanded: Binding<Bool>,
+        runningExpanded: Binding<Bool>,
+        onOpen: @escaping (ProjectSessionSummary, ProjectSummary) -> Void,
+        onResetFilter: (() -> Void)?,
+        @ViewBuilder rowFooter: @escaping (PrioritizedProjectSession) -> RowFooter
+    ) {
+        self.projection = projection
+        _needsYouExpanded = needsYouExpanded
+        _runningExpanded = runningExpanded
+        self.onOpen = onOpen
+        self.onResetFilter = onResetFilter
+        self.rowFooter = rowFooter
+    }
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: scheme)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            if !projection.needsYou.isEmpty {
+                groupSection(
+                    title: "확인 필요",
+                    items: projection.needsYou,
+                    isExpanded: $needsYouExpanded,
+                    isNeedsYou: true,
+                    palette: palette,
+                    toggleIdentifier: "project-group-needs-you-toggle"
+                )
+            }
+            if !projection.running.isEmpty {
+                groupSection(
+                    title: "진행 중",
+                    items: projection.running,
+                    isExpanded: $runningExpanded,
+                    isNeedsYou: false,
+                    palette: palette,
+                    toggleIdentifier: "project-group-running-toggle"
+                )
+            }
+            if projection.items.isEmpty, let onResetFilter {
+                NaraNote(
+                    message: "맞는 대화가 없어요.",
+                    tone: .neutral,
+                    actionTitle: "전체 보기",
+                    actionIdentifier: "project-filter-reset-all",
+                    onAction: onResetFilter
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func groupSection(
+        title: String,
+        items: [PrioritizedProjectSession],
+        isExpanded: Binding<Bool>,
+        isNeedsYou: Bool,
+        palette: AgentFlowPalette,
+        toggleIdentifier: String
+    ) -> some View {
+        let slice = ProjectSessionProjection.visibleSlice(items, expanded: isExpanded.wrappedValue)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                Text(title)
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(palette.fg3)
+                    .accessibilityAddTraits(.isHeader)
+                Text("\(items.count)")
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg3)
+                Spacer(minLength: AgentFlowSpace.u1)
+                if slice.showsToggle {
+                    Button(isExpanded.wrappedValue ? NaraCopy.collapseAction : "\(slice.hiddenCount)개 \(NaraCopy.moreAction)") {
+                        isExpanded.wrappedValue.toggle()
+                    }
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(palette.fg2)
+                    .frame(minHeight: AgentFlowComponentSize.controlMd)
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier(toggleIdentifier)
+                }
+            }
+            ForEach(slice.items) { entry in
+                let subtitle = isNeedsYou
+                    ? (entry.requestTitle ?? "\(entry.project.name) · \(entry.session.statusLabelKo)")
+                    : "\(entry.project.name) · \(entry.session.statusLabelKo)"
+                let rowState: NaraRowState = isNeedsYou ? .waiting : .normal
+                NaraRow(
+                    title: entry.session.title,
+                    subtitle: subtitle,
+                    trailingText: entry.isUnread ? "안 읽음" : (isNeedsYou ? nil : entry.session.statusLabelKo),
+                    state: rowState,
+                    badgeCount: isNeedsYou ? 1 : 0,
+                    action: { onOpen(entry.session, entry.project) }
+                ) {
+                    if isNeedsYou {
+                        Circle()
+                            .fill(palette.needs)
+                            .frame(width: AgentFlowSpace.u2, height: AgentFlowSpace.u2)
+                    } else {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(palette.fg2)
+                    }
+                }
+                .accessibilityIdentifier("project-priority-session-\(entry.session.id)")
+                rowFooter(entry)
+            }
+        }
+    }
+}
+
+extension NaraPrioritySessionGroupsView where RowFooter == EmptyView {
+    init(
+        projection: ProjectSessionProjection,
+        needsYouExpanded: Binding<Bool>,
+        runningExpanded: Binding<Bool>,
+        onOpen: @escaping (ProjectSessionSummary, ProjectSummary) -> Void,
+        onResetFilter: (() -> Void)?
+    ) {
+        self.init(
+            projection: projection,
+            needsYouExpanded: needsYouExpanded,
+            runningExpanded: runningExpanded,
+            onOpen: onOpen,
+            onResetFilter: onResetFilter,
+            rowFooter: { _ in EmptyView() }
+        )
+    }
+}
 
 struct ProjectDirectory {
     let pinned: [ProjectSummary]
@@ -33,6 +480,33 @@ struct ProjectDirectory {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return projects }
         return projects.filter { $0.name.localizedStandardContains(trimmed) || $0.path.localizedStandardContains(trimmed) }
+    }
+
+    static func matchingEmptyProject(
+        _ projects: [ProjectSummary],
+        name: String,
+        parentDir: String?
+    ) -> ProjectSummary? {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return nil }
+        func normalize(_ raw: String) -> String {
+            var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            while value.count > 1, value.hasSuffix("/") {
+                value.removeLast()
+            }
+            return value
+        }
+        let trimmedParent = parentDir?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedParent, !trimmedParent.isEmpty {
+            let base = normalize(trimmedParent)
+            let expected = base == "/" ? "/\(trimmedName)" : "\(base)/\(trimmedName)"
+            return projects.first { normalize($0.path) == expected }
+        }
+        return projects.first { project in
+            let url = URL(fileURLWithPath: normalize(project.path))
+            return url.lastPathComponent == trimmedName
+                && url.deletingLastPathComponent().lastPathComponent == "AgentFlow"
+        }
     }
 }
 
@@ -159,10 +633,13 @@ struct WorkspaceSearchField: View {
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: scheme)
-        HStack {
-            Image(systemName: "magnifyingglass").accessibilityHidden(true)
+        HStack(spacing: AgentFlowSpace.u2) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(palette.fg3)
+                .accessibilityHidden(true)
             TextField(prompt, text: $text)
                 .textFieldStyle(.plain)
+                .foregroundStyle(palette.fg)
                 .autocorrectionDisabled()
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
@@ -173,16 +650,23 @@ struct WorkspaceSearchField: View {
                 .accessibilityLabel(prompt)
             if !text.isEmpty {
                 Button { text = ""; focused = true } label: {
-                    Image(systemName: "xmark").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                    Image(systemName: "xmark")
+                        .foregroundStyle(palette.fg3)
+                        .frame(minWidth: AgentFlowComponentSize.controlMd, minHeight: AgentFlowComponentSize.controlMd)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("검색어 지우기")
             }
         }
         .padding(.leading, AgentFlowSpace.u3)
-        .frame(minHeight: 46)
-        .background(palette.s2, in: RoundedRectangle(cornerRadius: AgentFlowRadius.md))
-        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md).strokeBorder(palette.fieldBorder(focused: focused)))
+        .padding(.trailing, text.isEmpty ? AgentFlowSpace.u3 : AgentFlowSpace.u1)
+        .frame(minHeight: AgentFlowComponentSize.controlMd)
+        .background(palette.s2, in: RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                .strokeBorder(focused ? palette.fg3 : palette.line, lineWidth: focused ? AgentFlowBorder.focus : AgentFlowBorder.hairline)
+        )
     }
 }
 
@@ -197,6 +681,7 @@ struct ProjectChooser: View {
     let choose: (ProjectSummary?) -> Void
     @State private var query = ""
     @State private var adding = false
+    @State private var addingBusy = false
     @State private var registeredId: String?
     @State private var failure: String?
 
@@ -204,113 +689,128 @@ struct ProjectChooser: View {
         let palette = AgentFlowPalette.resolved(for: scheme)
         let matches = ProjectDirectory.matches(store.state.projects, query: query)
         let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        NavigationStack {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                WorkspaceSearchField(text: $query, prompt: "프로젝트 검색") {
-                    if matches.count == 1 { select(matches.first) }
-                }
-                Text("\(searching ? "검색 결과" : "프로젝트") \(matches.count)개")
-                    .font(.subheadline).foregroundStyle(palette.fg3)
-                    .accessibilityAddTraits(.isHeader)
-                ScrollViewReader { reader in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            if let message = failure ?? store.state.errorMessage {
-                                EmptyStateCard(title: "프로젝트를 확인할 수 없습니다", detail: message, actionTitle: "다시 불러오기") {
-                                    failure = nil
-                                    store.send(.load)
-                                }
-                            }
-                            if !searching {
-                                if allowsAll { row(nil, palette: palette) }
-                                let directory = ProjectDirectory(matches)
-                                section("고정", directory.pinned, palette)
-                                section("최근 대화", directory.recent, palette)
-                                section("프로젝트", directory.other, palette)
-                            } else if matches.isEmpty {
-                                EmptyStateCard(title: "검색 결과가 없습니다", detail: "다른 이름이나 경로로 검색하세요.", actionTitle: "검색어 지우기") { query = "" }
-                            } else {
-                                ForEach(matches) { project in row(project, palette: palette) }
-                            }
-                        }
-                        .padding(.bottom, AgentFlowSpace.u4)
-                    }
-                    .scrollDismissesKeyboard(.interactively)
-                    .onAppear { if let selected { reader.scrollTo(selected, anchor: .center) } }
-                    .onChange(of: query) { _, _ in
-                        if searching, let first = matches.first { reader.scrollTo(first.id, anchor: .top) }
-                        else { reader.scrollTo("", anchor: .top) }
-                    }
-                }
-            }
-            .padding(.horizontal, AgentFlowSpace.u4)
-            .screenBackground(palette)
-            .navigationTitle(home ? "받는 곳" : "프로젝트 선택")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("닫기") { dismiss() }.keyboardShortcut(.cancelAction)
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    if store.state.isLoading { ProgressView() }
-                    else if connection.state.canEditWorkspace {
-                        Button { adding = true } label: { Label("프로젝트 추가", systemImage: "plus") }
-                    }
-                }
-            }
-            .sheet(isPresented: $adding) {
-                AddProjectForm(connection: connection) { id in
-                    registeredId = id
+        NaraSheet(
+            title: adding ? "프로젝트 추가" : (home ? "받는 곳" : "프로젝트 선택"),
+            onClose: {
+                if adding {
+                    guard !addingBusy else { return }
                     adding = false
-                    query = ""
-                    store.send(.load)
+                } else {
+                    dismiss()
+                }
+            },
+            footerTitle: (!adding && connection.state.canEditWorkspace && !store.state.isLoading) ? "프로젝트 추가" : nil,
+            onFooterAction: (!adding && connection.state.canEditWorkspace && !store.state.isLoading) ? { adding = true } : nil
+        ) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                if adding {
+                    AddProjectForm(
+                        store: store,
+                        connection: connection,
+                        onRefresh: { store.send(.load) },
+                        onOpen: { id in openProject(id) },
+                        onBusyChange: { addingBusy = $0 }
+                    )
+                } else {
+                    WorkspaceSearchField(text: $query, prompt: "프로젝트 검색") {
+                        if matches.count == 1 { select(matches.first) }
+                    }
+                    HStack {
+                        Text("\(searching ? "검색 결과" : "프로젝트") \(matches.count)개")
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg3)
+                            .accessibilityAddTraits(.isHeader)
+                        Spacer()
+                        if store.state.isLoading {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                    }
+                    if let message = failure ?? store.state.errorMessage {
+                        NaraNote(
+                            message: "프로젝트를 확인할 수 없어요",
+                            reason: message,
+                            tone: .failed,
+                            actionTitle: "다시 불러오기",
+                            onAction: {
+                                failure = nil
+                                store.send(.load)
+                            }
+                        )
+                    }
+                    if !searching {
+                        if allowsAll { row(nil, palette: palette) }
+                        let directory = ProjectDirectory(matches)
+                        section("고정", directory.pinned, palette)
+                        section("최근 대화", directory.recent, palette)
+                        section("프로젝트", directory.other, palette)
+                    } else if matches.isEmpty {
+                        NaraNote(
+                            message: "검색 결과가 없어요",
+                            reason: "다른 이름이나 경로로 검색하세요.",
+                            tone: .neutral,
+                            actionTitle: "검색어 지우기",
+                            onAction: { query = "" }
+                        )
+                    } else {
+                        ForEach(matches) { project in row(project, palette: palette) }
+                    }
                 }
             }
-            .onChange(of: store.state.isLoading) { _, loading in
-                guard !loading, let id = registeredId else { return }
-                registeredId = nil
-                if let added = store.state.projects.first(where: { $0.id == id }) { select(added) }
-                else { failure = "등록한 프로젝트가 아직 목록에 없습니다. 목록을 다시 불러오세요." }
-            }
-            .onChange(of: connection.state.activeProfile?.id) { _, _ in dismiss() }
+            .padding(.bottom, AgentFlowSpace.u4)
         }
+        .onChange(of: store.state.isLoading) { _, loading in
+            guard !loading, let id = registeredId else { return }
+            registeredId = nil
+            if let added = store.state.projects.first(where: { $0.id == id }) { select(added) }
+            else { failure = "등록한 프로젝트가 아직 목록에 없습니다. 목록을 다시 불러오세요." }
+        }
+        .onChange(of: connection.state.activeProfile?.id) { _, _ in dismiss() }
+        .interactiveDismissDisabled(addingBusy)
         .presentationDetents([.fraction(0.8), .large])
     }
 
     @ViewBuilder private func section(_ title: String, _ projects: [ProjectSummary], _ palette: AgentFlowPalette) -> some View {
         if !projects.isEmpty {
-            SectionHeading(text: title)
+            Text(title)
+                .font(AgentFlowFont.xxs.weight(.semibold))
+                .foregroundStyle(palette.fg3)
+                .padding(.top, AgentFlowSpace.u2)
+                .accessibilityAddTraits(.isHeader)
             ForEach(projects) { project in row(project, palette: palette) }
         }
     }
 
     private func row(_ project: ProjectSummary?, palette: AgentFlowPalette) -> some View {
         let current = selected == project?.id
-        return Button { select(project) } label: {
-            HStack(spacing: AgentFlowSpace.u3) {
-                Image(systemName: project == nil ? "house" : project?.pinned == true ? "pin" : "folder").accessibilityHidden(true)
-                VStack(alignment: .leading) {
-                    Text(project?.name ?? (home ? "홈 전체" : "모든 프로젝트"))
-                        .font(.body.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
-                    if let project, !project.path.isEmpty {
-                        Text(project.path).font(.caption).foregroundStyle(palette.fg3).lineLimit(1).truncationMode(.middle)
-                    }
-                }
-                Spacer(minLength: 0)
-                if current { Image(systemName: "checkmark").accessibilityHidden(true) }
-            }
-            .multilineTextAlignment(.leading)
-            .padding(.horizontal, AgentFlowSpace.u3).padding(.vertical, AgentFlowSpace.u2)
-            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-            .background(current ? palette.ember.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: AgentFlowRadius.md))
-            .contentShape(Rectangle())
+        return NaraRow(
+            title: project?.name ?? (home ? "홈 전체" : "모든 프로젝트"),
+            subtitle: project?.path.isEmpty == false ? project?.path : nil,
+            trailingText: current ? "선택됨" : nil,
+            state: current ? .selected : .normal,
+            action: { select(project) }
+        ) {
+            Image(systemName: project == nil ? "house" : project?.pinned == true ? "pin" : "folder")
+                .foregroundStyle(current ? palette.fg : palette.fg3)
+                .accessibilityHidden(true)
         }
-        .buttonStyle(.plain)
         .accessibilityAddTraits(current ? .isSelected : [])
         .accessibilityIdentifier("project-choice-\(project?.id ?? "all")")
         .id(project?.id ?? "")
+    }
+
+    private func openProject(_ id: String) {
+        adding = false
+        query = ""
+        if let added = store.state.projects.first(where: { $0.id == id }) {
+            registeredId = nil
+            select(added)
+        } else {
+            registeredId = id
+            if !store.state.isLoading {
+                store.send(.load)
+            }
+        }
     }
 
     private func select(_ project: ProjectSummary?) {
@@ -321,51 +821,304 @@ struct ProjectChooser: View {
     }
 }
 
-private struct AddProjectForm: View {
-    @Environment(\.dismiss) private var dismiss
+struct AddProjectForm: View {
+    private enum PendingAction: Equatable {
+        case empty
+        case localFolder
+    }
+
+    private struct ExistingProjectCheck {
+        let request: WorkspaceRequest
+        let name: String
+        let parentDir: String?
+    }
+
+    @Environment(\.colorScheme) private var scheme
+    let store: ProjectsStore
     let connection: ConnectionStore
-    let added: (String) -> Void
+    let onRefresh: () -> Void
+    let onOpen: (String) -> Void
+    let onBusyChange: (Bool) -> Void
+
+    init(
+        store: ProjectsStore,
+        connection: ConnectionStore,
+        onRefresh: @escaping () -> Void,
+        onOpen: @escaping (String) -> Void,
+        initialName: String = "",
+        onBusyChange: @escaping (Bool) -> Void = { _ in }
+    ) {
+        self.store = store
+        self.connection = connection
+        self.onRefresh = onRefresh
+        self.onOpen = onOpen
+        self.onBusyChange = onBusyChange
+        _name = State(initialValue: initialName)
+    }
+
+    @State private var name = ""
+    @State private var parentDir = ""
+    @State private var showingParentDir = false
     @State private var path = ""
-    @State private var busy = false
-    @State private var failure: String?
+    @State private var activeAction: PendingAction?
+    @State private var created: WorkspaceClient.CreatedEmptyProject?
+    @State private var emptyFailure: String?
+    @State private var localFailure: String?
+    @State private var checkingExisting: ExistingProjectCheck?
+    @State private var existingProject: ProjectSummary?
+
+    private var busy: Bool { activeAction != nil }
+    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedParentDir: String? {
+        let value = parentDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+    private var trimmedPath: String { path.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var cannotEditReason: String {
+        if connection.state.activeProfile == nil {
+            return "연결된 Desk가 없어요. 기기를 먼저 연결해 주세요."
+        }
+        if connection.state.activeProfile?.scope != .standard {
+            return "보기 전용으로 연결된 기기에서는 프로젝트를 추가할 수 없어요."
+        }
+        if connection.state.requiresRepair {
+            return "연결 인증을 다시 확인한 뒤 시도해 주세요."
+        }
+        return "Desk와 연결이 끊어졌어요. 연결되면 다시 시도해 주세요."
+    }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section("연결된 Desk의 저장소 경로") {
-                    TextField("저장소 절대 경로", text: $path, axis: .vertical)
-                        .autocorrectionDisabled()
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        #endif
-                    Text("폴더 이름을 프로젝트 이름으로 사용합니다. 필요하면 저장소에 실행 도구를 설치합니다.").font(.footnote)
-                }
-                if let failure { RefusalNoticeBanner(title: "등록을 확인하지 못했습니다", detail: failure) }
+        let palette = AgentFlowPalette.resolved(for: scheme)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
+            if !connection.state.canEditWorkspace {
+                InlineNotice(
+                    tone: .needs,
+                    icon: "exclamationmark.triangle",
+                    title: "지금은 프로젝트를 추가할 수 없어요",
+                    detail: cannotEditReason
+                )
             }
-            .navigationTitle("프로젝트 추가")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() }.disabled(busy) }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("추가", action: register).disabled(busy || !connection.state.canEditWorkspace || !path.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/"))
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                Text("빈 프로젝트")
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(palette.fg3)
+                    .accessibilityAddTraits(.isHeader)
+                TextField("예: 우리 동네 지도", text: $name)
+                    .font(AgentFlowFont.body)
+                    .foregroundStyle(palette.fg)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .submitLabel(.done)
+                    .disabled(busy || created != nil)
+                    .frame(minHeight: AgentFlowComponentSize.controlMd)
+                    .accessibilityLabel("이름")
+                    .accessibilityIdentifier("empty-project-name-input")
+                DisclosureGroup("저장 위치 직접 정하기", isExpanded: $showingParentDir) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                        TextField("절대 경로 (비우면 기본 폴더)", text: $parentDir, axis: .vertical)
+                            .font(AgentFlowFont.body)
+                            .foregroundStyle(palette.fg)
+                            .urlInputTraits()
+                            .disabled(busy || created != nil)
+                            .frame(minHeight: AgentFlowComponentSize.controlMd)
+                            .accessibilityLabel("저장 위치")
+                            .accessibilityIdentifier("empty-project-parent-input")
+                        Text("비우면 Desk의 홈 폴더 아래 AgentFlow 폴더에 만들어요.")
+                            .font(.footnote)
+                            .foregroundStyle(palette.fg3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if created == nil {
+                    Button(action: createEmptyProject) {
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            if activeAction == .empty {
+                                ProgressView().controlSize(.small)
+                            }
+                            Text("빈 프로젝트 만들기")
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(AchromaticPrimaryButtonStyle())
+                    .disabled(busy || !connection.state.canEditWorkspace || trimmedName.isEmpty)
+                    .accessibilityIdentifier("empty-project-create-button")
+                } else if let created {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        InlineNotice(
+                            tone: .done,
+                            icon: "checkmark.circle",
+                            title: "빈 프로젝트를 만들었어요",
+                            detail: created.path
+                        )
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("empty-project-created-notice")
+                        Button("프로젝트 열기") {
+                            onOpen(created.id)
+                        }
+                        .buttonStyle(AchromaticPrimaryButtonStyle())
+                        .accessibilityIdentifier("empty-project-open-button")
+                    }
+                }
+                if checkingExisting != nil {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        ProgressView().controlSize(.small)
+                        Text("목록에 이미 생겼는지 확인하는 중이에요.")
+                            .font(.footnote)
+                            .foregroundStyle(palette.fg3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if let existingProject {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        InlineNotice(
+                            tone: .needs,
+                            icon: "folder",
+                            title: "이미 목록에 있는 프로젝트예요",
+                            detail: existingProject.path
+                        )
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("empty-project-existing-notice")
+                        Button("기존 프로젝트 열기") {
+                            onOpen(existingProject.id)
+                        }
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                        .accessibilityIdentifier("empty-project-open-existing-button")
+                    }
+                }
+                if let emptyFailure {
+                    RefusalNoticeBanner(title: "빈 프로젝트를 만들지 못했어요", detail: emptyFailure)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("empty-project-error-banner")
                 }
             }
-            .interactiveDismissDisabled(busy)
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                Text("가진 것에서 시작")
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(palette.fg3)
+                    .accessibilityAddTraits(.isHeader)
+                Text("이 컴퓨터의 폴더")
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                TextField("저장소 절대 경로", text: $path, axis: .vertical)
+                    .font(AgentFlowFont.body)
+                    .foregroundStyle(palette.fg)
+                    .urlInputTraits()
+                    .disabled(busy || created != nil)
+                    .frame(minHeight: AgentFlowComponentSize.controlMd)
+                    .accessibilityLabel("컴퓨터의 폴더 경로")
+                    .accessibilityIdentifier("local-project-path-input")
+                Text("폴더는 컴퓨터에 있어요. 휴대폰에서는 경로를 적어 주세요. 폴더 이름을 프로젝트 이름으로 사용하고, 필요하면 저장소에 실행 도구를 설치해요.")
+                    .font(.footnote)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(action: register) {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        if activeAction == .localFolder {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text("이 폴더 추가")
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(SurfaceSecondaryButtonStyle())
+                .disabled(busy || created != nil || !connection.state.canEditWorkspace || !trimmedPath.hasPrefix("/"))
+                .accessibilityIdentifier("local-project-add-button")
+                if let localFailure {
+                    RefusalNoticeBanner(title: "등록을 확인하지 못했습니다", detail: localFailure)
+                }
+            }
+        }
+        .interactiveDismissDisabled(busy)
+        .onChange(of: busy) { _, isBusy in
+            onBusyChange(isBusy)
+        }
+        .onDisappear {
+            onBusyChange(false)
+        }
+        .onChange(of: name) { _, _ in
+            checkingExisting = nil
+            existingProject = nil
+        }
+        .onChange(of: parentDir) { _, _ in
+            checkingExisting = nil
+            existingProject = nil
+        }
+        .onChange(of: store.state.isLoading) { _, loading in
+            guard !loading, created == nil, let check = checkingExisting else { return }
+            checkingExisting = nil
+            guard check.request.accepts(connection) else { return }
+            if store.state.errorMessage != nil {
+                emptyFailure = "같은 이름의 폴더가 이미 있어요. 목록을 다시 불러오지 못했어요. 연결을 확인한 뒤 다시 시도해 주세요."
+            } else if let matched = ProjectDirectory.matchingEmptyProject(
+                store.state.projects,
+                name: check.name,
+                parentDir: check.parentDir
+            ) {
+                existingProject = matched
+                emptyFailure = nil
+            } else {
+                emptyFailure = "같은 이름의 폴더가 이미 있어요. 목록을 다시 불러왔지만 등록된 프로젝트는 찾지 못했어요. 다른 이름을 써 주세요."
+            }
+        }
+        .onChange(of: DirectoryScope(connection.state)) { _, _ in
+            checkingExisting = nil
+            created = nil
+            existingProject = nil
+            emptyFailure = nil
+            localFailure = nil
+        }
+    }
+
+    private func createEmptyProject() {
+        guard !busy, created == nil, let workspace = connection.state.workspace, connection.state.canEditWorkspace else { return }
+        let submittedName = trimmedName
+        guard !submittedName.isEmpty else { return }
+        let submittedParent = trimmedParentDir
+        let request = WorkspaceRequest(connection.state)
+        activeAction = .empty
+        emptyFailure = nil
+        existingProject = nil
+        checkingExisting = nil
+        Task {
+            defer { activeAction = nil }
+            do {
+                let result = try await workspace.createEmpty(name: submittedName, parentDir: submittedParent)
+                guard request.accepts(connection) else { return }
+                created = result
+                onRefresh()
+            } catch {
+                guard request.accepts(connection, error: error) else { return }
+                emptyFailure = WorkspaceClient.emptyProjectErrorMessage(for: error)
+                if WorkspaceClient.isProjectFolderExists(error) {
+                    checkingExisting = ExistingProjectCheck(
+                        request: request,
+                        name: submittedName,
+                        parentDir: submittedParent
+                    )
+                    existingProject = nil
+                    onRefresh()
+                }
+            }
         }
     }
 
     private func register() {
-        guard !busy, let workspace = connection.state.workspace, connection.state.canEditWorkspace else { return }
-        let value = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !busy, created == nil, let workspace = connection.state.workspace, connection.state.canEditWorkspace else { return }
+        let value = trimmedPath
         let request = WorkspaceRequest(connection.state)
-        busy = true
+        activeAction = .localFolder
+        localFailure = nil
         Task {
-            defer { busy = false }
+            defer { activeAction = nil }
             do {
                 let id = try await workspace.register(path: value)
-                if request.accepts(connection) { added(id) }
+                if request.accepts(connection) { onOpen(id) }
             } catch {
                 guard request.accepts(connection, error: error) else { return }
-                failure = (error as? DomainError)?.userFacingMessageKo ?? "연결 상태와 프로젝트 목록을 확인하세요."
+                localFailure = (error as? DomainError)?.userFacingMessageKo ?? "연결 상태와 프로젝트 목록을 확인하세요."
             }
         }
     }

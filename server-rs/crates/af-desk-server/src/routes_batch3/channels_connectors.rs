@@ -13,7 +13,8 @@ use hyper::Response;
 use serde_json::{Map, Value, json};
 
 use crate::auth::IngressMode;
-use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
+use crate::batch1_context::db_error_response;
+use crate::http_primitives::{parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::channels_ops;
 use crate::routes_batch3::connectors_runtime::{
@@ -649,7 +650,7 @@ async fn handle_channels(
     match (method, sub) {
         (&Method::GET, "/connectors") => {
             let vault = resolve_vault(ctx);
-            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let scope = crate::routes_batch3::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
                 channels_ops::visible_connectors(db, &scope)
             })
@@ -672,7 +673,7 @@ async fn handle_channels(
             });
         }
         (&Method::GET, "/pairings") => {
-            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let scope = crate::routes_batch3::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
                 channels_ops::visible_channel_pairings(db, &scope)
             })
@@ -691,7 +692,7 @@ async fn handle_channels(
             if let Err((st, code, msg)) = require_local_pairing_ingress(
                 ctx.ingress_mode,
                 ctx.actor,
-                "Channel pairing request must be initiated via a local Desk owner session",
+                "Channel pairing request must be initiated via a local Nara owner session",
             ) {
                 return Some(ctx.err(st, code, &msg));
             }
@@ -774,7 +775,7 @@ async fn handle_channels(
             if let Err((st, code, msg)) = require_local_pairing_ingress(
                 ctx.ingress_mode,
                 ctx.actor,
-                "Channel pairing must be confirmed interactively via a local Desk session",
+                "Channel pairing must be confirmed interactively via a local Nara session",
             ) {
                 return Some(ctx.err(st, code, &msg));
             }
@@ -904,7 +905,7 @@ async fn handle_channels(
         if let Err((st, code, msg)) = require_local_pairing_ingress(
             ctx.ingress_mode,
             ctx.actor,
-            "Channel pairing revocation requires a local Desk session",
+            "Channel pairing revocation requires a local Nara session",
         ) {
             return Some(ctx.err(st, code, &msg));
         }
@@ -945,7 +946,7 @@ async fn handle_channels(
             if let Err((st, code, msg)) = require_local_pairing_ingress(
                 ctx.ingress_mode,
                 ctx.actor,
-                "Channel connector configuration requires a local Desk owner session",
+                "Channel connector configuration requires a local Nara owner session",
             ) {
                 return Some(ctx.err(st, code, &msg));
             }
@@ -1025,7 +1026,7 @@ async fn handle_channels(
             if let Err((st, code, msg)) = require_local_pairing_ingress(
                 ctx.ingress_mode,
                 ctx.actor,
-                "Channel connector removal requires a local Desk owner session",
+                "Channel connector removal requires a local Nara owner session",
             ) {
                 return Some(ctx.err(st, code, &msg));
             }
@@ -1369,7 +1370,7 @@ async fn handle_connectors(
                 Err(resp) => return Some(resp),
             };
             let receiving = telegram_receive::is_on(ctx.state);
-            let scope = crate::mobile_project_guard::request_read_scope(ctx);
+            let scope = crate::routes_batch3::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
                 let connectors = channels_ops::visible_connectors(db, &scope)?;
                 let mut mcp_connectors = db.list_mcp_connector_summaries()?;
@@ -1556,7 +1557,7 @@ async fn handle_connectors(
             if let Err((st, code, msg)) = require_local_pairing_ingress(
                 ctx.ingress_mode,
                 ctx.actor,
-                "Connector deletion requires a local Desk owner session",
+                "Connector deletion requires a local Nara owner session",
             ) {
                 return Some(ctx.err(st, code, &msg));
             }

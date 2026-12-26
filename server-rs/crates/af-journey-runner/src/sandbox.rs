@@ -1,11 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Display;
 use std::fs::{self, File};
 use std::net::SocketAddr;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -510,14 +511,177 @@ fn run_sandbox_git(
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(s)?;
+    for entry in fs::read_dir(src).map_err(s)? {
+        let entry = entry.map_err(s)?;
+        let file_type = entry.file_type().map_err(s)?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if file_type.is_symlink() {
+            symlink(fs::read_link(&from).map_err(s)?, &to).map_err(s)?;
+        } else {
+            fs::copy(&from, &to).map_err(s)?;
+        }
+    }
+    Ok(())
+}
+
+struct GitTemplateCache {
+    skeleton_git: PathBuf,
+    empty_commit_git: PathBuf,
+}
+
+fn git_template_cache() -> &'static Mutex<HashMap<PathBuf, GitTemplateCache>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, GitTemplateCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn current_uid(temp_base: &Path) -> Result<u32, String> {
+    static UID: OnceLock<u32> = OnceLock::new();
+    if let Some(uid) = UID.get() {
+        return Ok(*uid);
+    }
+    let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = temp_base.join(format!(".af-uid-probe-{}-{seq}", std::process::id()));
+    let _ = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(s)?;
+    let uid = fs::symlink_metadata(&probe).map_err(s)?.uid();
+    let _ = fs::remove_file(&probe);
+    Ok(*UID.get_or_init(|| uid))
+}
+
+fn ensure_private_dir(dir: &Path, uid: u32) -> Result<(), String> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    if let Err(err) = builder.create(dir)
+        && err.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(format!("create private cache dir {}: {err}", dir.display()));
+    }
+    let meta = fs::symlink_metadata(dir).map_err(s)?;
+    if !meta.file_type().is_dir() {
+        return Err(format!("cache path is not a directory: {}", dir.display()));
+    }
+    if meta.uid() != uid {
+        return Err(format!(
+            "cache directory owned by unexpected uid: {}",
+            dir.display()
+        ));
+    }
+    if meta.permissions().mode() & 0o777 != 0o700 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(s)?;
+    }
+    Ok(())
+}
+
+fn ensure_git_templates(git_bin: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let mut guard = git_template_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cache) = guard.get(git_bin)
+        && cache.skeleton_git.is_dir()
+        && cache.empty_commit_git.is_dir()
+    {
+        return Ok((cache.skeleton_git.clone(), cache.empty_commit_git.clone()));
+    }
+    let temp_base = std::env::temp_dir();
+    let uid = current_uid(&temp_base)?;
+    let cache_root = temp_base.join(format!("af-test-cache-v1-{uid}"));
+    ensure_private_dir(&cache_root, uid)?;
+    let journey_git_dir = cache_root.join("journey-git");
+    ensure_private_dir(&journey_git_dir, uid)?;
+    let key = sha256_lower_hex(git_bin.to_string_lossy().as_bytes());
+    let target_dir = journey_git_dir.join(&key);
+    let skeleton_git = target_dir.join("skeleton.git");
+    let empty_commit_git = target_dir.join("empty_commit.git");
+    if !skeleton_git.is_dir() || !empty_commit_git.is_dir() {
+        let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_dir = journey_git_dir.join(format!(".tmp.{key}.{}.{seq}", std::process::id()));
+        let tpl_root = tmp_dir.join("root");
+        let skel_repo = tmp_dir.join("skel");
+        let empty_repo = tmp_dir.join("empty");
+        let staged_skel = tmp_dir.join("skeleton.git");
+        let staged_empty = tmp_dir.join("empty_commit.git");
+        let build_res = (|| -> Result<(), String> {
+            for d in [
+                tpl_root.join("home"),
+                tpl_root.join("bin"),
+                skel_repo.clone(),
+                empty_repo.clone(),
+            ] {
+                fs::create_dir_all(d).map_err(s)?;
+            }
+            for args in [
+                &["init", "-q"][..],
+                &["symbolic-ref", "HEAD", "refs/heads/main"][..],
+                &["config", "user.name", "Journey Test"][..],
+                &["config", "user.email", "journey@example.com"][..],
+            ] {
+                run_sandbox_git(git_bin, &tpl_root, &skel_repo, args)?;
+            }
+            copy_dir_recursive(&skel_repo.join(".git"), &empty_repo.join(".git"))?;
+            run_sandbox_git(
+                git_bin,
+                &tpl_root,
+                &empty_repo,
+                &["commit", "--allow-empty", "-q", "-m", "init"],
+            )?;
+            fs::rename(skel_repo.join(".git"), &staged_skel).map_err(s)?;
+            fs::rename(empty_repo.join(".git"), &staged_empty).map_err(s)?;
+            fs::remove_dir_all(&tpl_root).map_err(s)?;
+            fs::remove_dir_all(&skel_repo).map_err(s)?;
+            fs::remove_dir_all(&empty_repo).map_err(s)?;
+            Ok(())
+        })();
+        if let Err(err) = build_res {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp_dir, &target_dir) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            if !skeleton_git.is_dir() || !empty_commit_git.is_dir() {
+                return Err(format!(
+                    "publish git template {}: {err}",
+                    target_dir.display()
+                ));
+            }
+        }
+    }
+    guard.insert(
+        git_bin.to_path_buf(),
+        GitTemplateCache {
+            skeleton_git: skeleton_git.clone(),
+            empty_commit_git: empty_commit_git.clone(),
+        },
+    );
+    Ok((skeleton_git, empty_commit_git))
+}
+
 fn init_git_repo(git_bin: &Path, root: &Path, repo_dir: &Path) -> Result<(), String> {
-    let run_git = |args: &[&str]| run_sandbox_git(git_bin, root, repo_dir, args);
-    run_git(&["init", "-q"])?;
-    run_git(&["symbolic-ref", "HEAD", "refs/heads/main"])?;
-    run_git(&["config", "user.name", "Journey Test"])?;
-    run_git(&["config", "user.email", "journey@example.com"])?;
-    run_git(&["add", "-A"])?;
-    run_git(&["commit", "--allow-empty", "-q", "-m", "init"])?;
+    let (skeleton_git, empty_commit_git) = ensure_git_templates(git_bin)?;
+    let has_entries = fs::read_dir(repo_dir).map_err(s)?.next().is_some();
+    let dst_git = repo_dir.join(".git");
+    if dst_git.exists() {
+        let _ = fs::remove_dir_all(&dst_git);
+    }
+    if has_entries {
+        copy_dir_recursive(&skeleton_git, &dst_git)?;
+        run_sandbox_git(git_bin, root, repo_dir, &["add", "-A"])?;
+        run_sandbox_git(
+            git_bin,
+            root,
+            repo_dir,
+            &["commit", "--allow-empty", "-q", "-m", "init"],
+        )?;
+    } else {
+        copy_dir_recursive(&empty_commit_git, &dst_git)?;
+    }
     Ok(())
 }
 
@@ -1050,17 +1214,6 @@ impl OutOfProcessSandbox {
         }
     }
 
-    pub async fn wait_for_bot_terminal(
-        &self,
-        bot_id: &str,
-        conv_id: &str,
-        msg_id: &str,
-    ) -> Result<Value, String> {
-        self.wait_for_bot_terminal_classified(bot_id, conv_id, msg_id)
-            .await
-            .map_err(CheckError::into_message)
-    }
-
     pub async fn wait_for_bot_terminal_classified(
         &self,
         bot_id: &str,
@@ -1089,16 +1242,6 @@ impl OutOfProcessSandbox {
             }
             sleep(Duration::from_millis(25)).await;
         }
-    }
-
-    pub async fn wait_for_bot_run_terminal(
-        &self,
-        bot_id: &str,
-        run_id: &str,
-    ) -> Result<Value, String> {
-        self.wait_for_bot_run_terminal_classified(bot_id, run_id)
-            .await
-            .map_err(CheckError::into_message)
     }
 
     pub async fn wait_for_bot_run_terminal_classified(
@@ -1155,12 +1298,6 @@ impl OutOfProcessSandbox {
             }
             sleep(Duration::from_millis(100)).await;
         }
-    }
-
-    pub async fn wait_for_room_terminal(&self, room_id: &str) -> Result<Value, String> {
-        self.wait_for_room_terminal_classified(room_id)
-            .await
-            .map_err(CheckError::into_message)
     }
 
     pub async fn wait_for_room_terminal_classified(
@@ -1661,17 +1798,61 @@ pub fn find_repo_root() -> Option<PathBuf> {
     Some(cur)
 }
 
+fn trimmed_env_path(value: Option<&std::ffi::OsStr>) -> Option<&std::ffi::OsStr> {
+    let raw = value?;
+    match raw.to_str() {
+        Some(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| std::ffi::OsStr::new(trimmed))
+        }
+        None => (!raw.is_empty()).then_some(raw),
+    }
+}
+
+fn resolve_server_bin_env_values(
+    primary: Option<&std::ffi::OsStr>,
+    alias: Option<&std::ffi::OsStr>,
+) -> Result<Option<PathBuf>, String> {
+    match (trimmed_env_path(primary), trimmed_env_path(alias)) {
+        (Some(a), Some(b)) => {
+            let same = a == b
+                || std::fs::canonicalize(a)
+                    .ok()
+                    .zip(std::fs::canonicalize(b).ok())
+                    .is_some_and(|(ca, cb)| ca == cb);
+            if same {
+                Ok(Some(PathBuf::from(a)))
+            } else {
+                Err(format!(
+                    "AFDESK_SERVER_BIN ({}) and AF_DESK_SERVER_BIN ({}) mismatch",
+                    Path::new(a).display(),
+                    Path::new(b).display()
+                ))
+            }
+        }
+        (Some(a), None) => Ok(Some(PathBuf::from(a))),
+        (None, Some(b)) => Ok(Some(PathBuf::from(b))),
+        (None, None) => Ok(None),
+    }
+}
+
+pub fn resolve_server_bin_from_env() -> Result<Option<PathBuf>, String> {
+    resolve_server_bin_env_values(
+        std::env::var_os("AFDESK_SERVER_BIN").as_deref(),
+        std::env::var_os("AF_DESK_SERVER_BIN").as_deref(),
+    )
+}
+
 pub fn resolve_default_paths(
     server_ov: Option<&Path>,
     mig_ov: Option<&Path>,
 ) -> Result<RunnerPaths, String> {
     let runner_bin = std::env::current_exe().map_err(s)?;
     let name = format!("af-desk-server{}", std::env::consts::EXE_SUFFIX);
-    let env_b = std::env::var("AFDESK_SERVER_BIN").ok();
-    let env_p = env_b.as_deref().map(str::trim).filter(|v| !v.is_empty());
-    let explicit = server_ov
-        .map(Path::to_path_buf)
-        .or_else(|| env_p.map(PathBuf::from));
+    let explicit = match server_ov {
+        Some(p) => Some(p.to_path_buf()),
+        None => resolve_server_bin_from_env()?,
+    };
     let root = find_repo_root();
     let server_bin = if let Some(p) = explicit {
         p.is_file().then_some(p).ok_or("missing server binary")?
@@ -2271,5 +2452,55 @@ mod tests {
             expanded["projects"][1]["path"],
             "/tmp/sb-root/repos/main_ext"
         );
+    }
+
+    #[test]
+    fn resolve_server_bin_handles_match_symlink_mismatch_and_whitespace() {
+        use std::ffi::OsStr;
+
+        assert_eq!(resolve_server_bin_env_values(None, None).unwrap(), None);
+        assert_eq!(
+            resolve_server_bin_env_values(Some(OsStr::new("  ")), Some(OsStr::new("\t\n")))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_server_bin_env_values(Some(OsStr::new(" /a/srv ")), None).unwrap(),
+            Some(PathBuf::from("/a/srv"))
+        );
+        assert_eq!(
+            resolve_server_bin_env_values(None, Some(OsStr::new(" /b/srv\n"))).unwrap(),
+            Some(PathBuf::from("/b/srv"))
+        );
+        assert_eq!(
+            resolve_server_bin_env_values(
+                Some(OsStr::new(" /same/srv ")),
+                Some(OsStr::new("/same/srv"))
+            )
+            .unwrap(),
+            Some(PathBuf::from("/same/srv"))
+        );
+        let err =
+            resolve_server_bin_env_values(Some(OsStr::new("/a/srv")), Some(OsStr::new("/b/srv")))
+                .expect_err("mismatch must fail");
+        assert!(err.contains("AFDESK_SERVER_BIN"), "{err}");
+        assert!(err.contains("AF_DESK_SERVER_BIN"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let dir =
+                std::env::temp_dir().join(format!("af-jr-server-bin-test-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("mkdir");
+            let real = dir.join("af-desk-server");
+            let link = dir.join("af-desk-server-link");
+            fs::write(&real, "#!/bin/sh\nexit 0\n").expect("write");
+            std::os::unix::fs::symlink(&real, &link).expect("symlink");
+            let resolved =
+                resolve_server_bin_env_values(Some(real.as_os_str()), Some(link.as_os_str()))
+                    .expect("symlink match");
+            assert_eq!(resolved, Some(real));
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

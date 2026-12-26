@@ -477,16 +477,6 @@ impl ReviewSupportCatalog {
             .iter()
             .find(|entry| normalize_provider_key(&entry.provider) == norm)
     }
-
-    pub fn usable_provider_count(&self) -> usize {
-        self.providers
-            .iter()
-            .filter(|entry| {
-                entry.usable
-                    && (self.allow_agy_review || normalize_provider_key(&entry.provider) != "agy")
-            })
-            .count()
-    }
 }
 
 fn parse_model_and_effort_tokens(
@@ -970,16 +960,6 @@ pub fn evaluate_review_quorum(
         has_incomplete_or_invalid,
         approved,
     }
-}
-
-pub fn evaluate_review_quorum_for_policy(
-    floor: ReviewFloor,
-    min_approvals: u8,
-    policy: &ReviewPolicy,
-    receipts: &[SlotQuorumReceipt],
-) -> ReviewQuorumSummary {
-    let slot_ids: Vec<&str> = policy.slots.iter().map(|slot| slot.id.as_str()).collect();
-    evaluate_review_quorum(floor, min_approvals, &slot_ids, receipts)
 }
 
 #[cfg(test)]

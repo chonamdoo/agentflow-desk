@@ -1,8 +1,9 @@
-import type { FactoryWorkItem } from "@codeden/contracts";
+import { type FactoryWorkItem, stoppedRetry } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import type { CSSProperties, ReactNode } from "react";
 import { useRetryItem } from "@/components/factory/use-retry-item";
 import { Button } from "@/components/ui/button";
+import { useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 import type { AgentCardModel } from "../scene/agent-card";
@@ -153,15 +154,16 @@ export function AgentCardView({
 }
 
 function RetryAction({ projectId, item }: { projectId: string; item: FactoryWorkItem }) {
+  const { t } = useI18n();
   const retry = useRetryItem(projectId, item.id);
   return (
     <Button
       size="xs"
       disabled={retry.isPending}
       onClick={() => retry.mutate()}
-      aria-label={`Retry ${cardNumber(item)}`}
+      aria-label={`${t("update.retry")} ${cardNumber(item)}`}
     >
-      Retry
+      {t("update.retry")}
     </Button>
   );
 }
@@ -215,11 +217,14 @@ export function BayCardView({
               </button>
               <p className="text-muted-foreground">{e.label}</p>
               <div className="flex gap-1.5">
-                {e.action === "retry" && <RetryAction projectId={projectId} item={e.card.item} />}
                 {e.action === "open_pr" && pr && (
                   <Button size="xs" variant="outline" onClick={() => platform.openExternal(pr.url)}>
                     Open PR #{pr.number}
                   </Button>
+                )}
+                {(e.action === "retry" ||
+                  (e.action === "open_pr" && stoppedRetry(e.card.item) !== null)) && (
+                  <RetryAction projectId={projectId} item={e.card.item} />
                 )}
               </div>
             </li>

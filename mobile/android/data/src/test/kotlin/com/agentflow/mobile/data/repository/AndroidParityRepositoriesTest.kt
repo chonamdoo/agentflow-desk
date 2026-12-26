@@ -2,8 +2,11 @@ package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
 import com.agentflow.mobile.core.model.BotDashboardEvidence
+import com.agentflow.mobile.core.model.BotDashboardMetricDraft
 import com.agentflow.mobile.core.model.BotDashboardMilestoneDraft
+import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotMemoryDraft
+import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ReviewFloorOutcome
@@ -274,6 +277,38 @@ class AndroidParityRepositoriesTest {
     }
 
     @Test
+    fun decisionUpdateSendsExpectedVersionWhenPresent() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val h = Harness(server)
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """
+                    {"botId":"b1","decisionItems":[{"itemId":"d1","title":"t","reason":"","status":"resolved",
+                      "evidenceLinks":[],"updatedAt":2}],"decisionsVersion":"v2"}
+                    """.trimIndent(),
+                ),
+            )
+            val saved = h.botRepo.updateDecisions(
+                h.host,
+                "b1",
+                listOf(BotDashboardDecisionDraft(itemId = "d1", title = "t", status = "resolved")),
+                expectedDecisionsVersion = "v1",
+            )
+            assertEquals("resolved", saved.getOrThrow().single().status)
+            val request = server.takeRequest()
+            assertEquals("/api/bots/b1/dashboard/decisions", request.path)
+            assertEquals(
+                """{"decisionItems":[{"itemId":"d1","title":"t","status":"resolved"}],"expectedDecisionsVersion":"v1"}""",
+                request.body.readUtf8(),
+            )
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
     fun sessionCompactDecodesReceiptWithNullTurnId() = runTest {
         val server = MockWebServer()
         server.start()
@@ -503,6 +538,131 @@ class AndroidParityRepositoriesTest {
     }
 
     @Test
+    fun emptyProjectHandlesSuccessNonZeroCodeErrorsAndExistsRefresh() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val readonly = Harness(server, scope = MobileScope.MOBILE_READONLY.wire)
+            val denied = readonly.afRepo.createEmptyProject(readonly.host, "demo").exceptionOrNull() as ParityFailureException
+            assertEquals("readonly_forbidden", denied.code)
+            assertEquals(0, server.requestCount)
+
+            val h = Harness(server)
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"code":0,"stdout":"{}","stderr":"","timedOut":false,
+                        "registration":{"project":{"id":"p-empty","path":"/Users/dev/AgentFlow/demo","name":"demo"}}}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"projects":[{"id":"p-empty","path":"/Users/dev/AgentFlow/demo","name":"demo"}]}""",
+                ),
+            )
+            val created = h.afRepo.createEmptyProject(h.host, "demo").getOrThrow() as EmptyProjectOutcome.Created
+            assertEquals("/Users/dev/AgentFlow/demo", created.receipt.projectPath)
+            assertTrue(created.receipt.verifiedInSnapshot)
+            val createReq = server.takeRequest()
+            assertEquals("POST /api/projects/empty", "${createReq.method} ${createReq.path}")
+            assertEquals("""{"name":"demo"}""", createReq.body.readUtf8())
+            assertEquals("/api/snapshot", server.takeRequest().path)
+
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"code":2,"stdout":"","stderr":"af rejected","timedOut":false}""",
+                ),
+            )
+            val nonZero = h.afRepo.createEmptyProject(h.host, "demo").exceptionOrNull() as ParityFailureException
+            assertEquals("project_add_failed", nonZero.code)
+            assertTrue(nonZero.message.orEmpty().contains("af rejected"))
+            server.takeRequest()
+
+            val expectedErrors = listOf(
+                400 to "invalid_project_name",
+                400 to "project_folder_unavailable",
+                503 to "git_not_found",
+                403 to "project_add_restricted",
+                403 to "forbidden",
+            )
+            val seenMessages = mutableSetOf<String>()
+            expectedErrors.forEach { (status, code) ->
+                server.enqueue(
+                    MockResponse().setResponseCode(status).setBody("""{"error":{"code":"$code","message":""}}"""),
+                )
+                val err = h.afRepo.createEmptyProject(h.host, "demo").exceptionOrNull() as ParityFailureException
+                assertEquals(code, err.code)
+                val msg = err.message.orEmpty()
+                assertTrue(msg.isNotBlank())
+                assertTrue("Duplicate message for $code", seenMessages.add(msg))
+                server.takeRequest()
+            }
+
+            server.enqueue(
+                MockResponse().setResponseCode(500).setBody("""{"error":{"code":"unknown_empty_err","message":"boom"}}"""),
+            )
+            val unknownErr = h.afRepo.createEmptyProject(h.host, "demo").exceptionOrNull() as ParityFailureException
+            assertEquals("처리하지 못했습니다 (unknown_empty_err)", unknownErr.message)
+            server.takeRequest()
+
+            server.enqueue(
+                MockResponse().setResponseCode(409).setBody(
+                    """{"error":{"code":"project_folder_exists","message":"같은 이름의 폴더가 이미 있어요. 다른 이름을 써 주세요: /Users/dev/AgentFlow/dup"}}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"projects":[{"id":"p-dup","path":"/Users/dev/AgentFlow/dup","name":"dup"}]}""",
+                ),
+            )
+            val exists = h.afRepo.createEmptyProject(h.host, "dup").getOrThrow() as EmptyProjectOutcome.AlreadyExists
+            assertTrue(exists.snapshotChecked)
+            assertEquals("p-dup", exists.existingProjectId)
+            assertEquals("/Users/dev/AgentFlow/dup", exists.existingProjectPath)
+            assertTrue(exists.message.contains("/Users/dev/AgentFlow/dup"))
+            assertEquals("POST /api/projects/empty", server.takeRequest().let { "${it.method} ${it.path}" })
+            assertEquals("/api/snapshot", server.takeRequest().path)
+
+            server.enqueue(
+                MockResponse().setResponseCode(409).setBody("""{"error":{"code":"project_folder_exists","message":"already exists"}}"""),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"projects":[{"id":"p-dup","path":"/Users/dev/AgentFlow/dup","name":"dup"}]}""",
+                ),
+            )
+            val noPath = h.afRepo.createEmptyProject(h.host, "dup").getOrThrow() as EmptyProjectOutcome.AlreadyExists
+            assertTrue(noPath.snapshotChecked)
+            assertNull(noPath.existingProjectId)
+            assertNull(noPath.existingProjectPath)
+            server.takeRequest()
+            server.takeRequest()
+
+            server.enqueue(
+                MockResponse().setResponseCode(409).setBody(
+                    """{"error":{"code":"project_folder_exists","message":"같은 이름의 폴더가 이미 있어요. 다른 이름을 써 주세요: /Users/dev/AgentFlow/dup"}}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"projects":[
+                        {"id":"p-other-home","path":"/Users/other/AgentFlow/dup","name":"dup"},
+                        {"id":"p-other-dir","path":"/tmp/work/dup","name":"dup"}
+                    ]}""",
+                ),
+            )
+            val unmatched = h.afRepo.createEmptyProject(h.host, "dup").getOrThrow() as EmptyProjectOutcome.AlreadyExists
+            assertTrue(unmatched.snapshotChecked)
+            assertNull(unmatched.existingProjectId)
+            assertNull(unmatched.existingProjectPath)
+            assertTrue(unmatched.message.contains("등록된 프로젝트 목록에는 아직 없어요"))
+            server.takeRequest()
+            server.takeRequest()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
     fun questionAnswerPostsOnceForAnOwnerAndNeverFromReadonly() = runTest {
         val server = MockWebServer()
         server.start()
@@ -531,6 +691,85 @@ class AndroidParityRepositoriesTest {
             val settled = h.sessionRepo.respondToQuestion(h.host, "s1", "r1", answers).exceptionOrNull() as ParityFailureException
             assertEquals(409, settled.httpStatus)
             assertEquals("끝난 턴입니다", settled.message)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun dashboardMetricsDeleteAndRestoreCallExpectedRoutesAndPreserveUnknownValues() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val readonly = Harness(server, scope = MobileScope.MOBILE_READONLY.wire)
+            assertEquals(
+                "readonly_forbidden",
+                (readonly.botRepo.recordDashboardMetrics(
+                    readonly.host,
+                    "b1",
+                    listOf(BotDashboardMetricDraft("m1", "대기", null, "건")),
+                ).exceptionOrNull() as ParityFailureException).code,
+            )
+            assertEquals(
+                "readonly_forbidden",
+                (readonly.botRepo.deleteDashboard(readonly.host, "b1").exceptionOrNull() as ParityFailureException).code,
+            )
+            assertEquals(
+                "readonly_forbidden",
+                (readonly.botRepo.restoreDashboard(readonly.host, "b1").exceptionOrNull() as ParityFailureException).code,
+            )
+            assertEquals(0, server.requestCount)
+
+            val h = Harness(server)
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"botId":"b1","metrics":[{"metricId":"m1","label":"대기","value":null,"valueState":"unknown","isZero":false,"unit":"건","updatedAt":null,"staleAfterSec":60,"freshness":"unknown","stale":false}],"deduplicatedEvents":0,"freshness":"unknown","stale":false}""",
+                ),
+            )
+            val saved = h.botRepo.recordDashboardMetrics(
+                h.host,
+                "b1",
+                listOf(BotDashboardMetricDraft("m1", "대기", null, "건")),
+            ).getOrThrow()
+            val metricReq = server.takeRequest()
+            assertEquals("POST /api/bots/b1/dashboard/metrics", "${metricReq.method} ${metricReq.path}")
+            assertTrue(metricReq.body.readUtf8().contains(""""value":null"""))
+            assertNull(saved.single().value)
+            assertEquals("unknown", saved.single().valueState)
+
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"ok":true,"botId":"b1","state":"deleted","deletedAt":100,"canRestore":true}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"botId":"b1","state":"deleted","starterQuestions":[],"confirmedVersion":1,"codingComplete":false,"deletedAt":100,"canRestore":true}""",
+                ),
+            )
+            val deleted = h.botRepo.deleteDashboard(h.host, "b1").getOrThrow()
+            assertTrue(deleted is BotDashboardSnapshot.Deleted)
+            val deleteReq = server.takeRequest()
+            assertEquals("POST /api/bots/b1/dashboard/delete", "${deleteReq.method} ${deleteReq.path}")
+            val deleteReloadReq = server.takeRequest()
+            assertEquals("GET /api/bots/b1/dashboard", "${deleteReloadReq.method} ${deleteReloadReq.path}")
+
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"ok":true,"botId":"b1","restored":true,"confirmedVersion":1}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"botId":"b1","state":"confirmed","starterQuestions":[],"confirmedVersion":1,"codingComplete":false,"goal":"g","milestones":[],"metrics":[],"decisionItems":[],"pendingApprovalsCount":0,"staleAfterSec":60,"freshness":"unknown","stale":false,"completionTruth":"bot_milestone"}""",
+                ),
+            )
+            val restored = h.botRepo.restoreDashboard(h.host, "b1").getOrThrow()
+            assertTrue(restored is BotDashboardSnapshot.Active)
+            val restoreReq = server.takeRequest()
+            assertEquals("POST /api/bots/b1/dashboard/restore", "${restoreReq.method} ${restoreReq.path}")
+            val restoreReloadReq = server.takeRequest()
+            assertEquals("GET /api/bots/b1/dashboard", "${restoreReloadReq.method} ${restoreReloadReq.path}")
         } finally {
             server.shutdown()
         }

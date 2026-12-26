@@ -97,8 +97,6 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/bots/${botId}`);
     await expect(page.getByTestId("bot-thread-view")).toBeVisible();
-    await expect(page.getByTestId("bot-pack-gallery")).toBeVisible();
-    await expect(page.locator('[data-testid^="scenario-pack-card-"]').first()).toBeVisible();
 
     await page.getByTestId("toggle-inspector-btn").click();
     const personaPanel = page.getByTestId("bot-c10-persona-panel");
@@ -361,8 +359,6 @@ test("C10 1:1 offline keeps the draft and sends once on explicit retry; revoked 
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/bots/${botId}`);
     await expect(page.getByTestId("bot-thread-view")).toBeVisible();
-    await expect(page.getByTestId("bot-pack-gallery")).toBeVisible();
-    await expect(page.locator('[data-testid^="scenario-pack-card-"]').first()).toBeVisible();
 
     const input = page.getByTestId("bot-run-prompt-input");
     const submit = page.getByTestId("bot-run-submit-btn");

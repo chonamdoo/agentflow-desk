@@ -9,7 +9,7 @@ use hyper::Response;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
-use crate::chat_attachments::{decode_base64_relaxed, encode_base64};
+pub use crate::chat_attachments::{decode_base64_relaxed, encode_base64};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::studios_workbench_factory::{ensure_studios_loaded, persist_studios};
 use crate::routes_wave0::json_response_opts;
@@ -1086,12 +1086,8 @@ fn handle_bot_run(ctx: &Batch3Context<'_>, parsed: &ParsedBotCommand) -> Respons
             "id": session_id,
             "studioId": studio_id,
             "title": topic.chars().take(160).collect::<String>(),
-            "status": "running",
-            "model": "claude-sonnet-4-6",
-            "provider": "anthropic",
+            "status": "not_executed",
             "effort": "medium",
-            "contextUsedPct": 12,
-            "activeCount": 1,
             "createdAt": now,
             "updatedAt": now,
         });

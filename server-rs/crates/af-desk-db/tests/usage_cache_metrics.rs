@@ -2,6 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use af_desk_db::migrate::DeskDb;
+use af_desk_db::read::UsageReportFilters;
 use af_desk_db::write_usage::RecordTurnUsageInput;
 
 fn migrations_dir() -> PathBuf {
@@ -494,4 +495,77 @@ fn usage_ledger_upgrades_pre_migration_db_and_preserves_legacy_rows_and_upsert_i
     let reopened = DeskDb::open(&db_path, Some(&migrations_dir())).expect("idempotent reopen");
     drop(reopened);
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn record_two_usage_rows(db: &DeskDb) {
+    for (index, input_tokens, output_tokens) in [(1, 1_200, 300), (2, 2_000, 500)] {
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: format!("s-usage-{index}"),
+            turn_id: format!("t-{index}"),
+            thread_id: format!("th-{index}"),
+            provider: "claude".to_string(),
+            model: "claude-sonnet-5-5".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            input_tokens,
+            output_tokens,
+            ts: Some(format!("2026-12-03T1{index}:00:00Z")),
+            ..Default::default()
+        })
+        .expect("record usage");
+    }
+}
+
+fn assert_usage_reads_see_two_rows(db: &DeskDb) {
+    let day = "2026-12-03";
+    let report = db
+        .usage_report_with_filters(day, day, 0, UsageReportFilters::default())
+        .expect("usage report");
+    assert_eq!(report.totals.total_tokens, 4_000);
+    assert_eq!(report.totals.sessions, 2);
+    let breakdown = db
+        .usage_af_run_breakdown_with_filters(day, day, 0, UsageReportFilters::default())
+        .expect("run breakdown");
+    assert!(breakdown.runs.is_empty());
+    let csv = db
+        .usage_csv_for_projects(day, day, None, None, 0)
+        .expect("usage csv");
+    assert_eq!(csv_header_and_rows(&csv).1.len(), 2);
+}
+
+#[test]
+fn file_db_usage_reads_run_while_main_conn_is_held() {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    let dir = std::env::temp_dir().join(format!("af-usage-report-gate-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("mkdir");
+    let db = DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations_dir())).expect("open file db");
+    record_two_usage_rows(&db);
+
+    let reader = db.clone();
+    let finished = db
+        .with_conn(|_conn| {
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                assert_usage_reads_see_two_rows(&reader);
+                let _ = tx.send(());
+            });
+            Ok(rx.recv_timeout(Duration::from_secs(5)))
+        })
+        .expect("hold main connection");
+
+    db.close().expect("close db");
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+    finished.expect("usage reads must finish while the main connection is held");
+}
+
+#[test]
+fn memory_path_usage_reads_use_the_main_conn() {
+    let db = DeskDb::open(std::path::Path::new(":memory:"), Some(&migrations_dir()))
+        .expect("open memory path db");
+    record_two_usage_rows(&db);
+    assert_usage_reads_see_two_rows(&db);
 }

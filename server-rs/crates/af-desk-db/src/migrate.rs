@@ -1,18 +1,20 @@
+#[cfg(any(test, feature = "test-support"))]
 mod template;
 
 use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+pub use af_desk_db_core::DbError;
+use af_desk_db_core::{DbHandle, add_column_if_missing, has_table, table_columns};
 use chrono::Utc;
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
-use thiserror::Error;
 
 const AF_DELEGATION_APPROVALS_MIGRATION: &str = "20261126121645_af_delegation_approvals_run_step";
 const RETIRED_MIGRATIONS: &[&str] = &[
@@ -26,115 +28,91 @@ const RETIRED_MIGRATIONS: &[&str] = &[
 ];
 const AF_DELEGATION_APPROVALS_MILLIS: i64 = 1_795_695_405_000;
 
-#[derive(Debug, Error)]
-pub enum DbError {
-    #[error("sqlite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("json error: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error("drizzle migrations directory not found")]
-    MigrationsNotFound,
-    #[error(
-        "database was created by a newer or different server version: this server knows \
-         migrations up to {newest_known}, but the database also has {}; the database was not \
-         changed; install that server version again or restore a backup made by this version",
-        .unknown.join(", ")
-    )]
-    UnknownMigrations {
-        newest_known: String,
-        unknown: Vec<String>,
-    },
-    #[error("foreign key check failed after migrations: {0}")]
-    ForeignKeyCheck(String),
-    #[error("not found: {code}: {message}")]
-    NotFound { code: &'static str, message: String },
-    #[error("invalid argument: {code}: {message}")]
-    InvalidInput { code: &'static str, message: String },
-    #[error("conflict: {code}: {message}")]
-    Conflict { code: &'static str, message: String },
-    #[error("forbidden: {code}: {message}")]
-    Forbidden { code: &'static str, message: String },
-    #[error("forbidden: {code}: {message}")]
-    ForbiddenForBot {
-        code: &'static str,
-        message: String,
-        bot_id: String,
-    },
-    #[error("gone: {code}: {message}")]
-    Gone { code: &'static str, message: String },
-    #[error("insufficient storage: {code}: {message}")]
-    InsufficientStorage { code: &'static str, message: String },
-    #[error("capability unavailable: {}: {message}", .capability.id())]
-    CapabilityUnavailable {
-        capability: af_protocol::capabilities::CapabilityId,
-        reason: af_protocol::capabilities::CapabilityUnavailableReason,
-        message: String,
-    },
-    #[error("database mutex poisoned")]
-    Poisoned,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl DbError {
-    pub fn forbidden_code(&self) -> Option<&'static str> {
-        match self {
-            Self::Forbidden { code, .. } | Self::ForbiddenForBot { code, .. } => Some(code),
-            _ => None,
-        }
-    }
-}
-
-pub type ProtectedLoginDirs = fn(&Path, Option<&str>) -> Vec<String>;
+pub use af_desk_db_core::ProtectedLoginDirs;
 
 #[derive(Clone)]
 pub struct DeskDb {
     pub(crate) personal_assist_ready: bool,
     pub(crate) personal_boot_cleanup_done: bool,
-    pub(crate) conn: Arc<Mutex<Connection>>,
+    pub(crate) handle: DbHandle,
+    pub(crate) search_conn: Arc<Mutex<Option<Connection>>>,
+    pub(crate) search_closed: Arc<AtomicBool>,
     pub(crate) path: Option<PathBuf>,
     pub(crate) migrations_dir: Option<PathBuf>,
-    pub(crate) last_access_ms: Arc<AtomicI64>,
     pub(crate) protected_login_dirs: Option<ProtectedLoginDirs>,
 }
 
 impl DeskDb {
+    pub fn handle(&self) -> &DbHandle {
+        &self.handle
+    }
+
     pub fn open(db_path: &Path, migrations_dir: Option<&Path>) -> Result<Self, DbError> {
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
-        let (conn, seeded) = template::open(db_path, migrations_dir)?;
         let data_dir = db_path.parent().filter(|p| !p.as_os_str().is_empty());
-        let personal_assist_ready = if seeded {
-            configure_connection(&conn)?;
-            finish_connection(&conn, data_dir)?
-        } else {
-            init_connection(&conn, migrations_dir, data_dir)?
+        #[cfg(any(test, feature = "test-support"))]
+        let (conn, personal_assist_ready) = {
+            let (conn, seeded) = template::open(db_path, migrations_dir)?;
+            let ready = if seeded {
+                configure_connection(&conn)?;
+                finish_connection(&conn, data_dir)?
+            } else {
+                init_connection(&conn, migrations_dir, data_dir)?
+            };
+            (conn, ready)
         };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let (conn, personal_assist_ready) = {
+            let conn = Connection::open(db_path)?;
+            let ready = init_connection(&conn, migrations_dir, data_dir)?;
+            (conn, ready)
+        };
+        let path = conn
+            .path()
+            .is_some_and(|file| !file.is_empty())
+            .then(|| db_path.to_path_buf());
         Ok(Self {
             personal_assist_ready,
             personal_boot_cleanup_done: false,
-            conn: Arc::new(Mutex::new(conn)),
-            path: Some(db_path.to_path_buf()),
+            handle: DbHandle::new(conn, Some(db_path.to_path_buf())),
+            search_conn: Arc::new(Mutex::new(None)),
+            search_closed: Arc::new(AtomicBool::new(false)),
+            path,
             migrations_dir: migrations_dir.map(Path::to_path_buf),
-            last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
             protected_login_dirs: None,
         })
     }
 
     pub fn open_in_memory(migrations_dir: Option<&Path>) -> Result<Self, DbError> {
-        let conn = Connection::open_in_memory()?;
-        let personal_assist_ready = init_connection(&conn, migrations_dir, None)?;
+        #[cfg(any(test, feature = "test-support"))]
+        let (conn, personal_assist_ready) = {
+            let (conn, seeded) = template::open_in_memory(migrations_dir)?;
+            let ready = if seeded {
+                configure_connection(&conn)?;
+                finish_connection(&conn, None)?
+            } else {
+                init_connection(&conn, migrations_dir, None)?
+            };
+            (conn, ready)
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let (conn, personal_assist_ready) = {
+            let conn = Connection::open_in_memory()?;
+            let ready = init_connection(&conn, migrations_dir, None)?;
+            (conn, ready)
+        };
         Ok(Self {
             personal_assist_ready,
             personal_boot_cleanup_done: false,
-            conn: Arc::new(Mutex::new(conn)),
+            handle: DbHandle::new(conn, None),
+            search_conn: Arc::new(Mutex::new(None)),
+            search_closed: Arc::new(AtomicBool::new(false)),
             path: None,
             migrations_dir: migrations_dir.map(Path::to_path_buf),
-            last_access_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
             protected_login_dirs: None,
         })
     }
@@ -144,48 +122,81 @@ impl DeskDb {
     }
 
     pub fn data_dir(&self) -> Option<&Path> {
-        self.path.as_deref().and_then(Path::parent)
+        self.handle.data_dir()
     }
 
     pub fn db_path(&self) -> Option<&Path> {
-        self.path.as_deref()
+        self.handle.db_path()
     }
 
     pub fn idle_millis(&self) -> i64 {
-        let last = self.last_access_ms.load(Ordering::Acquire);
-        Utc::now().timestamp_millis().saturating_sub(last).max(0)
+        self.handle.idle_millis()
     }
 
     pub fn touch_access_time(&self) {
-        self.last_access_ms
-            .store(Utc::now().timestamp_millis(), Ordering::Release);
+        self.handle.touch_access_time();
     }
 
     pub fn with_conn<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, DbError>,
     ) -> Result<T, DbError> {
-        let guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        self.handle.with_conn(f)
+    }
+
+    pub(crate) fn with_search_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        let Some(path) = self.path.as_deref() else {
+            return self.with_conn(f);
+        };
+        let mut slot = self
+            .search_conn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.search_closed.load(Ordering::Acquire) {
+            drop(slot);
+            return self.with_conn(f);
+        }
+        let conn = match slot.take() {
+            Some(conn) => conn,
+            None => match open_search_connection(path) {
+                Ok(conn) => conn,
+                Err(_) => {
+                    drop(slot);
+                    return self.with_conn(f);
+                }
+            },
+        };
         self.touch_access_time();
-        f(&guard)
+        let tx = conn.unchecked_transaction()?;
+        let found = f(&tx)?;
+        if tx.finish().is_ok() {
+            *slot = Some(conn);
+        }
+        Ok(found)
     }
 
     pub fn try_with_conn_maintenance<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, DbError>,
     ) -> Result<Option<T>, DbError> {
-        match self.conn.try_lock() {
-            Ok(guard) => f(&guard).map(Some),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Poisoned(_)) => Err(DbError::Poisoned),
-        }
+        self.handle.try_with_conn_maintenance(f)
     }
 
     pub fn close(&self) -> Result<(), DbError> {
         if self.path.is_none() {
             return Ok(());
         }
-        let guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        let mut slot = self
+            .search_conn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.search_closed.store(true, Ordering::Release);
+        slot.take();
+        drop(slot);
+        let guard = self.handle.lock_raw()?;
         let _ = guard.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
     }
@@ -253,6 +264,18 @@ pub(crate) fn init_connection(
     configure_connection(conn)?;
     migrate_directory(conn, migrations_dir)?;
     finish_connection(conn, data_dir)
+}
+
+fn open_search_connection(path: &Path) -> Result<Connection, rusqlite::Error> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA cache_size = -2000;
+         PRAGMA mmap_size = 0;
+         PRAGMA temp_store = FILE;",
+    )?;
+    Ok(conn)
 }
 
 fn configure_connection(conn: &Connection) -> Result<(), DbError> {
@@ -368,6 +391,7 @@ fn finish_schema(conn: &Connection) -> Result<(), DbError> {
     ensure_qa_and_room_schema(conn)?;
     ensure_usage_ledger_schema(conn)?;
     ensure_session_initiator_schema(conn)?;
+    ensure_items_in_progress_index(conn);
     crate::self_improvement::ensure_self_improvement_schema(conn)?;
     crate::work_items::ensure_work_items_schema(conn)?;
     crate::factory::ensure_factory_spot_check_schema(conn)?;
@@ -418,30 +442,6 @@ fn finish_connection(conn: &Connection, data_dir: Option<&Path>) -> Result<bool,
             Ok(false)
         }
     }
-}
-
-fn has_table(conn: &Connection, name: &str) -> Result<bool, DbError> {
-    let hit: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
-            [name],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(hit.is_some())
-}
-
-fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, DbError> {
-    let mut stmt = conn.prepare(&format!(
-        "PRAGMA table_info(\"{}\")",
-        table.replace('"', "")
-    ))?;
-    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
-    let mut cols = HashSet::new();
-    for r in rows {
-        cols.insert(r?);
-    }
-    Ok(cols)
 }
 
 fn reconcile_pre_applied_af_delegation_approval_columns(
@@ -653,25 +653,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn add_column_if_missing(
-    conn: &Connection,
-    cols: &mut HashSet<String>,
-    table: &str,
-    column: &str,
-    ddl_type: &str,
-) -> Result<(), DbError> {
-    if cols.contains(column) {
-        return Ok(());
-    }
-    conn.execute_batch(&format!(
-        "ALTER TABLE \"{}\" ADD COLUMN \"{}\" {ddl_type};",
-        table.replace('"', ""),
-        column.replace('"', "")
-    ))?;
-    cols.insert(column.to_string());
-    Ok(())
-}
-
 fn ensure_qa_and_room_schema(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS qa_nodes (
@@ -817,6 +798,26 @@ fn ensure_session_initiator_schema(conn: &Connection) -> Result<(), DbError> {
         "TEXT NOT NULL DEFAULT 'unknown'",
     )?;
     Ok(())
+}
+
+fn ensure_items_in_progress_index(conn: &Connection) {
+    let result: Result<(), DbError> = (|| {
+        if has_table(conn, "items")? {
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS items_in_progress ON items (session_id, turn_id) WHERE status = 'in_progress';",
+            )?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        match err {
+            DbError::Sqlite(err) => eprintln!(
+                "items_in_progress index unavailable: sqlite code {:?}",
+                err.sqlite_error_code()
+            ),
+            _ => eprintln!("items_in_progress index unavailable: initialization failed"),
+        }
+    }
 }
 
 fn ensure_p4_rooms_schema(conn: &Connection) -> Result<(), DbError> {

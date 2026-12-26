@@ -4,6 +4,8 @@ import com.agentflow.mobile.core.model.BotChecklistSnapshot
 import com.agentflow.mobile.core.model.BotDashboardConfirmReceipt
 import com.agentflow.mobile.core.model.BotDashboardDecisionDraft
 import com.agentflow.mobile.core.model.BotDashboardDecisionItem
+import com.agentflow.mobile.core.model.BotDashboardMetric
+import com.agentflow.mobile.core.model.BotDashboardMetricDraft
 import com.agentflow.mobile.core.model.BotDashboardMilestoneDraft
 import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotMemoryDraft
@@ -115,7 +117,17 @@ internal class BotPageDesk : BotParityRepository, DeskRealtimeRepository {
         host: HostProfile,
         botId: String,
         items: List<BotDashboardDecisionDraft>,
+        expectedDecisionsVersion: String?,
     ): Result<List<BotDashboardDecisionItem>> = error("unused")
+    override suspend fun recordDashboardMetrics(
+        host: HostProfile,
+        botId: String,
+        metrics: List<BotDashboardMetricDraft>,
+    ): Result<List<BotDashboardMetric>> = error("unused")
+    override suspend fun deleteDashboard(host: HostProfile, botId: String): Result<BotDashboardSnapshot> =
+        error("unused")
+    override suspend fun restoreDashboard(host: HostProfile, botId: String): Result<BotDashboardSnapshot> =
+        error("unused")
     override suspend fun loadMemory(host: HostProfile, botId: String, includeInactive: Boolean): Result<List<BotMemoryNote>> =
         Result.success(emptyList())
     override suspend fun createMemory(host: HostProfile, botId: String, draft: BotMemoryDraft): Result<BotMemoryReceipt> = error("unused")

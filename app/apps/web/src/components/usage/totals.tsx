@@ -1,6 +1,6 @@
 import type { UsageReport } from "@codeden/contracts";
 import { ArrowDownRight, ArrowUpRight } from "lucide-react";
-import type { ReactNode } from "react";
+import { NaraNum } from "@/components/nara";
 import { cn } from "@/lib/utils";
 import { isApiEquivalent, money, percent, tokens, totalTokens, trend } from "./format";
 
@@ -10,39 +10,52 @@ function Tile({
   sub,
   delta,
   testId,
+  badge,
 }: {
-  label: ReactNode;
+  label: string;
   value: string;
-  sub: ReactNode;
+  sub: string;
   delta?: { text: string; up: boolean } | null;
   testId?: string;
+  badge?: { text: string; title: string };
 }) {
   return (
-    <div className="stat min-w-0 first:col-span-full sm:first:col-span-1">
-      <div className="l flex flex-wrap items-center gap-[var(--s1_5u)]">{label}</div>
-      <div className="v flex items-baseline gap-2 text-fg">
-        <span data-testid={testId} className="truncate">
-          {value}
-        </span>
-        {delta && (
-          <span
-            title="Compared with the previous period of the same length"
-            className={cn(
-              "inline-flex items-center text-2xs font-semibold tabular-nums",
-              delta.up ? "text-[var(--needs)]" : "text-[var(--done)]",
-            )}
-          >
-            {delta.up ? <ArrowUpRight className="size-3" /> : <ArrowDownRight className="size-3" />}
-            {delta.text}
-          </span>
-        )}
+    <div className="min-w-0 rounded-[var(--r-lg)] bg-[var(--card)] p-4 shadow-[var(--lift-1)] first:col-span-full sm:first:col-span-1">
+      {(badge || delta) && (
+        <div className="mb-1 flex flex-wrap items-center justify-between gap-1.5">
+          {badge && (
+            <span
+              className="rounded-[var(--r-sm)] bg-[var(--hov)] px-1.5 py-0.5 text-[length:var(--t-3xs)] font-medium text-[var(--fg3)]"
+              title={badge.title}
+            >
+              {badge.text}
+            </span>
+          )}
+          {delta && (
+            <span
+              title="Compared with the previous period of the same length"
+              className={cn(
+                "ml-auto inline-flex items-center text-[length:var(--t-2xs)] font-semibold tabular-nums",
+                delta.up ? "text-[var(--needs)]" : "text-[var(--done)]",
+              )}
+            >
+              {delta.up ? (
+                <ArrowUpRight className="size-3" />
+              ) : (
+                <ArrowDownRight className="size-3" />
+              )}
+              {delta.text}
+            </span>
+          )}
+        </div>
+      )}
+      <div data-testid={testId}>
+        <NaraNum label={label} value={value} compareLabel={sub} />
       </div>
-      <div className="d truncate tabular-nums">{sub}</div>
     </div>
   );
 }
 
-/** Headline numbers for the range: spend, tokens, cache hit rate and averages. */
 export function UsageTotals({ report }: { report: UsageReport }) {
   const t = report.totals;
   const p = report.previousTotals;
@@ -53,18 +66,15 @@ export function UsageTotals({ report }: { report: UsageReport }) {
     <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
       <Tile
         testId="usage-total"
-        label={
-          <>
-            {apiEquivalent ? "API-equivalent cost" : "Spend"}
-            {apiEquivalent && (
-              <span
-                className="chip px-2 py-px text-3xs font-medium tracking-normal normal-case"
-                title="You use a subscription login: this is what the same work would cost on API credits, not your bill."
-              >
-                subscription
-              </span>
-            )}
-          </>
+        label={apiEquivalent ? "API-equivalent cost" : "Spend"}
+        badge={
+          apiEquivalent
+            ? {
+                text: "subscription",
+                title:
+                  "You use a subscription login: this is what the same work would cost on API credits, not your bill.",
+              }
+            : undefined
         }
         value={money(t.costUsd, estimated)}
         delta={trend(t.costUsd, p.costUsd)}
@@ -110,11 +120,10 @@ export function UsageTotals({ report }: { report: UsageReport }) {
   );
 }
 
-/** A short note under the totals when some turns could not be priced. */
 export function UnpricedNote({ report, className }: { report: UsageReport; className?: string }) {
   if (report.totals.unpricedTurns === 0) return null;
   return (
-    <p className={cn("text-2xs text-muted-foreground", className)}>
+    <p className={cn("text-[length:var(--t-2xs)] text-[var(--fg3)]", className)}>
       {report.totals.unpricedTurns} turns ran on models with no price and no reported cost; their
       tokens are counted but cost $0. Add a price under Prices.
     </p>

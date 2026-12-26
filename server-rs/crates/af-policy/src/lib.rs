@@ -5,6 +5,7 @@ extern crate alloc;
 
 mod host_mode;
 pub mod image_engines;
+pub mod pm_delegation_policy;
 mod prices;
 pub mod providers;
 pub mod review_entitlement;

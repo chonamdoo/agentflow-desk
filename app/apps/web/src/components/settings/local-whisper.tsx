@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/select";
 import { useClient } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 export const LOCAL_STT_KEY = ["voice", "local"] as const;
@@ -148,6 +149,7 @@ export function WhisperModelStatus({
   status: LocalSttStatus | undefined;
   modelId: WhisperModelId;
 }) {
+  const { t } = useI18n();
   const actions = useLocalSttActions();
   const model = status?.models.find((m) => m.id === modelId);
   if (!status || !model) {
@@ -191,12 +193,12 @@ export function WhisperModelStatus({
       )}
       {canRun && model.state === "failed" && (
         <Button size="sm" variant="outline" onClick={() => void actions.download(model.id)}>
-          <RotateCw /> Retry
+          <RotateCw /> {t("update.retry")}
         </Button>
       )}
       {downloading && (
         <Button size="sm" variant="ghost" onClick={() => void actions.remove(model.id)}>
-          <Loader2 className="animate-spin" /> Cancel
+          <Loader2 className="animate-spin" /> {t("ambient.cancel")}
         </Button>
       )}
       {model.state === "installed" && (
@@ -204,10 +206,10 @@ export function WhisperModelStatus({
           size="sm"
           variant="ghost"
           className="text-muted-foreground"
-          aria-label={`Delete the ${model.label} model`}
+          aria-label={t("localWhisper.deleteModel", { label: model.label })}
           onClick={() => void actions.remove(model.id)}
         >
-          <Trash2 /> Delete
+          <Trash2 /> {t("common.delete")}
         </Button>
       )}
     </div>

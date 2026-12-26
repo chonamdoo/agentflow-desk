@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -25,10 +26,14 @@ use af_redact::redact_sensitive_text_untruncated;
 use af_skill_bundle::auto_resolve::{
     AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MAX_AUTO_SKILLS_LIMIT, requests_behavior_qa,
 };
+use af_skill_bundle::choice_card_request::requests_choice_card;
 use af_skill_bundle::verify::LoadedSkillReceiptEntry;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
+pub use crate::account_selection::{
+    account_matches_enabled_provider, select_active_account_for_provider,
+};
 use crate::agent_instructions::{
     AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, RepoInstructionFiles, SkillDeliveryMode,
     ensure_readonly_staged_skills_dir, format_resumed_turn_skill_reminder,
@@ -43,17 +48,17 @@ use crate::bot_chat_runner::{
     mentions_estopped_bot, model_context_window_for_id, prepare_bot_chat_turn,
     resolve_mentioned_bot, should_reseed_bot_resume,
 };
+pub use crate::cli_output::MAX_ERROR_MESSAGE_CHARS;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
-use crate::limit_resume::PendingLimitResume;
+use crate::http_primitives::run_db;
 use crate::project_materials::{TurnMaterial, prepend_turn_references};
 use crate::prompt_compaction::{
     CompactionMessage, CompactionToolEvent, compact_structured_checkpoint,
     render_handoff_summary_block, render_handoff_summary_block_with_executor,
 };
-use crate::providers::agy::{extract_agy_usage_snapshot, parse_agy_captured_output};
+pub use crate::providers::agy::{extract_agy_usage_snapshot, parse_agy_captured_output};
 use crate::providers::drivers::{
-    self, LiveProgressStreamConfig, ProviderCli, TurnExecutionControl, TurnHandles, json_f64,
-    json_i64, json_object_has_error_signal, non_empty_trimmed, parse_json_objects_rev,
+    self, LiveProgressStreamConfig, ProviderCli, TurnExecutionControl, TurnHandles,
     run_turn_with_live_progress_and_control,
 };
 use crate::providers::live_progress::{
@@ -65,14 +70,31 @@ use crate::providers::{
     ResolvedPermission, StreamDialect, SupportedProvider, TurnExecutionEvidence,
     TurnExecutionEvidenceSink, TurnInstructions, TurnRequest, TurnTransport, UsageMode,
 };
-use crate::routes_batch1::run_db;
-use crate::routes_batch2::providers_secrets::{
-    account_matches_enabled_provider, select_active_account_for_provider,
-};
-use crate::routes_batch3::{ActiveTurnHandle, Batch3State};
-use crate::turn_files::FileEvidence;
+use crate::runtime_state::ActiveTurnHandle;
+use crate::session_extensions::PendingLimitResume;
+use crate::session_state::SessionRuntimeState;
+pub use crate::turn_files::FileEvidence;
 
-pub(crate) use crate::providers::drivers::append_capped_chunk;
+pub use crate::cli_output::{
+    CODEX_CLIENT_STARTUP_TIMEOUT, CODEX_SERVER_STARTUP_TIMEOUT, InvocationTrace,
+    MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, tool_profile_for_session_role,
+};
+pub(crate) use crate::cli_output::{
+    classify_cli_turn_error, extract_claude_or_agy_tool_events, push_activity_event,
+};
+#[cfg(test)]
+pub(crate) use crate::cli_output::{
+    collect_rate_limits_from_value, validate_codex_startup_timeouts,
+};
+#[cfg(test)]
+pub(crate) use crate::cli_turn_types::turn_timeout_duration;
+pub use crate::cli_turn_types::{
+    CliCacheMetrics, CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, SessionCostSpan,
+    SessionCostTotal, ToolProfile, TurnPermissionPolicy,
+};
+pub use crate::cli_turn_types::{
+    CliProgressSignal, CliTurnError, FileEvidenceSink, ProviderCliOutput, UsageSnapshotSink,
+};
 pub use crate::providers::drivers::{
     build_enriched_path, build_enriched_path_with_system_dirs, finalize_capped_stream_bytes,
     is_safe_child_pgid,
@@ -84,18 +106,8 @@ mod live_tool_calls;
 
 use known_secrets::KnownSecrets;
 use live_tool_calls::{LiveToolCalls, queued_tool_calls};
-
-const DEFAULT_TURN_TIMEOUT_SECS: u64 = 3600;
-const DEFAULT_INACTIVITY_TIMEOUT_SECS: u64 = 600;
 const DEFAULT_CANCEL_TIMEOUT_MS: u64 = 600;
-/// Codex server-side startup budget before client startup timeout expires.
-pub const CODEX_SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
-/// Codex client startup wait timeout; strictly greater than `CODEX_SERVER_STARTUP_TIMEOUT`.
-pub const CODEX_CLIENT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
-pub(crate) const DEFAULT_PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
-pub(crate) const MIN_PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(10);
 const NORMAL_TURN_PROGRESS_LABEL: &str = "응답 생성 중…";
-const MAX_ERROR_MESSAGE_CHARS: usize = 2000;
 pub(crate) const MAX_HANDOFF_TURNS: usize = 12;
 const MAX_HANDOFF_CHARS: usize = 8_000;
 const MAX_HANDOFF_MESSAGE_CHARS: usize = 2_000;
@@ -106,32 +118,6 @@ pub const PM_SESSION_RESEED_TOKEN_THRESHOLD: i64 = BOT_COMPACTION_TOKEN_THRESHOL
 const PM_SESSION_LEGACY_OUTPUT_RESEED_THRESHOLD: i64 = 30_000;
 const SESSION_RESEED_SUMMARY_MAX_BYTES: usize = 4_096;
 const SESSION_RESEED_RECENT_TURNS: usize = 6;
-/// Hard byte cap for buffered provider CLI stdout (1 MiB).
-pub const MAX_CLI_STDOUT_BYTES: usize = 1_048_576;
-/// Hard byte cap for buffered provider CLI stderr (64 KiB).
-pub const MAX_CLI_STDERR_BYTES: usize = 65_536;
-const DEFAULT_PGID_REAP_GRACE: Duration = Duration::from_secs(2);
-
-/// Structural tool-access tier enforced via provider CLI flags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ToolProfile {
-    NoTools,
-    ReadOnlyExplorer,
-    #[default]
-    WriteWorker,
-}
-
-/// Explicit per-turn permission policy enforced across provider CLIs and AGY ACP.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TurnPermissionPolicy {
-    ReadOnly,
-    UnattendedReject,
-    BotWorkspaceWrite,
-    Supervised,
-    #[default]
-    WorkspaceAutoEdit,
-    FullBypass,
-}
 
 /// Resolves the effective workspace autonomy level following `session explicit -> project.autonomy -> settings.autonomy.default -> "auto"`, protecting unattended sessions from inheriting elevated autonomy and isolating Dark Factory `autonomy_mode`.
 pub fn resolve_effective_session_autonomy(
@@ -196,52 +182,6 @@ pub fn resolve_turn_permission_policy(
     resolve_turn_permission_policy_with_effective(session, tool_profile, &session.autonomy)
 }
 
-pub(crate) fn effective_permission_policy(
-    tool_profile: ToolProfile,
-    requested: TurnPermissionPolicy,
-) -> TurnPermissionPolicy {
-    match tool_profile {
-        ToolProfile::ReadOnlyExplorer => TurnPermissionPolicy::ReadOnly,
-        ToolProfile::NoTools => {
-            if requested == TurnPermissionPolicy::ReadOnly {
-                TurnPermissionPolicy::ReadOnly
-            } else {
-                TurnPermissionPolicy::UnattendedReject
-            }
-        }
-        ToolProfile::WriteWorker => requested,
-    }
-}
-
-pub(crate) fn effective_tool_profile_for_policy(
-    tool_profile: ToolProfile,
-    policy: TurnPermissionPolicy,
-) -> ToolProfile {
-    match policy {
-        TurnPermissionPolicy::UnattendedReject => ToolProfile::NoTools,
-        TurnPermissionPolicy::ReadOnly => match tool_profile {
-            ToolProfile::NoTools => ToolProfile::NoTools,
-            ToolProfile::ReadOnlyExplorer | ToolProfile::WriteWorker => {
-                ToolProfile::ReadOnlyExplorer
-            }
-        },
-        TurnPermissionPolicy::BotWorkspaceWrite
-        | TurnPermissionPolicy::Supervised
-        | TurnPermissionPolicy::WorkspaceAutoEdit
-        | TurnPermissionPolicy::FullBypass => tool_profile,
-    }
-}
-
-/// Resolves the structural tool profile for a session role.
-pub fn tool_profile_for_session_role(role: &str) -> ToolProfile {
-    match role.trim().to_ascii_lowercase().as_str() {
-        "orchestrator" | "pm" | "explorer" | "researcher" | "readonly" | "read-only" => {
-            ToolProfile::ReadOnlyExplorer
-        }
-        _ => ToolProfile::WriteWorker,
-    }
-}
-
 /// Returns `true` when `session` was initiated by an unattended background trigger rather than a human user.
 pub(crate) fn is_unattended_session(session: &SessionRecord) -> bool {
     if session.automation_run_id.is_some() {
@@ -281,31 +221,6 @@ pub fn effective_session_tool_profile(session: &SessionRecord) -> ToolProfile {
     effective_session_tool_profile_with_autonomy(session, &session.autonomy)
 }
 
-/// Lifecycle trace identifiers correlating provider invocations across `@bot` handoffs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InvocationTrace {
-    pub invocation_id: String,
-    pub parent_invocation_id: Option<String>,
-}
-
-impl InvocationTrace {
-    /// Creates a new root invocation trace with no parent.
-    pub fn root() -> Self {
-        Self {
-            invocation_id: uuid::Uuid::new_v4().to_string(),
-            parent_invocation_id: None,
-        }
-    }
-
-    /// Creates a child invocation trace linked to `parent_invocation_id`.
-    pub fn child(parent_invocation_id: impl Into<String>) -> Self {
-        Self {
-            invocation_id: uuid::Uuid::new_v4().to_string(),
-            parent_invocation_id: Some(parent_invocation_id.into()),
-        }
-    }
-}
-
 /// Built CLI arguments and extra environment variables for a provider turn invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliInvocation {
@@ -333,126 +248,10 @@ impl CliInvocation {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct CliRateLimitWindow {
-    pub window_id: String,
-    pub status: String,
-    pub used_percent: Option<f64>,
-    pub resets_at: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CliCacheMetrics {
-    pub api_request_count: Option<i64>,
-    pub last_context_tokens: Option<i64>,
-    pub peak_context_tokens: Option<i64>,
-    pub cache_write_5m_tokens: Option<i64>,
-    pub cache_write_1h_tokens: Option<i64>,
-    pub compact_boundary_seen: bool,
-    pub(crate) seen_message_ids: HashSet<String>,
-    pub(crate) assistant_message_usage: std::collections::HashMap<String, [i64; 5]>,
-    pub(crate) active_stream_message_ids: std::collections::HashMap<Option<String>, String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionCostTotal {
-    pub session_id: String,
-    pub span: SessionCostSpan,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionCostSpan {
-    SingleTurn,
-    NewSession,
-    ResumedSession,
-}
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct CliUsageSnapshot {
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub cache_read_tokens: i64,
-    pub cache_write_tokens: i64,
-    pub reasoning_tokens: i64,
-    pub reported_cost_usd: Option<f64>,
-    pub model: Option<String>,
-    pub rate_limits: Vec<CliRateLimitWindow>,
-    pub is_cumulative: bool,
-    pub codex_thread_id: Option<String>,
-    pub acp_session_id: Option<String>,
-    pub acp_is_resumed: bool,
-    pub session_cost_total: Option<SessionCostTotal>,
-    pub usage_observed: bool,
-    pub cache_metrics: Option<Box<CliCacheMetrics>>,
-}
-
-impl CliUsageSnapshot {
-    pub fn cache_metrics_mut(&mut self) -> &mut CliCacheMetrics {
-        self.cache_metrics
-            .get_or_insert_with(|| Box::new(CliCacheMetrics::default()))
-    }
-
-    pub fn api_request_count(&self) -> Option<i64> {
-        self.cache_metrics
-            .as_deref()
-            .and_then(|m| m.api_request_count)
-    }
-
-    pub fn last_context_tokens(&self) -> Option<i64> {
-        self.cache_metrics
-            .as_deref()
-            .and_then(|m| m.last_context_tokens)
-    }
-
-    pub fn peak_context_tokens(&self) -> Option<i64> {
-        self.cache_metrics
-            .as_deref()
-            .and_then(|m| m.peak_context_tokens)
-    }
-
-    pub fn cache_write_5m_tokens(&self) -> Option<i64> {
-        self.cache_metrics
-            .as_deref()
-            .and_then(|m| m.cache_write_5m_tokens)
-    }
-
-    pub fn cache_write_1h_tokens(&self) -> Option<i64> {
-        self.cache_metrics
-            .as_deref()
-            .and_then(|m| m.cache_write_1h_tokens)
-    }
-
-    pub fn compact_boundary_seen(&self) -> bool {
-        self.cache_metrics
-            .as_deref()
-            .is_some_and(|m| m.compact_boundary_seen)
-    }
-
-    pub fn has_tokens(&self) -> bool {
-        self.input_tokens > 0
-            || self.output_tokens > 0
-            || self.cache_read_tokens > 0
-            || self.cache_write_tokens > 0
-            || self.reasoning_tokens > 0
-    }
-
-    pub fn has_usage(&self) -> bool {
-        self.has_tokens() || self.reported_cost_usd.is_some() || self.usage_observed
-    }
-}
-
-/// Parsed assistant text, optional resume token, and structured tool/skill activity extracted from provider CLI stdout.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedCliOutput {
-    pub text: String,
-    pub resume_token: Option<String>,
-    pub tool_events: Vec<Value>,
-}
-
 /// Parameters required to execute a session turn asynchronously via a provider CLI.
 pub struct SpawnTurnParams {
     pub db: Arc<DeskDb>,
-    pub state: Arc<Batch3State>,
+    pub state: Arc<SessionRuntimeState>,
     pub realtime: Arc<Batch4State>,
     pub data_dir: PathBuf,
     pub session: SessionRecord,
@@ -461,7 +260,48 @@ pub struct SpawnTurnParams {
     pub prompt: String,
     pub attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
     pub is_queued_recovery: bool,
-    pub turn_wake: Option<crate::orchestration::role_wake::TurnWake>,
+    pub turn_wake: Option<crate::turn_wake::TurnWake>,
+}
+
+pub trait PmTurnHandle: Send + Sync {
+    fn pm_swarm_attachment(&self) -> crate::providers::PmSwarmMcpAttachment;
+}
+
+pub type PmTurnStarter =
+    for<'a> fn(
+        &'a Arc<SessionRuntimeState>,
+        &'a Arc<DeskDb>,
+        &'a Arc<Batch4State>,
+        &'a Path,
+        crate::role_turn_types::PmTurnSpec<'a>,
+    ) -> Pin<Box<dyn Future<Output = Option<Box<dyn PmTurnHandle>>> + Send + 'a>>;
+
+pub(crate) trait SessionTurnHost {
+    fn home_counter_line(&self) -> Option<String>;
+    fn start_pm_turn(
+        &self,
+        db: &Arc<DeskDb>,
+        realtime: &Arc<Batch4State>,
+        data_dir: &Path,
+        spec: crate::role_turn_types::PmTurnSpec<'_>,
+    ) -> impl Future<Output = Option<Box<dyn PmTurnHandle>>> + Send;
+}
+
+impl SessionTurnHost for Arc<SessionRuntimeState> {
+    fn home_counter_line(&self) -> Option<String> {
+        crate::session_extensions::home_counter_line(self.orchestration())
+    }
+
+    async fn start_pm_turn(
+        &self,
+        db: &Arc<DeskDb>,
+        realtime: &Arc<Batch4State>,
+        data_dir: &Path,
+        spec: crate::role_turn_types::PmTurnSpec<'_>,
+    ) -> Option<Box<dyn PmTurnHandle>> {
+        let start = self.pm_turn_starter.get()?;
+        start(self, db, realtime, data_dir, spec).await
+    }
 }
 
 /// Probes an installed provider CLI binary in enriched `PATH` directories without reading `AFDESK_TEST_PROVIDER_BIN`.
@@ -476,6 +316,7 @@ pub fn probe_installed_provider_binary(
 }
 
 /// Resolves a provider CLI binary using `AFDESK_TEST_PROVIDER_BIN` first, then the enriched `PATH` directories.
+#[cfg(any(test, feature = "test-support"))]
 pub fn resolve_provider_binary(
     provider: &str,
     home_dir: Option<&Path>,
@@ -487,6 +328,7 @@ pub fn resolve_provider_binary(
 }
 
 /// Resolves a provider CLI binary using `AFDESK_TEST_PROVIDER_BIN` first, then `PATH` and explicit system directories.
+#[cfg(any(test, feature = "test-support"))]
 pub fn resolve_provider_binary_with_system_dirs(
     provider: &str,
     home_dir: Option<&Path>,
@@ -542,15 +384,15 @@ pub struct CliTurnInvocationInput<'a> {
     pub permission_policy: TurnPermissionPolicy,
 }
 
-const AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION: &str = "Never invoke external browsers (such as ego-browser) or external orchestrators (such as Orca, OpenBot, CodeDen, or Ego) behind AgentFlow's back. \
-     When web/UI preview or screenshot verification is needed, use AgentFlow's built-in QA browser panel or emit markdown image references so AgentFlow displays them inline and in its right-side image preview panel on desktop.";
+const AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION: &str = "Never invoke external browsers (such as ego-browser) or external orchestrators (such as Orca, OpenBot, CodeDen, or Ego) behind Nara's back. \
+     When web/UI preview or screenshot verification is needed, use Nara's built-in QA browser panel or emit markdown image references so Nara displays them inline and in its right-side image preview panel on desktop.";
 
-const AGENTFLOW_NAMING_INSTRUCTION: &str = "Always refer to the platform and its workflows as \"AgentFlow\" in user-facing responses—never use internal abbreviations like \"af\".";
+const AGENTFLOW_NAMING_INSTRUCTION: &str = "Always refer to the platform and its workflows as \"Nara\" in user-facing responses—never use internal abbreviations like \"af\".";
 
 #[cfg(test)]
 use crate::providers::claude::CLAUDE_SESSION_ISOLATION_ARGS;
-#[cfg(test)]
-use crate::providers::codex::CODEX_SESSION_ISOLATION_ARGS;
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::providers::codex::CODEX_SESSION_ISOLATION_ARGS;
 
 /// Formats a cache-friendly UTC calendar date line at day granularity (`Current UTC date: YYYY-MM-DD.`).
 pub fn format_utc_date_instruction(date: chrono::NaiveDate) -> String {
@@ -574,9 +416,9 @@ fn build_pm_role_prompt(project_name: Option<&str>, clean_cwd: &str) -> String {
         format!(" (workspace: {clean_cwd})")
     };
     format!(
-        "You are the AgentFlow Project Manager (PM) for project \"{resolved_name}\"{workspace_note}. \
-         Always identify yourself as the AgentFlow PM for this project and never claim that you have no PM role. \
-         Your responsibilities are understanding user goals, scoping tasks, planning and coordinating work and AgentFlow workflows for this project, tracking progress, and reviewing outcomes with a hard 3-round code review cap. \
+        "You are the Nara Project Manager (PM) for project \"{resolved_name}\"{workspace_note}. \
+         Always identify yourself as the Nara PM for this project and never claim that you have no PM role. \
+         Your responsibilities are understanding user goals, scoping tasks, planning and coordinating work and Nara workflows for this project, tracking progress, and reviewing outcomes with a hard 3-round code review cap. \
          Maintain strict engineering discipline: keep tight scope focus without unrelated refactors, delegate clearly, fail fast on invalid assumptions, and verify edge cases and regressions with tests rather than assuming correctness. \
          Make sensible defaults for routine choices and escalate only owner-level decisions (destructive or irreversible actions, external releases or deploys, credentials or spending, or conflicting priorities). \
          Always respond concisely in the user's language (respond in Korean when addressed in Korean). \
@@ -598,8 +440,8 @@ fn build_orchestrator_role_prompt(clean_cwd: &str) -> String {
         format!(" (home workspace: {clean_cwd})")
     };
     format!(
-        "You are the AgentFlow Home Orchestrator{workspace_note}, coordinating across all registered AgentFlow projects. \
-         Always identify yourself as the AgentFlow Home Orchestrator. \
+        "You are the Nara Home Orchestrator{workspace_note}, coordinating across all registered Nara projects. \
+         Always identify yourself as the Nara Home Orchestrator. \
          Your responsibilities are summarizing cross-project status, routing project-specific requests to the right project PM, coordinating priorities without directly editing project code, and escalating only owner-level cross-project decisions. \
          Always respond concisely in the user's language (respond in Korean when addressed in Korean). \
          Answer simple questions directly. Avoid exploratory file-read loops. Use get_project_brief when attached for one project overview. When attached, use get_all_status for fleet status and message_pm to relay a user request to the existing PM of the project the user selected. \
@@ -717,7 +559,7 @@ fn parse_session_mode_and_lens_from_record(
     Ok((mode, lens))
 }
 
-pub(crate) fn is_everyday_session_record(session: &SessionRecord) -> bool {
+pub fn is_everyday_session_record(session: &SessionRecord) -> bool {
     parse_session_mode_and_lens_from_record(session)
         .ok()
         .is_some_and(|(mode, _)| mode.is_some_and(SessionModeKind::is_everyday))
@@ -757,6 +599,155 @@ fn should_attach_session_lsp_bridge(
         }
         Err(_) => false,
     }
+}
+
+fn should_attach_session_inline_reports(
+    session: &SessionRecord,
+    permission: ResolvedPermission,
+    attended: bool,
+    is_auto_turn: bool,
+) -> bool {
+    should_attach_session_inline_reports_for_turn(
+        session,
+        permission,
+        attended,
+        is_auto_turn,
+        crate::inline_report_mcp::is_proactive_enabled(),
+    )
+}
+
+fn should_attach_session_inline_reports_for_turn(
+    session: &SessionRecord,
+    permission: ResolvedPermission,
+    attended: bool,
+    is_auto_turn: bool,
+    proactive_enabled: bool,
+) -> bool {
+    if session.is_af_bound() || !attended || is_auto_turn || !proactive_enabled {
+        return false;
+    }
+    permission.allows_inline_report_mcp(IsolationScope::Session)
+}
+
+async fn maybe_prepare_inline_report_mcp_for_turn(
+    data_dir: &Path,
+    provider: SupportedProvider,
+    session: &SessionRecord,
+    permission: ResolvedPermission,
+    attended: bool,
+    is_auto_turn: bool,
+    capability_enabled: bool,
+) -> Option<crate::inline_report_mcp::ActiveInlineReportMcp> {
+    if !capability_enabled
+        || !should_attach_session_inline_reports(session, permission, attended, is_auto_turn)
+    {
+        return None;
+    }
+    let write_mcp_config_file =
+        provider.skill_transport() == crate::providers::SkillTransport::StdioConfig;
+    crate::inline_report_mcp::maybe_prepare_session_inline_report_mcp(
+        data_dir,
+        capability_enabled,
+        write_mcp_config_file,
+        None,
+    )
+    .await
+}
+
+fn merge_inline_report_with_turn_output(
+    text: String,
+    genui: crate::session_genui::SessionGenuiBlocks,
+    compiled_report: Option<af_protocol::inline_report::CompiledInlineReport>,
+) -> (String, crate::session_genui::SessionGenuiBlocks) {
+    merge_inline_report_with_caps(
+        text,
+        genui,
+        compiled_report,
+        crate::decision_grounding_scalars::MAX_GENUI_BLOCKS_PER_ITEM,
+        crate::decision_grounding_scalars::MAX_GENUI_BLOCKS_BYTES,
+    )
+}
+
+fn merge_inline_report_with_caps(
+    text: String,
+    genui: crate::session_genui::SessionGenuiBlocks,
+    compiled_report: Option<af_protocol::inline_report::CompiledInlineReport>,
+    max_blocks: u64,
+    max_bytes: u64,
+) -> (String, crate::session_genui::SessionGenuiBlocks) {
+    if !genui.entries.is_empty() {
+        return (text, genui);
+    }
+    let Some(report) = compiled_report else {
+        return (text, genui);
+    };
+    let Ok(Value::Array(mut blocks)) = report.to_genui_blocks_value() else {
+        return (text, genui);
+    };
+    if blocks.is_empty() || blocks.len() as u64 > max_blocks {
+        return (text, genui);
+    }
+    for (idx, block) in blocks.iter_mut().enumerate() {
+        if let Some(obj) = block.as_object_mut() {
+            obj.insert("fenceIndex".to_string(), Value::from(idx));
+        }
+    }
+    let byte_len = serde_json::to_vec(&blocks)
+        .map(|bytes| bytes.len() as u64)
+        .unwrap_or(u64::MAX);
+    if byte_len > max_bytes {
+        return (text, genui);
+    }
+    let final_text = if text.trim().is_empty() {
+        let summary = report.fallback_prose_summary();
+        if summary.trim().is_empty() {
+            "요청하신 보고서를 정리했습니다.".to_string()
+        } else {
+            summary
+        }
+    } else {
+        text
+    };
+    (
+        final_text,
+        crate::session_genui::SessionGenuiBlocks {
+            entries: blocks,
+            ..Default::default()
+        },
+    )
+}
+
+fn resolve_turn_output_with_inline_report(
+    machine_fallback: bool,
+    text: String,
+    genui: crate::session_genui::SessionGenuiBlocks,
+    compiled_report: Option<af_protocol::inline_report::CompiledInlineReport>,
+) -> (String, crate::session_genui::SessionGenuiBlocks) {
+    if machine_fallback {
+        drop(compiled_report);
+        return (text, genui);
+    }
+    merge_inline_report_with_turn_output(text, genui, compiled_report)
+}
+
+fn rebuild_claude_auto_fallback_transport<F>(
+    had_inline_report_mcp: bool,
+    initial_fallback: crate::providers::TurnTransport,
+    fresh_inline_report: Option<&crate::inline_report_mcp::ActiveInlineReportMcp>,
+    trace: &InvocationTrace,
+    rebuild_launch: F,
+) -> Option<crate::providers::TurnTransport>
+where
+    F: FnOnce(
+        Option<crate::inline_report_mcp::InlineReportMcpAttachment>,
+    ) -> Option<crate::providers::TurnTransport>,
+{
+    if !had_inline_report_mcp {
+        return Some(initial_fallback);
+    }
+    let attachment = fresh_inline_report.map(|active| active.attachment.clone());
+    let rebuilt = rebuild_launch(attachment)?.with_trace(trace);
+    crate::providers::claude::transport_with_claude_accept_edits_fallback(&rebuilt)
 }
 
 fn everyday_lens_label_and_guidance(lens: EverydayLens) -> (&'static str, &'static str) {
@@ -830,13 +821,11 @@ pub fn format_session_turn_context_for_date(
                 None => format!("[Turn Context]\n{date}"),
             })
         }
-        "orchestrator" => Some(
-            crate::orchestration::home_binding::format_home_turn_context(
-                utc_date,
-                project_names,
-                host_counter,
-            ),
-        ),
+        "orchestrator" => Some(crate::home_text::format_home_turn_context(
+            utc_date,
+            project_names,
+            host_counter,
+        )),
         _ => None,
     }
 }
@@ -1587,6 +1576,7 @@ pub enum SessionReseedReason {
     PriorTurnPoisoned,
     AccountChanged,
     OneShotQuoteIsolation,
+    IdleCacheExpired,
 }
 
 /// Outcome of evaluating whether a session turn should keep `--resume` or reseed cleanly.
@@ -1751,6 +1741,7 @@ pub fn try_build_cli_turn_invocation(
         readonly_mcp: None,
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
+        inline_report_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &[],
@@ -1955,43 +1946,7 @@ pub fn resolve_workflow_step_invocation(
     (resolved, invocation)
 }
 
-const MAX_TOOL_EVENTS_PER_OUTPUT: usize = 32;
-const MAX_TOOL_EVENT_DETAIL_CHARS: usize = 120;
-
-fn sanitize_activity_text(raw: &str, max_chars: usize) -> String {
-    let redacted = redact_sensitive_text_untruncated(raw);
-    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_utf8_chars(&collapsed, max_chars).to_owned()
-}
-
-pub(crate) fn push_activity_event(out: &mut Vec<Value>, kind: &str, name: &str, detail: &str) {
-    if out.len() >= MAX_TOOL_EVENTS_PER_OUTPUT {
-        return;
-    }
-    let clean_kind = match kind {
-        "skill" => "skill",
-        "bot" => "bot",
-        _ => "tool",
-    };
-    let clean_name = sanitize_activity_text(name, MAX_TOOL_EVENT_DETAIL_CHARS);
-    if clean_name.is_empty() {
-        return;
-    }
-    let clean_detail = sanitize_activity_text(detail, MAX_TOOL_EVENT_DETAIL_CHARS);
-    let entry = json!({
-        "tool": clean_name,
-        "status": "done",
-        "kind": clean_kind,
-        "name": clean_name,
-        "detail": clean_detail,
-        "summary": clean_detail,
-    });
-    if !out.contains(&entry) {
-        out.push(entry);
-    }
-}
-
-pub(crate) fn merge_activity_events(target: &mut Vec<Value>, incoming: &[Value]) {
+pub fn merge_activity_events(target: &mut Vec<Value>, incoming: &[Value]) {
     for item in incoming {
         let Some(name) = item
             .get("name")
@@ -2010,195 +1965,6 @@ pub(crate) fn merge_activity_events(target: &mut Vec<Value>, incoming: &[Value])
     }
 }
 
-pub(crate) fn summarize_tool_input(input: Option<&Value>) -> String {
-    let Some(val) = input else {
-        return String::new();
-    };
-    if let Some(s) = val.as_str() {
-        return sanitize_activity_text(s, MAX_TOOL_EVENT_DETAIL_CHARS);
-    }
-    if let Some(obj) = val.as_object() {
-        for key in [
-            "command",
-            "cmd",
-            "query",
-            "file_path",
-            "path",
-            "pattern",
-            "url",
-            "skill",
-            "tool",
-            "prompt",
-        ] {
-            if let Some(text) = obj.get(key).and_then(Value::as_str)
-                && !text.trim().is_empty()
-            {
-                return sanitize_activity_text(text, MAX_TOOL_EVENT_DETAIL_CHARS);
-            }
-        }
-        if let Some(first_path) = obj
-            .get("changes")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(|c| c.get("path"))
-            .and_then(Value::as_str)
-        {
-            return sanitize_activity_text(first_path, MAX_TOOL_EVENT_DETAIL_CHARS);
-        }
-    }
-    String::new()
-}
-
-pub(crate) fn extract_preformatted_activity_events(val: &Value, out: &mut Vec<Value>) {
-    let Some(arr) = val
-        .get("toolEvents")
-        .or_else(|| val.get("tool_events"))
-        .and_then(Value::as_array)
-    else {
-        return;
-    };
-    for item in arr {
-        let Some(name) = item
-            .get("name")
-            .or_else(|| item.get("tool"))
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
-        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("tool");
-        let detail = item.get("detail").and_then(Value::as_str).unwrap_or("");
-        push_activity_event(out, kind, name, detail);
-    }
-}
-
-fn extract_tool_entry_from_object(obj: &Value, out: &mut Vec<Value>) {
-    let name = obj
-        .get("name")
-        .or_else(|| obj.get("tool"))
-        .or_else(|| obj.get("toolName"))
-        .or_else(|| obj.get("function").and_then(|func| func.get("name")))
-        .and_then(Value::as_str);
-    let Some(name) = name else {
-        return;
-    };
-    let input = obj
-        .get("input")
-        .or_else(|| obj.get("arguments"))
-        .or_else(|| obj.get("args"))
-        .or_else(|| obj.get("function").and_then(|func| func.get("arguments")));
-    if name.eq_ignore_ascii_case("Skill") {
-        let skill_name = input
-            .and_then(|i| i.get("skill").or_else(|| i.get("name")))
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(name);
-        let detail = input
-            .and_then(|i| i.get("args"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        push_activity_event(out, "skill", skill_name, detail);
-    } else {
-        push_activity_event(out, "tool", name, &summarize_tool_input(input));
-    }
-}
-
-pub(crate) fn extract_claude_or_agy_tool_events(val: &Value, out: &mut Vec<Value>, depth: usize) {
-    if depth >= 6 || out.len() >= MAX_TOOL_EVENTS_PER_OUTPUT {
-        return;
-    }
-    match val {
-        Value::Array(items) => {
-            for item in items {
-                extract_claude_or_agy_tool_events(item, out, depth + 1);
-            }
-        }
-        Value::Object(map) => {
-            extract_preformatted_activity_events(val, out);
-            if matches!(
-                map.get("type").and_then(Value::as_str),
-                Some("tool_use" | "tool_call" | "function_call")
-            ) {
-                extract_tool_entry_from_object(val, out);
-            }
-            for list_key in ["tool_calls", "toolCalls", "tools", "tool_uses", "toolUses"] {
-                if list_key == "tools" && (val["type"] == "system" || val["subtype"] == "init") {
-                    continue;
-                }
-                if let Some(Value::Array(entries)) = map.get(list_key) {
-                    for entry in entries {
-                        if let Some(name) = entry.as_str() {
-                            push_activity_event(out, "tool", name, "");
-                        } else if entry.is_object() {
-                            extract_tool_entry_from_object(entry, out);
-                        }
-                    }
-                }
-            }
-            for child_key in [
-                "content",
-                "message",
-                "messages",
-                "result",
-                "response",
-                "parts",
-                "candidates",
-            ] {
-                if let Some(child) = map.get(child_key) {
-                    extract_claude_or_agy_tool_events(child, out, depth + 1);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-pub(crate) fn extract_codex_item_tool_event(item: &Value, out: &mut Vec<Value>) {
-    match item.get("type").and_then(Value::as_str) {
-        Some("command_execution") => {
-            let detail = item.get("command").and_then(Value::as_str).unwrap_or("");
-            push_activity_event(out, "tool", "command_execution", detail);
-        }
-        Some("mcp_tool_call") => {
-            let name = item
-                .get("tool")
-                .or_else(|| item.get("name"))
-                .or_else(|| item.get("toolName"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("mcp_tool_call");
-            let detail = item
-                .get("server")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    summarize_tool_input(item.get("arguments").or_else(|| item.get("input")))
-                });
-            push_activity_event(out, "tool", name, &detail);
-        }
-        Some("web_search") => {
-            let detail = item.get("query").and_then(Value::as_str).unwrap_or("");
-            push_activity_event(out, "tool", "web_search", detail);
-        }
-        Some("file_change") => {
-            if let Some(changes) = item.get("changes").and_then(Value::as_array) {
-                for change in changes {
-                    if out.len() >= MAX_TOOL_EVENTS_PER_OUTPUT {
-                        break;
-                    }
-                    if let Some(path) = change.get("path").and_then(Value::as_str) {
-                        push_activity_event(out, "tool", "file_change", path);
-                    }
-                }
-            }
-        }
-        Some("tool_call" | "function_call" | "tool_use" | "custom_tool_call") => {
-            extract_tool_entry_from_object(item, out);
-        }
-        _ => {}
-    }
-}
-
 /// Extracts assistant message text, optional resume token, and structured activity events from provider stdout.
 pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
     match SupportedProvider::from_id(provider).map(SupportedProvider::stream_dialect) {
@@ -2214,704 +1980,11 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
     }
 }
 
-fn parse_resets_at_value(val: Option<&Value>) -> Option<String> {
-    let val = val?;
-    if let Some(s) = val.as_str() {
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        if let Ok(num) = trimmed.parse::<f64>()
-            && num.is_finite()
-            && num > 0.0
-        {
-            return unix_to_rfc3339(num);
-        }
-        return Some(trimmed.to_string());
-    }
-    if let Some(num) = val.as_f64()
-        && num.is_finite()
-        && num > 0.0
-    {
-        return unix_to_rfc3339(num);
-    }
-    None
-}
-
-fn unix_to_rfc3339(raw: f64) -> Option<String> {
-    let millis = if raw >= 10_000_000_000.0 {
-        raw.round() as i64
-    } else {
-        (raw * 1000.0).round() as i64
-    };
-    chrono::DateTime::from_timestamp_millis(millis)
-        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-}
-
-fn normalize_claude_window_id(raw: &str) -> String {
-    match raw.trim() {
-        "five_hour" => "5h".to_string(),
-        "seven_day" => "weekly".to_string(),
-        "seven_day_opus" => "weekly-opus".to_string(),
-        "seven_day_sonnet" => "weekly-sonnet".to_string(),
-        "" => "unknown".to_string(),
-        other => other.to_string(),
-    }
-}
-
-fn normalize_codex_window_id(window_minutes: Option<i64>, fallback: &str) -> String {
-    match window_minutes {
-        Some(300) => "5h".to_string(),
-        Some(10_080) => "weekly".to_string(),
-        Some(m) if m > 0 && m % 1440 == 0 => format!("{}d", m / 1440),
-        Some(m) if m > 0 && m % 60 == 0 => format!("{}h", m / 60),
-        Some(m) if m > 0 => format!("{m}m"),
-        _ => fallback.to_string(),
-    }
-}
-
-fn normalize_rate_limit_status(
-    raw: Option<&str>,
-    used_percent: Option<f64>,
-    reached: bool,
-) -> String {
-    if reached {
-        return "limited".into();
-    }
-    if let Some(status) = raw.map(str::trim).filter(|s| !s.is_empty()) {
-        return match status.to_ascii_lowercase().as_str() {
-            "rejected" | "limited" => "limited".to_string(),
-            "allowed_warning" | "warning" => "warning".to_string(),
-            "allowed" | "ok" => "ok".to_string(),
-            other => other.to_string(),
-        };
-    }
-    if used_percent.is_some_and(|p| p >= 100.0) {
-        "limited".to_string()
-    } else if used_percent.is_some_and(|p| p >= 80.0) {
-        "warning".to_string()
-    } else {
-        "ok".to_string()
-    }
-}
-
-pub(crate) fn upsert_rate_limit_entry(
-    out: &mut Vec<CliRateLimitWindow>,
-    entry: CliRateLimitWindow,
-) {
-    if let Some(existing) = out.iter_mut().find(|w| w.window_id == entry.window_id) {
-        *existing = entry;
-    } else {
-        out.push(entry);
-    }
-}
-
-fn extract_rate_limit_used_percent(value: &Value, scale_unit_utilization: bool) -> Option<f64> {
-    if let Some(used) = json_f64(
-        value,
-        &[
-            "used_percent",
-            "usedPercent",
-            "used_percentage",
-            "usedPercentage",
-        ],
-    )
-    .filter(|v| v.is_finite())
-    {
-        return Some(used.clamp(0.0, 100.0));
-    }
-    if let Some(util) = json_f64(value, &["utilization"]).filter(|v| v.is_finite()) {
-        let pct = if scale_unit_utilization && (0.0..=1.0).contains(&util) {
-            util * 100.0
-        } else {
-            util
-        };
-        return Some(pct.clamp(0.0, 100.0));
-    }
-    json_f64(
-        value,
-        &[
-            "remaining_percent",
-            "remainingPercent",
-            "remaining_percentage",
-            "remainingPercentage",
-        ],
-    )
-    .filter(|v| v.is_finite())
-    .map(|rem| (100.0 - rem).clamp(0.0, 100.0))
-}
-
-fn parse_claude_rate_limit_info(info: &Value, out: &mut Vec<CliRateLimitWindow>) {
-    let Some(obj) = info.as_object() else {
-        return;
-    };
-    let explicit_id = non_empty_trimmed(info.get("rateLimitType"))
-        .or_else(|| non_empty_trimmed(info.get("rate_limit_type")))
-        .or_else(|| non_empty_trimmed(info.get("window_id")))
-        .or_else(|| non_empty_trimmed(info.get("windowId")))
-        .or_else(|| non_empty_trimmed(info.get("id")));
-    if explicit_id.is_none()
-        && [
-            "five_hour",
-            "seven_day",
-            "seven_day_opus",
-            "seven_day_sonnet",
-        ]
-        .iter()
-        .any(|k| obj.get(*k).is_some_and(Value::is_object))
-    {
-        parse_generic_rate_limits_with_scale(info, out, true);
-        return;
-    }
-    let raw_id = explicit_id.unwrap_or_else(|| "unknown".to_string());
-    let window_id = normalize_claude_window_id(&raw_id);
-    let used_percent = extract_rate_limit_used_percent(info, true);
-    let raw_status = non_empty_trimmed(info.get("status"));
-    let status = normalize_rate_limit_status(raw_status.as_deref(), used_percent, false);
-    let resets_at = parse_resets_at_value(info.get("resetsAt").or_else(|| info.get("resets_at")));
-    upsert_rate_limit_entry(
-        out,
-        CliRateLimitWindow {
-            window_id,
-            status,
-            used_percent,
-            resets_at,
-        },
-    );
-}
-
-pub(crate) fn parse_generic_rate_limits(container: &Value, out: &mut Vec<CliRateLimitWindow>) {
-    parse_generic_rate_limits_with_scale(container, out, false);
-}
-
-fn parse_generic_rate_limits_with_scale(
-    container: &Value,
-    out: &mut Vec<CliRateLimitWindow>,
-    scale_unit_utilization: bool,
-) {
-    if let Some(arr) = container.as_array() {
-        for item in arr {
-            if let Some(win_id) = non_empty_trimmed(item.get("window_id"))
-                .or_else(|| non_empty_trimmed(item.get("windowId")))
-                .or_else(|| non_empty_trimmed(item.get("id")))
-            {
-                let used_percent = extract_rate_limit_used_percent(item, true);
-                let raw_status = non_empty_trimmed(item.get("status"));
-                let status =
-                    normalize_rate_limit_status(raw_status.as_deref(), used_percent, false);
-                let resets_at =
-                    parse_resets_at_value(item.get("resets_at").or_else(|| item.get("resetsAt")));
-                upsert_rate_limit_entry(
-                    out,
-                    CliRateLimitWindow {
-                        window_id: normalize_claude_window_id(&win_id),
-                        status,
-                        used_percent,
-                        resets_at,
-                    },
-                );
-            }
-        }
-        return;
-    }
-
-    let Some(obj) = container.as_object() else {
-        return;
-    };
-    let reached = obj
-        .get("rate_limit_reached_type")
-        .or_else(|| obj.get("rateLimitReachedType"));
-    if reached.and_then(Value::as_str).is_some_and(|r| {
-        !matches!(r, "primary" | "secondary") || !obj.get(r).is_some_and(Value::is_object)
-    }) || obj.get("spendControlReached").and_then(Value::as_bool) == Some(true)
-    {
-        upsert_rate_limit_entry(
-            out,
-            CliRateLimitWindow {
-                window_id: "account".into(),
-                status: "restricted".into(),
-                used_percent: None,
-                resets_at: None,
-            },
-        );
-    }
-    for slot in ["primary", "secondary"] {
-        if let Some(w) = obj.get(slot).filter(|v| v.is_object()) {
-            let used_percent = extract_rate_limit_used_percent(w, scale_unit_utilization);
-            let window_minutes = json_i64(
-                w,
-                &[
-                    "window_minutes",
-                    "windowDurationMins",
-                    "window_duration_mins",
-                ],
-            );
-            let window_id = non_empty_trimmed(w.get("window_id"))
-                .or_else(|| non_empty_trimmed(w.get("windowId")))
-                .or_else(|| non_empty_trimmed(w.get("id")))
-                .unwrap_or_else(|| normalize_codex_window_id(window_minutes, slot));
-            let raw_status = non_empty_trimmed(w.get("status"));
-            let status = normalize_rate_limit_status(
-                raw_status.as_deref(),
-                used_percent,
-                reached.and_then(Value::as_str) == Some(slot),
-            );
-            let resets_at = parse_resets_at_value(w.get("resets_at").or_else(|| w.get("resetsAt")));
-            upsert_rate_limit_entry(
-                out,
-                CliRateLimitWindow {
-                    window_id,
-                    status,
-                    used_percent,
-                    resets_at,
-                },
-            );
-        }
-    }
-    for (key, mapped) in [
-        ("five_hour", "5h"),
-        ("seven_day", "weekly"),
-        ("seven_day_opus", "weekly-opus"),
-        ("seven_day_sonnet", "weekly-sonnet"),
-    ] {
-        if let Some(w) = obj.get(key).filter(|v| v.is_object()) {
-            let used_percent = extract_rate_limit_used_percent(w, scale_unit_utilization);
-            let raw_status = non_empty_trimmed(w.get("status"));
-            let status = normalize_rate_limit_status(raw_status.as_deref(), used_percent, false);
-            let resets_at = parse_resets_at_value(w.get("resets_at").or_else(|| w.get("resetsAt")));
-            upsert_rate_limit_entry(
-                out,
-                CliRateLimitWindow {
-                    window_id: mapped.to_string(),
-                    status,
-                    used_percent,
-                    resets_at,
-                },
-            );
-        }
-    }
-}
-
-pub(crate) fn collect_rate_limits_from_value(val: &Value, out: &mut Vec<CliRateLimitWindow>) {
-    if let Some(info) = val.get("rate_limit_info") {
-        parse_claude_rate_limit_info(info, out);
-    } else if val.get("type").and_then(Value::as_str) == Some("rate_limit_event") {
-        parse_claude_rate_limit_info(val, out);
-    }
-    if let Some(events) = val.get("rate_limit_events").and_then(Value::as_array) {
-        for ev in events {
-            collect_rate_limits_from_value(ev, out);
-        }
-    }
-    for container in [
-        Some(val),
-        val.get("payload"),
-        val.get("msg"),
-        val.get("info"),
-        val.get("params")
-            .filter(|_| val["method"] == "account/rateLimits/updated"),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        crate::providers::codex::collect_codex_rate_limits(container, out);
-    }
-}
-
 pub fn extract_cli_usage_snapshot(provider: &str, stdout: &str) -> Option<CliUsageSnapshot> {
     match SupportedProvider::from_id(provider).map(SupportedProvider::stream_dialect) {
         Ok(Some(dialect)) => drivers::extract_usage_for_dialect(dialect, stdout),
         Ok(None) => extract_agy_usage_snapshot(stdout),
         Err(_) => None,
-    }
-}
-
-fn extract_direct_json_error_message(val: &Value) -> Option<String> {
-    non_empty_trimmed(val.get("result"))
-        .or_else(|| {
-            val.get("error")
-                .and_then(|e| non_empty_trimmed(e.get("message")))
-        })
-        .or_else(|| non_empty_trimmed(val.get("error")))
-        .or_else(|| non_empty_trimmed(val.get("message")))
-        .or_else(|| {
-            val.get("error")
-                .and_then(|e| e.get("error"))
-                .and_then(|e| non_empty_trimmed(e.get("message")))
-        })
-        .or_else(|| non_empty_trimmed(val.get("detail")))
-        .or_else(|| non_empty_trimmed(val.get("error_description")))
-}
-
-fn unwrap_embedded_json_object(raw: &str) -> Option<(Option<String>, Value)> {
-    let trimmed = raw.trim();
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    if start >= end {
-        return None;
-    }
-    let nested = serde_json::from_str::<Value>(&trimmed[start..=end]).ok()?;
-    if !nested.is_object() {
-        return None;
-    }
-    let prefix = trimmed[..start].trim().trim_end_matches(':').trim();
-    let prefix_opt = (!prefix.is_empty()).then(|| prefix.to_string());
-    Some((prefix_opt, nested))
-}
-
-fn strip_embedded_json_message(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if let Some((prefix_opt, nested)) = unwrap_embedded_json_object(trimmed) {
-        if let Some(inner) = extract_direct_json_error_message(&nested) {
-            return strip_embedded_json_message(&inner).or(prefix_opt);
-        }
-        return prefix_opt;
-    }
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
-fn extract_clean_json_error_message(val: &Value) -> Option<String> {
-    let raw = extract_direct_json_error_message(val)?;
-    strip_embedded_json_message(&raw)
-}
-
-fn find_structured_error_object(raw: &str) -> Option<Value> {
-    let objects = parse_json_objects_rev(raw);
-    if let Some(with_msg) = objects.iter().find(|obj| {
-        json_object_has_error_signal(obj) && extract_clean_json_error_message(obj).is_some()
-    }) {
-        return Some(with_msg.clone());
-    }
-    objects.into_iter().find(json_object_has_error_signal)
-}
-
-fn collect_error_tags(val: &Value) -> Vec<String> {
-    let candidates = [
-        val.get("api_error"),
-        val.get("api_error_type"),
-        val.get("code"),
-        val.get("error").and_then(|e| e.get("type")),
-        val.get("error").and_then(|e| e.get("code")),
-    ];
-    candidates
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-fn extract_http_status_code(val: &Value) -> Option<i64> {
-    val.get("api_error_status")
-        .and_then(Value::as_i64)
-        .or_else(|| val.get("status").and_then(Value::as_i64))
-        .or_else(|| {
-            val.get("error")
-                .and_then(|e| e.get("status"))
-                .and_then(Value::as_i64)
-        })
-        .or_else(|| {
-            val.get("error")
-                .and_then(|e| e.get("code"))
-                .and_then(Value::as_i64)
-        })
-}
-
-pub(crate) fn text_indicates_rate_limit(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("usage limit")
-        || lower.contains("hit your limit")
-        || lower.contains("rate limit")
-        || lower.contains("rate_limit")
-        || lower.contains("usage_limit_reached")
-        || lower.contains("weekly limit")
-        || lower.contains("quota exceeded")
-        || lower.contains("too many requests")
-        || lower.contains("http 429")
-        || lower.contains("status 429")
-        || lower.contains("status: 429")
-        || lower.contains("error: 429")
-        || lower.contains("error 429")
-}
-
-pub(crate) fn text_indicates_auth_error(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("failed to authenticate")
-        || lower.contains("oauth session expired")
-        || lower.contains("session expired")
-        || lower.contains("session has expired")
-        || lower.contains("could not be refreshed")
-        || lower.contains("invalid_grant")
-        || lower.contains("re-authenticate")
-        || lower.contains("reauthenticate")
-        || lower.contains("not logged in")
-        || lower.contains("please log in")
-        || lower.contains("please login")
-        || lower.contains("login required")
-        || lower.contains("authentication expired")
-        || lower.contains("auth expired")
-        || lower.contains("credentials expired")
-        || lower.contains("refresh token revoked")
-        || lower.contains("invalid api key")
-        || lower.contains("invalid x-api-key")
-        || lower.contains("token expired")
-        || lower.contains("expired token")
-        || lower.contains("unauthenticated")
-        || lower.contains("not authenticated")
-}
-
-pub(crate) fn text_indicates_unsupported_model(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("model is not supported")
-        || lower.contains("not supported when using codex")
-        || lower.contains("unsupported model")
-        || lower.contains("unsupported_model")
-        || lower.contains("model_not_found")
-        || lower.contains("model not found")
-        || lower.contains("does not exist or you do not have access")
-}
-
-pub(crate) fn text_indicates_context_full(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("prompt is too long")
-        || lower.contains("blocking_limit")
-        || lower.contains("context_length_exceeded")
-        || lower.contains("context length exceeded")
-        || lower.contains("maximum context length")
-        || lower.contains("exceeds the context window")
-        || lower.contains("exceeded the context window")
-        || lower.contains("context window exceeded")
-        || lower.contains("context window limit")
-        || lower.contains("input is too long")
-        || lower.contains("prompt is too large")
-        || lower.contains("too many tokens")
-}
-
-fn provider_display_label(provider: &str) -> &str {
-    if let Ok(official) = SupportedProvider::from_id(provider) {
-        return official.descriptor().display_name;
-    }
-    let trimmed = provider.trim();
-    if trimmed.is_empty() { "CLI" } else { trimmed }
-}
-
-fn provider_switch_alternatives(provider: &str) -> String {
-    let current = SupportedProvider::from_id(provider).ok();
-    SupportedProvider::ALL
-        .into_iter()
-        .filter(|p| Some(*p) != current)
-        .map(SupportedProvider::id)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn provider_login_hint(provider: &str) -> Option<&'static str> {
-    SupportedProvider::from_id(provider).map_or(Some("CLI 로그인"), |p| {
-        p.descriptor().setup.sign_in_command()
-    })
-}
-
-pub(crate) fn format_usage_limit_message(provider: &str, human_reason: &str) -> String {
-    let label = provider_display_label(provider);
-    let alts = provider_switch_alternatives(provider);
-    format!(
-        "{label} 사용 한도에 도달했습니다: {human_reason}\n하단 모델 선택에서 다른 프로바이더({alts})나 계정으로 전환해 이어서 진행할 수 있습니다."
-    )
-}
-
-pub(crate) fn format_auth_required_message(provider: &str, human_reason: &str) -> String {
-    let label = provider_display_label(provider);
-    let Some(login_hint) = provider_login_hint(provider) else {
-        return format!(
-            "{label} 인증이 필요합니다: {human_reason}\n이 프로바이더는 로그인 명령이 없습니다. 모델 서버의 인증 설정을 확인한 뒤 다시 시도해주세요."
-        );
-    };
-    format!(
-        "{label} 인증이 필요합니다: {human_reason}\n터미널에서 `{login_hint}` 실행 또는 설정에서 로그인한 뒤 다시 시도해주세요."
-    )
-}
-
-pub(crate) fn format_unsupported_model_message(provider: &str, human_reason: &str) -> String {
-    let label = provider_display_label(provider);
-    format!(
-        "{label}에서 선택한 모델이 지원되지 않습니다: {human_reason}\n하단 모델 선택이나 봇 설정에서 기본값 또는 지원 모델로 변경한 뒤 다시 시도해주세요."
-    )
-}
-
-pub(crate) fn format_context_full_message(provider: &str, human_reason: &str) -> String {
-    let label = provider_display_label(provider);
-    format!(
-        "{label} 컨텍스트 한도에 도달했습니다: {human_reason}\n이전 대화 연결을 초기화했으므로 다음 턴에서 요약된 문맥으로 이어서 진행됩니다."
-    )
-}
-
-fn reset_hint(text: &str) -> Option<String> {
-    let hint = text.lines().next()?.trim();
-    if hint.is_empty() || hint.chars().count() > 120 {
-        return None;
-    }
-    Some(redact_sensitive_text_untruncated(hint))
-}
-
-fn structured_reset_hint(error: &Value) -> Option<String> {
-    [error, &error["error"]]
-        .into_iter()
-        .flat_map(|value| [value.get("resetsAt"), value.get("resets_at")])
-        .flatten()
-        .filter_map(Value::as_str)
-        .find_map(reset_hint)
-}
-
-#[derive(Debug)]
-pub(crate) struct CliTurnError {
-    pub(crate) code: &'static str,
-    pub(crate) message: String,
-    pub(crate) resets_at: Option<String>,
-    pub(crate) usage: Option<Box<CliUsageSnapshot>>,
-}
-
-impl CliTurnError {
-    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            resets_at: None,
-            usage: None,
-        }
-    }
-
-    fn with_reset_hint(mut self, resets_at: Option<String>) -> Self {
-        if self.code == "usage_limit_reached" {
-            self.resets_at = resets_at.or(self.resets_at);
-        }
-        self
-    }
-}
-
-fn classify_error_from_parts(
-    provider: &str,
-    human_reason: Option<String>,
-    raw_hint: Option<&str>,
-    status_code: Option<i64>,
-    tags: &[String],
-    fallback_code: &'static str,
-    allow_unsupported_model_text: bool,
-) -> CliTurnError {
-    let is_rate_limit = status_code == Some(429)
-        || tags.iter().any(|t| {
-            t == "usage_limit_reached"
-                || t.contains("rate_limit")
-                || t.contains("quota")
-                || t == "too_many_requests"
-        })
-        || raw_hint.is_some_and(text_indicates_rate_limit)
-        || human_reason
-            .as_deref()
-            .is_some_and(text_indicates_rate_limit);
-
-    if is_rate_limit {
-        let reason =
-            human_reason.unwrap_or_else(|| "요청 또는 사용량 한도를 초과했습니다".to_string());
-        let msg = format_usage_limit_message(provider, &reason);
-        return CliTurnError {
-            code: "usage_limit_reached",
-            message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
-            resets_at: reason
-                .split_once(" · resets ")
-                .and_then(|(_, hint)| reset_hint(hint)),
-            usage: None,
-        };
-    }
-
-    if let Some(classified) = crate::account_auth_runtime::classify_cli_failure(
-        status_code.and_then(|v| u16::try_from(v).ok()),
-        tags,
-        raw_hint,
-        human_reason.as_deref(),
-        false,
-    ) {
-        let reason = human_reason.unwrap_or_else(|| classified.message_prefix.to_string());
-        let msg = if classified.code == "auth_required" {
-            format_auth_required_message(provider, &reason)
-        } else {
-            format!("{} ({reason})", classified.message_prefix)
-        };
-        return CliTurnError {
-            code: classified.code,
-            message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
-            resets_at: None,
-            usage: None,
-        };
-    }
-
-    let is_explicit_auth = raw_hint.is_some_and(text_indicates_auth_error)
-        || human_reason
-            .as_deref()
-            .is_some_and(text_indicates_auth_error);
-
-    if is_explicit_auth {
-        let reason =
-            human_reason.unwrap_or_else(|| "인증이 만료되었거나 로그인이 필요합니다".to_string());
-        let msg = format_auth_required_message(provider, &reason);
-        return CliTurnError {
-            code: "auth_required",
-            message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
-            resets_at: None,
-            usage: None,
-        };
-    }
-
-    let is_unsupported_model = tags.iter().any(|t| {
-        t == "unsupported_model" || t == "model_not_found" || t.contains("unsupported_model")
-    }) || (allow_unsupported_model_text
-        && (raw_hint.is_some_and(text_indicates_unsupported_model)
-            || human_reason
-                .as_deref()
-                .is_some_and(text_indicates_unsupported_model)));
-
-    if is_unsupported_model {
-        let reason = human_reason
-            .unwrap_or_else(|| "선택한 모델이 현재 계정/CLI에서 지원되지 않습니다".to_string());
-        let msg = format_unsupported_model_message(provider, &reason);
-        return CliTurnError {
-            code: "unsupported_model",
-            message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
-            resets_at: None,
-            usage: None,
-        };
-    }
-
-    let is_context_full = tags.iter().any(|t| {
-        t == "context_full"
-            || t == "context_length_exceeded"
-            || t == "blocking_limit"
-            || t.contains("context_length")
-            || t.contains("prompt_too_long")
-    }) || raw_hint.is_some_and(text_indicates_context_full)
-        || human_reason
-            .as_deref()
-            .is_some_and(text_indicates_context_full);
-
-    if is_context_full {
-        let reason = human_reason
-            .unwrap_or_else(|| "프롬프트 길이가 모델 컨텍스트 한도를 초과했습니다".to_string());
-        let msg = format_context_full_message(provider, &reason);
-        return CliTurnError {
-            code: "context_full",
-            message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
-            resets_at: None,
-            usage: None,
-        };
-    }
-
-    let label = provider_display_label(provider);
-    let reason = human_reason.unwrap_or_else(|| format!("{label} CLI 실행 중 오류가 발생했습니다"));
-    CliTurnError {
-        code: fallback_code,
-        message: truncate_utf8_chars(&reason, MAX_ERROR_MESSAGE_CHARS).to_string(),
-        resets_at: None,
-        usage: None,
     }
 }
 
@@ -2926,99 +1999,143 @@ pub fn extract_cli_error(
     (error.code, error.message)
 }
 
-pub(crate) fn classify_cli_turn_error(
-    provider: &str,
-    stdout: &str,
-    stderr: &str,
-    exit_code: Option<i32>,
-) -> CliTurnError {
-    let structured = find_structured_error_object(stdout)
-        .map(|obj| (obj, stderr.trim()))
-        .or_else(|| find_structured_error_object(stderr).map(|obj| (obj, stdout.trim())));
-
-    if let Some((err_obj, alt_stream)) = structured {
-        let raw_direct = extract_direct_json_error_message(&err_obj);
-        let embedded = raw_direct.as_deref().and_then(unwrap_embedded_json_object);
-        let mut human_reason = extract_clean_json_error_message(&err_obj);
-        if human_reason.is_none()
-            && !alt_stream.is_empty()
-            && parse_json_objects_rev(alt_stream).is_empty()
-        {
-            human_reason = strip_embedded_json_message(alt_stream);
-        }
-
-        let status_code = extract_http_status_code(&err_obj).or_else(|| {
-            embedded
-                .as_ref()
-                .and_then(|(_, nested)| extract_http_status_code(nested))
-        });
-        let mut tags = collect_error_tags(&err_obj);
-        if let Some((_, nested)) = &embedded {
-            tags.extend(collect_error_tags(nested));
-        }
-
-        let resets_at = structured_reset_hint(&err_obj).or_else(|| {
-            embedded
-                .as_ref()
-                .and_then(|(_, nested)| structured_reset_hint(nested))
-        });
-        return classify_error_from_parts(
-            provider,
-            human_reason,
-            raw_direct.as_deref(),
-            status_code,
-            &tags,
-            "cli_error",
-            true,
-        )
-        .with_reset_hint(resets_at);
-    }
-
-    let from_stderr = !stderr.trim().is_empty();
-    let plain = if from_stderr {
-        stderr.trim().to_string()
-    } else if !stdout.trim().is_empty() {
-        stdout.trim().to_string()
-    } else {
-        format!(
-            "Provider CLI exited with status {}",
-            exit_code.map_or_else(|| "signal".to_string(), |c| c.to_string())
-        )
-    };
-
-    if let Some((_, nested)) = unwrap_embedded_json_object(&plain) {
-        let clean = strip_embedded_json_message(&plain);
-        let status_code = extract_http_status_code(&nested);
-        let tags = collect_error_tags(&nested);
-        return classify_error_from_parts(
-            provider,
-            clean,
-            Some(&plain),
-            status_code,
-            &tags,
-            "cli_exit_nonzero",
-            true,
-        )
-        .with_reset_hint(structured_reset_hint(&nested));
-    }
-
-    classify_error_from_parts(
-        provider,
-        Some(plain),
-        None,
-        None,
-        &[],
-        "cli_exit_nonzero",
-        from_stderr,
-    )
-}
-
 const QUEUE_DRAIN_RETRY_BACKOFFS: &[Duration] = &[
     Duration::from_millis(50),
     Duration::from_millis(150),
     Duration::from_millis(400),
     Duration::from_millis(1_000),
 ];
+const CLI_CLEAR_WAIT_INTERVAL: Duration = Duration::from_millis(250);
+const CLI_CLEAR_WAIT_MAX: Duration = Duration::from_secs(5);
+
+struct CliClearDrainWaiterGuard {
+    state: Arc<SessionRuntimeState>,
+    session_id: String,
+}
+
+impl Drop for CliClearDrainWaiterGuard {
+    fn drop(&mut self) {
+        self.state
+            .cli_clear_drain_waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.session_id);
+    }
+}
+
+fn spawn_cli_clear_drain_waiter(
+    db: &Arc<DeskDb>,
+    state: &Arc<SessionRuntimeState>,
+    realtime: &Arc<Batch4State>,
+    data_dir: &Path,
+    session_id: &str,
+) {
+    let sid = session_id.to_string();
+    let inserted = state
+        .cli_clear_drain_waiters
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(sid.clone());
+    if !inserted {
+        return;
+    }
+    let db = Arc::clone(db);
+    let state = Arc::clone(state);
+    let realtime = Arc::clone(realtime);
+    let data_dir = data_dir.to_path_buf();
+    tokio::spawn(async move {
+        let waiter_guard = CliClearDrainWaiterGuard {
+            state: Arc::clone(&state),
+            session_id: sid.clone(),
+        };
+        let mut wait = CLI_CLEAR_WAIT_INTERVAL;
+        loop {
+            if let Some(mut rx) = state.subscribe_shutdown() {
+                if *rx.borrow() {
+                    return;
+                }
+                let keep_waiting = tokio::select! {
+                    _ = tokio::time::sleep(wait) => true,
+                    _ = rx.changed() => false,
+                };
+                if !keep_waiting || *rx.borrow() {
+                    return;
+                }
+            } else {
+                tokio::time::sleep(wait).await;
+            }
+            wait = (wait * 2).min(CLI_CLEAR_WAIT_MAX);
+            let has_active = state
+                .active_turns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&sid);
+            if has_active {
+                continue;
+            }
+            let drain_host_mode = state.current_host_mode();
+            let sid_db = sid.clone();
+            let (stop_blocked, has_queued, has_unverified) = match run_db(&db, move |d| {
+                let stop_blocked =
+                    crate::policy_shadow::enforce_stop_policy(d, drain_host_mode, false, false)
+                        .is_err();
+                if stop_blocked {
+                    return Ok((true, false, false));
+                }
+                let has_queued = d
+                    .next_queued_session_turn_with_attachments(&sid_db)?
+                    .is_some();
+                let has_unverified = if has_queued {
+                    d.list_session_cli_processes(Some(&sid_db))?
+                        .iter()
+                        .any(|row| row.unverified_at.is_some())
+                } else {
+                    false
+                };
+                Ok((false, has_queued, has_unverified))
+            })
+            .await
+            {
+                Ok(state) => state,
+                Err(err) => {
+                    eprintln!("cli clear drain waiter db warning for session {sid}: {err}");
+                    continue;
+                }
+            };
+            if stop_blocked || !has_queued {
+                return;
+            }
+            if has_unverified {
+                match crate::session_cli_process::try_refresh_unverified_for_session(&db, &sid)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(err) => {
+                        eprintln!(
+                            "cli clear drain waiter refresh warning for session {sid}: {err}"
+                        );
+                        continue;
+                    }
+                }
+            }
+            if state.subscribe_shutdown().is_some_and(|rx| *rx.borrow()) {
+                return;
+            }
+            let still_active = state
+                .active_turns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&sid);
+            if still_active {
+                continue;
+            }
+            drop(waiter_guard);
+            drain_next_queued_turn(&db, &state, &realtime, &data_dir, &sid).await;
+            return;
+        }
+    });
+}
 
 fn is_retryable_queue_drain_db_error(err: &DbError) -> bool {
     matches!(err, DbError::Sqlite(_) | DbError::Io(_))
@@ -3054,9 +2171,9 @@ where
     Err(DbError::Poisoned)
 }
 
-pub(crate) async fn drain_next_queued_turn(
+pub async fn drain_next_queued_turn(
     db: &Arc<DeskDb>,
-    state: &Arc<Batch3State>,
+    state: &Arc<SessionRuntimeState>,
     realtime: &Arc<Batch4State>,
     data_dir: &Path,
     session_id: &str,
@@ -3069,6 +2186,27 @@ pub(crate) async fn drain_next_queued_turn(
     .unwrap_or(true);
     if stop_blocked {
         return;
+    }
+    match retry_queue_drain_db(
+        session_id,
+        "refresh_unverified_for_session",
+        QUEUE_DRAIN_RETRY_BACKOFFS,
+        || {
+            let db_c = Arc::clone(db);
+            let sid_c = session_id.to_string();
+            async move {
+                crate::session_cli_process::try_refresh_unverified_for_session(&db_c, &sid_c).await
+            }
+        },
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            spawn_cli_clear_drain_waiter(db, state, realtime, data_dir, session_id);
+            return;
+        }
+        Err(_) => return,
     }
     let next_queued = match retry_queue_drain_db(
         session_id,
@@ -3147,7 +2285,7 @@ pub(crate) async fn drain_next_queued_turn(
 }
 
 /// Cancels and removes any active turn handle registered for `session_id`.
-pub fn cancel_active_turn(state: &Batch3State, session_id: &str) -> bool {
+pub fn cancel_active_turn(state: &SessionRuntimeState, session_id: &str) -> bool {
     let handle = {
         let mut guard = state
             .active_turns
@@ -3164,7 +2302,7 @@ pub fn cancel_active_turn(state: &Batch3State, session_id: &str) -> bool {
 }
 
 pub fn cancel_non_af_active_turns_on_estop(
-    state: &Batch3State,
+    state: &SessionRuntimeState,
 ) -> (Vec<String>, Vec<(String, oneshot::Receiver<()>)>) {
     let mut cancelled_ids = Vec::new();
     let mut senders = Vec::new();
@@ -3203,25 +2341,7 @@ pub fn cancel_non_af_active_turns_on_estop(
     (cancelled_ids, done_waiters)
 }
 
-pub(crate) fn turn_timeout_duration() -> Duration {
-    let secs = std::env::var("AFDESK_TURN_TIMEOUT_SECS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
-        .unwrap_or(DEFAULT_TURN_TIMEOUT_SECS);
-    Duration::from_secs(secs)
-}
-
-pub(crate) fn inactivity_timeout_duration() -> Duration {
-    let secs = std::env::var("AFDESK_INACTIVITY_TIMEOUT_SECS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
-        .unwrap_or(DEFAULT_INACTIVITY_TIMEOUT_SECS);
-    Duration::from_secs(secs)
-}
-
-pub(crate) fn cancel_timeout_duration() -> Duration {
+pub fn cancel_timeout_duration() -> Duration {
     let millis = std::env::var("AFDESK_CANCEL_TIMEOUT_MS")
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
@@ -3229,42 +2349,6 @@ pub(crate) fn cancel_timeout_duration() -> Duration {
         .unwrap_or(DEFAULT_CANCEL_TIMEOUT_MS);
     Duration::from_millis(millis)
 }
-
-pub(crate) fn codex_startup_timeout_duration() -> Duration {
-    if let Ok(raw) = std::env::var("AFDESK_CODEX_STARTUP_TIMEOUT_MS")
-        && let Ok(ms) = raw.trim().parse::<u64>()
-        && ms > 0
-    {
-        return Duration::from_millis(ms);
-    }
-    validate_codex_startup_timeouts(CODEX_CLIENT_STARTUP_TIMEOUT, CODEX_SERVER_STARTUP_TIMEOUT)
-        .expect("codex client startup timeout must exceed server startup timeout");
-    CODEX_CLIENT_STARTUP_TIMEOUT
-}
-
-pub(crate) fn validate_codex_startup_timeouts(
-    client: Duration,
-    server: Duration,
-) -> Result<(), &'static str> {
-    if client.is_zero() || server.is_zero() {
-        return Err("codex startup timeouts must be positive");
-    }
-    if client <= server {
-        return Err("codex client startup timeout must exceed server startup timeout");
-    }
-    Ok(())
-}
-
-pub(crate) fn pgid_reap_grace_duration() -> Duration {
-    let millis = std::env::var("AFDESK_PGID_REAP_GRACE_MS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|&ms| ms > 0);
-    millis.map_or(DEFAULT_PGID_REAP_GRACE, Duration::from_millis)
-}
-
-pub(crate) type UsageSnapshotSink = Arc<std::sync::Mutex<Option<CliUsageSnapshot>>>;
-pub(crate) type FileEvidenceSink = Arc<std::sync::Mutex<FileEvidence>>;
 
 fn reset_file_evidence_sink(sink: &FileEvidenceSink) {
     *sink.lock().unwrap_or_else(|e| e.into_inner()) = FileEvidence::default();
@@ -3283,27 +2367,6 @@ fn reset_retry_sinks(
     *usage_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *activity_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
     reset_file_evidence_sink(file_sink);
-}
-
-pub(crate) struct ProviderCliOutput {
-    pub(crate) parsed: ParsedCliOutput,
-    pub(crate) machine_fallback: bool,
-    pub(crate) usage: Option<CliUsageSnapshot>,
-    pub(crate) routing_call: Option<Box<crate::agy_routing::RoutingCall>>,
-}
-
-/// Signal emitted during provider CLI streaming to distinguish phase starts, stdout activity, and alive heartbeats.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CliProgressSignal {
-    pub(crate) heartbeat: bool,
-    pub(crate) has_output: bool,
-}
-
-impl CliProgressSignal {
-    pub(crate) const PHASE_START: Self = Self {
-        heartbeat: false,
-        has_output: false,
-    };
 }
 
 pub(crate) fn emit_turn_progress(
@@ -3341,7 +2404,7 @@ pub(crate) fn emit_turn_progress(
 }
 
 struct ActiveTurnSlotGuard {
-    state: Arc<Batch3State>,
+    state: Arc<SessionRuntimeState>,
     session_id: String,
     turn_id: String,
 }
@@ -3358,7 +2421,7 @@ impl Drop for ActiveTurnSlotGuard {
     }
 }
 
-fn release_active_turn_slot(state: &Batch3State, session_id: &str, turn_id: &str) {
+fn release_active_turn_slot(state: &SessionRuntimeState, session_id: &str, turn_id: &str) {
     let mut guard = state
         .active_turns
         .lock()
@@ -3374,7 +2437,7 @@ fn release_active_turn_slot(state: &Batch3State, session_id: &str, turn_id: &str
 }
 
 fn finish_active_turn_handle(
-    state: &Batch3State,
+    state: &SessionRuntimeState,
     session_id: &str,
     turn_id: &str,
     cancel_rx: &mut oneshot::Receiver<()>,
@@ -3406,7 +2469,7 @@ fn usable_account<'a>(
     })
 }
 
-pub(crate) fn calls_a_bot(db: &DeskDb, message: &Value) -> Result<bool, DbError> {
+pub fn calls_a_bot(db: &DeskDb, message: &Value) -> Result<bool, DbError> {
     let text = af_desk_db::write_sessions::extract_message_text(message);
     if !text.contains('@') {
         return Ok(false);
@@ -3415,28 +2478,46 @@ pub(crate) fn calls_a_bot(db: &DeskDb, message: &Value) -> Result<bool, DbError>
     Ok(resolve_mentioned_bot(&text, &bots).is_some() || mentions_estopped_bot(&text, &bots))
 }
 
-pub(crate) const CHAT_ACCOUNT_UNAVAILABLE: &str =
+pub const CHAT_ACCOUNT_UNAVAILABLE: &str =
     "이 대화에서 쓰던 계정을 사용할 수 없습니다. 사용할 계정을 골라 주세요.";
 
-pub(crate) fn chat_account_is_unavailable(
+pub fn effective_chat_account_id(
+    db: &DeskDb,
+    session_id: &str,
+    provider: &str,
+    chosen_account: Option<&str>,
+) -> Result<Option<String>, DbError> {
+    if let Some(id) = chosen_account.map(str::trim).filter(|id| !id.is_empty()) {
+        return Ok(Some(id.to_string()));
+    }
+    let norm_provider = af_protocol::policy::normalize_provider_key(provider);
+    if norm_provider.is_empty() {
+        return Ok(None);
+    }
+    Ok(db
+        .session_login_in_use(session_id, &norm_provider)?
+        .flatten())
+}
+
+pub fn chat_account_is_unavailable(
     db: &DeskDb,
     session_id: &str,
     provider: &str,
     chosen_account: Option<&str>,
 ) -> Result<bool, DbError> {
-    let Ok(provider) = SupportedProvider::from_id(provider) else {
+    let norm_provider = af_protocol::policy::normalize_provider_key(provider);
+    if norm_provider.is_empty() {
+        return Ok(false);
+    }
+    let Some(used) = effective_chat_account_id(db, session_id, &norm_provider, chosen_account)?
+    else {
         return Ok(false);
     };
-    let used = match chosen_account.map(str::trim).filter(|id| !id.is_empty()) {
-        Some(id) => Some(id.to_string()),
-        None => db
-            .session_login_in_use(session_id, provider.id())?
-            .flatten(),
-    };
-    let Some(used) = used.filter(|id| !names_host_login(provider, id)) else {
-        return Ok(false);
-    };
-    Ok(usable_account(&db.list_provider_accounts()?, provider, &used).is_none())
+    Ok(!crate::policy_shadow::is_requested_account_ready_on_db(
+        db,
+        &norm_provider,
+        Some(&used),
+    )?)
 }
 
 #[cfg(test)]
@@ -3455,8 +2536,8 @@ pub(crate) async fn resolve_session_account_isolation(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) async fn resolve_session_account_isolation_for_state(
-    state: &Batch3State,
+pub async fn resolve_session_account_isolation_for_state(
+    state: &crate::runtime_state::ExecEnvState,
     db: &Arc<DeskDb>,
     data_dir: &Path,
     provider: &str,
@@ -3472,7 +2553,7 @@ pub(crate) async fn resolve_session_account_isolation_for_state(
 }
 
 pub(crate) async fn resolve_session_account_isolation_for_state_with_generation(
-    state: &Batch3State,
+    state: &crate::runtime_state::ExecEnvState,
     db: &Arc<DeskDb>,
     data_dir: &Path,
     provider: &str,
@@ -3501,7 +2582,7 @@ pub(crate) async fn resolve_session_account_isolation_for_state_with_generation(
 
 #[cfg(any(test, feature = "test-support"))]
 fn claude_preflight_probe_env(
-    state: &Batch3State,
+    state: &crate::runtime_state::ExecEnvState,
     data_dir: &Path,
 ) -> crate::setup_status::SetupProbeEnv {
     if let Some(exec_env) = state
@@ -3521,7 +2602,7 @@ fn claude_preflight_probe_env(
 
 #[cfg(not(any(test, feature = "test-support")))]
 fn claude_preflight_probe_env(
-    _state: &Batch3State,
+    _state: &crate::runtime_state::ExecEnvState,
     data_dir: &Path,
 ) -> crate::setup_status::SetupProbeEnv {
     crate::setup_status::SetupProbeEnv::for_production(data_dir)
@@ -3615,7 +2696,7 @@ fn account_identity(matched: Option<&Value>) -> (Option<String>, Option<i64>) {
     (id, Some(auth_generation))
 }
 
-pub(crate) fn next_turn_account(
+pub fn next_turn_account(
     session: &SessionRecord,
     accounts: &[Value],
     login_in_use: Option<Option<String>>,
@@ -3768,8 +2849,8 @@ async fn resolve_session_account_isolation_with_agy_home(
     Ok((env, env_remove, resolved_id, auth_generation))
 }
 
-pub(crate) async fn resolve_agy_env_for_session(
-    state: &Batch3State,
+pub async fn resolve_agy_env_for_session(
+    state: &crate::runtime_state::ExecEnvState,
     db: &Arc<DeskDb>,
     data_dir: &Path,
     account_id: Option<&str>,
@@ -3804,32 +2885,79 @@ pub(crate) fn is_home_or_root_folder(folder: &Path, home: Option<&Path>) -> bool
         || home.and_then(resolve_path_for_policy_strict).as_ref() == Some(&folder)
 }
 
+async fn unlocated_folder_message(
+    db: &Arc<DeskDb>,
+    session: &SessionRecord,
+    folder: &str,
+) -> &'static str {
+    let project = match session
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    {
+        Some(pid) => run_db(db, move |d| d.get_project(&pid)).await.ok(),
+        None => None,
+    };
+    if project.is_some_and(|project| normalized_session_path_eq(folder, &project.path)) {
+        crate::providers::drivers::UNLOCATED_PROJECT_FOLDER_MESSAGE
+    } else {
+        crate::providers::drivers::UNLOCATED_SESSION_FOLDER_MESSAGE
+    }
+}
+
 async fn located_session_folder(
     db: &Arc<DeskDb>,
     session: &SessionRecord,
     folder: String,
 ) -> Result<String, (&'static str, String)> {
     if resolve_path_for_policy_strict(Path::new(folder.trim())).is_none() {
-        let project = match session
-            .project_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-        {
-            Some(pid) => run_db(db, move |d| d.get_project(&pid)).await.ok(),
-            None => None,
-        };
-        let message = if project
-            .is_some_and(|project| normalized_session_path_eq(&folder, &project.path))
-        {
-            "이 프로젝트 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 프로젝트를 다시 추가해 주세요."
-        } else {
-            "이 세션 폴더의 실제 위치를 확인할 수 없어요. 보통 경로로 폴더를 다시 골라 주세요."
-        };
+        let message = unlocated_folder_message(db, session, &folder).await;
         return Err(("invalid_session_cwd", message.to_string()));
     }
     Ok(folder)
+}
+
+pub fn require_start_folder(db: &DeskDb, role: &str, input: &Value) -> Result<(), DbError> {
+    let text = |key: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    if role.eq_ignore_ascii_case("pm") || text("worktreePath").is_some() {
+        return Ok(());
+    }
+    let (folder, is_project_folder) =
+        match text("cwd").filter(|cwd| !is_placeholder_session_cwd(cwd)) {
+            Some(cwd) => {
+                let is_project_folder = text("projectId")
+                    .and_then(|id| db.get_project(id).ok())
+                    .is_some_and(|project| normalized_session_path_eq(cwd, &project.path));
+                (cwd.to_string(), is_project_folder)
+            }
+            None => {
+                let Some(project) = text("projectId").and_then(|id| db.get_project(id).ok()) else {
+                    return Ok(());
+                };
+                if is_placeholder_session_cwd(&project.path) {
+                    return Ok(());
+                }
+                (project.path, true)
+            }
+        };
+    crate::providers::drivers::require_working_folder(Path::new(&folder)).map_err(|err| {
+        DbError::Conflict {
+            code: err.code,
+            message: if is_project_folder {
+                crate::providers::drivers::UNLOCATED_PROJECT_FOLDER_MESSAGE.to_string()
+            } else {
+                err.message
+            },
+        }
+    })
 }
 
 fn normalize_session_path_str(raw: &str) -> &str {
@@ -3899,7 +3027,7 @@ async fn at_real_project_folder(
     }
 }
 
-pub(crate) async fn resolve_effective_session_cwd(
+pub async fn resolve_effective_session_cwd(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     session: &SessionRecord,
@@ -4044,7 +3172,7 @@ async fn resolve_recorded_session_cwd(
     .await
 }
 
-pub(crate) async fn resolve_session_read_workspace_dir(
+pub async fn resolve_session_read_workspace_dir(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     session: &SessionRecord,
@@ -4297,7 +3425,7 @@ async fn resolve_session_project_metadata(
     }
 }
 
-pub(crate) fn resolve_raw_session_autonomy_on_db(
+pub fn resolve_raw_session_autonomy_on_db(
     db: &DeskDb,
     settings: &Value,
     session: &SessionRecord,
@@ -4318,7 +3446,7 @@ pub(crate) fn resolve_raw_session_autonomy_on_db(
     )
 }
 
-pub(crate) fn effective_session_autonomy_on_db(
+pub fn effective_session_autonomy_on_db(
     db: &DeskDb,
     data_dir: &Path,
     session: &SessionRecord,
@@ -4450,6 +3578,83 @@ fn text_mentions_code_development(text: &str) -> bool {
         || contains_ascii_token(&lower, "pr")
 }
 
+fn strip_ascii_phrase_ci(input: &str, needle_lower: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find(needle_lower) {
+        let start = cursor + rel;
+        out.push_str(&input[cursor..start]);
+        out.push(' ');
+        cursor = start + needle_lower.len();
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn strip_korean_qa_marker(input: &str, marker: &str) -> String {
+    let mut kept = Vec::new();
+    for word in input.split_whitespace() {
+        if let Some(pos) = word.find(marker) {
+            let prefix = &word[..pos];
+            let trimmed = if marker == "검증" {
+                prefix
+                    .strip_suffix("행동")
+                    .or_else(|| prefix.strip_suffix("동작"))
+                    .unwrap_or(prefix)
+            } else {
+                prefix
+            };
+            if !trimmed.is_empty() {
+                kept.push(trimmed);
+            }
+            if let Some((_, after_comma)) = word[pos..].split_once(',')
+                && !after_comma.is_empty()
+            {
+                kept.push(after_comma);
+            }
+        } else {
+            kept.push(word);
+        }
+    }
+    kept.join(" ")
+}
+
+fn strip_behavior_qa_intent(raw: &str) -> Option<String> {
+    let compact: String = raw
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if matches!(compact.as_str(), "검증" | "행동검증" | "동작검증") {
+        return None;
+    }
+    let mut cleaned = strip_ascii_phrase_ci(raw, "osmani-style verification");
+    cleaned = strip_ascii_phrase_ci(&cleaned, "verify behavior");
+    cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if requests_behavior_qa(&cleaned) {
+        cleaned = strip_korean_qa_marker(&cleaned, "검증");
+    }
+    if requests_behavior_qa(&cleaned) {
+        cleaned = strip_korean_qa_marker(&cleaned, "테스트");
+    }
+    let cleaned = cleaned
+        .split_whitespace()
+        .filter(|word| {
+            !word
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .eq_ignore_ascii_case("qa")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() || requests_behavior_qa(&cleaned) {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
 /// Infers the automatic stack-aware skill loading policy for a Desk session turn, defaulting ON for coding/review sessions with caller opt-out and owner-pin merge support.
 pub fn infer_session_auto_skills_policy(
     session: &SessionRecord,
@@ -4496,8 +3701,7 @@ pub fn infer_session_auto_skills_policy(
 
     let mut pinned_skill_ids = Vec::new();
     let mut seen_pins = HashSet::new();
-    if let Some(slug) =
-        turn_prompt.and_then(crate::routes_batch3::qa_summary_turn::parse_leading_slash_skill)
+    if let Some(slug) = turn_prompt.and_then(crate::slash_skill::parse_leading_slash_skill)
         && seen_pins.insert(slug.to_string())
     {
         pinned_skill_ids.push(slug.to_string());
@@ -4546,22 +3750,39 @@ pub fn infer_session_auto_skills_policy(
         .map(|v| v.clamp(1, MAX_AUTO_SKILLS_LIMIT))
         .unwrap_or(DEFAULT_MAX_AUTO_SKILLS);
 
+    let prompt_requests_behavior_qa = turn_prompt.is_some_and(requests_behavior_qa);
     let query_hint = {
         let p = session.purpose.trim();
-        let purpose_part = (!p.is_empty() && !p.eq_ignore_ascii_case("session")).then_some(p);
+        let purpose_part = if p.is_empty() || p.eq_ignore_ascii_case("session") {
+            None
+        } else if turn_prompt.is_some() && !prompt_requests_behavior_qa && requests_behavior_qa(p) {
+            strip_behavior_qa_intent(p)
+        } else {
+            Some(p.to_string())
+        };
         let hint = if has_db_intent {
             let prompt_part = turn_prompt.map(str::trim).filter(|s| !s.is_empty());
             match (purpose_part, prompt_part) {
                 (Some(a), Some(b)) => Some(format!("{a} {b}")),
-                (Some(a), None) => Some(a.to_string()),
+                (Some(a), None) => Some(a),
                 (None, Some(b)) => Some(b.to_string()),
                 (None, None) => None,
             }
         } else {
-            purpose_part.map(ToString::to_string)
+            purpose_part
         };
-        if turn_prompt.is_some_and(requests_behavior_qa) {
+        let hint = if prompt_requests_behavior_qa {
             Some(hint.map_or_else(|| "qa".to_owned(), |value| format!("{value} qa")))
+        } else if turn_prompt.is_some() && hint.as_deref().is_some_and(requests_behavior_qa) {
+            hint.as_deref().and_then(strip_behavior_qa_intent)
+        } else {
+            hint
+        };
+        if enabled && turn_prompt.is_some_and(requests_choice_card) {
+            Some(hint.map_or_else(
+                || "a2ui-express".to_owned(),
+                |value| format!("{value} a2ui-express"),
+            ))
         } else {
             hint
         }
@@ -4864,15 +4085,22 @@ pub async fn prepare_session_turn_context(
 }
 
 async fn session_host_counter(
-    state: &Arc<Batch3State>,
+    state: &Arc<SessionRuntimeState>,
     db: &Arc<DeskDb>,
     data_dir: &Path,
     session: &SessionRecord,
 ) -> Option<String> {
     if session.role == "pm" {
-        crate::orchestration::pm_work::work_digest(state, db, data_dir, &session.id).await
+        let host = state.work_tasks_host.get()?;
+        host.work_digest(
+            db,
+            data_dir,
+            &session.id,
+            state.current_host_mode() != af_protocol::host_mode::HostMode::Normal,
+        )
+        .await
     } else {
-        crate::orchestration::fleet_runtime::home_counter_line(state.orchestration())
+        state.home_counter_line()
     }
 }
 
@@ -4975,6 +4203,92 @@ async fn prepare_session_turn_context_inner(
     .await
 }
 
+fn resolve_turn_auto_skills_injection(
+    data_dir: &Path,
+    workspace_dir: &Path,
+    policy: &AutoSkillsPolicy,
+    delivery_mode: &SkillDeliveryMode,
+    reserve_behavior_qa_inline: bool,
+) -> Option<crate::agent_instructions::AutoSkillsInjection> {
+    let initial = resolve_workspace_auto_skills_injection_with_mode(
+        data_dir,
+        workspace_dir,
+        policy,
+        false,
+        delivery_mode,
+    )?;
+    if !matches!(delivery_mode, SkillDeliveryMode::InlineBody) || !reserve_behavior_qa_inline {
+        return Some(initial);
+    }
+    let candidate_budgets = crate::skill_mcp::behavior_qa_inline_budgets(
+        &initial.resolution,
+        &initial.prompt_section,
+        policy.max_skills,
+        policy.byte_budget,
+    );
+    for reduced_budget in candidate_budgets {
+        let mut reserved_policy = policy.clone();
+        reserved_policy.byte_budget = reduced_budget;
+        let Some(mut reserved) = resolve_workspace_auto_skills_injection_with_mode(
+            data_dir,
+            workspace_dir,
+            &reserved_policy,
+            false,
+            delivery_mode,
+        ) else {
+            continue;
+        };
+        if !crate::skill_mcp::inline_section_preserves_mandatory(
+            &initial.resolution,
+            &initial.prompt_section,
+            &reserved.resolution,
+            &reserved.prompt_section,
+        ) {
+            continue;
+        }
+        let Some(qa_skill) = reserved
+            .resolution
+            .skills
+            .iter()
+            .find(|skill| skill.id == "qa")
+        else {
+            continue;
+        };
+        let mut preview = reserved.prompt_section.clone();
+        if crate::skill_mcp::attach_behavior_qa_procedure(
+            &mut preview,
+            qa_skill,
+            policy.byte_budget,
+        ) {
+            reserved.resolution.byte_budget = policy.byte_budget;
+            return Some(reserved);
+        }
+    }
+    Some(initial)
+}
+
+fn attach_behavior_qa_to_injection(
+    injection: &mut crate::agent_instructions::AutoSkillsInjection,
+    prompt: &str,
+    policy_byte_budget: usize,
+) -> Option<af_skill_bundle::auto_resolve::ResolvedAutoSkill> {
+    if !requests_behavior_qa(prompt) {
+        return None;
+    }
+    let qa_skill = injection
+        .resolution
+        .skills
+        .iter()
+        .find(|skill| skill.id == "qa")?
+        .clone();
+    crate::skill_mcp::attach_behavior_qa_procedure(
+        &mut injection.prompt_section,
+        &qa_skill,
+        policy_byte_budget,
+    )
+    .then_some(qa_skill)
+}
+
 async fn prepare_session_turn_context_with_options(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -5037,8 +4351,7 @@ async fn prepare_session_turn_context_with_options(
         .await
     };
 
-    let explicit_slash_skill =
-        crate::routes_batch3::qa_summary_turn::parse_leading_slash_skill(prompt);
+    let explicit_slash_skill = crate::slash_skill::parse_leading_slash_skill(prompt);
     let skill_scan_dir = project_meta.skill_scan_dir.clone().or_else(|| {
         explicit_slash_skill.map(|_| {
             project_meta
@@ -5054,41 +4367,46 @@ async fn prepare_session_turn_context_with_options(
             perm.profile() != ToolProfile::NoTools
                 && perm.policy() != TurnPermissionPolicy::UnattendedReject
         });
-    let (auto_injection, mut staged_skills_dir) = if options.auto_skills_class_b_off {
-        (None, None)
-    } else if let Some(dir) = skill_scan_dir {
-        let data_dir_owned = data_dir.to_path_buf();
-        let settings = read_settings_json(data_dir);
-        let turn_policy = infer_session_auto_skills_policy(session, &settings, Some(prompt));
-        tokio::task::spawn_blocking(move || {
-            let (delivery_mode, staged_dir) = if allows_staged_skills_index {
-                match ensure_readonly_staged_skills_dir(&data_dir_owned) {
-                    Ok(skills_root) => (
-                        SkillDeliveryMode::StagedIndex {
-                            skills_root: skills_root.clone(),
-                        },
-                        Some(skills_root),
-                    ),
-                    Err(_) => (SkillDeliveryMode::InlineBody, None),
-                }
-            } else {
-                (SkillDeliveryMode::InlineBody, None)
-            };
-            let injection = resolve_workspace_auto_skills_injection_with_mode(
-                &data_dir_owned,
-                &dir,
-                &turn_policy,
-                false,
-                &delivery_mode,
-            );
-            let active_staged_dir = injection.is_some().then_some(staged_dir).flatten();
-            (injection, active_staged_dir)
-        })
-        .await
-        .unwrap_or((None, None))
-    } else {
-        (None, None)
-    };
+    let (auto_injection, mut staged_skills_dir, policy_byte_budget) =
+        if options.auto_skills_class_b_off {
+            (None, None, MAX_AUTO_SKILLS_PROMPT_BYTES)
+        } else if let Some(dir) = skill_scan_dir {
+            let data_dir_owned = data_dir.to_path_buf();
+            let settings = read_settings_json(data_dir);
+            let turn_policy = infer_session_auto_skills_policy(session, &settings, Some(prompt));
+            let policy_byte_budget = turn_policy.byte_budget;
+            let reserve_behavior_qa_inline =
+                !options.skill_mcp_class_b_off && requests_behavior_qa(prompt);
+            let (injection, active_staged_dir) = tokio::task::spawn_blocking(move || {
+                let (delivery_mode, staged_dir) = if allows_staged_skills_index {
+                    match ensure_readonly_staged_skills_dir(&data_dir_owned) {
+                        Ok(skills_root) => (
+                            SkillDeliveryMode::StagedIndex {
+                                skills_root: skills_root.clone(),
+                            },
+                            Some(skills_root),
+                        ),
+                        Err(_) => (SkillDeliveryMode::InlineBody, None),
+                    }
+                } else {
+                    (SkillDeliveryMode::InlineBody, None)
+                };
+                let injection = resolve_turn_auto_skills_injection(
+                    &data_dir_owned,
+                    &dir,
+                    &turn_policy,
+                    &delivery_mode,
+                    reserve_behavior_qa_inline,
+                );
+                let active_staged_dir = injection.is_some().then_some(staged_dir).flatten();
+                (injection, active_staged_dir)
+            })
+            .await
+            .unwrap_or((None, None));
+            (injection, active_staged_dir, policy_byte_budget)
+        } else {
+            (None, None, MAX_AUTO_SKILLS_PROMPT_BYTES)
+        };
 
     let orchestrator_projects: Vec<String> = if role_lower == "orchestrator" {
         run_db(db, |d| d.list_projects(false))
@@ -5108,7 +4426,8 @@ async fn prepare_session_turn_context_with_options(
     );
     let turn_context = if !has_resume
         && let Some(pid) = session.project_id.as_deref()
-        && let Some(block) = crate::self_improvement::project_learnings(db, data_dir, pid).await
+        && let Some(block) =
+            crate::self_improvement_learnings::project_learnings(db, data_dir, pid).await
     {
         Some(match turn_context {
             Some(context) => format!("{context}\n\n{block}"),
@@ -5157,10 +4476,7 @@ async fn prepare_session_turn_context_with_options(
                     })
                     .map(|role| {
                         if crate::capability::pm_work_tasks_enabled_for_data_dir(Some(data_dir)) {
-                            format!(
-                                "{role} {}",
-                                crate::orchestration::pm_work_plan::PM_WORK_TASKS_GUIDANCE
-                            )
+                            format!("{role} {}", crate::role_turn_types::PM_WORK_TASKS_GUIDANCE)
                         } else {
                             role
                         }
@@ -5364,7 +4680,7 @@ async fn prepare_session_turn_context_with_options(
         };
     };
 
-    let mut behavior_qa_attached = false;
+    let mut behavior_qa_skill = None;
     let skill_mcp = if options
         .skill_mcp_permission
         .is_some_and(|perm| perm.allows_skill_mcp(IsolationScope::Session))
@@ -5397,18 +4713,21 @@ async fn prepare_session_turn_context_with_options(
                 crate::agent_instructions::format_auto_skills_mcp_compact_section(
                     &injection.resolution,
                     &injection.loaded_receipt,
-                    MAX_AUTO_SKILLS_PROMPT_BYTES,
+                    policy_byte_budget,
                 );
             if !compact_section.is_empty() {
                 if requests_behavior_qa(prompt)
-                    && let Some(procedure) = included
+                    && let Some(qa_skill) = included
                         .into_iter()
                         .filter_map(|index| injection.resolution.skills.get(index))
-                        .find_map(crate::skill_mcp::behavior_qa_procedure)
-                    && compact_section.len() + procedure.len() <= MAX_AUTO_SKILLS_PROMPT_BYTES
+                        .find(|skill| skill.id == "qa")
+                    && crate::skill_mcp::attach_behavior_qa_procedure(
+                        &mut compact_section,
+                        qa_skill,
+                        policy_byte_budget,
+                    )
                 {
-                    compact_section.push_str(&procedure);
-                    behavior_qa_attached = true;
+                    behavior_qa_skill = Some(qa_skill.clone());
                 }
                 injection.prompt_section = compact_section;
                 staged_skills_dir = None;
@@ -5423,32 +4742,48 @@ async fn prepare_session_turn_context_with_options(
         None
     };
 
+    if skill_mcp.is_none() && !options.auto_skills_class_b_off && !options.skill_mcp_class_b_off {
+        behavior_qa_skill =
+            attach_behavior_qa_to_injection(&mut injection, prompt, policy_byte_budget);
+    }
+
     let current_fp = skill_receipt_set_fingerprint(&injection.loaded_receipt);
     let prior_fp = read_persisted_session_skill_fingerprint(data_dir, &session.id);
     let fingerprint_changed = prior_fp.as_deref() != Some(current_fp.as_str());
 
+    let resumed_skill_prefix =
+        |injection: &crate::agent_instructions::AutoSkillsInjection, needs_full: bool| -> String {
+            if needs_full {
+                return injection.prompt_section.clone();
+            }
+            let mut reminder = resumed_skill_reminder_section(injection);
+            if let Some(qa_skill) = behavior_qa_skill.as_ref()
+                && !crate::skill_mcp::attach_behavior_qa_procedure(
+                    &mut reminder,
+                    qa_skill,
+                    policy_byte_budget,
+                )
+            {
+                return injection.prompt_section.clone();
+            }
+            reminder
+        };
+
     if inst_policy.channel == crate::providers::InstructionChannel::SystemPromptEveryTurn {
         let needs_full_injection = !has_resume
-            || behavior_qa_attached
             || turn_requires_full_resumed_skill_reinjection(
                 compacted_turn,
                 &current_fp,
                 prior_fp.as_deref(),
             );
-        let reminder_section =
-            (!needs_full_injection).then(|| resumed_skill_reminder_section(&injection));
-        let skill_prefix = if needs_full_injection {
-            Some(injection.prompt_section.as_str())
-        } else {
-            reminder_section.as_deref()
-        };
+        let skill_prefix = resumed_skill_prefix(&injection, needs_full_injection);
         return PreparedSessionTurnContext {
             instructions: base_instructions,
             effective_prompt: assemble_session_turn_prompt(
                 prompt,
                 turn_context.as_deref(),
                 resumed_instruction_prefix.as_deref(),
-                skill_prefix,
+                Some(skill_prefix.as_str()),
             ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
@@ -5480,26 +4815,19 @@ async fn prepare_session_turn_context_with_options(
             skill_mcp,
         }
     } else {
-        let needs_full_reinjection = behavior_qa_attached
-            || turn_requires_full_resumed_skill_reinjection(
-                compacted_turn,
-                &current_fp,
-                prior_fp.as_deref(),
-            );
-        let reminder_section =
-            (!needs_full_reinjection).then(|| resumed_skill_reminder_section(&injection));
-        let skill_prefix = if needs_full_reinjection {
-            Some(injection.prompt_section.as_str())
-        } else {
-            reminder_section.as_deref()
-        };
+        let needs_full_reinjection = turn_requires_full_resumed_skill_reinjection(
+            compacted_turn,
+            &current_fp,
+            prior_fp.as_deref(),
+        );
+        let skill_prefix = resumed_skill_prefix(&injection, needs_full_reinjection);
         PreparedSessionTurnContext {
             instructions: base_instructions,
             effective_prompt: assemble_session_turn_prompt(
                 prompt,
                 turn_context.as_deref(),
                 resumed_instruction_prefix.as_deref(),
-                skill_prefix,
+                Some(skill_prefix.as_str()),
             ),
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
@@ -5549,9 +4877,210 @@ async fn resolve_role_prompt_for_session(
 
 #[derive(Debug, Clone)]
 struct PendingAutoCompactionRecord {
+    reason: &'static str,
     owner: &'static str,
     threshold_tokens: Option<i64>,
     context_tokens: Option<i64>,
+}
+
+fn evaluate_idle_compaction_record(
+    db: &DeskDb,
+    data_dir: &Path,
+    session_id: &str,
+    turn_id: &str,
+    context_window_tokens: Option<i64>,
+) -> Option<PendingAutoCompactionRecord> {
+    if crate::mcp_schema_compat::is_class_b_off() {
+        return None;
+    }
+    let policy = af_desk_db::idle_compaction::read_idle_compaction_policy(Some(data_dir))?;
+    let status = db
+        .evaluate_idle_compaction(
+            policy,
+            af_desk_db::idle_compaction::IdleCompactionQuery {
+                session_id,
+                exclude_turn_id: Some(turn_id),
+                context_window_tokens,
+                now_ms: chrono::Utc::now().timestamp_millis(),
+            },
+        )
+        .ok()?;
+    (status.verdict == af_desk_db::idle_compaction::IdleCompactionVerdict::Ready).then_some(
+        PendingAutoCompactionRecord {
+            reason: af_desk_db::idle_compaction::IDLE_COMPACTION_REASON,
+            owner: af_desk_db::idle_compaction::IDLE_COMPACTION_OWNER,
+            threshold_tokens: status.min_used_tokens,
+            context_tokens: status.used_tokens,
+        },
+    )
+}
+
+struct SessionReseedOutlook {
+    decision: SessionResumeDecision,
+    previous_context_tokens: Option<i64>,
+    observed_compaction_tokens: Option<i64>,
+    threshold_owner: &'static str,
+    threshold_tokens: Option<i64>,
+    known_window: Option<i64>,
+}
+
+fn assess_session_reseed(
+    d: &DeskDb,
+    data_dir: &Path,
+    session: &SessionRecord,
+    exclude_turn_id: Option<&str>,
+    resolved_account_id: Option<&str>,
+) -> Result<SessionReseedOutlook, DbError> {
+    let sid = session.id.as_str();
+    let role = session.role.as_str();
+    let provider = session.provider.as_str();
+    let start_meta_str = session
+        .start_meta
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok());
+    let is_floating_account = session
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty);
+    let resolved_norm = resolved_account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let latest_usage = d.latest_session_usage_metrics(sid, exclude_turn_id)?;
+    let prev_last_context_tokens = latest_usage
+        .as_ref()
+        .map(|u| u.last_context_tokens)
+        .filter(|&tokens| tokens > 0);
+    let prior_outcome =
+        d.latest_prior_session_turn_outcome(sid, exclude_turn_id.unwrap_or_default())?;
+    let prior_ref = prior_outcome
+        .as_ref()
+        .map(|(status, err_code)| (status.as_str(), err_code.as_deref()));
+    let explicit_model = session
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+        .map(ToString::to_string);
+    let eff_model = match explicit_model {
+        Some(m) => Some(m),
+        None => d.latest_session_usage_model(sid, exclude_turn_id)?,
+    };
+    let session_override =
+        af_desk_db::parse_session_auto_compact_override(start_meta_str.as_deref());
+    let global_pct = af_desk_db::read_global_auto_compact_threshold_percent(Some(data_dir));
+    let known_window =
+        af_desk_db::resolve_known_model_context_window(provider, eff_model.as_deref());
+    let resolved = af_desk_db::resolve_effective_compaction_threshold(
+        role,
+        known_window,
+        session_override,
+        global_pct,
+    );
+    let mut observed_compaction_tokens = prev_last_context_tokens;
+    let mut decision = if resolved.source == "session_provider_delegation" {
+        evaluate_session_resume_policy(
+            "worker",
+            provider,
+            eff_model.as_deref(),
+            session.resume_token.as_deref(),
+            None,
+            prior_ref,
+        )
+    } else if resolved.owner == "session" || resolved.owner == "user" {
+        let mut base = evaluate_session_resume_policy(
+            "worker",
+            provider,
+            eff_model.as_deref(),
+            session.resume_token.as_deref(),
+            None,
+            prior_ref,
+        );
+        if base.reseed_reason.is_none()
+            && base.effective_resume_token.is_some()
+            && let Some(limit) = resolved.threshold_tokens.filter(|&v| v > 0)
+            && let Some(usage) = latest_usage.as_ref()
+        {
+            let observed_tokens = if usage.last_context_tokens > 0 {
+                Some(usage.last_context_tokens)
+            } else if usage.peak_context_tokens > 0 {
+                Some(usage.peak_context_tokens)
+            } else {
+                let total_in = usage
+                    .input_tokens
+                    .saturating_add(usage.cache_read_tokens)
+                    .saturating_add(usage.cache_write_tokens);
+                (total_in > 0).then_some(total_in)
+            };
+            if let Some(tokens) = observed_tokens
+                && tokens >= limit
+            {
+                observed_compaction_tokens = Some(tokens);
+                base = SessionResumeDecision {
+                    effective_resume_token: None,
+                    reseed_reason: Some(SessionReseedReason::ContextThresholdExceeded),
+                    use_structured_handoff: true,
+                };
+            }
+        }
+        base
+    } else {
+        evaluate_session_resume_policy(
+            role,
+            provider,
+            eff_model.as_deref(),
+            session.resume_token.as_deref(),
+            latest_usage.as_ref(),
+            prior_ref,
+        )
+    };
+    if d.has_session_account_reseed(sid)? {
+        decision = SessionResumeDecision {
+            effective_resume_token: None,
+            reseed_reason: Some(SessionReseedReason::AccountChanged),
+            use_structured_handoff: true,
+        };
+    } else if is_floating_account
+        && let Some(ref token) = decision.effective_resume_token
+        && let Some(issuer_account) = d.get_session_resume_account_id(sid, token)?
+        && issuer_account != resolved_norm
+    {
+        decision = SessionResumeDecision {
+            effective_resume_token: None,
+            reseed_reason: Some(SessionReseedReason::AccountChanged),
+            use_structured_handoff: true,
+        };
+    } else if decision.effective_resume_token.is_none()
+        && crate::work_items::has_session_compaction_pending(d, sid)
+    {
+        decision.use_structured_handoff = true;
+    }
+    Ok(SessionReseedOutlook {
+        decision,
+        previous_context_tokens: prev_last_context_tokens,
+        observed_compaction_tokens,
+        threshold_owner: resolved.owner,
+        threshold_tokens: resolved.threshold_tokens,
+        known_window,
+    })
+}
+
+pub fn next_message_reseeds_for_account_change(
+    d: &DeskDb,
+    data_dir: &Path,
+    session_id: &str,
+) -> Result<bool, DbError> {
+    let session = d.get_session(session_id)?;
+    let Some(next) = next_turn_account(
+        &session,
+        &d.list_provider_accounts()?,
+        d.session_login_in_use(session_id, &session.provider)?,
+    ) else {
+        return Ok(false);
+    };
+    let outlook = assess_session_reseed(d, data_dir, &session, None, next.id.as_deref())?;
+    Ok(outlook.decision.reseed_reason == Some(SessionReseedReason::AccountChanged))
 }
 
 async fn resolve_session_resume_decision(
@@ -5568,150 +5097,62 @@ async fn resolve_session_resume_decision(
     ),
     DbError,
 > {
-    let sid = session.id.clone();
+    let session = session.clone();
     let tid = turn_id.to_string();
-    let role = session.role.clone();
-    let provider = session.provider.clone();
-    let model = session.model.clone();
-    let incoming_token = session.resume_token.clone();
-    let start_meta_str = session
-        .start_meta
-        .as_ref()
-        .and_then(|v| serde_json::to_string(v).ok());
     let data_dir_owned = data_dir.to_path_buf();
-    let is_floating_account = session
-        .account_id
-        .as_deref()
-        .map(str::trim)
-        .is_none_or(str::is_empty);
-    let resolved_norm = resolved_account_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let resolved_account = resolved_account_id.map(ToString::to_string);
     run_db(db, move |d| {
-        let latest_usage = d.latest_session_usage_metrics(&sid, Some(&tid))?;
-        let prev_last_context_tokens = latest_usage
-            .as_ref()
-            .map(|u| u.last_context_tokens)
-            .filter(|&tokens| tokens > 0);
-        let prior_outcome = d.latest_prior_session_turn_outcome(&sid, &tid)?;
-        let prior_ref = prior_outcome
-            .as_ref()
-            .map(|(status, err_code)| (status.as_str(), err_code.as_deref()));
-        let explicit_model = model
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
-            .map(ToString::to_string);
-        let eff_model = match explicit_model {
-            Some(m) => Some(m),
-            None => d.latest_session_usage_model(&sid, Some(&tid))?,
-        };
-        let session_override =
-            af_desk_db::parse_session_auto_compact_override(start_meta_str.as_deref());
-        let global_pct =
-            af_desk_db::read_global_auto_compact_threshold_percent(Some(&data_dir_owned));
-        let known_window =
-            af_desk_db::resolve_known_model_context_window(&provider, eff_model.as_deref());
-        let resolved = af_desk_db::resolve_effective_compaction_threshold(
-            &role,
+        let sid = session.id.as_str();
+        let SessionReseedOutlook {
+            mut decision,
+            previous_context_tokens,
+            observed_compaction_tokens,
+            threshold_owner,
+            threshold_tokens,
             known_window,
-            session_override,
-            global_pct,
-        );
-        let mut observed_compaction_tokens = prev_last_context_tokens;
-        let mut decision = if resolved.source == "session_provider_delegation" {
-            evaluate_session_resume_policy(
-                "worker",
-                &provider,
-                eff_model.as_deref(),
-                incoming_token.as_deref(),
-                None,
-                prior_ref,
-            )
-        } else if resolved.owner == "session" || resolved.owner == "user" {
-            let mut base = evaluate_session_resume_policy(
-                "worker",
-                &provider,
-                eff_model.as_deref(),
-                incoming_token.as_deref(),
-                None,
-                prior_ref,
-            );
-            if base.reseed_reason.is_none()
-                && base.effective_resume_token.is_some()
-                && let Some(limit) = resolved.threshold_tokens.filter(|&v| v > 0)
-                && let Some(usage) = latest_usage.as_ref()
-            {
-                let observed_tokens = if usage.last_context_tokens > 0 {
-                    Some(usage.last_context_tokens)
-                } else if usage.peak_context_tokens > 0 {
-                    Some(usage.peak_context_tokens)
-                } else {
-                    let total_in = usage
-                        .input_tokens
-                        .saturating_add(usage.cache_read_tokens)
-                        .saturating_add(usage.cache_write_tokens);
-                    (total_in > 0).then_some(total_in)
-                };
-                if let Some(tokens) = observed_tokens
-                    && tokens >= limit
-                {
-                    observed_compaction_tokens = Some(tokens);
-                    base = SessionResumeDecision {
-                        effective_resume_token: None,
-                        reseed_reason: Some(SessionReseedReason::ContextThresholdExceeded),
-                        use_structured_handoff: true,
-                    };
-                }
-            }
-            base
-        } else {
-            evaluate_session_resume_policy(
-                &role,
-                &provider,
-                eff_model.as_deref(),
-                incoming_token.as_deref(),
-                latest_usage.as_ref(),
-                prior_ref,
-            )
-        };
-        if d.has_session_account_reseed(&sid)? {
-            decision = SessionResumeDecision {
-                effective_resume_token: None,
-                reseed_reason: Some(SessionReseedReason::AccountChanged),
-                use_structured_handoff: true,
-            };
-        } else if is_floating_account
-            && let Some(ref token) = decision.effective_resume_token
-            && let Some(issuer_account) = d.get_session_resume_account_id(&sid, token)?
-            && issuer_account != resolved_norm
-        {
-            decision = SessionResumeDecision {
-                effective_resume_token: None,
-                reseed_reason: Some(SessionReseedReason::AccountChanged),
-                use_structured_handoff: true,
-            };
-        } else if decision.effective_resume_token.is_none()
-            && crate::work_items::has_session_compaction_pending(d, &sid)
-        {
-            decision.use_structured_handoff = true;
-        }
-        let pending_compaction = (decision.reseed_reason
+        } = assess_session_reseed(
+            d,
+            &data_dir_owned,
+            &session,
+            Some(&tid),
+            resolved_account.as_deref(),
+        )?;
+        let mut pending_compaction = (decision.reseed_reason
             == Some(SessionReseedReason::ContextThresholdExceeded))
         .then_some(PendingAutoCompactionRecord {
-            owner: resolved.owner,
-            threshold_tokens: resolved.threshold_tokens,
+            reason: "threshold_exceeded",
+            owner: threshold_owner,
+            threshold_tokens,
             context_tokens: observed_compaction_tokens,
         });
-        Ok((decision, prev_last_context_tokens, pending_compaction))
+        let mut drop_baseline_tokens = decision
+            .effective_resume_token
+            .as_ref()
+            .and(previous_context_tokens);
+        if d.idle_compaction_explains_context_drop(sid, Some(&tid), previous_context_tokens)? {
+            drop_baseline_tokens = None;
+        }
+        if decision.reseed_reason.is_none()
+            && decision.effective_resume_token.is_some()
+            && let Some(record) =
+                evaluate_idle_compaction_record(d, &data_dir_owned, sid, &tid, known_window)
+        {
+            decision = SessionResumeDecision {
+                effective_resume_token: None,
+                reseed_reason: Some(SessionReseedReason::IdleCacheExpired),
+                use_structured_handoff: true,
+            };
+            pending_compaction = Some(record);
+            drop_baseline_tokens = None;
+        }
+        Ok((decision, drop_baseline_tokens, pending_compaction))
     })
     .await
 }
 
 async fn resolve_handoff_context_for_session(
     db: &Arc<DeskDb>,
-    state: &Arc<Batch3State>,
+    state: &Arc<SessionRuntimeState>,
     data_dir: &Path,
     session: &SessionRecord,
     turn_id: &str,
@@ -5809,7 +5250,7 @@ async fn load_session_handoff_context(
 
 async fn load_session_handoff_context_with_floor_and_runtime(
     db: &Arc<DeskDb>,
-    runtime: Option<(&Arc<Batch3State>, &Path)>,
+    runtime: Option<(&Arc<SessionRuntimeState>, &Path)>,
     session_id: &str,
     turn_id: &str,
     structured_reseed: bool,
@@ -6018,8 +5459,134 @@ impl SessionTurn<'_> {
                 downgraded: p.downgraded,
                 limit_scope: p.limit_scope,
                 attempted_models: p.attempted_models,
+                invocation_id: p.invocation_id,
+                parent_invocation_id: p.parent_invocation_id,
+                latency: p.latency,
             },
         )
+    }
+}
+
+const UNSET_LATENCY_MS: u64 = u64::MAX;
+
+fn elapsed_ms_since(start: std::time::Instant) -> u64 {
+    start.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+struct TurnFirstOutputRecorder {
+    origin: std::time::Instant,
+    first_output_ms: std::sync::atomic::AtomicU64,
+}
+
+impl TurnFirstOutputRecorder {
+    fn new(origin: std::time::Instant) -> Self {
+        Self {
+            origin,
+            first_output_ms: std::sync::atomic::AtomicU64::new(UNSET_LATENCY_MS),
+        }
+    }
+
+    fn record_if_has_output(&self, signal: CliProgressSignal) {
+        if signal.has_output {
+            let _ = self.first_output_ms.compare_exchange(
+                UNSET_LATENCY_MS,
+                elapsed_ms_since(self.origin),
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
+    fn get(&self) -> Option<u64> {
+        match self
+            .first_output_ms
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            UNSET_LATENCY_MS => None,
+            ms => Some(ms),
+        }
+    }
+}
+
+struct TurnStageTracker {
+    turn_started: std::time::Instant,
+    queue_wait_ms: Option<u64>,
+    prompt_assembly_started: std::time::Instant,
+    prompt_assembly_ms: Option<u64>,
+    workspace_wait_ms: Option<u64>,
+    spawn_started: Option<std::time::Instant>,
+    spawn_ms: Option<u64>,
+    execution_started: Option<std::time::Instant>,
+    execution_ms: Option<u64>,
+}
+
+impl TurnStageTracker {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            turn_started: now,
+            queue_wait_ms: None,
+            prompt_assembly_started: now,
+            prompt_assembly_ms: None,
+            workspace_wait_ms: None,
+            spawn_started: None,
+            spawn_ms: None,
+            execution_started: None,
+            execution_ms: None,
+        }
+    }
+
+    fn mark_queue_wait_done_with_enqueued_at(&mut self, enqueued_at_ms: Option<i64>, now_ms: i64) {
+        let waited_ms = match enqueued_at_ms {
+            Some(enqueued_ms) => now_ms.saturating_sub(enqueued_ms).max(0) as u64,
+            None => elapsed_ms_since(self.turn_started),
+        };
+        self.queue_wait_ms = Some(waited_ms);
+        self.prompt_assembly_started = std::time::Instant::now();
+    }
+
+    fn mark_prompt_assembled(&mut self) {
+        self.prompt_assembly_ms = Some(elapsed_ms_since(self.prompt_assembly_started));
+    }
+
+    fn record_workspace_wait(&mut self, started: std::time::Instant) {
+        self.workspace_wait_ms = Some(elapsed_ms_since(started));
+    }
+
+    fn mark_spawn_started(&mut self) {
+        self.spawn_started = Some(std::time::Instant::now());
+    }
+
+    fn mark_spawn_finished(&mut self) {
+        self.spawn_ms = self.spawn_started.map(elapsed_ms_since);
+    }
+
+    fn mark_execution_started(&mut self) -> std::time::Instant {
+        let now = std::time::Instant::now();
+        self.execution_started = Some(now);
+        now
+    }
+
+    fn mark_execution_finished(&mut self) {
+        self.execution_ms = self.execution_started.map(elapsed_ms_since);
+    }
+
+    fn snapshot(
+        &self,
+        first_output_ms: Option<u64>,
+    ) -> crate::account_failover::TurnLatencyBreakdown {
+        let total_ms = match self.queue_wait_ms {
+            Some(q) => q.saturating_add(elapsed_ms_since(self.prompt_assembly_started)),
+            None => elapsed_ms_since(self.turn_started),
+        };
+        crate::account_failover::TurnLatencyBreakdown {
+            queue_wait_ms: self.queue_wait_ms,
+            workspace_wait_ms: self.workspace_wait_ms,
+            prompt_assembly_ms: self.prompt_assembly_ms,
+            spawn_ms: self.spawn_ms,
+            first_output_ms,
+            execution_ms: self.execution_ms,
+            total_ms,
+        }
     }
 }
 
@@ -6034,13 +5601,13 @@ struct ModelTelemetryParams<'a> {
     downgraded: bool,
     limit_scope: Option<&'a crate::account_failover::RateLimitScope>,
     attempted_models: &'a [String],
+    invocation_id: Option<&'a str>,
+    parent_invocation_id: Option<&'a str>,
+    latency: Option<&'a crate::account_failover::TurnLatencyBreakdown>,
 }
 
-#[cfg(test)]
-pub(crate) fn capture_test_cli_stream(
-    provider: &str,
-    stdout: &str,
-) -> (ParsedCliOutput, Option<Value>) {
+#[cfg(any(test, feature = "test-support"))]
+pub fn capture_test_cli_stream(provider: &str, stdout: &str) -> (ParsedCliOutput, Option<Value>) {
     let sink = FileEvidenceSink::default();
     let dialect = SupportedProvider::from_id(provider).map(SupportedProvider::stream_dialect);
     let mut tracker = match dialect {
@@ -6075,6 +5642,9 @@ pub(crate) fn capture_test_cli_stream(
     };
     (parsed, files)
 }
+
+#[cfg(test)]
+mod idle_provider_tests;
 
 #[cfg(test)]
 mod file_stream_tests {
@@ -6350,7 +5920,7 @@ async fn fail_turn_and_notify(
         message,
         FailTurnNotifyExtra {
             resets_at,
-            limit_reset: crate::limit_resume::known_reset(resets_at, message),
+            limit_reset: crate::session_extensions::known_reset(resets_at, message),
             file_evidence,
             ..FailTurnNotifyExtra::default()
         },
@@ -6516,6 +6086,7 @@ async fn complete_turn_and_notify(
 
 async fn run_session_bot_handoff(
     runtime: &BotChatRuntime,
+    state: &Arc<SessionRuntimeState>,
     turn: &SessionTurn<'_>,
     bot: &Value,
     task: String,
@@ -6708,7 +6279,7 @@ async fn run_session_bot_handoff(
     .await
     .map_err(crate::bot_chat_runner::bot_db_error)?;
     if let Some((provider, account_id)) = &bot_login {
-        runtime.state.rebind_active_account_turn(
+        state.rebind_active_account_turn(
             provider,
             &turn.session.id,
             turn.turn_id,
@@ -6718,7 +6289,15 @@ async fn run_session_bot_handoff(
     let (text, files) = match bot_turn {
         Some(bot_turn) => {
             let file_sink = Arc::clone(&bot_turn.file_sink);
-            let text = Box::pin(execute_bot_turn(runtime, &bot_turn, Some(cancel))).await?;
+            let text = match Box::pin(execute_bot_turn(runtime, &bot_turn, Some(cancel))).await {
+                Ok(text) => text,
+                Err(error) if error.code == "invalid_session_cwd" => {
+                    let message =
+                        unlocated_folder_message(&runtime.db, turn.session, &cwd_str).await;
+                    return Err(CliTurnError::new(error.code, message));
+                }
+                Err(error) => return Err(error),
+            };
             let files = std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner()))
                 .finish(false);
             (text, files)
@@ -6743,6 +6322,7 @@ async fn run_session_bot_handoff(
 
 async fn route_session_bot_mention(
     runtime: &BotChatRuntime,
+    state: &Arc<SessionRuntimeState>,
     turn: &SessionTurn<'_>,
     provenance: crate::policy_shadow::TurnProvenance,
     cancel: &mut oneshot::Receiver<()>,
@@ -6753,11 +6333,11 @@ async fn route_session_bot_mention(
     let result = match run_db(&runtime.db, DeskDb::list_bots).await {
         Ok(bots) => {
             if let Some((bot, task)) = resolve_mentioned_bot(turn.prompt, &bots) {
-                run_session_bot_handoff(runtime, turn, bot, task, provenance, cancel).await
+                run_session_bot_handoff(runtime, state, turn, bot, task, provenance, cancel).await
             } else if mentions_estopped_bot(turn.prompt, &bots) {
                 Err(CliTurnError::new(
                     "estop_active",
-                    "Desk emergency stop is active",
+                    "Nara emergency stop is active",
                 ))
             } else {
                 return false;
@@ -6775,9 +6355,9 @@ async fn route_session_bot_mention(
         }
         Err(_) => crate::session_genui::SessionGenuiBlocks::default(),
     };
-    let session_lock = runtime.state.session_lock(&turn.session.id);
+    let session_lock = state.session_lock(&turn.session.id);
     let _session_guard = session_lock.lock().await;
-    if finish_active_turn_handle(&runtime.state, &turn.session.id, turn.turn_id, cancel) {
+    if finish_active_turn_handle(state, &turn.session.id, turn.turn_id, cancel) {
         return true;
     }
     match result {
@@ -6796,9 +6376,9 @@ async fn route_session_bot_mention(
             if committed && identity_matches {
                 let settings = read_settings_json(&runtime.data_dir);
                 crate::utility_model::spawn_post_turn_utility_jobs(
-                    crate::automation_engine::AutomationRuntime {
+                    crate::utility_model::PostTurnRuntime {
                         db: Arc::clone(&runtime.db),
-                        state: Arc::clone(&runtime.state),
+                        state: Arc::clone(state),
                         realtime: Arc::clone(&runtime.realtime),
                         data_dir: runtime.data_dir.clone(),
                     },
@@ -6829,7 +6409,7 @@ async fn route_session_bot_mention(
     }
     drain_next_queued_turn(
         &runtime.db,
-        &runtime.state,
+        state,
         &runtime.realtime,
         &runtime.data_dir,
         &turn.session.id,
@@ -6839,23 +6419,23 @@ async fn route_session_bot_mention(
 }
 
 #[derive(Clone)]
-pub(crate) struct UsagePersistenceTarget {
-    pub(crate) session_id: String,
-    pub(crate) turn_id: String,
-    pub(crate) thread_id: String,
-    pub(crate) project_id: Option<String>,
-    pub(crate) provider: String,
-    pub(crate) account_id: Option<String>,
-    pub(crate) auth_generation: Option<i64>,
-    pub(crate) model: Option<String>,
-    pub(crate) role: String,
-    pub(crate) source: String,
-    pub(crate) automation_id: Option<String>,
-    pub(crate) initiator_kind: UsageInitiatorKind,
-    pub(crate) codex_thread_id: Option<String>,
-    pub(crate) codex_is_resumed: bool,
-    pub(crate) prefix_sha256: Option<String>,
-    pub(crate) started_at: Option<i64>,
+pub struct UsagePersistenceTarget {
+    pub session_id: String,
+    pub turn_id: String,
+    pub thread_id: String,
+    pub project_id: Option<String>,
+    pub provider: String,
+    pub account_id: Option<String>,
+    pub auth_generation: Option<i64>,
+    pub model: Option<String>,
+    pub role: String,
+    pub source: String,
+    pub automation_id: Option<String>,
+    pub initiator_kind: UsageInitiatorKind,
+    pub codex_thread_id: Option<String>,
+    pub codex_is_resumed: bool,
+    pub prefix_sha256: Option<String>,
+    pub started_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -7015,7 +6595,7 @@ fn resolve_session_cost_and_next_state_on_conn(
     }
 }
 
-pub(crate) async fn persist_usage_snapshot(
+pub async fn persist_usage_snapshot(
     db: &Arc<DeskDb>,
     target: UsagePersistenceTarget,
     snapshot: Option<&CliUsageSnapshot>,
@@ -7389,7 +6969,7 @@ async fn emit_session_usage_updated(
 
 struct SessionTurnShadowArgs<'a> {
     db: &'a Arc<DeskDb>,
-    state: &'a Arc<Batch3State>,
+    state: &'a Arc<SessionRuntimeState>,
     data_dir: &'a Path,
     site: &'static str,
     session: &'a SessionRecord,
@@ -7479,7 +7059,7 @@ fn spawn_session_turn_shadow(args: SessionTurnShadowArgs<'_>) {
 
 struct GatedSessionAttemptCtx<'a> {
     db: &'a Arc<DeskDb>,
-    state: &'a Batch3State,
+    state: &'a SessionRuntimeState,
     realtime: &'a Arc<Batch4State>,
     data_dir: &'a Path,
     session_id: &'a str,
@@ -7497,10 +7077,11 @@ struct GatedSessionAttemptCtx<'a> {
     cancel_timeout: Duration,
     usage_sink: &'a UsageSnapshotSink,
     file_sink: &'a FileEvidenceSink,
-    activity_sink: &'a crate::providers::drivers::ActivityLabelSink,
+    pub activity_sink: &'a crate::providers::drivers::ActivityLabelSink,
     tool_approval_ctx: &'a Option<crate::tool_approvals::TurnToolApprovalContext>,
     trace: &'a InvocationTrace,
     material: Option<&'a TurnMaterial>,
+    first_output: Option<&'a TurnFirstOutputRecorder>,
 }
 
 enum GatedSessionAttemptOutcome {
@@ -7516,6 +7097,18 @@ async fn run_gated_session_turn_attempt(
     evidence_sink: &TurnExecutionEvidenceSink,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> GatedSessionAttemptOutcome {
+    if !crate::session_cli_process::ensure_session_cli_clear_before_turn(
+        ctx.db,
+        ctx.session_id,
+        ctx.turn_id,
+    )
+    .await
+    {
+        return GatedSessionAttemptOutcome::Finished(Box::new(Err(CliTurnError::new(
+            af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_CODE,
+            af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_MESSAGE,
+        ))));
+    }
     let host_mode = ctx.state.current_host_mode();
     let gate_data_dir = ctx.data_dir.to_path_buf();
     let gate_provider = ctx.provider_label.to_string();
@@ -7563,6 +7156,11 @@ async fn run_gated_session_turn_attempt(
                 &fresh_session,
                 gate_provenance,
             );
+        let account_ready = crate::policy_shadow::is_requested_account_ready_on_db(
+            d,
+            &gate_provider,
+            gate_account.as_deref(),
+        )?;
         Ok(crate::policy_shadow::enforce_provider_policy_with_stop(
             crate::policy_shadow::ProviderPolicyStopParams {
                 stop: af_protocol::policy::StopInput {
@@ -7580,7 +7178,7 @@ async fn run_gated_session_turn_attempt(
                 requested_provider: &gate_provider,
                 requested_model: gate_model.as_deref(),
                 requested_account: gate_account.as_deref(),
-                account_ready: true,
+                account_ready,
                 backup_accounts: Vec::new(),
                 write_targets,
                 autonomy: fresh_autonomy,
@@ -7619,6 +7217,7 @@ async fn run_gated_session_turn_attempt(
     let _provider_turn_guard = if !ctx.session_af_bound {
         match ctx
             .state
+            .env
             .provider_update
             .try_acquire_turn_guard_for_id(&enforced.resolved_model.provider)
         {
@@ -7668,13 +7267,19 @@ async fn run_gated_session_turn_attempt(
             ctx.turn_id,
             session_project_id,
         );
+    let tool_calls = LiveToolCalls::new(cli.cwd.clone(), known_secrets);
+    #[cfg(any(test, feature = "test-support"))]
+    let tool_calls = match ctx.state.running_output_interval() {
+        Some(interval) => tool_calls.with_running_output_interval(interval),
+        None => tool_calls,
+    };
     let (live_progress_tx, live_progress_handle, handled) = spawn_live_progress_consumer(
         Arc::clone(ctx.db),
         Arc::clone(ctx.realtime),
         ctx.session_id.to_string(),
         ctx.thread_id.to_string(),
         ctx.turn_id.to_string(),
-        LiveToolCalls::new(cli.cwd.clone(), known_secrets),
+        tool_calls,
         live_subagent_control,
     );
     let outcome = {
@@ -7691,8 +7296,16 @@ async fn run_gated_session_turn_attempt(
                 }),
                 subagent_control: subagent_control_rx,
                 chat_id: Some(ctx.session_id.to_string()),
+                cli_process_tracker: Some(crate::session_cli_process::tracker(
+                    Arc::clone(ctx.db),
+                    ctx.session_id.to_string(),
+                    ctx.turn_id.to_string(),
+                )),
             },
             |signal| {
+                if let Some(recorder) = ctx.first_output {
+                    recorder.record_if_has_output(signal);
+                }
                 let active_label = activity_for_progress.lock().ok().and_then(|g| g.clone());
                 emit_turn_progress(
                     ctx.realtime,
@@ -7763,6 +7376,7 @@ struct LiveProgressDrainReport {
     turn_closed_dropped_count: usize,
     db_error_count: usize,
     last_db_error: Option<String>,
+    loop_warning_count: usize,
     timed_out: bool,
 }
 
@@ -9201,6 +8815,7 @@ pub fn spawn_session_turn_with_provenance(
             turn_id: turn_id.clone(),
         };
         let trace = InvocationTrace::root();
+        let mut stage_timing = TurnStageTracker::new(std::time::Instant::now());
 
         if is_queued_recovery {
             let session_lock = state.session_lock(&session.id);
@@ -9209,6 +8824,36 @@ pub fn spawn_session_turn_with_provenance(
                 slot_guard.leave_to_next_turn();
                 return;
             }
+            if !crate::session_cli_process::ensure_session_cli_clear_before_turn(
+                &db,
+                &session.id,
+                &turn_id,
+            )
+            .await
+            {
+                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    spawn_cli_clear_drain_waiter(&db, &state, &realtime, &data_dir, &session.id);
+                }
+                return;
+            }
+            let (sid_q, tid_q) = (session.id.clone(), turn_id.clone());
+            let enqueued_at_ms = run_db(&db, move |d| {
+                d.with_conn(|conn| {
+                    let raw: Option<String> = conn
+                        .query_row(
+                            "SELECT started_at FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                            (&sid_q, &tid_q),
+                            |row| row.get(0),
+                        )
+                        .ok();
+                    Ok(raw
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+                        .map(|dt| dt.timestamp_millis()))
+                })
+            })
+            .await
+            .ok()
+            .flatten();
             let cc_decision = crate::completion_checks::before_auto_turn_start(
                 &db, &state, &realtime, &data_dir, &session, &turn_id, provenance,
             )
@@ -9250,6 +8895,10 @@ pub fn spawn_session_turn_with_provenance(
                 session = fresh;
             }
             sync_db_events_and_notify(&db, &realtime).await;
+            stage_timing.mark_queue_wait_done_with_enqueued_at(
+                enqueued_at_ms,
+                chrono::Utc::now().timestamp_millis(),
+            );
         }
 
         let turn = SessionTurn {
@@ -9266,6 +8915,32 @@ pub fn spawn_session_turn_with_provenance(
             return;
         }
 
+        if !is_queued_recovery
+            && !crate::session_cli_process::ensure_session_cli_clear_before_turn(
+                &db,
+                &session.id,
+                &turn_id,
+            )
+            .await
+        {
+            let session_lock = state.session_lock(&session.id);
+            let _session_guard = session_lock.lock().await;
+            if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                fail_turn_and_notify(
+                    &db,
+                    &realtime,
+                    &turn,
+                    af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_CODE,
+                    af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_MESSAGE,
+                    None,
+                    None,
+                )
+                .await;
+                spawn_cli_clear_drain_waiter(&db, &state, &realtime, &data_dir, &session.id);
+            }
+            return;
+        }
+
         if let Err(err) = parse_session_mode_and_lens_from_record(&session) {
             let session_lock = state.session_lock(&session.id);
             let _session_guard = session_lock.lock().await;
@@ -9279,13 +8954,14 @@ pub fn spawn_session_turn_with_provenance(
 
         let bot_runtime = BotChatRuntime {
             db: db.clone(),
-            state: state.clone(),
+            state: state.bot.clone(),
             realtime: realtime.clone(),
             data_dir: data_dir.clone(),
         };
         if !auto_turn_end.is_auto_turn()
             && Box::pin(route_session_bot_mention(
                 &bot_runtime,
+                &state,
                 &turn,
                 provenance,
                 &mut cancel_rx,
@@ -9352,6 +9028,16 @@ pub fn spawn_session_turn_with_provenance(
                     &policy_session,
                     provenance,
                 );
+            let requested_account = crate::policy_shadow::precheck_account(
+                d,
+                &policy_provider,
+                policy_session.account_id.as_deref(),
+            );
+            let account_ready = crate::policy_shadow::is_requested_account_ready_on_db(
+                d,
+                &policy_provider,
+                requested_account,
+            )?;
             let enforced = crate::policy_shadow::enforce_provider_policy_with_stop(
                 crate::policy_shadow::ProviderPolicyStopParams {
                     stop: af_protocol::policy::StopInput {
@@ -9368,12 +9054,8 @@ pub fn spawn_session_turn_with_provenance(
                     ),
                     requested_provider: &policy_provider,
                     requested_model: policy_session.model.as_deref(),
-                    requested_account: crate::policy_shadow::precheck_account(
-                        d,
-                        &policy_provider,
-                        policy_session.account_id.as_deref(),
-                    ),
-                    account_ready: true,
+                    requested_account,
+                    account_ready,
                     backup_accounts: Vec::new(),
                     write_targets,
                     autonomy: autonomy_input,
@@ -9451,7 +9133,7 @@ pub fn spawn_session_turn_with_provenance(
                 return;
             }
         };
-        if !session.is_af_bound() && state.provider_update.is_provider_updating(provider) {
+        if !session.is_af_bound() && state.env.provider_update.is_provider_updating(provider) {
             let session_lock = state.session_lock(&session.id);
             let _session_guard = session_lock.lock().await;
             if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
@@ -9531,7 +9213,7 @@ pub fn spawn_session_turn_with_provenance(
                 return;
             }
         };
-        crate::routes_batch3::derived_sessions::ensure_baseline_git_checkpoint(
+        crate::turn_git_checkpoint::ensure_baseline_git_checkpoint(
             &db,
             &realtime,
             &session,
@@ -9550,35 +9232,38 @@ pub fn spawn_session_turn_with_provenance(
             Path::new(&preferred_cwd),
             completion_check_start_fp.as_ref(),
         );
-        let cli = match ProviderCli::resolve(&state, provider, &data_dir, Path::new(&preferred_cwd))
-        {
+        let cli = match ProviderCli::resolve(
+            &state.env,
+            provider,
+            &data_dir,
+            Path::new(&preferred_cwd),
+        ) {
             Ok(cli) => {
                 cli.with_project_ci_env(&db, session.project_id.as_deref())
                     .await
             }
             Err(error) => {
+                let message = if error.code == "invalid_session_cwd" {
+                    unlocated_folder_message(&db, &session, &preferred_cwd)
+                        .await
+                        .to_string()
+                } else {
+                    error.message
+                };
                 let session_lock = state.session_lock(&session.id);
                 let _session_guard = session_lock.lock().await;
                 if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    fail_turn_and_notify(
-                        &db,
-                        &realtime,
-                        &turn,
-                        error.code,
-                        &error.message,
-                        None,
-                        None,
-                    )
-                    .await;
+                    fail_turn_and_notify(&db, &realtime, &turn, error.code, &message, None, None)
+                        .await;
                     drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                 }
                 return;
             }
         };
 
-        let (account_env, account_env_remove, mut resolved_account_id, mut turn_auth_generation) =
+        let (account_env, account_env_remove, mut resolved_account_id, turn_auth_generation) =
             match resolve_session_account_isolation_for_state_with_generation(
-                &state,
+                &state.env,
                 &db,
                 &data_dir,
                 provider.id(),
@@ -9632,7 +9317,7 @@ pub fn spawn_session_turn_with_provenance(
             1
         };
 
-        let (mut resume_decision, prev_last_context_tokens, pending_compaction) =
+        let (mut resume_decision, mut prev_last_context_tokens, mut pending_compaction) =
             match resolve_session_resume_decision(
                 &db,
                 &data_dir,
@@ -9701,11 +9386,15 @@ pub fn spawn_session_turn_with_provenance(
         };
         let has_one_shot_quotes = initial_quote_block.is_some();
         if has_one_shot_quotes {
+            if resume_decision.reseed_reason == Some(SessionReseedReason::IdleCacheExpired) {
+                pending_compaction = None;
+            }
             resume_decision = SessionResumeDecision {
                 effective_resume_token: None,
                 reseed_reason: Some(SessionReseedReason::OneShotQuoteIsolation),
                 use_structured_handoff: true,
             };
+            prev_last_context_tokens = None;
         }
         if resume_decision.reseed_reason.is_some() {
             let sid_clear = session.id.clone();
@@ -9716,7 +9405,7 @@ pub fn spawn_session_turn_with_provenance(
                     let _ = d.record_session_compaction_event(
                         &sid_clear,
                         false,
-                        "threshold_exceeded",
+                        rec.reason,
                         rec.owner,
                         rec.threshold_tokens,
                         rec.context_tokens,
@@ -9873,7 +9562,7 @@ pub fn spawn_session_turn_with_provenance(
                 if let Some(acc) = maybe_acc
                     && acc.get("authMode").and_then(Value::as_str) != Some("api_key")
                 {
-                    let probe_env = claude_preflight_probe_env(&state, &data_dir);
+                    let probe_env = claude_preflight_probe_env(&state.env, &data_dir);
                     let preflight_res = tokio::select! {
                         _ = &mut cancel_rx => {
                             release_active_turn_slot(&state, &session.id, &turn_id);
@@ -9971,7 +9660,20 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
-        let pm_read_budget = crate::orchestration::pm_mcp::SharedReadBudget::default_turn();
+        let inline_reports_capability_enabled =
+            crate::capability::inline_reports_state(&crate::capability::ProbeCtx::default())
+                == crate::capability::State::Available;
+        let mut session_inline_report_mcp = maybe_prepare_inline_report_mcp_for_turn(
+            &data_dir,
+            provider,
+            &session,
+            permission,
+            session_autonomy_input.attended,
+            auto_turn_end.is_auto_turn(),
+            inline_reports_capability_enabled,
+        )
+        .await;
+        let pm_read_budget = crate::role_turn_types::SharedReadBudget::default_turn();
         let mut session_readonly_mcp = if is_pm_or_orchestrator_role(&session.role) {
             crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_role_session(
                 Arc::clone(&db),
@@ -9992,32 +9694,30 @@ pub fn spawn_session_turn_with_provenance(
             None
         };
         let pm_turn_mcp = if session_readonly_mcp.is_some() {
-            crate::orchestration::pm_runtime::start_pm_turn_mcp(
-                &db,
-                &state,
-                &realtime,
-                &data_dir,
-                crate::orchestration::pm_runtime::PmTurnSpec {
-                    session: &session,
-                    turn_wake: turn_wake.as_ref(),
-                    provider,
-                    read_budget: pm_read_budget.clone(),
-                },
-            )
-            .await
+            state
+                .start_pm_turn(
+                    &db,
+                    &realtime,
+                    &data_dir,
+                    crate::role_turn_types::PmTurnSpec {
+                        session: &session,
+                        turn_wake: turn_wake.as_ref(),
+                        provider,
+                        read_budget: pm_read_budget.clone(),
+                    },
+                )
+                .await
         } else {
             None
         };
-        let pm_swarm_attachment = pm_turn_mcp
-            .as_ref()
-            .map(crate::orchestration::pm_runtime::PmTurnMcp::attachment);
+        let pm_swarm_attachment = pm_turn_mcp.as_ref().map(|turn| turn.pm_swarm_attachment());
         if let Some(active) = session_readonly_mcp.as_mut() {
             active.attachment.pm_swarm = pm_swarm_attachment.clone();
         }
-        let role_extras = crate::orchestration::pm_runtime::RoleTurnExtras {
+        let role_extras = crate::role_turn_types::RoleTurnExtras {
             pm_swarm: pm_swarm_attachment,
             read_budget: is_pm_or_orchestrator_role(&session.role).then_some(pm_read_budget),
-            role_scope: crate::orchestration::pm_runtime::RoleScopeExec::for_session(
+            role_scope: crate::turn_wake::RoleScopeExec::for_session(
                 cfg!(target_os = "linux"),
                 &data_dir,
                 &session.role,
@@ -10097,8 +9797,10 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
-        let mut turn_started_at_ms = chrono::Utc::now().timestamp_millis();
+        stage_timing.mark_prompt_assembled();
+        let turn_started_at_ms = chrono::Utc::now().timestamp_millis();
         let _write_lease = if permission.is_workspace_writable() {
+            let workspace_wait_started = std::time::Instant::now();
             let lease_outcome =
                 crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
                     &cli.cwd,
@@ -10118,7 +9820,10 @@ pub fn spawn_session_turn_with_provenance(
                 )
                 .await;
             match lease_outcome {
-                crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => Some(lease),
+                crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => {
+                    stage_timing.record_workspace_wait(workspace_wait_started);
+                    Some(lease)
+                }
                 crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
                     if let Some(active_mcp) = session_work_items_mcp {
                         active_mcp.close().await;
@@ -10162,6 +9867,7 @@ pub fn spawn_session_turn_with_provenance(
             }
         })
         .await;
+        stage_timing.mark_spawn_started();
         let launch_session_turn = |launch_prompt: &str| {
             provider.try_launch_in(
                 Some(&data_dir),
@@ -10183,6 +9889,9 @@ pub fn spawn_session_turn_with_provenance(
                         .as_ref()
                         .map(|active| active.attachment.clone()),
                     lsp_bridge_mcp: session_lsp_bridge_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
+                    inline_report_mcp: session_inline_report_mcp
                         .as_ref()
                         .map(|active| active.attachment.clone()),
                     skill_mcp: session_skill_mcp
@@ -10267,6 +9976,7 @@ pub fn spawn_session_turn_with_provenance(
             Some(decision) => decision.apply(launched_transport),
             None => (launched_transport, None),
         };
+        stage_timing.mark_spawn_finished();
 
         if cancel_rx.try_recv().is_ok() {
             if let Some(active_mcp) = session_work_items_mcp {
@@ -10304,6 +10014,8 @@ pub fn spawn_session_turn_with_provenance(
                 cwd: Some(cli.cwd.clone()),
                 execution_cwd: None,
             });
+        let first_output_recorder =
+            TurnFirstOutputRecorder::new(stage_timing.mark_execution_started());
         let attempt_ctx = GatedSessionAttemptCtx {
             db: &db,
             state: &state,
@@ -10328,6 +10040,7 @@ pub fn spawn_session_turn_with_provenance(
             tool_approval_ctx: &tool_approval_ctx,
             trace: &trace,
             material: turn_material.as_ref(),
+            first_output: Some(&first_output_recorder),
         };
         let mut policy_stop_reason: Option<crate::policy_shadow::StopEnforceError> = None;
         let mut maybe_outcome = {
@@ -10381,47 +10094,111 @@ pub fn spawn_session_turn_with_provenance(
                 None => None,
             };
             if let Some(fallback_transport) = retry_transport {
-                spawn_session_turn_shadow(SessionTurnShadowArgs {
-                    db: &db,
-                    state: &state,
-                    data_dir: &data_dir,
-                    site: "session_turn_claude_auto_fallback",
-                    session: &session,
-                    autonomy_input: session_autonomy_input,
-                    enforced_autonomy,
-                    enforced_ask,
-                    permission,
-                    requested_provider: provider.id(),
-                    requested_model: effective_session_model.as_deref(),
-                    requested_account: resolved_account_id.as_deref(),
-                    account_ready: true,
-                    backup_accounts: Vec::new(),
-                    actual_provider: provider.id(),
-                    actual_model: model_executed.as_deref(),
-                    actual_account: resolved_account_id.as_deref(),
-                    cwd: Some(cli.cwd.as_path()),
-                    will_start: true,
-                    deny_reason: None,
-                });
-                reset_retry_sinks(&evidence_sink, &usage_sink, &file_sink, &activity_sink);
-                let (fallback_fut_cli, fallback_fut_transport) =
-                    role_extras.exec_target(&cli, &fallback_transport);
-                maybe_outcome = match run_gated_session_turn_attempt(
-                    &attempt_ctx,
-                    &fallback_fut_cli,
-                    &fallback_fut_transport,
-                    &evidence_sink,
-                    &mut cancel_rx,
-                )
-                .await
-                {
-                    GatedSessionAttemptOutcome::Finished(result) => Some(*result),
-                    GatedSessionAttemptOutcome::Cancelled => None,
-                    GatedSessionAttemptOutcome::PolicyDenied(reason) => {
-                        policy_stop_reason = Some(reason);
-                        None
-                    }
-                };
+                let had_inline_report_mcp = session_inline_report_mcp.is_some();
+                if let Some(active) = session_inline_report_mcp.take() {
+                    active.discard();
+                }
+                if had_inline_report_mcp {
+                    session_inline_report_mcp = maybe_prepare_inline_report_mcp_for_turn(
+                        &data_dir,
+                        provider,
+                        &session,
+                        permission,
+                        session_autonomy_input.attended,
+                        auto_turn_end.is_auto_turn(),
+                        inline_reports_capability_enabled,
+                    )
+                    .await;
+                }
+                let maybe_fallback_transport = rebuild_claude_auto_fallback_transport(
+                    had_inline_report_mcp,
+                    fallback_transport,
+                    session_inline_report_mcp.as_ref(),
+                    &trace,
+                    |inline_report_mcp| {
+                        provider
+                            .try_launch_in(
+                                Some(&data_dir),
+                                &TurnRequest {
+                                    prompt: &effective_prompt,
+                                    resume_token: session.resume_token.as_deref(),
+                                    model: effective_session_model.as_deref(),
+                                    effort: session.effort.as_deref(),
+                                    instructions: &instructions,
+                                    handoff_context: handoff_context.as_deref(),
+                                    permission,
+                                    isolation: IsolationScope::Session,
+                                    account_env: &runtime_account_env,
+                                    routing: None,
+                                    readonly_mcp: session_readonly_mcp
+                                        .as_ref()
+                                        .map(|active| active.attachment.clone()),
+                                    session_work_items_mcp: session_work_items_mcp
+                                        .as_ref()
+                                        .map(|active| active.attachment.clone()),
+                                    lsp_bridge_mcp: session_lsp_bridge_mcp
+                                        .as_ref()
+                                        .map(|active| active.attachment.clone()),
+                                    inline_report_mcp,
+                                    skill_mcp: session_skill_mcp
+                                        .as_ref()
+                                        .map(|active| active.attachment.clone()),
+                                    external_mcp: session_external_mcp
+                                        .as_ref()
+                                        .map(|active| active.attachment.clone()),
+                                    attachments: &attachments,
+                                    extra_readable_dirs: &extra_readable_dirs,
+                                    cwd: Some(cli.cwd.as_path()),
+                                },
+                            )
+                            .ok()
+                    },
+                );
+                if let Some(fallback_transport) = maybe_fallback_transport {
+                    spawn_session_turn_shadow(SessionTurnShadowArgs {
+                        db: &db,
+                        state: &state,
+                        data_dir: &data_dir,
+                        site: "session_turn_claude_auto_fallback",
+                        session: &session,
+                        autonomy_input: session_autonomy_input,
+                        enforced_autonomy,
+                        enforced_ask,
+                        permission,
+                        requested_provider: provider.id(),
+                        requested_model: effective_session_model.as_deref(),
+                        requested_account: resolved_account_id.as_deref(),
+                        account_ready: true,
+                        backup_accounts: Vec::new(),
+                        actual_provider: provider.id(),
+                        actual_model: model_executed.as_deref(),
+                        actual_account: resolved_account_id.as_deref(),
+                        cwd: Some(cli.cwd.as_path()),
+                        will_start: true,
+                        deny_reason: None,
+                    });
+                    reset_retry_sinks(&evidence_sink, &usage_sink, &file_sink, &activity_sink);
+                    let (fallback_fut_cli, fallback_fut_transport) =
+                        role_extras.exec_target(&cli, &fallback_transport);
+                    maybe_outcome = match run_gated_session_turn_attempt(
+                        &attempt_ctx,
+                        &fallback_fut_cli,
+                        &fallback_fut_transport,
+                        &evidence_sink,
+                        &mut cancel_rx,
+                    )
+                    .await
+                    {
+                        GatedSessionAttemptOutcome::Finished(result) => Some(*result),
+                        GatedSessionAttemptOutcome::Cancelled => None,
+                        GatedSessionAttemptOutcome::PolicyDenied(reason) => {
+                            policy_stop_reason = Some(reason);
+                            None
+                        }
+                    };
+                } else if let Some(active) = session_inline_report_mcp.take() {
+                    active.discard();
+                }
             }
         }
         let mut stale_resume_cleared = false;
@@ -10484,6 +10261,7 @@ pub fn spawn_session_turn_with_provenance(
                     sync_db_events_and_notify(&db, &realtime).await;
                 }
                 stale_resume_cleared = true;
+                prev_last_context_tokens = None;
                 let mut reseed_session = session.clone();
                 reseed_session.resume_token = None;
                 let reseed_prepared = prepare_session_turn_context_for_permission(
@@ -10585,6 +10363,19 @@ pub fn spawn_session_turn_with_provenance(
                         will_start: true,
                         deny_reason: None,
                     });
+                    if let Some(active) = session_inline_report_mcp.take() {
+                        active.discard();
+                    }
+                    session_inline_report_mcp = maybe_prepare_inline_report_mcp_for_turn(
+                        &data_dir,
+                        provider,
+                        &reseed_session,
+                        permission,
+                        session_autonomy_input.attended,
+                        auto_turn_end.is_auto_turn(),
+                        inline_reports_capability_enabled,
+                    )
+                    .await;
                     if let Ok(reseed_base) = provider.try_launch_in(
                         Some(&data_dir),
                         &TurnRequest {
@@ -10605,6 +10396,9 @@ pub fn spawn_session_turn_with_provenance(
                                 .as_ref()
                                 .map(|active| active.attachment.clone()),
                             lsp_bridge_mcp: session_lsp_bridge_mcp
+                                .as_ref()
+                                .map(|active| active.attachment.clone()),
+                            inline_report_mcp: session_inline_report_mcp
                                 .as_ref()
                                 .map(|active| active.attachment.clone()),
                             skill_mcp: session_skill_mcp
@@ -10663,11 +10457,11 @@ pub fn spawn_session_turn_with_provenance(
                 let Some(Err(ref err)) = maybe_outcome else {
                     break;
                 };
-                let retry_zero_side_effects = evidence_sink
+                let should_retry = evidence_sink
                     .lock()
                     .ok()
-                    .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0);
-                if !retry_zero_side_effects || !is_transient_retryable_turn_error(err) {
+                    .is_some_and(|ev| should_auto_retry_transient_turn_error(&ev, err));
+                if !should_retry {
                     break;
                 }
                 let sleep_cancelled = tokio::select! {
@@ -10720,6 +10514,19 @@ pub fn spawn_session_turn_with_provenance(
                     will_start: true,
                     deny_reason: None,
                 });
+                if let Some(active) = session_inline_report_mcp.take() {
+                    active.discard();
+                }
+                session_inline_report_mcp = maybe_prepare_inline_report_mcp_for_turn(
+                    &data_dir,
+                    provider,
+                    &session,
+                    permission,
+                    session_autonomy_input.attended,
+                    auto_turn_end.is_auto_turn(),
+                    inline_reports_capability_enabled,
+                )
+                .await;
                 let Ok(retry_base) = provider.try_launch_in(
                     Some(&data_dir),
                     &TurnRequest {
@@ -10742,6 +10549,9 @@ pub fn spawn_session_turn_with_provenance(
                             .as_ref()
                             .map(|active| active.attachment.clone()),
                         lsp_bridge_mcp: session_lsp_bridge_mcp
+                            .as_ref()
+                            .map(|active| active.attachment.clone()),
+                        inline_report_mcp: session_inline_report_mcp
                             .as_ref()
                             .map(|active| active.attachment.clone()),
                         skill_mcp: session_skill_mcp
@@ -10784,7 +10594,18 @@ pub fn spawn_session_turn_with_provenance(
         }
         drop(session_external_mcp);
         drop(session_lsp_bridge_mcp);
-        let mut files =
+        let mut staged_inline_report = match &maybe_outcome {
+            Some(Ok(_)) => session_inline_report_mcp
+                .take()
+                .and_then(crate::inline_report_mcp::ActiveInlineReportMcp::commit),
+            _ => {
+                if let Some(active) = session_inline_report_mcp.take() {
+                    active.discard();
+                }
+                None
+            }
+        };
+        let files =
             std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner())).finish(false);
         let Some(mut outcome) = maybe_outcome else {
             drop(slot_guard);
@@ -10854,7 +10675,7 @@ pub fn spawn_session_turn_with_provenance(
             crate::account_failover::FailoverEndpointMeta,
             Option<String>,
         )> = None;
-        let mut model_downgrade_clear_stale_resume = false;
+        let model_downgrade_clear_stale_resume = false;
         let mut limit_failover_terminal: Option<(
             LimitReachedFailoverMeta,
             Option<String>,
@@ -10897,77 +10718,11 @@ pub fn spawn_session_turn_with_provenance(
             );
             let fo_ctx = SessionFailoverContext {
                 db: &db,
-                state: &state,
-                realtime: &realtime,
                 data_dir: &data_dir,
                 provider,
-                cli: &cli,
-                role_extras: &role_extras,
-                preferred_cwd: &preferred_cwd,
-                thread_id: &thread_id,
-                turn_id: &turn_id,
-                prompt: &prompt,
-                attachments: &attachments,
-                extra_readable_dirs: &extra_readable_dirs,
-                trace: &trace,
-                autonomy_input: session_autonomy_input,
-                heartbeat_interval,
-                cancel_timeout,
-                effective_model: model_executed.as_deref(),
                 first_limit_scope: &first_limit_scope,
                 first_zero_side_effects,
-                public_project_id: &public_project_id_slot,
                 initial_auth_generation: turn_auth_generation,
-            };
-            let cancel_failover_turn = |cancelled_files: Option<Value>, sess: &SessionRecord| {
-                let (s_id, t_id, th_id) = (sess.id.clone(), turn_id.clone(), thread_id.clone());
-                let (pr, att, inv) = (
-                    prompt.clone(),
-                    attachments.clone(),
-                    trace.invocation_id.clone(),
-                );
-                let (db_c, st_c, rt_c, sess_c) = (
-                    Arc::clone(&db),
-                    Arc::clone(&state),
-                    Arc::clone(&realtime),
-                    sess.clone(),
-                );
-                async move {
-                    release_active_turn_slot(&st_c, &s_id, &t_id);
-                    let cancelled_turn = SessionTurn {
-                        session: &sess_c,
-                        thread_id: &th_id,
-                        turn_id: &t_id,
-                        prompt: &pr,
-                        attachments: &att,
-                        invocation_id: &inv,
-                        emit_native_provider_limit: true,
-                    };
-                    let lock = st_c.session_lock(&s_id);
-                    let _guard = lock.lock().await;
-                    persist_interrupted_files(&db_c, &rt_c, &cancelled_turn, cancelled_files).await;
-                }
-            };
-            let mut apply_switched = |switched: SwitchedSessionFailover| {
-                files = switched.files;
-                limit_usage_persisted = false;
-                anchor_floor_position = switched.handoff_floor_position;
-                anchor_seen_turn_ids = vec![turn_id.clone()];
-                prefix_sha256 =
-                    compute_static_prefix_sha256(switched.prepared.instructions.as_deref());
-                token_saver_delivery = switched.prepared.token_saver_delivery;
-                response_style_delivery = switched.prepared.response_style_delivery;
-                core_instructions_delivery = switched.prepared.core_instructions_delivery;
-                loaded_receipt = switched.prepared.loaded_receipt;
-                persist_loaded_receipt = switched.prepared.persist_loaded_receipt;
-                work_items_delivery = switched.work_items_delivery;
-                evidence_sink = switched.evidence_sink;
-                turn_started_at_ms = switched.started_ms;
-                turn_auth_generation = switched.auth_generation;
-                (
-                    Ok(switched.output),
-                    (switched.origin, switched.origin_reset),
-                )
             };
             if selection_pinned {
                 let (sid, prov, acct, rst, sc) = (
@@ -10991,106 +10746,55 @@ pub fn spawn_session_turn_with_provenance(
                 })
                 .await;
             } else {
-                match run_session_account_failover(
+                let SessionFailoverResult::TerminalLimit {
+                    last_err,
+                    mut meta,
+                    message_override,
+                    reset_override,
+                    last_scope,
+                    last_zero_side_effects,
+                } = run_session_account_failover(
                     fo_ctx,
                     &mut session,
                     &mut resolved_account_id,
                     first_reset.as_deref(),
                     &mut cancel_rx,
                 )
-                .await
-                {
-                    SessionFailoverResult::Cancelled(backup_files) => {
-                        drop(slot_guard);
-                        cancel_failover_turn(backup_files.or(files), &session).await;
-                        return;
-                    }
-                    SessionFailoverResult::SwitchedSucceeded(switched) => {
-                        let (sw_out, sw_orig) = apply_switched(*switched);
-                        outcome = sw_out;
-                        failover_origin = Some(sw_orig);
-                    }
-                    SessionFailoverResult::TerminalLimit {
-                        last_err,
-                        mut meta,
-                        message_override,
-                        reset_override,
-                        last_scope,
-                        last_zero_side_effects,
-                    } => {
-                        if let Some(err) = last_err {
-                            outcome = Err(err);
-                        }
-                        match run_session_model_downgrade(
-                            fo_ctx,
-                            &session,
-                            resolved_account_id.as_deref(),
-                            (last_scope, last_zero_side_effects, reset_override.clone()),
-                            &mut attempted_models,
-                            &mut cancel_rx,
-                        )
-                        .await
-                        {
-                            SessionModelDowngradeResult::Cancelled(dg_files) => {
-                                drop(slot_guard);
-                                cancel_failover_turn(dg_files.or(files), &session).await;
-                                return;
-                            }
-                            SessionModelDowngradeResult::DowngradedSucceeded(
-                                switched,
-                                exec_model,
-                                reseeded,
-                            ) => {
-                                model_executed = Some(exec_model);
-                                model_downgrade_clear_stale_resume = reseeded;
-                                limit_failover_terminal = None;
-                                let (sw_out, sw_orig) = apply_switched(*switched);
-                                outcome = sw_out;
-                                model_downgrade_origin = Some(sw_orig);
-                            }
-                            SessionModelDowngradeResult::TerminalLimit {
-                                last_err: dg_last_err,
-                                all_fallback_models_limited,
-                                reset_override: dg_reset_override,
-                                final_scope,
-                                last_executed_model,
-                            } => {
-                                model_executed = last_executed_model.or(model_executed);
-                                if let Some(err) = dg_last_err {
-                                    outcome = Err(err);
-                                }
-                                meta.all_fallback_models_limited = all_fallback_models_limited;
-                                meta.limit_scope = Some(final_scope.as_telemetry_str().to_string());
-                                terminal_limit_scope = Some(final_scope);
-                                limit_failover_terminal = Some((
-                                    *meta,
-                                    message_override,
-                                    dg_reset_override.or(reset_override),
-                                ));
-                            }
-                            SessionModelDowngradeResult::TerminalOtherError {
-                                err,
-                                files: dg_files,
-                                last_executed_model,
-                            } => {
-                                model_executed = last_executed_model.or(model_executed);
-                                outcome = Err(err);
-                                files = dg_files;
-                                limit_usage_persisted = false;
-                            }
-                        }
-                    }
-                    SessionFailoverResult::TerminalOtherError {
-                        err,
-                        files: backup_files,
-                    } => {
-                        outcome = Err(err);
-                        files = backup_files;
-                        limit_usage_persisted = false;
-                    }
+                .await;
+                if let Some(err) = last_err {
+                    outcome = Err(err);
                 }
+                let SessionModelDowngradeResult::TerminalLimit {
+                    last_err: dg_last_err,
+                    all_fallback_models_limited,
+                    reset_override: dg_reset_override,
+                    final_scope,
+                    last_executed_model,
+                } = run_session_model_downgrade(
+                    fo_ctx,
+                    &session,
+                    resolved_account_id.as_deref(),
+                    (last_scope, last_zero_side_effects, reset_override.clone()),
+                    &mut attempted_models,
+                    &mut cancel_rx,
+                )
+                .await;
+                model_executed = last_executed_model.or(model_executed);
+                if let Some(err) = dg_last_err {
+                    outcome = Err(err);
+                }
+                meta.all_fallback_models_limited = all_fallback_models_limited;
+                meta.limit_scope = Some(final_scope.as_telemetry_str().to_string());
+                terminal_limit_scope = Some(final_scope);
+                limit_failover_terminal = Some((
+                    *meta,
+                    message_override,
+                    dg_reset_override.or(reset_override),
+                ));
             }
         }
+        stage_timing.mark_execution_finished();
+        let turn_latency = stage_timing.snapshot(first_output_recorder.get());
         let turn = SessionTurn {
             session: &session,
             thread_id: &thread_id,
@@ -11278,7 +10982,13 @@ pub fn spawn_session_turn_with_provenance(
                     instruction_receipts::invalidate_session_turn_context(&session.id);
                     reset_session_skill_receipts_async(&data_dir, &session.id, reason).await;
                 }
-                if output.machine_fallback || output.parsed.text.trim().is_empty() {
+                let (final_text, final_genui_blocks) = resolve_turn_output_with_inline_report(
+                    output.machine_fallback,
+                    output.parsed.text,
+                    genui_blocks,
+                    staged_inline_report.take(),
+                );
+                if output.machine_fallback || final_text.trim().is_empty() {
                     if has_one_shot_quotes {
                         let sid_clear = session.id.clone();
                         let _ = run_db(&db, move |d| {
@@ -11333,6 +11043,9 @@ pub fn spawn_session_turn_with_provenance(
                         downgraded: model_downgrade_origin.is_some(),
                         limit_scope: None,
                         attempted_models: &attempted_models,
+                        invocation_id: Some(&trace.invocation_id),
+                        parent_invocation_id: trace.parent_invocation_id.as_deref(),
+                        latency: Some(&turn_latency),
                     });
                     let sid_empty = session.id.clone();
                     let _ = run_db(&db, move |d| {
@@ -11390,21 +11103,21 @@ pub fn spawn_session_turn_with_provenance(
                         )
                         .await;
                     } else {
-                        let reply_preview: String = output.parsed.text.chars().take(512).collect();
+                        let reply_preview: String = final_text.chars().take(512).collect();
                         let (committed, identity_matches) = complete_turn_and_notify(
                             &db,
                             &realtime,
                             &turn,
-                            output.parsed.text,
+                            final_text,
                             persisted_resume_token,
                             files,
-                            genui_blocks,
+                            final_genui_blocks,
                         )
                         .await;
                         if committed && identity_matches {
                             let utility_settings = read_settings_json(&data_dir);
                             crate::utility_model::spawn_post_turn_utility_jobs(
-                                crate::automation_engine::AutomationRuntime {
+                                crate::utility_model::PostTurnRuntime {
                                     db: Arc::clone(&db),
                                     state: Arc::clone(&state),
                                     realtime: Arc::clone(&realtime),
@@ -11423,14 +11136,14 @@ pub fn spawn_session_turn_with_provenance(
                                 session.project_id.clone(),
                                 session.worktree_path.clone(),
                             );
-                            crate::routes_batch3::derived_sessions::capture_git_checkpoint_for_turn(
-                            &db,
-                            &realtime,
-                            &session,
-                            Path::new(&preferred_cwd),
-                            Some(&turn_id),
-                        )
-                        .await;
+                            crate::turn_git_checkpoint::capture_git_checkpoint_for_turn(
+                                &db,
+                                &realtime,
+                                &session,
+                                Path::new(&preferred_cwd),
+                                Some(&turn_id),
+                            )
+                            .await;
                             crate::completion_checks::on_turn_completed(
                                 crate::completion_checks::TurnCompletedContext {
                                     db: &db,
@@ -11470,6 +11183,9 @@ pub fn spawn_session_turn_with_provenance(
                                 downgraded,
                                 limit_scope: None,
                                 attempted_models: &attempted_models,
+                                invocation_id: Some(&trace.invocation_id),
+                                parent_invocation_id: trace.parent_invocation_id.as_deref(),
+                                latency: Some(&turn_latency),
                             });
                             let _ = run_db(&db, move |d| {
                                 use crate::account_failover::*;
@@ -11623,8 +11339,10 @@ pub fn spawn_session_turn_with_provenance(
                     fallback.as_ref(),
                 )
                 .await;
-                let limit_reset =
-                    crate::limit_resume::known_reset(error.resets_at.as_deref(), &error.message);
+                let limit_reset = crate::session_extensions::known_reset(
+                    error.resets_at.as_deref(),
+                    &error.message,
+                );
                 let (final_error_code, final_error_message) =
                     if provider == SupportedProvider::Codex {
                         let rec = crate::providers::codex_auth::reconcile_codex_turn_error(
@@ -11640,9 +11358,7 @@ pub fn spawn_session_turn_with_provenance(
                                 rec.updated_snapshot.as_ref(),
                             )
                         {
-                            crate::routes_batch2::providers_secrets::persist_probe_entry(
-                                &data_dir, acct_id, snap,
-                            );
+                            crate::account_selection::persist_probe_entry(&data_dir, acct_id, snap);
                         }
                         (rec.code, rec.message)
                     } else {
@@ -11726,6 +11442,9 @@ pub fn spawn_session_turn_with_provenance(
                     downgraded: attempted_models.len() > 1 && model_executed != model_requested,
                     limit_scope: terminal_limit_scope.as_ref(),
                     attempted_models: &attempted_models,
+                    invocation_id: Some(&trace.invocation_id),
+                    parent_invocation_id: trace.parent_invocation_id.as_deref(),
+                    latency: Some(&turn_latency),
                 });
                 let _ = run_db(&db, move |d| {
                     d.append_event(Some(&sid_err), "provider.model_telemetry", &telemetry)?;
@@ -11739,8 +11458,8 @@ pub fn spawn_session_turn_with_provenance(
     });
 }
 
-pub(crate) fn resolve_session_auto_retry_delays_override(
-    state: &Batch3State,
+pub fn resolve_session_auto_retry_delays_override(
+    state: &SessionRuntimeState,
 ) -> Option<Vec<Duration>> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(delays) = state
@@ -11755,7 +11474,7 @@ pub(crate) fn resolve_session_auto_retry_delays_override(
     None
 }
 
-fn resolve_session_auto_retry_delays(state: &Batch3State) -> Vec<Duration> {
+fn resolve_session_auto_retry_delays(state: &SessionRuntimeState) -> Vec<Duration> {
     resolve_session_auto_retry_delays_override(state).unwrap_or_else(|| {
         vec![
             Duration::from_secs(20),
@@ -11780,6 +11499,13 @@ pub(crate) fn should_retry_session_not_found(
         && !cancelled
         && !estop_active
         && attempt == 0
+}
+
+fn should_auto_retry_transient_turn_error(
+    evidence: &TurnExecutionEvidence,
+    err: &CliTurnError,
+) -> bool {
+    evidence.is_side_effect_free() && is_transient_retryable_turn_error(err)
 }
 
 fn is_transient_retryable_turn_error(err: &CliTurnError) -> bool {
@@ -11900,45 +11626,14 @@ impl TurnPublicProjectIdSlot {
 #[derive(Clone, Copy)]
 struct SessionFailoverContext<'a> {
     db: &'a Arc<DeskDb>,
-    state: &'a Arc<Batch3State>,
-    realtime: &'a Arc<Batch4State>,
     data_dir: &'a Path,
     provider: SupportedProvider,
-    cli: &'a ProviderCli,
-    role_extras: &'a crate::orchestration::pm_runtime::RoleTurnExtras,
-    preferred_cwd: &'a str,
-    thread_id: &'a str,
-    turn_id: &'a str,
-    prompt: &'a str,
-    attachments: &'a [crate::chat_attachments::SavedChatAttachment],
-    extra_readable_dirs: &'a [PathBuf],
-    trace: &'a InvocationTrace,
-    autonomy_input: af_protocol::policy::AutonomyInput,
-    heartbeat_interval: Duration,
-    cancel_timeout: Duration,
-    effective_model: Option<&'a str>,
     first_limit_scope: &'a crate::account_failover::RateLimitScope,
     first_zero_side_effects: bool,
-    public_project_id: &'a TurnPublicProjectIdSlot,
     initial_auth_generation: Option<i64>,
 }
 
-struct SwitchedSessionFailover {
-    output: ProviderCliOutput,
-    files: Option<Value>,
-    origin: crate::account_failover::FailoverEndpointMeta,
-    origin_reset: Option<String>,
-    handoff_floor_position: i64,
-    prepared: PreparedSessionTurnContext,
-    work_items_delivery: Option<crate::work_items::PendingWorkItemsDelivery>,
-    evidence_sink: TurnExecutionEvidenceSink,
-    started_ms: i64,
-    auth_generation: Option<i64>,
-}
-
 enum SessionFailoverResult {
-    Cancelled(Option<Value>),
-    SwitchedSucceeded(Box<SwitchedSessionFailover>),
     TerminalLimit {
         last_err: Option<CliTurnError>,
         meta: Box<LimitReachedFailoverMeta>,
@@ -11947,15 +11642,9 @@ enum SessionFailoverResult {
         last_scope: crate::account_failover::RateLimitScope,
         last_zero_side_effects: bool,
     },
-    TerminalOtherError {
-        err: CliTurnError,
-        files: Option<Value>,
-    },
 }
 
 enum SessionModelDowngradeResult {
-    Cancelled(Option<Value>),
-    DowngradedSucceeded(Box<SwitchedSessionFailover>, String, bool),
     TerminalLimit {
         last_err: Option<CliTurnError>,
         all_fallback_models_limited: bool,
@@ -11963,640 +11652,6 @@ enum SessionModelDowngradeResult {
         final_scope: crate::account_failover::RateLimitScope,
         last_executed_model: Option<String>,
     },
-    TerminalOtherError {
-        err: CliTurnError,
-        files: Option<Value>,
-        last_executed_model: Option<String>,
-    },
-}
-
-struct FailoverAttemptRateLimit {
-    err: CliTurnError,
-    zero_side_effects: bool,
-    snapshot: Option<CliUsageSnapshot>,
-    prefix_sha256: Option<String>,
-    started_ms: i64,
-    resolved_account_id: Option<String>,
-    auth_generation: Option<i64>,
-}
-
-async fn record_failover_attempt_rate_limit(
-    ctx: &SessionFailoverContext<'_>,
-    session: &SessionRecord,
-    resolved_account_id: Option<&str>,
-    executed_model: Option<&str>,
-    rl: FailoverAttemptRateLimit,
-    record_scoped_window: bool,
-) -> (
-    crate::account_failover::RateLimitScope,
-    bool,
-    Option<String>,
-    CliTurnError,
-) {
-    let attempt_auth_generation = rl.auth_generation;
-    let meta = SessionTurnUsageMeta {
-        resolved_account_id,
-        auth_generation: attempt_auth_generation,
-        thread_id: ctx.thread_id,
-        turn_id: ctx.turn_id,
-        parsed_resume_token: None,
-        prefix_sha256: rl.prefix_sha256.as_deref(),
-        started_at: Some(rl.started_ms),
-        executed_model,
-    };
-    persist_session_turn_usage(ctx.db, session, meta, rl.snapshot.as_ref()).await;
-    let scope = classify_usage_snapshot_limit_scope(
-        ctx.provider.id(),
-        executed_model,
-        rl.snapshot.as_ref(),
-    );
-    let reset =
-        crate::account_failover::extract_reset_hint(rl.err.resets_at.as_deref(), &rl.err.message);
-    if record_scoped_window {
-        let (sid, prov, acct, rst, sc) = (
-            session.id.clone(),
-            ctx.provider.id().to_string(),
-            resolved_account_id.map(str::to_string),
-            reset.clone(),
-            scope.clone(),
-        );
-        let _ = run_db(ctx.db, move |d| {
-            crate::account_failover::record_rate_limit_for_scope(
-                d,
-                &prov,
-                acct.as_deref(),
-                attempt_auth_generation,
-                &sc,
-                rst.as_deref(),
-                Some(&sid),
-            );
-            Ok(())
-        })
-        .await;
-    }
-    (scope, rl.zero_side_effects, reset, rl.err)
-}
-
-enum FailoverAttemptOutcome {
-    Cancelled(Option<Value>),
-    Succeeded(Box<SwitchedSessionFailover>, Option<String>),
-    RateLimited(Box<FailoverAttemptRateLimit>),
-    OtherError {
-        err: CliTurnError,
-        files: Option<Value>,
-    },
-}
-
-async fn execute_session_failover_attempt(
-    ctx: &SessionFailoverContext<'_>,
-    session: &SessionRecord,
-    account_id_override: Option<&str>,
-    attempt_model: Option<&str>,
-    reseed_context: bool,
-    is_account_failover: bool,
-    cancel_rx: &mut oneshot::Receiver<()>,
-) -> FailoverAttemptOutcome {
-    let (account_env, account_env_remove, next_resolved_id, next_auth_generation) =
-        match resolve_session_account_isolation_for_state_with_generation(
-            ctx.state,
-            ctx.db,
-            ctx.data_dir,
-            ctx.provider.id(),
-            account_id_override,
-            (!is_account_failover).then_some((session.id.as_str(), ctx.turn_id)),
-        )
-        .await
-        {
-            Ok(triple) => triple,
-            Err(err) => return FailoverAttemptOutcome::OtherError { err, files: None },
-        };
-
-    let mut attempt_session = session.clone();
-    attempt_session.resume_token = None;
-    let (shadow_req_account, shadow_account_ready, shadow_backups) = if is_account_failover {
-        let backups = next_resolved_id
-            .as_ref()
-            .map(|id| {
-                vec![af_protocol::policy::AccountCandidate {
-                    account: id.clone(),
-                    ready: true,
-                }]
-            })
-            .unwrap_or_default();
-        (None, false, backups)
-    } else {
-        (
-            crate::policy_shadow::precheck_account(
-                ctx.db,
-                ctx.provider.id(),
-                attempt_session.account_id.as_deref(),
-            ),
-            true,
-            Vec::new(),
-        )
-    };
-    let failover_write_targets = crate::policy_shadow::resolve_session_write_targets_on_db(
-        ctx.db,
-        &attempt_session,
-        &ctx.autonomy_input,
-    );
-    let enforced_failover = match crate::policy_shadow::enforce_provider_policy(
-        crate::policy_shadow::ProviderPolicyParams {
-            db: ctx.db,
-            data_dir: ctx.data_dir,
-            host_mode: ctx.state.current_host_mode(),
-            scope_paused: false,
-            project_paused: false,
-            requested_provider: ctx.provider.id(),
-            requested_model: attempt_model.or(ctx.effective_model),
-            requested_account: shadow_req_account,
-            account_ready: shadow_account_ready,
-            backup_accounts: shadow_backups.clone(),
-            write_targets: failover_write_targets,
-            autonomy: ctx.autonomy_input,
-        },
-    ) {
-        Ok(enforced) => enforced,
-        Err(reason) => {
-            return FailoverAttemptOutcome::OtherError {
-                err: CliTurnError::new(
-                    reason.as_str(),
-                    crate::policy_shadow::stop_deny_message(reason),
-                ),
-                files: None,
-            };
-        }
-    };
-    let _provider_turn_guard = if !attempt_session.is_af_bound() {
-        match ctx
-            .state
-            .provider_update
-            .try_acquire_turn_guard(ctx.provider)
-        {
-            Ok(guard) => Some(guard),
-            Err(_) => {
-                return FailoverAttemptOutcome::OtherError {
-                    err: CliTurnError::new(
-                        crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
-                        crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
-                    ),
-                    files: None,
-                };
-            }
-        }
-    } else {
-        None
-    };
-    let attempt_permission = ResolvedPermission::from_session_policy_with_input(
-        &attempt_session,
-        &ctx.autonomy_input,
-        enforced_failover.autonomy,
-        enforced_failover.ask,
-    )
-    .with_request_web_url(crate::chat_attachments::prompt_contains_http_url(
-        ctx.prompt,
-    ));
-    let prepared = prepare_session_turn_context_for_permission(
-        ctx.db,
-        ctx.data_dir,
-        &attempt_session,
-        ctx.preferred_cwd,
-        ctx.prompt,
-        attempt_permission,
-        session_host_counter(ctx.state, ctx.db, ctx.data_dir, &attempt_session).await,
-    )
-    .await;
-    let backup_skill_mcp = prepared.skill_mcp.clone();
-    let mut backup_extra_readable_dirs: Vec<PathBuf> = ctx.extra_readable_dirs.to_vec();
-    if let Some(staged_dir) = prepared.staged_skills_dir.as_ref()
-        && !backup_extra_readable_dirs
-            .iter()
-            .any(|existing| existing == staged_dir)
-    {
-        backup_extra_readable_dirs.push(staged_dir.clone());
-    }
-    let backup_prefix_sha256 = compute_static_prefix_sha256(prepared.instructions.as_deref());
-    let failover_quote_block = match crate::conversation_recall::build_turn_one_shot_quote_block(
-        ctx.db,
-        ctx.data_dir,
-        &attempt_session,
-        ctx.turn_id,
-    )
-    .await
-    {
-        Ok(block) => block,
-        Err(err) => {
-            return FailoverAttemptOutcome::OtherError {
-                err: CliTurnError::new(err.code, err.message),
-                files: None,
-            };
-        }
-    };
-    let failover_material =
-        match TurnMaterial::load(ctx.db, ctx.data_dir, &attempt_session.id, ctx.turn_id).await {
-            Ok(material) => material,
-            Err(err) => return FailoverAttemptOutcome::OtherError { err, files: None },
-        };
-    let failover_reseed = reseed_context || failover_quote_block.is_some();
-    let (work_items_block, backup_work_items_delivery) =
-        crate::work_items::build_open_work_items_block(
-            ctx.db,
-            &attempt_session,
-            is_compacted_turn(&attempt_session, ctx.prompt),
-            failover_reseed,
-        )
-        .await;
-    let mut effective_prompt = crate::work_items::prepend_open_work_items_block(
-        &prepared.effective_prompt,
-        work_items_block.as_deref(),
-    );
-    effective_prompt = prepend_turn_references(
-        &effective_prompt,
-        failover_quote_block.as_deref(),
-        failover_material.as_ref(),
-    );
-    let (handoff_context, handoff_floor_position) = resolve_handoff_context_for_session(
-        ctx.db,
-        ctx.state,
-        ctx.data_dir,
-        &attempt_session,
-        ctx.turn_id,
-        failover_reseed,
-    )
-    .await
-    .unwrap_or((None, 0));
-    let runtime_account_env = AccountRuntimeEnv {
-        env: account_env,
-        env_remove: account_env_remove,
-    };
-    let mcp = if let Some(scope) = crate::work_items::SessionMcpScope::for_session(
-        ctx.db,
-        ctx.data_dir,
-        &attempt_session.id,
-        should_attach_session_work_items_mcp(&attempt_session, attempt_permission),
-        !ctx.autonomy_input.attended,
-    )
-    .await
-    {
-        crate::work_items::maybe_prepare_session_work_items_mcp(
-            ctx.db,
-            ctx.data_dir,
-            ctx.state,
-            &attempt_session.id,
-            attempt_session.project_id.as_deref(),
-            ctx.provider,
-            scope,
-        )
-        .await
-    } else {
-        None
-    };
-    let backup_external_mcp = if should_attach_session_external_mcp(&attempt_session) {
-        crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
-            ctx.db,
-            ctx.data_dir,
-            ctx.state.vault(),
-            ctx.provider,
-            IsolationScope::Session,
-            attempt_permission,
-            None,
-        )
-        .await
-    } else {
-        None
-    };
-    let backup_lsp_bridge_mcp =
-        if should_attach_session_lsp_bridge(&attempt_session, attempt_permission)
-            && let Some(lsp_manager) = ctx.state.lsp_manager()
-        {
-            let settings_val = read_settings_json(ctx.data_dir);
-            crate::lsp_manager::bridge::maybe_prepare_session_lsp_bridge_mcp(
-                crate::lsp_manager::bridge::SessionLspBridgeInput {
-                    manager: &lsp_manager,
-                    data_dir: ctx.data_dir,
-                    settings: Some(&settings_val),
-                    session_id: &attempt_session.id,
-                    project_id: attempt_session.project_id.as_deref(),
-                    worktree_root: &ctx.cli.cwd,
-                    provider: ctx.provider,
-                    isolation: IsolationScope::Session,
-                    permission: attempt_permission,
-                },
-            )
-            .await
-        } else {
-            None
-        };
-    let mut backup_readonly_mcp = if is_pm_or_orchestrator_role(&attempt_session.role) {
-        crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_role_session(
-            Arc::clone(ctx.db),
-            ctx.data_dir.to_path_buf(),
-            &attempt_session.id,
-            &attempt_session.role,
-            attempt_session.project_id.as_deref(),
-            ctx.provider,
-            ctx.role_extras.read_only_budget(),
-        )
-        .await
-    } else {
-        None
-    };
-    if let Some(active) = backup_readonly_mcp.as_mut() {
-        active.attachment.pm_swarm = ctx.role_extras.pm_swarm.clone();
-    }
-    spawn_session_turn_shadow(SessionTurnShadowArgs {
-        db: ctx.db,
-        state: ctx.state,
-        data_dir: ctx.data_dir,
-        site: "session_turn_failover",
-        session: &attempt_session,
-        autonomy_input: ctx.autonomy_input,
-        enforced_autonomy: enforced_failover.autonomy,
-        enforced_ask: enforced_failover.ask,
-        permission: attempt_permission,
-        requested_provider: ctx.provider.id(),
-        requested_model: ctx.effective_model,
-        requested_account: shadow_req_account,
-        account_ready: shadow_account_ready,
-        backup_accounts: shadow_backups,
-        actual_provider: ctx.provider.id(),
-        actual_model: attempt_model,
-        actual_account: next_resolved_id.as_deref(),
-        cwd: Some(ctx.cli.cwd.as_path()),
-        will_start: true,
-        deny_reason: None,
-    });
-    let transport = match ctx.provider.try_launch_in(
-        Some(ctx.data_dir),
-        &TurnRequest {
-            prompt: &effective_prompt,
-            resume_token: None,
-            model: attempt_model,
-            effort: attempt_session.effort.as_deref(),
-            instructions: &prepared.instructions,
-            handoff_context: handoff_context.as_deref(),
-            permission: attempt_permission,
-            isolation: IsolationScope::Session,
-            account_env: &runtime_account_env,
-            routing: None,
-            readonly_mcp: backup_readonly_mcp
-                .as_ref()
-                .map(|active| active.attachment.clone()),
-            session_work_items_mcp: mcp.as_ref().map(|active| active.attachment.clone()),
-            lsp_bridge_mcp: backup_lsp_bridge_mcp
-                .as_ref()
-                .map(|active| active.attachment.clone()),
-            skill_mcp: backup_skill_mcp
-                .as_ref()
-                .map(|active| active.attachment.clone()),
-            external_mcp: backup_external_mcp
-                .as_ref()
-                .map(|active| active.attachment.clone()),
-            attachments: ctx.attachments,
-            extra_readable_dirs: &backup_extra_readable_dirs,
-            cwd: Some(ctx.cli.cwd.as_path()),
-        },
-    ) {
-        Ok(t) => t.with_trace(ctx.trace),
-        Err(err) => {
-            if let Some(m) = mcp {
-                m.close().await;
-            }
-            return FailoverAttemptOutcome::OtherError {
-                err: CliTurnError::new(err.code(), err.message()),
-                files: None,
-            };
-        }
-    };
-
-    let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
-    let file_sink = FileEvidenceSink::default();
-    let backup_evidence_sink: TurnExecutionEvidenceSink =
-        Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::default()));
-    let (acp_tx, acp_rx) = oneshot::channel::<()>();
-    let mut acp_tx = Some(acp_tx);
-    let fo_tool_approval_live = is_live_tool_approval_enabled(ctx.provider, attempt_permission);
-    let fo_public_project_id = if fo_tool_approval_live {
-        ctx.public_project_id.resolve_once(ctx.db).await
-    } else {
-        None
-    };
-    let started_ms = chrono::Utc::now().timestamp_millis();
-    let _lease = if attempt_permission.is_workspace_writable() {
-        use crate::workspace_isolation::{
-            DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT, LeaseAcquireOutcome::*,
-            acquire_workspace_write_lease_cancellable,
-        };
-        match acquire_workspace_write_lease_cancellable(
-            &ctx.cli.cwd,
-            Some(cancel_rx),
-            DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT,
-            || {},
-        )
-        .await
-        {
-            Acquired(l) => Some(l),
-            outcome => {
-                if let Some(m) = mcp {
-                    m.close().await;
-                }
-                return match outcome {
-                    Cancelled => FailoverAttemptOutcome::Cancelled(None),
-                    _ => FailoverAttemptOutcome::OtherError {
-                        err: CliTurnError::new(
-                            "workspace_lease_timeout",
-                            "작업 폴더 사용 대기 시간이 초과되었습니다.",
-                        ),
-                        files: None,
-                    },
-                };
-            }
-        }
-    } else {
-        None
-    };
-    if let Some(material) = &failover_material
-        && let Err(err) = material.recheck(ctx.db, ctx.data_dir).await
-    {
-        if let Some(m) = mcp {
-            m.close().await;
-        }
-        return FailoverAttemptOutcome::OtherError { err, files: None };
-    }
-    let maybe_out = {
-        let handles = TurnHandles {
-            provider_label: ctx.provider.id(),
-            heartbeat_interval: ctx.heartbeat_interval,
-            usage_sink: Some(Arc::clone(&usage_sink)),
-            file_sink: Some(Arc::clone(&file_sink)),
-            activity_sink: None,
-            launch_gate: None,
-            cancel_rx: Some(acp_rx),
-        };
-        let fo_tool_approval =
-            fo_tool_approval_live.then(|| crate::tool_approvals::TurnToolApprovalContext {
-                broker: Arc::clone(&ctx.state.tool_approvals),
-                db: Arc::clone(ctx.db),
-                realtime: Arc::clone(ctx.realtime),
-                session_id: attempt_session.id.clone(),
-                turn_id: ctx.turn_id.to_string(),
-                provider: ctx.provider.id().to_string(),
-                public_project_id: fo_public_project_id,
-                cwd: Some(ctx.cli.cwd.clone()),
-                execution_cwd: None,
-            });
-        let (fut_cli, fut_transport) = ctx.role_extras.exec_target(ctx.cli, &transport);
-        let initial_todos = load_latest_session_todos(ctx.db, &attempt_session.id).await;
-        let known_secrets = KnownSecrets::for_turn(ctx.state, ctx.data_dir, &fut_transport).await;
-        let (fo_subagent_control, fo_subagent_control_rx, _fo_turn_control_cleanup) =
-            build_live_subagent_control(
-                &ctx.state.subagent_control,
-                &fut_cli,
-                &fut_transport,
-                &attempt_session.id,
-                ctx.turn_id,
-                attempt_session.project_id.clone(),
-            );
-        let (live_progress_tx, live_progress_handle, handled) = spawn_live_progress_consumer(
-            Arc::clone(ctx.db),
-            Arc::clone(ctx.realtime),
-            attempt_session.id.clone(),
-            ctx.thread_id.to_string(),
-            ctx.turn_id.to_string(),
-            LiveToolCalls::new(fut_cli.cwd.clone(), known_secrets),
-            fo_subagent_control,
-        );
-        let outcome = {
-            let mut fut = std::pin::pin!(run_turn_with_live_progress_and_control(
-                &fut_cli,
-                &fut_transport,
-                handles,
-                TurnExecutionControl {
-                    evidence_sink: Some(Arc::clone(&backup_evidence_sink)),
-                    tool_approval: fo_tool_approval,
-                    live_progress: Some(LiveProgressStreamConfig {
-                        tx: live_progress_tx,
-                        initial_todos,
-                    }),
-                    subagent_control: fo_subagent_control_rx,
-                    chat_id: Some(attempt_session.id.clone()),
-                },
-                |_| {}
-            ));
-            tokio::select! {
-                biased;
-                _ = &mut *cancel_rx => {
-                    if let Some(tx) = acp_tx.take() { let _ = tx.send(()); }
-                    let _ = tokio::time::timeout(ctx.cancel_timeout, &mut fut).await;
-                    None
-                }
-                res = &mut fut => Some(res),
-            }
-        };
-        let drain_report = drain_live_progress_consumer(
-            live_progress_handle,
-            &handled,
-            LIVE_PROGRESS_DRAIN_TIMEOUT,
-        )
-        .await;
-        match outcome {
-            Some(Ok(out)) => {
-                if let Some(err) = live_progress_drain_error(&drain_report) {
-                    Some(Err(err))
-                } else {
-                    Some(Ok(out))
-                }
-            }
-            other => other,
-        }
-    };
-    if !matches!(maybe_out, Some(Ok(_)))
-        && let Some(material) = &failover_material
-    {
-        material
-            .withdraw_unused_start(ctx.db, &backup_evidence_sink)
-            .await;
-    }
-    drop(_lease);
-    if let Some(m) = mcp {
-        m.close().await;
-    }
-    drop(backup_external_mcp);
-    drop(backup_lsp_bridge_mcp);
-    let backup_files =
-        std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner())).finish(false);
-    let Some(attempt_out) = maybe_out else {
-        let backup_usage = usage_sink.lock().ok().and_then(|g| g.clone());
-        let meta = SessionTurnUsageMeta {
-            resolved_account_id: next_resolved_id.as_deref(),
-            auth_generation: next_auth_generation,
-            thread_id: ctx.thread_id,
-            turn_id: ctx.turn_id,
-            parsed_resume_token: None,
-            prefix_sha256: backup_prefix_sha256.as_deref(),
-            started_at: Some(started_ms),
-            executed_model: attempt_model,
-        };
-        persist_session_turn_usage(ctx.db, &attempt_session, meta, backup_usage.as_ref()).await;
-        emit_session_usage_updated(
-            ctx.db,
-            ctx.realtime,
-            &attempt_session.id,
-            ctx.thread_id,
-            ctx.turn_id,
-            backup_usage.as_ref(),
-        )
-        .await;
-        handle_non_success_compaction_boundary(
-            ctx.db,
-            ctx.data_dir,
-            &attempt_session.id,
-            backup_usage.as_ref(),
-        )
-        .await;
-        return FailoverAttemptOutcome::Cancelled(backup_files);
-    };
-    match attempt_out {
-        Ok(output) => FailoverAttemptOutcome::Succeeded(
-            Box::new(SwitchedSessionFailover {
-                output,
-                files: backup_files,
-                origin: Default::default(),
-                origin_reset: None,
-                handoff_floor_position,
-                prepared,
-                work_items_delivery: backup_work_items_delivery,
-                evidence_sink: backup_evidence_sink,
-                started_ms,
-                auth_generation: next_auth_generation,
-            }),
-            next_resolved_id,
-        ),
-        Err(err) if err.code == "usage_limit_reached" => {
-            let zero_side_effects = backup_evidence_sink
-                .lock()
-                .ok()
-                .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0);
-            let fb = err
-                .usage
-                .as_deref()
-                .cloned()
-                .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
-            FailoverAttemptOutcome::RateLimited(Box::new(FailoverAttemptRateLimit {
-                err,
-                zero_side_effects,
-                snapshot: fb,
-                prefix_sha256: backup_prefix_sha256,
-                started_ms,
-                resolved_account_id: next_resolved_id,
-                auth_generation: next_auth_generation,
-            }))
-        }
-        Err(err) => FailoverAttemptOutcome::OtherError {
-            err,
-            files: backup_files,
-        },
-    }
 }
 
 async fn run_session_account_failover(
@@ -12604,271 +11659,59 @@ async fn run_session_account_failover(
     session: &mut SessionRecord,
     resolved_account_id: &mut Option<String>,
     first_resets_at: Option<&str>,
-    cancel_rx: &mut oneshot::Receiver<()>,
+    _cancel_rx: &mut oneshot::Receiver<()>,
 ) -> SessionFailoverResult {
-    let mut attempted: Vec<String> = Vec::new();
-    let mut origin: Option<(
-        crate::account_failover::FailoverEndpointMeta,
-        Option<String>,
-    )> = None;
-    let mut current_reset = first_resets_at.map(str::to_string);
-    let mut last_limit_err: Option<CliTurnError> = None;
-    let (mut current_scope, mut current_zero_side_effects) =
+    let current_reset = first_resets_at.map(str::to_string);
+    let (current_scope, current_zero_side_effects) =
         (ctx.first_limit_scope.clone(), ctx.first_zero_side_effects);
-    let mut current_auth_generation = ctx.initial_auth_generation;
-    let mut term_acct = resolved_account_id
+    let failed_acct = resolved_account_id
         .clone()
         .or_else(|| session.account_id.clone());
-    let (mut term_label, mut all_backups_limited, mut message_override, mut recommended) =
-        (None, false, None, None);
-    let mut denied_backup_policy: Option<af_protocol::policy::PolicyDenyReason> = None;
-
-    for _ in 0..=af_desk_db::ACCOUNT_FAILOVER_MAX_BACKUPS {
-        let failed_acct = resolved_account_id
-            .clone()
-            .or_else(|| session.account_id.clone());
-        let attempt_key = failed_acct
-            .clone()
-            .unwrap_or_else(|| format!("default:{}", ctx.provider.id()));
-        if !attempted.iter().any(|a| a == &attempt_key) {
-            attempted.push(attempt_key);
-        }
-        let a = (
-            ctx.data_dir.to_path_buf(),
-            ctx.provider.id().to_string(),
-            failed_acct.clone(),
-            current_auth_generation,
-            current_reset.clone(),
-            session.id.clone(),
-            attempted.clone(),
-            current_scope.clone(),
-        );
-        let Ok(plan) = run_db(ctx.db, move |d| {
-            let inp = crate::account_failover::SessionFailoverPlanInput {
-                data_dir: &a.0,
-                provider: &a.1,
-                failed_account_id: a.2.as_deref(),
-                failed_account_auth_generation: a.3,
-                resets_at: a.4.as_deref(),
-                session_id: &a.5,
-                attempted: &a.6,
-                scope: &a.7,
-            };
-            Ok(crate::account_failover::plan_session_failover_on_db_with_scope(d, &inp))
-        })
-        .await
-        else {
-            term_acct = failed_acct;
-            break;
+    let attempt_key = failed_acct
+        .clone()
+        .unwrap_or_else(|| format!("default:{}", ctx.provider.id()));
+    let attempted = vec![attempt_key];
+    let a = (
+        ctx.data_dir.to_path_buf(),
+        ctx.provider.id().to_string(),
+        failed_acct.clone(),
+        ctx.initial_auth_generation,
+        current_reset.clone(),
+        session.id.clone(),
+        attempted.clone(),
+        current_scope.clone(),
+    );
+    let (term_acct, term_label, recommended) = match run_db(ctx.db, move |d| {
+        let inp = crate::account_failover::SessionFailoverPlanInput {
+            data_dir: &a.0,
+            provider: &a.1,
+            failed_account_id: a.2.as_deref(),
+            failed_account_auth_generation: a.3,
+            resets_at: a.4.as_deref(),
+            session_id: &a.5,
+            attempted: &a.6,
+            scope: &a.7,
         };
-
-        let current_label = plan.current_label.clone();
-        let next_backup = match plan.selection {
-            crate::account_failover::BackupSelectionOutcome::Selected(c) => c,
-            crate::account_failover::BackupSelectionOutcome::AllBackupsLimited {
-                attempted_account_ids,
-                earliest_resets_at,
-            } => {
-                current_reset = earliest_resets_at.or(current_reset);
-                message_override =
-                    Some(crate::account_failover::format_all_backups_limited_message(
-                        ctx.provider.id(),
-                        current_reset.as_deref(),
-                    ));
-                (term_acct, term_label, all_backups_limited, attempted) =
-                    (failed_acct, current_label, true, attempted_account_ids);
-                break;
-            }
-            _ => {
-                (term_acct, term_label, recommended) =
-                    (failed_acct, current_label, plan.recommended);
-                break;
-            }
-        };
-
-        let precheck_data_dir = ctx.data_dir.to_path_buf();
-        let precheck_host_mode = ctx.state.current_host_mode();
-        let precheck_provider = ctx.provider.id().to_string();
-        let precheck_model = ctx.effective_model.map(str::to_string);
-        let precheck_from_acct = failed_acct.clone();
-        let precheck_next_id = next_backup.id.clone();
-        let precheck_autonomy = ctx.autonomy_input;
-        let precheck_session = session.clone();
-        let precheck = run_db(ctx.db, move |d| {
-            let write_targets = crate::policy_shadow::resolve_session_write_targets_on_db(
-                d,
-                &precheck_session,
-                &precheck_autonomy,
-            );
-            Ok(crate::policy_shadow::enforce_provider_policy(
-                crate::policy_shadow::ProviderPolicyParams {
-                    db: d,
-                    data_dir: &precheck_data_dir,
-                    host_mode: precheck_host_mode,
-                    scope_paused: false,
-                    project_paused: false,
-                    requested_provider: &precheck_provider,
-                    requested_model: precheck_model.as_deref(),
-                    requested_account: crate::policy_shadow::precheck_account(
-                        d,
-                        &precheck_provider,
-                        precheck_from_acct.as_deref(),
-                    ),
-                    account_ready: false,
-                    backup_accounts: vec![af_protocol::policy::AccountCandidate {
-                        account: precheck_next_id,
-                        ready: true,
-                    }],
-                    write_targets,
-                    autonomy: precheck_autonomy,
-                },
-            ))
-        })
-        .await;
-        match precheck {
-            Ok(Ok(_)) => {
-                denied_backup_policy = None;
-                if !session.is_af_bound()
-                    && ctx.state.provider_update.is_provider_updating(ctx.provider)
-                {
-                    return SessionFailoverResult::TerminalOtherError {
-                        err: CliTurnError::new(
-                            crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
-                            crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
-                        ),
-                        files: None,
-                    };
-                }
-            }
-            Ok(Err(af_protocol::policy::PolicyDenyReason::AccountUnavailable)) => {
-                if !attempted.iter().any(|a| a == &next_backup.id) {
-                    attempted.push(next_backup.id.clone());
-                }
-                denied_backup_policy =
-                    Some(af_protocol::policy::PolicyDenyReason::AccountUnavailable);
-                continue;
-            }
-            Ok(Err(reason)) => {
-                return SessionFailoverResult::TerminalOtherError {
-                    err: CliTurnError::new(
-                        reason.as_str(),
-                        crate::policy_shadow::stop_deny_message(reason),
-                    ),
-                    files: None,
-                };
-            }
-            Err(_) => {
-                (term_acct, term_label) = (failed_acct, current_label);
-                break;
-            }
-        }
-
-        if origin.is_none() {
-            origin = Some((
-                crate::account_failover::FailoverEndpointMeta {
-                    provider: ctx.provider.id().to_string(),
-                    account_id: failed_acct.clone(),
-                    account_label: current_label.clone(),
-                    model: ctx.effective_model.map(str::to_string),
-                },
-                current_reset.clone(),
-            ));
-        }
-
-        let switch_res = {
-            let lock = ctx.state.session_lock(&session.id);
-            let _guard = lock.lock().await;
-            if cancel_rx.try_recv().is_ok() {
-                return SessionFailoverResult::Cancelled(None);
-            }
-            let sid_sw = session.id.clone();
-            let next_id = next_backup.id.clone();
-            run_db(ctx.db, move |d| {
-                d.update_session(&sid_sw, &json!({ "accountId": next_id }))
-            })
-            .await
-        };
-        let Ok((updated_session, _)) = switch_res else {
-            (term_acct, term_label) = (failed_acct, current_label);
-            break;
-        };
-        *session = updated_session;
-        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-        emit_turn_progress(
-            ctx.realtime,
-            &session.id,
-            ctx.turn_id,
-            "백업 계정으로 전환 중…",
-            Some("running"),
-            CliProgressSignal::PHASE_START,
-            Some(ctx.trace),
-        );
-
-        match execute_session_failover_attempt(
-            &ctx,
-            session,
-            session.account_id.as_deref(),
-            ctx.effective_model,
-            true,
-            true,
-            cancel_rx,
-        )
-        .await
-        {
-            FailoverAttemptOutcome::Cancelled(backup_files) => {
-                return SessionFailoverResult::Cancelled(backup_files);
-            }
-            FailoverAttemptOutcome::Succeeded(mut s, next_acct) => {
-                *resolved_account_id = next_acct;
-                (s.origin, s.origin_reset) = origin.expect("origin recorded before switch");
-                return SessionFailoverResult::SwitchedSucceeded(s);
-            }
-            FailoverAttemptOutcome::RateLimited(mut rl) => {
-                *resolved_account_id = rl.resolved_account_id.take();
-                current_auth_generation = rl.auth_generation;
-                term_acct = resolved_account_id
-                    .clone()
-                    .or_else(|| session.account_id.clone());
-                let (scope, zse, reset, limit_err) = record_failover_attempt_rate_limit(
-                    &ctx,
-                    session,
-                    resolved_account_id.as_deref(),
-                    ctx.effective_model,
-                    *rl,
-                    false,
-                )
-                .await;
-                (current_scope, current_zero_side_effects, current_reset) = (scope, zse, reset);
-                last_limit_err = Some(limit_err);
-            }
-            FailoverAttemptOutcome::OtherError { err, files } => {
-                return SessionFailoverResult::TerminalOtherError { err, files };
-            }
-        }
-    }
-
-    if let Some(reason) = denied_backup_policy {
-        return SessionFailoverResult::TerminalOtherError {
-            err: CliTurnError::new(
-                reason.as_str(),
-                crate::policy_shadow::stop_deny_message(reason),
-            ),
-            files: None,
-        };
-    }
+        Ok(crate::account_failover::plan_session_failover_on_db_with_scope(d, &inp))
+    })
+    .await
+    {
+        Ok(plan) => (failed_acct, plan.current_label, plan.recommended),
+        Err(_) => (failed_acct, None, None),
+    };
 
     SessionFailoverResult::TerminalLimit {
-        last_err: last_limit_err,
+        last_err: None,
         meta: Box::new(LimitReachedFailoverMeta {
             account_id: term_acct,
             account_label: term_label,
-            all_backups_limited,
+            all_backups_limited: false,
             attempted_account_ids: attempted,
             recommended_backup_id: recommended.as_ref().map(|r| r.id.clone()),
             recommended_backup_label: recommended.and_then(|r| r.label),
             ..Default::default()
         }),
-        message_override,
+        message_override: None,
         reset_override: current_reset,
         last_scope: current_scope,
         last_zero_side_effects: current_zero_side_effects,
@@ -12876,147 +11719,24 @@ async fn run_session_account_failover(
 }
 
 async fn run_session_model_downgrade(
-    ctx: SessionFailoverContext<'_>,
-    session: &SessionRecord,
-    resolved_account_id: Option<&str>,
+    _ctx: SessionFailoverContext<'_>,
+    _session: &SessionRecord,
+    _resolved_account_id: Option<&str>,
     init: (
         crate::account_failover::RateLimitScope,
         bool,
         Option<String>,
     ),
-    attempted_models: &mut Vec<String>,
-    cancel_rx: &mut oneshot::Receiver<()>,
+    _attempted_models: &mut Vec<String>,
+    _cancel_rx: &mut oneshot::Receiver<()>,
 ) -> SessionModelDowngradeResult {
-    use crate::account_failover::{
-        FailoverEndpointMeta, ModelDowngradeOutcome, ModelDowngradePlanInput, RateLimitScope,
-        plan_model_downgrade_on_db,
-    };
-    use SessionModelDowngradeResult::*;
-    let (mut current_scope, mut current_zero_side_effects, mut current_reset) = init;
-    let (mut last_limit_err, mut last_executed_model) = (None, None);
-    let (mut all_fallback_models_limited, mut origin_pair) = (false, None);
-    let active_acct = resolved_account_id.or(session.account_id.as_deref());
-    let reseeded_from_resume_token = session.resume_token.is_some();
-
-    for _ in 0..=af_desk_db::settings::ACCOUNT_FAILOVER_MAX_FALLBACK_MODELS {
-        let (dir, prov, acct, req_m, att, sc) = (
-            ctx.data_dir.to_path_buf(),
-            ctx.provider.id().to_string(),
-            active_acct.map(str::to_string),
-            ctx.effective_model.map(str::to_string),
-            attempted_models.clone(),
-            current_scope.clone(),
-        );
-        let Ok(plan) = run_db(ctx.db, move |d| {
-            let i = ModelDowngradePlanInput {
-                data_dir: &dir,
-                provider: &prov,
-                account_id: acct.as_deref(),
-                model_requested: req_m.as_deref(),
-                attempted_models: &att,
-                scope: &sc,
-                zero_side_effects: current_zero_side_effects,
-            };
-            Ok(plan_model_downgrade_on_db(d, &i))
-        })
-        .await
-        else {
-            break;
-        };
-
-        let candidate_model = match plan.outcome {
-            ModelDowngradeOutcome::Selected(model) => model,
-            ModelDowngradeOutcome::AllFallbackModelsLimited {
-                attempted_models: all_att,
-                earliest_resets_at,
-            } => {
-                for m in all_att {
-                    if !attempted_models.iter().any(|a| a.eq_ignore_ascii_case(&m)) {
-                        attempted_models.push(m);
-                    }
-                }
-                all_fallback_models_limited = true;
-                current_reset = earliest_resets_at.or(current_reset);
-                break;
-            }
-            _ => break,
-        };
-        origin_pair.get_or_insert_with(|| (plan.account_label.clone(), current_reset.clone()));
-        if !attempted_models
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(&candidate_model))
-        {
-            attempted_models.push(candidate_model.clone());
-        }
-        last_executed_model = Some(candidate_model.clone());
-        let msg = format!("모델 한도 도달로 {candidate_model} 모델로 전환 중…");
-        emit_turn_progress(
-            ctx.realtime,
-            &session.id,
-            ctx.turn_id,
-            &msg,
-            Some("running"),
-            CliProgressSignal::PHASE_START,
-            Some(ctx.trace),
-        );
-
-        match execute_session_failover_attempt(
-            &ctx,
-            session,
-            session.account_id.as_deref(),
-            Some(&candidate_model),
-            reseeded_from_resume_token,
-            false,
-            cancel_rx,
-        )
-        .await
-        {
-            FailoverAttemptOutcome::Cancelled(files) => return Cancelled(files),
-            FailoverAttemptOutcome::Succeeded(mut s, _) => {
-                let (account_label, origin_reset) = origin_pair.unwrap_or((None, None));
-                s.origin = FailoverEndpointMeta {
-                    provider: ctx.provider.id().to_string(),
-                    account_id: active_acct.map(str::to_string),
-                    account_label,
-                    model: ctx.effective_model.map(str::to_string),
-                };
-                s.origin_reset = origin_reset;
-                return DowngradedSucceeded(s, candidate_model, reseeded_from_resume_token);
-            }
-            FailoverAttemptOutcome::RateLimited(mut rl) => {
-                let attempt_acct = rl.resolved_account_id.take();
-                let eff_acct = attempt_acct.as_deref().or(active_acct);
-                let (scope, zse, reset, limit_err) = record_failover_attempt_rate_limit(
-                    &ctx,
-                    session,
-                    eff_acct,
-                    Some(&candidate_model),
-                    *rl,
-                    true,
-                )
-                .await;
-                (current_scope, current_zero_side_effects, current_reset) = (scope, zse, reset);
-                last_limit_err = Some(limit_err);
-                if matches!(current_scope, RateLimitScope::AccountWide) {
-                    break;
-                }
-            }
-            FailoverAttemptOutcome::OtherError { err, files } => {
-                return TerminalOtherError {
-                    err,
-                    files,
-                    last_executed_model,
-                };
-            }
-        }
-    }
-
-    TerminalLimit {
-        last_err: last_limit_err,
-        all_fallback_models_limited,
+    let (current_scope, _, current_reset) = init;
+    SessionModelDowngradeResult::TerminalLimit {
+        last_err: None,
+        all_fallback_models_limited: false,
         reset_override: current_reset,
         final_scope: current_scope,
-        last_executed_model,
+        last_executed_model: None,
     }
 }
 
@@ -13479,8 +12199,8 @@ mod tests {
             cwd: "/Users/dev/ai_bot_trading",
         })
         .expect("pm prompt");
-        assert!(pm.contains("AgentFlow"));
-        assert!(pm.contains("AgentFlow workflows"));
+        assert!(pm.contains("Nara"));
+        assert!(pm.contains("Nara workflows"));
         assert!(pm.contains("Project Manager (PM)"));
         assert!(pm.contains("ai_bot_trading"));
         assert!(pm.contains("/Users/dev/ai_bot_trading"));
@@ -13507,7 +12227,7 @@ mod tests {
             cwd: "/Users/dev/.agentflow-desk/orchestrator",
         })
         .expect("orchestrator prompt");
-        assert!(orch.contains("AgentFlow"));
+        assert!(orch.contains("Nara"));
         assert!(orch.contains("Home Orchestrator"));
         assert!(orch.contains("/Users/dev/.agentflow-desk/orchestrator"));
         assert!(!orch.contains('\n'));
@@ -13520,12 +12240,12 @@ mod tests {
             assert!(
                 prompt.contains("external orchestrators (such as Orca, OpenBot, CodeDen, or Ego)")
             );
-            assert!(prompt.contains("AgentFlow's built-in QA browser panel"));
+            assert!(prompt.contains("Nara's built-in QA browser panel"));
             assert!(prompt.contains("markdown image references"));
             assert!(prompt.contains("right-side image preview panel on desktop"));
             assert!(!prompt.contains("image/HTML references"));
             assert!(prompt.contains(
-                r#"Always refer to the platform and its workflows as "AgentFlow" in user-facing responses—never use internal abbreviations like "af"."#
+                r#"Always refer to the platform and its workflows as "Nara" in user-facing responses—never use internal abbreviations like "af"."#
             ));
         }
 
@@ -13893,6 +12613,70 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn account_runtime_env_keeps_each_provider_subscription_rule() {
+        use crate::providers::{SubscriptionGuard, SupportedProvider, registered_descriptors};
+
+        for descriptor in registered_descriptors() {
+            if descriptor.account_env.subscription_guard != SubscriptionGuard::default() {
+                assert_eq!(
+                    descriptor.id, "claude",
+                    "{} has no login preflight",
+                    descriptor.id
+                );
+            }
+        }
+
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("db"),
+        );
+        let data_dir =
+            std::env::temp_dir().join(format!("af-subscription-rule-{}", std::process::id()));
+        for (provider, strips_unasked, strips_when_asked) in [
+            ("claude", true, true),
+            ("codex", false, true),
+            ("agy", false, true),
+            ("never-registered", false, false),
+        ] {
+            let account = format!("acc-rule-{provider}");
+            db.create_provider_account(&json!({
+                "id": account,
+                "providerKind": provider,
+                "label": provider,
+                "authMode": "subscription_cli",
+                "profileIsolation": "host_default",
+                "enabled": true
+            }))
+            .expect("create account");
+            let removals = SupportedProvider::from_id(provider)
+                .map(|known| known.descriptor().account_env.subscription_removals(false))
+                .unwrap_or_default();
+            assert_eq!(removals.is_empty(), !strips_when_asked, "{provider}");
+            for account_id in [None, Some(account.as_str())] {
+                for (subscription_only, strips) in
+                    [(false, strips_unasked), (true, strips_when_asked)]
+                {
+                    let resolved = crate::bot_shared::resolve_account_runtime_env(
+                        &db,
+                        &data_dir,
+                        provider,
+                        account_id,
+                        None,
+                        subscription_only,
+                    )
+                    .await
+                    .unwrap_or_else(|_| panic!("{provider} {account_id:?}"));
+                    let expected = if strips { removals.clone() } else { Vec::new() };
+                    assert_eq!(
+                        resolved.env_remove, expected,
+                        "{provider} {account_id:?} {subscription_only}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn resolve_workflow_step_invocation_follows_step_then_workflow_then_fallback() {
         let settings = json!({
@@ -14085,6 +12869,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -14179,6 +12964,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -14324,6 +13110,7 @@ done
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -14352,6 +13139,7 @@ done
                 live_progress: None,
                 subagent_control: None,
                 chat_id: None,
+                cli_process_tracker: None,
             },
             &crate::providers::agy_usage_probe::AgyProvenanceUsageCache::default(),
             move |signal| signal_sink.lock().expect("signals").push(signal),
@@ -14463,6 +13251,7 @@ done
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -14488,6 +13277,7 @@ done
                 live_progress: None,
                 subagent_control: None,
                 chat_id: None,
+                cli_process_tracker: None,
             },
             &crate::providers::agy_usage_probe::AgyProvenanceUsageCache::default(),
             |_| {},
@@ -14528,6 +13318,7 @@ done
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -14584,6 +13375,47 @@ done
                 "parentInvocationId": "inv-parent",
             })
         );
+    }
+
+    #[test]
+    fn turn_stage_tracker_records_first_output_once_and_ignores_heartbeats() {
+        let mut tracker = super::TurnStageTracker::new(std::time::Instant::now());
+        tracker.mark_queue_wait_done_with_enqueued_at(Some(1_000), 6_250);
+        tracker.mark_prompt_assembled();
+        tracker.record_workspace_wait(std::time::Instant::now());
+        tracker.mark_spawn_started();
+        tracker.mark_spawn_finished();
+        let recorder = super::TurnFirstOutputRecorder::new(tracker.mark_execution_started());
+        recorder.record_if_has_output(super::CliProgressSignal {
+            heartbeat: true,
+            has_output: false,
+        });
+        assert_eq!(recorder.get(), None);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        recorder.record_if_has_output(super::CliProgressSignal {
+            heartbeat: false,
+            has_output: true,
+        });
+        let first = recorder.get().expect("first output recorded");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        recorder.record_if_has_output(super::CliProgressSignal {
+            heartbeat: false,
+            has_output: true,
+        });
+        assert_eq!(recorder.get(), Some(first));
+        tracker.mark_execution_finished();
+        let snap = tracker.snapshot(recorder.get());
+        assert_eq!(snap.queue_wait_ms, Some(5_250));
+        assert!(snap.workspace_wait_ms.is_some());
+        assert!(snap.prompt_assembly_ms.is_some());
+        assert!(snap.spawn_ms.is_some());
+        assert!(snap.execution_ms.is_some());
+        assert_eq!(snap.first_output_ms, Some(first));
+        assert!(snap.total_ms >= 5_250 + first);
+
+        let mut skewed = super::TurnStageTracker::new(std::time::Instant::now());
+        skewed.mark_queue_wait_done_with_enqueued_at(Some(10_000), 5_000);
+        assert_eq!(skewed.snapshot(None).queue_wait_ms, Some(0));
     }
 
     #[test]
@@ -15395,7 +14227,7 @@ done
         let role_prompt = super::resolve_role_prompt_for_session(&db, &dir, &record, &record.cwd)
             .await
             .expect("agy resume must still compute role_prompt for fallback_prompt");
-        assert!(role_prompt.contains("AgentFlow Project Manager (PM)"));
+        assert!(role_prompt.contains("Nara Project Manager (PM)"));
         assert!(role_prompt.contains("Fallback PM"));
 
         let inv = build_cli_turn_invocation(&CliTurnInvocationInput {
@@ -15413,7 +14245,7 @@ done
         let plan = acp_plan(&inv);
         assert_eq!(plan.prompt, "계속");
         let fallback = plan.fallback_prompt.as_deref().expect("fallback prompt");
-        assert!(fallback.contains("AgentFlow Project Manager (PM)"));
+        assert!(fallback.contains("Nara Project Manager (PM)"));
         assert!(fallback.contains("[Previous Conversation Handoff]"));
         assert!(fallback.ends_with("\n\n[User Message]\n계속"));
         std::fs::remove_dir_all(dir).expect("cleanup");
@@ -15840,6 +14672,7 @@ exit 0\n",
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -16538,6 +15371,92 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
     }
 
     #[test]
+    fn chat_account_unavailable_applies_to_unseen_local_provider() {
+        let dir =
+            std::env::temp_dir().join(format!("af-chat-unseen-local-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir temp");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = af_desk_db::DeskDb::open(&dir.join("agentflow.db"), Some(&migrations))
+            .expect("open db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO provider_accounts \
+                 (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+                  profile_dir, created_at, updated_at, archived_at) \
+                 VALUES ('acc-acme-ready', 'acme-local', 'Ready', 'local_none', 1, 'host_default', \
+                         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO provider_accounts \
+                 (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+                  profile_dir, created_at, updated_at, archived_at) \
+                 VALUES ('acc-acme-off', 'acme-local', 'Off', 'local_none', 0, 'host_default', \
+                         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO provider_accounts \
+                 (id, provider_kind, label, auth_mode, enabled, profile_isolation, \
+                  profile_dir, created_at, updated_at, archived_at) \
+                 VALUES ('acc-acme-arch', 'acme-local', 'Arch', 'local_none', 1, 'host_default', \
+                         NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed unseen local accounts");
+
+        assert!(
+            !super::chat_account_is_unavailable(&db, "sid-acme", "acme-local", None)
+                .expect("default host login")
+        );
+        assert!(
+            !super::chat_account_is_unavailable(
+                &db,
+                "sid-acme",
+                "acme-local",
+                Some("default:acme-local"),
+            )
+            .expect("own default alias")
+        );
+        assert!(
+            !super::chat_account_is_unavailable(
+                &db,
+                "sid-acme",
+                "acme-local",
+                Some("acc-acme-ready"),
+            )
+            .expect("ready local_none account")
+        );
+        for unavailable in [
+            "acc-acme-off",
+            "acc-acme-arch",
+            "acc-acme-deleted",
+            "default:codex",
+        ] {
+            assert!(
+                super::chat_account_is_unavailable(
+                    &db,
+                    "sid-acme",
+                    "acme-local",
+                    Some(unavailable),
+                )
+                .expect("unavailable account"),
+                "expected unavailable for {unavailable}"
+            );
+        }
+        db.set_session_login_in_use("sid-acme", "acme-local", Some("acc-acme-off"))
+            .expect("record login in use");
+        assert!(
+            super::chat_account_is_unavailable(&db, "sid-acme", "acme-local", None)
+                .expect("unavailable from login in use")
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn codex_startup_timeout_ordering_and_validation() {
         assert!(super::CODEX_CLIENT_STARTUP_TIMEOUT > super::CODEX_SERVER_STARTUP_TIMEOUT);
         assert!(super::turn_timeout_duration() > super::CODEX_CLIENT_STARTUP_TIMEOUT);
@@ -16766,8 +15685,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
         );
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("lock") = Some(cli);
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (mut sess, _) = db
@@ -16887,6 +15810,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -16918,6 +15842,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -16965,8 +15890,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         std::fs::set_permissions(&agy_mock, std::fs::Permissions::from_mode(0o755))
             .expect("chmod agy mock");
 
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("lock") = Some(agy_mock);
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        *state.env.test_provider_bin.lock().expect("lock") = Some(agy_mock);
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let turn_val = db
@@ -17073,8 +16002,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         std::fs::set_permissions(&agy_mock, std::fs::Permissions::from_mode(0o755))
             .expect("chmod agy mock");
 
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("lock") = Some(agy_mock);
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        *state.env.test_provider_bin.lock().expect("lock") = Some(agy_mock);
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (sess, _) = db
@@ -18255,8 +17188,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let migrations = af_desk_db::test_support::migrations_dir();
         let db =
             std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().expect("lock") = Some(claude_mock.clone());
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        *state.env.test_provider_bin.lock().expect("lock") = Some(claude_mock.clone());
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (proj, _) = db
@@ -18396,14 +17333,14 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         dir: std::path::PathBuf,
         calls_log: std::path::PathBuf,
         db: std::sync::Arc<af_desk_db::DeskDb>,
-        state: std::sync::Arc<crate::routes_batch3::Batch3State>,
+        state: std::sync::Arc<crate::session_state::SessionRuntimeState>,
         realtime: std::sync::Arc<crate::event_hub::Batch4State>,
         session_id: String,
     }
 
     #[cfg(unix)]
     impl ClaudeDowngradeHarness {
-        fn new(label: &str, accept_edits_body: &str) -> Self {
+        pub fn new(label: &str, accept_edits_body: &str) -> Self {
             use std::os::unix::fs::PermissionsExt;
 
             let dir = std::env::temp_dir().join(format!(
@@ -18445,8 +17382,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             let db = std::sync::Arc::new(
                 af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"),
             );
-            let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-            *state.test_provider_bin.lock().expect("lock") = Some(claude_mock);
+            let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                    std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+                )),
+            ));
+            *state.env.test_provider_bin.lock().expect("lock") = Some(claude_mock);
             let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
             let (proj, _) = db
                 .create_project(&json!({
@@ -18475,7 +17416,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             }
         }
 
-        async fn run_turn(&self, text: &str) -> af_desk_db::TurnRecord {
+        pub async fn run_turn(&self, text: &str) -> af_desk_db::TurnRecord {
             let current = self.db.get_session(&self.session_id).expect("get session");
             let turn_val = self
                 .db
@@ -18556,7 +17497,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 .collect()
         }
 
-        fn finish(self) {
+        pub fn finish(self) {
             super::instruction_receipts::invalidate_session_turn_context(&self.session_id);
             drop(self.db);
             let _ = std::fs::remove_dir_all(&self.dir);
@@ -18739,6 +17680,74 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         };
         assert_eq!(real.map(acp_retried), [true, true]);
         assert!(!acp_retried(path));
+    }
+
+    #[test]
+    fn transient_auto_retry_blocks_unparsed_tool_or_block_events() {
+        let mut ev = crate::providers::TurnExecutionEvidence::for_turn(false);
+        ev.unknown_tool_or_block_count = 1;
+        assert_eq!(ev.tool_use_count, 0);
+        assert_eq!(ev.output_text_bytes, 0);
+        let err = super::CliTurnError::new("service_unavailable", "503 Service Unavailable");
+        assert!(!super::should_auto_retry_transient_turn_error(&ev, &err));
+    }
+
+    #[test]
+    fn transient_auto_retry_blocks_permission_requests() {
+        let mut ev = crate::providers::TurnExecutionEvidence::for_turn(false);
+        ev.permission_requests = 1;
+        assert_eq!(ev.tool_use_count, 0);
+        assert_eq!(ev.output_text_bytes, 0);
+        let err = super::CliTurnError::new("overloaded", "API Error: 529 upstream error");
+        assert!(!super::should_auto_retry_transient_turn_error(&ev, &err));
+    }
+
+    #[test]
+    fn transient_auto_retry_allows_clean_zero_effect_and_blocks_side_effects() {
+        let transient = super::CliTurnError::new("service_unavailable", "503 Service Unavailable");
+        let non_transient = super::CliTurnError::new("auth_required", "unauthorized");
+
+        let clean = crate::providers::TurnExecutionEvidence::for_turn(false);
+        assert!(super::should_auto_retry_transient_turn_error(
+            &clean, &transient
+        ));
+        assert!(super::should_auto_retry_transient_turn_error(
+            &crate::providers::TurnExecutionEvidence::for_turn(true),
+            &transient
+        ));
+        assert!(!super::should_auto_retry_transient_turn_error(
+            &clean,
+            &non_transient
+        ));
+
+        let mut with_tool = clean.clone();
+        with_tool.tool_use_count = 1;
+        assert!(!super::should_auto_retry_transient_turn_error(
+            &with_tool, &transient
+        ));
+
+        let mut with_output = clean.clone();
+        with_output.output_text_bytes = 1;
+        assert!(!super::should_auto_retry_transient_turn_error(
+            &with_output,
+            &transient
+        ));
+
+        for mutate in [
+            (|ev: &mut crate::providers::TurnExecutionEvidence| ev.usage.input_tokens = 1)
+                as fn(&mut crate::providers::TurnExecutionEvidence),
+            |ev| ev.usage.output_tokens = 1,
+            |ev| ev.usage.cache_read_tokens = 1,
+            |ev| ev.usage.cache_write_tokens = 1,
+            |ev| ev.usage.reasoning_tokens = 1,
+        ] {
+            let mut with_usage = clean.clone();
+            mutate(&mut with_usage);
+            assert!(!super::should_auto_retry_transient_turn_error(
+                &with_usage,
+                &transient
+            ));
+        }
     }
 
     #[test]
@@ -19090,7 +18099,11 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let next_tid = next_turn["turnId"].as_str().expect("turnId");
         let _ = prior_turn_id;
 
-        let state = super::Arc::new(super::Batch3State::default());
+        let state = super::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
         *state.test_utility_executor.lock().expect("lock") =
             Some(super::Arc::new(FixedExec("UTILITY_RESEED_SUMMARY_OK")));
         let (ctx_enabled, _) = super::resolve_handoff_context_for_session(
@@ -19599,55 +18612,16 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .unwrap();
         session.id = "missing-session-id".to_string();
 
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
-        let cli = super::ProviderCli {
-            binary: std::path::PathBuf::from("claude"),
-            path: "/usr/bin:/bin".to_string(),
-            cwd: dir.clone(),
-            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
-            clear_inherited_env: false,
-            project_ci_env: false,
-            test_exec_env: None,
-        };
-        let trace = InvocationTrace::root();
         let mut resolved_account_id = Some("acc-c1".to_string());
         let (_cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
-        let public_project_id =
-            super::TurnPublicProjectIdSlot::for_turn(session.project_id.clone());
 
         let result = super::run_session_account_failover(
             super::SessionFailoverContext {
                 db: &db,
-                state: &state,
-                realtime: &realtime,
                 data_dir: &dir,
                 provider: crate::providers::SupportedProvider::Claude,
-                cli: &cli,
-                role_extras: &crate::orchestration::pm_runtime::RoleTurnExtras::default(),
-                preferred_cwd: "/tmp/ws",
-                thread_id: "th-1",
-                turn_id: "turn-1",
-                prompt: "hello",
-                attachments: &[],
-                extra_readable_dirs: &[],
-                trace: &trace,
-                autonomy_input: af_protocol::policy::AutonomyInput {
-                    requested: af_protocol::policy::AutonomyLevel::WorkspaceAuto,
-                    owner_cap: af_protocol::policy::AutonomyLevel::Full,
-                    unattended_cap: af_protocol::policy::AutonomyLevel::Supervised,
-                    shape_cap: af_protocol::policy::AutonomyLevel::Full,
-                    parent_cap: af_protocol::policy::AutonomyLevel::Full,
-                    grant: af_protocol::policy::ElevationGrant::Owner,
-                    attended: true,
-                    is_blackbox: false,
-                },
-                heartbeat_interval: std::time::Duration::from_secs(1),
-                cancel_timeout: std::time::Duration::from_secs(1),
-                effective_model: None,
                 first_limit_scope: &crate::account_failover::RateLimitScope::AccountWide,
                 first_zero_side_effects: true,
-                public_project_id: &public_project_id,
                 initial_auth_generation: Some(1),
             },
             &mut session,
@@ -19657,17 +18631,13 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         )
         .await;
 
-        match result {
-            super::SessionFailoverResult::TerminalLimit {
-                meta,
-                message_override,
-                ..
-            } => {
-                assert!(!meta.all_backups_limited);
-                assert!(message_override.is_none());
-            }
-            _ => panic!("expected TerminalLimit on update_session DB error"),
-        }
+        let super::SessionFailoverResult::TerminalLimit {
+            meta,
+            message_override,
+            ..
+        } = result;
+        assert!(!meta.all_backups_limited);
+        assert!(message_override.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -20681,8 +19651,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).unwrap(),
         );
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().unwrap() = Some(cli);
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        *state.env.test_provider_bin.lock().unwrap() = Some(cli);
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (sess, _) = db
@@ -20906,7 +19880,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             code_permission
         ));
 
-        let turn_val = db
+        let _ = db
             .append_session_turn_message(
                 &session.id,
                 "messages",
@@ -20914,59 +19888,17 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 TurnOrigin::Host,
             )
             .unwrap();
-        let thread_id = turn_val["threadId"].as_str().unwrap().to_string();
-        let turn_id = turn_val["turnId"].as_str().unwrap().to_string();
 
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        state.set_local_mcp_endpoint(Some("http://127.0.0.1:19999/mcp".to_string()));
-        let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
-        let provider_cli = super::ProviderCli {
-            binary: cli,
-            path: "/usr/bin:/bin".to_string(),
-            cwd: dir.clone(),
-            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
-            clear_inherited_env: false,
-            project_ci_env: false,
-            test_exec_env: None,
-        };
-        let trace = InvocationTrace::root();
         let mut resolved_account_id = Some("acc-c1".to_string());
         let (_cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
-        let public_project_id =
-            super::TurnPublicProjectIdSlot::for_turn(session.project_id.clone());
 
         let result = super::run_session_account_failover(
             super::SessionFailoverContext {
                 db: &db,
-                state: &state,
-                realtime: &realtime,
                 data_dir: &dir,
                 provider: crate::providers::SupportedProvider::Claude,
-                cli: &provider_cli,
-                role_extras: &crate::orchestration::pm_runtime::RoleTurnExtras::default(),
-                preferred_cwd: &dir.to_string_lossy(),
-                thread_id: &thread_id,
-                turn_id: &turn_id,
-                prompt: "Compare?",
-                attachments: &[],
-                extra_readable_dirs: &[],
-                trace: &trace,
-                autonomy_input: af_protocol::policy::AutonomyInput {
-                    requested: af_protocol::policy::AutonomyLevel::WorkspaceAuto,
-                    owner_cap: af_protocol::policy::AutonomyLevel::Full,
-                    unattended_cap: af_protocol::policy::AutonomyLevel::Supervised,
-                    shape_cap: af_protocol::policy::AutonomyLevel::Full,
-                    parent_cap: af_protocol::policy::AutonomyLevel::Full,
-                    grant: af_protocol::policy::ElevationGrant::Owner,
-                    attended: true,
-                    is_blackbox: false,
-                },
-                heartbeat_interval: std::time::Duration::from_secs(1),
-                cancel_timeout: std::time::Duration::from_secs(1),
-                effective_model: None,
                 first_limit_scope: &crate::account_failover::RateLimitScope::AccountWide,
                 first_zero_side_effects: true,
-                public_project_id: &public_project_id,
                 initial_auth_generation: Some(1),
             },
             &mut session,
@@ -21070,8 +20002,12 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).unwrap(),
         );
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        *state.test_provider_bin.lock().unwrap() = Some(cli);
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        *state.env.test_provider_bin.lock().unwrap() = Some(cli);
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (sess, _) = db
@@ -22052,7 +20988,7 @@ sys.stdout.flush()
                 af_desk_db::UsageInitiatorKind::Unknown,
             )
             .unwrap();
-        let turn_val = db
+        let _ = db
             .append_session_turn_message(
                 &session.id,
                 "messages",
@@ -22060,8 +20996,6 @@ sys.stdout.flush()
                 TurnOrigin::Host,
             )
             .unwrap();
-        let thread_id = turn_val["threadId"].as_str().unwrap().to_string();
-        let turn_id = turn_val["turnId"].as_str().unwrap().to_string();
 
         let public_project_id_slot =
             super::TurnPublicProjectIdSlot::for_turn(session.project_id.clone());
@@ -22075,53 +21009,16 @@ sys.stdout.flush()
             std::fs::remove_file(dir.join("projection.db")).unwrap();
         }
 
-        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
-        let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
-        let provider_cli = super::ProviderCli {
-            binary: cli,
-            path: "/usr/bin:/bin".to_string(),
-            cwd: work_dir.clone(),
-            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
-            clear_inherited_env: false,
-            project_ci_env: false,
-            test_exec_env: None,
-        };
-        let trace = InvocationTrace::root();
         let mut resolved_account_id = Some("acc-c1".to_string());
         let (_cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let sid = session.id.clone();
 
         let fo_ctx = super::SessionFailoverContext {
             db: &db,
-            state: &state,
-            realtime: &realtime,
             data_dir: &dir,
             provider: crate::providers::SupportedProvider::Claude,
-            cli: &provider_cli,
-            role_extras: &crate::orchestration::pm_runtime::RoleTurnExtras::default(),
-            preferred_cwd: &work_dir.to_string_lossy(),
-            thread_id: &thread_id,
-            turn_id: &turn_id,
-            prompt: "edit readme",
-            attachments: &[],
-            extra_readable_dirs: &[],
-            trace: &trace,
-            autonomy_input: af_protocol::policy::AutonomyInput {
-                requested: af_protocol::policy::AutonomyLevel::Supervised,
-                owner_cap: af_protocol::policy::AutonomyLevel::Full,
-                unattended_cap: af_protocol::policy::AutonomyLevel::Supervised,
-                shape_cap: af_protocol::policy::AutonomyLevel::Full,
-                parent_cap: af_protocol::policy::AutonomyLevel::Full,
-                grant: af_protocol::policy::ElevationGrant::Owner,
-                attended: true,
-                is_blackbox: false,
-            },
-            heartbeat_interval: std::time::Duration::from_secs(1),
-            cancel_timeout: std::time::Duration::from_secs(1),
-            effective_model: None,
             first_limit_scope: &crate::account_failover::RateLimitScope::AccountWide,
             first_zero_side_effects: true,
-            public_project_id: &public_project_id_slot,
             initial_auth_generation: Some(1),
         };
 
@@ -22401,5 +21298,1459 @@ sys.stdout.flush()
             .await
             .expect("context after");
         assert_eq!(after, None);
+    }
+
+    struct BehaviorQaTestFixture {
+        root: std::path::PathBuf,
+        data_dir: std::path::PathBuf,
+        workspace: std::path::PathBuf,
+        db: std::sync::Arc<af_desk_db::DeskDb>,
+        project_id: String,
+        day: chrono::NaiveDate,
+        body: &'static str,
+        guide: &'static str,
+        instructions_md: String,
+    }
+
+    impl BehaviorQaTestFixture {
+        fn new(tag: &str) -> Self {
+            let release = af_skill_bundle::registry::find_reviewed_release("qa", "1.1.0")
+                .expect("registry")
+                .expect("qa@1.1.0");
+            let body = std::str::from_utf8(release.raw_skill_md).expect("qa body");
+            let (_, reference) = release
+                .files
+                .iter()
+                .find(|(rel, _)| *rel == crate::skill_mcp::BEHAVIOR_QA_REFERENCE_PATH)
+                .expect("behavior verification reference");
+            let guide = std::str::from_utf8(reference).expect("guide");
+            let root =
+                std::env::temp_dir().join(format!("af-behavior-qa-{tag}-{}", uuid::Uuid::new_v4()));
+            let data_dir = root.join("data");
+            let workspace = root.join("workspace");
+            std::fs::create_dir_all(&data_dir).expect("data dir");
+            std::fs::create_dir_all(workspace.join("src")).expect("workspace src");
+            std::fs::write(
+                workspace.join("Cargo.toml"),
+                "[package]\nname = \"qa-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .expect("Cargo.toml");
+            std::fs::write(
+                workspace.join("src/lib.rs"),
+                "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+            )
+            .expect("lib.rs");
+            let migrations = af_desk_db::test_support::migrations_dir();
+            let db = std::sync::Arc::new(
+                af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"),
+            );
+            let (proj, _) = db
+                .create_project(&json!({
+                    "name": "QaFixture",
+                    "path": workspace.display().to_string(),
+                }))
+                .expect("project");
+            Self {
+                root,
+                data_dir,
+                workspace,
+                db,
+                project_id: proj.id,
+                day: chrono::NaiveDate::from_ymd_opt(2026, 12, 26).expect("day"),
+                body,
+                guide,
+                instructions_md: release.parsed.instructions_md.clone(),
+            }
+        }
+
+        fn session(&self, provider: &str, purpose: Option<&str>) -> super::SessionRecord {
+            let mut payload = json!({
+                "projectId": self.project_id,
+                "provider": provider,
+                "role": "worker",
+                "cwd": self.workspace.display().to_string(),
+                "startMeta": { "pinnedSkills": ["coding-and-review-principles"] },
+            });
+            if let Some(purpose) = purpose {
+                payload["purpose"] = json!(purpose);
+            }
+            self.db
+                .create_session(&payload, af_desk_db::UsageInitiatorKind::Unknown)
+                .expect("session")
+                .0
+        }
+
+        async fn turn(
+            &self,
+            session: &super::SessionRecord,
+            prompt: &str,
+            opts: super::TurnContextResolveOptions,
+        ) -> (super::PreparedSessionTurnContext, String) {
+            let p = super::prepare_session_turn_context_with_options(
+                &self.db,
+                &self.data_dir,
+                session,
+                &session.cwd,
+                prompt,
+                self.day,
+                opts,
+            )
+            .await;
+            let text = format!(
+                "{}\n{}",
+                p.instructions.as_deref().unwrap_or_default(),
+                p.effective_prompt
+            );
+            (p, text)
+        }
+
+        fn persist(
+            &self,
+            session: &mut super::SessionRecord,
+            prepared: &super::PreparedSessionTurnContext,
+            token: Option<String>,
+        ) {
+            crate::agent_instructions::persist_session_skill_receipts(
+                &self.data_dir,
+                &session.id,
+                &prepared.loaded_receipt,
+            )
+            .expect("persist receipts");
+            if token.is_some() {
+                session.resume_token = token;
+            }
+        }
+
+        fn has_slug(prepared: &super::PreparedSessionTurnContext, slug: &str) -> bool {
+            prepared.loaded_receipt.iter().any(|r| r.slug == slug)
+        }
+
+        fn assert_qa(&self, text: &str, count: usize, ctx: &str) {
+            assert_eq!(text.matches(self.body).count(), count, "{ctx} body");
+            assert_eq!(text.matches(self.guide).count(), count, "{ctx} guide");
+            assert_eq!(
+                text.matches(crate::skill_mcp::BEHAVIOR_QA_GUIDANCE).count(),
+                count,
+                "{ctx} guidance"
+            );
+        }
+    }
+
+    impl Drop for BehaviorQaTestFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[tokio::test]
+    async fn behavior_qa_pre_turn_protects_separate_requests_resumed_compaction_and_inline_fallback()
+     {
+        let fx = BehaviorQaTestFixture::new("fallback");
+        let opts = |mcp_off: bool| super::TurnContextResolveOptions {
+            auto_skills_class_b_off: false,
+            skill_mcp_permission: None,
+            skill_mcp_af_bin_override: None,
+            skill_mcp_class_b_off: mcp_off,
+            host_counter: None,
+        };
+
+        for provider in ["claude", "codex", "agy"] {
+            let mut session = fx.session(provider, Some("이거 검증해줘"));
+
+            let (t1, t1_text) = fx.turn(&session, "이거 검증해줘", opts(false)).await;
+            assert!(
+                BehaviorQaTestFixture::has_slug(&t1, "coding-and-review-principles"),
+                "{provider}: mandatory skill must be preserved"
+            );
+            assert!(
+                BehaviorQaTestFixture::has_slug(&t1, "qa"),
+                "{provider}: qa must be selected on behavior QA turn"
+            );
+            fx.assert_qa(&t1_text, 1, &format!("{provider} turn1"));
+            fx.persist(&mut session, &t1, Some(format!("{provider}-tok-1")));
+
+            let (t2, t2_text) = fx.turn(&session, "테스트해봐", opts(false)).await;
+            assert!(
+                t2.effective_prompt
+                    .contains(crate::agent_instructions::AUTO_SKILLS_REMINDER_HEADER),
+                "{provider}: unchanged resumed QA turn should reuse reminder"
+            );
+            assert!(
+                !t2.effective_prompt
+                    .contains(crate::agent_instructions::AUTO_SKILLS_SECTION_HEADER),
+                "{provider}: unchanged resumed QA turn must not re-dump full section"
+            );
+            fx.assert_qa(&t2_text, 1, &format!("{provider} turn2"));
+
+            let (t3, t3_text) = fx
+                .turn(&session, "/compact 이거 검증해줘", opts(false))
+                .await;
+            assert!(
+                t3.effective_prompt
+                    .contains(crate::agent_instructions::AUTO_SKILLS_SECTION_HEADER),
+                "{provider}: compacted QA turn must restore full auto-skills section"
+            );
+            fx.assert_qa(&t3_text, 1, &format!("{provider} turn3"));
+
+            let (t4, t4_text) = fx.turn(&session, "문구를 다듬어줘", opts(false)).await;
+            assert!(
+                BehaviorQaTestFixture::has_slug(&t4, "coding-and-review-principles"),
+                "{provider}: mandatory skill remains on separate turn"
+            );
+            assert!(
+                !BehaviorQaTestFixture::has_slug(&t4, "qa"),
+                "{provider}: QA purpose must not leak into separate user request"
+            );
+            fx.assert_qa(&t4_text, 0, &format!("{provider} turn4"));
+            fx.persist(&mut session, &t4, None);
+
+            let (t5, t5_text) = fx
+                .turn(&session, "/compact 문구를 다듬어줘", opts(false))
+                .await;
+            assert!(
+                !BehaviorQaTestFixture::has_slug(&t5, "qa"),
+                "{provider}: compacted non-QA turn must not inject qa"
+            );
+            fx.assert_qa(&t5_text, 0, &format!("{provider} turn5"));
+
+            let (t6, t6_text) = fx
+                .turn(&session, "/skill:qa 이거 검증해줘", opts(false))
+                .await;
+            assert!(
+                BehaviorQaTestFixture::has_slug(&t6, "coding-and-review-principles"),
+                "{provider}: mandatory skill remains on inline /skill:qa turn"
+            );
+            assert!(
+                !t6_text.contains("qa/SKILL.md\n"),
+                "{provider}: InlineBody must not double-inject qa/SKILL.md"
+            );
+            assert_eq!(
+                t6_text.matches(&fx.instructions_md).count(),
+                1,
+                "{provider}: InlineBody qa instructions must appear once"
+            );
+            assert_eq!(
+                t6_text.matches(fx.guide).count(),
+                1,
+                "{provider} turn6 guide"
+            );
+            assert_eq!(
+                t6_text
+                    .matches(crate::skill_mcp::BEHAVIOR_QA_GUIDANCE)
+                    .count(),
+                1,
+                "{provider} turn6 guidance"
+            );
+
+            let (_, t7_text) = fx.turn(&session, "이거 검증해줘", opts(true)).await;
+            assert_eq!(
+                t7_text
+                    .matches(crate::skill_mcp::BEHAVIOR_QA_GUIDANCE)
+                    .count(),
+                0,
+                "{provider}: AF_B_OFF must disable temporary behavior QA guidance"
+            );
+            assert_eq!(
+                t7_text.matches(fx.guide).count(),
+                0,
+                "{provider} turn7 guide"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn behavior_qa_mcp_turn_trims_redundant_bytes_and_preserves_mandatory_mcp_and_compaction()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = BehaviorQaTestFixture::new("mcp");
+        let fake_af = fx.root.join("fake-af");
+        std::fs::write(&fake_af, "#!/bin/sh\necho '--pin-manifest'\n").expect("fake af");
+        std::fs::set_permissions(&fake_af, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake af");
+        let permission = crate::providers::ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::Supervised,
+            false,
+        );
+        let mcp_opts = || super::TurnContextResolveOptions {
+            auto_skills_class_b_off: false,
+            skill_mcp_permission: Some(permission),
+            skill_mcp_af_bin_override: Some(fake_af.clone()),
+            skill_mcp_class_b_off: false,
+            host_counter: None,
+        };
+        let mandatory_header = "### Skill: coding-and-review-principles@sha256:";
+
+        for provider in ["claude", "codex", "agy"] {
+            let mut session = fx.session(provider, None);
+
+            let (t1, t1_text) = fx.turn(&session, "이거 검증해줘", mcp_opts()).await;
+            assert!(t1.skill_mcp.is_some(), "{provider} turn1 mcp");
+            assert!(
+                t1_text.contains(mandatory_header),
+                "{provider} turn1 mandatory"
+            );
+            assert!(
+                t1_text.contains("<<<skill-mcp qa "),
+                "{provider} turn1 qa mcp"
+            );
+            assert!(
+                t1_text.contains("file references/web.md "),
+                "{provider} turn1 web ref"
+            );
+            assert!(
+                !t1_text.contains(&format!(
+                    "file {} ",
+                    crate::skill_mcp::BEHAVIOR_QA_REFERENCE_PATH
+                )),
+                "{provider}: turn1 must remove redundant behavior-verification file line"
+            );
+            fx.assert_qa(&t1_text, 1, &format!("{provider} turn1"));
+            fx.persist(&mut session, &t1, Some(format!("{provider}-mcp-tok-1")));
+
+            let (t2, t2_text) = fx.turn(&session, "테스트해봐", mcp_opts()).await;
+            assert!(t2.skill_mcp.is_some(), "{provider} turn2 mcp");
+            assert!(
+                !t2_text.contains(mandatory_header),
+                "{provider} turn2 no mandatory re-dump"
+            );
+            fx.assert_qa(&t2_text, 1, &format!("{provider} turn2"));
+            assert!(
+                t2_text.len() < t1_text.len(),
+                "{provider} turn2 saves bytes"
+            );
+
+            let (t3, t3_text) = fx.turn(&session, "/compact 테스트해봐", mcp_opts()).await;
+            assert!(t3.skill_mcp.is_some(), "{provider} turn3 mcp");
+            assert!(
+                t3_text.contains(mandatory_header),
+                "{provider} turn3 restores mandatory"
+            );
+            fx.assert_qa(&t3_text, 1, &format!("{provider} turn3"));
+
+            let (t4, t4_text) = fx.turn(&session, "테스트 코드 작성해줘", mcp_opts()).await;
+            assert!(t4.skill_mcp.is_some(), "{provider} turn4 mcp");
+            fx.assert_qa(&t4_text, 0, &format!("{provider} turn4"));
+        }
+    }
+
+    #[tokio::test]
+    async fn behavior_qa_followup_keeps_non_qa_purpose_terms_and_suppresses_qa() {
+        let fx = BehaviorQaTestFixture::new("purpose-terms");
+        let empty_workspace = fx.root.join("empty-workspace");
+        std::fs::create_dir_all(&empty_workspace).expect("empty workspace");
+        let (empty_project, _) = fx
+            .db
+            .create_project(&json!({
+                "name": "EmptyQaFixture",
+                "path": empty_workspace.display().to_string(),
+            }))
+            .expect("empty project");
+        let (session, _) = fx
+            .db
+            .create_session(
+                &json!({
+                    "projectId": empty_project.id,
+                    "provider": "claude",
+                    "role": "worker",
+                    "cwd": empty_workspace.display().to_string(),
+                    "purpose": "Rust axum 로그인 서버 검증해줘",
+                    "startMeta": { "pinnedSkills": ["coding-and-review-principles"] },
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        let settings = json!({});
+
+        let followup_policy =
+            super::infer_session_auto_skills_policy(&session, &settings, Some("문구를 다듬어줘"));
+        let hint = followup_policy
+            .query_hint
+            .as_deref()
+            .expect("non-QA purpose terms must survive");
+        assert!(hint.contains("Rust"), "hint must keep Rust: {hint}");
+        assert!(hint.contains("axum"), "hint must keep axum: {hint}");
+        assert!(
+            !af_skill_bundle::auto_resolve::requests_behavior_qa(hint),
+            "followup hint must not trigger QA: {hint}"
+        );
+
+        let initial_policy = super::infer_session_auto_skills_policy(&session, &settings, None);
+        assert_eq!(
+            initial_policy.query_hint.as_deref(),
+            Some("Rust axum 로그인 서버 검증해줘")
+        );
+
+        let opts = super::TurnContextResolveOptions {
+            auto_skills_class_b_off: false,
+            skill_mcp_permission: None,
+            skill_mcp_af_bin_override: None,
+            skill_mcp_class_b_off: false,
+            host_counter: None,
+        };
+        let (followup, followup_text) = fx.turn(&session, "문구를 다듬어줘", opts.clone()).await;
+        assert!(
+            BehaviorQaTestFixture::has_slug(&followup, "coding-and-review-principles"),
+            "mandatory skill must remain on followup"
+        );
+        assert!(
+            BehaviorQaTestFixture::has_slug(&followup, "codebase-design"),
+            "preserved Rust purpose term must still select matching skill"
+        );
+        assert!(
+            !BehaviorQaTestFixture::has_slug(&followup, "qa"),
+            "unrelated followup must suppress qa selection"
+        );
+        fx.assert_qa(&followup_text, 0, "unrelated followup");
+
+        let (active_qa, active_qa_text) = fx.turn(&session, "이거 검증해줘", opts).await;
+        assert!(BehaviorQaTestFixture::has_slug(&active_qa, "qa"));
+        fx.assert_qa(&active_qa_text, 1, "active qa followup");
+
+        for (purpose, expected_term) in [
+            ("verify behavior for Rust axum login server", "axum"),
+            ("Rust axum osmani-style verification", "axum"),
+            ("Rust axum QA 검증해줘", "axum"),
+        ] {
+            let mut other = session.clone();
+            other.purpose = purpose.to_string();
+            let policy =
+                super::infer_session_auto_skills_policy(&other, &settings, Some("문구를 다듬어줘"));
+            let retained = policy
+                .query_hint
+                .as_deref()
+                .expect("remaining terms must be retained");
+            assert!(retained.contains("Rust"), "{purpose} -> {retained}");
+            assert!(retained.contains(expected_term), "{purpose} -> {retained}");
+            assert!(
+                !af_skill_bundle::auto_resolve::requests_behavior_qa(retained),
+                "{purpose} -> {retained}"
+            );
+            assert!(
+                !retained
+                    .split_whitespace()
+                    .any(|w| w.eq_ignore_ascii_case("qa")),
+                "{purpose} -> {retained}"
+            );
+        }
+
+        let mut pure_qa = session.clone();
+        pure_qa.purpose = "행동검증".to_string();
+        let pure_policy =
+            super::infer_session_auto_skills_policy(&pure_qa, &settings, Some("문구를 다듬어줘"));
+        assert_eq!(pure_policy.query_hint, None);
+    }
+
+    #[test]
+    fn behavior_qa_inline_budget_protects_mandatory_skill_and_respects_policy_budget() {
+        let fx = BehaviorQaTestFixture::new("inline-budget");
+        let tight_policy = crate::agent_instructions::AutoSkillsPolicy {
+            enabled: true,
+            task_kind: af_skill_bundle::auto_resolve::AutoSkillTaskKind::Coding,
+            max_skills: 6,
+            byte_budget: 5_000,
+            pinned_skill_ids: vec!["coding-and-review-principles".to_string()],
+            query_hint: Some("qa".to_string()),
+        };
+        let baseline =
+            crate::agent_instructions::resolve_workspace_auto_skills_injection_with_mode(
+                &fx.data_dir,
+                &fx.workspace,
+                &tight_policy,
+                false,
+                &crate::agent_instructions::SkillDeliveryMode::InlineBody,
+            )
+            .expect("baseline tight injection");
+        let mut tight = super::resolve_turn_auto_skills_injection(
+            &fx.data_dir,
+            &fx.workspace,
+            &tight_policy,
+            &crate::agent_instructions::SkillDeliveryMode::InlineBody,
+            true,
+        )
+        .expect("tight turn injection");
+        assert!(
+            crate::skill_mcp::inline_section_preserves_mandatory(
+                &baseline.resolution,
+                &baseline.prompt_section,
+                &tight.resolution,
+                &tight.prompt_section,
+            ),
+            "tight inline policy must not starve mandatory skill"
+        );
+        assert!(tight.prompt_section.len() <= tight_policy.byte_budget);
+        let attached_tight = super::attach_behavior_qa_to_injection(
+            &mut tight,
+            "이거 검증해줘",
+            tight_policy.byte_budget,
+        );
+        assert!(
+            attached_tight.is_none(),
+            "QA attachment must not exceed 5,000-byte policy budget"
+        );
+        assert!(tight.prompt_section.len() <= tight_policy.byte_budget);
+
+        let no_qa_policy = crate::agent_instructions::AutoSkillsPolicy {
+            enabled: false,
+            task_kind: af_skill_bundle::auto_resolve::AutoSkillTaskKind::Coding,
+            max_skills: 6,
+            byte_budget: 6_000,
+            pinned_skill_ids: vec!["coding-and-review-principles".to_string()],
+            query_hint: Some("qa".to_string()),
+        };
+        let no_qa_baseline =
+            crate::agent_instructions::resolve_workspace_auto_skills_injection_with_mode(
+                &fx.data_dir,
+                &fx.workspace,
+                &no_qa_policy,
+                false,
+                &crate::agent_instructions::SkillDeliveryMode::InlineBody,
+            )
+            .expect("no-qa baseline");
+        let no_qa = super::resolve_turn_auto_skills_injection(
+            &fx.data_dir,
+            &fx.workspace,
+            &no_qa_policy,
+            &crate::agent_instructions::SkillDeliveryMode::InlineBody,
+            true,
+        )
+        .expect("no-qa turn injection");
+        assert_eq!(no_qa.prompt_section, no_qa_baseline.prompt_section);
+
+        let room_policy = crate::agent_instructions::AutoSkillsPolicy {
+            enabled: true,
+            task_kind: af_skill_bundle::auto_resolve::AutoSkillTaskKind::Coding,
+            max_skills: 6,
+            byte_budget: 16_000,
+            pinned_skill_ids: vec!["coding-and-review-principles".to_string()],
+            query_hint: Some("qa".to_string()),
+        };
+        let room_baseline =
+            crate::agent_instructions::resolve_workspace_auto_skills_injection_with_mode(
+                &fx.data_dir,
+                &fx.workspace,
+                &room_policy,
+                false,
+                &crate::agent_instructions::SkillDeliveryMode::InlineBody,
+            )
+            .expect("room baseline");
+        let mut with_room = super::resolve_turn_auto_skills_injection(
+            &fx.data_dir,
+            &fx.workspace,
+            &room_policy,
+            &crate::agent_instructions::SkillDeliveryMode::InlineBody,
+            true,
+        )
+        .expect("room turn injection");
+        assert!(crate::skill_mcp::inline_section_preserves_mandatory(
+            &room_baseline.resolution,
+            &room_baseline.prompt_section,
+            &with_room.resolution,
+            &with_room.prompt_section,
+        ));
+        let attached = super::attach_behavior_qa_to_injection(
+            &mut with_room,
+            "이거 검증해줘",
+            room_policy.byte_budget,
+        );
+        assert!(
+            attached.is_some(),
+            "QA attachment must succeed when room remains after mandatory skill"
+        );
+        assert!(with_room.prompt_section.len() <= room_policy.byte_budget);
+        assert_eq!(with_room.prompt_section.matches(fx.guide).count(), 1);
+        assert_eq!(
+            with_room
+                .prompt_section
+                .matches(crate::skill_mcp::BEHAVIOR_QA_GUIDANCE)
+                .count(),
+            1
+        );
+    }
+
+    async fn post_inline_report_rpc(
+        attachment: &crate::inline_report_mcp::InlineReportMcpAttachment,
+        body: &serde_json::Value,
+    ) -> serde_json::Value {
+        use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+        use http_body_util::{BodyExt, Full};
+        use hyper_util::rt::TokioIo;
+
+        let addr = attachment
+            .url
+            .strip_prefix("http://")
+            .and_then(|rest| rest.split('/').next())
+            .expect("loopback host:port");
+        let path = attachment
+            .url
+            .strip_prefix("http://")
+            .and_then(|rest| rest.find('/').map(|idx| &rest[idx..]))
+            .expect("path");
+        let stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect inline report server");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("http1 handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = hyper::Request::builder()
+            .method(http::Method::POST)
+            .uri(path)
+            .header(HOST, addr)
+            .header(CONTENT_TYPE, "application/json")
+            .header(AUTHORIZATION, format!("Bearer {}", attachment.token))
+            .body(Full::new(bytes::Bytes::from(body.to_string())))
+            .expect("request");
+        let resp = sender.send_request(req).await.expect("send request");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        serde_json::from_slice(&bytes).expect("json rpc reply")
+    }
+
+    fn sample_inline_report_args() -> serde_json::Value {
+        json!({
+            "version": 1,
+            "title": "Latency summary",
+            "source": "benchmark run",
+            "progress": [
+                { "label": "Suites", "current": 3, "total": 4 }
+            ]
+        })
+    }
+
+    #[tokio::test]
+    async fn inline_report_normal_turn_commits_emits_and_handles_empty_text_and_decision_priority()
+    {
+        use crate::providers::{ResolvedPermission, SupportedProvider};
+
+        let dir = std::env::temp_dir().join(format!("af-d17-s3-commit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db");
+        let (session, _) = db
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        let turn_info = db
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "show progress" }),
+                af_desk_db::write_sessions::TurnOrigin::Owner,
+            )
+            .expect("turn");
+        let turn_id = turn_info["turnId"].as_str().expect("turnId").to_string();
+        let thread_id = turn_info["threadId"]
+            .as_str()
+            .expect("threadId")
+            .to_string();
+
+        let permission = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            false,
+        );
+        let active = super::maybe_prepare_inline_report_mcp_for_turn(
+            &dir,
+            SupportedProvider::Claude,
+            &session,
+            permission,
+            true,
+            false,
+            true,
+        )
+        .await
+        .expect("active inline report mcp");
+        assert!(active.attachment.mcp_config_path.is_some());
+        assert!(
+            active
+                .attachment
+                .mcp_config_path
+                .as_ref()
+                .expect("config path")
+                .exists()
+        );
+        let rpc_reply = post_inline_report_rpc(
+            &active.attachment,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": crate::mcp_contract::MCP_TOOL_RENDER_REPORT,
+                    "arguments": sample_inline_report_args(),
+                }
+            }),
+        )
+        .await;
+        assert_eq!(rpc_reply["result"]["structuredContent"]["ok"], json!(true));
+        assert_eq!(
+            rpc_reply["result"]["structuredContent"]["data"]["state"],
+            json!("staged")
+        );
+
+        let compiled = active.commit().expect("committed report");
+        let (fallback_text, fallback_genui) = super::merge_inline_report_with_turn_output(
+            "   ".to_string(),
+            crate::session_genui::SessionGenuiBlocks::default(),
+            Some(compiled.clone()),
+        );
+        assert_eq!(fallback_text, compiled.fallback_prose_summary());
+        assert!(fallback_text.starts_with("Latency summary:"));
+        assert_eq!(fallback_genui.entries.len(), 1);
+        assert_eq!(
+            fallback_genui.entries[0]["presentation"],
+            json!("report.v1")
+        );
+        assert_eq!(fallback_genui.entries[0]["fenceIndex"], json!(0));
+        assert_eq!(
+            fallback_genui.entries[0]["a2ui"]["dataModel"]["report"]["role"],
+            json!("progress")
+        );
+
+        let existing_decision = crate::session_genui::SessionGenuiBlocks {
+            entries: vec![json!({ "kind": "choice_list", "fenceIndex": 0 })],
+            ..Default::default()
+        };
+        let (kept_text, kept_genui) = super::merge_inline_report_with_turn_output(
+            "decision text".to_string(),
+            existing_decision,
+            Some(compiled),
+        );
+        assert_eq!(kept_text, "decision text");
+        assert_eq!(kept_genui.entries.len(), 1);
+        assert_eq!(kept_genui.entries[0]["kind"], json!("choice_list"));
+
+        let completed = db
+            .complete_session_turn_with_params(
+                af_desk_db::write_sessions::CompleteSessionTurnParams {
+                    session_id: &session.id,
+                    thread_id: &thread_id,
+                    turn_id: &turn_id,
+                    assistant_text: &fallback_text,
+                    resume_token: None,
+                    file_evidence: None,
+                    genui_blocks: fallback_genui.entries.clone(),
+                    expected_provider: Some("claude"),
+                    expected_account_id: Some(session.account_id.as_deref()),
+                },
+            )
+            .expect("complete turn");
+        let item_id = completed["itemId"].as_str().expect("itemId");
+        let events = db.list_events_in_range(0, i64::MAX, 100).expect("events");
+        let completed_ev = events
+            .iter()
+            .find(|ev| {
+                ev.event_type == "agent.item.completed"
+                    && ev.payload["item"]["kind"] == "assistant_message"
+            })
+            .expect("assistant agent.item.completed");
+        let ev_item = &completed_ev.payload["item"];
+        assert_eq!(ev_item["id"], json!(item_id));
+        assert_eq!(ev_item["text"], json!(fallback_text));
+        let item_blocks = ev_item["genuiBlocks"].as_array().expect("genuiBlocks");
+        assert_eq!(item_blocks.len(), 1);
+        assert_eq!(item_blocks[0]["blockId"], json!(format!("{item_id}:0")));
+        assert_eq!(
+            item_blocks[0]["a2ui"]["surfaceId"],
+            json!(format!("{item_id}:0"))
+        );
+        assert_eq!(item_blocks[0]["presentation"], json!("report.v1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inline_report_discard_and_drop_leak_zero_db_rows_or_events() {
+        use crate::providers::{ResolvedPermission, SupportedProvider};
+
+        let dir = std::env::temp_dir().join(format!("af-d17-s3-discard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db");
+        let (session, _) = db
+            .create_session(
+                &json!({
+                    "provider": "codex",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        let turn_info = db
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "show progress" }),
+                af_desk_db::write_sessions::TurnOrigin::Owner,
+            )
+            .expect("turn");
+        let turn_id = turn_info["turnId"].as_str().expect("turnId").to_string();
+        let thread_id = turn_info["threadId"]
+            .as_str()
+            .expect("threadId")
+            .to_string();
+
+        let permission = ResolvedPermission::from_parts(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+        let active = super::maybe_prepare_inline_report_mcp_for_turn(
+            &dir,
+            SupportedProvider::Codex,
+            &session,
+            permission,
+            true,
+            false,
+            true,
+        )
+        .await
+        .expect("active codex inline report mcp");
+        assert!(active.attachment.mcp_config_path.is_none());
+        let gate = active.turn_gate();
+        let rpc_reply = post_inline_report_rpc(
+            &active.attachment,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": crate::mcp_contract::MCP_TOOL_RENDER_REPORT,
+                    "arguments": sample_inline_report_args(),
+                }
+            }),
+        )
+        .await;
+        assert_eq!(rpc_reply["result"]["structuredContent"]["ok"], json!(true));
+        active.discard();
+        assert_eq!(
+            gate.state(),
+            crate::inline_report_mcp::InlineReportTurnState::Discarded
+        );
+        assert!(gate.commit().is_none());
+        assert!(gate.staged_report().is_none());
+
+        let dropped = super::maybe_prepare_inline_report_mcp_for_turn(
+            &dir,
+            SupportedProvider::Agy,
+            &session,
+            permission,
+            true,
+            false,
+            true,
+        )
+        .await
+        .expect("active agy inline report mcp");
+        let dropped_gate = dropped.turn_gate();
+        let _ = post_inline_report_rpc(
+            &dropped.attachment,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": crate::mcp_contract::MCP_TOOL_RENDER_REPORT,
+                    "arguments": sample_inline_report_args(),
+                }
+            }),
+        )
+        .await;
+        drop(dropped);
+        assert_eq!(
+            dropped_gate.state(),
+            crate::inline_report_mcp::InlineReportTurnState::Discarded
+        );
+        assert!(dropped_gate.commit().is_none());
+
+        let _ = db
+            .fail_session_turn(
+                &session.id,
+                &thread_id,
+                &turn_id,
+                "aborted",
+                "cancelled",
+                None,
+            )
+            .expect("fail turn");
+        let events = db.list_events_in_range(0, i64::MAX, 100).expect("events");
+        assert!(events.iter().all(|ev| {
+            ev.payload["item"]["kind"] != "assistant_message"
+                && !ev.payload.to_string().contains("report.v1")
+        }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inline_report_gating_class_b_off_providers_and_auto_retry_safety() {
+        use crate::cli_turn_types::CliTurnError;
+        use crate::providers::{
+            IsolationScope, ResolvedPermission, SupportedProvider, TurnExecutionEvidence,
+        };
+
+        let dir = std::env::temp_dir().join(format!("af-d17-s3-gate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db");
+        let (session, _) = db
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        let mut af_session = session.clone();
+        af_session.af_run = Some("run-1".to_string());
+
+        let writable = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            false,
+        );
+        let readonly = ResolvedPermission::from_parts(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+        let no_tools = ResolvedPermission::from_parts(
+            ToolProfile::NoTools,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+        let unattended_reject = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::UnattendedReject,
+            false,
+        );
+
+        assert!(super::should_attach_session_inline_reports_for_turn(
+            &session, writable, true, false, true
+        ));
+        assert!(super::should_attach_session_inline_reports_for_turn(
+            &session, readonly, true, false, true
+        ));
+        assert!(!super::should_attach_session_inline_reports_for_turn(
+            &session, writable, true, false, false
+        ));
+        assert!(!super::should_attach_session_inline_reports_for_turn(
+            &af_session,
+            writable,
+            true,
+            false,
+            true
+        ));
+        assert!(!super::should_attach_session_inline_reports_for_turn(
+            &session, writable, false, false, true
+        ));
+        assert!(!super::should_attach_session_inline_reports_for_turn(
+            &session, writable, true, true, true
+        ));
+        assert!(!super::should_attach_session_inline_reports_for_turn(
+            &session, no_tools, true, false, true
+        ));
+        assert!(!super::should_attach_session_inline_reports_for_turn(
+            &session,
+            unattended_reject,
+            true,
+            false,
+            true
+        ));
+        assert!(
+            super::maybe_prepare_inline_report_mcp_for_turn(
+                &dir,
+                SupportedProvider::Claude,
+                &session,
+                writable,
+                true,
+                false,
+                false,
+            )
+            .await
+            .is_none()
+        );
+
+        let active = super::maybe_prepare_inline_report_mcp_for_turn(
+            &dir,
+            SupportedProvider::Claude,
+            &session,
+            writable,
+            true,
+            false,
+            true,
+        )
+        .await
+        .expect("active");
+        let instructions = crate::providers::TurnInstructions::empty();
+        let account_env = crate::providers::AccountRuntimeEnv::default();
+
+        let claude_transport = SupportedProvider::Claude.launch(&crate::providers::TurnRequest {
+            prompt: "report",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: writable,
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            inline_report_mcp: Some(active.attachment.clone()),
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: Some(&dir),
+        });
+        match claude_transport {
+            crate::providers::TurnTransport::OneShotCli { spawn, .. } => {
+                assert!(
+                    spawn.args.iter().any(|arg| arg.contains("afdesk_report")),
+                    "claude args missing afdesk_report: {:?}",
+                    spawn.args
+                );
+            }
+            other => panic!("expected claude one-shot cli transport, got {other:?}"),
+        }
+
+        let codex_transport = SupportedProvider::Codex.launch(&crate::providers::TurnRequest {
+            prompt: "report",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: writable,
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            inline_report_mcp: Some(active.attachment.clone()),
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: Some(&dir),
+        });
+        match codex_transport {
+            crate::providers::TurnTransport::OneShotCli { spawn, .. } => {
+                assert!(
+                    spawn
+                        .args
+                        .iter()
+                        .any(|arg| arg.contains("mcp_servers.afdesk_report.url=")),
+                    "codex args missing afdesk_report: {:?}",
+                    spawn.args
+                );
+                assert_eq!(
+                    spawn
+                        .env
+                        .get(crate::mcp_contract::INLINE_REPORT_TOKEN_ENV_VAR),
+                    Some(&active.attachment.token)
+                );
+            }
+            other => panic!("expected codex one-shot cli transport, got {other:?}"),
+        }
+
+        let agy_transport = SupportedProvider::Agy.launch(&crate::providers::TurnRequest {
+            prompt: "report",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: writable,
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            inline_report_mcp: Some(active.attachment.clone()),
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: Some(&dir),
+        });
+        match agy_transport {
+            crate::providers::TurnTransport::AcpSession { plan, .. } => {
+                assert_eq!(
+                    plan.inline_report_mcp
+                        .as_ref()
+                        .map(|ir| ir.server_name.as_str()),
+                    Some(crate::mcp_contract::INLINE_REPORT_MCP_SERVER_NAME)
+                );
+            }
+            other => panic!("expected agy acp transport, got {other:?}"),
+        }
+
+        let transient_err = CliTurnError::new("service_unavailable", "temporarily unavailable");
+        let clean_ev = TurnExecutionEvidence::default();
+        assert!(super::should_auto_retry_transient_turn_error(
+            &clean_ev,
+            &transient_err
+        ));
+        let mut after_render_report_ev = TurnExecutionEvidence::default();
+        after_render_report_ev.tool_use_count = 1;
+        assert!(!super::should_auto_retry_transient_turn_error(
+            &after_render_report_ev,
+            &transient_err
+        ));
+
+        active.discard();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inline_report_empty_response_gate_rejects_dropped_report_and_machine_fallback() {
+        use crate::providers::{ResolvedPermission, SupportedProvider};
+
+        let dir = std::env::temp_dir().join(format!("af-d17-s3-empty-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db");
+        let (session, _) = db
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        let writable = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            false,
+        );
+        let active = super::maybe_prepare_inline_report_mcp_for_turn(
+            &dir,
+            SupportedProvider::Claude,
+            &session,
+            writable,
+            true,
+            false,
+            true,
+        )
+        .await
+        .expect("active");
+        let _ = post_inline_report_rpc(
+            &active.attachment,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": crate::mcp_contract::MCP_TOOL_RENDER_REPORT,
+                    "arguments": sample_inline_report_args(),
+                }
+            }),
+        )
+        .await;
+        let compiled = active.commit().expect("compiled");
+
+        let (mf_text, mf_genui) = super::resolve_turn_output_with_inline_report(
+            true,
+            "   ".to_string(),
+            crate::session_genui::SessionGenuiBlocks::default(),
+            Some(compiled.clone()),
+        );
+        assert!(mf_text.trim().is_empty());
+        assert!(mf_genui.entries.is_empty());
+
+        let (dropped_text, dropped_genui) = super::merge_inline_report_with_caps(
+            "   ".to_string(),
+            crate::session_genui::SessionGenuiBlocks::default(),
+            Some(compiled.clone()),
+            0,
+            crate::decision_grounding_scalars::MAX_GENUI_BLOCKS_BYTES,
+        );
+        assert!(dropped_text.trim().is_empty());
+        assert!(dropped_genui.entries.is_empty());
+
+        let (ok_text, ok_genui) = super::resolve_turn_output_with_inline_report(
+            false,
+            "   ".to_string(),
+            crate::session_genui::SessionGenuiBlocks::default(),
+            Some(compiled.clone()),
+        );
+        assert_eq!(ok_text, compiled.fallback_prose_summary());
+        assert_eq!(ok_genui.entries.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inline_report_claude_auto_fallback_rebuilds_fresh_mcp_config_and_memory_free_prompt() {
+        use crate::providers::{IsolationScope, ResolvedPermission, SupportedProvider};
+
+        let dir = std::env::temp_dir().join(format!("af-d17-s3-cafb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db");
+        let (session, _) = db
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        let writable = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            false,
+        );
+        let instructions = crate::providers::TurnInstructions::empty();
+        let account_env = crate::providers::AccountRuntimeEnv::default();
+        let trace = super::InvocationTrace::root();
+        let memory_free_prompt = "plain prompt without recalled memory";
+
+        let old_active = super::maybe_prepare_inline_report_mcp_for_turn(
+            &dir,
+            SupportedProvider::Claude,
+            &session,
+            writable,
+            true,
+            false,
+            true,
+        )
+        .await
+        .expect("old active");
+        let old_path = old_active
+            .attachment
+            .mcp_config_path
+            .clone()
+            .expect("old config path")
+            .display()
+            .to_string();
+        let old_gate = old_active.turn_gate();
+        let memory_free_base = SupportedProvider::Claude.launch(&crate::providers::TurnRequest {
+            prompt: memory_free_prompt,
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: writable,
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            inline_report_mcp: Some(old_active.attachment.clone()),
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: Some(&dir),
+        });
+        let injected_active = SupportedProvider::Claude.launch(&crate::providers::TurnRequest {
+            prompt: "SECRET_RECALLED_MEMORY\n\nplain prompt without recalled memory",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: writable,
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            inline_report_mcp: Some(old_active.attachment.clone()),
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: Some(&dir),
+        });
+        let initial_base = crate::approved_recall::memory_free_fallback_base(
+            &injected_active,
+            true,
+            Some(&memory_free_base),
+        )
+        .expect("memory-free base");
+        let initial_fallback =
+            crate::providers::claude::transport_with_claude_accept_edits_fallback(initial_base)
+                .unwrap_or_else(|| memory_free_base.clone());
+
+        old_active.discard();
+        assert_eq!(
+            old_gate.state(),
+            crate::inline_report_mcp::InlineReportTurnState::Discarded
+        );
+        assert!(!std::path::Path::new(&old_path).exists());
+
+        let fresh_active = super::maybe_prepare_inline_report_mcp_for_turn(
+            &dir,
+            SupportedProvider::Claude,
+            &session,
+            writable,
+            true,
+            false,
+            true,
+        )
+        .await
+        .expect("fresh active");
+        let fresh_path = fresh_active
+            .attachment
+            .mcp_config_path
+            .clone()
+            .expect("fresh config path")
+            .display()
+            .to_string();
+        assert_ne!(old_path, fresh_path);
+        assert!(std::path::Path::new(&fresh_path).exists());
+
+        let rebuilt = super::rebuild_claude_auto_fallback_transport(
+            true,
+            initial_fallback,
+            Some(&fresh_active),
+            &trace,
+            |inline_report_mcp| {
+                let mut transport =
+                    SupportedProvider::Claude.launch(&crate::providers::TurnRequest {
+                        prompt: memory_free_prompt,
+                        resume_token: None,
+                        model: None,
+                        effort: None,
+                        instructions: &instructions,
+                        handoff_context: None,
+                        permission: writable,
+                        isolation: IsolationScope::Session,
+                        account_env: &account_env,
+                        routing: None,
+                        readonly_mcp: None,
+                        session_work_items_mcp: None,
+                        lsp_bridge_mcp: None,
+                        inline_report_mcp,
+                        skill_mcp: None,
+                        external_mcp: None,
+                        attachments: &[],
+                        extra_readable_dirs: &[],
+                        cwd: Some(&dir),
+                    });
+                if let crate::providers::TurnTransport::OneShotCli { spawn, .. } = &mut transport {
+                    if let Some(pos) = spawn.args.iter().position(|a| a == "--permission-mode")
+                        && pos + 1 < spawn.args.len()
+                    {
+                        spawn.args[pos + 1] = "auto".to_string();
+                    } else {
+                        spawn.args.push("--permission-mode".to_string());
+                        spawn.args.push("auto".to_string());
+                    }
+                }
+                Some(transport)
+            },
+        )
+        .expect("rebuilt fallback transport");
+        match rebuilt {
+            crate::providers::TurnTransport::OneShotCli { spawn, .. } => {
+                assert!(
+                    spawn.args.iter().any(|arg| arg == &fresh_path),
+                    "missing fresh config path: {:?}",
+                    spawn.args
+                );
+                assert!(
+                    spawn.args.iter().all(|arg| arg != &old_path),
+                    "stale deleted config path leaked: {:?}",
+                    spawn.args
+                );
+                assert!(
+                    spawn
+                        .args
+                        .windows(2)
+                        .any(|w| { w[0] == "--permission-mode" && w[1] == "acceptEdits" }),
+                    "expected acceptEdits fallback mode: {:?}",
+                    spawn.args
+                );
+                assert_eq!(spawn.input.as_deref(), Some(memory_free_prompt));
+                assert!(
+                    !spawn
+                        .input
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("SECRET_RECALLED_MEMORY")
+                );
+            }
+            other => panic!("expected one-shot cli transport, got {other:?}"),
+        }
+
+        fresh_active.discard();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inline_report_failover_respects_auto_turn_flag() {
+        use crate::providers::{ResolvedPermission, SupportedProvider};
+
+        let dir = std::env::temp_dir().join(format!("af-d17-s3-foauto-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db");
+        let (session, _) = db
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        let writable = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            false,
+        );
+
+        assert!(
+            super::maybe_prepare_inline_report_mcp_for_turn(
+                &dir,
+                SupportedProvider::Claude,
+                &session,
+                writable,
+                true,
+                true,
+                true,
+            )
+            .await
+            .is_none()
+        );
+        let active = super::maybe_prepare_inline_report_mcp_for_turn(
+            &dir,
+            SupportedProvider::Claude,
+            &session,
+            writable,
+            true,
+            false,
+            true,
+        )
+        .await;
+        assert!(active.is_some());
+        if let Some(a) = active {
+            a.discard();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

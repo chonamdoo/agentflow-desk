@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 /**
@@ -18,6 +19,7 @@ export function FolderBrowser({
   onChange: (path: string) => void;
 }) {
   const client = useClient();
+  const { t } = useI18n();
   const [path, setPath] = useState<string | null>(null);
   const [showHidden, setShowHidden] = useState(false);
   const [typed, setTyped] = useState<string | null>(null);
@@ -32,20 +34,20 @@ export function FolderBrowser({
   const entries = (data?.entries ?? []).filter((e) => showHidden || !e.hidden);
   const places = data
     ? [
-        { label: "Home", path: data.home },
+        { label: t("folderBrowser.home"), path: data.home },
         ...data.roots.map((r) => ({ label: r.name, path: r.path })),
       ]
     : [];
 
   return (
-    <div className="min-w-0 max-w-full overflow-hidden rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+    <div className="min-w-0 max-w-full overflow-hidden rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1)]">
       <div className="flex items-center gap-1 border-b border-border px-2 py-1.5">
         <Button
           variant="ghost"
           size="icon-xs"
           disabled={!data?.parent}
           onClick={() => data?.parent && setPath(data.parent)}
-          aria-label="Up one folder"
+          aria-label={t("folderBrowser.upOneFolder")}
         >
           <ArrowUp />
         </Button>
@@ -74,7 +76,7 @@ export function FolderBrowser({
             checked={showHidden}
             onChange={(e) => setShowHidden(e.target.checked)}
           />{" "}
-          hidden
+          {t("folderBrowser.hidden")}
         </label>
       </div>
       <div className="flex min-w-0">
@@ -105,7 +107,7 @@ export function FolderBrowser({
             <div className="p-3 text-xs text-status-failed">{(error as Error).message}</div>
           )}
           {!isLoading && !error && entries.length === 0 && (
-            <div className="p-3 text-xs text-muted-foreground">No folders here.</div>
+            <div className="p-3 text-xs text-muted-foreground">{t("folderBrowser.empty")}</div>
           )}
           {entries.map((e) => (
             <div
@@ -138,7 +140,7 @@ export function FolderBrowser({
                 type="button"
                 onClick={() => setPath(e.path)}
                 className="mr-1 flex size-6 shrink-0 items-center justify-center rounded opacity-0 group-hover:opacity-100 hover:bg-background focus-visible:opacity-100 touch:opacity-100"
-                aria-label={`Open ${e.name}`}
+                aria-label={t("folderBrowser.openFolder", { name: e.name })}
               >
                 <ChevronRight className="size-3.5" />
               </button>
@@ -160,8 +162,8 @@ export function FolderBrowser({
         <input
           value={typed ?? value ?? ""}
           onChange={(e) => setTyped(e.target.value)}
-          placeholder="Select a folder · double-click to open · or paste a path and press Enter"
-          aria-label="Folder path"
+          placeholder={t("folderBrowser.placeholder")}
+          aria-label={t("folderBrowser.pathLabel")}
           className="w-full bg-transparent px-3 py-1.5 font-mono text-2xs text-muted-foreground outline-none placeholder:text-muted-foreground/70 focus:text-foreground"
         />
       </form>

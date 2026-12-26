@@ -14,9 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::automation_engine::AutomationRuntime;
-use crate::bot_chat_runner::resolve_account_runtime_env;
-use crate::event_hub::sync_db_events_and_notify;
+pub use crate::bot_chat_runner::resolve_account_runtime_env;
+use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::providers::contract::{
     ContractFeature, ProviderContractAction, ProviderContractRejection,
     evaluate_provider_contract_action,
@@ -26,15 +25,15 @@ use crate::providers::{
     SupportedProvider, TurnInstructions, TurnRequest,
     drivers::{ProviderCli, TurnHandles, run_turn},
 };
-use crate::routes_batch3::Batch3State;
 use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+use crate::session_state::SessionRuntimeState;
 
 const DEFAULT_UTILITY_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_MAX_OUTPUT_CHARS: usize = 512;
 const MAX_MODEL_ID_CHARS: usize = 160;
 const MAX_DEDUP_KEYS: usize = 4_096;
 
-pub(crate) fn digest_hex(input: &str) -> String {
+pub fn digest_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
     let digest = hasher.finalize();
@@ -50,7 +49,7 @@ pub(crate) fn global_handoff_dedup() -> &'static UtilityDedupCache {
     DEDUP.get_or_init(UtilityDedupCache::default)
 }
 
-pub(crate) fn global_notice_dedup() -> &'static UtilityDedupCache {
+pub fn global_notice_dedup() -> &'static UtilityDedupCache {
     static DEDUP: std::sync::OnceLock<UtilityDedupCache> = std::sync::OnceLock::new();
     DEDUP.get_or_init(UtilityDedupCache::default)
 }
@@ -58,7 +57,7 @@ pub(crate) fn global_notice_dedup() -> &'static UtilityDedupCache {
 struct TempUtilityCwd(PathBuf);
 
 impl TempUtilityCwd {
-    fn create() -> Self {
+    pub fn create() -> Self {
         let path = std::env::temp_dir().join(format!(
             "af-utility-cwd-{}-{}",
             std::process::id(),
@@ -325,9 +324,7 @@ fn is_utility_provider_off(provider: &str) -> bool {
     matches!(provider, "none" | "off" | "disabled")
 }
 
-pub(crate) fn ensure_utility_provider_capable(
-    provider: &str,
-) -> Result<(), ProviderContractRejection> {
+pub fn ensure_utility_provider_capable(provider: &str) -> Result<(), ProviderContractRejection> {
     if provider == "auto" || is_utility_provider_off(provider) {
         return Ok(());
     }
@@ -432,7 +429,7 @@ pub(crate) fn resolve_utility_route(
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct UtilityModelRequest {
+pub struct UtilityModelRequest {
     pub job: UtilityJob,
     pub prompt: String,
     pub allow_tools: bool,
@@ -441,15 +438,15 @@ pub(crate) struct UtilityModelRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum UtilityModelError {
+pub enum UtilityModelError {
     Timeout,
     Failed(String),
 }
 
-pub(crate) type UtilityModelFuture<'a> =
+pub type UtilityModelFuture<'a> =
     Pin<Box<dyn Future<Output = Result<String, UtilityModelError>> + Send + 'a>>;
 
-pub(crate) trait UtilityModelExecutor: Send + Sync {
+pub trait UtilityModelExecutor: Send + Sync {
     fn execute<'a>(
         &'a self,
         provider: &'a str,
@@ -460,12 +457,12 @@ pub(crate) trait UtilityModelExecutor: Send + Sync {
 
 pub(crate) struct HostUtilityModelExecutor {
     db: Arc<DeskDb>,
-    state: Weak<Batch3State>,
+    state: Weak<SessionRuntimeState>,
     data_dir: PathBuf,
 }
 
 impl HostUtilityModelExecutor {
-    pub(crate) fn new(db: Arc<DeskDb>, state: Arc<Batch3State>, data_dir: PathBuf) -> Self {
+    pub fn new(db: Arc<DeskDb>, state: Arc<SessionRuntimeState>, data_dir: PathBuf) -> Self {
         Self {
             db,
             state: Arc::downgrade(&state),
@@ -474,9 +471,9 @@ impl HostUtilityModelExecutor {
     }
 }
 
-pub(crate) fn make_utility_executor(
+pub fn make_utility_executor(
     db: Arc<DeskDb>,
-    state: Arc<Batch3State>,
+    state: Arc<SessionRuntimeState>,
     data_dir: PathBuf,
 ) -> Arc<dyn UtilityModelExecutor> {
     #[cfg(any(test, feature = "test-support"))]
@@ -538,6 +535,7 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
             let resolved_model =
                 crate::policy_shadow::resolved_model_for_cli(&policy_resolved.resolved_model);
             let _turn_guard = state
+                .env
                 .provider_update
                 .try_acquire_turn_guard(provider)
                 .map_err(|_| {
@@ -546,7 +544,7 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
                     )
                 })?;
             let cwd_guard = TempUtilityCwd::create();
-            let cli = ProviderCli::resolve(&state, provider, &self.data_dir, cwd_guard.path())
+            let cli = ProviderCli::resolve(&state.env, provider, &self.data_dir, cwd_guard.path())
                 .map_err(|_| UtilityModelError::Failed("provider_cli_unavailable".to_string()))?;
             let env_res = resolve_account_runtime_env(
                 &self.db,
@@ -593,6 +591,7 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
                         readonly_mcp: None,
                         session_work_items_mcp: None,
                         lsp_bridge_mcp: None,
+                        inline_report_mcp: None,
                         skill_mcp: None,
                         external_mcp: None,
                         attachments: &[],
@@ -643,7 +642,7 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
 }
 
 #[derive(Default)]
-pub(crate) struct UtilityDedupCache {
+pub struct UtilityDedupCache {
     inner: Mutex<(HashSet<String>, VecDeque<String>)>,
 }
 
@@ -873,14 +872,21 @@ fn update_automatic_session_title(
     Ok(updated)
 }
 
+pub(crate) struct PostTurnRuntime {
+    pub db: Arc<DeskDb>,
+    pub state: Arc<SessionRuntimeState>,
+    pub realtime: Arc<Batch4State>,
+    pub data_dir: PathBuf,
+}
+
 pub(crate) fn spawn_post_turn_utility_jobs(
-    runtime: AutomationRuntime,
+    runtime: PostTurnRuntime,
     session: &SessionRecord,
     turn_id: &str,
     assistant_text: &str,
     settings: Value,
 ) {
-    let AutomationRuntime {
+    let PostTurnRuntime {
         db,
         state,
         realtime,
@@ -1018,7 +1024,7 @@ pub(crate) fn spawn_post_turn_utility_jobs(
     });
 }
 
-pub(crate) fn normalize_legacy_utility_followups(items: &mut [Value]) {
+pub fn normalize_legacy_utility_followups(items: &mut [Value]) {
     for item in items {
         let Some(obj) = item.as_object_mut() else {
             continue;
@@ -1141,7 +1147,7 @@ pub(crate) fn persist_followups_item(
     })
 }
 
-pub(crate) async fn resolve_notice_summary_with_executor(
+pub async fn resolve_notice_summary_with_executor(
     settings: &Value,
     notice_id: &str,
     raw_text: &str,
@@ -1173,7 +1179,7 @@ pub(crate) async fn resolve_notice_summary_with_executor(
     res.text.and_then(|s| sanitize_utility_output(&s, 200))
 }
 
-pub(crate) async fn resolve_handoff_summary_with_executor(
+pub async fn resolve_handoff_summary_with_executor(
     settings: &Value,
     dedup_key: &str,
     source_text: &str,
@@ -1225,7 +1231,7 @@ mod tests {
             })
         }
 
-        fn timeout(delay_ms: u64) -> Arc<Self> {
+        pub fn timeout(delay_ms: u64) -> Arc<Self> {
             Arc::new(Self {
                 calls: AtomicUsize::new(0),
                 last_allow_tools: Mutex::new(None),

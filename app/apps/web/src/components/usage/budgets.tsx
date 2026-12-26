@@ -3,6 +3,7 @@ import { BellRing, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { NumberField } from "@/components/common/number-field";
+import { NaraNum } from "@/components/nara";
 import { Button } from "@/components/ui/button";
 import { Meter } from "@/components/ui/design-system";
 import {
@@ -12,6 +13,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useI18n } from "@/lib/i18n";
 import { useSnapshot } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useBudgets, useSaveUsageSettings, useUsageSettings } from "./api";
@@ -40,19 +42,21 @@ function BudgetRow({
   const { budget, spentUsd, percent, state } = status;
   return (
     <div className="space-y-2 py-3.5" data-testid="budget-row" data-budget-state={state}>
-      <div className="flex items-center gap-2 text-xs">
-        <span className="t-ui font-semibold text-fg">{scope}</span>
-        <span className="text-fg4">
-          · {budget.period === "daily" ? "per day" : "per month"} · alert at {budget.warnAtPercent}%
-        </span>
+      <div className="flex items-start gap-2 text-xs">
+        <NaraNum
+          label={`${scope} · ${budget.period === "daily" ? "per day" : "per month"} · alert at ${budget.warnAtPercent}%`}
+          value={`${money(spentUsd)} / ${money(budget.limitUsd)}`}
+          compareLabel={`${Math.round(percent)}%`}
+          className="min-w-0 flex-1"
+        />
         <span
           className={cn(
-            "ml-auto text-2xs",
+            "shrink-0 pt-0.5 text-[length:var(--t-2xs)]",
             state === "exceeded"
               ? "font-semibold text-[var(--failed)]"
               : state === "warning"
                 ? "font-semibold text-[var(--needs)]"
-                : "font-normal text-fg3",
+                : "font-normal text-[var(--fg3)]",
           )}
         >
           {STATE_TEXT[state]}
@@ -60,6 +64,7 @@ function BudgetRow({
         <Button
           variant="ghost"
           size="icon-xs"
+          className="nara-focus-inset"
           aria-label={`Delete ${scope} budget`}
           onClick={onDelete}
         >
@@ -72,9 +77,6 @@ function BudgetRow({
         tone={BUDGET_METER_TONE[state]}
         aria-label={`${scope} budget progress`}
       />
-      <div className="font-mono text-3xs text-fg4 tabular-nums">
-        {money(spentUsd)} / {money(budget.limitUsd)} ({Math.round(percent)}%)
-      </div>
     </div>
   );
 }
@@ -86,6 +88,7 @@ function scrollToBudgets(panel: HTMLDivElement | null) {
 
 /** Daily and monthly spend alerts, globally or per project, raised as inbox items. */
 export function BudgetsPanel() {
+  const { t } = useI18n();
   const budgets = useBudgets();
   const settings = useUsageSettings();
   const save = useSaveUsageSettings();
@@ -131,7 +134,12 @@ export function BudgetsPanel() {
 
   const list = budgets.data?.budgets ?? [];
   return (
-    <div className="card p-5" id="usage-budgets" ref={scrollToBudgets} data-testid="budgets-panel">
+    <div
+      className="rounded-[var(--r-lg)] bg-[var(--card)] p-5 shadow-[var(--lift-1)]"
+      id="usage-budgets"
+      ref={scrollToBudgets}
+      data-testid="budgets-panel"
+    >
       <div className="flex items-center gap-2">
         <BellRing className="size-4 text-fg4" />
         <h3 className="text-2xs font-semibold text-fg">Budgets and alerts</h3>
@@ -210,10 +218,10 @@ export function BudgetsPanel() {
           />
           <div className="col-span-2 flex justify-end gap-1 md:col-span-1">
             <Button size="sm" variant="ghost" onClick={() => setAdding(false)}>
-              Cancel
+              {t("ambient.cancel")}
             </Button>
             <Button size="sm" onClick={add} disabled={save.isPending}>
-              Save
+              {t("common.save")}
             </Button>
           </div>
         </div>

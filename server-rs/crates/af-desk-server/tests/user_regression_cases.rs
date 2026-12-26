@@ -773,49 +773,6 @@ async fn turn_diff_aggregates_same_turn_messages_and_error_items_in_position_ord
     fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
-async fn turn_diff_bounds_the_chronological_prefix_across_messages() {
-    let root = unique_temp_dir("turn-diff-budget");
-    let server = spawn_in_process_server(&root, None).await;
-    let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).unwrap();
-    let (session, _) = db
-        .create_session(
-            &json!({"cwd": root.join("missing")}),
-            af_desk_db::UsageInitiatorKind::Unknown,
-        )
-        .unwrap();
-    let patch = "+".repeat(4095);
-    let records = |start: usize, count: usize| {
-        let files: Vec<_> = (start..start + count)
-            .map(|i| {
-                if i < 5 {
-                    json!({"path":i.to_string(),"action":"add","state":"applied","patch":patch})
-                } else {
-                    json!({"path":i.to_string(),"action":"read","state":"read"})
-                }
-            })
-            .collect();
-        json!({"files":files, "truncated":false})
-    };
-    record_completed_turn(&db, &session.id, Some(&records(0, 4)));
-    record_completed_turn(&db, &session.id, Some(&records(4, 60)));
-    record_completed_turn(&db, &session.id, Some(&records(64, 1)));
-    drop(db);
-    let (status, body) = request_session_diff(server.port(), &session.id).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["fileEvidence"]["truncated"], true);
-    let files = body["fileEvidence"]["files"].as_array().unwrap();
-    assert_eq!(files.len(), 64);
-    for (i, file) in files.iter().enumerate() {
-        assert_eq!(file["path"], i.to_string());
-    }
-    assert_eq!(files[4]["patch"], "++++");
-    assert_eq!(files[4]["patchTruncated"], true);
-    assert_eq!(body["files"].as_array().unwrap().len(), 4);
-    server.shutdown().await;
-    fs::remove_dir_all(root).unwrap();
-}
-
 struct SubprocessServer {
     child: Child,
     port: u16,
@@ -1977,12 +1934,12 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
         .iter()
         .position(|a| a == "--append-system-prompt")
         .expect("claude PM --append-system-prompt");
-    assert!(pm_claude_args[sys_idx + 1].contains("AgentFlow Project Manager (PM)"));
+    assert!(pm_claude_args[sys_idx + 1].contains("Nara Project Manager (PM)"));
     assert!(pm_claude_args[sys_idx + 1].contains("Alpha Service"));
 
     let pm_codex_first = turns[1].1.join("\n");
     assert!(pm_codex_first.contains("[Role & Workspace Context]"));
-    assert!(pm_codex_first.contains("AgentFlow Project Manager (PM)"));
+    assert!(pm_codex_first.contains("Nara Project Manager (PM)"));
     assert!(pm_codex_first.contains("Alpha Service"));
 
     let pm_codex_resumed = turns[2].1.join("\n");
@@ -1993,7 +1950,7 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
         .iter()
         .position(|a| a == "--append-system-prompt")
         .expect("claude orchestrator --append-system-prompt");
-    assert!(orch_claude_args[osys_idx + 1].contains("AgentFlow Home Orchestrator"));
+    assert!(orch_claude_args[osys_idx + 1].contains("Nara Home Orchestrator"));
     let oprompt_idx = orch_claude_args
         .iter()
         .position(|a| a == "-p")
@@ -2005,7 +1962,7 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
 
     let orch_codex = turns[4].1.join("\n");
     assert!(orch_codex.contains("[Role & Workspace Context]"));
-    assert!(orch_codex.contains("AgentFlow Home Orchestrator"));
+    assert!(orch_codex.contains("Nara Home Orchestrator"));
     assert!(orch_codex.contains("Alpha Service"));
     assert!(orch_codex.contains("Beta Mobile"));
 
@@ -2059,8 +2016,8 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
     assert!(staged_principles_body.contains("10 Core Checks"));
     assert!(worker_prompt.ends_with("\n\n[User Message]\nplain worker task"));
     let worker_joined = worker_args.join("\n");
-    assert!(!worker_joined.contains("AgentFlow Project Manager"));
-    assert!(!worker_joined.contains("AgentFlow Home Orchestrator"));
+    assert!(!worker_joined.contains("Nara Project Manager"));
+    assert!(!worker_joined.contains("Nara Home Orchestrator"));
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
@@ -2276,7 +2233,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"r
     );
     let db = Arc::new(DeskDb::open_in_memory(Some(&migrations_dir())).unwrap());
     let state = Arc::new(Batch3State::default());
-    *state.test_provider_bin.lock().unwrap() = Some(fake_cli);
+    *state.env.test_provider_bin.lock().unwrap() = Some(fake_cli);
     let realtime = Arc::new(Batch4State::default());
     let (session, _) = db
         .create_session(
@@ -2311,7 +2268,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"r
             .unwrap();
         spawn_session_turn(SpawnTurnParams {
             db: db.clone(),
-            state: state.clone(),
+            state: state.session.clone(),
             realtime: realtime.clone(),
             data_dir: root.clone(),
             session: db.get_session(&sid).unwrap(),

@@ -61,10 +61,12 @@ internal fun SessionWorkItemsSection(
     LaunchedEffect(sessionId, state.createSuccessSeq) {
         if (state.createSuccessSeq > handledCreateSeq) {
             handledCreateSeq = state.createSuccessSeq
-            draftTitle = ""
-            draftAssignee = ""
-            draftConstraint = ""
-            showComposer = false
+            if (!state.createSuccessFromTodoSheet) {
+                draftTitle = ""
+                draftAssignee = ""
+                draftConstraint = ""
+                showComposer = false
+            }
         }
     }
 
@@ -88,7 +90,7 @@ internal fun SessionWorkItemsSection(
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
                 Text(
-                    text = "세션 작업 체크리스트",
+                    text = "할 일",
                     style = MaterialTheme.typography.titleSmall,
                     color = tokens.fg,
                 )
@@ -339,6 +341,15 @@ private fun SessionWorkItemRow(
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         ) {
             MonoTag("r${item.revision}")
+            if (item.pinned) {
+                MonoTag("고정")
+            }
+            if (item.humanProtected) {
+                MonoTag("사용자 보호")
+            }
+            item.lastEditor?.let { actor ->
+                MonoTag("최근 편집:${actor.labelKo}")
+            }
             item.assignee?.takeIf { it.isNotBlank() }?.let { MonoTag("담당:$it") }
             if (item.dependsOn.isNotEmpty()) {
                 MonoTag("의존:${item.dependsOn.joinToString(",")}")
@@ -417,6 +428,13 @@ private fun SessionWorkItemRow(
                 }
             }
         } else {
+            if (canEdit) {
+                SecondaryActionButton(
+                    label = "다시 열기",
+                    onClick = { onTransition(SessionWorkItemStatus.OPEN, null) },
+                    modifier = Modifier.fillMaxWidth().testTag("work_item_reopen_${item.id}"),
+                )
+            }
             SecondaryActionButton(
                 label = "항목 이력",
                 onClick = onShowHistory,

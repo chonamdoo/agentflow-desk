@@ -1,81 +1,20 @@
+use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use af_desk_db::pm_swarm::RoleTurnGuard;
 use af_desk_db::{DbError, DeskDb};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::routes_batch1::run_db;
+use crate::event_hub::Batch4State;
+use crate::http_primitives::run_db;
+use crate::orchestration::fleet_runtime::OrchestrationRuntime;
+use crate::session_state::SessionRuntimeState;
 
 pub const MAX_TURNS_PER_USER_MESSAGE: i64 = 3;
 pub const ESTOP_ACTIVE_CODE: &str = "estop_active";
 
-/// Authorization carried with one role turn: the grant minted at wake time and the user turn it belongs to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TurnWake {
-    pub grant: WakeGrant,
-    pub user_turn_id: String,
-}
-
-impl TurnWake {
-    pub(crate) fn encode(&self) -> Option<String> {
-        serde_json::to_string(self).ok()
-    }
-
-    pub(crate) fn decode(raw: &str) -> Option<Self> {
-        serde_json::from_str(raw).ok()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RoleTarget {
-    Orchestrator,
-    Pm(String),
-}
-
-impl RoleTarget {
-    pub fn role(&self) -> &'static str {
-        match self {
-            Self::Orchestrator => "orchestrator",
-            Self::Pm(_) => "pm",
-        }
-    }
-
-    pub fn project_id(&self) -> Option<&str> {
-        match self {
-            Self::Orchestrator => None,
-            Self::Pm(project_id) => Some(project_id),
-        }
-    }
-
-    pub fn from_session(role: &str, project_id: Option<&str>) -> Option<Self> {
-        match role.trim().to_ascii_lowercase().as_str() {
-            "orchestrator" => Some(Self::Orchestrator),
-            "pm" => project_id
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(|id| Self::Pm(id.to_string())),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WakeProvenance {
-    User,
-    TransitionNotice,
-    Relay,
-}
-
-impl WakeProvenance {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::TransitionNotice => "transition_notice",
-            Self::Relay => "relay",
-        }
-    }
-}
+pub use crate::turn_wake::{RoleTarget, TurnWake, WakeGrant, WakeProvenance};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WakeOrigin<'a> {
@@ -89,70 +28,6 @@ pub enum WakeOrigin<'a> {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WakeGrant {
-    home_relay: Option<af_desk_db::pm_swarm::HomeRelay>,
-    target: RoleTarget,
-    provenance: WakeProvenance,
-    estop_epoch: i64,
-    binding_id: Option<String>,
-    pending_consume: Option<String>,
-    turn_index: i64,
-    may_start_sessions: bool,
-}
-
-impl WakeGrant {
-    pub fn target(&self) -> &RoleTarget {
-        &self.target
-    }
-
-    pub fn provenance(&self) -> WakeProvenance {
-        self.provenance
-    }
-
-    pub fn estop_epoch(&self) -> i64 {
-        self.estop_epoch
-    }
-
-    pub fn binding_id(&self) -> Option<&str> {
-        self.binding_id.as_deref()
-    }
-
-    pub fn turn_index(&self) -> i64 {
-        self.turn_index
-    }
-
-    pub fn may_start_sessions(&self) -> bool {
-        self.may_start_sessions
-    }
-
-    pub fn user_turn_id<'a>(&'a self, local_turn: &'a str) -> &'a str {
-        self.home_relay
-            .as_ref()
-            .map_or(local_turn, |relay| &relay.home_turn)
-    }
-
-    pub fn turn_guard(&self) -> RoleTurnGuard {
-        RoleTurnGuard {
-            home_relay: self.home_relay.clone(),
-            estop_epoch: self.estop_epoch,
-            binding: self.binding_id.clone().zip(self.pending_consume.clone()),
-        }
-    }
-
-    pub fn to_json(&self) -> Value {
-        json!({
-            "role": self.target.role(),
-            "projectId": self.target.project_id(),
-            "provenance": self.provenance.as_str(),
-            "estopEpoch": self.estop_epoch,
-            "bindingId": self.binding_id,
-            "turnIndex": self.turn_index,
-            "mayStartSessions": self.may_start_sessions,
-        })
-    }
-}
-
 fn current_estop_epoch(db: &DeskDb, host_mode: crate::config::HostMode) -> Result<i64, DbError> {
     if let Err(reason) = crate::policy_shadow::enforce_stop_policy(db, host_mode, false, false) {
         return Err(crate::policy_shadow::stop_deny_db_error(reason));
@@ -161,7 +36,7 @@ fn current_estop_epoch(db: &DeskDb, host_mode: crate::config::HostMode) -> Resul
     Ok(epoch)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn authorize_role_wake(
     db: &DeskDb,
     target: RoleTarget,
@@ -214,8 +89,7 @@ pub fn authorize_role_wake_with_host_mode(
     };
     let may_start_sessions =
         provenance == WakeProvenance::User && !matches!(origin, WakeOrigin::SharedTurn { .. });
-    Ok(WakeGrant {
-        home_relay: None,
+    Ok(WakeGrant::new(
         target,
         provenance,
         estop_epoch,
@@ -223,7 +97,7 @@ pub fn authorize_role_wake_with_host_mode(
         pending_consume,
         turn_index,
         may_start_sessions,
-    })
+    ))
 }
 
 #[cfg(test)]
@@ -264,6 +138,43 @@ pub fn authorize_session_turn_with_host_mode(
     }))
 }
 
+pub type HomeRelayFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<WakeOutcome, (String, String)>> + Send + 'a>>;
+
+pub trait HomeWakePort: Send + Sync {
+    fn orchestration(&self) -> &OrchestrationRuntime;
+    fn session_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>>;
+    fn relay_to_pm<'a>(
+        &'a self,
+        parent: &'a TurnWake,
+        home_session: String,
+        project_id: String,
+        message: String,
+    ) -> HomeRelayFuture<'a>;
+}
+
+pub type InboxDeliveryFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Value, (String, String)>> + Send + 'a>>;
+
+pub trait SessionInboxHost: Send + Sync {
+    fn home_wake_port(
+        &self,
+        state: &Arc<SessionRuntimeState>,
+        db: &Arc<DeskDb>,
+        realtime: &Arc<Batch4State>,
+        data_dir: &Path,
+    ) -> Box<dyn HomeWakePort>;
+    fn deliver_user_message<'a>(
+        &'a self,
+        state: &'a Arc<SessionRuntimeState>,
+        db: &'a Arc<DeskDb>,
+        realtime: &'a Arc<Batch4State>,
+        data_dir: &'a Path,
+        session_id: &'a str,
+        message: &'a str,
+    ) -> InboxDeliveryFuture<'a>;
+}
+
 pub trait RoleWakePort {
     type Error: From<DbError>;
 
@@ -295,6 +206,7 @@ pub struct WakeOutcome {
 
 pub struct WakeRequest {
     pub target: RoleTarget,
+    pub session_id: Option<String>,
     pub provenance: WakeProvenance,
     pub binding_id: Option<String>,
     pub raw_sha256: Option<String>,
@@ -309,6 +221,7 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
 ) -> Result<WakeOutcome, P::Error> {
     let WakeRequest {
         target,
+        session_id,
         provenance,
         binding_id,
         raw_sha256,
@@ -316,7 +229,7 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
         body,
     } = request;
     let wake_host_mode = port.host_mode();
-    let grant = run_db(db, move |db| {
+    let (grant, resolved_session_id) = run_db(db, move |db| {
         if let Err(reason) =
             crate::policy_shadow::enforce_stop_policy(db, wake_host_mode, false, false)
         {
@@ -330,14 +243,40 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
             },
             _ => WakeOrigin::Direct,
         };
-        authorize_role_wake_with_host_mode(db, wake_host_mode, target, provenance, origin)
+        let grant =
+            authorize_role_wake_with_host_mode(db, wake_host_mode, target, provenance, origin)?;
+        let resolved_session_id = match session_id {
+            Some(sid) => {
+                let session = db.get_session(&sid)?;
+                if RoleTarget::from_session(&session.role, session.project_id.as_deref()).as_ref()
+                    != Some(grant.target())
+                {
+                    return Err(DbError::Conflict {
+                        code: "role_session_mismatch",
+                        message: "Target session does not match this role".to_string(),
+                    });
+                }
+                if session.archived_at.is_some() || session.status == "archived" {
+                    return Err(DbError::Conflict {
+                        code: "role_session_archived",
+                        message: "Target session is archived".to_string(),
+                    });
+                }
+                Some(sid)
+            }
+            None => None,
+        };
+        Ok((grant, resolved_session_id))
     })
     .await?;
-    let session_id = port.ensure_role_session(grant.target()).await?;
+    let session_id = match resolved_session_id {
+        Some(session_id) => session_id,
+        None => port.ensure_role_session(grant.target()).await?,
+    };
     deliver_granted_role(port, db, session_id, grant, body).await
 }
 
-pub(crate) async fn relay_to_existing_pm<P: RoleWakePort + Sync>(
+pub async fn relay_to_existing_pm<P: RoleWakePort + Sync>(
     port: &P,
     db: &Arc<DeskDb>,
     parent: &TurnWake,
@@ -345,7 +284,7 @@ pub(crate) async fn relay_to_existing_pm<P: RoleWakePort + Sync>(
     project_id: String,
     message: String,
 ) -> Result<WakeOutcome, P::Error> {
-    if parent.grant.target != RoleTarget::Orchestrator || !parent.grant.may_start_sessions {
+    if parent.grant.target() != &RoleTarget::Orchestrator || !parent.grant.may_start_sessions() {
         return Err(DbError::Forbidden {
             code: "provenance_not_user",
             message: "Only a user Home turn can relay a request".into(),
@@ -354,7 +293,7 @@ pub(crate) async fn relay_to_existing_pm<P: RoleWakePort + Sync>(
     }
     let project = project_id.clone();
     let home_turn = parent.user_turn_id.clone();
-    let epoch = parent.grant.estop_epoch;
+    let epoch = parent.grant.estop_epoch();
     let (session_id, turn_no) = run_db(db, move |db| {
         db.recheck_estop_epoch(epoch)?;
         let sid = db
@@ -373,22 +312,22 @@ pub(crate) async fn relay_to_existing_pm<P: RoleWakePort + Sync>(
         Ok((sid, next))
     })
     .await?;
-    let grant = WakeGrant {
-        home_relay: Some(af_desk_db::pm_swarm::HomeRelay {
-            home_session,
-            home_turn: parent.user_turn_id.clone(),
-            project_id: project_id.clone(),
-            turn_no,
-            original_message: message.clone(),
-        }),
-        target: RoleTarget::Pm(project_id),
-        provenance: parent.grant.provenance,
-        estop_epoch: epoch,
-        binding_id: None,
-        pending_consume: None,
-        turn_index: turn_no,
-        may_start_sessions: false,
-    };
+    let grant = WakeGrant::new(
+        RoleTarget::Pm(project_id.clone()),
+        parent.grant.provenance(),
+        epoch,
+        None,
+        None,
+        turn_no,
+        false,
+    )
+    .with_home_relay(af_desk_db::pm_swarm::HomeRelay {
+        home_session,
+        home_turn: parent.user_turn_id.clone(),
+        project_id,
+        turn_no,
+        original_message: message.clone(),
+    });
     deliver_granted_role(
         port,
         db,
@@ -414,7 +353,7 @@ async fn deliver_granted_role<P: RoleWakePort + Sync>(
             .map(std::path::Path::to_path_buf)
             .ok_or_else(|| af_desk_db::DbError::Conflict {
                 code: "data_dir_unavailable",
-                message: "Desk data directory unavailable".to_string(),
+                message: "Nara data directory unavailable".to_string(),
             })?;
         let session = db.get_session(&gate_sid)?;
         let wake_settings = af_desk_db::read_settings_json(&data_dir);
@@ -573,8 +512,8 @@ mod tests {
             WakeOrigin::Direct,
         )
         .expect("grant");
-        assert_eq!(grant.estop_epoch, epoch);
-        assert!(grant.may_start_sessions);
+        assert_eq!(grant.estop_epoch(), epoch);
+        assert!(grant.may_start_sessions());
     }
 
     #[test]
@@ -670,8 +609,8 @@ mod tests {
                 },
             )
             .expect("shared turn");
-            assert!(!shared.may_start_sessions);
-            turns.push(shared.turn_index);
+            assert!(!shared.may_start_sessions());
+            turns.push(shared.turn_index());
         }
         assert_eq!(turns, [2, 3]);
         let over = authorize_role_wake(

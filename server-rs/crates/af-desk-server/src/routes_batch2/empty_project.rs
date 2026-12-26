@@ -41,21 +41,21 @@ const FIRST_COMMIT: [&str; 9] = [
     "Start project",
 ];
 const FIRST_COMMIT_AUTHOR: [(&str, &str); 4] = [
-    ("GIT_AUTHOR_NAME", "AgentFlow Desk"),
+    ("GIT_AUTHOR_NAME", "Nara"),
     ("GIT_AUTHOR_EMAIL", "desk@agentflow.invalid"),
-    ("GIT_COMMITTER_NAME", "AgentFlow Desk"),
+    ("GIT_COMMITTER_NAME", "Nara"),
     ("GIT_COMMITTER_EMAIL", "desk@agentflow.invalid"),
 ];
 
 type Failure = (StatusCode, &'static str, String);
 
-struct NewFolder {
+pub struct NewFolder {
     path: PathBuf,
     keep: bool,
 }
 
 impl NewFolder {
-    fn create(path: PathBuf) -> Result<Self, Failure> {
+    pub fn create(path: PathBuf) -> Result<Self, Failure> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|err| unavailable(&path, &err))?;
         }
@@ -82,8 +82,8 @@ impl Drop for NewFolder {
     }
 }
 
-pub(super) async fn create(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
-    if let Some(refusal) = access::refuse(&Method::POST, PROJECT_ADD, ctx).await {
+pub async fn create(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    if let Some(refusal) = access::refuse(&Method::POST, PROJECT_ADD, &ctx.as_af()).await {
         return refusal;
     }
     let body = match parse_json_body(ctx.body, ctx) {
@@ -98,7 +98,7 @@ pub(super) async fn create(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     }
 }
 
-async fn prepare(body: &Value) -> Result<NewFolder, Failure> {
+pub async fn prepare(body: &Value) -> Result<NewFolder, Failure> {
     let folder = NewFolder::create(target_dir(body)?)?;
     run_git(&folder.path, &INIT, &[]).await?;
     run_git(&folder.path, &FIRST_COMMIT, &FIRST_COMMIT_AUTHOR).await?;
@@ -138,7 +138,7 @@ fn default_place(home: Option<OsString>) -> Result<PathBuf, Failure> {
             (
                 StatusCode::BAD_REQUEST,
                 "project_folder_unavailable",
-                "이 컴퓨터의 홈 폴더를 찾지 못했어요. 프로젝트를 둘 폴더를 정해 주세요."
+                "이 컴퓨터의 홈 폴더를 찾지 못했어요. 이미 있는 폴더를 등록하거나 Git에서 복제해 주세요."
                     .to_string(),
             )
         })?
@@ -148,7 +148,7 @@ fn default_place(home: Option<OsString>) -> Result<PathBuf, Failure> {
             StatusCode::BAD_REQUEST,
             "project_folder_unavailable",
             format!(
-                "{}가 폴더가 아니라 파일이나 링크예요. 이름을 바꾸거나 프로젝트를 둘 폴더를 정해 주세요.",
+                "{}가 폴더가 아니라 파일이나 링크예요. 이름을 바꾸거나 이미 있는 폴더를 등록해 주세요.",
                 place.display()
             ),
         )),
@@ -232,7 +232,7 @@ async fn register(mut folder: NewFolder, ctx: &Batch2Context<'_>) -> Response<Fu
         ..*ctx
     };
     folder.keep = true;
-    let response = af_cli::handle(&Method::POST, PROJECT_ADD, &add)
+    let response = af_cli::handle(&Method::POST, PROJECT_ADD, &add.as_af())
         .await
         .unwrap_or_else(|| {
             json_error_opts(
@@ -270,6 +270,11 @@ mod tests {
             assert_eq!(
                 (refused.0, refused.1),
                 (StatusCode::BAD_REQUEST, "project_folder_unavailable"),
+                "{home:?}"
+            );
+            assert_eq!(
+                refused.2,
+                "이 컴퓨터의 홈 폴더를 찾지 못했어요. 이미 있는 폴더를 등록하거나 Git에서 복제해 주세요.",
                 "{home:?}"
             );
         }

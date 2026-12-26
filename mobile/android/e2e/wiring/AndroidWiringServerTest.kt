@@ -34,6 +34,7 @@ import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.PersonalActionState
 import com.agentflow.mobile.core.model.PersonalActionSummaryModel
 import com.agentflow.mobile.core.model.PersonalContactField
+import com.agentflow.mobile.core.model.PersonalWebHandoffState
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
@@ -68,6 +69,7 @@ import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -276,6 +278,15 @@ class AndroidWiringServerTest : WiringServerCase() {
 
         compose.runOnIdle { vm.refreshAll() }
         await { vm.state.value.actions.any { it.actionId == actionId } }
+        compose.waitForIdle()
+        assertTrue(vm.state.value.capabilities.verified)
+        assertFalse(vm.state.value.capabilities.webHandoff)
+        compose.onAllNodesWithTag("personal_web_handoff_card").assertCountEquals(0)
+        compose.onAllNodesWithText("웹 로그인 인계 상태").assertCountEquals(0)
+        compose.onAllNodesWithText("소유자 컴퓨터 화면에서 계속").assertCountEquals(0)
+        compose.runOnIdle { vm.refreshWebHandoffStatus("ws-e2e-check") }
+        compose.waitForIdle()
+        assertEquals(PersonalWebHandoffState.UNAVAILABLE, vm.state.value.webHandoffStatus.state)
         compose.runOnIdle { vm.approveActionAfterBiometric(vm.state.value.actions.single()) }
         await { vm.state.value.actions.single().effectiveState == PersonalActionState.APPROVED_AWAITING_EXECUTE }
         val approved = stored()
@@ -409,6 +420,37 @@ class AndroidWiringServerTest : WiringServerCase() {
         await { vm.state.value.profiles.isEmpty() && vm.state.value.activeProfile == null && !vm.state.value.isBusy }
         assertEquals(null, runBlocking { store.readToken(firstHost.id) })
         assertEquals(null, title(firstSession))
+    }
+
+    @Test
+    fun sideChatCreatesReadOnlyChildWithoutParentTurnAndBlocksNested() {
+        val workDir = File(root, "side-chat-work").apply { mkdirs() }
+        val projectId = call(
+            "POST",
+            "/api/projects",
+            """{"name":"side-chat-proj","source":{"type":"local","path":"${workDir.absolutePath}"}}""",
+        ).getValue("project").jsonObject.text("id")
+        val parentId = call(
+            "POST",
+            "/api/sessions",
+            """{"provider":"claude","role":"worker","autonomy":"supervised","cwd":"${workDir.absolutePath}","projectId":"$projectId","title":"Parent Session"}""",
+        ).text("sessionId")
+        val device = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val child = runBlocking {
+            device.sessions.createSideChat(parentId, "잠깐 질문").getOrThrow()
+        }
+        assertEquals(parentId, child.parentSessionId)
+        assertEquals("side_chat", child.forkKind)
+        assertTrue(child.isSideChat)
+        assertEquals("0", sqlite("SELECT COUNT(*) FROM turns WHERE session_id='$parentId';"))
+        assertEquals("1", sqlite("SELECT COUNT(*) FROM turns WHERE session_id='${child.sessionId}';"))
+
+        val nested = runBlocking { device.sessions.createSideChat(child.sessionId, "중첩 질문") }
+        assertTrue(nested.isFailure)
+        assertEquals(
+            "따로 물어본 대화 안에서는 다시 따로 물어볼 수 없어요.",
+            nested.exceptionOrNull()?.message,
+        )
     }
 }
 

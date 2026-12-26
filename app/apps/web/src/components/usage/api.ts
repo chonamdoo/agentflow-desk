@@ -140,6 +140,7 @@ export const usageKeys = {
   all: ["usage"] as const,
   report: (q: UsageQuery) => ["usage", "report", q] as const,
   breakdown: (q: UsageBreakdownQuery) => ["usage", "breakdown", q] as const,
+  sessions: ["usage", "session"] as const,
   session: (id: string, conversationId?: string | null) => {
     const conv = conversationId?.trim();
     return conv ? (["usage", "session", id, conv] as const) : (["usage", "session", id] as const);

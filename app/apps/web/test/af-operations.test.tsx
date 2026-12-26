@@ -29,6 +29,14 @@ async function snapshotResponse(state: AfProjectState) {
   const snapshot = await createMockClient().getSnapshot();
   return {
     ...snapshot,
+    providers: snapshot.runner.providers.map((entry) => ({
+      id: entry.id,
+      displayName: entry.displayName,
+      enabled: true,
+      capabilities: {
+        afCodingDelegation: entry.id === "claude" || entry.id === "codex",
+      },
+    })),
     af: { projects: [state], cards: state.cards, runs: state.runs },
   };
 }
@@ -908,5 +916,51 @@ describe("AgentFlow UI operations", () => {
       code: "af_failed",
       exitCode: 4,
     });
+  });
+
+  it("shows the worktree GC button only when af.gc_run is available", async () => {
+    const worktreeCard = { key: "card:gc", run, card_state: "WORKING", title: "GC test" };
+    const worktreeRun = { run, card_state: "WORKING", worktree: "/repos/project-1/wt/run-1" };
+    const base = await snapshotResponse({
+      ...projectState,
+      cards: [worktreeCard],
+      runs: [worktreeRun],
+    });
+    const makeSnapshot = (
+      gcState: { state: "available" } | { state: "unavailable"; reason: "missing_dependency" },
+      seq: number,
+    ) => ({
+      ...base,
+      seq,
+      capabilities: {
+        schema: 1,
+        items: {
+          ...base.capabilities?.items,
+          "af.gc_run": gcState,
+        },
+      },
+    });
+    let current = makeSnapshot({ state: "unavailable", reason: "missing_dependency" }, base.seq);
+    const gcCalls: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(current);
+        gcCalls.push(JSON.parse(String(init?.body ?? "{}")));
+        return Response.json(cliSuccess);
+      }),
+    );
+    const view = renderWithClient(
+      <AfCardList projectId={project} />,
+      createHttpClient("http://desk"),
+    );
+
+    await screen.findByText("GC test");
+    expect(screen.queryByTestId("af-action-gc")).toBeNull();
+
+    current = makeSnapshot({ state: "available" }, base.seq + 1);
+    await view.queryClient.refetchQueries();
+    fireEvent.click(await screen.findByTestId("af-action-gc"));
+    await waitFor(() => expect(gcCalls).toEqual([{ project, run }]));
   });
 });

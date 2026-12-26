@@ -14,7 +14,7 @@ it("shows a reload action instead of a blank page when the app throws", () => {
         <BrokenApp />
       </AppErrorBoundary>,
     );
-    expect(screen.getByRole("alert").textContent).toContain("AgentFlow could not load");
+    expect(screen.getByRole("alert").textContent).toContain("Nara could not load");
     expect(screen.getByRole("button", { name: "Reload" })).toBeTruthy();
     expect(screen.queryByText("private start error")).toBeNull();
   } finally {

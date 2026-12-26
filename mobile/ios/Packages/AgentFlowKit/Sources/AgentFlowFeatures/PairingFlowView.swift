@@ -21,6 +21,7 @@ public struct PairingFlowView: View {
     @State private var cameraAccess = PairingCameraAccess.unavailable
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     private let connection: ConnectionStore
     private let hardwareSecureEnclaveAvailable: Bool
     private let onRegisterBiometrics: () -> Void
@@ -82,18 +83,54 @@ public struct PairingFlowView: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("닫기") {
+                    Button {
                         connection.send(.cancelPendingPairing)
                         onClose()
+                    } label: {
+                        Text("닫기")
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                 }
+            }
+        }
+        .overlay {
+            if showingRelaunchGuide {
+                relaunchGuide(palette: palette)
+            }
+        }
+        .onDisappear {
+            if showingRelaunchGuide {
+                sheetCoordinator?.popOverlay(id: "pairing-relaunch-guide")
             }
         }
     }
 
     /// Large mockup title with the "N / 4" counter (and an optional note) under it.
     private func stepHeader(_ title: String, counter: String, note: String? = nil, palette: AgentFlowPalette) -> some View {
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+        let activeStep: Int = {
+            switch connection.state.stage {
+            case .hostCheck: return 0
+            case .qrSummary: return 1
+            case .scope: return 2
+            case .permissions, .connecting: return 3
+            case .connected: return 4
+            default: return -1
+            }
+        }()
+        let labels = ["호스트", "QR", "권한", "등록"]
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            if activeStep >= 0 {
+                NaraFlow(
+                    steps: labels.enumerated().map { idx, label in
+                        let stepState: NaraFlowStepState
+                        if idx < activeStep { stepState = .done }
+                        else if idx == activeStep { stepState = .active }
+                        else { stepState = .pending }
+                        return NaraFlowStep(id: label, title: label, owner: "\(idx + 1)", state: stepState)
+                    }
+                )
+            }
             Text(title).font(AgentFlowFont.display).foregroundStyle(palette.fg)
             Text(note.map { "\(counter) · \($0)" } ?? counter)
                 .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
@@ -385,13 +422,13 @@ public struct PairingFlowView: View {
                 detail: "이 환경에서는 보안 칩과 Face ID를 사용할 수 없습니다. 생체 인증 없이 연결을 완료할 수 있으며, 고위험 승인은 실제 기기나 데스크톱에서 확인해야 합니다."
             )
         }
-        if let error = state.errorMessage {
+        if let error = state.biometricRegistrationError {
             RefusalNoticeBanner(title: "권한 등록을 완료하지 못했습니다", detail: error)
         }
         permissionCard(
             title: "알림",
             badge: "권장",
-            detail: "\"봇이름: 종류 승인 필요\" 형식으로만 보냅니다. 허용하면 이 기기의 푸시 주소를 연결한 Desk에 등록합니다.",
+            detail: "\"봇이름: 종류 승인 필요\" 형식으로만 보냅니다. 허용하면 이 기기의 푸시 주소를 연결한 Nara에 등록합니다.",
             done: state.notificationsAllowed != nil,
             actionTitle: "알림 허용",
             action: onRequestNotifications,
@@ -460,24 +497,34 @@ public struct PairingFlowView: View {
         } else {
             Button("새 QR 읽기") { connection.send(.dismissPairingResult) }
                 .buttonStyle(AchromaticPrimaryButtonStyle())
-            Button("데스크톱에서 코드 다시 띄우기 안내") { showingRelaunchGuide = true }
-                .buttonStyle(SurfaceSecondaryButtonStyle())
-                .sheet(isPresented: $showingRelaunchGuide) { relaunchGuide(palette: palette) }
+            Button("데스크톱에서 코드 다시 띄우기 안내") {
+                sheetCoordinator?.pushOverlay(id: "pairing-relaunch-guide")
+                showingRelaunchGuide = true
+            }
+            .buttonStyle(SurfaceSecondaryButtonStyle())
+            .accessibilityIdentifier("pairing-relaunch-guide-button")
         }
     }
 
     private func relaunchGuide(palette: AgentFlowPalette) -> some View {
-        NavigationStack {
+        NaraOverlay(
+            title: "코드 다시 띄우기",
+            onDismiss: {
+                showingRelaunchGuide = false
+                sheetCoordinator?.popOverlay(id: "pairing-relaunch-guide")
+            }
+        ) {
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     ForEach(Array([
-                        "데스크톱의 AgentFlow에서 설정의 기기 연결 화면을 엽니다.",
+                        "데스크톱의 Nara에서 설정의 기기 연결 화면을 엽니다.",
                         "기존 QR의 유효 시간이 지났거나 이미 사용했다면 QR을 새로 띄웁니다.",
                         "이 기기에서 새 QR을 읽거나 연결 주소를 붙여 넣고, 데스크톱에 뜬 코드와 화면의 코드를 대조합니다."
                     ].enumerated()), id: \.offset) { index, text in
                         HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u3) {
                             Text("\(index + 1)").font(AgentFlowFont.mono.weight(.bold)).foregroundStyle(palette.fg3)
                             Text(text).font(AgentFlowFont.body).foregroundStyle(palette.fg)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
@@ -485,17 +532,9 @@ public struct PairingFlowView: View {
                 .padding(.top, AgentFlowSpace.u4)
                 .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
             }
-            .scrollBounceBehavior(.basedOnSize)
-            .screenBackground(palette)
-            .navigationTitle("코드 다시 띄우기")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("닫기") { showingRelaunchGuide = false } } }
         }
-        .presentationDetents([.medium])
-        .presentationContentInteraction(.scrolls)
-        .presentationCornerRadius(AgentFlowRadius.xl2)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("pairing-relaunch-guide-overlay")
     }
 
     private func failureCard(_ reason: PairingFailureReason, palette: AgentFlowPalette) -> some View {
@@ -570,11 +609,11 @@ public struct DeviceListSlice: Sendable, Equatable {
 
     static func pushLine(serverPush: ServerPushStatus?, registration: PushRegistrationStatus) -> String? {
         guard let push = serverPush else { return nil }
-        if !push.apns { return "이 Desk는 푸시를 보내도록 설정되어 있지 않아 알림은 앱을 열었을 때만 옵니다." }
+        if !push.apns { return "이 Nara는 푸시를 보내도록 설정되어 있지 않아 알림은 앱을 열었을 때만 옵니다." }
         switch registration {
-        case .registered: return "푸시 주소를 Desk에 등록했습니다."
+        case .registered: return "푸시 주소를 Nara에 등록했습니다."
         case .failed(let message): return "푸시 주소를 등록하지 못했습니다: \(message)"
-        case .notRegistered: return "이 기기의 푸시 주소는 아직 Desk에 등록되지 않았습니다."
+        case .notRegistered: return "이 기기의 푸시 주소는 아직 Nara에 등록되지 않았습니다."
         }
     }
 }

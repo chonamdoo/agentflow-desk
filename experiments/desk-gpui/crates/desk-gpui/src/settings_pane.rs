@@ -645,7 +645,7 @@ pub fn parse_compaction_threshold_percent(raw: &str) -> Option<u8> {
     }
 }
 
-pub(crate) const COMPUTER_ADHOC_SIGNING_NOTICE: &str = "개발 빌드(임시 서명)라서 다시 빌드할 때마다 권한이 풀립니다. 권한이 풀렸다면 시스템 설정에서 AgentFlow를 지운 뒤 다시 허용해 주시기 바랍니다. 임시 서명 빌드에서는 권한을 다시 허용해도 봇의 컴퓨터 제어 연결이 거부될 수 있으므로, 정식 서명으로 다시 빌드해 주시기 바랍니다.";
+pub(crate) const COMPUTER_ADHOC_SIGNING_NOTICE: &str = "개발 빌드(임시 서명)라서 다시 빌드할 때마다 권한이 풀립니다. 권한이 풀렸다면 시스템 설정에서 Nara를 지운 뒤 다시 허용해 주시기 바랍니다. 임시 서명 빌드에서는 권한을 다시 허용해도 봇의 컴퓨터 제어 연결이 거부될 수 있으므로, 정식 서명으로 다시 빌드해 주시기 바랍니다.";
 
 pub(crate) fn computer_permission_badge(granted: bool) -> (&'static str, &'static str, StatusTone) {
     if granted {
@@ -2672,7 +2672,7 @@ impl SettingsPane {
                             });
                         } else if this.client_slot.is_some() {
                             this.apply_computer_action_result(
-                                Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                                Err("Nara 서버에 연결되지 않았습니다.".to_string()),
                                 cx,
                             );
                         } else {
@@ -2702,7 +2702,7 @@ impl SettingsPane {
                             });
                         } else if this.client_slot.is_some() {
                             this.apply_computer_action_result(
-                                Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                                Err("Nara 서버에 연결되지 않았습니다.".to_string()),
                                 cx,
                             );
                         } else {
@@ -2734,7 +2734,7 @@ impl SettingsPane {
                             });
                         } else if this.client_slot.is_some() {
                             this.apply_computer_action_result(
-                                Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                                Err("Nara 서버에 연결되지 않았습니다.".to_string()),
                                 cx,
                             );
                         } else {
@@ -3488,7 +3488,7 @@ impl SettingsPane {
             .unwrap_or_else(|| "앱과 CLI가 서로 다른 데이터 폴더를 보고 있습니다.".to_string());
         let mut af_card = Self::render_section_card(
             palette,
-            "AgentFlow 데이터 폴더",
+            "Nara 데이터 폴더",
             Some("작업 기록과 앱 상태가 저장되는 기본 폴더입니다. (읽기 전용)"),
         );
         if mismatch {
@@ -5313,7 +5313,7 @@ impl SettingsPane {
 
         let mut upd_card = Self::render_section_card(
             palette,
-            "AgentFlow Desk 업데이트 · 정보",
+            "Nara 업데이트 · 정보",
             Some("실행 중인 서버 버전과 릴리스 노트를 확인합니다."),
         );
         upd_card = upd_card.child(Self::render_setting_row(
@@ -7251,7 +7251,7 @@ mod tests {
         assert!(!prod_src.contains(concat!("rgb", "(0x")));
         assert!(!prod_src.contains(concat!("rgba", "(0x")));
         for required in [
-            "AgentFlow 데이터 폴더",
+            "Nara 데이터 폴더",
             "저장 폴더 경로",
             "버전 확인",
             "자동 작업 전체 정지",

@@ -8,7 +8,6 @@ pub mod automations_schedule;
 pub mod bot_answer_source;
 pub mod bot_approvals;
 pub mod bot_browser_db;
-pub(crate) mod bot_capability_switches;
 pub mod bot_dashboard;
 pub mod bot_genui;
 pub mod bot_home_skills;
@@ -20,7 +19,7 @@ pub mod bot_templates;
 pub mod bot_turn_context;
 pub mod bot_workflows;
 pub mod budget_alerts;
-pub mod budget_periods;
+pub use af_desk_db_usage::budget_periods;
 pub mod channel_pairings;
 pub mod channel_tickets;
 pub mod completion_checks;
@@ -35,6 +34,7 @@ pub mod doctor_probe;
 pub mod factory;
 pub mod factory_duration;
 pub mod history_paging;
+pub mod idle_compaction;
 pub mod limit_resume;
 pub mod lsp_install_intents;
 pub mod material_refs;
@@ -42,7 +42,7 @@ pub mod memory_restore_review;
 pub mod memory_scope;
 pub mod migrate;
 pub mod mobile_push;
-pub mod models;
+pub use af_desk_db_core::models;
 pub mod multi_account;
 pub mod outbound_send_outcomes;
 mod personal_access;
@@ -56,7 +56,7 @@ pub mod personal_web_sessions;
 pub mod pm_swarm;
 pub mod post_merge_watch;
 pub mod project_brief_read;
-pub mod project_config;
+pub use af_desk_db_base::project_config;
 pub mod projection;
 pub mod projection_writer;
 pub mod qa_nodes_leases;
@@ -64,16 +64,19 @@ pub mod qa_oncall_repro;
 pub mod qa_summary_read;
 pub mod read;
 pub mod read_bots;
+mod restart_cut;
 mod role_sessions;
 pub mod room_summary;
 pub mod rooms;
-mod routine_failure_notice;
 pub mod self_improvement;
+pub mod session_cli_processes;
 pub mod session_lifecycle;
 pub mod session_purge;
+pub mod session_todos;
 pub mod session_tool_approvals;
+#[path = "settings_facade.rs"]
 pub mod settings;
-pub(crate) mod settings_contract;
+pub(crate) use af_desk_db_base::settings_contract;
 pub(crate) mod settings_names;
 pub mod skill_release;
 pub mod skill_script_approvals;
@@ -85,11 +88,38 @@ pub mod telegram_receive;
 pub mod test_support;
 mod tool_call_items;
 pub mod tool_schema;
-pub mod types;
-pub mod validation;
+pub use af_desk_db_core::types;
+pub use af_desk_db_core::validation;
+#[cfg(test)]
+mod af_delegations_tests;
+#[cfg(test)]
+mod bot_workflows_tests;
+#[cfg(test)]
+mod personal_assist_tests;
+#[cfg(test)]
+mod personal_connections_actions_tests;
+#[cfg(test)]
+mod personal_safety_tests;
+#[cfg(test)]
+mod session_lifecycle_tests;
+#[cfg(test)]
+mod session_purge_tests;
+#[cfg(test)]
+mod session_tool_approvals_tests;
+#[cfg(test)]
+mod settings_tests;
+#[cfg(test)]
+mod starter_issues_tests;
+#[cfg(test)]
+mod tool_call_items_tests;
+pub mod work_board;
 pub mod work_items;
+#[cfg(test)]
+mod work_items_tests;
 pub mod workflow_routine_webhook;
 pub mod worktree_claims;
+#[cfg(test)]
+mod worktree_claims_tests;
 pub mod write;
 pub mod write_bots;
 pub mod write_realtime;
@@ -104,6 +134,8 @@ pub use af_delegations::{
     CreateAfDelegationInput, UpdateAfDelegationStatusInput, WorkflowAfCompletionEvidence,
     af_delegate_payload_sha256, is_terminal_af_delegation_status, is_valid_af_delegation_status,
 };
+pub use af_desk_db_core::DbError;
+pub use af_desk_db_core::DbHandle;
 pub use automation_guards_pr_feedback::{
     AUTOMATION_ADMISSION_RELEASED, AUTOMATION_ADMISSION_RESERVED, AUTOMATION_ADMISSION_WAITING,
     AdvanceAutomationCursorRequest, AdvanceAutomationCursorResult, AutomationAdmissionAudit,
@@ -191,7 +223,7 @@ pub use factory::{
 pub use lsp_install_intents::{
     ConsumeLspInstallCasInput, LspInstallCasOutcome, StoredLspInstallIntent,
 };
-pub use migrate::{DbError, DeskDb, ProtectedLoginDirs};
+pub use migrate::{DeskDb, ProtectedLoginDirs};
 pub use models::*;
 pub use multi_account::{
     AccountAuditInput, AccountAuditRecord, AccountImpactAutomation, AccountImpactBlockingWork,
@@ -222,6 +254,13 @@ pub use projection_writer::{ProjectionApplyReport, ProjectionWriter};
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
 pub use read_bots::{BotOwned, WorkflowDelegationProgress};
 pub use rusqlite;
+pub use session_todos::{
+    ERR_TODO_IDEMPOTENCY_MISMATCH, ERR_TODO_INVALID_INTEGER, ERR_TODO_INVALID_PERSISTED_STATE,
+    ERR_TODO_PARENT_NOT_FOUND, ERR_TODO_REVISION_CONFLICT, ERR_TODO_SESSION_ARCHIVED,
+    ERR_TODO_SINGLE_WRITER_CONFLICT, ERR_TODO_SPLIT_PARENT_CHILD_OVERLAP,
+    ERR_TODO_TOO_MANY_ENTRIES, ERR_TODO_WRITE_DISABLED, SessionTodoEntryTimestamps,
+    SessionTodoHistoryEntry, SessionTodoState, SessionTodosStore, TodoPlanApplyOutcome,
+};
 pub use session_tool_approvals::{
     ConsumeSessionToolApprovalInput, CreateSessionToolApprovalInput,
     DecideSessionToolApprovalInput, SessionToolApprovalRecord, TOOL_APPROVAL_DECISION_APPROVE,
@@ -271,8 +310,9 @@ pub use work_items::{
     ERR_EVIDENCE_REQUIRED_FOR_COMPLETION, ERR_MCP_CONSTRAINT_IMMUTABLE,
     ERR_MCP_TERMINAL_STATUS_LOCKED, ERR_MCP_USER_CONFIRMED_FORBIDDEN, ERR_MCP_USER_ONLY_STATUS,
     ERR_SESSION_ARCHIVED, ERR_WORK_ITEM_CONSTRAINT_TOO_LONG, ERR_WORK_ITEM_EVIDENCE_TOO_LONG,
-    ERR_WORK_ITEM_LIMIT_EXCEEDED, ERR_WORK_ITEM_TITLE_TOO_LONG, ERR_WORK_ITEMS_BATCH_EMPTY,
-    MAX_WORK_ITEMS_PER_SESSION, SessionWorkItemRecord, TransitionSessionWorkItemInput,
+    ERR_WORK_ITEM_HUMAN_PROTECTED, ERR_WORK_ITEM_LIMIT_EXCEEDED, ERR_WORK_ITEM_REVISION_CONFLICT,
+    ERR_WORK_ITEM_TITLE_TOO_LONG, ERR_WORK_ITEMS_BATCH_EMPTY, MAX_WORK_ITEMS_PER_SESSION,
+    SessionWorkItemProtectionRecord, SessionWorkItemRecord, TransitionSessionWorkItemInput,
     UpsertSessionWorkItemInput, UpsertSessionWorkItemOutcome, WORK_ITEM_STATUS_BLOCKED,
     WORK_ITEM_STATUS_DROPPED_BY_USER, WORK_ITEM_STATUS_IN_PROGRESS, WORK_ITEM_STATUS_OPEN,
     WORK_ITEM_STATUS_VERIFIED_DONE, WORK_ITEM_USER_CONFIRMED_EVIDENCE, WorkItemActor,
@@ -288,6 +328,65 @@ pub use workflow_routine_webhook::{
     WebhookDeliveryWakeInput, WorkflowModelHandoffClaimRecord, WorkflowTriggerClaimOutcome,
     WorkflowTriggerFiringRecord, WorkflowTriggerKind,
 };
+
+fn record_stop_for_estop_adapter(tx: &rusqlite::Connection, now_rfc: &str) -> Result<(), DbError> {
+    completion_checks::record_stop_for_estop_on_conn(tx, now_rfc).map(|_| ())
+}
+
+fn expire_pending_session_tool_approvals_on_estop_adapter(
+    tx: &rusqlite::Connection,
+    now_rfc: &str,
+) -> Result<Vec<String>, DbError> {
+    let expired_rows = session_tool_approvals::expire_pending_session_tool_approvals_on_conn(
+        tx,
+        true,
+        "estop_active",
+        now_rfc,
+    )?;
+    let mut ids = Vec::with_capacity(expired_rows.len());
+    for rec in &expired_rows {
+        let payload = session_tool_approvals::session_tool_approval_resolved_event_payload(rec);
+        af_desk_db_core::append_event_on_conn(
+            tx,
+            Some(&rec.session_id),
+            "session.tool_approval.resolved",
+            &payload,
+        )?;
+        ids.push(rec.approval_id.clone());
+    }
+    Ok(ids)
+}
+
+impl DeskDb {
+    pub(crate) fn bots(&self) -> af_desk_db_bots::BotsDb<'_> {
+        af_desk_db_bots::BotsDb::new(
+            &self.handle,
+            af_desk_db_bots::BotsDeps {
+                get_inbox_item: read::get_inbox_item_on_conn,
+                get_session: af_desk_db_sessions::session_read::get_session_on_conn,
+                bot_runtime_selection: direct_api_binding::bot_runtime_selection_on_conn,
+                is_provider_disabled: settings::is_provider_disabled,
+                read_disabled_providers: settings::read_disabled_providers,
+                tombstone_if_purging: storage_maintenance::tombstone_if_bot_conversation_purging,
+                reject_personal_action:
+                    personal_connections::actions::reject_personal_action_for_approval_on_tx,
+                apply_work_answer: pm_swarm::work::apply_work_answer_on_conn,
+                work_request_prefix: WORK_REQUEST_PREFIX,
+                invalidate_personal_definition: bot_workflows::personal::invalidate_definition,
+                evaluate_af_delegation_policy: rooms::evaluate_af_delegation_policy_on_conn,
+                spill_oversized_tool_events: history_paging::spill_oversized_tool_events_on_conn,
+                stop_limit_resumes_on_estop: limit_resume::stop_limit_resumes_on_estop_on_conn,
+                record_stop_for_estop: record_stop_for_estop_adapter,
+                revoke_pending_personal_actions_on_estop:
+                    personal_connections::actions::revoke_pending_personal_actions_on_estop_on_tx,
+                expire_pending_session_tool_approvals_on_estop:
+                    expire_pending_session_tool_approvals_on_estop_adapter,
+                verify_connector_owner: personal_connections::verify_connector_owner,
+                protected_login_dirs: self.protected_login_dirs,
+            },
+        )
+    }
+}
 pub use write::CreateQaRequestOutcome;
 pub use write_sessions::{
     SessionCompactionCounts, is_placeholder_session_cwd, is_resume_poisoning_failure_code,
@@ -298,3 +397,24 @@ pub use write_usage::{
     RateLimitWriteScope, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionUsageAttribution,
     UsageInitiatorKind,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::DeskDb;
+
+    #[test]
+    fn sqlite_compiles_without_default_memstatus() {
+        let db = DeskDb::open_in_memory(None).expect("open db");
+        let options: Vec<String> = db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare("PRAGMA compile_options")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+            .expect("query compile_options");
+        assert!(
+            options.iter().any(|opt| opt == "DEFAULT_MEMSTATUS=0"),
+            "expected DEFAULT_MEMSTATUS=0 in PRAGMA compile_options, got: {options:?}"
+        );
+    }
+}

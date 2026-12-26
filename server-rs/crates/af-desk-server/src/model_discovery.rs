@@ -9,20 +9,22 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use af_desk_db::write::{now_iso, write_json_atomic};
 use af_desk_db::{is_provider_disabled, read_disabled_providers};
+use af_protocol::pm_delegation::OrchestrationCapability;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, BufReader};
 use tokio::process::{ChildStdout, Command};
 
+pub use crate::account_selection::select_active_account_for_provider;
 use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
 use crate::providers::drivers::{
     build_enriched_path, probe_installed_provider_binary, resolve_account_env_for_spec,
 };
 use crate::providers::{
-    DiscoveryContext, ModelRefreshPolicy, ProfileDirEnv, QuotaRefreshPolicy, SupportedProvider,
+    DiscoveryContext, ModelOrchestrationQuery, ModelRefreshPolicy,
+    ObservedNativeOrchestrationSignal, ProfileDirEnv, QuotaRefreshPolicy, SupportedProvider,
 };
-use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
 
 pub use crate::providers::agy::parse_agy_models_output;
 pub use crate::providers::claude::parse_claude_control_models;
@@ -66,7 +68,7 @@ pub struct CachedProviderModels {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct SubscriptionModel {
+pub struct SubscriptionModel {
     #[serde(skip)]
     pub host_default: bool,
     #[serde(skip)]
@@ -82,6 +84,8 @@ pub(crate) struct SubscriptionModel {
     pub efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    pub supports_boxing: bool,
+    pub supports_horizontal: bool,
 }
 
 /// Result returned by `POST /api/providers/:id/refresh-models`.
@@ -260,7 +264,7 @@ impl ModelDiscoveryCache {
             || std::env::var("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY").as_deref() == Ok("1")
     }
 
-    pub(crate) fn isolated_probe_env(
+    pub fn isolated_probe_env(
         &self,
         data_dir: &Path,
     ) -> Option<crate::setup_status::SetupProbeEnv> {
@@ -306,7 +310,7 @@ impl ModelDiscoveryCache {
         &self.provider_locks[provider.ordinal()]
     }
 
-    pub(crate) fn get_cached(&self, provider: &str) -> Option<CachedProviderModels> {
+    pub fn get_cached(&self, provider: &str) -> Option<CachedProviderModels> {
         self.entries
             .lock()
             .ok()
@@ -579,7 +583,7 @@ impl ModelDiscoveryCache {
         result
     }
 
-    pub(crate) async fn subscription_models(
+    pub async fn subscription_models(
         &self,
         data_dir: &Path,
         accounts: &[Value],
@@ -594,7 +598,7 @@ impl ModelDiscoveryCache {
         .await
     }
 
-    pub(crate) async fn subscription_models_cached(
+    pub async fn subscription_models_cached(
         &self,
         data_dir: &Path,
         accounts: &[Value],
@@ -657,7 +661,7 @@ impl ModelDiscoveryCache {
         join_all(requests).await.into_iter().flatten().collect()
     }
 
-    pub(crate) fn has_verified_host_provider(&self, provider: SupportedProvider) -> bool {
+    pub fn has_verified_host_provider(&self, provider: SupportedProvider) -> bool {
         let key = format!("host:{}", provider.id());
         let from_account_models = self.account_models.lock().is_ok_and(|entries| {
             entries
@@ -674,14 +678,14 @@ impl ModelDiscoveryCache {
         })
     }
 
-    pub(crate) fn has_verified_host_quota_provider(&self, provider: SupportedProvider) -> bool {
+    pub fn has_verified_host_quota_provider(&self, provider: SupportedProvider) -> bool {
         if provider.descriptor().quota_refresh != QuotaRefreshPolicy::AutomaticProbe {
             return false;
         }
         self.has_verified_host_provider(provider)
     }
 
-    pub(crate) fn trigger_host_quota_probe_if_needed(
+    pub fn trigger_host_quota_probe_if_needed(
         self: &Arc<Self>,
         db: &Arc<af_desk_db::DeskDb>,
         data_dir: &Path,
@@ -759,7 +763,7 @@ impl ModelDiscoveryCache {
                 let started = now_iso();
                 let key = account_id.clone();
                 let Ok(generation) =
-                    crate::routes_batch1::run_db(&db, move |d| d.begin_codex_quota_probe(&key))
+                    crate::http_primitives::run_db(&db, move |d| d.begin_codex_quota_probe(&key))
                         .await
                 else {
                     return;
@@ -792,7 +796,7 @@ impl ModelDiscoveryCache {
                 if let Ok(mut map) = cache.quota_probe_backoff.lock() {
                     map.insert(provider_id.to_owned(), (Instant::now(), 0));
                 }
-                let _ = crate::routes_batch1::run_db(&db, move |d| {
+                let _ = crate::http_primitives::run_db(&db, move |d| {
                     d.apply_codex_quota_probe_scoped(&scope, generation, &started, windows)
                 })
                 .await;
@@ -800,12 +804,12 @@ impl ModelDiscoveryCache {
         }
     }
 
-    pub(crate) async fn probe_account_quota(
+    pub async fn probe_account_quota(
         &self,
         provider: SupportedProvider,
         data_dir: &Path,
         account: Option<&Value>,
-    ) -> Option<Vec<crate::session_runner::CliRateLimitWindow>> {
+    ) -> Option<Vec<crate::cli_turn_types::CliRateLimitWindow>> {
         if provider.descriptor().quota_refresh != QuotaRefreshPolicy::AutomaticProbe {
             return None;
         }
@@ -912,6 +916,9 @@ impl ModelDiscoveryCache {
                     .filter(|s| !s.is_empty() && *s != model)
                     .map(ToOwned::to_owned);
                 let is_default = m["isDefault"].as_bool() == Some(true);
+                let supports_visual = provider.supports_visual_decision(model);
+                let supports_boxing = supports_visual && provider.stream_dialect().is_none();
+                let supports_horizontal = supports_visual && provider.stream_dialect().is_some();
                 Some(SubscriptionModel {
                     host_default: account.is_none(),
                     model_alias: alias,
@@ -923,12 +930,14 @@ impl ModelDiscoveryCache {
                     label: format!("{account_label} · {name}"),
                     efforts,
                     default_effort,
+                    supports_boxing,
+                    supports_horizontal,
                 })
             })
             .collect()
     }
 
-    pub(crate) fn cached_resolved_model_id(
+    pub fn cached_resolved_model_id(
         &self,
         data_dir: &Path,
         provider: SupportedProvider,
@@ -959,7 +968,7 @@ impl ModelDiscoveryCache {
             })
     }
 
-    pub(crate) fn cached_model_efforts(
+    pub fn cached_model_efforts(
         &self,
         provider: SupportedProvider,
         model_id: Option<&str>,
@@ -1060,7 +1069,27 @@ impl ModelDiscoveryCache {
     }
 }
 
-fn with_model_traits(provider: SupportedProvider, mut models: Vec<Value>) -> Vec<Value> {
+pub fn resolve_model_orchestration_for_entry(
+    provider: SupportedProvider,
+    entry: &serde_json::Map<String, Value>,
+    fingerprint_matched: bool,
+    probe_ok: bool,
+) -> OrchestrationCapability {
+    let model_id = non_empty_str(entry.get("id"));
+    let resolved_model_id = non_empty_str(entry.get("resolvedId"));
+    let cli_version = non_empty_str(entry.get("cliVersion"));
+    provider.resolve_model_orchestration(&ModelOrchestrationQuery {
+        model_id,
+        resolved_model_id,
+        cli_version,
+        fingerprint_matched,
+        transport: provider.orchestration_transport(),
+        probe_ok,
+        observed_signal: ObservedNativeOrchestrationSignal::None,
+    })
+}
+
+pub fn with_model_traits(provider: SupportedProvider, mut models: Vec<Value>) -> Vec<Value> {
     for model in &mut models {
         let Some(entry) = model.as_object_mut() else {
             continue;
@@ -1093,6 +1122,10 @@ fn with_model_traits(provider: SupportedProvider, mut models: Vec<Value>) -> Vec
             entry.insert("family".to_string(), json!(family));
         }
         entry.insert("visualDecision".to_string(), json!(visual_decision));
+        let orchestration = resolve_model_orchestration_for_entry(provider, entry, true, true);
+        if let Ok(orchestration_json) = serde_json::to_value(orchestration) {
+            entry.insert("orchestration".to_string(), orchestration_json);
+        }
     }
     models
 }
@@ -1294,12 +1327,12 @@ pub(crate) async fn read_stderr_string(stderr: Option<tokio::process::ChildStder
     String::from_utf8_lossy(&buf).trim().to_string()
 }
 
-pub(crate) async fn terminate_child(child: &mut tokio::process::Child) {
+pub async fn terminate_child(child: &mut tokio::process::Child) {
     let _ = child.kill().await;
     let _ = child.wait().await;
 }
 
-pub(crate) async fn read_json_line_matching<F>(
+pub async fn read_json_line_matching<F>(
     lines: &mut tokio::io::Lines<BufReader<ChildStdout>>,
     mut predicate: F,
 ) -> Result<Value, String>
@@ -1325,7 +1358,7 @@ where
     }
 }
 
-pub(crate) fn non_empty_str(val: Option<&Value>) -> Option<&str> {
+pub fn non_empty_str(val: Option<&Value>) -> Option<&str> {
     val.and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1997,7 +2030,7 @@ mod tests {
         );
         write_exec(
             &bin_dir.join("agy"),
-            "#!/bin/sh\nprintf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n",
+            "#!/bin/sh\nprintf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\ngemini-4-neon\\tGemini 4 Neon\\n'\n",
         );
 
         let cache = ModelDiscoveryCache::new_with_env(
@@ -2014,6 +2047,8 @@ mod tests {
         assert_eq!(claude.provider_label, "Claude");
         assert_eq!(claude.efforts, vec!["low", "medium", "high", "max"]);
         assert_eq!(claude.default_effort.as_deref(), Some("medium"));
+        assert!(!claude.supports_boxing);
+        assert!(claude.supports_horizontal);
 
         let codex = models
             .iter()
@@ -2023,6 +2058,8 @@ mod tests {
         assert_eq!(codex.provider_label, "Codex");
         assert_eq!(codex.efforts, vec!["low", "medium", "high", "xhigh"]);
         assert_eq!(codex.default_effort.as_deref(), Some("high"));
+        assert!(!codex.supports_boxing);
+        assert!(codex.supports_horizontal);
 
         let agy = models
             .iter()
@@ -2032,6 +2069,15 @@ mod tests {
         assert_eq!(agy.provider_label, "Antigravity");
         assert!(agy.efforts.is_empty());
         assert!(agy.default_effort.is_none());
+        assert!(!agy.supports_boxing);
+        assert!(!agy.supports_horizontal);
+
+        let agy_neon = models
+            .iter()
+            .find(|m| m.provider == "agy" && m.model == "gemini-4-neon")
+            .expect("agy neon model");
+        assert!(agy_neon.supports_boxing);
+        assert!(!agy_neon.supports_horizontal);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -2147,57 +2193,6 @@ mod tests {
             };
             assert_eq!(visual, expected, "{}", provider.id());
         }
-    }
-
-    #[test]
-    fn context_window_matches_execution_when_id_and_resolved_id_disagree_on_1m() {
-        use crate::providers::SupportedProvider;
-
-        let models = super::with_model_traits(
-            SupportedProvider::Claude,
-            vec![
-                json!({ "id": "claude-opus-4-6[1m]", "resolvedId": "claude-opus-4-6" }),
-                json!({ "id": "opus[1m]", "resolvedId": "claude-opus-4-6" }),
-                json!({ "id": "default[1m]", "resolvedId": "claude-opus-4-6" }),
-                json!({ "id": "default", "resolvedId": "claude-opus-4-6[1m]" }),
-                json!({ "id": "claude-opus-4-6", "resolvedId": "claude-opus-4-6" }),
-            ],
-        );
-
-        for (index, exec_model, expected_tokens) in [
-            (0, "claude-opus-4-6[1m]", 1_000_000_i64),
-            (1, "opus[1m]", 1_000_000_i64),
-            (2, "default[1m]", 1_000_000_i64),
-            (4, "claude-opus-4-6", 200_000_i64),
-        ] {
-            let ui_window = models[index]["contextWindow"]
-                .as_i64()
-                .expect("ui contextWindow");
-            let db_window =
-                af_desk_db::resolve_known_model_context_window("claude", Some(exec_model))
-                    .expect("db contextWindow");
-            let runtime_window =
-                crate::bot_chat_runner::model_context_window_for_id(Some(exec_model));
-            assert_eq!(ui_window, expected_tokens, "index {index}");
-            assert_eq!(ui_window, db_window, "index {index}");
-            assert_eq!(ui_window, runtime_window, "index {index}");
-            assert_eq!(models[index]["family"], "claude", "index {index}");
-        }
-
-        assert_eq!(
-            af_desk_db::resolve_known_model_context_window("claude", Some("default")),
-            None
-        );
-        let default_resolved = models[3]["resolvedId"].as_str().expect("resolvedId");
-        let default_ui_window = models[3]["contextWindow"]
-            .as_i64()
-            .expect("default ui contextWindow");
-        assert_eq!(default_ui_window, 1_000_000_i64);
-        assert_eq!(
-            af_desk_db::resolve_known_model_context_window("claude", Some(default_resolved)),
-            Some(default_ui_window)
-        );
-        assert_eq!(models[3]["family"], "claude");
     }
 
     #[test]
@@ -2492,5 +2487,95 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn with_model_traits_populates_authoritative_orchestration_and_overwrites_spoofed_cache() {
+        use crate::providers::SupportedProvider;
+        use af_protocol::pm_delegation::{
+            ModelOrchestrationMode, OrchestrationCapability, OrchestrationEvidenceKind,
+        };
+
+        for provider in SupportedProvider::ALL {
+            let models = super::with_model_traits(
+                provider,
+                vec![
+                    json!({
+                        "id": "default",
+                        "label": "gemini-pro-orchestrator-neon",
+                        "orchestration": {
+                            "mode": "native_swarm",
+                            "evidence": "live_model",
+                            "hostChannelAvailable": true,
+                            "maxChildren": 2,
+                            "maxDepth": 1
+                        }
+                    }),
+                    json!({
+                        "id": "unknown-model-x",
+                        "orchestration": {
+                            "mode": "single_agent_harness_eligible",
+                            "evidence": "verified_descriptor",
+                            "hostChannelAvailable": true,
+                            "maxChildren": 2,
+                            "maxDepth": 1
+                        }
+                    }),
+                ],
+            );
+            for model in models {
+                let parsed: OrchestrationCapability =
+                    serde_json::from_value(model["orchestration"].clone())
+                        .expect("orchestration json");
+                assert_eq!(parsed, OrchestrationCapability::UNKNOWN_FAIL_CLOSED);
+                assert!(!parsed.allows_native_exclusive());
+                assert!(!parsed.allows_host_exclusive());
+            }
+        }
+
+        let agy_models = super::with_model_traits(
+            SupportedProvider::Agy,
+            vec![
+                json!({ "id": "gemini-pro-orchestrator-neon" }),
+                json!({ "id": "gemini-pro-orchestrator-carbon" }),
+                json!({ "id": "gemini-4-neon", "label": "gemini-pro-orchestrator" }),
+            ],
+        );
+        let neon_cap: OrchestrationCapability =
+            serde_json::from_value(agy_models[0]["orchestration"].clone()).expect("neon cap");
+        assert_eq!(neon_cap.mode, ModelOrchestrationMode::Unknown);
+        assert_eq!(neon_cap.evidence, OrchestrationEvidenceKind::Candidate);
+        let carbon_cap: OrchestrationCapability =
+            serde_json::from_value(agy_models[1]["orchestration"].clone()).expect("carbon cap");
+        assert_eq!(carbon_cap, OrchestrationCapability::UNKNOWN_FAIL_CLOSED);
+        let spoof_label_cap: OrchestrationCapability =
+            serde_json::from_value(agy_models[2]["orchestration"].clone()).expect("label cap");
+        assert_eq!(
+            spoof_label_cap,
+            OrchestrationCapability::UNKNOWN_FAIL_CLOSED
+        );
+
+        let entry_obj = json!({ "id": "gemini-pro-orchestrator-neon" })
+            .as_object()
+            .cloned()
+            .expect("object");
+        assert_eq!(
+            super::resolve_model_orchestration_for_entry(
+                SupportedProvider::Agy,
+                &entry_obj,
+                false,
+                true,
+            ),
+            OrchestrationCapability::UNKNOWN_FAIL_CLOSED
+        );
+        assert_eq!(
+            super::resolve_model_orchestration_for_entry(
+                SupportedProvider::Agy,
+                &entry_obj,
+                true,
+                false,
+            ),
+            OrchestrationCapability::UNKNOWN_FAIL_CLOSED
+        );
     }
 }

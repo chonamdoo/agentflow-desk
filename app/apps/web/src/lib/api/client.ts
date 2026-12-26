@@ -1,26 +1,21 @@
 import type {
   AfAttachRetryRequest,
   AfAttachRetryResponse,
-  AfCompareDiagnosticsRequest,
-  AfCompareDiagnosticsResponse,
-  AfDiagnosticsStateResponse,
-  AfDiagnosticsToggle,
   AfOperationResult,
-  AfRecordUiRenderRequest,
-  AfState,
   ApproveRecallMemoryRequest,
   ApproveRecallMemoryResponse,
   ArchivedSessionsPage,
   ArchivedSessionsQueryInit,
   ArchiveSessionResponse,
-  BotResultChecklistResponse,
   ClaudeSdkStatus,
   CloneProjectRequest,
   CloneProjectResponse,
   CompactSessionResponse,
   ConflictRecord,
+  CreateEmptyProjectRequest,
   CreateProjectRequest,
   CreateProjectResponse,
+  DeleteSessionResponse,
   DiffResult,
   DiffScope,
   DisconnectGithubResponse,
@@ -47,7 +42,6 @@ import type {
   MaterialRef,
   OwnerItemSource,
   OwnerTranscriptSearchResponse,
-  PatchBotResultChecklistItemRequest,
   Project,
   ProjectCheck,
   ProjectMaterialPreviewResponse,
@@ -106,6 +100,8 @@ import type { BotAnswerChange, ProviderBinding } from "@codeden/contracts/bots";
 import type { CommentPolicyReport } from "@/components/ui/decision-card";
 import type { DraftScope } from "@/stores/connection";
 import type { AutomationsApi } from "./automations-api";
+import type { BotBackupsApi } from "./bot-backups-api";
+import type { CompletionChecksApi } from "./completion-checks-api";
 import type { DecisionMetricsApi } from "./decision-metrics-api";
 import type { DiagnosticsApi } from "./diagnostics-api";
 import type { FactoryApi } from "./factory-api";
@@ -124,6 +120,7 @@ import type { AuthApi, NetworkApi } from "./network-api";
 import type { ProviderAccountsApi } from "./provider-accounts-api";
 import type { QaApi } from "./qa-api";
 import type { QueueApi } from "./queue-api";
+import type { SelfImprovementApi } from "./self-improvement-api";
 import type { StudiosApi } from "./studios-api";
 import type {
   AfCompositionsApi,
@@ -277,7 +274,7 @@ export interface CodeDenClient extends AfCompositionsApi {
     sessionId: string,
     input: UserInputInit,
     mode: SendMode,
-    opts?: { materialRef?: MaterialRef },
+    opts?: { materialRef?: MaterialRef; clientMessageId?: string },
   ): Promise<void>;
   interrupt(sessionId: string): Promise<void>;
   stopSubagent(sessionId: string, body: StopSubagentRequest): Promise<StopSubagentResponse>;
@@ -309,6 +306,7 @@ export interface CodeDenClient extends AfCompositionsApi {
     list(
       projectId: string,
       opts?: { limit?: number; q?: string },
+      callOpts?: { signal?: AbortSignal },
     ): Promise<ProjectMaterialsListResponse>;
     preview(
       projectId: string,
@@ -325,15 +323,6 @@ export interface CodeDenClient extends AfCompositionsApi {
     }): Promise<RecallMemoryListResponse>;
     approveMemory(body: ApproveRecallMemoryRequest): Promise<ApproveRecallMemoryResponse>;
     revokeMemory(memoryId: string): Promise<RevokeRecallMemoryResponse>;
-  };
-  botResultChecklists?: {
-    get(botId: string, blockId: string): Promise<BotResultChecklistResponse>;
-    patchItem(
-      botId: string,
-      blockId: string,
-      itemId: string,
-      body: PatchBotResultChecklistItemRequest,
-    ): Promise<BotResultChecklistResponse>;
   };
   stopSession(sessionId: string): Promise<"pending" | undefined>;
   /**
@@ -363,8 +352,15 @@ export interface CodeDenClient extends AfCompositionsApi {
    */
   exportSession(sessionId: string): Promise<SessionTranscriptExport>;
   /** Hide a session and remove its worktree (§9); `force` drops uncommitted changes. */
-  archiveSession(sessionId: string, opts?: { force?: boolean }): Promise<ArchiveSessionResponse>;
+  archiveSession(
+    sessionId: string,
+    opts?: { force?: boolean; workTasks?: "stop" },
+  ): Promise<ArchiveSessionResponse>;
+  getSessionWorkTasks(
+    sessionId: string,
+  ): Promise<import("@codeden/contracts").WorkTasksView | null>;
   unarchiveSession(sessionId: string): Promise<Session>;
+  deleteSession(sessionId: string): Promise<DeleteSessionResponse>;
   getSessionWorktreeRemoval(sessionId: string): Promise<WorktreeRemovalTarget>;
   removeSessionWorktree(
     sessionId: string,
@@ -403,6 +399,7 @@ export interface CodeDenClient extends AfCompositionsApi {
 
   // Projects, automations (§10), factory.
   createProject(input: CreateProjectRequest): Promise<CreateProjectResponse>;
+  createEmptyProject(input: CreateEmptyProjectRequest): Promise<AfOperationResult>;
   cloneProject(input: CloneProjectRequest): Promise<CloneProjectResponse>;
   /** Rename, change defaults, or pin and unpin a project (§13). */
   updateProject(projectId: string, patch: UpdateProjectRequest): Promise<Project>;
@@ -433,7 +430,7 @@ export interface CodeDenClient extends AfCompositionsApi {
    * also arrives as a `project.archived` event. Refused (409 `project_has_active_sessions`)
    * while a session of the project is working or about to (`ACTIVE_SESSION_STATUSES`).
    */
-  archiveProject(projectId: string): Promise<void>;
+  archiveProject(projectId: string, opts?: { workTasks?: "stop" }): Promise<void>;
   readonly automations: AutomationsApi;
   /** Autonomy modes, the vision, the factory panel and kill switches (§10.1, experimental). */
   readonly factory: FactoryApi;
@@ -443,16 +440,13 @@ export interface CodeDenClient extends AfCompositionsApi {
   getHealth(): Promise<HealthResponse>;
   getHostStatus(): Promise<HostStatusResponse>;
   resumeHost(): Promise<HostResumeResponse>;
-  getAfState(): Promise<AfState>;
-  getAfDiagnostics(): Promise<AfDiagnosticsStateResponse>;
-  compareAfDiagnostics(input: AfCompareDiagnosticsRequest): Promise<AfCompareDiagnosticsResponse>;
-  reportAfRender(input: AfRecordUiRenderRequest): Promise<void>;
-  toggleAfDiagnostics(enabled: boolean): Promise<AfDiagnosticsToggle>;
   readonly incidents: IncidentsApi;
   readonly qa: QaApi;
   readonly studios: StudiosApi;
   readonly decisionMetrics: DecisionMetricsApi;
   readonly diagnostics: DiagnosticsApi;
+  readonly botBackups: BotBackupsApi;
+  readonly selfImprovement: SelfImprovementApi;
 
   // Settings.
   updateSettings(patch: SettingsPatch): Promise<Settings>;
@@ -473,6 +467,7 @@ export interface CodeDenClient extends AfCompositionsApi {
   getUpdates(opts?: { refresh?: boolean }): Promise<UpdateStatus>;
   /** One-click self-update: install, restart, roll back, release notes (§16). */
   readonly updates: UpdatesApi;
+  readonly completionChecks: CompletionChecksApi;
   loginCommand(tool: LoginToolId): Promise<LoginCommandResponse>;
   /** Ask a provider for its models again (a model was released, the CLI was updated). */
   refreshModels(providerId: string): Promise<RefreshModelsResponse>;
@@ -498,15 +493,27 @@ export interface CodeDenClient extends AfCompositionsApi {
   gitPush(sessionId: string, req: GitPushRequest): Promise<GitPushResponse>;
   listFiles(sessionId: string): Promise<SessionFileList>;
   readFile(sessionId: string, path: string): Promise<SessionFileContent>;
-  searchMentions(sessionId: string, query: string): Promise<MentionCandidate[]>;
+  searchMentions(
+    sessionId: string,
+    query: string,
+    signal?: AbortSignal,
+  ): Promise<MentionCandidate[]>;
   /** The session's `/` commands and skills for the composer, sorted by name. */
-  listSlashCommands(sessionId: string): Promise<SlashCommand[]>;
+  listSlashCommands(sessionId: string, signal?: AbortSignal): Promise<SlashCommand[]>;
   /** `@` mention candidates from the project folder, for the New session draft. */
-  searchProjectMentions(projectId: string, query: string): Promise<MentionCandidate[]>;
+  searchProjectMentions(
+    projectId: string,
+    query: string,
+    signal?: AbortSignal,
+  ): Promise<MentionCandidate[]>;
   /** The `/` commands and skills `provider` would load in the project (the New session draft). */
-  listProjectSlashCommands(projectId: string, provider: string): Promise<SlashCommand[]>;
+  listProjectSlashCommands(
+    projectId: string,
+    provider: string,
+    signal?: AbortSignal,
+  ): Promise<SlashCommand[]>;
   /** Global `/` commands and skills for Home / role drafts before a session exists. */
-  listGlobalSlashCommands?(provider?: string): Promise<SlashCommand[]>;
+  listGlobalSlashCommands?(provider?: string, signal?: AbortSignal): Promise<SlashCommand[]>;
   /** The project's checks a new session would freeze (§9 Project checks), for the draft. */
   listProjectChecks(projectId: string): Promise<ProjectCheck[]>;
   getProjectReviewOutcomes?(

@@ -634,32 +634,22 @@ public final class NewSessionRecallController {
                 quoteVerificationError = .recallBudgetExceeded
                 return .failure(.recallBudgetExceeded)
             }
-            for draft in attachedQuotes {
-                if draft.hostId != hostId {
-                    quoteVerificationError = .hostContextChanged
-                    return .failure(.hostContextChanged)
-                }
-                do {
-                    let source = try await client.fetchItemSource(
-                        sessionId: draft.ref.sessionId,
-                        itemId: draft.ref.itemId
-                    )
-                    guard seq == verifySeq else { return .failure(.hostContextChanged) }
-                    if !source.matchesRevision(of: draft.ref) {
-                        quoteVerificationError = .revisionChanged
-                        return .failure(.revisionChanged)
-                    }
-                    if source.isSharedRoom || source.projectId != projectId {
-                        quoteVerificationError = .crossScopeRecallForbidden
-                        return .failure(.crossScopeRecallForbidden)
-                    }
-                    verifiedQuoteRefs.append(source.quoteRef)
-                } catch {
-                    let reason = ConversationRecallPolicy.classifyError(error)
-                    if reason == .unauthorized { onUnauthorized?() }
-                    quoteVerificationError = reason
-                    return .failure(reason)
-                }
+            let verification = await Self.fetchAndVerifyQuoteSources(
+                quotes: attachedQuotes,
+                targetProjectId: projectId,
+                requireMatchingProject: true,
+                hostId: hostId,
+                client: client,
+                isCurrent: { seq == self.verifySeq },
+                onUnauthorized: onUnauthorized
+            )
+            guard seq == verifySeq else { return .failure(.hostContextChanged) }
+            switch verification {
+            case .success(let refs):
+                verifiedQuoteRefs = refs
+            case .failure(let reason):
+                quoteVerificationError = reason
+                return .failure(reason)
             }
         }
 
@@ -709,33 +699,88 @@ public final class NewSessionRecallController {
             return .failure(reason)
         }
 
-        var verified: [QuoteRef] = []
-        for draft in quotes {
-            if draft.hostId != hostId {
-                return .failure(.hostContextChanged)
-            }
-            do {
-                let source = try await client.fetchItemSource(
-                    sessionId: draft.ref.sessionId,
-                    itemId: draft.ref.itemId
-                )
-                if !source.matchesRevision(of: draft.ref) {
-                    return .failure(.revisionChanged)
-                }
-                if source.isSharedRoom {
-                    return .failure(.crossScopeRecallForbidden)
-                }
-                if let targetProjectId, !targetProjectId.isEmpty, source.projectId != targetProjectId {
-                    return .failure(.crossScopeRecallForbidden)
-                }
-                verified.append(source.quoteRef)
-            } catch {
-                let reason = ConversationRecallPolicy.classifyError(error)
-                if reason == .unauthorized { onUnauthorized?() }
-                return .failure(reason)
-            }
+        return await fetchAndVerifyQuoteSources(
+            quotes: quotes,
+            targetProjectId: targetProjectId,
+            requireMatchingProject: false,
+            hostId: hostId,
+            client: client,
+            onUnauthorized: onUnauthorized
+        )
+    }
+
+    private enum QuoteVerificationFailure: Error, Sendable {
+        case blocked(ConversationRecallBlockReason)
+    }
+
+    private static func fetchAndVerifyQuoteSources(
+        quotes: [AttachedQuoteDraft],
+        targetProjectId: String?,
+        requireMatchingProject: Bool,
+        hostId: String,
+        client: any ConversationRecallClientProtocol,
+        isCurrent: @MainActor () -> Bool = { true },
+        onUnauthorized: (@MainActor () -> Void)?
+    ) async -> Result<[QuoteRef], ConversationRecallBlockReason> {
+        for draft in quotes where draft.hostId != hostId {
+            return .failure(.hostContextChanged)
         }
-        return .success(ConversationRecallPolicy.canonicalizeQuoteRefs(verified))
+        let normalizedTarget = targetProjectId.flatMap { $0.isEmpty ? nil : $0 }
+        do {
+            let verified = try await withThrowingTaskGroup(of: (Int, QuoteRef).self) { group in
+                for (index, draft) in quotes.enumerated() {
+                    group.addTask {
+                        let source: OwnerItemSource
+                        do {
+                            source = try await client.fetchItemSource(
+                                sessionId: draft.ref.sessionId,
+                                itemId: draft.ref.itemId
+                            )
+                        } catch {
+                            if Task.isCancelled || error is CancellationError {
+                                throw CancellationError()
+                            }
+                            throw QuoteVerificationFailure.blocked(ConversationRecallPolicy.classifyError(error))
+                        }
+                        if !source.matchesRevision(of: draft.ref) {
+                            throw QuoteVerificationFailure.blocked(.revisionChanged)
+                        }
+                        if source.isSharedRoom {
+                            throw QuoteVerificationFailure.blocked(.crossScopeRecallForbidden)
+                        }
+                        if requireMatchingProject {
+                            if source.projectId != targetProjectId {
+                                throw QuoteVerificationFailure.blocked(.crossScopeRecallForbidden)
+                            }
+                        } else if let normalizedTarget, source.projectId != normalizedTarget {
+                            throw QuoteVerificationFailure.blocked(.crossScopeRecallForbidden)
+                        }
+                        return (index, source.quoteRef)
+                    }
+                }
+                var collected: [(Int, QuoteRef)] = []
+                collected.reserveCapacity(quotes.count)
+                for try await pair in group {
+                    guard isCurrent() else {
+                        group.cancelAll()
+                        throw QuoteVerificationFailure.blocked(.hostContextChanged)
+                    }
+                    collected.append(pair)
+                }
+                return collected.sorted { $0.0 < $1.0 }.map(\.1)
+            }
+            guard isCurrent() else { return .failure(.hostContextChanged) }
+            return .success(ConversationRecallPolicy.canonicalizeQuoteRefs(verified))
+        } catch QuoteVerificationFailure.blocked(let reason) {
+            guard isCurrent() else { return .failure(.hostContextChanged) }
+            if reason == .unauthorized { onUnauthorized?() }
+            return .failure(reason)
+        } catch {
+            guard isCurrent() else { return .failure(.hostContextChanged) }
+            let reason = ConversationRecallPolicy.classifyError(error)
+            if reason == .unauthorized { onUnauthorized?() }
+            return .failure(reason)
+        }
     }
 }
 
@@ -1281,7 +1326,7 @@ struct NewSessionApprovedMemoriesCard: View {
                                     .foregroundStyle(palette.fg3)
                                 Spacer(minLength: 0)
                             }
-                            Text("승인 \(memory.approvedAt) · \(memory.visibilityLabelKo)")
+                            Text("승인 \(UserFacingCopy.formatIsoDateTimeKo(memory.approvedAt)) · \(memory.visibilityLabelKo)")
                                 .font(AgentFlowFont.xxxs)
                                 .foregroundStyle(palette.fg3)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -1731,8 +1776,8 @@ struct SettingsApprovedMemoriesGate: View {
                 }
             } else {
                 EmptyStateCard(
-                    title: "연결된 Desk가 없습니다",
-                    detail: "기기를 Desk에 연결하면 승인한 기억을 확인하고 철회할 수 있습니다."
+                    title: "연결된 Nara가 없습니다",
+                    detail: "기기를 Nara에 연결하면 승인한 기억을 확인하고 철회할 수 있습니다."
                 )
             }
         }
@@ -1893,7 +1938,7 @@ public struct ApprovedMemoriesSettingsView: View {
                                 )
                                 Spacer(minLength: 0)
                             }
-                            Text("\(entry.at) · \(entry.actor)")
+                            Text("\(UserFacingCopy.formatIsoDateTimeKo(entry.at)) · \(UserFacingCopy.actorLabelKo(entry.actor))")
                                 .font(AgentFlowFont.xxxs)
                                 .foregroundStyle(palette.fg3)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -1912,13 +1957,12 @@ public struct ApprovedMemoriesSettingsView: View {
                 .accessibilityIdentifier("recall-audit-list")
             }
         }
-        .confirmationDialog(
+        .alert(
             "이 기억을 철회할까요?",
             isPresented: Binding(
                 get: { viewModel.pendingRevokeMemory != nil },
                 set: { if !$0 { viewModel.cancelRevoke() } }
             ),
-            titleVisibility: .visible,
             presenting: viewModel.pendingRevokeMemory
         ) { targetMemory in
             Button("철회 확인", role: .destructive) {
@@ -1959,7 +2003,7 @@ public struct ApprovedMemoriesSettingsView: View {
                 KindTag("판 \(memory.contentRevision)")
                 Spacer(minLength: 0)
             }
-            Text("승인 \(memory.approvedAt) · \(memory.visibilityLabelKo)")
+            Text("승인 \(UserFacingCopy.formatIsoDateTimeKo(memory.approvedAt)) · \(memory.visibilityLabelKo)")
                 .font(AgentFlowFont.xxxs)
                 .foregroundStyle(palette.fg3)
                 .fixedSize(horizontal: false, vertical: true)

@@ -97,6 +97,7 @@ impl TestHarness {
         )
         .await
         .expect("spawn server");
+        server.set_test_delegation_poll_interval(Some(Duration::from_millis(20)));
         Self {
             server,
             data_dir,
@@ -5126,6 +5127,13 @@ async fn workflow_tampered_skill_fails_deterministically_after_claim() {
         )
         .expect("wf");
     let wf_id = wf["workflowId"].as_str().expect("wf id").to_string();
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "CREATE TRIGGER hold_tamper_handoff AFTER INSERT ON workflow_handoffs \
+             BEGIN UPDATE workflow_handoffs SET state = 'superseded' WHERE handoff_id = NEW.handoff_id; END;",
+        )?)
+    })
+    .expect("hold handoff");
     let started = db
         .start_bot_workflow_run_with_delegate_af(&bot_id, &wf_id, &json!({ "dryRun": false }))
         .expect("start");
@@ -5133,6 +5141,10 @@ async fn workflow_tampered_skill_fails_deterministically_after_claim() {
         .as_str()
         .expect("run")
         .to_string();
+    assert_eq!(
+        started["workflowRun"]["status"], "WAITING_HANDOFF",
+        "{started}"
+    );
     let skill_md = h
         .data_dir
         .join("bots")
@@ -5141,6 +5153,18 @@ async fn workflow_tampered_skill_fails_deterministically_after_claim() {
         .join("skill-tamp")
         .join("SKILL.md");
     fs::write(&skill_md, "TAMPERED").expect("tamper");
+    let released_rows = db
+        .with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER hold_tamper_handoff")?;
+            let changed = conn.execute(
+                "UPDATE workflow_handoffs SET state = 'dispatched' \
+                 WHERE workflow_run_id = ?1 AND state = 'superseded'",
+                [&run_id],
+            )?;
+            Ok(changed)
+        })
+        .expect("release handoff");
+    assert_eq!(released_rows, 1);
     let exec = af_desk_server::workflow_runtime::WorkflowExecutor::new(
         std::sync::Arc::clone(&db),
         std::sync::Arc::clone(&rt),
@@ -5158,8 +5182,17 @@ async fn workflow_tampered_skill_fails_deterministically_after_claim() {
         "exec-tamp",
     );
     let _ = exec.drain_pending_handoffs(10, now_millis()).await;
+    wait_workflow_status(&h, &run_id, "FAILED").await;
     let trace = db.list_workflow_steps(&run_id).expect("trace");
     assert_eq!(trace["workflowRun"]["status"], "FAILED", "{trace}");
+    assert!(
+        trace["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .any(|step| step["output"]["errorCode"] == "workflow_skill_tampered"),
+        "{trace}"
+    );
     drop(db);
     h.shutdown().await;
 }
@@ -5298,11 +5331,11 @@ async fn workflow_real_runner_isolates_conversation_and_disables_deep_drill() {
         fs::set_permissions(&fake_cli, perms).expect("chmod");
     }
     let b3 = std::sync::Arc::new(af_desk_server::routes_batch3::Batch3State::default());
-    *b3.test_provider_bin.lock().expect("lock") = Some(fake_cli);
+    *b3.env.test_provider_bin.lock().expect("lock") = Some(fake_cli);
     let b4 = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
     let bot_rt = af_desk_server::bot_chat_runner::BotChatRuntime {
         db: std::sync::Arc::clone(&db),
-        state: b3,
+        state: std::sync::Arc::clone(&b3.bot),
         realtime: std::sync::Arc::clone(&b4),
         data_dir: h.data_dir.clone(),
     };

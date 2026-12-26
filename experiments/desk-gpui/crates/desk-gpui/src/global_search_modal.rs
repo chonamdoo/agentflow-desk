@@ -472,7 +472,7 @@ pub fn resolve_pagination_next_cursor(
 }
 
 pub fn offline_search_error_message() -> &'static str {
-    "Desk 서버에 연결되지 않았습니다. 연결 복구 후 다시 검색해 주세요."
+    "Nara 서버에 연결되지 않았습니다. 연결 복구 후 다시 검색해 주세요."
 }
 
 pub fn auth_revoked_search_error_message() -> &'static str {
@@ -495,7 +495,7 @@ pub fn classify_search_error_message(raw: &str) -> (SearchErrorKind, String) {
         );
     }
     if lower.starts_with("transport error:")
-        || raw.contains("Desk 서버에 연결되지 않았습니다")
+        || raw.contains("Nara 서버에 연결되지 않았습니다")
         || raw.contains("연결 복구 후")
     {
         return (
@@ -3169,7 +3169,7 @@ mod tests {
             SearchErrorKind::Offline
         );
         assert_eq!(
-            classify_search_error_message("Desk 서버에 연결되지 않았습니다.").0,
+            classify_search_error_message("Nara 서버에 연결되지 않았습니다.").0,
             SearchErrorKind::Offline
         );
         assert_eq!(

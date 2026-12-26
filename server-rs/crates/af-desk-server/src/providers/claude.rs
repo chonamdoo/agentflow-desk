@@ -8,6 +8,11 @@ use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
+pub use crate::cli_output::extract_claude_or_agy_tool_events;
+use crate::cli_turn_types::{
+    CliUsageSnapshot, ParsedCliOutput, SessionCostSpan, SessionCostTotal, ToolProfile,
+    TurnPermissionPolicy,
+};
 use crate::model_discovery::{
     ChildDiscoveryEnv, DISCOVERY_TIMEOUT, apply_child_discovery_env, non_empty_str,
     read_json_line_matching, read_stderr_string, terminate_child,
@@ -21,20 +26,19 @@ use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, ClaudeControlStdioSpec,
     CliSyncSpec, CliUpdateSpec, ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel,
-    InstructionPolicy, IsolationScope, LoginVerification, ModelDiscoverer, ModelPolicy,
-    ModelRefreshPolicy, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
-    ProviderDescriptor, ProviderError, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission,
-    SetupProbe, SetupSpec, StartupTimeout, StreamDialect, SupportedProvider, TurnLauncher,
-    TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
-};
-use crate::session_runner::{
-    CliUsageSnapshot, ParsedCliOutput, SessionCostSpan, SessionCostTotal, ToolProfile,
-    TurnPermissionPolicy, extract_claude_or_agy_tool_events,
+    InstructionPolicy, IsolationScope, LoginVerification, ModelDiscoverer, ModelOrchestrationEntry,
+    ModelOrchestrationQuery, ModelPolicy, ModelRefreshPolicy, OrchestrationTransport,
+    PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor,
+    ProviderError, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec,
+    StartupTimeout, StreamDialect, SubscriptionGuard, SupportedProvider, TurnLauncher, TurnOutput,
+    TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
+    resolve_model_orchestration_from_table,
 };
 use crate::setup_status::{
     LOGIN_EXPIRY_WARNING_DAYS, SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms,
     expires_within, fix_cmd, locate_provider_binary, parse_version, run_cli_command,
 };
+use af_protocol::pm_delegation::OrchestrationCapability;
 use af_protocol::policy::ConfigWriteRoot;
 use af_protocol::providers::{ProviderId, ProviderRegistration};
 
@@ -50,6 +54,131 @@ pub const CLAUDE_AF_WORKER_ISOLATION_ARGS: &[&str] = CLAUDE_SESSION_ISOLATION_AR
 
 pub const CLAUDE_BOT_ISOLATION_ARGS: &[&str] =
     &["--setting-sources", "", "--no-session-persistence"];
+
+fn split_claude_tool_specs(raw: &str) -> Vec<&str> {
+    let mut specs = Vec::new();
+    let mut depth = 0usize;
+    let mut start: Option<usize> = None;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '(' => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                depth += 1;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+            }
+            ',' | ' ' | '\t' | '\n' | '\r' if depth == 0 => {
+                if let Some(s) = start.take() {
+                    let piece = raw[s..idx].trim();
+                    if !piece.is_empty() {
+                        specs.push(piece);
+                    }
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+            }
+        }
+    }
+    if let Some(s) = start {
+        let piece = raw[s..].trim();
+        if !piece.is_empty() {
+            specs.push(piece);
+        }
+    }
+    specs
+}
+
+fn is_claude_af_bash_tool_spec(spec: &str) -> bool {
+    if spec == "Bash" {
+        return true;
+    }
+    let Some(inner) = spec.strip_prefix("Bash(").and_then(|s| s.strip_suffix(')')) else {
+        return false;
+    };
+    matches!(inner.trim(), "*" | "af *" | "af:*")
+}
+
+fn read_claude_flag_value<'a>(
+    args: &'a [String],
+    index: usize,
+    names: &[&str],
+) -> Option<(&'a str, usize)> {
+    let token = args.get(index)?;
+    for name in names {
+        if token == name {
+            let value = args.get(index + 1)?;
+            return Some((value.as_str(), index + 1));
+        }
+        if let Some(rest) = token.strip_prefix(name)
+            && let Some(value) = rest.strip_prefix('=')
+        {
+            return Some((value, index));
+        }
+    }
+    None
+}
+
+pub fn claude_exec_args_non_interactive(exec_args: &[String]) -> bool {
+    let mut permission_mode: Option<&str> = None;
+    let mut dangerously_skip = false;
+    let mut allows_bash_tool = false;
+    let mut i = 0usize;
+    while i < exec_args.len() {
+        let tok = exec_args[i].as_str();
+        if tok == "--dangerously-skip-permissions" {
+            dangerously_skip = true;
+            i += 1;
+            continue;
+        }
+        if let Some((val, next)) = read_claude_flag_value(exec_args, i, &["--permission-mode"]) {
+            permission_mode = Some(val.trim());
+            dangerously_skip = false;
+            i = next + 1;
+            continue;
+        }
+        if tok == "--allowedTools" || tok == "--allowed-tools" {
+            i += 1;
+            while i < exec_args.len() && !exec_args[i].starts_with('-') {
+                if split_claude_tool_specs(&exec_args[i])
+                    .into_iter()
+                    .any(is_claude_af_bash_tool_spec)
+                {
+                    allows_bash_tool = true;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(val) = tok
+            .strip_prefix("--allowedTools=")
+            .or_else(|| tok.strip_prefix("--allowed-tools="))
+        {
+            if split_claude_tool_specs(val)
+                .into_iter()
+                .any(is_claude_af_bash_tool_spec)
+            {
+                allows_bash_tool = true;
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    if dangerously_skip {
+        return true;
+    }
+    match permission_mode {
+        Some("auto" | "bypassPermissions") => true,
+        Some("acceptEdits" | "dontAsk") => allows_bash_tool,
+        _ => false,
+    }
+}
 
 pub const CLAUDE_SESSION_NOT_FOUND_SIGNATURES: &[&str] = &[];
 
@@ -568,11 +697,6 @@ mod auto_mode_fallback {
         }
     }
 
-    pub fn record_claude_subagent_stop_version_output(bin_path: &Path, raw_output: &str) {
-        let fingerprint = binary_fingerprint(bin_path);
-        record_claude_subagent_stop_version_for_fingerprint(&fingerprint, raw_output);
-    }
-
     fn cached_claude_subagent_stop_support_for_fingerprint(fingerprint: &str) -> Option<bool> {
         if let Some(cache) = CLAUDE_SUBAGENT_STOP_VERSION_CACHE.get()
             && let Ok(guard) = cache.lock()
@@ -700,7 +824,7 @@ mod auto_mode_fallback {
     }
 
     /// Records an explicit `--permission-mode auto` rejection in the process-local short-TTL cache.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn record_claude_auto_mode_rejection(
         account_id: Option<&str>,
         cli_version: &str,
@@ -725,7 +849,7 @@ mod auto_mode_fallback {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn apply_cached_claude_auto_fallback_with_class_b_off(
         transport: TurnTransport,
         account_id: Option<&str>,
@@ -745,7 +869,7 @@ mod auto_mode_fallback {
     }
 
     /// Rewrites `transport` to `--permission-mode acceptEdits` up front when `(account_id, cli_version, model)` is in the short-TTL rejection cache.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn apply_cached_claude_auto_fallback(
         transport: TurnTransport,
         account_id: Option<&str>,
@@ -1052,9 +1176,9 @@ pub use auto_mode_fallback::{
     claude_version_supports_subagent_stop, clear_claude_auto_mode_rejection,
     maybe_fallback_after_claude_auto_rejection, probe_claude_subagent_stop_support,
     probe_claude_subagent_stop_support_for_fingerprint, record_claude_cli_version,
-    record_claude_subagent_stop_version_output, transport_with_claude_accept_edits_fallback,
+    transport_with_claude_accept_edits_fallback,
 };
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub use auto_mode_fallback::{
     apply_cached_claude_auto_fallback, record_claude_auto_mode_rejection,
 };
@@ -1063,9 +1187,31 @@ pub use auto_mode_fallback::{
 pub struct ClaudeAdapter;
 
 const REGISTRATION: &ProviderRegistration = ProviderId::Claude.registration();
+const CLAUDE_ORCHESTRATION_DESCRIPTORS: &[ModelOrchestrationEntry] = &[];
+
+fn is_claude_orchestration_alias(raw: &str) -> bool {
+    let base = raw.split_once('[').map_or(raw, |(head, _)| head);
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "default" | "opus" | "sonnet" | "haiku" | "opusplan" | "sonnetplan"
+    )
+}
 
 impl ProviderAdapter for ClaudeAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::StdioConfig;
+    const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::StreamJson;
+    const ACCOUNT_CAPABILITIES: af_protocol::ProviderAccountCapabilities =
+        af_protocol::ProviderAccountCapabilities {
+            official_login: true,
+            identity_verification: true,
+            isolated_multi_profile: true,
+            individual_logout: true,
+            concurrent_multi_account: true,
+            per_account_usage_source: false,
+            latest_version_check: true,
+            opt_in_auto_update: false,
+        };
+    const RESET_BOUND_IDENTITY_ON_REBIND: bool = true;
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         id: REGISTRATION.id,
         aliases: REGISTRATION.aliases,
@@ -1081,7 +1227,8 @@ impl ProviderAdapter for ClaudeAdapter {
             login_command: super::claude_auth::CLAUDE_OFFICIAL_LOGIN_COMMAND,
             login_args: super::claude_auth::CLAUDE_OFFICIAL_LOGIN_ARGS,
             login_verification: LoginVerification::CliStatusCommand,
-            legacy_account_aliases: &[],
+            legacy_account_aliases: REGISTRATION.legacy_account_aliases,
+            sdk_required: true,
         },
         instructions: InstructionPolicy {
             channel: InstructionChannel::SystemPromptEveryTurn,
@@ -1122,6 +1269,7 @@ impl ProviderAdapter for ClaudeAdapter {
             profile_dir: ProfileDirEnv::ClaudeConfigDir,
             subscription_env_removals: super::claude_auth::CLAUDE_SUBSCRIPTION_BLOCKED_ENV_VARS,
             isolated_only_subscription_removals: &["CLAUDE_CODE_OAUTH_TOKEN"],
+            subscription_guard: SubscriptionGuard::StripEnvAndPreflight,
             api_key: ApiKeyEnv {
                 api_key_var: "ANTHROPIC_API_KEY",
                 base_url_var: Some("ANTHROPIC_BASE_URL"),
@@ -1153,14 +1301,35 @@ impl ProviderAdapter for ClaudeAdapter {
             history_hide: false,
             hooks: true,
             skill_switches: true,
+            mcp_sse: true,
+            forbids_supervised_mutating_mcp: false,
             cli_memory: crate::providers::CliMemory::AutoSaves {
                 turn_off: turn_off_claude_auto_memory,
             },
         },
+        af_worker: super::AfWorkerSpec {
+            exec_args: super::WorkerExecArgs {
+                workspace_auto: &["--permission-mode", "auto"],
+                full_bypass: &["--dangerously-skip-permissions"],
+            },
+            managed_cost_unobserved: false,
+            model_flag: Some("--model"),
+            effort_arg: super::EffortArgFormat::Flag("--effort"),
+            non_interactive_exec_args: claude_exec_args_non_interactive,
+        },
+        isolation_args: super::IsolationArgs {
+            session: CLAUDE_SESSION_ISOLATION_ARGS,
+            bot_extra: CLAUDE_BOT_ISOLATION_ARGS,
+            af_worker: CLAUDE_AF_WORKER_ISOLATION_ARGS,
+        },
         skills: super::SkillSpec {
+            user_dir: Some(".claude/skills"),
             project_dir: Some(".claude/skills"),
+            subagent_dir: Some(".claude/agents"),
+            subagent_format: super::SubagentFormat::MarkdownFrontmatter,
             override_store: Some(super::SkillOverrideStore::SettingsJson),
         },
+        unrecorded_worker: true,
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
             latest_version_check: true,
@@ -1173,6 +1342,128 @@ impl ProviderAdapter for ClaudeAdapter {
             install_methods: crate::provider_update::CLAUDE_INSTALL_METHODS,
         },
     };
+
+    fn resolve_model_orchestration(
+        &self,
+        query: &ModelOrchestrationQuery<'_>,
+    ) -> OrchestrationCapability {
+        resolve_model_orchestration_from_table(
+            CLAUDE_ORCHESTRATION_DESCRIPTORS,
+            query,
+            Self::ORCHESTRATION_TRANSPORT,
+            is_claude_orchestration_alias,
+        )
+    }
+
+    fn reset_bound_identity_for_rebind(
+        &self,
+        data_dir: &Path,
+        account_id: &str,
+        auth_generation: i64,
+    ) {
+        let _ = super::claude_auth::reset_claude_bound_identity_for_rebind(
+            data_dir,
+            account_id,
+            Some(auth_generation),
+        );
+    }
+
+    fn build_login_command_payload(
+        &self,
+        account_id: &str,
+        data_dir: &Path,
+        validated_profile_dir: Option<&Path>,
+    ) -> Option<Value> {
+        let home_dir = crate::agy_account::resolve_user_home_dir(data_dir);
+        super::claude_auth::build_claude_login_command_payload(
+            account_id,
+            validated_profile_dir,
+            &home_dir,
+        )
+    }
+
+    async fn probe_account_identity(
+        &self,
+        ctx: &super::AccountIdentityProbeContext<'_>,
+    ) -> super::AccountIdentityProbeOutcome {
+        let desc = &Self::DESCRIPTOR;
+        if crate::setup_status::find_executable(desc.binary_name, ctx.probe_env).is_none() {
+            let snap = crate::provider_secrets_store::AccountProbeSnapshot::not_connected(Some(
+                format!("{} CLI가 설치되지 않았습니다", desc.display_name),
+            ));
+            return super::AccountIdentityProbeOutcome {
+                verification_state:
+                    crate::account_auth_runtime::AccountVerificationState::Unverified,
+                isolation_status: crate::account_auth_runtime::AccountIsolationStatus::Unverified,
+                identity_source: crate::account_auth_runtime::AccountIdentitySource::None,
+                identity_subject: None,
+                identity_org: None,
+                failure_class: snap
+                    .failure_class
+                    .as_deref()
+                    .and_then(crate::account_auth_runtime::AccountFailureClass::parse),
+                error_message: snap.error_message.clone(),
+                snapshot: Some(snap),
+            };
+        }
+        let res = super::claude_auth::probe_claude_subscription_account(
+            ctx.account,
+            ctx.data_dir,
+            ctx.probe_env,
+        )
+        .await;
+        let mut snap = res.snapshot;
+        snap.verification_state = Some(res.record.verification_state.as_str().to_string());
+        snap.isolation_status = Some(res.record.isolation_status.as_str().to_string());
+        let (identity_source, identity_source_str) = match res.record.identity_source {
+            super::claude_auth::ClaudeIdentitySource::CliStatus => (
+                crate::account_auth_runtime::AccountIdentitySource::CliStatus,
+                "official_cli",
+            ),
+            super::claude_auth::ClaudeIdentitySource::None => (
+                crate::account_auth_runtime::AccountIdentitySource::None,
+                "none",
+            ),
+        };
+        snap.identity_source = Some(identity_source_str.to_string());
+        snap.identity_subject = res
+            .record
+            .identity_subject_hash
+            .clone()
+            .or_else(|| snap.account_email.clone());
+        snap.identity_org = res.record.identity_org_id.clone();
+        snap.failure_class = res.record.failure_class.map(|c| c.as_str().to_string());
+        if res.record.auth_generation > 0 {
+            snap.auth_generation = Some(res.record.auth_generation as i64);
+        }
+        let verification_state = match res.record.verification_state.as_str() {
+            "verified" => crate::account_auth_runtime::AccountVerificationState::Verified,
+            "needs_login" => crate::account_auth_runtime::AccountVerificationState::NeedsLogin,
+            "unsupported" => crate::account_auth_runtime::AccountVerificationState::Unsupported,
+            _ => crate::account_auth_runtime::AccountVerificationState::Unverified,
+        };
+        let isolation_status = match res.record.isolation_status.as_str() {
+            "isolated_verified" => {
+                crate::account_auth_runtime::AccountIsolationStatus::IsolatedVerified
+            }
+            "host_shared" => crate::account_auth_runtime::AccountIsolationStatus::HostShared,
+            "unsupported" => crate::account_auth_runtime::AccountIsolationStatus::Unsupported,
+            _ => crate::account_auth_runtime::AccountIsolationStatus::Unverified,
+        };
+        super::AccountIdentityProbeOutcome {
+            verification_state,
+            isolation_status,
+            identity_source,
+            identity_subject: snap.identity_subject.clone(),
+            identity_org: snap.identity_org.clone(),
+            failure_class: snap
+                .failure_class
+                .as_deref()
+                .and_then(crate::account_auth_runtime::AccountFailureClass::parse),
+            error_message: snap.error_message.clone(),
+            snapshot: Some(snap),
+        }
+    }
 }
 
 const CLAUDE_AUTO_MEMORY_OFF_ENV: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
@@ -1708,6 +1999,19 @@ impl ClaudeAdapter {
                         &lsp.allowed_tool_names,
                     );
                 }
+                if request
+                    .permission
+                    .allows_inline_report_mcp(IsolationScope::Session)
+                    && let Some(ir) = &request.inline_report_mcp
+                    && let Some(config_path) = &ir.mcp_config_path
+                {
+                    append_claude_mcp_attachment(
+                        &mut args,
+                        config_path,
+                        &ir.server_name,
+                        &ir.allowed_tool_names,
+                    );
+                }
                 if let Some(ro) = &request.readonly_mcp
                     && let Some(config_path) = &ro.mcp_config_path
                 {
@@ -1717,7 +2021,7 @@ impl ClaudeAdapter {
                         &ro.server_name,
                         &ro.allowed_tool_names,
                     );
-                    crate::orchestration::transport::claude::append_pm_swarm_mcp_args(
+                    crate::pm_swarm_argv::claude::append_pm_swarm_mcp_args(
                         &mut args,
                         ro.pm_swarm.as_ref(),
                     );
@@ -1982,12 +2286,12 @@ impl QuotaProbe for ClaudeAdapter {
         _home: &Path,
         _env_path: Option<&str>,
         _account: Option<&Value>,
-    ) -> Option<Vec<crate::session_runner::CliRateLimitWindow>> {
+    ) -> Option<Vec<crate::cli_turn_types::CliRateLimitWindow>> {
         None
     }
 }
 
-pub(crate) fn parse_claude_output(stdout: &str, result: Option<&Value>) -> ParsedCliOutput {
+pub fn parse_claude_output(stdout: &str, result: Option<&Value>) -> ParsedCliOutput {
     let values = parse_json_values_fwd(stdout);
     let mut tool_events = Vec::new();
     for val in &values {
@@ -2507,11 +2811,7 @@ fn session_cost_total_from_init(init: &Value) -> Option<SessionCostTotal> {
         })
 }
 
-pub(crate) fn ingest_claude_value(
-    val: &Value,
-    snapshot: &mut CliUsageSnapshot,
-    saw_result: &mut bool,
-) {
+pub fn ingest_claude_value(val: &Value, snapshot: &mut CliUsageSnapshot, saw_result: &mut bool) {
     if val.get("type").and_then(Value::as_str) == Some("system") && snapshot.model.is_none() {
         snapshot.model = non_empty_trimmed(val.get("model"));
     }
@@ -2722,8 +3022,8 @@ mod tests {
 
     use serde_json::json;
 
+    use crate::cli_turn_types::CliUsageSnapshot;
     use crate::providers::{ProcessSpec, StartupTimeout, StreamDialect, TurnTransport};
-    use crate::session_runner::CliUsageSnapshot;
 
     use super::{
         CLAUDE_AUTO_MODE_REJECTION_TTL, ClaudeAutoModeRejectionCache,
@@ -3182,11 +3482,11 @@ mod tests {
 
     #[test]
     fn claude_launch_includes_partial_messages_for_deep_drill_and_session_turns() {
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
         use crate::providers::{
             AccountRuntimeEnv, BotTurnContext, BotWriteMode, EffectiveInstructions, IsolationScope,
             ResolvedPermission, SupportedProvider, TurnInstructions, TurnLauncher, TurnRequest,
         };
-        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
 
         let instructions =
             TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
@@ -3214,6 +3514,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -3254,6 +3555,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -3271,11 +3573,11 @@ mod tests {
 
     #[test]
     fn claude_prompt_is_delivered_once_by_stdin() {
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
         use crate::providers::{
             AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
         };
-        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
 
         let instructions =
             TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
@@ -3345,6 +3647,7 @@ mod tests {
                     readonly_mcp: None,
                     session_work_items_mcp: None,
                     lsp_bridge_mcp: None,
+                    inline_report_mcp: None,
                     skill_mcp: None,
                     external_mcp: None,
                     attachments: &[],
@@ -3401,8 +3704,8 @@ mod tests {
     }
 
     fn claude_args_for_cwd_turn(
-        policy: crate::session_runner::TurnPermissionPolicy,
-        profile: crate::session_runner::ToolProfile,
+        policy: crate::cli_turn_types::TurnPermissionPolicy,
+        profile: crate::cli_turn_types::ToolProfile,
         cwd: &std::path::Path,
         isolation: crate::providers::IsolationScope,
     ) -> Vec<String> {
@@ -3428,6 +3731,7 @@ mod tests {
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -3521,7 +3825,7 @@ mod tests {
 
     #[test]
     fn claude_bot_workspace_write_denies_nested_git_and_agent_flow_writes() {
-        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
         let root =
             std::env::temp_dir().join(format!("af-claude-deny-{}", af_desk_db::write::new_uuid()));
         std::fs::create_dir_all(&root).expect("cwd");
@@ -3581,11 +3885,11 @@ mod tests {
 
     #[test]
     fn claude_readonly_session_emits_dont_ask_and_scoped_read_grep_glob_for_cwd_and_extra_dirs() {
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
         use crate::providers::{
             AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
         };
-        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
 
         let root = std::env::temp_dir().join(format!(
             "af-claude-ro-scope-{}",
@@ -3619,6 +3923,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -3665,11 +3970,11 @@ mod tests {
 
     #[test]
     fn claude_supervised_extra_readable_dirs_unlocks_read_glob_only_never_edit_or_write() {
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
         use crate::providers::{
             AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
             SupportedProvider, TurnInstructions, TurnRequest,
         };
-        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
 
         let root = std::env::temp_dir().join(format!(
             "af-claude-staged-read-{}",
@@ -3704,6 +4009,7 @@ mod tests {
             readonly_mcp: None,
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
+            inline_report_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -3757,6 +4063,7 @@ mod tests {
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
+                inline_report_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -3782,8 +4089,8 @@ mod tests {
         super::ClaudeAutoFallbackRequest {
             provider: crate::providers::SupportedProvider::Claude,
             permission: crate::providers::ResolvedPermission::from_parts(
-                crate::session_runner::ToolProfile::WriteWorker,
-                crate::session_runner::TurnPermissionPolicy::WorkspaceAutoEdit,
+                crate::cli_turn_types::ToolProfile::WriteWorker,
+                crate::cli_turn_types::TurnPermissionPolicy::WorkspaceAutoEdit,
                 false,
             ),
             resolved_account_id: Some(account),
@@ -3801,7 +4108,7 @@ mod tests {
     }
 
     impl DowngradeFixture {
-        fn new(label: &str) -> Self {
+        pub fn new(label: &str) -> Self {
             let fixture = Self {
                 account: format!("acc-1439-{label}-{}", uuid::Uuid::new_v4()),
                 cli: std::path::PathBuf::from(format!("/nonexistent/af-1439-{label}-claude")),
@@ -3820,7 +4127,7 @@ mod tests {
             .expect("claude workspace auto decision")
         }
 
-        fn start(&self) -> (TurnTransport, super::ClaudeAutoFallbackSession) {
+        pub fn start(&self) -> (TurnTransport, super::ClaudeAutoFallbackSession) {
             let (transport, session) = self.decide().apply(sample_claude_auto_transport());
             (transport, session.expect("fallback session"))
         }
@@ -4083,7 +4390,7 @@ mod tests {
 
     #[test]
     fn claude_assistant_message_usage_is_tracked_without_result_and_deduplicates_message_id() {
-        let mut snapshot = crate::session_runner::CliUsageSnapshot::default();
+        let mut snapshot = crate::cli_turn_types::CliUsageSnapshot::default();
         let mut saw_result = false;
         super::ingest_claude_value(
             &json!({
@@ -4171,7 +4478,7 @@ mod tests {
 
     #[test]
     fn claude_cost_only_result_without_assistant_usage_keeps_usage_observed_false() {
-        let mut snapshot = crate::session_runner::CliUsageSnapshot::default();
+        let mut snapshot = crate::cli_turn_types::CliUsageSnapshot::default();
         let mut saw_result = false;
         super::ingest_claude_value(
             &json!({
@@ -4191,7 +4498,7 @@ mod tests {
 
     #[test]
     fn claude_system_task_notification_and_empty_or_zero_usage_do_not_clobber_assistant_tokens() {
-        let mut snapshot = crate::session_runner::CliUsageSnapshot::default();
+        let mut snapshot = crate::cli_turn_types::CliUsageSnapshot::default();
         let mut saw_result = false;
         super::ingest_claude_value(
             &json!({
@@ -4256,7 +4563,7 @@ mod tests {
     #[test]
     fn claude_stream_event_message_start_and_delta_track_midstream_usage_and_deduplicate_assistant()
     {
-        let mut snapshot = crate::session_runner::CliUsageSnapshot::default();
+        let mut snapshot = crate::cli_turn_types::CliUsageSnapshot::default();
         let mut saw_result = false;
         super::ingest_claude_value(
             &json!({
@@ -4335,7 +4642,7 @@ mod tests {
     #[test]
     fn claude_cost_is_a_session_total_only_from_the_version_that_restores_it() {
         let total_for = |init: serde_json::Value| {
-            let mut snapshot = crate::session_runner::CliUsageSnapshot::default();
+            let mut snapshot = crate::cli_turn_types::CliUsageSnapshot::default();
             let mut saw_result = false;
             super::ingest_claude_value(&init, &mut snapshot, &mut saw_result);
             super::ingest_claude_value(
@@ -4354,9 +4661,9 @@ mod tests {
                 "claude_code_version": version
             })
         };
-        let restored = Some(crate::session_runner::SessionCostTotal {
+        let restored = Some(crate::cli_turn_types::SessionCostTotal {
             session_id: "s1".to_string(),
-            span: crate::session_runner::SessionCostSpan::SingleTurn,
+            span: crate::cli_turn_types::SessionCostSpan::SingleTurn,
         });
         for version in ["2.1.277", "2.1.356", "2.2.0", "3.0.0"] {
             assert_eq!(total_for(init(version)), restored, "{version}");
@@ -4372,7 +4679,7 @@ mod tests {
 
     #[test]
     fn claude_model_usage_does_not_overwrite_observed_turn_model() {
-        let mut snapshot = crate::session_runner::CliUsageSnapshot::default();
+        let mut snapshot = crate::cli_turn_types::CliUsageSnapshot::default();
         let mut saw_result = false;
         super::ingest_claude_value(
             &json!({
@@ -4425,7 +4732,7 @@ mod tests {
         assert_eq!(snapshot.input_tokens, 2000);
         assert_eq!(snapshot.output_tokens, 120);
 
-        let mut fallback_snapshot = crate::session_runner::CliUsageSnapshot::default();
+        let mut fallback_snapshot = crate::cli_turn_types::CliUsageSnapshot::default();
         let mut fallback_saw_result = false;
         super::ingest_claude_value(
             &json!({
@@ -4482,5 +4789,75 @@ mod tests {
         assert!(!second);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_orchestration_fails_closed_for_unverified_aliases_and_unknown_models() {
+        use super::{
+            ClaudeAdapter, ModelOrchestrationQuery, OrchestrationCapability,
+            OrchestrationTransport, ProviderAdapter,
+        };
+        use crate::providers::ObservedNativeOrchestrationSignal;
+
+        for (model_id, resolved_model_id, transport, probe_ok, signal) in [
+            (
+                Some("default"),
+                None,
+                OrchestrationTransport::StreamJson,
+                true,
+                ObservedNativeOrchestrationSignal::None,
+            ),
+            (
+                Some("opus"),
+                None,
+                OrchestrationTransport::StreamJson,
+                true,
+                ObservedNativeOrchestrationSignal::None,
+            ),
+            (
+                Some("claude-opus-4-6"),
+                Some("claude-opus-4-6"),
+                OrchestrationTransport::StreamJson,
+                true,
+                ObservedNativeOrchestrationSignal::None,
+            ),
+            (
+                Some("claude-opus-4-6"),
+                Some("claude-opus-4-6"),
+                OrchestrationTransport::AcpStdio,
+                true,
+                ObservedNativeOrchestrationSignal::None,
+            ),
+            (
+                Some("claude-opus-4-6"),
+                Some("claude-opus-4-6"),
+                OrchestrationTransport::StreamJson,
+                false,
+                ObservedNativeOrchestrationSignal::None,
+            ),
+            (
+                Some("claude-opus-4-6"),
+                Some("claude-opus-4-6"),
+                OrchestrationTransport::StreamJson,
+                true,
+                ObservedNativeOrchestrationSignal::NativeSwarmObserved,
+            ),
+        ] {
+            let cap = ClaudeAdapter.resolve_model_orchestration(&ModelOrchestrationQuery {
+                model_id,
+                resolved_model_id,
+                cli_version: Some("2.1.353"),
+                fingerprint_matched: true,
+                transport,
+                probe_ok,
+                observed_signal: signal,
+            });
+            assert_eq!(cap, OrchestrationCapability::UNKNOWN_FAIL_CLOSED);
+            assert!(!cap.allows_native_exclusive());
+            assert!(!cap.allows_host_exclusive());
+        }
+        assert!(super::is_claude_orchestration_alias("opus[1m]"));
+        assert!(super::is_claude_orchestration_alias("default"));
+        assert!(!super::is_claude_orchestration_alias("claude-opus-4-6"));
     }
 }

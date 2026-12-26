@@ -183,3 +183,26 @@ test("disables external publish controls while keeping local draft reassignment"
 
   expect(blockedExternalRequests).toEqual([]);
 });
+
+test("reports from the dialog when crypto.randomUUID is missing", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window.crypto, "randomUUID", {
+      value: undefined,
+      configurable: true,
+    });
+  });
+  await page.goto(server.launchUrl);
+  await page.request.post(`${server.url}/api/setup/complete`, {
+    headers: auth(),
+    data: {},
+  });
+  await page.goto(`${server.url}/incidents`);
+  await page.getByTestId("incidents-page").getByRole("button").first().click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("textbox").nth(0).fill("HTTP LAN incident");
+  await dialog.getByRole("textbox").nth(1).fill("Reported without crypto.randomUUID");
+  const sent = page.waitForResponse((r) => r.url().includes("/api/af/incidents/report"));
+  await dialog.locator('button[type="submit"]').click();
+  expect((await sent).status()).toBeLessThan(300);
+  await expect(dialog).toHaveCount(0);
+});

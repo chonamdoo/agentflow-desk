@@ -1,10 +1,10 @@
 import { isBotEnvelope } from "@codeden/contracts";
 import type { ScenarioPackV1 } from "@codeden/contracts/bots";
 import { useCallback, useEffect, useState } from "react";
+import { Button } from "@/components/ui/design-system";
 import { useI18n } from "@/lib/i18n";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { BotCharacter } from "./bot-character";
-import { AF_BTN_ACTION, AF_BTN_SECONDARY, AF_SURFACE_CARD, ToneBadge } from "./bot-design-tokens";
 import { resolveLocalizedPackCopy } from "./bot-pack-copy";
 import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
 import {
@@ -149,85 +149,79 @@ export function BotPackGallery({
   const templateCount = effectiveTemplatesData?.templates.length || DEFAULT_BUILTIN_TEMPLATE_COUNT;
 
   return (
-    <section
-      data-testid="bot-pack-gallery"
-      className={`flex flex-col gap-3 p-4 ${AF_SURFACE_CARD}`}
-    >
-      <header className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 className="text-[15px] font-semibold tracking-tight text-foreground">
+    <section data-testid="bot-pack-gallery" className="flex flex-col gap-[var(--s2_5u)]">
+      <header className="flex flex-wrap items-center justify-between gap-[var(--s2u)] px-[var(--s2u)]">
+        <div className="min-w-0">
+          <h2 className="text-[length:var(--t-body)] font-semibold text-fg">
             {t("bots.gallery.title", { count: packs.length })}
           </h2>
-          <p className="text-xs text-muted-foreground">{t("bots.gallery.subtitle")}</p>
+          <p className="text-[length:var(--t-2xs)] text-fg3">{t("bots.gallery.subtitle")}</p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            data-testid="open-templates-gallery-btn"
-            disabled={estopActive || loadingTemplates}
-            onClick={() => {
-              void handleOpenTemplatesModal();
-            }}
-            className={AF_BTN_ACTION}
-          >
-            {loadingTemplates
-              ? t("bots.gallery.loading")
-              : t("bots.gallery.templatesBtn", { count: templateCount })}
-          </button>
-          <ToneBadge tone="needs" glyph="shield">
-            {t("bots.gallery.safeModeBadge")}
-          </ToneBadge>
-        </div>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          data-testid="open-templates-gallery-btn"
+          disabled={estopActive || loadingTemplates}
+          pending={loadingTemplates}
+          onClick={() => {
+            void handleOpenTemplatesModal();
+          }}
+          className="shrink-0 max-md:min-h-[var(--sz-control-lg)]"
+        >
+          {loadingTemplates
+            ? t("bots.gallery.loading")
+            : t("bots.gallery.templatesBtn", { count: templateCount })}
+        </Button>
       </header>
 
       {galleryError ? (
-        <p role="alert" className="text-xs text-[var(--failed,var(--status-failed))]">
+        <p role="alert" className="px-[var(--s2u)] text-[length:var(--t-2xs)] text-failed">
           {galleryError}
         </p>
       ) : null}
 
       {packs.length > 0 ? (
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
+        <ul className="flex flex-col divide-y divide-line">
           {packs.map((pack) => {
             const isLoading = installingPackId === pack.packId;
             const localizedCopy = resolveLocalizedPackCopy(pack, lang);
             return (
-              <article
+              <li
                 key={pack.packId}
                 data-testid={`scenario-pack-card-${pack.packId}`}
-                className="flex flex-col justify-between gap-[var(--s3u)] rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s2)] p-[var(--s3_5u)] shadow-[inset_0_1px_0_var(--hl)]"
+                className="flex min-h-[var(--sz-control-lg)] items-center gap-[var(--s3u)] rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s2u)] transition-colors hover:bg-[var(--hov)]"
               >
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center gap-2">
-                    <BotCharacter
-                      seed={`${pack.packId}:${pack.title}`}
-                      state="PAUSED"
-                      size={24}
-                      ground="var(--s2, var(--secondary))"
-                    />
-                    <span className="min-w-0 flex-1 truncate text-[12.5px] font-semibold text-foreground">
-                      {localizedCopy.title}
-                    </span>
+                <BotCharacter
+                  seed={`${pack.packId}:${pack.title}`}
+                  state="PAUSED"
+                  size={28}
+                  ground="var(--bg)"
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[length:var(--t-body)] font-medium text-fg">
+                    {localizedCopy.title}
                   </div>
-                  <p className="line-clamp-3 text-[11.5px] leading-[1.5] text-muted-foreground">
+                  <p className="truncate text-[length:var(--t-ui)] text-fg3">
                     {sanitizeBotSummaryDisplay(localizedCopy.summary)}
                   </p>
                 </div>
-                <div className="flex items-center justify-end gap-2 border-t border-[var(--line,var(--border))] pt-2.5">
-                  <button
-                    type="button"
-                    data-testid={`install-pack-btn-${pack.packId}`}
-                    disabled={estopActive || installingPackId !== null}
-                    onClick={() => onPreviewPack(pack)}
-                    className={`${AF_BTN_SECONDARY} shrink-0 px-2.5 py-1 text-[11px]`}
-                  >
-                    {isLoading ? t("bots.gallery.preparing") : t("bots.gallery.addBtn")}
-                  </button>
-                </div>
-              </article>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid={`install-pack-btn-${pack.packId}`}
+                  disabled={estopActive || installingPackId !== null}
+                  pending={isLoading}
+                  onClick={() => onPreviewPack(pack)}
+                  className="shrink-0 max-md:min-h-[var(--sz-control-lg)]"
+                >
+                  {isLoading ? t("bots.gallery.preparing") : t("bots.gallery.addBtn")}
+                </Button>
+              </li>
             );
           })}
-        </div>
+        </ul>
       ) : null}
 
       <BotTemplatesModal

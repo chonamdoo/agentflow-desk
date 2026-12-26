@@ -2,7 +2,6 @@ import type { BrokenExecutableCode, SetupCheck, SetupStatus } from "@codeden/con
 import { useQueryClient } from "@tanstack/react-query";
 import {
   Check,
-  ChevronRight,
   Copy,
   Download,
   Loader2,
@@ -12,7 +11,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { Fragment, useState } from "react";
+import { Fragment, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Badge, Button, Card, Chip, CommandPill, DsIcon } from "@/components/ui/design-system";
 import { useClient } from "@/lib/api";
@@ -30,11 +29,9 @@ type MarkResult = "ok" | "no" | "warn" | "idle" | "skip";
 
 const PENDING_TOOLS: { id: string; label: string }[] = [
   { id: "gh", label: "GitHub CLI" },
-  { id: "git", label: "git identity" },
-  { id: "browser", label: "Browser for agents" },
+  { id: "git", label: "git" },
+  { id: "node", label: "Node.js" },
 ];
-
-const OPTIONAL_PROVIDER_IDS = new Set(["opencode", "cursor"]);
 
 function markResult(state: RowState): MarkResult {
   if (state === "checking" || state === "unknown") return "idle";
@@ -140,7 +137,8 @@ export function SetupChecklist() {
   const queryClient = useQueryClient();
   const [fixing, setFixing] = useState<SetupCheck | null>(null);
   const [rechecking, setRechecking] = useState(false);
-  const { data, isError } = useSetupStatus();
+  const recheckSeqRef = useRef(0);
+  const { data, isError } = useSetupStatus({ staleTime: 60_000 });
   const unavailable = isError && !data && !rechecking;
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const registered = useSnapshotData((s) => s.providers, undefined) ?? [];
@@ -149,18 +147,23 @@ export function SetupChecklist() {
   const subscriptionIds = new Set(registered.filter((p) => p.loginCommand).map((p) => p.id));
 
   const recheck = async (focus?: SetupCheck) => {
+    const seq = ++recheckSeqRef.current;
     setRechecking(true);
     try {
       const next = await client.getSetupStatus({ refresh: true });
+      if (seq !== recheckSeqRef.current) return;
       queryClient.setQueryData<SetupStatus>(setupKey, next);
       const after = focus && next.checks.find((c) => c.id === focus.id);
       if (focus && after?.state === "ok") {
         toast.success(t("setup.readyToast", { label: focus.label }));
       }
     } catch {
+      if (seq !== recheckSeqRef.current) return;
       toast.error(t("setup.recheckError"), { description: t("setup.statusErrorHint") });
     } finally {
-      setRechecking(false);
+      if (seq === recheckSeqRef.current) {
+        setRechecking(false);
+      }
     }
   };
   const closeFix = () => {
@@ -176,13 +179,7 @@ export function SetupChecklist() {
         ...PENDING_TOOLS,
       ];
 
-  const isPrimaryRow = (row: { id: string; check?: SetupCheck }): boolean => {
-    if (OPTIONAL_PROVIDER_IDS.has(row.id)) return row.check?.state === "ok";
-    return true;
-  };
-
-  const primaryRows = sortPrimaryRows(rows.filter(isPrimaryRow), registeredIds);
-  const optionalRows = rows.filter((row) => !isPrimaryRow(row));
+  const primaryRows = sortPrimaryRows(rows, registeredIds);
   const primaryFixableChecks = primaryRows
     .map((row) => row.check)
     .filter((check): check is SetupCheck =>
@@ -198,12 +195,12 @@ export function SetupChecklist() {
     label: string;
     check?: SetupCheck;
   }) => {
-    const state: RowState = unavailable ? "unknown" : !c || rechecking ? "checking" : c.state;
-    const neutral = !rechecking && isNeutralSetupCheck(c);
+    const state: RowState = unavailable ? "unknown" : !c ? "checking" : c.state;
+    const neutral = isNeutralSetupCheck(c);
     const needsAttention = state !== "ok" && state !== "checking" && !neutral;
     const neutralBadgeText = t("setup.verifyOnSessionStart");
-    const brokenInstall = !rechecking && isBrokenInstall(c);
-    const shadowedBroken = !rechecking && c?.installed === true ? brokenCopies(c).length : 0;
+    const brokenInstall = isBrokenInstall(c);
+    const shadowedBroken = c?.installed === true ? brokenCopies(c).length : 0;
     const subtitle =
       state === "checking"
         ? t("setup.checking")
@@ -242,6 +239,18 @@ export function SetupChecklist() {
                 <Badge tone="failed" icon="warn" data-testid="setup-broken-badge">
                   {t("setup.brokenBadge")}
                 </Badge>
+              ) : null}
+              {rechecking && c ? (
+                <span
+                  className="inline-flex items-center gap-1"
+                  data-testid="setup-rechecking-badge"
+                >
+                  <Loader2
+                    className="size-3 animate-spin text-muted-foreground"
+                    aria-hidden="true"
+                  />
+                  <Badge tone="idle">{t("setup.checking")}</Badge>
+                </span>
               ) : null}
             </div>
             <div
@@ -293,7 +302,7 @@ export function SetupChecklist() {
             <span />
           )}
         </div>
-        {id === "claude" && c?.installed && <ClaudeSupportRow />}
+        {c?.sdkRequired === true && c.installed && <ClaudeSupportRow />}
         {registeredIds.includes(id) && c?.installed ? (
           <ProviderCliUpdateRow providerId={id} installed={c.installed} />
         ) : null}
@@ -324,24 +333,6 @@ export function SetupChecklist() {
       <div className="wlist ds-card-enter" data-testid="setup-checklist">
         {primaryRows.map(renderRow)}
       </div>
-      {optionalRows.length > 0 ? (
-        <details className="wlist ds-card-enter group mt-3" data-testid="setup-optional-providers">
-          <summary className="wrow cursor-pointer list-none select-none text-muted-foreground transition-colors hover:bg-[var(--s2)]/40 hover:text-foreground [&::-webkit-details-marker]:hidden">
-            <ChevronRight
-              className="ic size-4 shrink-0 transition-transform duration-[var(--dur-2)] ease-[var(--e-spring)] group-open:rotate-90"
-              aria-hidden="true"
-            />
-            <span className="t-ui font-medium text-foreground">{t("setup.optionalProviders")}</span>
-            <Chip
-              className="t-3xs py-px px-2 tabular-nums"
-              data-testid="setup-optional-providers-count"
-            >
-              {optionalRows.length}
-            </Chip>
-          </summary>
-          <div className="border-t border-[var(--line)]">{optionalRows.map(renderRow)}</div>
-        </details>
-      ) : null}
       {data && !data.ready ? (
         <Card
           className="mt-4 p-4"

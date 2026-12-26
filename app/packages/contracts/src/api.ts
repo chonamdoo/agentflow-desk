@@ -597,6 +597,7 @@ export const SendMessageRequest = z.object({
   input: UserInput,
   whenBusy: z.enum(["queue", "steer", "reject"]).default("queue"),
   materialRef: MaterialRef.optional(),
+  clientMessageId: z.string().trim().min(1).max(256).optional(),
 });
 export type SendMessageRequest = z.infer<typeof SendMessageRequest>;
 export type SendMessageRequestInit = z.input<typeof SendMessageRequest>;
@@ -607,9 +608,28 @@ export const MessageDeliveryStatus = z.preprocess(
 );
 export type MessageDeliveryStatus = z.infer<typeof MessageDeliveryStatus>;
 
-export const SendMessageResponse = z.object({
-  status: MessageDeliveryStatus,
-});
+export const DuplicateTurnStatus = z.enum([
+  "sent",
+  "queued",
+  "steered",
+  "running",
+  "starting",
+  "completed",
+  "failed",
+  "interrupted",
+]);
+export type DuplicateTurnStatus = z.infer<typeof DuplicateTurnStatus>;
+
+export const SendMessageResponse = z.union([
+  z.object({
+    duplicate: z.literal(true),
+    status: DuplicateTurnStatus,
+  }),
+  z.object({
+    duplicate: z.literal(false).optional(),
+    status: MessageDeliveryStatus,
+  }),
+]);
 export type SendMessageResponse = z.infer<typeof SendMessageResponse>;
 
 /**
@@ -856,6 +876,7 @@ export const SetupCheck = z.object({
   authMethod: z.string().nullable(),
   account: z.string().nullable(),
   loginExpiresAt: Timestamp.nullable(),
+  sdkRequired: z.boolean().optional(),
   /** Human-readable summary of the state. */
   message: z.string(),
   /**
@@ -967,6 +988,7 @@ export const FileContent = z.object({
   /** Null when the file does not exist. */
   sha256: z.string().nullable(),
   sizeBytes: z.int().nonnegative(),
+  isExecutable: z.boolean().optional(),
 });
 export type FileContent = z.infer<typeof FileContent>;
 
@@ -1006,7 +1028,7 @@ export const AnySecretKey = z.union([SecretKey, ProviderSecretKey]);
 export type AnySecretKey = z.infer<typeof AnySecretKey>;
 
 export const SecretsStatus = z.object({
-  backend: z.enum(["keyring", "memory"]),
+  backend: z.union([z.enum(["keyring", "memory", "file"]), z.string()]),
   keys: z.array(z.object({ key: SecretKey, set: z.boolean() })),
   providerKeys: z.array(z.object({ key: ProviderSecretKey, set: z.boolean() })).optional(),
 });

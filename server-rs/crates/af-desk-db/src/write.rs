@@ -1,14 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 
 use af_redact::redact_sensitive_text_untruncated;
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{AutomationRecord, AutomationRunRecord, PROJECT_SLUG_LIMIT, ProjectRecord};
@@ -39,6 +36,17 @@ pub struct AutomationRunSpec<'a> {
     pub session_id: Option<&'a str>,
     pub skip_reason: Option<&'a str>,
     pub work_key_override: Option<&'a str>,
+}
+
+pub struct AutomationRunStateUpdate<'a> {
+    pub status: &'a str,
+    pub session_id: Option<&'a str>,
+    pub clear_session_id: bool,
+    pub error: Option<&'a Value>,
+    pub finished: bool,
+    pub release_admission: bool,
+    pub expected_status: Option<&'a str>,
+    pub active_only: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -78,27 +86,14 @@ pub enum CreateQaRequestOutcome {
     SpecMismatch { existing: Value, message: String },
 }
 
-pub struct QaArtifactInput<'a> {
-    pub request_id: &'a str,
-    pub platform: &'a str,
-    pub attempt: i64,
-    pub artifact_id: &'a str,
-    pub rel_path: &'a str,
-    pub sha256: &'a str,
-    pub bytes: i64,
-}
-
-pub fn now_iso() -> String {
-    Utc::now().to_rfc3339()
-}
-
-pub fn now_millis() -> i64 {
-    Utc::now().timestamp_millis()
-}
-
-pub fn new_uuid() -> String {
-    Uuid::new_v4().to_string()
-}
+pub(crate) use af_desk_db_core::{
+    QA_ATTEMPT_COLS, get_qa_attempt_on_conn, is_valid_sha256_hex, load_qa_artifacts_grouped,
+    row_to_qa_attempt_json, validate_qa_attempt_number, validate_qa_platform,
+};
+pub use af_desk_db_core::{
+    QaArtifactInput, append_event_on_conn, append_serialized_event_on_conn, is_valid_qa_commit_sha,
+    new_uuid, now_iso, now_millis, sha256_lower_hex, with_write_tx,
+};
 
 pub fn slugify(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -120,97 +115,8 @@ pub fn slugify(input: &str) -> String {
     }
 }
 
-pub fn append_event_on_conn(
-    conn: &Connection,
-    session_id: Option<&str>,
-    event_type: &str,
-    payload: &Value,
-) -> Result<i64, DbError> {
-    append_serialized_event_on_conn(conn, session_id, event_type, payload)
-}
-
-fn append_serialized_event_on_conn(
-    conn: &Connection,
-    session_id: Option<&str>,
-    event_type: &str,
-    payload: &impl serde::Serialize,
-) -> Result<i64, DbError> {
-    let payload_str = serde_json::to_string(payload)?;
-    let ts = now_iso();
-    conn.execute(
-        "INSERT INTO events (session_id, type, payload, ts) VALUES (?1, ?2, ?3, ?4)",
-        params![session_id, event_type, payload_str, ts],
-    )?;
-    let seq = conn.last_insert_rowid();
-    if let Some(sid) = session_id {
-        conn.execute(
-            "INSERT INTO session_event_head (session_id, seq, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(session_id) DO UPDATE SET
-               seq = MAX(session_event_head.seq, excluded.seq),
-               updated_at = excluded.updated_at",
-            params![sid, seq, now_millis()],
-        )?;
-    }
-    Ok(seq)
-}
-
 pub fn write_json_atomic(path: &Path, val: &Value) -> Result<(), DbError> {
     write_atomic_json_file(path, val, false)
-}
-
-fn write_atomic_json_file(path: &Path, val: &Value, durable: bool) -> Result<(), DbError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("{}.tmp", new_uuid()));
-    let mut file = fs::File::create_new(&tmp)?;
-    let result = (|| {
-        {
-            let mut writer = std::io::BufWriter::new(&mut file);
-            serde_json::to_writer_pretty(&mut writer, val)?;
-            writer.flush()?;
-        }
-        if durable {
-            file.sync_all()?;
-        }
-        drop(file);
-        fs::rename(&tmp, path)?;
-        #[cfg(unix)]
-        if durable && let Some(parent) = path.parent() {
-            fs::File::open(parent)?.sync_all()?;
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result
-}
-
-pub fn sha256_lower_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
-}
-
-pub(crate) fn with_write_tx<T>(
-    conn: &Connection,
-    f: impl FnOnce(&Connection) -> Result<T, DbError>,
-) -> Result<T, DbError> {
-    conn.execute_batch("BEGIN IMMEDIATE;")?;
-    match f(conn) {
-        Ok(val) => {
-            conn.execute_batch("COMMIT;")?;
-            Ok(val)
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(err)
-        }
-    }
 }
 
 fn unique_project_slug(conn: &Connection, base_slug: &str) -> Result<String, DbError> {
@@ -288,6 +194,102 @@ fn parse_optional_bool_field(
             }),
         },
     }
+}
+
+fn read_automation_run_on_conn(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<AutomationRunRecord, DbError> {
+    conn.query_row(
+        "SELECT id, automation_id, project_id, status, triggered_by, started_by, purpose, work_key, scope, progress, skip_reason, session_id, issue_number, started_at, finished_at, error
+         FROM automation_runs WHERE id = ?1",
+        [run_id],
+        |r| {
+            let scope_raw: String = r.get(8)?;
+            Ok(AutomationRunRecord {
+                id: r.get(0)?,
+                automation_id: r.get(1)?,
+                project_id: r.get(2)?,
+                status: r.get(3)?,
+                triggered_by: r.get(4)?,
+                started_by: crate::read::parse_started_by(r.get(5)?),
+                purpose: r.get(6)?,
+                work_key: r.get(7)?,
+                scope: serde_json::from_str(&scope_raw).unwrap_or_else(|_| json!({})),
+                progress: af_desk_db_core::parse_json_opt(r.get(9)?),
+                skip_reason: r.get(10)?,
+                session_id: r.get(11)?,
+                issue_number: r.get(12)?,
+                started_at: r.get(13)?,
+                finished_at: r.get(14)?,
+                error: af_desk_db_core::parse_json_opt(r.get(15)?),
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| DbError::NotFound {
+        code: "automation_run_not_found",
+        message: format!("No automation run {run_id}"),
+    })
+}
+
+fn apply_automation_run_state_update_tx(
+    tx: &Connection,
+    run_id: &str,
+    update: &AutomationRunStateUpdate<'_>,
+) -> Result<bool, DbError> {
+    let finished_at = update.finished.then(now_iso);
+    let err_json = update
+        .error
+        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()));
+    let next_admission = update
+        .release_admission
+        .then_some(crate::automation_guards_pr_feedback::AUTOMATION_ADMISSION_RELEASED);
+    let event_session_id = (!update.clear_session_id)
+        .then_some(update.session_id)
+        .flatten();
+    let rows = tx.execute(
+        "UPDATE automation_runs
+         SET status = ?1,
+             session_id = CASE WHEN ?9 = 1 THEN NULL ELSE COALESCE(?2, session_id) END,
+             error = COALESCE(?3, error),
+             finished_at = COALESCE(?4, finished_at),
+             admission_state = COALESCE(?5, admission_state)
+         WHERE id = ?6
+           AND (?7 IS NULL OR status = ?7)
+           AND ((?8 = 0 AND ?1 <> 'cancelled') OR status IN ('queued', 'running'))",
+        params![
+            update.status,
+            update.session_id,
+            err_json,
+            finished_at,
+            next_admission,
+            run_id,
+            update.expected_status,
+            i64::from(update.active_only),
+            i64::from(update.clear_session_id),
+        ],
+    )?;
+    let changed = rows > 0;
+    if changed {
+        let ev = match update.status {
+            "completed" => "automation.run.completed",
+            "failed" => "automation.run.failed",
+            "cancelled" => "automation.run.cancelled",
+            _ => "automation.run.updated",
+        };
+        let _ = append_event_on_conn(
+            tx,
+            event_session_id,
+            ev,
+            &json!({
+                "runId": run_id,
+                "status": update.status,
+                "sessionId": event_session_id,
+            }),
+        )?;
+    }
+    Ok(changed)
 }
 
 impl DeskDb {
@@ -740,7 +742,7 @@ impl DeskDb {
         {
             return Err(DbError::Forbidden {
                 code: "owner_required",
-                message: "Only the local Desk owner can modify LSP or bot memory restore settings."
+                message: "Only the local Nara owner can modify LSP or bot memory restore settings."
                     .into(),
             });
         }
@@ -753,7 +755,7 @@ impl DeskDb {
         {
             return Err(DbError::Forbidden {
                 code: "owner_required",
-                message: "Only the Desk owner can modify policy or opt-in settings.".into(),
+                message: "Only the Nara owner can modify policy or opt-in settings.".into(),
             });
         }
         crate::settings::validate_settings_patch(patch)?;
@@ -1439,7 +1441,7 @@ impl DeskDb {
                             return Err(DbError::Forbidden {
                                 code: "owner_required",
                                 message:
-                                    "Only the Desk owner can manage direct API provider accounts."
+                                    "Only the Nara owner can manage direct API provider accounts."
                                         .to_string(),
                             });
                         }
@@ -2157,10 +2159,6 @@ impl DeskDb {
         })
     }
 
-    pub fn prune_orphaned_home_bound_turns(&self) -> Result<usize, DbError> {
-        self.with_conn(prune_orphaned_home_bound_turns_on_conn)
-    }
-
     pub fn set_automation_schedule_flag(
         &self,
         automation_id: &str,
@@ -2359,25 +2357,47 @@ impl DeskDb {
         finished: bool,
     ) -> Result<AutomationRunRecord, DbError> {
         let _ = self.get_automation_run(run_id)?;
-        let finished_at = finished.then(now_iso);
-        let err_json = error.map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()));
+        Ok(self
+            .update_automation_run_state_checked(
+                run_id,
+                AutomationRunStateUpdate {
+                    status,
+                    session_id,
+                    clear_session_id: false,
+                    error,
+                    finished,
+                    release_admission: false,
+                    expected_status: None,
+                    active_only: false,
+                },
+            )?
+            .0)
+    }
+
+    pub fn update_automation_run_state_if_status(
+        &self,
+        run_id: &str,
+        update: AutomationRunStateUpdate<'_>,
+    ) -> Result<bool, DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                tx.execute(
-                    "UPDATE automation_runs SET status = ?1, session_id = COALESCE(?2, session_id), error = COALESCE(?3, error), finished_at = COALESCE(?4, finished_at) WHERE id = ?5",
-                    params![status, session_id, err_json, finished_at, run_id],
-                )?;
-                let ev = match status {
-                    "completed" => "automation.run.completed",
-                    "failed" => "automation.run.failed",
-                    "cancelled" => "automation.run.cancelled",
-                    _ => "automation.run.updated",
-                };
-                let _ = append_event_on_conn(tx, session_id, ev, &json!({ "runId": run_id, "status": status, "sessionId": session_id }))?;
-                Ok(())
+                apply_automation_run_state_update_tx(tx, run_id, &update)
             })
-        })?;
-        self.get_automation_run(run_id)
+        })
+    }
+
+    pub fn update_automation_run_state_checked(
+        &self,
+        run_id: &str,
+        update: AutomationRunStateUpdate<'_>,
+    ) -> Result<(AutomationRunRecord, bool), DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let changed = apply_automation_run_state_update_tx(tx, run_id, &update)?;
+                let record = read_automation_run_on_conn(tx, run_id)?;
+                Ok((record, changed))
+            })
+        })
     }
 
     pub fn is_automation_project_paused(
@@ -3129,15 +3149,30 @@ impl DeskDb {
     }
 
     pub fn list_qa_requests(&self) -> Result<Vec<Value>, DbError> {
+        self.list_qa_requests_matching(|_| true)
+    }
+
+    pub fn list_qa_requests_matching(
+        &self,
+        mut keep: impl FnMut(&Value) -> bool,
+    ) -> Result<Vec<Value>, DbError> {
         let mono = now_mono_ms();
         self.with_conn(|conn| {
             sweep_expired_qa_leases_on_conn(conn, mono)?;
             let sql = format!("SELECT {QA_REQUEST_COLS} FROM qa_requests ORDER BY created_at DESC");
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], row_to_qa_request_json)?;
+            let mut node_online_cache = HashMap::new();
             let mut out = Vec::new();
             for row in rows {
-                out.push(hydrate_qa_request_on_conn(conn, row?)?);
+                let req = row?;
+                if keep(&req) {
+                    out.push(hydrate_qa_request_on_conn(
+                        conn,
+                        req,
+                        Some(&mut node_online_cache),
+                    )?);
+                }
             }
             Ok(out)
         })
@@ -3679,7 +3714,7 @@ impl DeskDb {
         validate_qa_platform(platform)?;
         validate_qa_attempt_number(attempt)?;
         let normalized_verdict = verdict
-            .map(normalize_qa_verdict)
+            .map(af_desk_db_core::normalize_qa_verdict)
             .transpose()?
             .map(str::to_string);
         let now = now_iso();
@@ -3937,13 +3972,6 @@ fn parse_expected_artifacts(
     Ok(out)
 }
 
-pub fn is_valid_qa_commit_sha(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    (7..=64).contains(&trimmed.len())
-        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-        && !trimmed.bytes().all(|b| b == b'0')
-}
-
 fn parse_qa_request_scope(input: &Value) -> Result<(String, Option<String>), DbError> {
     let project_id = input
         .get("projectId")
@@ -4180,17 +4208,6 @@ const QA_REQUEST_COLS: &str = "request_id, project_id, af_run, card_key, af_requ
     participants_json, requested_by_bot_id, bot_note, discarded_at, room_id,
     expected_artifacts_json, approved_by_kind, kind, target_node_id";
 
-pub(crate) fn is_valid_sha256_hex(raw: &str) -> bool {
-    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-const QA_ATTEMPT_COLS: &str =
-    "request_id, platform, attempt, cause, state, verdict, code, lease_id,
-    leased_by_node_id, stop_requested_at, built_commit_sha, artifact_sha256,
-    installed_sha256, app_qa_run_id, device_id, device_name, os_version,
-    required_test_ids_json, tests_json, result_sha256, failed_step, created_at, updated_at,
-    reason_code, checkout_sha, binding_chain_json";
-
 fn reject_oncall_repro_request(conn: &Connection, request_id: &str) -> Result<(), DbError> {
     let kind: Option<String> = conn
         .query_row(
@@ -4209,152 +4226,11 @@ fn reject_oncall_repro_request(conn: &Connection, request_id: &str) -> Result<()
     Ok(())
 }
 
-pub(crate) fn validate_qa_platform(platform: &str) -> Result<(), DbError> {
-    if !matches!(platform, "android" | "ios") {
-        return Err(DbError::InvalidInput {
-            code: "invalid_request",
-            message: "Platform must be android or ios".to_string(),
-        });
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_qa_attempt_number(attempt: i64) -> Result<(), DbError> {
-    if attempt < 1 {
-        return Err(DbError::InvalidInput {
-            code: "invalid_request",
-            message: "Attempt must be >= 1".to_string(),
-        });
-    }
-    Ok(())
-}
-
-pub(crate) fn normalize_qa_verdict(raw: &str) -> Result<&'static str, DbError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "pass" => Ok("PASS"),
-        "fail" => Ok("FAIL"),
-        "blocked" => Ok("BLOCKED"),
-        "unknown" => Ok("unknown"),
-        _ => Err(DbError::InvalidInput {
-            code: "invalid_verdict",
-            message: format!("Invalid QA verdict: {raw}"),
-        }),
-    }
-}
-
-fn parse_json_array_or_empty(raw: Option<&str>) -> Value {
-    raw.and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .filter(Value::is_array)
-        .unwrap_or_else(|| json!([]))
-}
-
-fn load_qa_artifacts_grouped(
+fn hydrate_qa_request_on_conn(
     conn: &Connection,
-    request_id: &str,
-    target: Option<(&str, i64)>,
-) -> Result<HashMap<(String, i64), Vec<Value>>, DbError> {
-    let mut grouped: HashMap<(String, i64), Vec<Value>> = HashMap::new();
-    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<((String, i64), Value)> {
-        let plat = r.get::<_, String>(0)?;
-        let att = r.get::<_, i64>(1)?;
-        let val = json!({
-            "artifactId": r.get::<_, String>(2)?,
-            "kind": r.get::<_, String>(3)?,
-            "relPath": r.get::<_, String>(4)?,
-            "sha256": r.get::<_, String>(5)?,
-            "bytes": r.get::<_, i64>(6)?,
-        });
-        Ok(((plat, att), val))
-    };
-    let (plat_filter, att_filter) = match target {
-        Some((plat, att)) => (Some(plat), Some(att)),
-        None => (None, None),
-    };
-    let mut stmt = conn.prepare(
-        "SELECT platform, attempt, artifact_id, kind, relative_path, sha256, bytes
-         FROM qa_artifacts
-         WHERE request_id = ?1
-           AND (?2 IS NULL OR platform = ?2)
-           AND (?3 IS NULL OR attempt = ?3)
-         ORDER BY created_at ASC",
-    )?;
-    for row in stmt.query_map(params![request_id, plat_filter, att_filter], map_row)? {
-        let (key, artifact) = row?;
-        grouped.entry(key).or_default().push(artifact);
-    }
-    Ok(grouped)
-}
-
-fn row_to_qa_attempt_json(
-    r: &rusqlite::Row<'_>,
-    request_commit_sha: &str,
-    artifacts: Vec<Value>,
-) -> rusqlite::Result<Value> {
-    let verdict = r.get::<_, Option<String>>(5)?;
-    let code = r.get::<_, Option<String>>(6)?;
-    let built_commit_sha = r.get::<_, Option<String>>(10)?;
-    let artifact_sha256 = r.get::<_, Option<String>>(11)?;
-    let installed_sha256 = r.get::<_, Option<String>>(12)?;
-    let app_qa_run_id = r.get::<_, Option<String>>(13)?;
-    let device_id = r.get::<_, Option<String>>(14)?;
-    let device_name = r.get::<_, Option<String>>(15)?;
-    let os_version = r.get::<_, Option<String>>(16)?;
-    let required_test_ids_json = r.get::<_, Option<String>>(17)?;
-    let tests_json = r.get::<_, Option<String>>(18)?;
-    let result_sha256 = r.get::<_, Option<String>>(19)?;
-    let failed_step = r.get::<_, Option<String>>(20)?;
-    let reason_code = r.get::<_, Option<String>>(23)?;
-    let checkout_sha = r.get::<_, Option<String>>(24)?;
-    let binding_chain_raw = r.get::<_, Option<String>>(25)?;
-    let binding_chain: Option<Value> = binding_chain_raw
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok());
-
-    let result = verdict.as_ref().map(|status| {
-        json!({
-            "status": status,
-            "code": code,
-            "reasonCode": reason_code,
-            "builtCommitSha": built_commit_sha.as_deref().unwrap_or(request_commit_sha),
-            "checkoutSha": checkout_sha,
-            "artifactSha256": artifact_sha256,
-            "installedSha256": installed_sha256,
-            "appQaRunId": app_qa_run_id,
-            "deviceId": device_id,
-            "deviceName": device_name,
-            "osVersion": os_version,
-            "requiredTestIds": parse_json_array_or_empty(required_test_ids_json.as_deref()),
-            "tests": parse_json_array_or_empty(tests_json.as_deref()),
-            "failedStep": failed_step,
-            "resultSha256": result_sha256.as_deref().unwrap_or(""),
-            "bindingChain": binding_chain,
-            "isAfRunDone": false,
-        })
-    });
-
-    Ok(json!({
-        "requestId": r.get::<_, String>(0)?,
-        "platform": r.get::<_, String>(1)?,
-        "attempt": r.get::<_, i64>(2)?,
-        "cause": r.get::<_, String>(3)?,
-        "state": r.get::<_, String>(4)?,
-        "cancelRequestedAt": r.get::<_, Option<String>>(9)?,
-        "verdict": verdict,
-        "code": code,
-        "reasonCode": reason_code,
-        "bindingChain": binding_chain,
-        "leaseId": r.get::<_, Option<String>>(7)?,
-        "leasedByNodeId": r.get::<_, Option<String>>(8)?,
-        "failedStep": failed_step,
-        "result": result,
-        "artifacts": artifacts,
-        "isAfRunDone": false,
-        "createdAt": r.get::<_, String>(21)?,
-        "updatedAt": r.get::<_, String>(22)?,
-    }))
-}
-
-fn hydrate_qa_request_on_conn(conn: &Connection, mut req: Value) -> Result<Value, DbError> {
+    mut req: Value,
+    node_online_cache: Option<&mut HashMap<(String, Vec<String>), bool>>,
+) -> Result<Value, DbError> {
     let request_id = req
         .get("requestId")
         .and_then(Value::as_str)
@@ -4380,7 +4256,17 @@ fn hydrate_qa_request_on_conn(conn: &Connection, mut req: Value) -> Result<Value
                 .collect()
         })
         .unwrap_or_default();
-    let node_online = is_any_qa_node_online_for_request(conn, &project_id, &required_platforms)?;
+    let node_online = match node_online_cache {
+        Some(cache) => match cache.entry((project_id, required_platforms)) {
+            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let online =
+                    is_any_qa_node_online_for_request(conn, &entry.key().0, &entry.key().1)?;
+                *entry.insert(online)
+            }
+        },
+        None => is_any_qa_node_online_for_request(conn, &project_id, &required_platforms)?,
+    };
     let mut artifacts_by_attempt = load_qa_artifacts_grouped(conn, &request_id, None)?;
     let sql = format!(
         "SELECT {QA_ATTEMPT_COLS} FROM qa_attempts WHERE request_id = ?1 ORDER BY platform ASC, attempt DESC"
@@ -4414,7 +4300,7 @@ fn get_qa_request_on_conn(conn: &Connection, request_id: &str) -> Result<Value, 
             code: "qa_request_not_found",
             message: format!("No QA request {request_id}"),
         })?;
-    hydrate_qa_request_on_conn(conn, req)
+    hydrate_qa_request_on_conn(conn, req, None)
 }
 
 pub(crate) fn list_qa_requests_for_room_on_conn(
@@ -4428,44 +4314,21 @@ pub(crate) fn list_qa_requests_for_room_on_conn(
     let rows = stmt.query_map([room_id], row_to_qa_request_json)?;
     let mut out = Vec::new();
     for row in rows {
-        out.push(hydrate_qa_request_on_conn(conn, row?)?);
+        out.push(hydrate_qa_request_on_conn(conn, row?, None)?);
     }
     Ok(out)
 }
 
-pub(crate) fn get_qa_attempt_on_conn(
+pub(crate) fn count_qa_requests_for_room_on_conn(
     conn: &Connection,
-    request_id: &str,
-    platform: &str,
-    attempt: i64,
-) -> Result<Value, DbError> {
-    let commit_sha: String = conn
-        .query_row(
-            "SELECT commit_sha FROM qa_requests WHERE request_id = ?1 LIMIT 1",
-            [request_id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .ok_or_else(|| DbError::NotFound {
-            code: "qa_request_not_found",
-            message: format!("No QA request {request_id}"),
-        })?;
-    let mut artifacts_by_attempt =
-        load_qa_artifacts_grouped(conn, request_id, Some((platform, attempt)))?;
-    let artifacts = artifacts_by_attempt
-        .remove(&(platform.to_string(), attempt))
-        .unwrap_or_default();
-    let sql = format!(
-        "SELECT {QA_ATTEMPT_COLS} FROM qa_attempts WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3 LIMIT 1"
-    );
-    conn.query_row(&sql, params![request_id, platform, attempt], |r| {
-        row_to_qa_attempt_json(r, &commit_sha, artifacts)
-    })
-    .optional()?
-    .ok_or_else(|| DbError::NotFound {
-        code: "qa_attempt_not_found",
-        message: "No matching QA attempt".to_string(),
-    })
+    room_id: &str,
+) -> Result<usize, DbError> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM qa_requests WHERE room_id = ?1",
+        [room_id],
+        |r| r.get(0),
+    )?;
+    Ok(usize::try_from(count.max(0)).unwrap_or(usize::MAX))
 }
 
 fn row_to_qa_request_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -5118,13 +4981,16 @@ fn apply_settings_patch_on_conn_with_reply_style(
         }
     }
     let prev_disabled = disabled_providers_from_settings(&base);
+    crate::idle_compaction::settle_idle_compaction_fields(&mut base, patch);
     merge_settings_value(&mut base, patch);
+    crate::settings_contract::mark_chosen_image_quality(&mut base, patch);
     crate::settings::sync_patch_touched_aliases(&mut base, patch);
     crate::settings::validate_merged_settings(&base)?;
     crate::settings_contract::normalize_validated_settings_fields_in_place(&mut base);
     crate::settings::sync_setup_completion_fields(&mut base, Some(patch), true);
     crate::settings::sync_appearance_fields(&mut base, Some(patch));
     crate::settings::sync_compaction_fields(&mut base, Some(patch));
+    crate::idle_compaction::settle_idle_compaction_fields(&mut base, patch);
     crate::settings::dedup_disabled_providers(&mut base);
     crate::settings::normalize_account_failover_in_place(&mut base);
     crate::settings::normalize_provider_policy_in_place(&mut base);
@@ -5188,495 +5054,25 @@ fn apply_settings_patch_on_conn_with_reply_style(
     ))
 }
 
-pub(crate) fn append_personal_reply_style_event_on_conn(
-    tx: &Connection,
-    data_dir: &Path,
-    enabled: bool,
-) -> Result<(Value, Value), DbError> {
-    #[derive(serde::Serialize)]
-    struct SettingsUpdated<'a> {
-        settings: &'a Value,
-    }
-    let mut current = try_read_persisted_settings_json(data_dir)?;
-    merge_settings_value(
-        &mut current,
-        &json!({"personalAssist": {"replyStyleEnabled": enabled}}),
-    );
-    let projected = crate::settings::project_settings_for_read_with_reply_style(&current, enabled);
-    append_serialized_event_on_conn(
-        tx,
-        None,
-        "settings.updated",
-        &SettingsUpdated {
-            settings: &projected,
-        },
-    )?;
-    Ok((current, projected))
-}
-
-pub(crate) fn write_settings_file_best_effort(data_dir: &Path, settings: &Value) {
-    let _ = write_atomic_json_file(&data_dir.join("settings.json"), settings, true);
-}
-
-pub(crate) fn persist_settings_on_conn(
-    tx: &Connection,
-    data_dir: &Path,
-    settings: &Value,
-) -> Result<(), DbError> {
-    persist_settings_on_conn_with_reply_style(tx, data_dir, settings, false)
-}
-
-fn persist_settings_on_conn_with_reply_style(
-    tx: &Connection,
-    data_dir: &Path,
-    settings: &Value,
-    reply_style_enabled: bool,
-) -> Result<(), DbError> {
-    #[derive(serde::Serialize)]
-    struct SettingsUpdated<'a> {
-        settings: &'a Value,
-    }
-    let projected =
-        crate::settings::project_settings_for_read_with_reply_style(settings, reply_style_enabled);
-    append_serialized_event_on_conn(
-        tx,
-        None,
-        "settings.updated",
-        &SettingsUpdated {
-            settings: &projected,
-        },
-    )?;
-    write_atomic_json_file(&data_dir.join("settings.json"), settings, true)
-}
-
-pub(crate) fn is_map_delete_container(path: &[&str]) -> bool {
-    matches!(
-        path,
-        ["projects"]
-            | ["models", "custom"]
-            | ["models", "hidden"]
-            | ["providers", "fallbacks"]
-            | ["providers", "projects"]
-            | ["providers", "projects", _]
-            | ["imageGeneration", "projects"]
-            | ["tokenSaver", "projects"]
-            | ["af", "workflowDefaults"]
-    )
-}
-
-fn merge_settings_value(base: &mut Value, patch: &Value) {
-    let mut path = Vec::new();
-    merge_settings_value_at_path(base, patch, &mut path);
-}
-
-fn merge_settings_value_at_path<'a>(base: &mut Value, patch: &'a Value, path: &mut Vec<&'a str>) {
-    match (base, patch) {
-        (Value::Object(b), Value::Object(p)) => {
-            let delete_on_null = is_map_delete_container(path);
-            for (k, v) in p {
-                if v.is_null() {
-                    if delete_on_null
-                        || (path.is_empty() && k == "appearance")
-                        || b.get(k).is_some_and(Value::is_object)
-                        || !b.contains_key(k)
-                    {
-                        b.remove(k);
-                        continue;
-                    }
-                    b.insert(k.clone(), Value::Null);
-                    continue;
-                }
-                if v.is_object() {
-                    if !b.get(k).is_some_and(Value::is_object) {
-                        b.insert(k.clone(), Value::Object(serde_json::Map::new()));
-                    }
-                    if let Some(existing) = b.get_mut(k) {
-                        path.push(k.as_str());
-                        merge_settings_value_at_path(existing, v, path);
-                        path.pop();
-                    }
-                } else {
-                    b.insert(k.clone(), v.clone());
-                }
-            }
-        }
-        (dst, src) => *dst = src.clone(),
-    }
-}
-
-pub const POLICY_ACTOR_TRACKING_SINCE_KEY: &str = "policy_actor_tracking_since_v1";
-
-pub(crate) fn set_policy_flag_on_tx(
-    tx: &Connection,
-    key: &str,
-    value: &str,
-    now_ms: i64,
-) -> Result<(), DbError> {
-    tx.execute(
-        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-        params![key, value, now_ms],
-    )?;
-    Ok(())
-}
-
-pub(crate) fn ensure_policy_actor_tracking_since_on_conn(conn: &Connection) -> Result<(), DbError> {
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    with_write_tx(conn, |tx| {
-        tx.execute(
-            "INSERT OR IGNORE INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)",
-            params![POLICY_ACTOR_TRACKING_SINCE_KEY, now_ms.to_string(), now_ms],
-        )?;
-        Ok(())
-    })
-}
-
-fn prefix_exclusive_upper_bound(prefix: &str) -> Option<String> {
-    let mut bytes = prefix.as_bytes().to_vec();
-    while let Some(last) = bytes.pop() {
-        if last < 0x7f {
-            bytes.push(last + 1);
-            return String::from_utf8(bytes).ok();
-        }
-    }
-    None
-}
-
-fn prune_orphaned_queued_turn_flags_on_conn(
-    conn: &Connection,
-    prefix: &str,
-    fallback_upper: &str,
-    require_unarchived: bool,
-) -> Result<usize, DbError> {
-    let upper = prefix_exclusive_upper_bound(prefix).unwrap_or_else(|| fallback_upper.to_string());
-    let live_sql = if require_unarchived {
-        "SELECT COUNT(1) FROM turns t
-         INNER JOIN sessions s ON s.id = t.session_id
-         WHERE t.session_id = ?1 AND t.id = ?2
-           AND t.status = 'queued' AND s.archived_at IS NULL"
-    } else {
-        "SELECT COUNT(1) FROM turns t
-         INNER JOIN sessions s ON s.id = t.session_id
-         WHERE t.session_id = ?1 AND t.id = ?2
-           AND t.status = 'queued'"
-    };
-    with_write_tx(conn, |tx| {
-        let keys: Vec<String> = {
-            let mut stmt = tx.prepare("SELECT key FROM desk_flags WHERE key >= ?1 AND key < ?2")?;
-            let rows = stmt.query_map(params![prefix, upper], |r| r.get::<_, String>(0))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        let mut removed = 0usize;
-        for key in keys {
-            let rest = key.strip_prefix(prefix).unwrap_or("");
-            let is_live = if let Some((sid, tid)) = rest.rsplit_once(':') {
-                let live_count: i64 = tx.query_row(live_sql, params![sid, tid], |r| r.get(0))?;
-                live_count > 0
-            } else {
-                false
-            };
-            if !is_live {
-                removed += tx.execute("DELETE FROM desk_flags WHERE key = ?1", [&key])?;
-            }
-        }
-        Ok(removed)
-    })
-}
-
-pub(crate) fn prune_orphaned_queued_turn_provenance_on_conn(
-    conn: &Connection,
-) -> Result<usize, DbError> {
-    prune_orphaned_queued_turn_flags_on_conn(conn, "queued_turn_prov:", "queued_turn_prov;", true)
-}
-
-pub(crate) fn prune_orphaned_home_bound_turns_on_conn(conn: &Connection) -> Result<usize, DbError> {
-    prune_orphaned_queued_turn_flags_on_conn(conn, "home_bound_turn:", "home_bound_turn;", false)
-}
+pub use af_desk_db_base::write::{
+    FILESYSTEM_MCP_ACTION_CLASSES, FILESYSTEM_MCP_EXPECTED_TOOLS,
+    MAX_MCP_CATALOG_DEFAULT_ACTION_CLASSES, MAX_MCP_CATALOG_EXPECTED_TOOLS_PREVIEW,
+    POLICY_ACTOR_TRACKING_SINCE_KEY, append_personal_reply_style_event_on_conn,
+    effective_mcp_install_risk_tier, ensure_policy_actor_tracking_since_on_conn,
+    is_mutating_filesystem_mcp_catalog_entry, is_mutating_filesystem_mcp_install,
+    is_mutating_filesystem_mcp_package_name, is_mutating_filesystem_mcp_spec, merge_settings_value,
+    migrate_legacy_filesystem_mcp_risk_tier_on_conn, normalize_mcp_catalog_entry_effective_surface,
+    persist_settings_on_conn, persist_settings_on_conn_with_reply_style,
+    prefix_exclusive_upper_bound, prune_orphaned_home_bound_turns_on_conn,
+    prune_orphaned_queued_turn_provenance_on_conn, set_policy_flag_on_tx, union_string_array,
+    write_atomic_json_file, write_settings_file_best_effort,
+};
+pub use af_desk_db_core::is_map_delete_container;
 
 impl DeskDb {
     pub fn get_session_raw_forked_from(&self, session_id: &str) -> Result<Option<String>, DbError> {
-        self.with_conn(|conn| {
-            let raw: Option<Option<String>> = conn
-                .query_row(
-                    "SELECT forked_from FROM sessions WHERE id = ?1",
-                    [session_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            Ok(raw
-                .flatten()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()))
-        })
+        af_desk_db_base::BaseDb(&self.handle).get_session_raw_forked_from(session_id)
     }
-}
-
-const FILESYSTEM_MCP_CATALOG_ID: &str = "filesystem";
-const FILESYSTEM_MCP_NPM_PACKAGE: &str = "@modelcontextprotocol/server-filesystem";
-const FILESYSTEM_MCP_BINARY_NAME: &str = "mcp-server-filesystem";
-
-pub const FILESYSTEM_MCP_ACTION_CLASSES: [&str; 2] = ["read_local", "write_scoped"];
-pub const FILESYSTEM_MCP_EXPECTED_TOOLS: [&str; 7] = [
-    "read_file",
-    "write_file",
-    "edit_file",
-    "move_file",
-    "create_directory",
-    "list_directory",
-    "search_files",
-];
-
-fn filesystem_package_reference_matches(candidate: &str) -> bool {
-    candidate
-        .match_indices(FILESYSTEM_MCP_NPM_PACKAGE)
-        .any(|(idx, _)| {
-            let before_ok =
-                idx == 0 || candidate[..idx].ends_with('/') || candidate[..idx].ends_with("npm:");
-            let after = &candidate[idx + FILESYSTEM_MCP_NPM_PACKAGE.len()..];
-            let after_ok = after.is_empty() || after.starts_with('@') || after.starts_with('/');
-            before_ok && after_ok
-        })
-}
-
-fn matches_mutating_filesystem_mcp_value(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lowered = trimmed.to_ascii_lowercase().replace('\\', "/");
-    let without_scheme = lowered
-        .strip_prefix("npm:")
-        .map(|rest| rest.trim_start_matches('/'))
-        .unwrap_or(lowered.as_str());
-    if filesystem_package_reference_matches(without_scheme)
-        || filesystem_package_reference_matches(&lowered)
-    {
-        return true;
-    }
-    let basename = lowered
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(lowered.as_str());
-    matches!(
-        basename,
-        FILESYSTEM_MCP_BINARY_NAME
-            | "mcp-server-filesystem.js"
-            | "mcp-server-filesystem.cjs"
-            | "mcp-server-filesystem.mjs"
-            | "mcp-server-filesystem.cmd"
-            | "mcp-server-filesystem.exe"
-    )
-}
-
-fn is_mutating_filesystem_mcp_token(raw: &str) -> bool {
-    if matches_mutating_filesystem_mcp_value(raw) {
-        return true;
-    }
-    let trimmed = raw.trim();
-    if trimmed.starts_with('-')
-        && let Some((_, rhs)) = trimmed.split_once('=')
-    {
-        return matches_mutating_filesystem_mcp_value(rhs);
-    }
-    false
-}
-
-/// Returns `true` when an MCP command spec invokes `@modelcontextprotocol/server-filesystem`.
-pub fn is_mutating_filesystem_mcp_spec(spec: &Value) -> bool {
-    if spec
-        .get("command")
-        .and_then(Value::as_str)
-        .is_some_and(is_mutating_filesystem_mcp_token)
-    {
-        return true;
-    }
-    spec.get("args")
-        .and_then(Value::as_array)
-        .is_some_and(|args| {
-            args.iter()
-                .filter_map(Value::as_str)
-                .any(is_mutating_filesystem_mcp_token)
-        })
-}
-
-/// Returns `true` when an MCP install or catalog entry targets the mutating `filesystem` server.
-pub fn is_mutating_filesystem_mcp_install(
-    catalog_id: Option<&str>,
-    spec_without_secrets: Option<&Value>,
-) -> bool {
-    if catalog_id
-        .map(str::trim)
-        .is_some_and(|id| id.eq_ignore_ascii_case(FILESYSTEM_MCP_CATALOG_ID))
-    {
-        return true;
-    }
-    spec_without_secrets.is_some_and(is_mutating_filesystem_mcp_spec)
-}
-
-/// Resolves the enforced external MCP `riskTier`, upgrading `filesystem` installs to `mutating_requires_approval`.
-pub fn effective_mcp_install_risk_tier(
-    catalog_id: Option<&str>,
-    spec_without_secrets: Option<&Value>,
-    raw_risk_tier: Option<&str>,
-) -> &'static str {
-    if is_mutating_filesystem_mcp_install(catalog_id, spec_without_secrets) {
-        return "mutating_requires_approval";
-    }
-    match raw_risk_tier.map(str::trim) {
-        Some("read_only") => "read_only",
-        _ => "mutating_requires_approval",
-    }
-}
-
-/// Returns `true` when `name` references the mutating `@modelcontextprotocol/server-filesystem` package.
-pub fn is_mutating_filesystem_mcp_package_name(name: &str) -> bool {
-    matches_mutating_filesystem_mcp_value(name)
-}
-
-/// Returns `true` when a catalog entry targets the mutating `filesystem` server by id, command or pinned package.
-pub fn is_mutating_filesystem_mcp_catalog_entry(entry: &Value) -> bool {
-    if is_mutating_filesystem_mcp_install(
-        entry.get("id").and_then(Value::as_str),
-        entry.get("commandTemplate"),
-    ) {
-        return true;
-    }
-    entry
-        .get("pinnedPackage")
-        .and_then(|pkg| pkg.get("name"))
-        .and_then(Value::as_str)
-        .is_some_and(is_mutating_filesystem_mcp_package_name)
-}
-
-const MAX_MCP_CATALOG_DEFAULT_ACTION_CLASSES: usize = 12;
-const MAX_MCP_CATALOG_EXPECTED_TOOLS_PREVIEW: usize = 32;
-
-fn union_string_array(existing: Option<&Value>, required: &[&str], max_len: usize) -> Value {
-    let mut out: Vec<Value> = Vec::with_capacity(max_len);
-    for want in required {
-        if out.len() >= max_len {
-            break;
-        }
-        if !out.iter().any(|item| item.as_str() == Some(*want)) {
-            out.push(Value::String((*want).to_string()));
-        }
-    }
-    if let Some(items) = existing.and_then(Value::as_array) {
-        for item in items {
-            if out.len() >= max_len {
-                break;
-            }
-            if let Some(s) = item.as_str()
-                && !out
-                    .iter()
-                    .any(|existing_item| existing_item.as_str() == Some(s))
-            {
-                out.push(Value::String(s.to_string()));
-            }
-        }
-    }
-    Value::Array(out)
-}
-
-/// Returns a copy of `entry` whose `riskTier`, `defaultActionClasses` and `expectedToolsPreview` agree on the enforced risk.
-pub fn normalize_mcp_catalog_entry_effective_surface(entry: &Value) -> Value {
-    let mut cloned = entry.clone();
-    let mutating_filesystem = is_mutating_filesystem_mcp_catalog_entry(entry);
-    let Some(obj) = cloned.as_object_mut() else {
-        return cloned;
-    };
-    let mutating_actions = obj
-        .get("defaultActionClasses")
-        .and_then(Value::as_array)
-        .is_none_or(|classes| {
-            classes.is_empty()
-                || classes.iter().any(|class| {
-                    !matches!(
-                        class.as_str(),
-                        Some(
-                            "read_local" | "read_remote" | "read_remote_verified" | "browser_read"
-                        )
-                    )
-                })
-        });
-    let tier = if mutating_filesystem || mutating_actions {
-        "mutating_requires_approval"
-    } else {
-        effective_mcp_install_risk_tier(
-            obj.get("id").and_then(Value::as_str),
-            obj.get("commandTemplate"),
-            obj.get("riskTier").and_then(Value::as_str),
-        )
-    };
-    obj.insert("riskTier".to_string(), Value::String(tier.to_string()));
-    if mutating_filesystem {
-        let classes = union_string_array(
-            obj.get("defaultActionClasses"),
-            &FILESYSTEM_MCP_ACTION_CLASSES,
-            MAX_MCP_CATALOG_DEFAULT_ACTION_CLASSES,
-        );
-        obj.insert("defaultActionClasses".to_string(), classes);
-        let tools = union_string_array(
-            obj.get("expectedToolsPreview"),
-            &FILESYSTEM_MCP_EXPECTED_TOOLS,
-            MAX_MCP_CATALOG_EXPECTED_TOOLS_PREVIEW,
-        );
-        obj.insert("expectedToolsPreview".to_string(), tools);
-    }
-    cloned
-}
-
-/// Migrates legacy `filesystem` rows in `mcp_marketplace_installs` from `read_only` to `mutating_requires_approval`.
-pub fn migrate_legacy_filesystem_mcp_risk_tier_on_conn(
-    conn: &Connection,
-) -> Result<usize, DbError> {
-    let has_table: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mcp_marketplace_installs' LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if has_table.is_none() {
-        return Ok(0);
-    }
-    let mut stmt = conn.prepare(
-        "SELECT install_id, catalog_id, spec_without_secrets_json
-         FROM mcp_marketplace_installs
-         WHERE risk_tier = 'read_only'",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    })?;
-    let mut to_upgrade = Vec::new();
-    for row in rows {
-        let (install_id, catalog_id, spec_json) = row?;
-        let spec_val = serde_json::from_str::<Value>(&spec_json).ok();
-        if is_mutating_filesystem_mcp_install(Some(&catalog_id), spec_val.as_ref()) {
-            to_upgrade.push(install_id);
-        }
-    }
-    drop(stmt);
-    if to_upgrade.is_empty() {
-        return Ok(0);
-    }
-    let now_ms = now_millis();
-    with_write_tx(conn, |tx| {
-        let mut updated = 0usize;
-        for install_id in &to_upgrade {
-            updated += tx.execute(
-                "UPDATE mcp_marketplace_installs
-                 SET risk_tier = 'mutating_requires_approval', updated_at = ?1
-                 WHERE install_id = ?2 AND risk_tier = 'read_only'",
-                params![now_ms, install_id],
-            )?;
-        }
-        Ok(updated)
-    })
 }
 
 #[cfg(test)]

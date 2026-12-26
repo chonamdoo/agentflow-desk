@@ -434,11 +434,6 @@ final class CloudDeskQaTests: XCTestCase {
         XCTAssertNotEqual(code?.tone, .done)
         XCTAssertNotEqual(code?.tone, .failed)
         XCTAssertTrue(code?.summaryKo.contains("접수 여부 미확인") == true)
-
-        let handoff = RemoteStopHandoffCopy.banner(forExitCode: 75)
-        XCTAssertTrue(handoff.title.contains("접수 여부 미확인"))
-        XCTAssertFalse(handoff.title.contains("취소됨"))
-        XCTAssertFalse(handoff.detail.contains("취소 완료"))
     }
 
     // MARK: - 7. Live HTTP Contract Tests (/api/qa/* & /api/host/*)
@@ -769,7 +764,7 @@ final class CloudDeskQaTests: XCTestCase {
         let draft = makeRequest(requestId: "req-bot", state: .draft)
         let failAttempt = makeAttempt(platform: .android, attempt: 1, state: .reported, verdict: .fail, failedStep: "pairing.reconnect")
         let failedReq = makeRequest(requestId: "req-bot-res", state: .approved, attempts: [failAttempt])
-        XCTAssertEqual(BotThreadQaCardView.appSourceBadgeText, "AgentFlow가 만든 카드")
+        XCTAssertEqual(BotThreadQaCardView.appSourceBadgeText, "Nara가 만든 카드")
 
         _ = BotThreadQaCardView(request: draft, canMutate: true)
         _ = BotThreadQaCardView(request: failedReq, canMutate: false)

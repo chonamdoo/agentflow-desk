@@ -38,8 +38,6 @@ pub const TAXONOMY_CLASSES: [&str; 4] = [
 ];
 
 pub const VERDICT_PASS: &str = "pass";
-pub const VERDICT_IMPROVED: &str = "improved";
-pub const VERDICT_DISCARDED: &str = "discarded";
 pub const VERDICT_ESCALATE_STEP_BACK: &str = "escalate_step_back";
 pub const VERDICT_BLOCKED_ARCH_GAP: &str = "blocked_arch_or_ci_gap";
 pub const VERDICT_BENCHMARK_TAMPERED: &str = "benchmark_tampered";
@@ -50,3 +48,16 @@ pub const MAX_DESCRIPTION_CHARS: usize = 1024;
 pub const MIN_BODY_CHARS: usize = 120;
 pub const MAX_SKILL_MD_BYTES: usize = 32768;
 pub const MAX_SKILL_MD_LINES: usize = 600;
+
+pub const DEFAULT_MAX_COST_RATIO: f64 = 1.10;
+pub const DEFAULT_NOISE_FLOOR_MULTIPLIER: f64 = 1.0;
+pub const DEFAULT_MIN_HOLDOUT_CASES: usize = 10;
+
+pub const REASON_COST_PARITY_OK: &str = "within_cost_parity";
+pub const REASON_COST_PARITY_EXCEEDED: &str = "cost_parity_exceeded";
+pub const REASON_COST_PARITY_DATA_MISSING: &str = "cost_parity_data_missing";
+pub const REASON_COST_PARITY_INVALID_INPUT: &str = "cost_parity_invalid_input";
+pub const REASON_NOISE_FLOOR_OK: &str = "above_noise_floor";
+pub const REASON_BELOW_NOISE_FLOOR: &str = "below_noise_floor";
+pub const REASON_NOISE_FLOOR_INSUFFICIENT_TRIALS: &str = "noise_floor_insufficient_trials";
+pub const REASON_NOISE_FLOOR_INVALID_INPUT: &str = "noise_floor_invalid_input";

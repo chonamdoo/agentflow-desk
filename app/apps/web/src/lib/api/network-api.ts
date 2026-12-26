@@ -50,6 +50,7 @@ export interface NetworkApi {
   setPassword(
     input: { password: string } | { generate: true },
   ): Promise<SetNetworkPasswordResponse>;
+  deletePassword(): Promise<void>;
   signOutDevice(id: string, options?: { isCurrent?: boolean }): Promise<RevokeDeviceResponse>;
   signOutAll(options?: { includesCurrent?: boolean }): Promise<RevokeAllDevicesResponse>;
   discoverDeviceQueries(
@@ -64,7 +65,6 @@ export interface NetworkApi {
 
 export interface AuthApi {
   status(): Promise<AuthStatus>;
-  signOut(): Promise<void>;
 }
 
 function revokeCurrentSession(epoch: number) {
@@ -171,6 +171,9 @@ export function httpNetworkApi(http: Fetcher): NetworkApi {
     setEnabled: (enabled) => http.call("PUT", "/network", { enabled }, parse),
     setPassword: (input) =>
       http.post("/network/password", input, (v) => SetNetworkPasswordResponse.parse(v)),
+    deletePassword: async () => {
+      await http.raw("DELETE", "/network/password");
+    },
     signOutDevice: async (id, options) => {
       const epoch = getComposerDraftAuthEpoch();
       const current = useConnectionStore.getState().draftScope?.deviceId;
@@ -215,11 +218,6 @@ export function httpAuthApi(origin: string): AuthApi {
       const status = AuthStatus.parse(await res.json());
       if (!status.signedIn) revokeCurrentSession(epoch);
       return status;
-    },
-    async signOut() {
-      const epoch = getComposerDraftAuthEpoch();
-      const res = await fetch(`${base}/sign-out`, { method: "POST", credentials: "include" });
-      if (res.ok || res.status === 401) revokeCurrentSession(epoch);
     },
   };
 }
@@ -355,6 +353,9 @@ export function mockNetworkApi(): NetworkApi {
       const next = set({ passwordSet: true, passwordSetAt: new Date().toISOString(), devices: [] });
       return { status: next, generated };
     },
+    async deletePassword() {
+      set({ passwordSet: false, passwordSetAt: null });
+    },
     signOutDevice: async (id, options) => {
       const existed = status.devices.some((d) => d.id === id);
       set({ devices: status.devices.filter((d) => d.id !== id) });
@@ -430,6 +431,13 @@ export function mockNetworkApi(): NetworkApi {
           env: "mock-host-id",
           scope,
         });
+        const pairParams = new URLSearchParams({
+          host: baseUrl,
+          code,
+          env: "mock-host-id",
+          version: "0.1.0",
+          scope,
+        });
         tailscaleStatus = {
           ...tailscaleStatus,
           state: "pairing_open",
@@ -439,6 +447,7 @@ export function mockNetworkApi(): NetworkApi {
           pairId,
           code,
           qrUri: `afdesk-pair://v1?${params.toString()}`,
+          pairUri: `agentflow://pair?${pairParams.toString()}`,
           scope,
           host,
           expiresAt,
@@ -453,6 +462,5 @@ export function mockNetworkApi(): NetworkApi {
 export function mockAuthApi(): AuthApi {
   return {
     status: async () => ({ remote: false, signedIn: true, networkEnabled: false }),
-    signOut: async () => useConnectionStore.getState().setAuth("unauthorized"),
   };
 }

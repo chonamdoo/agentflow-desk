@@ -1,5 +1,7 @@
 package com.agentflow.mobile.core.network.api
 
+import com.agentflow.mobile.core.network.dto.DeskSettingsDto
+import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
 import com.agentflow.mobile.core.network.dto.ProjectDto
 import com.agentflow.mobile.core.network.dto.ProviderAccountEnvelopeDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
@@ -105,6 +107,14 @@ data class WorkspaceStatusDto(
     val truncated: Boolean,
 )
 
+@Serializable
+data class RefreshModelsResponseDto(
+    val id: String = "",
+    val status: String = "",
+    val error: String? = null,
+    val fetchedAt: String? = null,
+)
+
 interface WorkspaceApi {
     @GET("/api/sessions/{id}")
     suspend fun session(@Tag host: HostBinding, @Path("id") id: String): Response<SessionDetailResponseDto>
@@ -144,6 +154,9 @@ interface WorkspaceApi {
 
     @GET("/api/usage/settings")
     suspend fun usageSettings(@Tag host: HostBinding): Response<JsonObject>
+
+    @GET("/api/settings")
+    suspend fun deskSettings(@Tag host: HostBinding): Response<DeskSettingsDto>
 
     @PATCH("/api/settings")
     suspend fun updateSettings(@Tag host: HostBinding, @Body body: JsonObject): Response<JsonObject>
@@ -188,4 +201,11 @@ interface WorkspaceApi {
 
     @POST("/api/sessions/{id}/unarchive")
     suspend fun restoreSession(@Tag host: HostBinding, @Path("id") id: String): Response<SessionResultDto>
+
+    @POST("/api/providers/{providerId}/refresh-models")
+    suspend fun refreshProviderModels(
+        @Tag host: HostBinding,
+        @Path("providerId") providerId: String,
+        @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<RefreshModelsResponseDto>
 }

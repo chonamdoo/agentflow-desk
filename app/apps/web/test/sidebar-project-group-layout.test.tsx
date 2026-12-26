@@ -147,8 +147,13 @@ describe("ProjectGroup sidebar narrow layout", () => {
 
     fireEvent.click(screen.getByTestId("sidebar-project-task-delete-sess-del-active"));
     const confirmDialog = await screen.findByTestId("delete-task-dialog-sess-del-active");
-    const confirmBtn = within(confirmDialog).getByTestId("confirm-task-delete-btn");
+    const confirmBtn = within(confirmDialog).getByTestId(
+      "confirm-task-delete-btn",
+    ) as HTMLButtonElement;
     expect(confirmBtn.textContent).toBe("보관하기");
+    await waitFor(() => {
+      expect(confirmBtn.disabled).toBe(false);
+    });
     fireEvent.click(confirmBtn);
 
     await waitFor(() => {
@@ -225,12 +230,17 @@ describe("ProjectGroup sidebar narrow layout", () => {
     const dialog = await screen.findByTestId(`archive-project-dialog-${project.id}`);
     expect(within(dialog).getByText("프로젝트 제거")).toBeTruthy();
     expect(dialog.textContent).toContain(
-      "이 작업은 Core Engine을(를) AgentFlow에서 제거만 합니다. 파일은 디스크에 그대로 남아 있습니다.",
+      "이 작업은 Core Engine을(를) Nara에서 제거만 합니다. 파일은 디스크에 그대로 남아 있습니다.",
     );
     expect(dialog.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
 
-    const confirmBtn = within(dialog).getByTestId(`archive-project-confirm-${project.id}`);
+    const confirmBtn = within(dialog).getByTestId(
+      `archive-project-confirm-${project.id}`,
+    ) as HTMLButtonElement;
     expect(confirmBtn.textContent).toBe("제거");
+    await waitFor(() => {
+      expect(confirmBtn.disabled).toBe(false);
+    });
     fireEvent.click(confirmBtn);
 
     await waitFor(() => {
@@ -288,12 +298,17 @@ describe("ProjectGroup sidebar narrow layout", () => {
     const dialog = await screen.findByTestId(`archive-project-dialog-${project.id}`);
     expect(within(dialog).getByText("프로젝트 제거")).toBeTruthy();
     expect(dialog.textContent).toContain(
-      "이 작업은 Legacy Portal을(를) AgentFlow에서 제거만 합니다. 파일은 디스크에 그대로 남아 있습니다.",
+      "이 작업은 Legacy Portal을(를) Nara에서 제거만 합니다. 파일은 디스크에 그대로 남아 있습니다.",
     );
     expect(dialog.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
 
-    const confirmBtn = within(dialog).getByTestId(`archive-project-confirm-${project.id}`);
+    const confirmBtn = within(dialog).getByTestId(
+      `archive-project-confirm-${project.id}`,
+    ) as HTMLButtonElement;
     expect(confirmBtn.textContent).toBe("제거");
+    await waitFor(() => {
+      expect(confirmBtn.disabled).toBe(false);
+    });
     fireEvent.click(confirmBtn);
 
     await waitFor(() => {

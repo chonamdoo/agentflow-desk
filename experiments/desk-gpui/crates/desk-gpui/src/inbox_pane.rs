@@ -22,14 +22,36 @@ use crate::session_question_card::{
 };
 use crate::theme::{
     MONO_FONT_FAMILY, StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card,
-    badge_for_inbox_kind, danger_pill_colors, motion, primary_action_style, radius, space,
+    badge_for_inbox_kind, border, danger_pill_colors, motion, primary_action_style, radius, space,
     status_badge, status_pill, type_scale,
 };
 use crate::thread_pane::humanize_approval_reason_ko;
+use crate::ui_components::nara::{
+    NaraDisplayLang, NaraSentItem, NaraSentRow, NaraSentStatus, NaraSiftCard, PartState,
+    nara_action_button, nara_sent_with_actions, nara_sift_with_actions,
+};
 use crate::ui_components::{
     explain_bot_approval_reason_ko, explain_inbox_approval_reason_ko,
     render_approval_reason_callout,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InboxViewMode {
+    #[default]
+    Sift,
+    Sent,
+}
+
+impl InboxViewMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sift => "모아 정하기",
+            Self::Sent => "보낸 것",
+        }
+    }
+}
+
+pub type SentItemActionHandler = Arc<dyn Fn(String) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InboxFilter {
@@ -103,6 +125,10 @@ impl InboxItemView {
         self.id.starts_with("af:")
     }
 
+    pub fn is_question(&self) -> bool {
+        self.kind.trim().eq_ignore_ascii_case("question")
+    }
+
     pub fn is_approval(&self) -> bool {
         matches!(
             self.kind.trim().to_ascii_lowercase().as_str(),
@@ -133,6 +159,130 @@ impl InboxItemView {
                 "message" | "automation_result"
             )
     }
+}
+
+pub(crate) fn sift_defer_key(item: &InboxItemView) -> String {
+    format!(
+        "{}\0{}\0{}\0{}\0{}",
+        item.id,
+        item.kind.trim().to_ascii_lowercase(),
+        item.title,
+        item.body,
+        item.request_id.as_deref().unwrap_or("")
+    )
+}
+
+pub(crate) fn sift_action_button_id(action: &'static str, item: &InboxItemView) -> String {
+    format!(
+        "inbox-sift-{action}:{}:{}",
+        item.id,
+        item.request_id.as_deref().unwrap_or("")
+    )
+}
+
+pub(crate) fn is_sift_item_eligible(
+    item: &InboxItemView,
+    is_question: bool,
+    is_busy: bool,
+) -> bool {
+    item.is_open() && item.can_approve_deny() && !item.is_question() && !is_question && !is_busy
+}
+
+pub(crate) fn sent_tab_label_for(count: usize) -> String {
+    if count == 0 {
+        InboxViewMode::Sent.label().to_string()
+    } else {
+        format!("{} {count}", InboxViewMode::Sent.label())
+    }
+}
+
+pub(crate) fn normalize_sent_session_id(session_id: Option<&str>) -> Option<String> {
+    session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub(crate) fn sent_item_verify_label(
+    status: NaraSentStatus,
+    session_id: Option<&str>,
+    gate_blocked: bool,
+    has_verify_handler: bool,
+) -> Option<&'static str> {
+    if gate_blocked || !has_verify_handler || normalize_sent_session_id(session_id).is_none() {
+        return None;
+    }
+    match status {
+        NaraSentStatus::Unknown => status.action_label(NaraDisplayLang::Ko),
+        NaraSentStatus::Sent
+        | NaraSentStatus::Read
+        | NaraSentStatus::Resolved
+        | NaraSentStatus::Queued => Some("확인"),
+        NaraSentStatus::Sending | NaraSentStatus::Failed | NaraSentStatus::Recalled => None,
+    }
+}
+
+pub(crate) fn merge_resolved_inbox_items(
+    resolved_cache: &[desk_protocol::InboxItem],
+    snapshot_inbox: &[desk_protocol::InboxItem],
+) -> Vec<desk_protocol::InboxItem> {
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    for item in snapshot_inbox.iter().chain(resolved_cache.iter()) {
+        if item.status != desk_protocol::InboxItemStatus::Resolved {
+            continue;
+        }
+        if seen.insert(item.id.clone()) {
+            merged.push(item.clone());
+        }
+    }
+    merged
+}
+
+pub(crate) fn build_sent_items_from_inbox(
+    items: &[desk_protocol::InboxItem],
+    live_session_ids: &HashSet<String>,
+) -> (Vec<NaraSentItem>, HashMap<String, String>) {
+    let mut sent_session_map = HashMap::new();
+    let sent_items = items
+        .iter()
+        .filter(|item| item.status == desk_protocol::InboxItemStatus::Resolved)
+        .take(50)
+        .map(|item| {
+            if let Some(sid) = normalize_sent_session_id(item.session_id.as_deref())
+                && live_session_ids.contains(&sid)
+            {
+                sent_session_map.insert(item.id.clone(), sid);
+            }
+            let recipient = item
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("확인함")
+                .to_string();
+            let sent_at = item
+                .resolved_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let updated = item.updated_at.trim();
+                    (!updated.is_empty()).then_some(updated)
+                })
+                .unwrap_or("확인함")
+                .to_string();
+            NaraSentItem {
+                id: item.id.clone(),
+                recipient,
+                summary: item.title.clone(),
+                sent_at,
+                status: NaraSentStatus::Resolved,
+                blocked_reason: None,
+            }
+        })
+        .collect();
+    (sent_items, sent_session_map)
 }
 
 pub fn filter_open_inbox_items(items: Vec<InboxItemView>) -> Vec<InboxItemView> {
@@ -203,6 +353,10 @@ pub struct InboxPane {
     pub question_drafts: SessionQuestionDraftStore,
     pub attach_retry: AttachRetryState,
     pub active_filter: InboxFilter,
+    pub view_mode: InboxViewMode,
+    pub sent_items: Vec<NaraSentItem>,
+    pub sent_sessions: HashMap<String, String>,
+    pub deferred_item_keys: HashSet<String>,
     pub selected_item_id: Option<String>,
     pub error_message: Option<String>,
     pub status_notice: Option<String>,
@@ -219,6 +373,8 @@ pub struct InboxPane {
     on_answer_bot_question: BotQuestionAnswerHandler,
     on_respond_question: SessionQuestionRespondHandler,
     on_attach_retry: AttachRetryHandler,
+    on_verify_sent: Option<SentItemActionHandler>,
+    on_refresh_sent: Option<Arc<dyn Fn() + Send + Sync>>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
 
@@ -241,6 +397,10 @@ impl InboxPane {
             question_drafts: SessionQuestionDraftStore::default(),
             attach_retry: AttachRetryState::default(),
             active_filter: InboxFilter::All,
+            view_mode: InboxViewMode::Sift,
+            sent_items: Vec::new(),
+            sent_sessions: HashMap::new(),
+            deferred_item_keys: HashSet::new(),
             selected_item_id: None,
             error_message: None,
             status_notice: None,
@@ -257,6 +417,8 @@ impl InboxPane {
             on_answer_bot_question: Arc::new(|_, _| {}),
             on_respond_question: Arc::new(|_, _, _, _| Ok(())),
             on_attach_retry: Arc::new(|_, _| {}),
+            on_verify_sent: None,
+            on_refresh_sent: None,
             layout_probe: None,
         }
     }
@@ -264,6 +426,82 @@ impl InboxPane {
     pub fn with_attach_retry_handler(mut self, handler: AttachRetryHandler) -> Self {
         self.on_attach_retry = handler;
         self
+    }
+
+    pub fn set_sent_items(&mut self, items: Vec<NaraSentItem>, sessions: HashMap<String, String>) {
+        let valid_ids: HashSet<&str> = items.iter().map(|it| it.id.as_str()).collect();
+        self.sent_sessions = sessions
+            .into_iter()
+            .filter(|(id, _)| valid_ids.contains(id.as_str()))
+            .filter_map(|(id, sid)| normalize_sent_session_id(Some(&sid)).map(|s| (id, s)))
+            .collect();
+        self.sent_items = items;
+    }
+
+    pub fn set_on_verify_sent(&mut self, handler: Option<SentItemActionHandler>) {
+        self.on_verify_sent = handler;
+    }
+
+    pub fn set_on_refresh_sent(&mut self, handler: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.on_refresh_sent = handler;
+    }
+
+    pub(crate) fn current_sift_target(&self, item: &InboxItemView) -> Option<InboxItemView> {
+        let current = self.open_items.iter().find(|it| {
+            it.id == item.id
+                && it.request_id == item.request_id
+                && it.kind == item.kind
+                && it.title == item.title
+                && it.body == item.body
+        })?;
+        if self.gate_blocked || !self.is_sift_eligible(current) {
+            return None;
+        }
+        Some(current.clone())
+    }
+
+    pub fn verify_sent_item(&self, item_id: &str) -> bool {
+        let Some(item) = self.sent_items.iter().find(|it| it.id == item_id) else {
+            return false;
+        };
+        let Some(sid) = self
+            .sent_sessions
+            .get(&item.id)
+            .and_then(|s| normalize_sent_session_id(Some(s)))
+        else {
+            return false;
+        };
+        if sent_item_verify_label(
+            item.status,
+            Some(&sid),
+            self.gate_blocked,
+            self.on_verify_sent.is_some(),
+        )
+        .is_none()
+        {
+            return false;
+        }
+        if let Some(handler) = &self.on_verify_sent {
+            handler(sid);
+            return true;
+        }
+        false
+    }
+
+    pub fn is_sift_eligible(&self, item: &InboxItemView) -> bool {
+        let is_question = item.is_question()
+            || self.question_meta_for(item).is_some()
+            || self.is_malformed_question(item);
+        is_sift_item_eligible(item, is_question, self.is_item_busy(&item.id))
+    }
+
+    pub fn defer_sift_item(&mut self, item: &InboxItemView) {
+        self.deferred_item_keys.insert(sift_defer_key(item));
+        self.status_notice = Some("이번 목록에서 잠시 보류했습니다.".to_string());
+    }
+
+    pub fn sent_tab_label(&self) -> String {
+        sent_tab_label_for(self.sent_items.len())
     }
 
     pub fn with_bot_question_answer_handler(mut self, handler: BotQuestionAnswerHandler) -> Self {
@@ -439,6 +677,8 @@ impl InboxPane {
         self.busy_item_id = None;
         self.malformed_question_ids
             .retain(|id| self.open_items.iter().any(|it| &it.id == id));
+        self.deferred_item_keys
+            .retain(|key| self.open_items.iter().any(|it| sift_defer_key(it) == *key));
         self.attach_retry.retain_open(&self.open_items);
     }
 
@@ -637,6 +877,44 @@ impl Render for InboxPane {
             );
         }
 
+        let mode_tabs = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(space::S1_5U))
+            .child(
+                nara_action_button(
+                    "inbox-mode-sift",
+                    InboxViewMode::Sift.label(),
+                    self.view_mode == InboxViewMode::Sift,
+                    false,
+                    palette,
+                )
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.view_mode = InboxViewMode::Sift;
+                    cx.notify();
+                })),
+            )
+            .child(
+                nara_action_button(
+                    "inbox-mode-sent",
+                    &self.sent_tab_label(),
+                    self.view_mode == InboxViewMode::Sent,
+                    false,
+                    palette,
+                )
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.view_mode = InboxViewMode::Sent;
+                    if let Some(refresh) = &this.on_refresh_sent {
+                        refresh();
+                    }
+                    cx.notify();
+                })),
+            );
+
         let header = div()
             .flex_shrink_0()
             .flex()
@@ -673,7 +951,11 @@ impl Render for InboxPane {
                             .child("승인 · 질문 · 충돌 · 병합 결정"),
                     ),
             )
-            .when(combined_total > 0, |d| d.child(filter_row));
+            .child(mode_tabs)
+            .when(
+                self.view_mode == InboxViewMode::Sift && combined_total > 0,
+                |d| d.child(filter_row),
+            );
 
         let mut root = div()
             .id("inbox-pane")
@@ -725,6 +1007,12 @@ impl Render for InboxPane {
             );
         }
 
+        if self.view_mode == InboxViewMode::Sent {
+            return root
+                .child(header)
+                .child(render_sent_items_view(self, palette, cx));
+        }
+
         if combined_total == 0 {
             return root.child(header).child(render_empty_inbox(palette));
         }
@@ -759,6 +1047,90 @@ impl Render for InboxPane {
                 .flex()
                 .flex_col()
                 .pb(px(space::S7U));
+            let sift_candidates: Vec<&InboxItemView> = filtered
+                .iter()
+                .filter(|item| self.is_sift_eligible(item))
+                .collect();
+            let remaining = sift_candidates
+                .iter()
+                .filter(|item| !self.deferred_item_keys.contains(&sift_defer_key(item)))
+                .count();
+            if let Some(lead_item) = sift_candidates
+                .iter()
+                .copied()
+                .find(|item| !self.deferred_item_keys.contains(&sift_defer_key(item)))
+            {
+                let confirm_item = lead_item.clone();
+                let deny_item = lead_item.clone();
+                let hold_item = lead_item.clone();
+                let confirm_id =
+                    gpui::SharedString::from(sift_action_button_id("confirm", lead_item));
+                let deny_id = gpui::SharedString::from(sift_action_button_id("deny", lead_item));
+                let hold_id = gpui::SharedString::from(sift_action_button_id("hold", lead_item));
+                let sift_actions = (!self.gate_blocked).then(|| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .child(
+                            nara_action_button(confirm_id, "승인", true, false, palette)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(current) = this.current_sift_target(&confirm_item) {
+                                        this.busy_item_id = Some(current.id.clone());
+                                        (this.on_decide)(current, true);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            nara_action_button(deny_id, "거절", false, false, palette)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(current) = this.current_sift_target(&deny_item) {
+                                        this.busy_item_id = Some(current.id.clone());
+                                        (this.on_decide)(current, false);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            nara_action_button(hold_id, "보류", false, false, palette)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(current) = this.current_sift_target(&hold_item) {
+                                        this.defer_sift_item(&current);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element()
+                });
+                let sift_reason = humanize_approval_reason_ko(&lead_item.body);
+                queue_col = queue_col.child(div().w_full().min_w_0().pb(px(space::S3U)).child(
+                    nara_sift_with_actions(
+                        NaraSiftCard {
+                            title: lead_item.title.clone(),
+                            reason: if sift_reason.trim().is_empty() {
+                                "확인 뒤 한 번에 결정할 수 있습니다.".to_string()
+                            } else {
+                                sift_reason
+                            },
+                            remaining,
+                            ai_guess: false,
+                            state: if self.gate_blocked {
+                                PartState::Offline
+                            } else {
+                                PartState::Waiting
+                            },
+                            lang: NaraDisplayLang::Ko,
+                        },
+                        false,
+                        sift_actions,
+                        palette,
+                    ),
+                ));
+            }
             for (ix, card) in visible_bot_cards.into_iter().enumerate() {
                 queue_col = queue_col.child(
                     div()
@@ -807,6 +1179,105 @@ impl Render for InboxPane {
 
         root.child(split)
     }
+}
+
+fn render_sent_items_view(
+    pane: &InboxPane,
+    palette: &'static ThemePalette,
+    cx: &mut Context<InboxPane>,
+) -> gpui::Div {
+    if pane.sent_items.is_empty() {
+        return div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(space::S2U))
+            .px(px(space::S6U))
+            .child(
+                div()
+                    .text_size(px(type_scale::BODY))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child("아직 보낸 것이 없습니다"),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::UI))
+                    .text_color(rgb(palette.fg3))
+                    .child("처리한 항목과 세션 확인 상태가 여기에 표시됩니다."),
+            );
+    }
+
+    let mut col = div()
+        .w_full()
+        .min_w(px(crate::theme::nara_layout::ZERO_PX))
+        .flex()
+        .flex_col()
+        .gap(px(space::S2_5U))
+        .pb(px(space::S7U));
+
+    for (ix, item) in pane.sent_items.iter().enumerate() {
+        let state = match item.status {
+            NaraSentStatus::Sending => PartState::Running,
+            NaraSentStatus::Failed => PartState::Failed,
+            NaraSentStatus::Recalled | NaraSentStatus::Read | NaraSentStatus::Resolved => {
+                PartState::Done
+            }
+            _ if pane.gate_blocked => PartState::Offline,
+            _ => PartState::Idle,
+        };
+        let session_id = pane.sent_sessions.get(&item.id).map(String::as_str);
+        let item_id = item.id.clone();
+        let action_slot = sent_item_verify_label(
+            item.status,
+            session_id,
+            pane.gate_blocked,
+            pane.on_verify_sent.is_some(),
+        )
+        .map(|text| {
+            nara_action_button(("inbox-sent-verify", ix), text, false, false, palette)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.verify_sent_item(&item_id);
+                    cx.notify();
+                }))
+                .into_any_element()
+        });
+        let blocked = item.blocked_reason.clone().or_else(|| {
+            if item.status == NaraSentStatus::Unknown {
+                Some("전송 결과를 알 수 없어 다시 보내기를 숨겼습니다.".to_string())
+            } else {
+                None
+            }
+        });
+        col = col.child(nara_sent_with_actions(
+            NaraSentRow {
+                recipient: format!("{} · {}", item.recipient, item.sent_at),
+                summary: item.summary.clone(),
+                delivery_status: item.status.label(NaraDisplayLang::Ko).to_string(),
+                action_label: String::new(),
+                state,
+            },
+            blocked,
+            false,
+            action_slot,
+            palette,
+        ));
+    }
+
+    div()
+        .flex_1()
+        .min_h(px(crate::theme::nara_layout::ZERO_PX))
+        .w_full()
+        .px(px(space::S6U))
+        .pb(px(space::S6U))
+        .child(crate::ui_components::render_block_scroll_viewport(
+            "inbox-sent-list",
+            &pane.scroll_handle,
+            col,
+        ))
 }
 
 fn render_empty_inbox(palette: &'static ThemePalette) -> gpui::Div {
@@ -1001,8 +1472,11 @@ fn render_inbox_detail(
     let attach_retry_target = pane.attach_retry_target_for(&item);
     let can_attach_retry =
         is_open && attach_retry_target.is_some() && !is_busy && !pane.gate_blocked;
-    let can_decide =
-        is_open && item.can_approve_deny() && !is_session_question && !is_busy && !pane.gate_blocked;
+    let can_decide = is_open
+        && item.can_approve_deny()
+        && !is_session_question
+        && !is_busy
+        && !pane.gate_blocked;
     let can_dismiss = is_open && item.can_dismiss() && !is_busy && !pane.gate_blocked;
     let kind_spec = inbox_kind_spec(&item.kind);
     let is_attach_stalled = item.kind.trim().eq_ignore_ascii_case("attach_stalled");
@@ -1454,8 +1928,11 @@ fn render_inbox_row(
     let attach_retry_target = pane.attach_retry_target_for(&item);
     let can_attach_retry =
         is_open && attach_retry_target.is_some() && !is_busy && !pane.gate_blocked;
-    let can_decide =
-        is_open && item.can_approve_deny() && !is_session_question && !is_busy && !pane.gate_blocked;
+    let can_decide = is_open
+        && item.can_approve_deny()
+        && !is_session_question
+        && !is_busy
+        && !pane.gate_blocked;
     let can_dismiss = is_open && item.can_dismiss() && !is_busy && !pane.gate_blocked;
     let session_id = item.session_id.clone();
 
@@ -1466,7 +1943,7 @@ fn render_inbox_row(
     let avatar_idx = inbox_avatar_index(&item);
     let avatar_hue = palette.agent_color(avatar_idx);
     let card_border = if is_selected {
-        palette.active_border()
+        rgb(palette.ring)
     } else if (!af_managed && item.is_approval()) || is_attach_stalled {
         palette.needs_rim_border()
     } else {
@@ -1521,7 +1998,11 @@ fn render_inbox_row(
                 .bg(rgb(card_bg))
                 .hover(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_2()))
                 .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
-                .border_1()
+                .border(if is_selected {
+                    px(border::FOCUS)
+                } else {
+                    px(border::HAIRLINE)
+                })
                 .border_color(card_border)
                 .shadow(palette.lift_1())
                 .cursor_pointer()
@@ -2576,5 +3057,179 @@ mod tests {
         .expect("parse changed card");
         prune_selected_bot_question_options(&mut selected, &[changed_card]);
         assert!(selected.is_empty());
+    }
+
+    #[test]
+    fn sift_excludes_questions_and_sent_tab_hides_zero_count() {
+        let question = sample_item("q-1", "question", "open");
+        let approval = sample_item("a-1", "approval", "open");
+        let af_item = sample_item("af:run:gate", "approval", "open");
+
+        assert!(!is_sift_item_eligible(&question, false, false));
+        assert!(!is_sift_item_eligible(&question, true, false));
+        assert!(!is_sift_item_eligible(&approval, false, true));
+        assert!(!is_sift_item_eligible(&af_item, false, false));
+        assert!(is_sift_item_eligible(&approval, false, false));
+
+        let mut changed = approval.clone();
+        changed.body = "변경된 요청 내용".to_string();
+        assert_ne!(sift_defer_key(&approval), sift_defer_key(&changed));
+
+        assert_eq!(sent_tab_label_for(0), "보낸 것");
+        assert_eq!(sent_tab_label_for(3), "보낸 것 3");
+    }
+
+    #[test]
+    fn sent_verify_button_omitted_without_session_id() {
+        assert_eq!(
+            sent_item_verify_label(NaraSentStatus::Resolved, Some("sess-1"), false, true),
+            Some("확인")
+        );
+        assert_eq!(
+            sent_item_verify_label(NaraSentStatus::Read, Some("sess-1"), false, true),
+            Some("확인")
+        );
+        assert_eq!(
+            sent_item_verify_label(NaraSentStatus::Sent, Some(" sess-2 "), false, true),
+            Some("확인")
+        );
+        assert_eq!(
+            sent_item_verify_label(NaraSentStatus::Queued, Some("sess-3"), false, true),
+            Some("확인")
+        );
+        assert_eq!(
+            sent_item_verify_label(NaraSentStatus::Unknown, Some("sess-4"), false, true),
+            Some("먼저 확인")
+        );
+        assert_eq!(
+            sent_item_verify_label(NaraSentStatus::Resolved, None, false, true),
+            None
+        );
+        assert_eq!(
+            sent_item_verify_label(NaraSentStatus::Resolved, Some("   "), false, true),
+            None
+        );
+        assert_eq!(
+            sent_item_verify_label(NaraSentStatus::Unknown, None, false, true),
+            None
+        );
+        assert_eq!(
+            sent_item_verify_label(NaraSentStatus::Resolved, Some("sess-1"), true, true),
+            None
+        );
+        assert_eq!(
+            sent_item_verify_label(NaraSentStatus::Resolved, Some("sess-1"), false, false),
+            None
+        );
+        for status in [
+            NaraSentStatus::Sending,
+            NaraSentStatus::Failed,
+            NaraSentStatus::Recalled,
+        ] {
+            assert_eq!(
+                sent_item_verify_label(status, Some("sess-1"), false, true),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn build_sent_items_tracks_only_resolved_items_and_non_empty_sessions() {
+        let mut resolved_with_session: desk_protocol::InboxItem =
+            serde_json::from_value(serde_json::json!({
+                "id": "inb-1",
+                "kind": "approval",
+                "status": "resolved",
+                "priority": "normal",
+                "title": "배포 승인",
+                "projectId": "proj-1",
+                "sessionId": " sess-1 ",
+                "resolvedAt": "2026-12-27T01:00:00Z"
+            }))
+            .expect("parse resolved with session");
+        resolved_with_session.status = desk_protocol::InboxItemStatus::Resolved;
+
+        let resolved_without_session: desk_protocol::InboxItem =
+            serde_json::from_value(serde_json::json!({
+                "id": "inb-2",
+                "kind": "approval",
+                "status": "resolved",
+                "priority": "normal",
+                "title": "세션 없는 완료 항목",
+                "projectId": "   "
+            }))
+            .expect("parse resolved without session");
+
+        let resolved_deleted_session: desk_protocol::InboxItem =
+            serde_json::from_value(serde_json::json!({
+                "id": "inb-3",
+                "kind": "approval",
+                "status": "resolved",
+                "priority": "normal",
+                "title": "삭제된 세션 항목",
+                "sessionId": "sess-deleted"
+            }))
+            .expect("parse resolved deleted session");
+
+        let open_item: desk_protocol::InboxItem = serde_json::from_value(serde_json::json!({
+            "id": "inb-4",
+            "kind": "approval",
+            "status": "open",
+            "priority": "normal",
+            "title": "열린 항목",
+            "sessionId": "sess-4"
+        }))
+        .expect("parse open item");
+
+        let live_sessions: HashSet<String> = ["sess-1".to_string()].into_iter().collect();
+        let merged = merge_resolved_inbox_items(
+            &[
+                resolved_with_session.clone(),
+                resolved_without_session,
+                resolved_deleted_session,
+            ],
+            std::slice::from_ref(&open_item),
+        );
+        let (items, sessions) = build_sent_items_from_inbox(&merged, &live_sessions);
+
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].id, "inb-1");
+        assert_eq!(items[0].recipient, "proj-1");
+        assert_eq!(items[0].sent_at, "2026-12-27T01:00:00Z");
+        assert_eq!(items[0].status, NaraSentStatus::Resolved);
+        assert_eq!(items[1].id, "inb-2");
+        assert_eq!(items[1].recipient, "확인함");
+        assert_eq!(items[2].id, "inb-3");
+        assert_eq!(sessions.get("inb-1").map(String::as_str), Some("sess-1"));
+        assert!(!sessions.contains_key("inb-2"));
+        assert!(!sessions.contains_key("inb-3"));
+        assert!(!sessions.contains_key("inb-4"));
+        assert_eq!(
+            sent_item_verify_label(
+                items[0].status,
+                sessions.get("inb-1").map(String::as_str),
+                false,
+                true
+            ),
+            Some("확인")
+        );
+        assert_eq!(
+            sent_item_verify_label(
+                items[2].status,
+                sessions.get("inb-3").map(String::as_str),
+                false,
+                true
+            ),
+            None
+        );
+
+        let mut a = sample_item("inb-10", "approval", "open");
+        a.request_id = Some("req-a".to_string());
+        let mut b = sample_item("inb-10", "approval", "open");
+        b.request_id = Some("req-b".to_string());
+        assert_ne!(
+            sift_action_button_id("confirm", &a),
+            sift_action_button_id("confirm", &b)
+        );
     }
 }

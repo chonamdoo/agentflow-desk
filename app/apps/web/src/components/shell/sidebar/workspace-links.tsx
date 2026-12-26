@@ -9,6 +9,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import type { ReactNode } from "react";
+import { isImeComposingEvent } from "@/components/af/af-task-navigation";
 import { Hotkey } from "@/components/common/bits";
 import { useI18n } from "@/lib/i18n";
 import { shellMetrics } from "@/lib/shell-metrics";
@@ -28,7 +29,7 @@ export function SidebarBrand({ children }: { children?: ReactNode }) {
     >
       <Logo tile size={shellMetrics.sidebar.logo} />
       <span className="min-w-0 truncate text-[length:var(--t-h2)] font-bold tracking-[-0.04em] text-foreground">
-        AgentFlow
+        Nara
       </span>
 
       {children}
@@ -46,12 +47,12 @@ export function SidebarFilter({
   const { t } = useI18n();
   const openPalette = useUiStore((s) => s.setPaletteOpen);
   return (
-    <div className="mx-[var(--s3u)] mt-[var(--s3u)] flex shrink-0 items-center rounded-[var(--r-md)] border border-transparent bg-[var(--s2)] focus-within:ring-2 focus-within:ring-[var(--ring)]">
+    <div className="mx-[var(--s3u)] mt-[var(--s3u)] flex shrink-0 items-center rounded-[var(--r-md)] border border-transparent bg-[var(--s2)] focus-within:shadow-[0_0_0_2px_var(--fg3)]">
       <button
         type="button"
         data-testid="sidebar-search-btn"
         onClick={(event) => openPalette(true, event.currentTarget)}
-        className="grid size-[var(--shell-filter-control)] shrink-0 place-items-center rounded-[var(--r-sm)] outline-none focus-visible:bg-[var(--s1)] focus-visible:ring-2 focus-visible:ring-[var(--ring)] max-md:size-[var(--sz-control-lg)] pointer-coarse:size-[var(--sz-control-lg)]"
+        className="grid size-[var(--shell-filter-control)] shrink-0 place-items-center rounded-[var(--r-sm)] outline-none focus-visible:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] max-md:size-[var(--sz-control-lg)] pointer-coarse:size-[var(--sz-control-lg)]"
         aria-label={t("nav.search")}
         title={t("nav.searchTip", { shortcut: formatCombo(shortcut("palette").combo) })}
       >
@@ -65,6 +66,12 @@ export function SidebarFilter({
         placeholder={t("nav.filterProjects")}
         value={filter}
         onChange={(event) => setFilter(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && isImeComposingEvent(event)) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }}
       />
       <Hotkey
         keys={formatCombo(shortcut("filterSidebar").combo)}

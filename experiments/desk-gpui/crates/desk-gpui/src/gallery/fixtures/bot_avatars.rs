@@ -12,7 +12,7 @@ use crate::bot_avatars::{
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::theme::{ThemePalette, space, type_scale};
 
-const SOURCES: &[&str] = &["bot_avatars.rs"];
+const SOURCES: &[&str] = &["desk-ui-kit/src/bot_avatars.rs"];
 const PNG_1X1: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x0bIDATx\x9cc`\x00\x02\x00\x00\x05\x00\x01z^\xab?\x00\x00\x00\x00IEND\xaeB`\x82";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(BotAvatars, SOURCES;

@@ -7,6 +7,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { useCachedProviders } from "@/lib/queries";
 import { useResolvedTheme } from "@/stores/theme";
 import { money, percent, tokens } from "./format";
 import { colorSlots, OTHER_COLOR, SERIES_COLORS } from "./palette";
@@ -30,8 +31,14 @@ export function BreakdownTable({
   onPick?: (key: string) => void;
 }) {
   const theme = useResolvedTheme();
+  const providers = useCachedProviders();
   const series = report.series[dimension];
-  const slots = colorSlots(series.map((s) => s.key));
+  const slots = colorSlots(
+    series.map((s) => s.key),
+    dimension === "provider"
+      ? { stable: true, orderedIds: providers?.map((p) => p.id) }
+      : undefined,
+  );
   const total = report.totals.costUsd;
   if (series.length === 0) {
     return (
@@ -62,7 +69,9 @@ export function BreakdownTable({
           return (
             <TableRow
               key={s.key}
-              className={pickable ? "cursor-pointer" : undefined}
+              className={
+                pickable ? "nara-focus-inset cursor-pointer hover:bg-[var(--hov)]" : undefined
+              }
               onClick={pickable ? () => onPick?.(s.key) : undefined}
               title={pickable ? `Show only ${s.label}` : undefined}
             >

@@ -1,5 +1,6 @@
 import type { UsageDimension, UsageReport } from "@codeden/contracts";
 import { useState } from "react";
+import { useCachedProviders } from "@/lib/queries";
 import { useResolvedTheme } from "@/stores/theme";
 import { longDay, money, shortDay, tokens } from "./format";
 import { colorSlots, OTHER_COLOR, SERIES_COLORS } from "./palette";
@@ -35,9 +36,15 @@ export function DailyChart({
   onDrill?: (target: DrillTarget) => void;
 }) {
   const theme = useResolvedTheme();
+  const providers = useCachedProviders();
   const [hoveredDay, setHoveredDay] = useState<string | null>(null);
   const series = report.series[dimension];
-  const slots = colorSlots(series.map((s) => s.key));
+  const slots = colorSlots(
+    series.map((s) => s.key),
+    dimension === "provider"
+      ? { stable: true, orderedIds: providers?.map((p) => p.id) }
+      : undefined,
+  );
   const colorOf = (key: string): string => {
     const slot = slots.get(key);
     return key === "__other" || slot === undefined
@@ -78,11 +85,11 @@ export function DailyChart({
                 const heightPct = Math.max((seg.value / maxTotal) * 100, 2);
                 const radiusClass =
                   entry.segments.length === 1
-                    ? "rounded-[3px]"
+                    ? "rounded-[var(--r-xs)]"
                     : idx === 0
-                      ? "rounded-t-[3px]"
+                      ? "rounded-t-[var(--r-xs)]"
                       : idx === entry.segments.length - 1
-                        ? "rounded-b-[2px]"
+                        ? "rounded-b-[var(--r-xs)]"
                         : "rounded-none";
                 return (
                   <button
@@ -93,7 +100,7 @@ export function DailyChart({
                     data-series={seg.key}
                     aria-label={`${longDay(entry.day)} · ${seg.label}: ${format(seg.value)}`}
                     title={`${longDay(entry.day)} · ${seg.label}: ${format(seg.value)}`}
-                    className={`block w-full border-0 p-0 transition-opacity hover:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--ring)] ${radiusClass} ${onDrill ? "cursor-pointer" : "cursor-default"}`}
+                    className={`nara-focus-inset block w-full border-0 p-0 transition-opacity hover:opacity-100 ${radiusClass} ${onDrill ? "cursor-pointer" : "cursor-default"}`}
                     style={{
                       blockSize: `${heightPct}%`,
                       background: seg.color,
