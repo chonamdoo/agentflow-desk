@@ -113,11 +113,15 @@ pub fn list_events_page_on_conn(
         let raw_payload: String = row.get(3)?;
         let mut payload = serde_json::from_str::<Value>(&raw_payload).unwrap_or_else(|_| json!({}));
         let event_type: String = row.get(2)?;
-        if matches!(event_type.as_str(), "project.created" | "project.updated")
-            && let Some(Value::String(slug)) = payload.pointer_mut("/project/slug")
-            && let std::borrow::Cow::Owned(alias) = af_desk_db_core::models::wire_slug(slug)
-        {
-            *slug = alias;
+        if matches!(event_type.as_str(), "project.created" | "project.updated") {
+            if let Some(Value::String(slug)) = payload.pointer_mut("/project/slug")
+                && let std::borrow::Cow::Owned(alias) = af_desk_db_core::models::wire_slug(slug)
+            {
+                *slug = alias;
+            }
+            if let Some(limits) = payload.pointer_mut("/project/factoryLimits") {
+                *limits = af_protocol::factory::filter_known_factory_limit_keys(limits);
+            }
         }
         Ok(EventRecord {
             seq: row.get(0)?,
@@ -635,5 +639,48 @@ impl BaseDb<'_> {
                 })
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_events_page_filters_legacy_factory_limit_keys() {
+        let conn = Connection::open_in_memory().expect("open in-memory db");
+        conn.execute_batch(
+            "CREATE TABLE events (
+                seq INTEGER PRIMARY KEY,
+                session_id TEXT,
+                type TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                ts TEXT NOT NULL
+            );",
+        )
+        .expect("create events table");
+        let payload = json!({
+            "project": {
+                "slug": "demo",
+                "factoryLimits": {
+                    "dailyBudgetUsd": 25.0,
+                    "maxConcurrent": 2,
+                    "watchTimeoutMin": 45,
+                    "autoMerge": true
+                }
+            }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO events (seq, session_id, type, payload, ts) VALUES (1, NULL, 'project.updated', ?1, '2026-12-27T00:00:00Z')",
+            [&payload],
+        )
+        .expect("insert event");
+        let events = list_events_page_on_conn(&conn, 0, 10, 10).expect("list events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].payload["project"]["factoryLimits"],
+            json!({ "dailyBudgetUsd": 25.0 })
+        );
     }
 }

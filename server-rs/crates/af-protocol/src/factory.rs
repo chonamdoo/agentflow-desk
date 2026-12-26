@@ -42,6 +42,41 @@ pub struct FactoryWorkerRefusal {
 
 pub const SPOT_CHECK_NOTE_MAX: usize = 4_000;
 
+pub const AUTO_MERGE_UNAVAILABLE_MESSAGE: &str = "Auto-merge is not available in this factory.";
+
+pub const KNOWN_FACTORY_LIMIT_KEYS: [&str; 15] = [
+    "maxConcurrentBuilds",
+    "maxOpenPrs",
+    "dailyBudgetUsd",
+    "itemBudgetUsd",
+    "consecutiveFailureLimit",
+    "maxReviewableLines",
+    "maxReviewableFiles",
+    "protectedPaths",
+    "trustedAuthors",
+    "intakeBatchLimit",
+    "ciGraceSeconds",
+    "mainCiWatchSeconds",
+    "autoMerge",
+    "specApproval",
+    "postMergeWatch",
+];
+
+pub fn filter_known_factory_limit_keys(raw: &serde_json::Value) -> serde_json::Value {
+    let Some(map) = raw.as_object() else {
+        return raw.clone();
+    };
+    serde_json::Value::Object(
+        map.iter()
+            .filter(|(key, value)| {
+                KNOWN_FACTORY_LIMIT_KEYS.contains(&key.as_str())
+                    && !(key.as_str() == "autoMerge" && value.as_bool() == Some(true))
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
+}
+
 pub fn is_spot_check_blank_char(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '\u{FEFF}' | '\u{180E}' | '\u{200B}' | '\u{2060}')
 }
@@ -303,6 +338,37 @@ mod tests {
                 serde_json::from_value::<FactoryStartThrottle>(wire).unwrap(),
                 throttle
             );
+        }
+    }
+
+    #[test]
+    fn filter_known_factory_limit_keys_strips_unknown_and_auto_merge_true() {
+        let filtered = filter_known_factory_limit_keys(&json!({
+            "dailyBudgetUsd": 25.0,
+            "maxConcurrentBuilds": 2,
+            "maxConcurrent": 9,
+            "watchTimeoutMin": 45,
+            "autoMerge": true
+        }));
+        assert_eq!(
+            filtered,
+            json!({
+                "dailyBudgetUsd": 25.0,
+                "maxConcurrentBuilds": 2
+            })
+        );
+        assert_eq!(
+            filter_known_factory_limit_keys(&json!({
+                "dailyBudgetUsd": 10.0,
+                "autoMerge": false
+            })),
+            json!({
+                "dailyBudgetUsd": 10.0,
+                "autoMerge": false
+            })
+        );
+        for non_object in [json!(null), json!("bad"), json!([1, 2])] {
+            assert_eq!(filter_known_factory_limit_keys(&non_object), non_object);
         }
     }
 }

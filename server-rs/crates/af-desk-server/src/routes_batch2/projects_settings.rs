@@ -351,13 +351,34 @@ pub async fn handle(
                     if let Some(resp) = validate_project_bool_fields(&body, ctx) {
                         return Some(resp);
                     }
-                    if let Some(reason) =
-                        crate::factory::refused_health_address(body.get("factoryLimits"))
-                    {
+                    if body.get("tuning").is_some() {
                         return Some(json_error_opts(
                             StatusCode::BAD_REQUEST,
                             "invalid_request",
-                            &reason,
+                            "Use PUT /api/projects/:id/autonomy to change factory tuning",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                    if body.get("limits").is_some() {
+                        return Some(json_error_opts(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            "Use factoryLimits on PATCH /api/projects/:id or limits on PUT /api/projects/:id/autonomy",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                    if let Err((status, code, msg)) =
+                        crate::factory::validate_factory_settings_write(
+                            body.get("factoryLimits"),
+                            None,
+                        )
+                    {
+                        return Some(json_error_opts(
+                            status,
+                            code,
+                            &msg,
                             ctx.csp_host,
                             ctx.skip_csp,
                         ));
