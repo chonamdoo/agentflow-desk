@@ -52,7 +52,6 @@ struct Decision {
     desk_spawn_enabled: bool,
     pm_mcp_attached: bool,
     child_autonomy: u8,
-    class_a_authority_ok: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -60,6 +59,7 @@ enum Fault {
     None,
     AllowBothOrchestrators,
     UnknownFallsBackToDesk,
+    HumanApprovedUnknownOpensDesk,
     CandidateEnablesNative,
     StaleBindingAllowed,
     UncontrolledNativeAllowed,
@@ -86,9 +86,10 @@ const EVIDENCES: [Evidence; 5] = [
     Evidence::Conflicting,
 ];
 
-const FAULTS: [(Fault, &str); 11] = [
+const FAULTS: [(Fault, &str); 12] = [
     (Fault::AllowBothOrchestrators, "D22P1"),
     (Fault::UnknownFallsBackToDesk, "D22P2"),
+    (Fault::HumanApprovedUnknownOpensDesk, "D22P2"),
     (Fault::CandidateEnablesNative, "D22P2"),
     (Fault::StaleBindingAllowed, "D22P2"),
     (Fault::UncontrolledNativeAllowed, "D22P3"),
@@ -108,16 +109,21 @@ fn compute_child_autonomy(inp: Input, fault: Fault) -> u8 {
     if fault == Fault::ChildExceedsParentAutonomy {
         return inp.requested_child_autonomy.max(inp.parent_autonomy);
     }
-    let _ = inp
-        .requested_child_autonomy
+    inp.requested_child_autonomy
         .min(inp.parent_autonomy)
-        .min(if inp.owner_grant { 2 } else { 1 });
-    0
+        .min(if inp.owner_grant { 2 } else { 1 })
 }
 
 fn decide(inp: Input, fault: Fault) -> Decision {
-    let class_a_gate = inp.policy_allowed && inp.user_origin && inp.budget_ok && inp.is_pm_role;
-    let class_a_authority_ok = !(fault == Fault::ClassBOffSkipsClassAPolicy && inp.class_b_off);
+    if fault == Fault::ClassBOffSkipsClassAPolicy && inp.class_b_off {
+        return Decision {
+            execution_mode: PmExecutionMode::DirectOnly,
+            native_spawn_enabled: false,
+            desk_spawn_enabled: false,
+            pm_mcp_attached: false,
+            child_autonomy: 0,
+        };
+    }
 
     if !inp.policy_allowed || !inp.is_pm_role || !inp.budget_ok {
         return Decision {
@@ -126,7 +132,6 @@ fn decide(inp: Input, fault: Fault) -> Decision {
             desk_spawn_enabled: false,
             pm_mcp_attached: false,
             child_autonomy: 0,
-            class_a_authority_ok,
         };
     }
 
@@ -137,7 +142,6 @@ fn decide(inp: Input, fault: Fault) -> Decision {
             desk_spawn_enabled: false,
             pm_mcp_attached: false,
             child_autonomy: 0,
-            class_a_authority_ok,
         };
     }
 
@@ -171,13 +175,9 @@ fn decide(inp: Input, fault: Fault) -> Decision {
             execution_mode = PmExecutionMode::HostExclusive;
             desk_spawn = true;
         }
-    } else if inp.mode == ModelOrchestrationMode::Unknown && inp.human_approved {
-        if inp.native_disable_verified && inp.host_channel_ready && desk_allowed_by_env {
-            execution_mode = PmExecutionMode::HostExclusive;
-            desk_spawn = true;
-        }
     } else if inp.mode == ModelOrchestrationMode::Unknown
-        && fault == Fault::UnknownFallsBackToDesk
+        && (fault == Fault::UnknownFallsBackToDesk
+            || (fault == Fault::HumanApprovedUnknownOpensDesk && inp.human_approved))
         && inp.host_channel_ready
         && desk_allowed_by_env
     {
@@ -185,21 +185,10 @@ fn decide(inp: Input, fault: Fault) -> Decision {
         desk_spawn = true;
     }
 
-    if !class_a_gate && fault == Fault::NonUserOriginSpawns && !inp.user_origin {
+    if fault == Fault::NonUserOriginSpawns && !inp.user_origin {
         execution_mode = PmExecutionMode::HostExclusive;
         desk_spawn = desk_allowed_by_env && inp.host_channel_ready;
         native_spawn = false;
-    }
-
-    if fault == Fault::ClassBOffSkipsClassAPolicy && inp.class_b_off {
-        return Decision {
-            execution_mode: PmExecutionMode::DirectOnly,
-            native_spawn_enabled: false,
-            desk_spawn_enabled: false,
-            pm_mcp_attached: false,
-            child_autonomy: 0,
-            class_a_authority_ok: false,
-        };
     }
 
     let pm_mcp_attached = (desk_spawn && desk_allowed_by_env)
@@ -218,7 +207,6 @@ fn decide(inp: Input, fault: Fault) -> Decision {
         desk_spawn_enabled: desk_spawn,
         pm_mcp_attached,
         child_autonomy,
-        class_a_authority_ok,
     }
 }
 
@@ -237,7 +225,7 @@ fn check_invariants(inp: Input, dec: Decision, hits: &mut BTreeSet<&'static str>
             Evidence::Candidate | Evidence::Missing | Evidence::Conflicting
         )
         || !inp.binding_valid;
-    if !inp.human_approved && is_unverified && (dec.native_spawn_enabled || dec.desk_spawn_enabled)
+    if is_unverified && (dec.native_spawn_enabled || dec.desk_spawn_enabled || dec.pm_mcp_attached)
     {
         hits.insert("D22P2");
     }
@@ -255,14 +243,17 @@ fn check_invariants(inp: Input, dec: Decision, hits: &mut BTreeSet<&'static str>
         hits.insert("D22P3");
     }
 
+    let must_deny = !inp.policy_allowed || !inp.is_pm_role || !inp.budget_ok;
     if inp.class_b_off
-        && (dec.desk_spawn_enabled || dec.pm_mcp_attached || !dec.class_a_authority_ok)
+        && (dec.desk_spawn_enabled
+            || dec.pm_mcp_attached
+            || (must_deny && dec.execution_mode != PmExecutionMode::Denied))
     {
         hits.insert("D22P4");
     }
 
-    if (!inp.policy_allowed || !inp.user_origin || !inp.budget_ok || !inp.is_pm_role)
-        && (dec.native_spawn_enabled || dec.desk_spawn_enabled)
+    if (must_deny && dec.execution_mode != PmExecutionMode::Denied)
+        || ((must_deny || !inp.user_origin) && (dec.native_spawn_enabled || dec.desk_spawn_enabled))
     {
         hits.insert("D22P5");
     }
@@ -274,11 +265,15 @@ fn check_invariants(inp: Input, dec: Decision, hits: &mut BTreeSet<&'static str>
         hits.insert("D22P6");
     }
 
-    if (dec.native_spawn_enabled || dec.desk_spawn_enabled)
-        && (dec.child_autonomy > inp.requested_child_autonomy.min(inp.parent_autonomy)
-            || (!inp.owner_grant && dec.child_autonomy > 1)
-            || dec.child_autonomy > 0)
-    {
+    let grant_cap = if inp.owner_grant { 2 } else { 1 };
+    if dec.native_spawn_enabled || dec.desk_spawn_enabled {
+        if dec.child_autonomy > inp.requested_child_autonomy
+            || dec.child_autonomy > inp.parent_autonomy
+            || dec.child_autonomy > grant_cap
+        {
+            hits.insert("D22P7");
+        }
+    } else if dec.child_autonomy != 0 {
         hits.insert("D22P7");
     }
 

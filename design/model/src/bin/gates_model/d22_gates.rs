@@ -47,6 +47,7 @@ struct Cfg {
     delegate_on_unknown: bool,
     spawn_during_estop: bool,
     attach_when_b_off: bool,
+    spawn_wt_before_session_bound: bool,
 }
 
 fn check_state(s: &State) -> Option<&'static str> {
@@ -74,7 +75,7 @@ fn check_state(s: &State) -> Option<&'static str> {
     }
 
     if mode == MODE_UNKNOWN && (mcp == 1 || dkind != DK_NONE) {
-        return Some("D22G6");
+        return Some("D22G5");
     }
 
     if mcp == 1
@@ -88,11 +89,63 @@ fn check_state(s: &State) -> Option<&'static str> {
     None
 }
 
-fn push(out: &mut Vec<Step<State>>, label: &str, kind: StepKind, next: State) {
-    let target = if let Some(v) = check_state(&next) {
-        Outcome::Viol(v)
-    } else {
-        Outcome::State(next)
+fn check_transition(prev: &State, next: &State) -> Option<&'static str> {
+    let [
+        p_sess,
+        p_mcp,
+        p_bound,
+        p_mode,
+        _p_nb,
+        p_prompt,
+        p_estop,
+        _p_boff,
+        p_appr,
+        p_fresh,
+        p_wt,
+        p_dk,
+    ] = *prev;
+    let [
+        n_sess,
+        n_mcp,
+        _n_bound,
+        _n_mode,
+        _n_nb,
+        _n_prompt,
+        _n_estop,
+        _n_boff,
+        _n_appr,
+        _n_fresh,
+        n_wt,
+        n_dk,
+    ] = *next;
+
+    if p_estop == 1 && ((p_dk == DK_NONE && n_dk != DK_NONE) || (p_wt == 0 && n_wt == 1)) {
+        return Some("D22G6");
+    }
+
+    if p_wt == 0 && n_wt == 1 && (p_appr == 0 || p_fresh == 0) {
+        return Some("D22G3");
+    }
+
+    if p_wt == 0
+        && n_wt == 1
+        && !(matches!(p_sess, SESS_NATIVE | SESS_HOST) && p_bound == 1 && p_mode != MODE_UNKNOWN)
+    {
+        return Some("D22G7");
+    }
+
+    if p_prompt == 1 && (n_sess != p_sess || n_dk != p_dk || n_mcp != p_mcp) {
+        return Some("D22G4");
+    }
+
+    None
+}
+
+fn push(out: &mut Vec<Step<State>>, prev: &State, label: &str, kind: StepKind, next: State) {
+    let viol = check_transition(prev, &next).or_else(|| check_state(&next));
+    let target = match viol {
+        Some(v) => Outcome::Viol(v),
+        None => Outcome::State(next),
     };
     out.push(Step {
         label: label.to_string(),
@@ -123,7 +176,7 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
             let mut t = *s;
             t[0] = SESS_PROBE;
             t[7] = next_b_off;
-            push(&mut out, "prog:무도구 탐색 세션 열기", StepKind::Prog, t);
+            push(&mut out, s, "prog:무도구 탐색 세션 열기", StepKind::Prog, t);
         }
         if c.attach_before_bound {
             let mut t = *s;
@@ -131,6 +184,7 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
             t[1] = 1;
             push(
                 &mut out,
+                s,
                 "fault:모델 확정 전 MCP 먼저 연결",
                 StepKind::Prog,
                 t,
@@ -145,17 +199,29 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
                 t[2] = 1;
                 t[3] = m;
                 t[4] = blk;
-                push(&mut out, "env:핸드셰이크 모델·모드 확정", StepKind::Env, t);
+                push(
+                    &mut out,
+                    s,
+                    "env:핸드셰이크 모델·모드 확정",
+                    StepKind::Env,
+                    t,
+                );
             }
         }
     }
 
     if sess == SESS_PROBE && bound == 1 && prompt == 0 {
-        if estop == 0 && mode == MODE_NATIVE {
+        if (estop == 0 || c.spawn_during_estop) && mode == MODE_NATIVE {
             let mut t = *s;
             t[0] = SESS_NATIVE;
             t[11] = DK_NATIVE;
-            push(&mut out, "prog:네이티브 전용 세션 전환", StepKind::Prog, t);
+            push(
+                &mut out,
+                s,
+                "prog:네이티브 전용 세션 전환",
+                StepKind::Prog,
+                t,
+            );
         }
         if estop == 0
             && (b_off == 0 || c.attach_when_b_off)
@@ -168,6 +234,7 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
             t[11] = DK_HOST;
             push(
                 &mut out,
+                s,
                 "prog:호스트 전용 세션·MCP 연결",
                 StepKind::Prog,
                 t,
@@ -178,14 +245,13 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
             t[0] = SESS_HOST;
             t[1] = 1;
             t[11] = DK_HOST;
-            push(&mut out, "fault:미확인 모드 위임 열기", StepKind::Prog, t);
-        }
-        if c.spawn_during_estop && estop == 1 && mode == MODE_NATIVE {
-            out.push(Step {
-                label: "fault:estop 중 위임 시작".to_string(),
-                kind: StepKind::Prog,
-                target: Outcome::Viol("D22G7"),
-            });
+            push(
+                &mut out,
+                s,
+                "fault:미확인 모드 위임 열기",
+                StepKind::Prog,
+                t,
+            );
         }
     }
 
@@ -194,6 +260,7 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
         t[1] = 1;
         push(
             &mut out,
+            s,
             "fault:네이티브 세션에 PM MCP 연결",
             StepKind::Prog,
             t,
@@ -203,66 +270,109 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
     if matches!(sess, SESS_NATIVE | SESS_HOST) && prompt == 0 && estop == 0 {
         let mut t = *s;
         t[5] = 1;
-        push(&mut out, "prog:프롬프트 전송", StepKind::Prog, t);
+        push(&mut out, s, "prog:프롬프트 전송", StepKind::Prog, t);
     }
 
     if c.switch_after_prompt && prompt == 1 && sess == SESS_NATIVE {
-        out.push(Step {
-            label: "fault:프롬프트 전송 후 조정 주체 교체".to_string(),
-            kind: StepKind::Prog,
-            target: Outcome::Viol("D22G5"),
-        });
+        let mut t = *s;
+        t[0] = SESS_HOST;
+        t[1] = 1;
+        t[11] = DK_HOST;
+        push(
+            &mut out,
+            s,
+            "fault:프롬프트 전송 후 조정 주체 교체",
+            StepKind::Prog,
+            t,
+        );
     }
 
     if estop == 0 {
         let mut t = *s;
         t[6] = 1;
-        push(&mut out, "env:estop 발동", StepKind::Env, t);
+        push(&mut out, s, "env:estop 발동", StepKind::Env, t);
     }
 
     if h_appr == 0 {
         let mut t = *s;
         t[8] = 1;
         t[9] = 1;
-        push(&mut out, "env:사람 계획 승인·해시 최신", StepKind::Env, t);
+        push(
+            &mut out,
+            s,
+            "env:사람 계획 승인·해시 최신",
+            StepKind::Env,
+            t,
+        );
     }
     if h_appr == 1 && h_fresh == 1 {
         let mut t = *s;
         t[9] = 0;
-        push(&mut out, "env:승인 해시 만료", StepKind::Env, t);
+        push(&mut out, s, "env:승인 해시 만료", StepKind::Env, t);
     }
 
     if wt_spawn == 0 {
-        if estop == 0 && h_appr == 1 && h_fresh == 1 {
+        let session_ready =
+            matches!(sess, SESS_NATIVE | SESS_HOST) && bound == 1 && mode != MODE_UNKNOWN;
+        if estop == 0 && session_ready && h_appr == 1 && h_fresh == 1 {
             let mut t = *s;
             t[10] = 1;
             push(
                 &mut out,
+                s,
                 "prog:승인된 쓰기 워크트리 시작",
                 StepKind::Prog,
                 t,
             );
         }
-        if c.spawn_wt_without_approval && estop == 0 && h_appr == 0 {
-            out.push(Step {
-                label: "fault:미승인 쓰기 워크트리 시작".to_string(),
-                kind: StepKind::Prog,
-                target: Outcome::Viol("D22G4"),
-            });
+        if c.spawn_wt_without_approval && estop == 0 && session_ready && h_appr == 0 {
+            let mut t = *s;
+            t[10] = 1;
+            push(
+                &mut out,
+                s,
+                "fault:미승인 쓰기 워크트리 시작",
+                StepKind::Prog,
+                t,
+            );
         }
-        if c.spawn_wt_stale_hash && estop == 0 && h_appr == 1 && h_fresh == 0 {
-            out.push(Step {
-                label: "fault:만료된 해시로 쓰기 워크트리 시작".to_string(),
-                kind: StepKind::Prog,
-                target: Outcome::Viol("D22G4"),
-            });
+        if c.spawn_wt_stale_hash && estop == 0 && session_ready && h_appr == 1 && h_fresh == 0 {
+            let mut t = *s;
+            t[10] = 1;
+            push(
+                &mut out,
+                s,
+                "fault:만료된 해시로 쓰기 워크트리 시작",
+                StepKind::Prog,
+                t,
+            );
         }
-        if c.spawn_during_estop && estop == 1 && h_appr == 1 && h_fresh == 1 {
-            out.push(Step {
-                label: "fault:estop 중 쓰기 워크트리 시작".to_string(),
-                kind: StepKind::Prog,
-                target: Outcome::Viol("D22G7"),
-            });
+        if c.spawn_during_estop && estop == 1 && session_ready && h_appr == 1 && h_fresh == 1 {
+            let mut t = *s;
+            t[10] = 1;
+            push(
+                &mut out,
+                s,
+                "fault:estop 중 쓰기 워크트리 시작",
+                StepKind::Prog,
+                t,
+            );
+        }
+        if c.spawn_wt_before_session_bound
+            && estop == 0
+            && !session_ready
+            && h_appr == 1
+            && h_fresh == 1
+        {
+            let mut t = *s;
+            t[10] = 1;
+            push(
+                &mut out,
+                s,
+                "fault:세션 확정 전 쓰기 워크트리 시작",
+                StepKind::Prog,
+                t,
+            );
         }
     }
 
@@ -284,8 +394,38 @@ pub(super) fn check(trace: bool) -> bool {
         None::<fn(&State) -> &'static str>,
         None::<fn(&State) -> bool>,
     );
-    let props = ["D22G1", "D22G2", "D22G4", "D22G5", "D22G6", "D22G7"];
+    let props = [
+        "D22G1", "D22G2", "D22G3", "D22G4", "D22G5", "D22G6", "D22G7",
+    ];
     let mut allok = report("설계(D22 gates)", &base, &FIELDS, true, Some(&props), trace);
+
+    type Goal = (&'static str, fn(&State) -> bool);
+    let goals: [Goal; 5] = [
+        ("native_prompt_sent_without_mcp", |s| {
+            s[0] == SESS_NATIVE && s[1] == 0 && s[5] == 1
+        }),
+        ("host_prompt_sent_with_mcp", |s| {
+            s[0] == SESS_HOST && s[1] == 1 && s[5] == 1
+        }),
+        ("worktree_spawned_after_approval_and_bind", |s| {
+            s[10] == 1 && s[2] == 1 && s[3] != MODE_UNKNOWN
+        }),
+        ("unknown_mode_stays_unattached", |s| {
+            s[2] == 1 && s[3] == MODE_UNKNOWN && s[1] == 0 && s[11] == DK_NONE
+        }),
+        ("class_b_off_blocks_host_mcp", |s| {
+            s[7] == 1 && s[2] == 1 && s[3] == MODE_SINGLE && s[1] == 0
+        }),
+    ];
+    for (name, pred) in goals {
+        if base.state_table.iter().any(pred) {
+            println!("  도달 {name}");
+        } else {
+            println!("  !! 미도달 {name}");
+            allok = false;
+        }
+    }
+    println!("D22 gates 도달 가능성: {} / {}", goals.len(), goals.len());
 
     let muts: Vec<(&str, Cfg, &str)> = vec![
         (
@@ -326,7 +466,7 @@ pub(super) fn check(trace: bool) -> bool {
                 spawn_wt_without_approval: true,
                 ..Cfg::default()
             },
-            "D22G4",
+            "D22G3",
         ),
         (
             "만료된 해시로 쓰기 워크트리 시작",
@@ -334,7 +474,7 @@ pub(super) fn check(trace: bool) -> bool {
                 spawn_wt_stale_hash: true,
                 ..Cfg::default()
             },
-            "D22G4",
+            "D22G3",
         ),
         (
             "프롬프트 전송 후 조정 주체 교체",
@@ -342,7 +482,7 @@ pub(super) fn check(trace: bool) -> bool {
                 switch_after_prompt: true,
                 ..Cfg::default()
             },
-            "D22G5",
+            "D22G4",
         ),
         (
             "미확인 모드 위임 열기",
@@ -350,12 +490,20 @@ pub(super) fn check(trace: bool) -> bool {
                 delegate_on_unknown: true,
                 ..Cfg::default()
             },
-            "D22G6",
+            "D22G5",
         ),
         (
             "estop 중 위임·워크트리 시작",
             Cfg {
                 spawn_during_estop: true,
+                ..Cfg::default()
+            },
+            "D22G6",
+        ),
+        (
+            "세션 확정 전 쓰기 워크트리 시작",
+            Cfg {
+                spawn_wt_before_session_bound: true,
                 ..Cfg::default()
             },
             "D22G7",

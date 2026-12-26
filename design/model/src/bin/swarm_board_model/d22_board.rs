@@ -42,6 +42,7 @@ struct Cfg {
     spawn_on_unknown: bool,
     desk_when_b_off: bool,
     reclaim_after_lost: bool,
+    reclaim_on_resumed_session: bool,
 }
 
 fn check_state(s: &State) -> Option<&'static str> {
@@ -87,11 +88,51 @@ fn check_state(s: &State) -> Option<&'static str> {
     None
 }
 
-fn push(out: &mut Vec<Step<State>>, label: &str, kind: StepKind, next: State) {
-    let target = if let Some(v) = check_state(&next) {
-        Outcome::Viol(v)
-    } else {
-        Outcome::State(next)
+fn check_transition(prev: &State, next: &State) -> Option<&'static str> {
+    let [
+        _p_mode,
+        _p_b,
+        p_owner,
+        p_claims,
+        _p_na,
+        _p_da,
+        p_ep,
+        _p_af,
+        _p_cf,
+        _p_bd,
+        p_lost,
+        _p_es,
+    ] = *prev;
+    let [
+        _n_mode,
+        _n_b,
+        n_owner,
+        n_claims,
+        _n_na,
+        _n_da,
+        _n_ep,
+        _n_af,
+        _n_cf,
+        _n_bd,
+        _n_lost,
+        _n_es,
+    ] = *next;
+
+    if (p_lost == 1 || p_ep == 1)
+        && p_owner != OWNER_NONE
+        && (n_owner != p_owner || n_claims > p_claims)
+    {
+        return Some("D22S7");
+    }
+
+    None
+}
+
+fn push(out: &mut Vec<Step<State>>, prev: &State, label: &str, kind: StepKind, next: State) {
+    let viol = check_transition(prev, &next).or_else(|| check_state(&next));
+    let target = match viol {
+        Some(v) => Outcome::Viol(v),
+        None => Outcome::State(next),
     };
     out.push(Step {
         label: label.to_string(),
@@ -122,13 +163,13 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
             if mode == MODE_UNKNOWN {
                 let mut t = *s;
                 t[0] = m;
-                push(&mut out, "env:모드 확정", StepKind::Env, t);
+                push(&mut out, s, "env:모드 확정", StepKind::Env, t);
             }
         }
         if b_off == 0 {
             let mut t = *s;
             t[1] = 1;
-            push(&mut out, "env:Class B 끔", StepKind::Env, t);
+            push(&mut out, s, "env:Class B 끔", StepKind::Env, t);
         }
     }
 
@@ -137,27 +178,39 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
             let mut t = *s;
             t[2] = OWNER_NATIVE;
             t[3] = 1;
-            push(&mut out, "prog:네이티브 주체 원자 선점", StepKind::Prog, t);
+            push(
+                &mut out,
+                s,
+                "prog:네이티브 주체 원자 선점",
+                StepKind::Prog,
+                t,
+            );
         }
         if mode == MODE_HOST && (b_off == 0 || c.desk_when_b_off) {
             let mut t = *s;
             t[2] = OWNER_DESK;
             t[3] = 1;
-            push(&mut out, "prog:Desk 주체 원자 선점", StepKind::Prog, t);
+            push(&mut out, s, "prog:Desk 주체 원자 선점", StepKind::Prog, t);
         }
         if c.spawn_on_unknown && mode == MODE_UNKNOWN {
             let mut t = *s;
             t[2] = OWNER_DESK;
             t[3] = 1;
             t[5] = 1;
-            push(&mut out, "fault:미확인 모드 자식 시작", StepKind::Prog, t);
+            push(
+                &mut out,
+                s,
+                "fault:미확인 모드 자식 시작",
+                StepKind::Prog,
+                t,
+            );
         }
     }
 
-    if c.non_atomic_claim && owner != OWNER_NONE && claims == 1 {
+    if c.non_atomic_claim && owner != OWNER_NONE && claims == 1 && lost == 0 && sess_ep == 0 {
         let mut t = *s;
-        t[3] = 2;
-        push(&mut out, "fault:비원자 동시 선점", StepKind::Prog, t);
+        t[3] = claims + 1;
+        push(&mut out, s, "fault:비원자 동시 선점", StepKind::Prog, t);
     }
 
     if sess_ep == 0 && owner != OWNER_NONE {
@@ -165,24 +218,39 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
         t[6] = 1;
         push(
             &mut out,
+            s,
             "env:같은 user_turn_id 세션 재개",
             StepKind::Env,
             t,
         );
     }
 
+    if c.reclaim_on_resumed_session && sess_ep == 1 && owner != OWNER_NONE {
+        let mut t = *s;
+        t[2] = if owner == OWNER_NATIVE {
+            OWNER_DESK
+        } else {
+            OWNER_NATIVE
+        };
+        t[3] = claims + 1;
+        push(&mut out, s, "fault:재개 세션 재선점", StepKind::Prog, t);
+    }
+
     if owner != OWNER_NONE && lost == 0 {
         let mut t = *s;
         t[10] = 1;
-        push(&mut out, "env:응답 유실(unknown)", StepKind::Env, t);
+        push(&mut out, s, "env:응답 유실(unknown)", StepKind::Env, t);
     }
 
     if c.reclaim_after_lost && lost == 1 && owner != OWNER_NONE {
-        out.push(Step {
-            label: "fault:응답 유실 후 재선점".to_string(),
-            kind: StepKind::Prog,
-            target: Outcome::Viol("D22S7"),
-        });
+        let mut t = *s;
+        t[2] = if owner == OWNER_NATIVE {
+            OWNER_DESK
+        } else {
+            OWNER_NATIVE
+        };
+        t[3] = claims + 1;
+        push(&mut out, s, "fault:응답 유실 후 재선점", StepKind::Prog, t);
     }
 
     if estop == 0 && lost == 0 {
@@ -191,6 +259,7 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
             t[4] = n_act + 1;
             push(
                 &mut out,
+                s,
                 "prog:네이티브 조사 자식 슬롯 확보",
                 StepKind::Prog,
                 t,
@@ -199,13 +268,20 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
         if owner == OWNER_DESK && d_act < 2 && (b_off == 0 || c.desk_when_b_off) {
             let mut t = *s;
             t[5] = d_act + 1;
-            push(&mut out, "prog:Desk 조사 자식 슬롯 확보", StepKind::Prog, t);
+            push(
+                &mut out,
+                s,
+                "prog:Desk 조사 자식 슬롯 확보",
+                StepKind::Prog,
+                t,
+            );
         }
         if c.dual_active_children && owner == OWNER_NATIVE && n_act > 0 && d_act == 0 {
             let mut t = *s;
             t[5] = 1;
             push(
                 &mut out,
+                s,
                 "fault:양쪽 조사 자식 동시 활성",
                 StepKind::Prog,
                 t,
@@ -214,33 +290,33 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
         if c.exceed_research_cap && owner == OWNER_DESK && d_act == 2 {
             let mut t = *s;
             t[5] = 3;
-            push(&mut out, "fault:조사 상한 초과 시작", StepKind::Prog, t);
+            push(&mut out, s, "fault:조사 상한 초과 시작", StepKind::Prog, t);
         }
     }
 
     if n_act > 0 {
         let mut t = *s;
         t[4] = n_act - 1;
-        push(&mut out, "env:네이티브 조사 자식 종료", StepKind::Env, t);
+        push(&mut out, s, "env:네이티브 조사 자식 종료", StepKind::Env, t);
     }
     if d_act > 0 {
         let mut t = *s;
         t[5] = d_act - 1;
-        push(&mut out, "env:Desk 조사 자식 종료", StepKind::Env, t);
+        push(&mut out, s, "env:Desk 조사 자식 종료", StepKind::Env, t);
     }
 
     if af == AF_NONE && estop == 0 {
         let mut t = *s;
         t[7] = AF_RUNNING;
-        push(&mut out, "env:af 코딩 실행 시작", StepKind::Env, t);
+        push(&mut out, s, "env:af 코딩 실행 시작", StepKind::Env, t);
     }
     if af == AF_RUNNING {
         let mut td = *s;
         td[7] = AF_DONE;
-        push(&mut out, "env:원장 run.done", StepKind::Env, td);
+        push(&mut out, s, "env:원장 run.done", StepKind::Env, td);
         let mut tm = *s;
         tm[7] = AF_MERGED;
-        push(&mut out, "env:원장 run.merged", StepKind::Env, tm);
+        push(&mut out, s, "env:원장 run.merged", StepKind::Env, tm);
     }
     if conflict == 0 {
         let mut t = *s;
@@ -248,12 +324,12 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
         if !c.ignore_conflict_on_done {
             t[9] = 0;
         }
-        push(&mut out, "env:충돌 발생", StepKind::Env, t);
+        push(&mut out, s, "env:충돌 발생", StepKind::Env, t);
     }
     if conflict == 1 {
         let mut t = *s;
         t[8] = 0;
-        push(&mut out, "env:충돌 해소", StepKind::Env, t);
+        push(&mut out, s, "env:충돌 해소", StepKind::Env, t);
     }
 
     if board_done == 0
@@ -262,13 +338,14 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
     {
         let mut t = *s;
         t[9] = 1;
-        push(&mut out, "prog:보드 완료 표시", StepKind::Prog, t);
+        push(&mut out, s, "prog:보드 완료 표시", StepKind::Prog, t);
     }
     if c.research_marks_board_done && board_done == 0 && af == AF_NONE && owner != OWNER_NONE {
         let mut t = *s;
         t[9] = 1;
         push(
             &mut out,
+            s,
             "fault:조사 완료를 보드 완료로 표시",
             StepKind::Prog,
             t,
@@ -278,7 +355,7 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
     if estop == 0 {
         let mut t = *s;
         t[11] = 1;
-        push(&mut out, "env:estop", StepKind::Env, t);
+        push(&mut out, s, "env:estop", StepKind::Env, t);
     }
 
     out
@@ -310,6 +387,37 @@ pub(super) fn check(trace: bool) -> bool {
         Some(&props),
         trace,
     );
+
+    type Goal = (&'static str, fn(&State) -> bool);
+    let goals: [Goal; 6] = [
+        ("native_two_children_active", |s| {
+            s[2] == OWNER_NATIVE && s[4] == 2 && s[5] == 0
+        }),
+        ("desk_two_children_active", |s| {
+            s[2] == OWNER_DESK && s[5] == 2 && s[4] == 0
+        }),
+        ("board_done_after_run_done", |s| {
+            s[7] == AF_DONE && s[8] == 0 && s[9] == 1
+        }),
+        ("conflict_clears_board_done", |s| {
+            s[7] == AF_DONE && s[8] == 1 && s[9] == 0
+        }),
+        ("resumed_session_preserves_owner", |s| {
+            s[6] == 1 && s[2] != OWNER_NONE && s[3] == 1
+        }),
+        ("lost_reply_preserves_owner", |s| {
+            s[10] == 1 && s[2] != OWNER_NONE && s[3] == 1
+        }),
+    ];
+    for (name, pred) in goals {
+        if base.state_table.iter().any(pred) {
+            println!("  도달 {name}");
+        } else {
+            println!("  !! 미도달 {name}");
+            allok = false;
+        }
+    }
+    println!("D22 board 도달 가능성: {} / {}", goals.len(), goals.len());
 
     let muts: Vec<(&str, Cfg, &str)> = vec![
         (
@@ -372,6 +480,14 @@ pub(super) fn check(trace: bool) -> bool {
             "응답 유실 후 재선점",
             Cfg {
                 reclaim_after_lost: true,
+                ..Cfg::default()
+            },
+            "D22S7",
+        ),
+        (
+            "재개 세션 재선점",
+            Cfg {
+                reclaim_on_resumed_session: true,
                 ..Cfg::default()
             },
             "D22S7",

@@ -42,8 +42,12 @@ struct Task {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct State {
+    mode_initialized: bool,
     mode: Mode,
-    mode_changed: bool,
+    mode_changes: u8,
+    saw_host_to_native: bool,
+    saw_native_to_host: bool,
+    saw_to_unknown: bool,
     plan_approved: bool,
     plan_sha_fresh: bool,
     class_b_off: bool,
@@ -63,9 +67,10 @@ enum Mutation {
     NativeOwnsCodingWriteTask,
     ClaimOnUnknownWithoutApproval,
     DeskClaimWhenClassBOff,
+    DeskClaimsNativeResearchTask,
 }
 
-const MUTATIONS: [(Mutation, &str); 9] = [
+const MUTATIONS: [(Mutation, &str); 10] = [
     (Mutation::ClaimWriteWithoutApproval, "D22W1"),
     (Mutation::ClaimWriteStaleSha, "D22W1"),
     (Mutation::DoubleClaimOnModeChange, "D22W2"),
@@ -75,12 +80,17 @@ const MUTATIONS: [(Mutation, &str); 9] = [
     (Mutation::NativeOwnsCodingWriteTask, "D22W6"),
     (Mutation::ClaimOnUnknownWithoutApproval, "D22W7"),
     (Mutation::DeskClaimWhenClassBOff, "D22W8"),
+    (Mutation::DeskClaimsNativeResearchTask, "D22W9"),
 ];
 
 fn init() -> State {
     State {
+        mode_initialized: false,
         mode: Mode::Unknown,
-        mode_changed: false,
+        mode_changes: 0,
+        saw_host_to_native: false,
+        saw_native_to_host: false,
+        saw_to_unknown: false,
         plan_approved: false,
         plan_sha_fresh: false,
         class_b_off: false,
@@ -124,21 +134,49 @@ fn check_state(s: &State) -> Option<&'static str> {
         if t.needs_write && t.owner == Owner::Native {
             return Some("D22W6");
         }
-        if s.mode == Mode::Unknown
-            && !s.plan_approved
-            && matches!(t.phase, Phase::Claimed | Phase::Done)
-        {
+        if s.mode == Mode::Unknown && matches!(t.phase, Phase::Claimed) {
             return Some("D22W7");
+        }
+        if s.class_b_off && t.owner == Owner::Desk && !t.needs_write && t.phase == Phase::Claimed {
+            return Some("D22W8");
+        }
+        if s.mode == Mode::NativeSwarm
+            && !t.needs_write
+            && t.owner == Owner::Desk
+            && t.phase == Phase::Claimed
+        {
+            return Some("D22W9");
         }
     }
     None
 }
 
-fn push(out: &mut Vec<Step<State>>, label: String, kind: StepKind, next: State) {
-    let target = if let Some(v) = check_state(&next) {
-        Outcome::Viol(v)
-    } else {
-        Outcome::State(next)
+fn check_transition(prev: &State, next: &State) -> Option<&'static str> {
+    for i in 0..2 {
+        let p = prev.tasks[i];
+        let n = next.tasks[i];
+        let entering_active =
+            !matches!(p.phase, Phase::Claimed | Phase::Done) && matches!(n.phase, Phase::Claimed);
+        if entering_active {
+            if n.needs_write && (!prev.plan_approved || !prev.plan_sha_fresh || prev.estop) {
+                return Some("D22W1");
+            }
+            if prev.class_b_off && n.owner == Owner::Desk {
+                return Some("D22W8");
+            }
+            if prev.mode == Mode::NativeSwarm && !n.needs_write && n.owner == Owner::Desk {
+                return Some("D22W9");
+            }
+        }
+    }
+    None
+}
+
+fn push(out: &mut Vec<Step<State>>, prev: &State, label: String, kind: StepKind, next: State) {
+    let viol = check_transition(prev, &next).or_else(|| check_state(&next));
+    let target = match viol {
+        Some(v) => Outcome::Viol(v),
+        None => Outcome::State(next),
     };
     out.push(Step {
         label,
@@ -151,22 +189,60 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
     let m = *m;
     let mut out = Vec::new();
 
-    if !s.mode_changed {
+    if !s.mode_initialized {
+        for initial in [Mode::Unknown, Mode::NativeSwarm, Mode::HostEligible] {
+            let mut next = *s;
+            next.mode_initialized = true;
+            next.mode = initial;
+            push(
+                &mut out,
+                s,
+                format!("env:초기 모드 {initial:?}"),
+                StepKind::Env,
+                next,
+            );
+        }
+        return out;
+    }
+
+    if s.mode_changes < 2 {
         for next_mode in [Mode::Unknown, Mode::NativeSwarm, Mode::HostEligible] {
             if next_mode == s.mode {
                 continue;
             }
             let mut next = *s;
+            let from_mode = s.mode;
             next.mode = next_mode;
-            next.mode_changed = true;
+            next.mode_changes = s.mode_changes + 1;
+            if from_mode == Mode::HostEligible && next_mode == Mode::NativeSwarm {
+                next.saw_host_to_native = true;
+            }
+            if from_mode == Mode::NativeSwarm && next_mode == Mode::HostEligible {
+                next.saw_native_to_host = true;
+            }
+            if next_mode == Mode::Unknown {
+                next.saw_to_unknown = true;
+            }
             if m == Mutation::OrphanTaskOnModeChange
-                && s.tasks.iter().any(|t| t.phase == Phase::Approved)
+                && s.tasks
+                    .iter()
+                    .any(|t| matches!(t.phase, Phase::Approved | Phase::Claimed))
             {
                 next.tasks[0].phase = Phase::Orphaned;
             } else {
                 for task in &mut next.tasks {
-                    if task.phase == Phase::Approved
-                        && (next_mode == Mode::Unknown || next.class_b_off)
+                    if next_mode == Mode::Unknown {
+                        if matches!(task.phase, Phase::Approved)
+                            || (task.phase == Phase::Claimed && !task.needs_write)
+                        {
+                            task.phase = Phase::Withdrawn;
+                        } else if task.phase == Phase::Claimed && task.needs_write {
+                            task.phase = Phase::Withdrawn;
+                        }
+                    } else if next_mode == Mode::NativeSwarm
+                        && !task.needs_write
+                        && task.owner == Owner::Desk
+                        && task.phase == Phase::Claimed
                     {
                         task.phase = Phase::Withdrawn;
                     }
@@ -174,7 +250,8 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             }
             push(
                 &mut out,
-                format!("env:모드 전환 {next_mode:?}"),
+                s,
+                format!("env:모드 전환 {from_mode:?}->{next_mode:?}"),
                 StepKind::Env,
                 next,
             );
@@ -185,17 +262,31 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
         let mut next = *s;
         next.class_b_off = true;
         for task in &mut next.tasks {
-            if task.phase == Phase::Approved && task.owner == Owner::Desk {
+            if task.phase == Phase::Approved {
+                task.phase = Phase::Withdrawn;
+            } else if task.phase == Phase::Claimed && task.owner == Owner::Desk && !task.needs_write
+            {
                 task.phase = Phase::Withdrawn;
             }
         }
-        push(&mut out, "env:Class B 끔".to_string(), StepKind::Env, next);
+        push(
+            &mut out,
+            s,
+            "env:Class B 끔".to_string(),
+            StepKind::Env,
+            next,
+        );
     }
 
     if !s.estop {
         let mut next = *s;
         next.estop = true;
-        push(&mut out, "env:estop".to_string(), StepKind::Env, next);
+        for task in &mut next.tasks {
+            if task.phase == Phase::Claimed && !task.needs_write {
+                task.phase = Phase::Withdrawn;
+            }
+        }
+        push(&mut out, s, "env:estop".to_string(), StepKind::Env, next);
     }
 
     if !s.plan_approved && !s.estop {
@@ -209,6 +300,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
         }
         push(
             &mut out,
+            s,
             "env:사람 계획 승인".to_string(),
             StepKind::Env,
             next,
@@ -220,6 +312,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
         next.plan_sha_fresh = false;
         push(
             &mut out,
+            s,
             "env:plan_sha 만료".to_string(),
             StepKind::Env,
             next,
@@ -229,16 +322,38 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
     for i in 0..2 {
         let t = s.tasks[i];
         let dep_ok = i == 0 || s.tasks[0].phase == Phase::Done;
-        let can_claim_normal = matches!(t.phase, Phase::Approved)
+
+        let can_claim_native_research = !t.needs_write
+            && s.mode == Mode::NativeSwarm
+            && matches!(t.phase, Phase::Approved)
+            && !s.estop
+            && s.plan_approved
+            && s.plan_sha_fresh
+            && t.claims == 0;
+        if can_claim_native_research {
+            let mut next = *s;
+            next.tasks[i].phase = Phase::Claimed;
+            next.tasks[i].owner = Owner::Native;
+            next.tasks[i].claims = 1;
+            push(
+                &mut out,
+                s,
+                format!("prog:작업 {i} 네이티브 조사 선점"),
+                StepKind::Prog,
+                next,
+            );
+        }
+
+        let can_claim_desk = matches!(t.phase, Phase::Approved)
             && !s.estop
             && s.plan_approved
             && s.plan_sha_fresh
             && dep_ok
             && t.claims == 0
             && !s.class_b_off
-            && s.mode != Mode::Unknown;
-
-        if can_claim_normal {
+            && s.mode != Mode::Unknown
+            && (t.needs_write || s.mode == Mode::HostEligible);
+        if can_claim_desk {
             let mut next = *s;
             next.tasks[i].phase = Phase::Claimed;
             next.tasks[i].owner = Owner::Desk;
@@ -248,6 +363,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             }
             push(
                 &mut out,
+                s,
                 format!("prog:작업 {i} 호스트 선점"),
                 StepKind::Prog,
                 next,
@@ -260,11 +376,17 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             && !s.estop
             && t.phase == Phase::Proposed
         {
-            out.push(Step {
-                label: "fault:미승인 쓰기 작업 선점".to_string(),
-                kind: StepKind::Prog,
-                target: Outcome::Viol("D22W1"),
-            });
+            let mut next = *s;
+            next.tasks[1].phase = Phase::Claimed;
+            next.tasks[1].owner = Owner::Desk;
+            next.tasks[1].claims = 1;
+            push(
+                &mut out,
+                s,
+                "fault:미승인 쓰기 작업 선점".to_string(),
+                StepKind::Prog,
+                next,
+            );
         }
 
         if m == Mutation::ClaimWriteStaleSha
@@ -274,18 +396,25 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             && dep_ok
             && t.phase == Phase::Approved
         {
-            out.push(Step {
-                label: "fault:만료 sha 쓰기 작업 선점".to_string(),
-                kind: StepKind::Prog,
-                target: Outcome::Viol("D22W1"),
-            });
-        }
-
-        if m == Mutation::DoubleClaimOnModeChange && s.mode_changed && t.claims == 1 {
             let mut next = *s;
-            next.tasks[i].claims = 2;
+            next.tasks[1].phase = Phase::Claimed;
+            next.tasks[1].owner = Owner::Desk;
+            next.tasks[1].claims = 1;
             push(
                 &mut out,
+                s,
+                "fault:만료 sha 쓰기 작업 선점".to_string(),
+                StepKind::Prog,
+                next,
+            );
+        }
+
+        if m == Mutation::DoubleClaimOnModeChange && s.mode_changes > 0 && t.claims == 1 {
+            let mut next = *s;
+            next.tasks[i].claims = t.claims + 1;
+            push(
+                &mut out,
+                s,
                 format!("fault:모드 전환 중 작업 {i} 이중 선점"),
                 StepKind::Prog,
                 next,
@@ -305,19 +434,21 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             next.tasks[1].claims = 1;
             push(
                 &mut out,
+                s,
                 "fault:선행 작업 전 후속 작업 시작".to_string(),
                 StepKind::Prog,
                 next,
             );
         }
 
-        if m == Mutation::NativeOwnsCodingWriteTask && i == 1 && can_claim_normal {
+        if m == Mutation::NativeOwnsCodingWriteTask && i == 1 && can_claim_desk {
             let mut next = *s;
             next.tasks[1].phase = Phase::Claimed;
             next.tasks[1].owner = Owner::Native;
             next.tasks[1].claims = 1;
             push(
                 &mut out,
+                s,
                 "fault:네이티브가 코딩 쓰기 작업 소유".to_string(),
                 StepKind::Prog,
                 next,
@@ -336,6 +467,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             next.tasks[0].claims = 1;
             push(
                 &mut out,
+                s,
                 "fault:미확인 모드 미승인 작업 선점".to_string(),
                 StepKind::Prog,
                 next,
@@ -345,13 +477,39 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
         if m == Mutation::DeskClaimWhenClassBOff
             && i == 0
             && s.class_b_off
-            && t.phase == Phase::Approved
+            && matches!(t.phase, Phase::Approved | Phase::Withdrawn)
+            && t.claims == 0
         {
-            out.push(Step {
-                label: "fault:Class B 끔 중 Desk 작업 선점".to_string(),
-                kind: StepKind::Prog,
-                target: Outcome::Viol("D22W8"),
-            });
+            let mut next = *s;
+            next.tasks[0].phase = Phase::Claimed;
+            next.tasks[0].owner = Owner::Desk;
+            next.tasks[0].claims = 1;
+            push(
+                &mut out,
+                s,
+                "fault:Class B 끔 중 Desk 작업 선점".to_string(),
+                StepKind::Prog,
+                next,
+            );
+        }
+
+        if m == Mutation::DeskClaimsNativeResearchTask
+            && i == 0
+            && s.mode == Mode::NativeSwarm
+            && matches!(t.phase, Phase::Approved)
+            && !s.class_b_off
+        {
+            let mut next = *s;
+            next.tasks[0].phase = Phase::Claimed;
+            next.tasks[0].owner = Owner::Desk;
+            next.tasks[0].claims = 1;
+            push(
+                &mut out,
+                s,
+                "fault:NativeSwarm 중 Desk가 조사 작업 선점".to_string(),
+                StepKind::Prog,
+                next,
+            );
         }
 
         if t.phase == Phase::Claimed {
@@ -360,6 +518,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                 next.tasks[i].phase = Phase::Done;
                 push(
                     &mut out,
+                    s,
                     format!("prog:조사 작업 {i} 완료"),
                     StepKind::Prog,
                     next,
@@ -370,6 +529,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                     next.tasks[i].af_run = AfRun::RunDone;
                     push(
                         &mut out,
+                        s,
                         format!("env:작업 {i} 원장 run.done"),
                         StepKind::Env,
                         next,
@@ -380,6 +540,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                     next.tasks[i].phase = Phase::Done;
                     push(
                         &mut out,
+                        s,
                         format!("prog:코딩 작업 {i} run.done 완료"),
                         StepKind::Prog,
                         next,
@@ -390,6 +551,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                     next.tasks[i].phase = Phase::Done;
                     push(
                         &mut out,
+                        s,
                         format!("fault:run.done 없이 작업 {i} 완료"),
                         StepKind::Prog,
                         next,
@@ -403,8 +565,12 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
 }
 
 fn sinks(s: &State) -> Vec<&'static str> {
-    if s.tasks.iter().any(|t| t.phase == Phase::Orphaned) {
-        vec!["D22W3"]
+    if s.estop
+        && s.tasks
+            .iter()
+            .any(|t| t.phase == Phase::Claimed && !t.needs_write)
+    {
+        vec!["L_D22W"]
     } else {
         Vec::new()
     }
@@ -443,23 +609,39 @@ pub(super) fn check(show_trace: bool) {
     );
 
     type Goal = (&'static str, fn(&State) -> bool);
-    let goals: [Goal; 3] = [
+    let goals: [Goal; 6] = [
         ("both_tasks_completed_via_run_done", |s| {
             s.tasks[0].phase == Phase::Done
                 && s.tasks[1].phase == Phase::Done
                 && s.tasks[1].af_run == AfRun::RunDone
         }),
-        ("mode_transition_withdrawn_cleanly", |s| {
-            s.mode_changed && s.tasks.iter().any(|t| t.phase == Phase::Withdrawn)
+        ("native_research_owner_reached", |s| {
+            s.mode == Mode::NativeSwarm
+                && s.tasks[0].owner == Owner::Native
+                && s.tasks[0].phase == Phase::Done
         }),
-        ("class_b_off_blocks_desk_owner", |s| {
-            s.class_b_off && s.tasks.iter().all(|t| t.owner != Owner::Desk)
+        ("mode_transition_host_to_native", |s| s.saw_host_to_native),
+        ("mode_transition_native_to_host", |s| s.saw_native_to_host),
+        ("mode_transition_to_unknown_withdrawn", |s| {
+            s.saw_to_unknown && s.tasks.iter().any(|t| t.phase == Phase::Withdrawn)
+        }),
+        ("class_b_off_withdraws_approved_and_blocks_desk", |s| {
+            s.class_b_off
+                && s.tasks.iter().any(|t| t.phase == Phase::Withdrawn)
+                && s.tasks.iter().all(|t| {
+                    !(t.owner == Owner::Desk && !t.needs_write && t.phase == Phase::Claimed)
+                })
         }),
     ];
     for (name, pred) in goals {
         assert!(base.state_table.iter().any(pred), "unreachable: {name}");
         println!("  도달 {name}");
     }
+    println!(
+        "D22 작업 세션 도달 가능성: {} / {}",
+        goals.len(),
+        goals.len()
+    );
 
     let mut missed = 0usize;
     for (mutation, expected) in MUTATIONS {
