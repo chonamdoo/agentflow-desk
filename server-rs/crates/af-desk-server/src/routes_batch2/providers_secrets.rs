@@ -4893,6 +4893,7 @@ fn build_login_command_payload(
 fn build_login_spec_from_payload(
     provider: SupportedProvider,
     payload: &Value,
+    data_dir: &Path,
     rebind: bool,
     actor: &str,
 ) -> Option<crate::provider_login_sessions::ProviderLoginSpec> {
@@ -4923,10 +4924,16 @@ fn build_login_spec_from_payload(
                 .collect()
         })
         .unwrap_or_default();
-    let cwd = payload
+    let mut cwd = payload
         .get("cwd")
         .and_then(Value::as_str)
         .map(PathBuf::from)?;
+    if !cwd.is_dir() {
+        let fallback_home = resolve_user_home_dir(data_dir);
+        if fallback_home.is_dir() {
+            cwd = fallback_home;
+        }
+    }
     let interaction = if actor.starts_with("ssh_attach:") {
         af_protocol::provider_login::ProviderLoginInteraction::HostTerminal
     } else {
@@ -5053,6 +5060,17 @@ async fn handle_provider_login_session(
                         .status_and_code();
                 return json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp);
             }
+            if account_opt
+                .as_ref()
+                .and_then(|acc| acc.get("profileIsolation").and_then(Value::as_str))
+                == Some("isolated_dir")
+                && !provider.account_capabilities().isolated_multi_profile
+            {
+                let (status, code, msg) =
+                    crate::provider_login_sessions::ProviderLoginError::Unsupported
+                        .status_and_code();
+                return json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp);
+            }
             let validated_profile_dir = if let Some(ref acc) = account_opt {
                 match ensure_isolated_profile_dir(ctx.data_dir, acc) {
                     Ok(dir) => dir,
@@ -5075,6 +5093,7 @@ async fn handle_provider_login_session(
             let Some(spec) = build_login_spec_from_payload(
                 provider,
                 &payload,
+                ctx.data_dir,
                 rebind.unwrap_or(false),
                 ctx.actor,
             ) else {
@@ -6902,12 +6921,13 @@ exit 1
             crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
         let ingress = crate::auth::IngressMode::Local;
 
-        let call = |actor: &'static str, body: &'static [u8], account_id: &'static str| {
+        let call = |actor: &'static str, body: &[u8], account_id: &'static str| {
             let db = std::sync::Arc::clone(&db);
             let state = std::sync::Arc::clone(&state);
             let dir = dir.clone();
             let host_state = &host_state;
             let ingress = &ingress;
+            let body = body.to_vec();
             async move {
                 let ctx = crate::routes_batch2::Batch2Context {
                     db: &db,
@@ -6933,7 +6953,7 @@ exit 1
                     skip_csp: true,
                     raw_query: None,
                     content_type: Some("application/json"),
-                    body,
+                    body: &body,
                 };
                 let path = format!("/provider-accounts/{account_id}/login-command");
                 super::handle(&http::Method::POST, &path, &ctx)
@@ -7031,12 +7051,7 @@ exit 1
             "attemptId": attempt_id,
         }))
         .expect("encode");
-        let status_hit = call(
-            "desktop_owner:local-human",
-            Box::leak(status_hit_body.into_boxed_slice()),
-            legacy_alias,
-        )
-        .await;
+        let status_hit = call("desktop_owner:local-human", &status_hit_body, legacy_alias).await;
         assert_eq!(status_hit.status(), http::StatusCode::OK);
 
         let cancel_hit_body = serde_json::to_vec(&serde_json::json!({
@@ -7044,12 +7059,7 @@ exit 1
             "attemptId": attempt_id,
         }))
         .expect("encode");
-        let cancel_hit = call(
-            "desktop_owner:local-human",
-            Box::leak(cancel_hit_body.into_boxed_slice()),
-            legacy_alias,
-        )
-        .await;
+        let cancel_hit = call("desktop_owner:local-human", &cancel_hit_body, legacy_alias).await;
         assert_eq!(cancel_hit.status(), http::StatusCode::OK);
 
         let status_resp = call(
@@ -7102,6 +7112,24 @@ exit 1
             .max(0) as u64;
         assert_eq!(gen_reader(), Some(bumped));
         assert!(bumped > initial_gen);
+
+        let missing_cwd = dir.join("does-not-exist-profile-home");
+        let fallback_payload = serde_json::json!({
+            "argv": ["cli", "login"],
+            "env": {},
+            "cwd": missing_cwd.display().to_string(),
+            "profileDir": missing_cwd.display().to_string(),
+        });
+        let spec = super::build_login_spec_from_payload(
+            crate::providers::SupportedProvider::ALL[0],
+            &fallback_payload,
+            &dir,
+            false,
+            "desktop_owner:local-human",
+        )
+        .expect("login spec");
+        assert_eq!(spec.cwd, super::resolve_user_home_dir(&dir));
+        assert_ne!(spec.cwd, missing_cwd);
 
         let _ = db.close();
         let _ = std::fs::remove_dir_all(&dir);

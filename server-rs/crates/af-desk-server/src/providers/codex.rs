@@ -351,7 +351,10 @@ impl ProviderAdapter for CodexAdapter {
                 identity_source: crate::account_auth_runtime::AccountIdentitySource::None,
                 identity_subject: None,
                 identity_org: None,
-                failure_class: None,
+                failure_class: snap
+                    .failure_class
+                    .as_deref()
+                    .and_then(crate::account_auth_runtime::AccountFailureClass::parse),
                 error_message: snap.error_message.clone(),
                 snapshot: Some(snap),
             };
@@ -369,7 +372,10 @@ impl ProviderAdapter for CodexAdapter {
                 identity_source: crate::account_auth_runtime::AccountIdentitySource::None,
                 identity_subject: None,
                 identity_org: None,
-                failure_class: None,
+                failure_class: snap
+                    .failure_class
+                    .as_deref()
+                    .and_then(crate::account_auth_runtime::AccountFailureClass::parse),
                 error_message: snap.error_message.clone(),
                 snapshot: Some(snap),
             };
@@ -420,7 +426,10 @@ impl ProviderAdapter for CodexAdapter {
             identity_source,
             identity_subject: snap.identity_subject.clone(),
             identity_org: snap.identity_org.clone(),
-            failure_class: None,
+            failure_class: snap
+                .failure_class
+                .as_deref()
+                .and_then(crate::account_auth_runtime::AccountFailureClass::parse),
             error_message: snap.error_message.clone(),
             snapshot: Some(snap),
         }

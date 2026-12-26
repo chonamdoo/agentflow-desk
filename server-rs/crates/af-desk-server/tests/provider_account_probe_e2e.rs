@@ -509,6 +509,20 @@ exit 1
     assert_eq!(st_ollama_start, StatusCode::CONFLICT, "{ollama_start_body}");
     assert_eq!(ollama_start_body["error"]["code"], "login_unsupported");
 
+    let (st_agy_iso_start, agy_iso_start_body) = http_req(
+        port_2,
+        Method::POST,
+        "/api/provider-accounts/acc-agy/login-command",
+        Some(json!({ "action": "start", "requestId": "req-agy-iso-1" })),
+    )
+    .await;
+    assert_eq!(
+        st_agy_iso_start,
+        StatusCode::CONFLICT,
+        "{agy_iso_start_body}"
+    );
+    assert_eq!(agy_iso_start_body["error"]["code"], "login_unsupported");
+
     let (st_prov, prov_body) = http_req(port_2, Method::GET, "/api/providers", None).await;
     assert_eq!(st_prov, StatusCode::OK);
     let providers = prov_body["providers"].as_array().expect("providers array");

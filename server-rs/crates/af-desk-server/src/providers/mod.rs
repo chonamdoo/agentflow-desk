@@ -3415,6 +3415,15 @@ pub(crate) mod tests {
             payload["env"]["NEXT_HOME"],
             profile_dir.display().to_string()
         );
+
+        assert_eq!(
+            crate::account_auth_runtime::AccountFailureClass::parse("cli_auth_expired"),
+            Some(crate::account_auth_runtime::AccountFailureClass::CliAuthExpired)
+        );
+        assert_eq!(
+            crate::account_auth_runtime::AccountFailureClass::parse("unknown_class"),
+            None
+        );
     }
 
     #[test]

@@ -1055,9 +1055,8 @@ async fn dispatch_session_turn_action_locked(
                         }
                     }
                     let allow_concurrent =
-                        crate::providers::SupportedProvider::from_id(req_provider)
-                            .ok()
-                            .is_none_or(|p| p.multi_account_capabilities().concurrent_multi_account);
+                        crate::providers::account_capabilities_for_provider_id(req_provider)
+                            .supports_concurrent_multi_account();
                     match state_for_concurrency.try_reserve_active_account_turn(
                         req_provider,
                         &sid_c,
@@ -6822,5 +6821,29 @@ mod tests {
         );
         assert!(db.list_recall_audit(50).expect("audit").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_multi_account_guard_fails_closed_for_unknown_and_unverified_providers() {
+        for provider in crate::providers::SupportedProvider::ALL {
+            let expected = provider
+                .account_capabilities()
+                .supports_concurrent_multi_account();
+            let actual = crate::providers::account_capabilities_for_provider_id(provider.id())
+                .supports_concurrent_multi_account();
+            assert_eq!(actual, expected, "provider={}", provider.id());
+        }
+        assert!(
+            !crate::providers::account_capabilities_for_provider_id("unknown-future-provider")
+                .supports_concurrent_multi_account()
+        );
+        assert!(
+            !crate::providers::account_capabilities_for_provider_id("ollama")
+                .supports_concurrent_multi_account()
+        );
+        assert!(
+            !crate::providers::account_capabilities_for_provider_id("")
+                .supports_concurrent_multi_account()
+        );
     }
 }
