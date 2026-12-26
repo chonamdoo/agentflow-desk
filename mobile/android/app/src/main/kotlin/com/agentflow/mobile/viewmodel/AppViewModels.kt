@@ -3557,6 +3557,8 @@ class SettingsViewModel @Inject constructor(
 
     private val estopChannel = Channel<Boolean>(Channel.BUFFERED)
     val estopChanges: Flow<Boolean> = estopChannel.receiveAsFlow()
+    private val reconnectResyncChannel = Channel<Unit>(Channel.BUFFERED)
+    val reconnectResyncs: Flow<Unit> = reconnectResyncChannel.receiveAsFlow()
 
     private var failoverSnapshot = AccountFailoverSnapshot()
     private var providerErrors = emptyMap<ProviderId, String?>()
@@ -3589,6 +3591,7 @@ class SettingsViewModel @Inject constructor(
                     is DeskRealtimeEvent.ProviderFailover -> mutableFailoverToast.value = event
                     is DeskRealtimeEvent.ProviderLimitReached -> mutableLimitNotice.value = event
                     is DeskRealtimeEvent.EstopChanged -> estopChannel.trySend(event.active)
+                    is DeskRealtimeEvent.Reconnected -> reconnectResyncChannel.trySend(Unit)
                     else -> Unit
                 }
             }

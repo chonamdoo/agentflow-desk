@@ -285,6 +285,11 @@ fun AgentFlowAppShell(
             homeViewModel.refresh()
         }
     }
+    LaunchedEffect(settingsViewModel) {
+        settingsViewModel.reconnectResyncs.collect {
+            homeViewModel.refresh()
+        }
+    }
 
     LaunchedEffect(backStack) { backStack.ensureShellRoot() }
     val dispatch = remember(backStack, snackbarHostState) {
