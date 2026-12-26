@@ -56,6 +56,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -64,11 +65,17 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import com.agentflow.mobile.core.model.FollowupSuggestion
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -159,6 +166,10 @@ internal fun UnifiedChatComposer(
     suggestionsSlot: (@Composable () -> Unit)? = null,
     onImeComposingChanged: ((Boolean) -> Unit)? = null,
     directoryTarget: ComposerDirectoryTarget? = null,
+    followupSuggestions: List<FollowupSuggestion> = emptyList(),
+    followupItemId: String = "",
+    followupsSendOnClick: Boolean = false,
+    onSendFollowup: ((String) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val host = LocalComposerUsage.current
@@ -180,6 +191,7 @@ internal fun UnifiedChatComposer(
     val pressed by interactionSource.collectIsPressedAsState()
     val actionFocused by interactionSource.collectIsFocusedAsState()
     val inputFocusRequester = remember(focusRequester) { focusRequester ?: FocusRequester() }
+    val focusManager = LocalFocusManager.current
     var isInputFocused by remember { mutableStateOf(false) }
     var textFieldValue by remember {
         mutableStateOf(TextFieldValue(text = value, selection = TextRange(value.length)))
@@ -396,6 +408,99 @@ internal fun UnifiedChatComposer(
         } else {
             suggestionsSlot?.invoke()
         }
+        var selectedFollowupIndex by remember(followupItemId, followupSuggestions) { mutableStateOf(0) }
+        var dismissedFollowupItemId by remember { mutableStateOf<String?>(null) }
+        val activeFollowup = if (
+            followupSuggestions.isNotEmpty() &&
+            dismissedFollowupItemId != followupItemId &&
+            activeDirectoryQuery == null &&
+            textFieldValue.composition == null &&
+            value.isEmpty() &&
+            attachments.isEmpty() &&
+            enabled &&
+            !isRunning &&
+            !isSending &&
+            !isStopping
+        ) {
+            followupSuggestions[selectedFollowupIndex.mod(followupSuggestions.size)]
+        } else {
+            null
+        }
+        val insertFollowupText: (String) -> Unit = { prompt ->
+            activeVoice.cancelForManualEdit()
+            if (pendingEmittedTexts.size >= 16) pendingEmittedTexts.removeFirst()
+            pendingEmittedTexts.addLast(prompt)
+            textFieldValue = TextFieldValue(text = prompt, selection = TextRange(prompt.length))
+            onEdit(prompt)
+        }
+        if (activeFollowup != null) {
+            val safeIndex = selectedFollowupIndex.mod(followupSuggestions.size)
+            val sendImmediately = followupsSendOnClick && onSendFollowup != null
+            Row(
+                modifier = Modifier
+                    .widthIn(max = AgentFlowComponentSize.composerMaxWidth)
+                    .fillMaxWidth()
+                    .padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s1u)
+                    .testTag("composer-followup-bar"),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (followupSuggestions.size > 1) {
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = AgentFlowComponentSize.controlMd)
+                            .widthIn(min = AgentFlowComponentSize.controlMd)
+                            .clip(RoundedCornerShape(AgentFlowRadius.md))
+                            .background(tokens.s2)
+                            .testTag("composer-followup-cycle")
+                            .semantics {
+                                contentDescription = "추천 문구 ${safeIndex + 1}/${followupSuggestions.size}, 다음 문구 보기"
+                            }
+                            .clickable(role = Role.Button) {
+                                selectedFollowupIndex = (safeIndex + 1) % followupSuggestions.size
+                            }
+                            .padding(horizontal = AgentFlowSpacing.s3u),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "${safeIndex + 1}/${followupSuggestions.size}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tokens.fg3,
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = AgentFlowComponentSize.controlMd)
+                        .widthIn(min = AgentFlowComponentSize.controlMd)
+                        .clip(RoundedCornerShape(AgentFlowRadius.md))
+                        .background(tokens.s2)
+                        .testTag("composer-followup-insert")
+                        .semantics {
+                            contentDescription = if (sendImmediately) {
+                                "추천 문구 바로 보내기: ${activeFollowup.prompt}"
+                            } else {
+                                "추천 문구 입력창에 넣기: ${activeFollowup.prompt}"
+                            }
+                        }
+                        .clickable(role = Role.Button) {
+                            if (sendImmediately) {
+                                onSendFollowup(activeFollowup.prompt)
+                            } else {
+                                insertFollowupText(activeFollowup.prompt)
+                            }
+                        }
+                        .padding(horizontal = AgentFlowSpacing.s3_5u),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (sendImmediately) "보내기" else "넣기",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = tokens.fg,
+                    )
+                }
+            }
+        }
         Column(
             modifier = Modifier
                 .widthIn(max = AgentFlowComponentSize.composerMaxWidth)
@@ -513,7 +618,7 @@ internal fun UnifiedChatComposer(
                         ) {
                             if (value.isEmpty()) {
                                 Text(
-                                    text = placeholder,
+                                    text = activeFollowup?.displayText ?: placeholder,
                                     style = draftStyle.copy(
                                         lineHeight = AgentFlowLegacyTypeScale.lh24,
                                         lineHeightStyle = LineHeightStyle(
@@ -521,9 +626,14 @@ internal fun UnifiedChatComposer(
                                             trim = LineHeightStyle.Trim.None,
                                         ),
                                     ),
-                                    color = tokens.fg2,
+                                    color = if (activeFollowup != null) tokens.fg4 else tokens.fg2,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                    modifier = if (activeFollowup != null) {
+                                        Modifier.testTag("composer-followup-hint")
+                                    } else {
+                                        Modifier
+                                    },
                                 )
                             }
                             BasicTextField(
@@ -550,11 +660,48 @@ internal fun UnifiedChatComposer(
                                     .heightIn(min = minInputHeight, max = maxInputHeight)
                                     .testTag("composer-input")
                                     .onPreviewKeyEvent { event ->
-                                        if (event.type == KeyEventType.KeyDown &&
-                                            event.key == Key.Escape &&
-                                            activeDirectoryQuery != null
-                                        ) {
+                                        if (event.type != KeyEventType.KeyDown) {
+                                            return@onPreviewKeyEvent false
+                                        }
+                                        if (event.key == Key.Escape && activeDirectoryQuery != null) {
                                             directoryDismissed = true
+                                            true
+                                        } else if (activeFollowup != null) {
+                                            when {
+                                                event.key == Key.Tab &&
+                                                    !event.isShiftPressed &&
+                                                    !event.isCtrlPressed &&
+                                                    !event.isAltPressed &&
+                                                    !event.isMetaPressed -> {
+                                                    insertFollowupText(activeFollowup.prompt)
+                                                    true
+                                                }
+                                                event.key == Key.DirectionDown && followupSuggestions.size > 1 -> {
+                                                    selectedFollowupIndex = (selectedFollowupIndex + 1).mod(followupSuggestions.size)
+                                                    true
+                                                }
+                                                event.key == Key.DirectionUp && followupSuggestions.size > 1 -> {
+                                                    selectedFollowupIndex = (selectedFollowupIndex - 1).mod(followupSuggestions.size)
+                                                    true
+                                                }
+                                                event.key == Key.Escape -> {
+                                                    dismissedFollowupItemId = followupItemId
+                                                    true
+                                                }
+                                                (event.key == Key.Enter || event.key == Key.NumPadEnter) &&
+                                                    !event.isShiftPressed -> true
+                                                else -> false
+                                            }
+                                        } else if (
+                                            event.key == Key.Tab &&
+                                            value.isNotEmpty() &&
+                                            !event.isCtrlPressed &&
+                                            !event.isAltPressed &&
+                                            !event.isMetaPressed
+                                        ) {
+                                            focusManager.moveFocus(
+                                                if (event.isShiftPressed) FocusDirection.Previous else FocusDirection.Next,
+                                            )
                                             true
                                         } else {
                                             false

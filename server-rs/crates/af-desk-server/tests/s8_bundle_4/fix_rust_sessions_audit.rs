@@ -1228,6 +1228,7 @@ async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     );
 
     let wt_removed = root.join("wt-removed");
+    fs::create_dir_all(&wt_removed).expect("removed worktree folder");
     let (st_s3, s3) = http_req(
         port,
         Method::POST,
@@ -1242,6 +1243,7 @@ async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     .await;
     assert_eq!(st_s3, StatusCode::CREATED);
     let s3_id = s3["sessionId"].as_str().expect("s3 id").to_string();
+    fs::remove_dir(&wt_removed).expect("remove worktree folder");
     db.with_conn(|conn| {
         conn.execute(
             "UPDATE sessions SET worktree_path = ?2, worktree_removed_at = '2026-12-01T00:00:00Z' WHERE id = ?1",
@@ -1270,6 +1272,7 @@ async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     );
 
     let wt_missing_on_disk = root.join("wt-missing-disk");
+    fs::create_dir_all(&wt_missing_on_disk).expect("missing worktree folder");
     let (st_s4, s4) = http_req(
         port,
         Method::POST,
@@ -1284,6 +1287,7 @@ async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     .await;
     assert_eq!(st_s4, StatusCode::CREATED);
     let s4_id = s4["sessionId"].as_str().expect("s4 id").to_string();
+    fs::remove_dir(&wt_missing_on_disk).expect("remove missing worktree folder");
     db.with_conn(|conn| {
         conn.execute(
             "UPDATE sessions SET worktree_path = ?2 WHERE id = ?1",
@@ -3457,7 +3461,7 @@ async fn archive_keeps_unpublished_work_and_removes_published_work() {
     let calls = lab.gh_calls("");
     assert!(calls > 0);
     assert_eq!(lab.gh_calls("acme/rebased"), 2);
-    futures_util::future::join_all(to_keep.iter().map(|(folder, _, _)| {
+    futures_util::future::join_all(to_keep.iter().map(|(folder, _, sentence)| {
         let limit = &limit;
         async move {
             let _permit = limit.acquire().await.expect("semaphore open");
@@ -3472,13 +3476,29 @@ async fn archive_keeps_unpublished_work_and_removes_published_work() {
                 "confirm": true
             });
             let (status, body) = http_req(port, Method::POST, &path, Some(confirmed)).await;
-            assert_eq!(status, StatusCode::OK, "{}: {body}", folder.branch);
-            assert_eq!(
-                body["worktree"]["status"], "removed",
-                "{}: {body}",
-                folder.branch
-            );
-            assert!(!folder.path.exists(), "{}", folder.branch);
+            if *sentence == "its own HEAD history" {
+                assert_eq!(status, StatusCode::CONFLICT, "{}: {body}", folder.branch);
+                assert_eq!(
+                    body["error"]["code"], "worktree_unsafe",
+                    "{}: {body}",
+                    folder.branch
+                );
+                let message = body["error"]["message"].as_str().expect("reason sentence");
+                assert!(message.contains(sentence), "{}: {body}", folder.branch);
+                assert!(
+                    folder.path.join("README.md").exists(),
+                    "{}: {body}",
+                    folder.branch
+                );
+            } else {
+                assert_eq!(status, StatusCode::OK, "{}: {body}", folder.branch);
+                assert_eq!(
+                    body["worktree"]["status"], "removed",
+                    "{}: {body}",
+                    folder.branch
+                );
+                assert!(!folder.path.exists(), "{}", folder.branch);
+            }
         }
     }))
     .await;
@@ -3724,4 +3744,107 @@ async fn hourly_sweep_checks_published_work_when_a_session_recorded_no_branch() 
         let session = lab.db.get_session(&folder.session_id).expect("session");
         assert!(session.worktree_removed_at.is_none(), "{sentence}");
     }
+}
+
+#[tokio::test]
+async fn manual_removal_keeps_head_history_only_commits_until_preserved_by_a_ref() {
+    let lab = CleanupLab::new("manual-head-history", "first-seen");
+    let orphan = lab.folder("orphan");
+    run_git_sync(&orphan.path, &["checkout", "--detach"]);
+    orphan.commit("detached work");
+    let orphan_sha = orphan.head();
+    run_git_sync(&orphan.path, &["checkout", &orphan.branch]);
+
+    let reset_on_branch = lab.folder("reset-on-branch");
+    reset_on_branch.commit("kept in branch reflog");
+    let reset_sha = reset_on_branch.head();
+    run_git_sync(&reset_on_branch.path, &["reset", "--hard", "HEAD~1"]);
+
+    let rebased_twice = lab.folder("rebased-twice");
+    rebased_twice.commit("first feature commit");
+    rebased_twice.commit("second feature commit");
+    fs::write(rebased_twice.repo.join("main-1.txt"), "main 1\n").expect("write main-1");
+    run_git_sync(&rebased_twice.repo, &["add", "main-1.txt"]);
+    run_git_sync(&rebased_twice.repo, &["commit", "-m", "main 1"]);
+    run_git_sync(&rebased_twice.path, &["rebase", "main"]);
+    let middle_rebased_sha = git_stdout_sync(&rebased_twice.path, &["rev-parse", "HEAD~1"]);
+    let tip_rebased_sha = rebased_twice.head();
+    fs::write(rebased_twice.repo.join("main-2.txt"), "main 2\n").expect("write main-2");
+    run_git_sync(&rebased_twice.repo, &["add", "main-2.txt"]);
+    run_git_sync(&rebased_twice.repo, &["commit", "-m", "main 2"]);
+    run_git_sync(&rebased_twice.path, &["rebase", "main"]);
+    let head_reflog = git_stdout_sync(
+        &rebased_twice.path,
+        &["log", "-g", "--format=%H", "HEAD", "--"],
+    );
+    assert!(head_reflog.lines().any(|sha| sha == middle_rebased_sha));
+    let branch_reflog = git_stdout_sync(
+        &rebased_twice.repo,
+        &["log", "-g", "--format=%H", "--branches", "--"],
+    );
+    assert!(!branch_reflog.lines().any(|sha| sha == middle_rebased_sha));
+    assert!(branch_reflog.lines().any(|sha| sha == tip_rebased_sha));
+
+    lab.archive_all_ten_days_ago();
+    let server = lab.start_server().await;
+    let remove = async |folder: &WorkFolder| {
+        let path = format!("/api/sessions/{}/worktree-removal", folder.session_id);
+        let (status, target) = http_req(server.port, Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{target}");
+        let confirmed = json!({
+            "sessionId": folder.session_id,
+            "projectId": target["projectId"],
+            "worktreePath": target["worktreePath"],
+            "expectedFingerprint": target["expectedFingerprint"],
+            "confirm": true
+        });
+        http_req(server.port, Method::POST, &path, Some(confirmed)).await
+    };
+
+    let (status, body) = remove(&orphan).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "worktree_unsafe", "{body}");
+    let message = body["error"]["message"].as_str().expect("reason sentence");
+    assert!(message.contains("its own HEAD history"), "{body}");
+    assert!(orphan.path.join("README.md").exists(), "{body}");
+    assert_eq!(
+        git_stdout_sync(&orphan.repo, &["cat-file", "-t", &orphan_sha]),
+        "commit"
+    );
+
+    let (status, body) = remove(&reset_on_branch).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["worktree"]["status"], "removed", "{body}");
+    assert!(!reset_on_branch.path.exists());
+    assert_eq!(
+        git_stdout_sync(&reset_on_branch.repo, &["cat-file", "-t", &reset_sha]),
+        "commit"
+    );
+
+    let (status, body) = remove(&rebased_twice).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["worktree"]["status"], "removed", "{body}");
+    assert!(!rebased_twice.path.exists());
+    assert_eq!(
+        git_stdout_sync(
+            &rebased_twice.repo,
+            &["cat-file", "-t", &middle_rebased_sha]
+        ),
+        "commit"
+    );
+    assert_eq!(
+        git_stdout_sync(&rebased_twice.repo, &["cat-file", "-t", &tip_rebased_sha]),
+        "commit"
+    );
+
+    run_git_sync(&orphan.repo, &["branch", "saved-detached", &orphan_sha]);
+    let (status, body) = remove(&orphan).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["worktree"]["status"], "removed", "{body}");
+    assert!(!orphan.path.exists());
+    assert_eq!(
+        git_stdout_sync(&orphan.repo, &["rev-parse", "saved-detached"]),
+        orphan_sha
+    );
+    assert_eq!(lab.gh_calls(""), 0);
 }

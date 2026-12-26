@@ -1,4 +1,14 @@
+use serde::{Deserialize, Serialize};
+
 use super::{Capabilities, ReadOnlySupport, SupportedProvider};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentFormat {
+    MarkdownFrontmatter,
+    Toml,
+    None,
+}
 
 /// Where a provider records that the user switched one of its skills off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,7 +20,10 @@ pub enum SkillOverrideStore {
 /// The skill folder a provider reads inside a project and how it switches skills off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SkillSpec {
+    pub user_dir: Option<&'static str>,
     pub project_dir: Option<&'static str>,
+    pub subagent_dir: Option<&'static str>,
+    pub subagent_format: SubagentFormat,
     pub override_store: Option<SkillOverrideStore>,
 }
 

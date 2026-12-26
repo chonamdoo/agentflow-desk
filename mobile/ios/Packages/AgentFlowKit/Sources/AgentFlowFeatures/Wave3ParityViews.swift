@@ -480,6 +480,7 @@ struct SettingsSignOutGate: View {
 
 struct HarnessProgressSectionView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.providerDirectory) private var providers
     let connection: ConnectionStore
     var projectId: String? = nil
     var provider: String? = nil
@@ -521,7 +522,7 @@ struct HarnessProgressSectionView: View {
                                 Spacer(minLength: AgentFlowSpace.u2)
                                 KindTag(run.source.localizedLabelKo)
                             }
-                            Text("\(ComposerModelFormatters.providerDisplayName(run.provider)) · \(UserFacingCopy.runStateLabelKo(run.state)) · \(run.connected ? "연결됨" : "비연결")")
+                            Text("\(ComposerModelFormatters.providerDisplayName(run.provider, providers: providers)) · \(UserFacingCopy.runStateLabelKo(run.state)) · \(run.connected ? "연결됨" : "비연결")")
                                 .font(AgentFlowFont.xxs)
                                 .foregroundStyle(palette.fg2)
                             if let model = run.model, !model.isEmpty {
