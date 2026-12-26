@@ -170,6 +170,7 @@ public struct ProjectSessionView: View {
         let resolvedTitle = session?.title.isEmpty == false ? session!.title : initialTitle
         let isTurnInFlight = state.isTurnInFlight
             || (state.session == nil && cachedSession?.isActiveTurn == true)
+        let requiresRepair = connectionStore?.state.requiresRepair ?? false
         let connectionOffline = connectionStore.map {
             $0.state.activeProfile == nil
                 || $0.state.requiresRepair
@@ -398,8 +399,8 @@ public struct ProjectSessionView: View {
                 )
             }
         }
-        .task(id: "\(sessionId)-\(scenePhase == .active)-\(isTurnInFlight)") {
-            guard scenePhase == .active else { return }
+        .task(id: "\(sessionId)-\(scenePhase == .active)-\(requiresRepair)-\(isTurnInFlight)") {
+            guard scenePhase == .active, !requiresRepair else { return }
             let refresh: @MainActor () -> Void = {
                 workItemsRefreshToken &+= 1
             }
@@ -410,8 +411,8 @@ public struct ProjectSessionView: View {
                 onRefresh: refresh
             )
         }
-        .task(id: "rt-\(sessionId)-\(scenePhase == .active)") {
-            guard scenePhase == .active, let realtimeClient else { return }
+        .task(id: "rt-\(sessionId)-\(scenePhase == .active)-\(requiresRepair)") {
+            guard scenePhase == .active, !requiresRepair, let realtimeClient else { return }
             for await event in realtimeClient.streamSessionEvents(sessionId: sessionId) {
                 if Task.isCancelled { break }
                 Self.handleRealtimeEvent(event, store: store) {

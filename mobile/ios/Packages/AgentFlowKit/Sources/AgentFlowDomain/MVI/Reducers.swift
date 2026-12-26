@@ -317,7 +317,6 @@ public struct BotsState: Sendable, Equatable {
     public var rooms: [RoomSummary]
     public var selectedBotId: String?
     public var deliverables: [DeliverableReceipt]
-    public var diffFiles: [DiffFile]
     /// Runs the server accepted for a prompt, by bot; the transcript only changes via the stream.
     public var sendingPromptBotIds: Set<String> = []
     public var sentPromptCounts: [String: Int] = [:]
@@ -393,7 +392,6 @@ public struct BotsState: Sendable, Equatable {
         rooms: [RoomSummary] = [],
         selectedBotId: String? = nil,
         deliverables: [DeliverableReceipt] = [],
-        diffFiles: [DiffFile] = [],
         queuedRunIds: [String: String] = [:],
         acceptedSubmissions: [String: String] = [:],
         failedSubmissions: [String: String] = [:],
@@ -455,7 +453,6 @@ public struct BotsState: Sendable, Equatable {
         self.rooms = rooms
         self.selectedBotId = selectedBotId
         self.deliverables = deliverables
-        self.diffFiles = diffFiles
         self.queuedRunIds = queuedRunIds
         self.acceptedSubmissions = acceptedSubmissions
         self.failedSubmissions = failedSubmissions
@@ -528,7 +525,6 @@ public enum BotsIntent: Sendable, Equatable {
     case dismissMaterialRefusal(botId: String)
     case botDetailLoaded(botId: String, detail: BotDetailSnapshot)
     case deliverablesLoaded([DeliverableReceipt])
-    case diffLoaded([DiffFile])
     case sendPrompt(botId: String, prompt: String, model: ComposerModel? = nil, attachments: [ChatAttachmentDraft] = [], deepDrill: Bool? = nil, materialRef: MaterialRef? = nil)
     case promptQueued(botId: String, runId: String?)
     case promptAccepted(botId: String, result: BotChatSendResult)
@@ -618,7 +614,6 @@ public enum BotsEffect: Sendable, Equatable {
     case fetchRooms
     case fetchBotDetail(botId: String)
     case fetchDeliverables(botId: String)
-    case fetchRunDiff(runId: String)
     case dispatchPrompt(
         botId: String,
         prompt: String,
@@ -716,13 +711,10 @@ public struct BotsReducer: MviReducer {
             next.routineError = nil
             next.botToggleError = nil
             next.workflowError = nil
-            var effects: [BotsEffect] = [
+            let effects: [BotsEffect] = [
                 .fetchBotDetail(botId: botId),
                 .fetchWorkflowRuns(botId: botId)
             ]
-            if let runId = next.bots.first(where: { $0.id == botId })?.activeRunId {
-                effects.append(.fetchRunDiff(runId: runId))
-            }
             return ReduceResult(state: next, effects: effects)
 
         case .stageHandoffDraft(let botId, let prompt):
@@ -784,10 +776,6 @@ public struct BotsReducer: MviReducer {
 
         case .deliverablesLoaded(let receipts):
             next.deliverables = receipts
-            return ReduceResult(state: next)
-
-        case .diffLoaded(let files):
-            next.diffFiles = files
             return ReduceResult(state: next)
 
         case .sendPrompt(let botId, let prompt, let model, let attachments, let deepDrill, let explicitMaterialRef):
@@ -1423,7 +1411,6 @@ public struct BotsReducer: MviReducer {
             if next.selectedBotId == botId {
                 next.selectedBotId = nil
                 next.deliverables = []
-                next.diffFiles = []
             }
             next.lastDeletedBotId = botId
             return []

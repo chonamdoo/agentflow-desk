@@ -502,8 +502,8 @@ public struct RootView: View {
         .onChange(of: stores.hostMode.state.status?.mode) { _, _ in
             stores.cancelApprovalDecisionsIfBlocked()
         }
-        .task(id: stores.connection.state.activeProfile?.id) {
-            guard stores.connection.state.activeProfile != nil else { return }
+        .task(id: stores.shouldPoll ? stores.connection.state.activeProfile?.id : nil) {
+            guard stores.shouldPoll, stores.connection.state.activeProfile != nil else { return }
             for await event in stores.roomRealtimeClient.streamAccountFailoverEvents() {
                 stores.accountFailover.send(.receivedRealtime(event))
             }
@@ -955,6 +955,7 @@ public struct RootView: View {
                 realtimeClient: stores.roomRealtimeClient,
                 sessionScope: stores.connection.state.activeProfile?.scope,
                 estopActive: stores.halt.state.estop.active,
+                requiresRepair: stores.connection.state.requiresRepair,
                 onOpenBotHandoff: { handoff in
                     let matchedBot = stores.bots.state.bots.first { $0.id == handoff.botId }
                     let resolvedName = handoff.displayName ?? matchedBot?.displayName ?? handoff.botId

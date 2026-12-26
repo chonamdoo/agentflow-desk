@@ -526,8 +526,9 @@ public struct ConnectionReducer: MviReducer {
         case .healthChecked(let health):
             next.isCheckingHealth = false
             next.health = health
-            next.errorMessage = nil
-            next.requiresRepair = false
+            if !next.requiresRepair {
+                next.errorMessage = nil
+            }
             return ReduceResult(state: next)
 
         case .healthFailed(let message):

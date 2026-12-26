@@ -320,7 +320,7 @@ final class MviReducersTests: XCTestCase {
         let selected = botsReducer.reduce(state: botsLoaded.state, intent: .selectBot("bot-1"))
         XCTAssertEqual(
             selected.effects,
-            [.fetchBotDetail(botId: "bot-1"), .fetchWorkflowRuns(botId: "bot-1"), .fetchRunDiff(runId: "run-99")]
+            [.fetchBotDetail(botId: "bot-1"), .fetchWorkflowRuns(botId: "bot-1")]
         )
 
         let projectsReducer = ProjectsReducer()
@@ -356,6 +356,14 @@ final class MviReducersTests: XCTestCase {
         XCTAssertFalse(unauthorized.state.shouldPollInForeground)
         XCTAssertNil(unauthorized.state.health)
         XCTAssertNotNil(unauthorized.state.errorMessage)
+
+        let afterPublicHealth = reducer.reduce(
+            state: unauthorized.state,
+            intent: .healthChecked(ServerHealth(ok: true, name: "Desk", version: "0.7.12", uptimeSec: 30))
+        )
+        XCTAssertTrue(afterPublicHealth.state.requiresRepair)
+        XCTAssertFalse(afterPublicHealth.state.shouldPollInForeground)
+        XCTAssertEqual(afterPublicHealth.state.errorMessage, unauthorized.state.errorMessage)
 
         let repaired = reducer.reduce(state: unauthorized.state, intent: .pairingSucceeded(profile, attemptId: unauthorized.state.pairingAttemptId))
         XCTAssertEqual(repaired.state.pairedGeneration, unauthorized.state.pairedGeneration + 1)

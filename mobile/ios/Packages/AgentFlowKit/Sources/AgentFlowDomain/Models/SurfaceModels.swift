@@ -2064,6 +2064,7 @@ public struct EvidenceState: Sendable, Equatable {
     public var errorMessage: String?
     public var pendingActionIndex: Int?
     public var lastResult: ActionResult?
+    public var requestGeneration: UInt64
 
     public init(
         card: BoardCard? = nil,
@@ -2072,7 +2073,8 @@ public struct EvidenceState: Sendable, Equatable {
         isLoading: Bool = false,
         errorMessage: String? = nil,
         pendingActionIndex: Int? = nil,
-        lastResult: ActionResult? = nil
+        lastResult: ActionResult? = nil,
+        requestGeneration: UInt64 = 0
     ) {
         self.card = card
         self.evidence = evidence
@@ -2081,23 +2083,24 @@ public struct EvidenceState: Sendable, Equatable {
         self.errorMessage = errorMessage
         self.pendingActionIndex = pendingActionIndex
         self.lastResult = lastResult
+        self.requestGeneration = requestGeneration
     }
 }
 
 public enum EvidenceIntent: Sendable, Equatable {
     case open(BoardCard)
-    case loaded(RunEvidence)
-    case loadFailed(String)
+    case loaded(RunEvidence, generation: UInt64)
+    case loadFailed(String, generation: UInt64)
     case setLayout(DiffLayout)
     case perform(RunAction)
-    case performed(ActionResult)
-    case performFailed(String)
+    case performed(ActionResult, generation: UInt64)
+    case performFailed(String, generation: UInt64)
     case resetForConnectionChange
 }
 
 public enum EvidenceEffect: Sendable, Equatable {
-    case fetchEvidence(project: String, run: String, state: CardState, title: String)
-    case runAction(project: String, run: String, action: RunAction)
+    case fetchEvidence(project: String, run: String, state: CardState, title: String, generation: UInt64)
+    case runAction(project: String, run: String, action: RunAction, generation: UInt64)
 }
 
 public struct EvidenceReducer: MviReducer {
@@ -2108,16 +2111,27 @@ public struct EvidenceReducer: MviReducer {
         switch intent {
         case .open(let card):
             guard case .afRun(let project, let run) = card.origin else { return ReduceResult(state: next) }
-            next = EvidenceState(card: card, layout: state.layout, isLoading: true)
+            let nextGeneration = state.requestGeneration &+ 1
+            next = EvidenceState(card: card, layout: state.layout, isLoading: true, requestGeneration: nextGeneration)
             return ReduceResult(
                 state: next,
-                effects: [.fetchEvidence(project: project, run: run, state: card.cardState, title: card.title)]
+                effects: [.fetchEvidence(project: project, run: run, state: card.cardState, title: card.title, generation: nextGeneration)]
             )
-        case .loaded(let evidence):
+        case .loaded(let evidence, let generation):
+            guard generation == next.requestGeneration,
+                  case .afRun(let project, let run) = next.card?.origin,
+                  evidence.projectId == project,
+                  evidence.runId == run else {
+                return ReduceResult(state: next)
+            }
             next.isLoading = false
             next.evidence = evidence
+            next.errorMessage = nil
             return ReduceResult(state: next)
-        case .loadFailed(let message):
+        case .loadFailed(let message, let generation):
+            guard next.card != nil, generation == next.requestGeneration else {
+                return ReduceResult(state: next)
+            }
             next.isLoading = false
             next.errorMessage = message
             return ReduceResult(state: next)
@@ -2133,18 +2147,25 @@ public struct EvidenceReducer: MviReducer {
             next.errorMessage = nil
             return ReduceResult(
                 state: next,
-                effects: [.runAction(project: evidence.projectId, run: evidence.runId, action: action)]
+                effects: [.runAction(project: evidence.projectId, run: evidence.runId, action: action, generation: next.requestGeneration)]
             )
-        case .performed(let result):
+        case .performed(let result, let generation):
+            guard generation == next.requestGeneration, next.evidence != nil else {
+                return ReduceResult(state: next)
+            }
             next.pendingActionIndex = nil
             next.lastResult = result
             return ReduceResult(state: next)
-        case .performFailed(let message):
+        case .performFailed(let message, let generation):
+            guard generation == next.requestGeneration, next.evidence != nil else {
+                return ReduceResult(state: next)
+            }
             next.pendingActionIndex = nil
             next.errorMessage = message
             return ReduceResult(state: next)
         case .resetForConnectionChange:
-            return ReduceResult(state: EvidenceState(layout: next.layout))
+            let nextGeneration = next.requestGeneration == 0 ? 0 : next.requestGeneration &+ 1
+            return ReduceResult(state: EvidenceState(layout: next.layout, requestGeneration: nextGeneration))
         }
     }
 }

@@ -576,10 +576,17 @@ public struct DeskRealtimeReconnectState: Sendable, Equatable {
 }
 
 protocol DeskWebSocketConnection: Sendable {
+    var closeCodeRawValue: Int { get }
+    var httpStatusCode: Int? { get }
     func resume()
     func receive() async throws -> URLSessionWebSocketTask.Message
     func send(_ message: URLSessionWebSocketTask.Message) async throws
     func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
+}
+
+extension DeskWebSocketConnection {
+    var closeCodeRawValue: Int { URLSessionWebSocketTask.CloseCode.invalid.rawValue }
+    var httpStatusCode: Int? { nil }
 }
 
 private final class URLSessionDeskWebSocketConnection: DeskWebSocketConnection, @unchecked Sendable {
@@ -587,6 +594,14 @@ private final class URLSessionDeskWebSocketConnection: DeskWebSocketConnection, 
 
     init(_ task: URLSessionWebSocketTask) {
         self.task = task
+    }
+
+    var closeCodeRawValue: Int {
+        task.closeCode.rawValue
+    }
+
+    var httpStatusCode: Int? {
+        (task.response as? HTTPURLResponse)?.statusCode
     }
 
     func resume() {
@@ -606,20 +621,45 @@ private final class URLSessionDeskWebSocketConnection: DeskWebSocketConnection, 
     }
 }
 
+private final class UnauthorizedHandlerBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: (@Sendable (String) -> Void)?
+
+    init(_ handler: (@Sendable (String) -> Void)? = nil) {
+        self.handler = handler
+    }
+
+    func set(_ handler: (@Sendable (String) -> Void)?) {
+        lock.withLock {
+            self.handler = handler
+        }
+    }
+
+    func notify(_ profileId: String) {
+        let current = lock.withLock { handler }
+        current?(profileId)
+    }
+}
+
 /// Connects to Desk `/ws` and yields live `DeskRoomEvent` and progress `AgUiEvent` updates.
 public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressStreamingClient, Sendable {
+    public static let unauthorizedCloseCode = 4001
+
     private let profileStore: RemoteProfileStore
     private let webSocketFactory: @Sendable (URLRequest) -> any DeskWebSocketConnection
     private let retrySleep: @Sendable (Double) async -> Void
     private let connectionIdStore: RealtimeConnectionIdStore?
+    private let unauthorizedHandlerBox: UnauthorizedHandlerBox
 
     public init(
         profileStore: RemoteProfileStore,
         session: URLSession = URLSessionAgUiStreamClient.makeStreamSession(),
-        connectionIdStore: RealtimeConnectionIdStore? = nil
+        connectionIdStore: RealtimeConnectionIdStore? = nil,
+        onUnauthorized: (@Sendable (String) -> Void)? = nil
     ) {
         self.profileStore = profileStore
         self.connectionIdStore = connectionIdStore
+        self.unauthorizedHandlerBox = UnauthorizedHandlerBox(onUnauthorized)
         self.webSocketFactory = { request in
             URLSessionDeskWebSocketConnection(session.webSocketTask(with: request))
         }
@@ -632,12 +672,25 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
         profileStore: RemoteProfileStore,
         webSocketFactory: @escaping @Sendable (URLRequest) -> any DeskWebSocketConnection,
         retrySleep: @escaping @Sendable (Double) async -> Void = { _ in },
-        connectionIdStore: RealtimeConnectionIdStore? = nil
+        connectionIdStore: RealtimeConnectionIdStore? = nil,
+        onUnauthorized: (@Sendable (String) -> Void)? = nil
     ) {
         self.profileStore = profileStore
         self.webSocketFactory = webSocketFactory
         self.retrySleep = retrySleep
         self.connectionIdStore = connectionIdStore
+        self.unauthorizedHandlerBox = UnauthorizedHandlerBox(onUnauthorized)
+    }
+
+    public func setUnauthorizedHandler(_ handler: (@Sendable (String) -> Void)?) {
+        unauthorizedHandlerBox.set(handler)
+    }
+
+    static func isUnauthorizedClosure(
+        closeCodeRawValue: Int,
+        httpStatusCode: Int?
+    ) -> Bool {
+        closeCodeRawValue == unauthorizedCloseCode || httpStatusCode == 401
     }
 
     public static func webSocketURL(for profile: RemoteHostProfile) -> URL? {
@@ -779,6 +832,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
         let webSocketFactory = self.webSocketFactory
         let retrySleep = self.retrySleep
         let connectionIdStore = trackConnectionId ? self.connectionIdStore : nil
+        let unauthorizedHandlerBox = self.unauthorizedHandlerBox
         let streamOwner = UUID()
         return AsyncStream { continuation in
             let task = Task {
@@ -809,6 +863,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                     }
                     let socket = webSocketFactory(request)
                     socket.resume()
+                    var shouldStopForUnauthorized = false
 
                     do {
                         while !Task.isCancelled {
@@ -878,6 +933,18 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                     } catch {
                         connectionIdStore?.clear(owner: streamOwner)
                         lastConnectionId = nil
+                        if !Task.isCancelled,
+                           Self.isUnauthorizedClosure(
+                               closeCodeRawValue: socket.closeCodeRawValue,
+                               httpStatusCode: socket.httpStatusCode
+                           ) {
+                            shouldStopForUnauthorized = true
+                            let activeId = await profileStore.activeProfile()?.id
+                            if activeId == profile.id {
+                                connectionIdStore?.clear(for: profile.baseURL)
+                                unauthorizedHandlerBox.notify(profile.id)
+                            }
+                        }
                         socket.cancel(with: .goingAway, reason: nil)
                         if !Task.isCancelled, !needsReconnectResync, let disconnectItem = onDisconnect?() {
                             needsReconnectResync = true
@@ -888,7 +955,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                     connectionIdStore?.clear(owner: streamOwner)
                     lastConnectionId = nil
                     socket.cancel(with: .normalClosure, reason: nil)
-                    if Task.isCancelled { break }
+                    if Task.isCancelled || shouldStopForUnauthorized { break }
                     let delaySeconds = reconnectState.recordFailureDelaySeconds()
                     await retrySleep(delaySeconds)
                 }

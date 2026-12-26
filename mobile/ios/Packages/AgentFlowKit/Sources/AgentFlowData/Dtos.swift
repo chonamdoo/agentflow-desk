@@ -598,6 +598,8 @@ public struct CreateSessionRequestDTO: Encodable, Sendable {
     public let role: String?
     let modelSelection: ComposerSelectionDTO?
     public let materialRef: MaterialRef?
+    public let issue: SessionIssueLink?
+    public let workKey: String?
 
     public init(input: CreateSessionInput) {
         self.projectId = input.projectId
@@ -605,6 +607,9 @@ public struct CreateSessionRequestDTO: Encodable, Sendable {
         self.role = input.role
         self.modelSelection = input.model.flatMap { $0.isDefaultReset ? nil : ComposerSelectionDTO($0) }
         self.materialRef = input.materialRef
+        self.issue = input.issue.flatMap { ($0.number > 0 && !$0.repo.isEmpty) ? $0 : nil }
+        let trimmedWorkKey = input.workKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.workKey = trimmedWorkKey?.isEmpty == false ? trimmedWorkKey : nil
         let hasText = input.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         if hasText || !input.attachments.isEmpty {
             let encodedAttachments = input.attachments.isEmpty ? nil : input.attachments.map(ChatAttachmentUploadDTO.init)
