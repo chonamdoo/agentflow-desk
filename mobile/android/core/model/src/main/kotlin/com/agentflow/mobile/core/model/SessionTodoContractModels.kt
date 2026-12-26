@@ -145,7 +145,7 @@ enum class WorkItemConflictCode(val wire: String, val messageKo: String) {
     ),
     LIMIT_EXCEEDED(
         "work_item_limit_exceeded",
-        "세션 작업 항목 최대 개수(200건)를 초과했습니다 (HTTP 409)",
+        "세션 작업 항목 최대 개수(200건)를 초과했습니다 (HTTP 400)",
     ),
     ;
 
@@ -153,6 +153,13 @@ enum class WorkItemConflictCode(val wire: String, val messageKo: String) {
         fun fromWire(raw: String?): WorkItemConflictCode? =
             entries.firstOrNull { it.wire == raw?.trim()?.lowercase() }
     }
+}
+
+fun resolveOuterTurnState(turnStatus: String?): TodoOuterTurnState? = when (turnStatus?.trim()?.lowercase()) {
+    "running", "in_progress", "active", "pending" -> TodoOuterTurnState.ACTIVE
+    "interrupted", "cancelled", "canceled", "failed", "stopped", "aborted", "error" -> TodoOuterTurnState.INTERRUPTED
+    "completed", "done" -> TodoOuterTurnState.COMPLETED
+    else -> null
 }
 
 private fun JsonObject.str(key: String): String? =

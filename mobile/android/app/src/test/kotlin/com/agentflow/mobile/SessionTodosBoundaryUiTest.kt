@@ -152,7 +152,10 @@ class SessionTodosBoundaryUiTest {
     fun projectSessionScreenPrefersActiveTodoPlanOverLegacyReportedTodo() {
         val legacy = ReportedTodoList(
             itemId = "legacy-1",
-            todos = persistentListOf(ReportedTodoEntry("레거시 항목", ReportedTodoStatus.PENDING)),
+            todos = persistentListOf(
+                ReportedTodoEntry("레거시 항목 1", ReportedTodoStatus.COMPLETED),
+                ReportedTodoEntry("레거시 항목 2", ReportedTodoStatus.PENDING),
+            ),
         )
         val active = ActiveTodoPlan(
             planId = "p-act",
@@ -165,19 +168,35 @@ class SessionTodosBoundaryUiTest {
             lastSeq = 9L,
             entries = persistentListOf(ActiveTodoEntry("e1", "신규 계획 항목", ReportedTodoStatus.IN_PROGRESS)),
         )
+        val cleared = ActiveTodoPlan(
+            planId = "p-clear",
+            rootThreadId = "thr-1",
+            generation = 1L,
+            planRevision = 3L,
+            active = true,
+            source = "native_tool",
+            turnId = "t-3",
+            lastSeq = 12L,
+            entries = persistentListOf(),
+            rawEntriesEmpty = true,
+        )
+        var screenState by mutableStateOf(
+            ProjectSessionUiState(
+                sessionId = "s-1",
+                projectName = "프로젝트",
+                session = ProjectSessionSummary("s-1", "p1", "세션", "idle"),
+                messages = persistentListOf(
+                    ProjectSessionMessage("m-1", BotChatRole.ASSISTANT, "계획을 갱신했습니다."),
+                ),
+                reportedTodo = legacy,
+                activeTodoPlan = active,
+                activeTodoPlanOuterTurnState = TodoOuterTurnState.INTERRUPTED,
+            ),
+        )
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
                 ProjectSessionScreen(
-                    state = ProjectSessionUiState(
-                        sessionId = "s-1",
-                        projectName = "프로젝트",
-                        session = ProjectSessionSummary("s-1", "p1", "세션", "running"),
-                        messages = persistentListOf(
-                            ProjectSessionMessage("m-1", BotChatRole.ASSISTANT, "계획을 갱신했습니다."),
-                        ),
-                        reportedTodo = legacy,
-                        activeTodoPlan = active,
-                    ),
+                    state = screenState,
                     scope = MobileScope.MOBILE_STANDARD.wire,
                     estopActive = false,
                     hostMode = HostMode.NORMAL,
@@ -191,14 +210,51 @@ class SessionTodosBoundaryUiTest {
             }
         }
         compose.onNodeWithText("신규 계획 항목").assertExists()
+        compose.onNodeWithText("턴 중단").assertExists()
+        compose.onNodeWithText("진행 현황 · 0건 끝남").assertExists()
         compose.onAllNodesWithTag("reported_todo_card").assertCountEquals(1)
+
+        compose.runOnIdle {
+            screenState = screenState.copy(
+                session = ProjectSessionSummary("s-1", "p1", "세션", "stopped"),
+                activeTodoPlanOuterTurnState = null,
+            )
+        }
+        compose.onNodeWithText("턴 중단").assertExists()
+
+        compose.runOnIdle {
+            screenState = screenState.copy(
+                session = ProjectSessionSummary("s-1", "p1", "세션", "failed"),
+                activeTodoPlanOuterTurnState = null,
+            )
+        }
+        compose.onNodeWithText("턴 중단").assertExists()
+
+        compose.runOnIdle {
+            screenState = screenState.copy(
+                session = ProjectSessionSummary("s-1", "p1", "세션", "idle"),
+                liveProgressLabel = "도구 실행 중",
+                activeTodoPlanOuterTurnState = null,
+            )
+        }
+        compose.onAllNodesWithTag("active_todo_plan_outer_turn_badge").assertCountEquals(0)
+
+        compose.runOnIdle {
+            screenState = screenState.copy(
+                liveProgressLabel = null,
+                activeTodoPlan = cleared,
+            )
+        }
+        compose.onNodeWithTag("active_todo_plan_cleared").assertExists()
+        compose.onAllNodesWithTag("reported_todo_card").assertCountEquals(0)
+        compose.onNodeWithText("진행 현황 · 1건 끝남").assertDoesNotExist()
     }
 
     @Test
     @Config(sdk = [34], qualifiers = "w320dp-h800dp-xhdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun captureProjectSessionScreenAt320dpLightAndDark() {
-        val outDir = File("/Users/namdoo/.agentflow-orch/evidence/android-3789-2r")
+        val outDir = File(System.getProperty("af.evidence.dir") ?: "build/reports/screenshots/session-todos")
         var darkTheme by mutableStateOf(false)
         var currentPlan by mutableStateOf<ActiveTodoPlan?>(
             ActiveTodoPlan(
@@ -247,11 +303,12 @@ class SessionTodosBoundaryUiTest {
                     state = ProjectSessionUiState(
                         sessionId = "s-1",
                         projectName = "프로젝트",
-                        session = ProjectSessionSummary("s-1", "p1", "세션", "interrupted"),
+                        session = ProjectSessionSummary("s-1", "p1", "세션", "idle"),
                         messages = persistentListOf(
                             ProjectSessionMessage("m-1", BotChatRole.ASSISTANT, "작업 단계를 정리했습니다."),
                         ),
                         activeTodoPlan = currentPlan,
+                        activeTodoPlanOuterTurnState = TodoOuterTurnState.INTERRUPTED,
                         workItems = SessionWorkItemsUiState(
                             items = persistentListOf(protectedItem),
                             isLoadedOnce = true,

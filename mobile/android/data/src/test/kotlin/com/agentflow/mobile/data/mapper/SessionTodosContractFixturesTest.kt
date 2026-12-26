@@ -2,10 +2,12 @@ package com.agentflow.mobile.data.mapper
 
 import com.agentflow.mobile.core.model.ActiveTodoPlanParser
 import com.agentflow.mobile.core.model.ReportedTodoStatus
+import com.agentflow.mobile.core.model.TodoOuterTurnState
 import com.agentflow.mobile.core.model.WorkItemActor
 import com.agentflow.mobile.core.model.WorkItemConflictCode
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDto
+import com.agentflow.mobile.core.network.dto.SessionTurnDto
 import java.io.File
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -83,14 +85,17 @@ class SessionTodosContractFixturesTest {
         assertNull(ActiveTodoPlanParser.parse(json.parseToJsonElement("""{"planId":"broken"}""")))
         assertNull(ActiveTodoPlanParser.parse(json.parseToJsonElement("""[]""")))
 
+        val activeTurnId = snapshots.getValue("activePlan").jsonObject["turnId"]?.jsonPrimitive?.content.orEmpty()
         val mapped = DeskMappers.mapSessionDetail(
             SessionDetailResponseDto(
-                session = SessionDto(id = "s1"),
+                session = SessionDto(id = "s1", status = "idle"),
+                turns = listOf(SessionTurnDto(id = activeTurnId, status = "interrupted")),
                 activeTodoPlan = snapshots.getValue("activePlan"),
             ),
             "s1",
         )
         assertEquals("plan-active-1", mapped.activeTodoPlan?.planId)
+        assertEquals(TodoOuterTurnState.INTERRUPTED, mapped.activeTodoPlanOuterTurnState)
 
         val isolated = DeskMappers.mapSessionDetail(
             SessionDetailResponseDto(

@@ -437,12 +437,14 @@ fun ProjectSessionScreen(
             }
             if (state.activeTodoPlan != null) {
                 val outerTurn = when {
-                    session?.isActiveTurn == true -> com.agentflow.mobile.core.model.TodoOuterTurnState.ACTIVE
-                    session?.status?.trim()?.lowercase() == "interrupted" ||
-                        session?.status?.trim()?.lowercase() == "cancelled" ->
-                        com.agentflow.mobile.core.model.TodoOuterTurnState.INTERRUPTED
-                    session != null -> com.agentflow.mobile.core.model.TodoOuterTurnState.COMPLETED
-                    else -> com.agentflow.mobile.core.model.TodoOuterTurnState.ACTIVE
+                    session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank() ->
+                        com.agentflow.mobile.core.model.TodoOuterTurnState.ACTIVE
+                    state.activeTodoPlanOuterTurnState != null -> state.activeTodoPlanOuterTurnState
+                    else -> when (session?.status?.trim()?.lowercase()) {
+                        "interrupted", "cancelled", "canceled", "failed", "stopped", "aborted", "error" ->
+                            com.agentflow.mobile.core.model.TodoOuterTurnState.INTERRUPTED
+                        else -> com.agentflow.mobile.core.model.TodoOuterTurnState.COMPLETED
+                    }
                 }
                 activeTodoPlanItem(
                     plan = state.activeTodoPlan,
@@ -573,17 +575,32 @@ fun ProjectSessionScreen(
                     ),
                 )
             }
-            val todoList = state.reportedTodo
-            if (todoList != null && todoList.todos.isNotEmpty()) {
-                add(
-                    NaraDeckEntry(
-                        id = "todo",
-                        title = "진행 현황 · ${todoList.completedCount}건 끝남",
-                        detail = "전체 ${todoList.activeCount}건 · 목록 열기",
-                        icon = DsIcons.CheckCircle,
-                        onClick = { todoSheetOpen = true },
-                    ),
-                )
+            val activePlan = state.activeTodoPlan
+            if (activePlan != null) {
+                if (!activePlan.isExplicitClear && activePlan.entries.isNotEmpty()) {
+                    add(
+                        NaraDeckEntry(
+                            id = "todo",
+                            title = "진행 현황 · ${activePlan.completedCount}건 끝남",
+                            detail = "전체 ${activePlan.activeCount}건 · 목록 열기",
+                            icon = DsIcons.CheckCircle,
+                            onClick = { todoSheetOpen = true },
+                        ),
+                    )
+                }
+            } else {
+                val todoList = state.reportedTodo
+                if (todoList != null && todoList.todos.isNotEmpty()) {
+                    add(
+                        NaraDeckEntry(
+                            id = "todo",
+                            title = "진행 현황 · ${todoList.completedCount}건 끝남",
+                            detail = "전체 ${todoList.activeCount}건 · 목록 열기",
+                            icon = DsIcons.CheckCircle,
+                            onClick = { todoSheetOpen = true },
+                        ),
+                    )
+                }
             }
             if (state.subagents.items.isNotEmpty()) {
                 val runningSubagents = state.subagents.items.count {

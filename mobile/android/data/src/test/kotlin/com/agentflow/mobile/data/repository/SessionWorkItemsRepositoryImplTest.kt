@@ -342,20 +342,23 @@ class SessionWorkItemsRepositoryImplTest {
             assertTrue(limitErr?.message?.contains("200건") == true)
             assertTrue(limitErr?.message?.contains("HTTP 400") == true)
 
-            WorkItemConflictCode.entries.forEach { code ->
-                server.enqueue(
-                    MockResponse().setResponseCode(409).setBody(
-                        """{"error":{"code":"${code.wire}","message":"server detail"}}""",
-                    ),
-                )
-                val err = repo.transitionWorkItem(
-                    "sess-1",
-                    "w1",
-                    TransitionSessionWorkItemRequest(SessionWorkItemStatus.IN_PROGRESS, expectedRevision = 2L),
-                ).exceptionOrNull() as SessionWorkItemConflictException
-                assertEquals(code.wire, err.errorCode)
-                assertEquals(code.messageKo, err.message)
-            }
+            WorkItemConflictCode.entries
+                .filter { it != WorkItemConflictCode.LIMIT_EXCEEDED }
+                .forEach { code ->
+                    server.enqueue(
+                        MockResponse().setResponseCode(409).setBody(
+                            """{"error":{"code":"${code.wire}","message":"server detail"}}""",
+                        ),
+                    )
+                    val err = repo.transitionWorkItem(
+                        "sess-1",
+                        "w1",
+                        TransitionSessionWorkItemRequest(SessionWorkItemStatus.IN_PROGRESS, expectedRevision = 2L),
+                    ).exceptionOrNull() as SessionWorkItemConflictException
+                    assertEquals(code.wire, err.errorCode)
+                    assertEquals(code.messageKo, err.message)
+                }
+            assertEquals("세션 작업 항목 최대 개수(200건)를 초과했습니다 (HTTP 400)", WorkItemConflictCode.LIMIT_EXCEEDED.messageKo)
         } finally {
             server.shutdown()
         }
