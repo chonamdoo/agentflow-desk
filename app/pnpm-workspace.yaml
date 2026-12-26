@@ -8,3 +8,5 @@ onlyBuiltDependencies:
 # install), reinstall it without asking "Proceed? (Y/n)": nothing answers that in an agent's
 # shell, so the install would wait forever. pnpm 10 reads this here, not from .npmrc.
 confirmModulesPurge: false
+allowBuilds:
+  esbuild: set this to true or false

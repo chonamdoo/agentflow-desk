@@ -125,6 +125,10 @@ function isBlockedDisplayReason(reasonCode: string | null | undefined): boolean 
   return typeof reasonCode === "string" && BLOCKED_DISPLAY_REASON_CODES.has(reasonCode);
 }
 
+function sanitizeLiveSurfaceErrorMessage(message: string): string {
+  return message.replace(/([?&]ticket=)[^&\s"'<>]+/gi, "$1[redacted]");
+}
+
 function extractHttpStatus(err: unknown): number | null {
   if (err instanceof LiveSurfaceApiError) return err.status;
   if (typeof err === "object" && err !== null && "status" in err) {
@@ -374,7 +378,9 @@ export class LiveSurfaceConnection {
       const status = extractHttpStatus(err);
       const isTerminal = status !== null && TERMINAL_TICKET_STATUSES.has(status);
       const code = extractErrorCode(err, isTerminal ? `http_${status}` : "ticket_error");
-      const message = err instanceof Error ? err.message : String(err);
+      const message = sanitizeLiveSurfaceErrorMessage(
+        err instanceof Error ? err.message : String(err),
+      );
       if (isTerminal) {
         this.clearReconnectTimer();
         this.activeOpenArgs = null;
@@ -393,6 +399,7 @@ export class LiveSurfaceConnection {
         state: "error",
         connected: false,
         holdsLocalControlLease: false,
+        ...(isBlockedDisplayReason(code) ? { reasonCode: code } : {}),
         lastErrorCode: code,
         lastErrorMessage: message,
       });
@@ -401,7 +408,22 @@ export class LiveSurfaceConnection {
     if (this.disposed || seq !== this.connectSeq) return;
 
     const wsUrl = buildLiveSurfaceWsUrl(ticketRes, this.deps.wsOrigin);
-    const socket = this.deps.createSocket(wsUrl);
+    let socket: LiveSurfaceSocketLike;
+    try {
+      socket = this.deps.createSocket(wsUrl);
+    } catch (err) {
+      const message = sanitizeLiveSurfaceErrorMessage(
+        err instanceof Error ? err.message : String(err),
+      );
+      this.discardFrame({
+        state: "error",
+        connected: false,
+        holdsLocalControlLease: false,
+        lastErrorCode: "socket_open_failed",
+        lastErrorMessage: message,
+      });
+      return;
+    }
     socket.binaryType = "arraybuffer";
     this.socket = socket;
 
@@ -483,19 +505,26 @@ export class LiveSurfaceConnection {
           generation: ev.generation,
           lastFrameAt: ev.lastFrameAt ?? this.snapshot.lastFrameAt,
           reasonCode: nextReason,
-          message: ev.message ?? null,
+          message: ev.message ? sanitizeLiveSurfaceErrorMessage(ev.message) : null,
         };
         if (isBlockedDisplayReason(nextReason) || ev.state === "ended") {
-          this.pausedByThisViewer = false;
+          if (ev.state === "ended") {
+            this.pausedByThisViewer = false;
+          }
           this.discardFrame({
             ...patch,
             ...(ev.state === "ended" ? { holdsLocalControlLease: false, connected: false } : {}),
           });
         } else {
-          if (ev.state === "live") {
-            this.pausedByThisViewer = false;
-          }
           this.emit(patch);
+          if (
+            ev.state === "live" &&
+            this.pausedByThisViewer &&
+            typeof document !== "undefined" &&
+            document.visibilityState === "visible"
+          ) {
+            this.resume();
+          }
         }
         break;
       }
@@ -531,9 +560,10 @@ export class LiveSurfaceConnection {
         if (matchesPendingText) {
           this.pendingTextInputId = null;
         }
+        const sanitizedMessage = ev.message ? sanitizeLiveSurfaceErrorMessage(ev.message) : null;
         const ackMessage = ev.accepted
           ? null
-          : (ev.message ?? ev.reasonCode ?? "입력이 거부되었어요");
+          : (sanitizedMessage ?? ev.reasonCode ?? "입력이 거부되었어요");
         this.emit({
           ...(matchesPendingText
             ? {
@@ -547,13 +577,14 @@ export class LiveSurfaceConnection {
           ...(!ev.accepted
             ? {
                 lastErrorCode: ev.reasonCode ?? "input_rejected",
-                lastErrorMessage: ev.message ?? null,
+                lastErrorMessage: sanitizedMessage,
               }
             : {}),
         });
         break;
       }
       case "error": {
+        const sanitizedMessage = sanitizeLiveSurfaceErrorMessage(ev.message);
         const authRevoked = AUTH_REVOKED_ERROR_CODES.has(ev.code);
         const matchesPendingText =
           this.pendingTextInputId !== null && ev.inputId === this.pendingTextInputId;
@@ -566,7 +597,7 @@ export class LiveSurfaceConnection {
                 lastTextAck: {
                   inputId: ev.inputId,
                   accepted: false,
-                  message: ev.message,
+                  message: sanitizedMessage,
                 },
               }
             : {};
@@ -582,7 +613,7 @@ export class LiveSurfaceConnection {
             canControl: false,
             reasonCode: ev.code,
             lastErrorCode: ev.code,
-            lastErrorMessage: ev.message,
+            lastErrorMessage: sanitizedMessage,
             ...textAckPatch,
           });
           if (this.snapshot.surfaceId) {
@@ -591,15 +622,22 @@ export class LiveSurfaceConnection {
           this.closeSocketOnly();
           break;
         }
+        const blockedReason = isBlockedDisplayReason(ev.code);
         const lostControlLease =
           ev.code === "stale_control_epoch" || ev.code === "control_not_held";
-        this.emit({
+        const errorPatch: Partial<LiveSurfaceSnapshot> = {
           lastErrorCode: ev.code,
-          lastErrorMessage: ev.message,
+          lastErrorMessage: sanitizedMessage,
           holdsLocalControlLease: lostControlLease ? false : this.snapshot.holdsLocalControlLease,
+          ...(blockedReason ? { reasonCode: ev.code } : {}),
           ...(typeof ev.controlEpoch === "number" ? { controlEpoch: ev.controlEpoch } : {}),
           ...textAckPatch,
-        });
+        };
+        if (blockedReason) {
+          this.discardFrame(errorPatch);
+        } else {
+          this.emit(errorPatch);
+        }
         break;
       }
       case "ended":
@@ -613,7 +651,7 @@ export class LiveSurfaceConnection {
           holdsLocalControlLease: false,
           generation: ev.generation,
           reasonCode: ev.reasonCode ?? null,
-          message: ev.message ?? null,
+          message: ev.message ? sanitizeLiveSurfaceErrorMessage(ev.message) : null,
         });
         this.callbacks.onTerminalSurface?.(ev.surfaceId, null);
         this.closeSocketOnly();
@@ -842,7 +880,9 @@ export class LiveSurfaceConnection {
       if (!this.disposed) {
         this.emit({
           lastErrorCode: "socket_close_failed",
-          lastErrorMessage: err instanceof Error ? err.message : "Failed to send close frame",
+          lastErrorMessage: sanitizeLiveSurfaceErrorMessage(
+            err instanceof Error ? err.message : "Failed to send close frame",
+          ),
         });
       }
     } finally {

@@ -9,6 +9,7 @@ import {
   formatLiveSurfaceChipText,
   LiveSurfaceChip,
   LiveSurfaceMirrorDialog,
+  LiveSurfaceSessionBody,
   mapClientPointToImage,
 } from "@/components/live-surface/live-surface-mirror";
 import { buildLiveSurfaceWsUrl, LiveSurfaceApiError } from "@/lib/live-surface-api";
@@ -452,7 +453,63 @@ describe("LiveSurfaceConnection", () => {
     document.dispatchEvent(new Event("visibilitychange"));
     expect(sent.slice(sentAfterHide).map((raw) => JSON.parse(raw).type)).not.toContain("resume");
 
+    socket.triggerMessage(
+      JSON.stringify({
+        type: "state",
+        surfaceId: "surf-and-1",
+        state: "live",
+        generation: 1,
+      }),
+    );
+    expect(JSON.parse(sent.at(-1) ?? "{}").type).toBe("resume");
+
+    socket.triggerMessage(makeFakeFrameBytes(1, 2));
+    expect(conn.getSnapshot().frameUrl).toBe("blob:guard-1");
+    socket.triggerMessage(
+      JSON.stringify({
+        type: "error",
+        code: "device_locked",
+        message:
+          "Locked at ws://127.0.0.1:4318/ws/live-surface?surfaceId=surf-and-1&ticket=secret_tok",
+      }),
+    );
+    expect(conn.getSnapshot().reasonCode).toBe("device_locked");
+    expect(conn.getSnapshot().frameUrl).toBeNull();
+    expect(conn.getSnapshot().lastErrorMessage).not.toContain("secret_tok");
+    expect(conn.getSnapshot().lastErrorMessage).toContain("ticket=[redacted]");
+
     unsub();
+  });
+
+  it("redacts ticket query values from ticket and socket construction errors", async () => {
+    const connTicketErr = new LiveSurfaceConnection({
+      issueTicket: vi.fn(async () => {
+        throw new Error("failed for ws://127.0.0.1:4318/ws/live-surface?ticket=tok_123&x=1");
+      }),
+    });
+    await connTicketErr.open("surf-err");
+    expect(connTicketErr.getSnapshot().lastErrorMessage).not.toContain("tok_123");
+    expect(connTicketErr.getSnapshot().lastErrorMessage).toContain("ticket=[redacted]");
+
+    const connSocketErr = new LiveSurfaceConnection({
+      issueTicket: vi.fn(async () => ({
+        surfaceId: "surf-err",
+        ticket: "tok_456",
+        wsPath: "/ws/live-surface",
+        expiresAt: "2026-12-26T15:00:00Z",
+        ttlSecs: 30,
+        ticketScope: "live_surface" as const,
+        canControl: true,
+      })),
+      createSocket: (url) => {
+        throw new Error(`cannot connect ${url}`);
+      },
+      wsOrigin: "http://127.0.0.1:4318",
+    });
+    await connSocketErr.open("surf-err");
+    expect(connSocketErr.getSnapshot().lastErrorCode).toBe("socket_open_failed");
+    expect(connSocketErr.getSnapshot().lastErrorMessage).not.toContain("tok_456");
+    expect(connSocketErr.getSnapshot().lastErrorMessage).toContain("ticket=[redacted]");
   });
 });
 
@@ -920,5 +977,64 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
       />,
     );
     expect(screen.queryByTestId("live-surface-text-status")).toBeNull();
+  });
+
+  it("closes the active connection and dialog when a refresh removes the selected surface", async () => {
+    const android = makeSurface({ surfaceId: "surf-and-rm", displayName: "Pixel 10" });
+    const ios = makeSurface({
+      surfaceId: "surf-ios-keep",
+      kind: "ios",
+      displayName: "iPhone 17",
+    });
+    const { socket } = makeMockSocket();
+    const closeSpy = vi.fn();
+    const createConnection = () => {
+      const conn = new LiveSurfaceConnection({
+        issueTicket: vi.fn(async () => ({
+          surfaceId: android.surfaceId,
+          ticket: "lst_rm",
+          wsPath: "/ws/live-surface",
+          expiresAt: "2026-12-26T15:00:00Z",
+          ttlSecs: 30,
+          ticketScope: "live_surface" as const,
+          canControl: true,
+        })),
+        createSocket: () => socket,
+        wsOrigin: "http://127.0.0.1:4318",
+      });
+      const origClose = conn.close.bind(conn);
+      conn.close = () => {
+        closeSpy();
+        origClose();
+      };
+      return conn;
+    };
+
+    const { rerender } = render(
+      <LiveSurfaceSessionBody
+        surfaces={[android, ios]}
+        viewOnly={false}
+        onRefreshSurfaces={() => {}}
+        onTerminalSurface={() => {}}
+        createConnection={createConnection}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("live-surface-chip"));
+    expect(screen.getByTestId("live-surface-dialog")).toBeTruthy();
+
+    rerender(
+      <LiveSurfaceSessionBody
+        surfaces={[ios]}
+        viewOnly={false}
+        onRefreshSurfaces={() => {}}
+        onTerminalSurface={() => {}}
+        createConnection={createConnection}
+      />,
+    );
+
+    expect(closeSpy).toHaveBeenCalled();
+    expect(screen.queryByTestId("live-surface-dialog")).toBeNull();
+    expect(screen.getByTestId("live-surface-chip").textContent).toContain("iPhone 17");
   });
 });

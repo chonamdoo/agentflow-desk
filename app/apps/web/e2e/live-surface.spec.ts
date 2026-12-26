@@ -1,3 +1,5 @@
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
@@ -18,26 +20,6 @@ async function openLiveSurfaceWs(url: string) {
   const closeWaiters: Array<(err: Error) => void> = [];
   let closedError: Error | null = null;
   const ws = new WebSocket(url);
-
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`WS open timeout: ${url}`)), 5000);
-    ws.addEventListener(
-      "open",
-      () => {
-        clearTimeout(timer);
-        resolve();
-      },
-      { once: true },
-    );
-    ws.addEventListener(
-      "error",
-      () => {
-        clearTimeout(timer);
-        reject(new Error(`WS open error: ${url}`));
-      },
-      { once: true },
-    );
-  });
 
   ws.addEventListener("close", (ev) => {
     closedError = new Error(`WS closed (${ev.code}): ${ev.reason || "no reason"}`);
@@ -60,6 +42,26 @@ async function openLiveSurfaceWs(url: string) {
     } else {
       queue.push(parsed);
     }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`WS open timeout: ${url}`)), 5000);
+    ws.addEventListener(
+      "open",
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      { once: true },
+    );
+    ws.addEventListener(
+      "error",
+      () => {
+        clearTimeout(timer);
+        reject(new Error(`WS open error: ${url}`));
+      },
+      { once: true },
+    );
   });
 
   const nextEvent = (
@@ -198,6 +200,30 @@ test("live-surface fail-closed UI, REST, WS control/input roundtrip, and mobile:
       expect(consoleErrors).toEqual([]);
     }
 
+    const captureDir = process.env.AF_CAPTURE_LIVE_SURFACE_DIR?.trim();
+    if (captureDir) {
+      mkdirSync(captureDir, { recursive: true });
+      await page.request.patch(`${server.url}/api/settings`, {
+        headers,
+        data: { appearance: { theme: "system" } },
+      });
+      for (const theme of ["light", "dark"] as const) {
+        await page.emulateMedia({ colorScheme: theme });
+        for (const width of [320, 1440] as const) {
+          await page.setViewportSize({ width, height: 900 });
+          await page.waitForTimeout(150);
+          const overflow = await page.evaluate(
+            () => document.documentElement.scrollWidth - window.innerWidth,
+          );
+          expect(overflow).toBeLessThanOrEqual(1);
+          await page.screenshot({
+            path: join(captureDir, `live-surface-${width}-${theme}.png`),
+            fullPage: false,
+          });
+        }
+      }
+    }
+
     const initialList = await page.request.get(
       `${server.url}/api/sessions/${encodeURIComponent(sessionId)}/live-surfaces`,
       { headers },
@@ -262,9 +288,10 @@ test("live-surface fail-closed UI, REST, WS control/input roundtrip, and mobile:
         action: { kind: "tap", point: { x: 0.5, y: 0.5 } },
       });
       const inputReply = await ownerWs.nextEvent(
-        (ev) => (ev.type === "input.ack" || ev.type === "error") && ev.inputId === "e2e-tap-1",
+        (ev) => ev.type === "input.ack" && ev.inputId === "e2e-tap-1",
       );
       expect(inputReply.inputId).toBe("e2e-tap-1");
+      expect(inputReply.accepted).toBe(true);
     } finally {
       ownerWs.close();
     }

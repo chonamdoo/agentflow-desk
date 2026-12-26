@@ -652,48 +652,28 @@ export function LiveSurfaceMirrorDialog({
   );
 }
 
-function LiveSurfaceSessionBody({
+function LiveSurfaceActiveDialog({
   surfaces,
+  activeSurface,
+  connection,
   viewOnly,
-  onRefreshSurfaces,
-  onTerminalSurface,
+  onClose,
+  onSelectSurface,
+  onReconnect,
 }: {
   readonly surfaces: readonly LiveSurfaceSummary[];
+  readonly activeSurface: LiveSurfaceSummary;
+  readonly connection: LiveSurfaceConnection;
   readonly viewOnly: boolean;
-  readonly onRefreshSurfaces: () => void;
-  readonly onTerminalSurface: (surfaceId: string) => void;
+  readonly onClose: () => void;
+  readonly onSelectSurface: (surfaceId: string) => void;
+  readonly onReconnect: () => void;
 }) {
-  const connectionRef = useRef<LiveSurfaceConnection | null>(null);
-  if (connectionRef.current === null) {
-    connectionRef.current = new LiveSurfaceConnection();
-  }
-  const connection = connectionRef.current;
-  connection.setCallbacks({
-    onTerminalSurface: (surfaceId) => {
-      onTerminalSurface(surfaceId);
-    },
-    onVisibilityVisible: () => {
-      onRefreshSurfaces();
-    },
-  });
   const snapshot = useSyncExternalStore(
     connection.subscribe,
     connection.getSnapshot,
     connection.getSnapshot,
   );
-  const [open, setOpen] = useState(false);
-  const [selectedSurfaceId, setSelectedSurfaceId] = useState<string | null>(null);
-
-  const activeSurface =
-    surfaces.find((s) => s.surfaceId === selectedSurfaceId) ?? surfaces[0] ?? null;
-  if (!activeSurface) return null;
-
-  const openSurface = (surfaceId: string) => {
-    setSelectedSurfaceId(surfaceId);
-    setOpen(true);
-    onRefreshSurfaces();
-    void connection.open(surfaceId, "expanded");
-  };
 
   const captureFrame = (frameUrl: string) => {
     const ext = snapshot.frameHeader?.codec === "png" ? "png" : "jpg";
@@ -708,52 +688,114 @@ function LiveSurfaceSessionBody({
   };
 
   return (
+    <LiveSurfaceMirrorDialog
+      open
+      surfaces={surfaces}
+      activeSurface={activeSurface}
+      snapshot={snapshot}
+      readOnly={viewOnly}
+      onClose={onClose}
+      onSelectSurface={onSelectSurface}
+      onClaimControl={() => {
+        connection.claimControl();
+      }}
+      onReleaseControl={() => {
+        connection.releaseControl();
+      }}
+      onTap={(point) => {
+        connection.sendTap(point);
+      }}
+      onSwipe={(start, end) => {
+        connection.sendSwipe(start, end);
+      }}
+      onScroll={(point, dx, dy) => {
+        connection.sendScroll(point, dx, dy);
+      }}
+      onKey={(key) => {
+        connection.sendKey(key);
+      }}
+      onSendText={(text, composing) => connection.sendText(text, composing)}
+      onReconnect={onReconnect}
+      onCapture={captureFrame}
+      onFrameRendered={(generation, frameSeq) => {
+        connection.ackFrame(generation, frameSeq);
+      }}
+    />
+  );
+}
+
+export function LiveSurfaceSessionBody({
+  surfaces,
+  viewOnly,
+  onRefreshSurfaces,
+  onTerminalSurface,
+  createConnection,
+}: {
+  readonly surfaces: readonly LiveSurfaceSummary[];
+  readonly viewOnly: boolean;
+  readonly onRefreshSurfaces: () => void;
+  readonly onTerminalSurface: (surfaceId: string) => void;
+  readonly createConnection?: () => LiveSurfaceConnection;
+}) {
+  const [activeSession, setActiveSession] = useState<{
+    readonly surfaceId: string;
+    readonly connection: LiveSurfaceConnection;
+  } | null>(null);
+
+  const selectedSurface = activeSession
+    ? (surfaces.find((s) => s.surfaceId === activeSession.surfaceId) ?? null)
+    : null;
+  if (activeSession !== null && selectedSurface === null) {
+    setActiveSession(null);
+  }
+
+  const chipSurface = selectedSurface ?? surfaces[0] ?? null;
+  if (!chipSurface) return null;
+
+  const openSurface = (surfaceId: string) => {
+    if (activeSession) {
+      activeSession.connection.close();
+    }
+    const nextConnection = createConnection ? createConnection() : new LiveSurfaceConnection();
+    nextConnection.setCallbacks({
+      onTerminalSurface: (removedId) => {
+        onTerminalSurface(removedId);
+      },
+      onVisibilityVisible: () => {
+        onRefreshSurfaces();
+      },
+    });
+    setActiveSession({ surfaceId, connection: nextConnection });
+    onRefreshSurfaces();
+    void nextConnection.open(surfaceId, "expanded");
+  };
+
+  return (
     <>
       <LiveSurfaceChip
         surfaces={surfaces}
-        activeSurface={activeSurface}
-        onOpen={() => openSurface(activeSurface.surfaceId)}
+        activeSurface={chipSurface}
+        onOpen={() => openSurface(chipSurface.surfaceId)}
       />
-      <LiveSurfaceMirrorDialog
-        open={open}
-        surfaces={surfaces}
-        activeSurface={activeSurface}
-        snapshot={snapshot}
-        readOnly={viewOnly}
-        onClose={() => {
-          setOpen(false);
-          connection.close();
-          onRefreshSurfaces();
-        }}
-        onSelectSurface={(surfaceId) => openSurface(surfaceId)}
-        onClaimControl={() => {
-          connection.claimControl();
-        }}
-        onReleaseControl={() => {
-          connection.releaseControl();
-        }}
-        onTap={(point) => {
-          connection.sendTap(point);
-        }}
-        onSwipe={(start, end) => {
-          connection.sendSwipe(start, end);
-        }}
-        onScroll={(point, dx, dy) => {
-          connection.sendScroll(point, dx, dy);
-        }}
-        onKey={(key) => {
-          connection.sendKey(key);
-        }}
-        onSendText={(text, composing) => connection.sendText(text, composing)}
-        onReconnect={() => {
-          onRefreshSurfaces();
-          void connection.open(activeSurface.surfaceId, "expanded");
-        }}
-        onCapture={captureFrame}
-        onFrameRendered={(generation, frameSeq) => {
-          connection.ackFrame(generation, frameSeq);
-        }}
-      />
+      {activeSession && selectedSurface ? (
+        <LiveSurfaceActiveDialog
+          key={activeSession.surfaceId}
+          surfaces={surfaces}
+          activeSurface={selectedSurface}
+          connection={activeSession.connection}
+          viewOnly={viewOnly}
+          onClose={() => {
+            activeSession.connection.close();
+            setActiveSession(null);
+            onRefreshSurfaces();
+          }}
+          onSelectSurface={(surfaceId) => openSurface(surfaceId)}
+          onReconnect={() => {
+            onRefreshSurfaces();
+            void activeSession.connection.open(selectedSurface.surfaceId, "expanded");
+          }}
+        />
+      ) : null}
     </>
   );
 }
