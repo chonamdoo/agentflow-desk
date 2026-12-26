@@ -2444,6 +2444,7 @@ export const enPages = {
   "github.mergeConflicts": "Merge conflicts",
   "github.checksFailed": "Checks failed",
   "github.checksRunning": "Checks are still running",
+  "github.missingHeadSha": "Waiting for pull request head commit",
   "github.checksCount": "Checks · {count}",
   "github.noChecks": "No checks on the head commit.",
   "github.reviewsCount": "Reviews · {count}",
